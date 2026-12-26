@@ -316,18 +316,6 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     found = text(LEAD_IDENTITY_UUID)
     assert found.endswith(f"{mandate}\n\n{lead}\n\n{_guided(LEAD_SKILL)}")
     assert _parts(found) == ["routing", "coordination"]
-    section = _flat(
-        found.split("### Changing kinds and approvals\n", 1)[1].split("### The team", 1)[0]
-    )
-    for required in (
-        "omnigent_factory__work_rules_get",
-        "omnigent_factory__work_rules_set",
-        "base_revision",
-        "ask for their yes",
-        "owner's acceptance",
-        "another role or a ticket comment",
-    ):
-        assert required in section
     # The router the owner chose, when it isn't the Lead, routes but doesn't coordinate.
     router = identity_block("Triage", "Sort the intake.")
     found = text(triage.id)

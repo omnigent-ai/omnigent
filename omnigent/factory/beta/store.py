@@ -1375,8 +1375,10 @@ class SqlAlchemyBetaFactoryStore:
         change: Callable[[dict[str, Any]], dict[str, Any] | None],
         *,
         matches: Callable[[dict[str, Any]], bool] | None = None,
+        renew: bool = False,
     ) -> bool:
-        """Change an existing payload under its row lock, keeping its original expiry.
+        """Change an existing payload under its row lock, keeping its original expiry
+        unless ``renew`` restarts its kind's time to live from now.
 
         The callback may run again after a transaction retry and must have no other
         effect. None leaves the document alone. Missing or damaged documents are
@@ -1403,9 +1405,10 @@ class SqlAlchemyBetaFactoryStore:
             if changed is None:
                 return False
             _require_version(changed)
-            session.execute(
-                update(SqlBetaFactoryDoc).where(*pk).values(payload=changed, updated_at=now)
-            )
+            values: dict[str, Any] = {"payload": changed, "updated_at": now}
+            if renew and spec.ttl_days is not None:
+                values["expires_day"] = day_of(now) + spec.ttl_days
+            session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
             return True
 
         return self._write("update_doc", write)

@@ -16,7 +16,7 @@ from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.kinds import DOC_KINDS
-from omnigent.factory.beta.proposal_order import proposal_order, replaced_among
+from omnigent.factory.beta.proposal_order import proposal_order
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
@@ -38,7 +38,7 @@ if TYPE_CHECKING:
 
 _log = logging.getLogger(__name__)
 _BEST_EFFORT_ERRORS = (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError)
-_NEWEST = "work_rules_newest"
+_CURRENT = "work_rules_current"
 
 
 class SetWorkRules(BaseModel):
@@ -157,9 +157,7 @@ def set_tool(call: "BetaToolCall") -> str:
             updated_at=payload["proposed_at"],
             expires_day=None,
         )
-        # Marked first, so older proposals stay replaced even if their cleanup fails.
-        _mark_newest(runtime, project.id, doc)
-        if not runtime.beta.put_doc(project.id, "work_rules_proposal", proposal_id, payload):
+        if not _publish(runtime, project.id, doc):
             raise BetaStoreError("Factory is off for this project") from exc
         record(runtime, project.id, "proposed", **detail, proposal_id=proposal_id)
         _replace_proposals(runtime, project.id, doc)
@@ -189,11 +187,10 @@ def proposal_state(
     runtime: "FactoryRuntime", project: Project, proposal_id: str
 ) -> dict[str, Any] | None:
     project_id = project.id
-    pending = runtime.beta.get_doc(project_id, "work_rules_proposal", proposal_id)
-    payload = _proposal_payload(pending)
-    if pending is not None and payload is not None:
-        if _marked_newer(runtime, project_id, pending) is not None:
-            return {"id": proposal_id, "state": "replaced"}
+    doc = runtime.beta.get_doc(project_id, "work_rules_proposal", proposal_id)
+    payload = _proposal_payload(doc)
+    named = None if doc is None or payload is None else _current(runtime, project_id, doc)
+    if doc is not None and payload is not None and _waits(named, doc):
         return {
             "id": proposal_id,
             "state": "pending",
@@ -210,69 +207,123 @@ def proposal_state(
         and outcome.payload.get("state") in ("accepted", "dismissed", "replaced")
     ):
         return {"id": proposal_id, "state": outcome.payload["state"]}
+    if doc is not None and _replaced_by(named, doc) is not None:
+        return {"id": proposal_id, "state": "replaced"}
     return None
 
 
-def _marked_order(payload: dict[str, Any]) -> tuple[int, str]:
-    proposed_ns, proposal_id = payload.get("proposed_ns"), payload.get("id")
-    if payload.get("v") == 1 and type(proposed_ns) is int and isinstance(proposal_id, str):
+def _session_key(doc: Doc) -> str | None:
+    session_id = doc.payload.get("source_session_id")
+    if isinstance(session_id, str) and DOC_KINDS[_CURRENT].key.matches(session_id):
+        return session_id
+    return None
+
+
+def _named_order(named: dict[str, Any]) -> tuple[int, str]:
+    proposed_ns, proposal_id = named.get("proposed_ns"), named.get("id")
+    if named.get("v") == 1 and type(proposed_ns) is int and isinstance(proposal_id, str):
         return proposed_ns, proposal_id
     return -1, ""
 
 
-def _mark_newest(runtime: "FactoryRuntime", project_id: str, doc: Doc) -> None:
-    """Record *doc* as its session's newest proposal; the mark never moves back."""
-    session_id = doc.payload["source_session_id"]
-    order = proposal_order(doc)
-    mark = {"v": 1, "proposed_ns": order[0], "id": order[1]}
-    if runtime.beta.put_doc(project_id, _NEWEST, session_id, mark, insert_only=True):
-        return
-    if runtime.beta.update_doc(
-        project_id,
-        _NEWEST,
-        session_id,
-        lambda current: mark if _marked_order(current) < order else None,
-    ):
-        return
-    if runtime.beta.get_doc(project_id, _NEWEST, session_id) is None:
-        # Expired since the insert, or unreadable.
-        runtime.beta.put_doc(project_id, _NEWEST, session_id, mark)
+def _current(runtime: "FactoryRuntime", project_id: str, doc: Doc) -> dict[str, Any] | None:
+    """The proposal *doc*'s session names as current, and whether that still waits."""
+    session_id = _session_key(doc)
+    found = None if session_id is None else runtime.beta.get_doc(project_id, _CURRENT, session_id)
+    return None if found is None else found.payload
 
 
-def _marked_newer(runtime: "FactoryRuntime", project_id: str, doc: Doc) -> str | None:
-    """The id of a newer proposal from *doc*'s session, as its newest mark records."""
-    session_id = doc.payload.get("source_session_id")
-    if not isinstance(session_id, str) or not DOC_KINDS[_NEWEST].key.matches(session_id):
-        return None
-    mark = runtime.beta.get_doc(project_id, _NEWEST, session_id)
-    order = None if mark is None else _marked_order(mark.payload)
+def _waits(named: dict[str, Any] | None, doc: Doc) -> bool:
+    return (
+        named is not None
+        and _named_order(named) == proposal_order(doc)
+        and named.get("waiting") is True
+    )
+
+
+def _replaced_by(named: dict[str, Any] | None, doc: Doc) -> str | None:
+    order = None if named is None else _named_order(named)
     return order[1] if order is not None and order > proposal_order(doc) else None
 
 
-def _replacement(runtime: "FactoryRuntime", project_id: str, doc: Doc) -> str | None:
-    """The id of a newer proposal from *doc*'s session that replaced it, if any."""
-    if (marked := _marked_newer(runtime, project_id, doc)) is not None:
-        return marked
-    # A proposal from an older server has no mark; its replacement may still wait.
-    docs = _readable_proposals(runtime, project_id)
-    if all(item.key != doc.key for item in docs):
-        docs.append(doc)
-    if doc.key not in replaced_among(docs):
-        return None
-    session_id = doc.payload.get("source_session_id")
-    return max(
-        (item for item in docs if item.payload.get("source_session_id") == session_id),
-        key=proposal_order,
-    ).key
-
-
-def _outcome(runtime: "FactoryRuntime", project_id: str, proposal_id: str, state: str) -> None:
+def _publish(runtime: "FactoryRuntime", project_id: str, doc: Doc) -> bool:
+    """Save *doc*, then name it its session's current proposal, which replaces older ones
+    in one row. A failed save leaves the current one waiting; ``False`` when gated off."""
+    if not runtime.beta.put_doc(project_id, "work_rules_proposal", doc.key, doc.payload):
+        return False
     try:
-        runtime.beta.put_doc(
-            project_id, "work_rules_outcome", proposal_id, {"v": 1, "state": state}
+        _name_current(runtime, project_id, doc)
+    except Exception:
+        _delete_proposal(runtime, project_id, doc.key)
+        raise
+    return True
+
+
+def _name_current(runtime: "FactoryRuntime", project_id: str, doc: Doc) -> None:
+    session_id, order = doc.payload["source_session_id"], proposal_order(doc)
+    named = {"v": 1, "proposed_ns": order[0], "id": order[1], "waiting": True}
+    if runtime.beta.put_doc(project_id, _CURRENT, session_id, named, insert_only=True):
+        return
+    if runtime.beta.update_doc(
+        project_id,
+        _CURRENT,
+        session_id,
+        lambda existing: named if _named_order(existing) < order else None,
+        renew=True,
+    ):
+        return
+    if runtime.beta.get_doc(project_id, _CURRENT, session_id) is None:
+        # Purged since the insert, or unreadable.
+        runtime.beta.put_doc(project_id, _CURRENT, session_id, named)
+
+
+def _set_waiting(runtime: "FactoryRuntime", project_id: str, doc: Doc, waiting: bool) -> bool:
+    """Flip whether *doc* waits, under its session's row lock, only while that names it."""
+    session_id, order = _session_key(doc), proposal_order(doc)
+    return session_id is not None and runtime.beta.update_doc(
+        project_id,
+        _CURRENT,
+        session_id,
+        lambda named: {**named, "waiting": waiting},
+        matches=lambda named: (
+            _named_order(named) == order and named.get("waiting") is (not waiting)
+        ),
+        renew=True,
+    )
+
+
+def _unavailable(runtime: "FactoryRuntime", project_id: str, doc: Doc) -> OmnigentError:
+    if (replacement := _replaced_by(_current(runtime, project_id, doc), doc)) is not None:
+        _resolve_replaced(runtime, project_id, doc, replacement)
+        return OmnigentError(
+            "A newer proposal from the same session replaced this one", code=ErrorCode.CONFLICT
+        )
+    return OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+
+
+def _outcome(runtime: "FactoryRuntime", project_id: str, proposal_id: str, state: str) -> bool:
+    """Record how a proposal was resolved; a replacement never overwrites another outcome."""
+    try:
+        return runtime.beta.put_doc(
+            project_id,
+            "work_rules_outcome",
+            proposal_id,
+            {"v": 1, "state": state},
+            insert_only=state == "replaced",
         )
     except _BEST_EFFORT_ERRORS:
         _log.warning("Could not record a work rules proposal outcome", exc_info=True)
+        return False
+
+
+def _delete_proposal(runtime: "FactoryRuntime", project_id: str, proposal_id: str) -> bool:
+    # Only its session's row decides whether a proposal can be accepted, so one left
+    # behind stays inert until it expires.
+    try:
+        return runtime.beta.delete_doc(project_id, "work_rules_proposal", proposal_id)
+    except _BEST_EFFORT_ERRORS:
+        _log.warning("Could not delete a resolved work rules proposal", exc_info=True)
+        return False
 
 
 def _readable_proposals(runtime: "FactoryRuntime", project_id: str) -> list[Doc]:
@@ -284,8 +335,9 @@ def _readable_proposals(runtime: "FactoryRuntime", project_id: str) -> list[Doc]
 def _resolve_replaced(
     runtime: "FactoryRuntime", project_id: str, doc: Doc, replacement_id: str
 ) -> None:
-    if runtime.beta.delete_doc(project_id, "work_rules_proposal", doc.key):
-        _outcome(runtime, project_id, doc.key, "replaced")
+    if _delete_proposal(runtime, project_id, doc.key) and _outcome(
+        runtime, project_id, doc.key, "replaced"
+    ):
         record(
             runtime,
             project_id,
@@ -297,21 +349,14 @@ def _resolve_replaced(
 
 
 def _replace_proposals(runtime: "FactoryRuntime", project_id: str, new_doc: Doc) -> None:
-    """Resolve only proposals older than the newest from this session."""
+    """Delete the proposals older than the one *new_doc*'s session now names."""
     try:
-        docs = _readable_proposals(runtime, project_id)
-        if all(doc.key != new_doc.key for doc in docs):
-            docs.append(new_doc)
-        replaced = replaced_among(docs)
-        same_session = [
-            doc
-            for doc in docs
-            if doc.payload.get("source_session_id") == new_doc.payload.get("source_session_id")
-        ]
-        newest = max(same_session, key=proposal_order)
-        for doc in same_session:
-            if doc.key in replaced:
-                _resolve_replaced(runtime, project_id, doc, newest.key)
+        named = _current(runtime, project_id, new_doc)
+        session_id = new_doc.payload.get("source_session_id")
+        for doc in _readable_proposals(runtime, project_id):
+            replacement = _replaced_by(named, doc)
+            if doc.payload.get("source_session_id") == session_id and replacement is not None:
+                _resolve_replaced(runtime, project_id, doc, replacement)
     except _BEST_EFFORT_ERRORS:
         _log.warning("Could not resolve replaced work rules proposals", exc_info=True)
 
@@ -344,15 +389,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             payload = _proposal_payload(doc)
             if doc is None or payload is None:
                 raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
-            if (replacement := _replacement(runtime, project_id, doc)) is not None:
-                _resolve_replaced(runtime, project_id, doc, replacement)
-                raise OmnigentError(
-                    "A newer proposal from the same session replaced this one",
-                    code=ErrorCode.CONFLICT,
-                )
-            # Claiming serializes acceptance against dismissal and replacement.
-            if not runtime.beta.delete_doc(project_id, "work_rules_proposal", proposal_id):
-                raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+            # Claiming its session's row serializes acceptance against dismissal and
+            # replacement.
+            if not _set_waiting(runtime, project_id, doc, False):
+                raise _unavailable(runtime, project_id, doc)
             try:
                 saved = runtime.settings.update(
                     project_id,
@@ -365,9 +405,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             except Exception as exc:
                 try:
-                    runtime.beta.put_doc(
-                        project_id, "work_rules_proposal", proposal_id, doc.payload
-                    )
+                    _set_waiting(runtime, project_id, doc, True)
                 except _BEST_EFFORT_ERRORS:
                     _log.warning(
                         "Could not restore a work rules proposal after a failed accept",
@@ -383,6 +421,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         ) from exc
                 raise
             _outcome(runtime, project_id, proposal_id, "accepted")
+            _delete_proposal(runtime, project_id, proposal_id)
             record(
                 runtime,
                 project_id,
@@ -403,13 +442,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
     ) -> dict[str, bool]:
         def drop() -> None:
-            runtime = request.app.state.factory
-            if not runtime.beta.delete_doc(caller.project.id, "work_rules_proposal", proposal_id):
+            runtime, project_id = request.app.state.factory, caller.project.id
+            doc = runtime.beta.get_doc(project_id, "work_rules_proposal", proposal_id)
+            if doc is None:
                 raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
-            _outcome(runtime, caller.project.id, proposal_id, "dismissed")
+            if not _set_waiting(runtime, project_id, doc, False):
+                raise _unavailable(runtime, project_id, doc)
+            _outcome(runtime, project_id, proposal_id, "dismissed")
+            _delete_proposal(runtime, project_id, proposal_id)
             record(
                 runtime,
-                caller.project.id,
+                project_id,
                 "dismissed",
                 user_id=caller.user_id,
                 proposal_id=proposal_id,

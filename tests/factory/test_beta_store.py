@@ -93,6 +93,11 @@ def test_documents_replace_by_key_and_list_in_key_order(
     store.put_doc(project, "seen", "x", {"v": 1})
     seen = store.get_doc(project, "seen", "x")
     assert seen is not None and seen.expires_day == day_of(clock.now) + 30
+    clock.now += 86_400
+    assert store.update_doc(project, "seen", "x", lambda current: {**current, "n": 1})
+    assert store.get_doc(project, "seen", "x").expires_day == seen.expires_day
+    assert store.update_doc(project, "seen", "x", lambda current: {**current, "n": 2}, renew=True)
+    assert store.get_doc(project, "seen", "x").expires_day == day_of(clock.now) + 30
     assert store.delete_doc(project, "note", "b") is True
     assert store.delete_doc(project, "note", "b") is False
     with pytest.raises(BetaStoreError):

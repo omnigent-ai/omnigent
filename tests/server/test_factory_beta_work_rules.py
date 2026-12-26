@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from omnigent.factory.beta import work_rules_tools
+from omnigent.factory.beta.store import Doc
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -19,6 +21,7 @@ from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta import make as beta_make
+from tests.server.test_factory_beta_mandates import _use_fake_clock
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc
 
 make = beta_make
@@ -45,6 +48,24 @@ async def _revision(app: Any, project: str) -> str:
     return await asyncio.to_thread(
         lambda: work_rules_fingerprint(factory_settings(app.state.factory.project(project).config))
     )
+
+
+def _added_approval(base_revision: str, name: str) -> dict[str, Any]:
+    """A work rules edit that adds a built-in approval, so it waits for the owner."""
+    return {
+        "base_revision": base_revision,
+        "work_rules": {
+            "format": 3,
+            "kinds": [],
+            "approvals": [{"id": "owner-ok", "name": name, "when": [{}]}],
+        },
+    }
+
+
+def _publish(app: Any, project: str, proposal_id: str, payload: dict[str, Any]) -> None:
+    """Save a proposal and name it its session's current one, as the Lead's tool does."""
+    doc = Doc(project, "work_rules_proposal", proposal_id, payload, 0, None)
+    assert work_rules_tools._publish(app.state.factory, project, doc)
 
 
 @pytest.mark.asyncio
@@ -203,18 +224,18 @@ async def test_manager_can_dismiss_but_cannot_accept_or_act_as_an_agent(
         lambda: shares.grant(runtime.project(project), BOB, LEVEL_MANAGE, actor=ALICE)
     )
     proposal_id = "a" * 32
-    assert runtime.beta.put_doc(
+    _publish(
+        app,
         project,
-        "work_rules_proposal",
         proposal_id,
         {
             "v": 1,
             "rules": {"format": 3, "kinds": [], "approvals": []},
             "base_revision": await _revision(app, project),
             "reasons": [],
-            "source_session_id": None,
+            "source_session_id": "lead-session",
             "proposed_by_user_id": ALICE,
-            "proposed_at": 1,
+            "proposed_ns": 1,
         },
     )
     path = f"/v1/projects/{project}/factory/work-rules-proposals/{proposal_id}"
@@ -232,7 +253,6 @@ async def test_manager_can_dismiss_but_cannot_accept_or_act_as_an_agent(
 async def test_new_proposal_replaces_only_its_sessions_waiting_proposals(
     make: Any, monkeypatch: pytest.MonkeyPatch, same_moment: bool, newer_first: bool
 ) -> None:
-    from omnigent.factory.beta import work_rules_tools
     from omnigent.factory.beta.proposal_order import proposal_order
 
     app, client, project, session = await make("factory", opted_in=True)
@@ -243,26 +263,15 @@ async def test_new_proposal_replaces_only_its_sessions_waiting_proposals(
     if same_moment:
         monkeypatch.setattr(work_rules_tools.time, "time_ns", lambda: 1_800_000_000_000_000_000)
     revision = await _revision(app, project)
-    args = {
-        "base_revision": revision,
-        "work_rules": {
-            "format": 3,
-            "kinds": [],
-            "approvals": [{"id": "owner-ok", "name": "Owner approval", "when": [{}]}],
-        },
-    }
     for _ in range(2):
-        error, output = await _tool(client, session, "work_rules_set", args)
+        error, output = await _tool(
+            client, session, "work_rules_set", _added_approval(revision, "Owner approval")
+        )
         assert not error, output
     both = runtime.beta.list_docs(project, "work_rules_proposal").items
     newer, older = sorted(both, key=proposal_order, reverse=True)
     other_id = "b" * 32
-    assert runtime.beta.put_doc(
-        project,
-        "work_rules_proposal",
-        other_id,
-        {**older.payload, "source_session_id": "another-session"},
-    )
+    _publish(app, project, other_id, {**older.payload, "source_session_id": "another-session"})
     snapshot = work_rules_tools._readable_proposals(runtime, project)
     monkeypatch.setattr(work_rules_tools, "_readable_proposals", lambda *_args: list(snapshot))
     recorded = []
@@ -285,7 +294,7 @@ async def test_new_proposal_replaces_only_its_sessions_waiting_proposals(
 
 
 @pytest.mark.asyncio
-async def test_malformed_proposals_are_skipped(make: Any) -> None:
+async def test_malformed_or_unnamed_proposals_are_refused(make: Any) -> None:
     app, client, project, _ = await make("factory", opted_in=True)
     path = f"/v1/projects/{project}/factory/work-rules-proposals"
     payload = {
@@ -293,6 +302,7 @@ async def test_malformed_proposals_are_skipped(make: Any) -> None:
         "rules": {"format": 3, "kinds": [], "approvals": []},
         "reasons": [],
         "base_revision": await _revision(app, project),
+        "proposed_ns": 1,
     }
     broken = [
         {key: value for key, value in payload.items() if key != missing}
@@ -306,11 +316,17 @@ async def test_malformed_proposals_are_skipped(make: Any) -> None:
     ]
     for index, malformed in enumerate(broken):
         proposal_id = f"{index:032x}"
-        assert app.state.factory.beta.put_doc(
-            project, "work_rules_proposal", proposal_id, malformed
-        )
+        _publish(app, project, proposal_id, {**malformed, "source_session_id": f"lead-{index}"})
         assert (await client.get(f"{path}/{proposal_id}")).status_code == 404
         assert (await client.post(f"{path}/{proposal_id}/accept")).status_code == 404
+    # A well-formed proposal no session names, as once that record expires, stays inert.
+    unnamed = "f" * 32
+    assert app.state.factory.beta.put_doc(
+        project, "work_rules_proposal", unnamed, {**payload, "source_session_id": "lead-session"}
+    )
+    assert (await client.get(f"{path}/{unnamed}")).status_code == 404
+    for action in ("accept", "dismiss"):
+        assert (await client.post(f"{path}/{unnamed}/{action}")).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -323,20 +339,23 @@ async def test_accept_preserves_other_conflict_messages(
     runtime = app.state.factory
     proposal_id = "a" * 32
     revision = await _revision(app, project)
-    assert runtime.beta.put_doc(
+    _publish(
+        app,
         project,
-        "work_rules_proposal",
         proposal_id,
         {
             "v": 1,
             "rules": {"format": 3, "kinds": [], "approvals": []},
             "reasons": [],
             "base_revision": revision,
+            "source_session_id": "lead-session",
+            "proposed_ns": 1,
         },
     )
 
     def refuse(*args: Any, **kwargs: Any) -> None:
-        assert runtime.beta.get_doc(project, "work_rules_proposal", proposal_id) is None
+        claimed = runtime.beta.get_doc(project, "work_rules_current", "lead-session")
+        assert claimed.payload["waiting"] is False
         raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
 
     monkeypatch.setattr(runtime.settings, "update", refuse)
@@ -396,9 +415,9 @@ async def test_viewer_can_read_sanitized_proposal(make: Any, db_uri: str) -> Non
         )
     )
     proposal_id = "a" * 32
-    assert runtime.beta.put_doc(
+    _publish(
+        app,
         project,
-        "work_rules_proposal",
         proposal_id,
         {
             "v": 1,
@@ -407,6 +426,7 @@ async def test_viewer_can_read_sanitized_proposal(make: Any, db_uri: str) -> Non
             "base_revision": await _revision(app, project),
             "proposed_by_user_id": ALICE,
             "source_session_id": "lead-session",
+            "proposed_ns": 1,
         },
     )
     path = f"/v1/projects/{project}/factory/work-rules-proposals"
@@ -422,104 +442,105 @@ async def _pending_proposal(make: Any) -> tuple[Any, Any, str, str, Any]:
     app, client, project, session = await make("factory", opted_in=True)
     runtime = app.state.factory
     await asyncio.to_thread(_lead, app, project, session)
-    args = {
-        "base_revision": await _revision(app, project),
-        "work_rules": {
-            "format": 3,
-            "kinds": [],
-            "approvals": [{"id": "owner-ok", "name": "Owner approval", "when": [{}]}],
-        },
-    }
+    args = _added_approval(await _revision(app, project), "Owner approval")
     error, output = await _tool(client, session, "work_rules_set", args)
     assert not error, output
     doc = runtime.beta.list_docs(project, "work_rules_proposal").items[0]
     return app, client, project, session, doc
 
 
+def _database_unavailable() -> Exception:
+    from sqlalchemy.exc import OperationalError
+
+    return OperationalError("DELETE", {}, Exception("database unavailable"))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resolution", ["dismiss", "replace"])
-async def test_accept_loses_to_resolution_before_its_claim(
+async def test_accept_loses_to_resolution_between_its_read_and_claim(
     make: Any, monkeypatch: pytest.MonkeyPatch, resolution: str
 ) -> None:
     app, client, project, session, doc = await _pending_proposal(make)
     runtime = app.state.factory
     before = await _revision(app, project)
-    path = f"/v1/projects/{project}/factory/work-rules-proposals/{doc.key}"
-    real_delete = runtime.beta.delete_doc
+    path = f"/v1/projects/{project}/factory/work-rules-proposals"
     loop = asyncio.get_running_loop()
-    intercepted = False
+    barrier = {"armed": True, "cleanup_fails": False}
 
     async def resolve_first() -> None:
         if resolution == "dismiss":
-            response = await client.post(path + "/dismiss")
+            response = await client.post(f"{path}/{doc.key}/dismiss")
             assert response.status_code == 200, response.text
-        else:
-            args = {
-                "base_revision": before,
-                "work_rules": {
-                    "format": 3,
-                    "kinds": [],
-                    "approvals": [{"id": "owner-ok", "name": "Owner check", "when": [{}]}],
-                },
-            }
-            error, output = await _tool(client, session, "work_rules_set", args)
-            assert not error, output
+            return
+        # The newer proposal commits, but its cleanup of this one fails.
+        barrier["cleanup_fails"] = True
+        error, output = await _tool(
+            client, session, "work_rules_set", _added_approval(before, "Owner check")
+        )
+        barrier["cleanup_fails"] = False
+        assert not error, output
 
-    def delete(project_id: str, kind: str, key: str) -> bool:
-        nonlocal intercepted
-        if kind == "work_rules_proposal" and key == doc.key and not intercepted:
-            intercepted = True
-            asyncio.run_coroutine_threadsafe(resolve_first(), loop).result(timeout=10)
-        return real_delete(project_id, kind, key)
+    def hold_first_write(name: str) -> None:
+        real = getattr(runtime.beta, name)
 
-    monkeypatch.setattr(runtime.beta, "delete_doc", delete)
-    response = await client.post(path + "/accept")
-    assert response.status_code == 404, response.text
+        def write(project_id: str, kind: str, key: str, *args: Any, **kwargs: Any) -> Any:
+            # Accept has read the proposal; its first write is its claim.
+            if barrier["armed"] and kind.startswith("work_rules_"):
+                barrier["armed"] = False
+                asyncio.run_coroutine_threadsafe(resolve_first(), loop).result(timeout=10)
+            elif barrier["cleanup_fails"] and name == "delete_doc" and key == doc.key:
+                raise _database_unavailable()
+            return real(project_id, kind, key, *args, **kwargs)
+
+        monkeypatch.setattr(runtime.beta, name, write)
+
+    for name in ("put_doc", "update_doc", "delete_doc"):
+        hold_first_write(name)
+    response = await client.post(f"{path}/{doc.key}/accept")
+    assert not barrier["armed"]
+    if resolution == "dismiss":
+        assert response.status_code == 404, response.text
+    else:
+        assert response.status_code == 409, response.text
+        assert "A newer proposal from the same session replaced this one" in response.text
     assert await _revision(app, project) == before
-    assert (await client.get(path)).json()["state"] == (
+    assert (await client.get(f"{path}/{doc.key}")).json()["state"] == (
         "dismissed" if resolution == "dismiss" else "replaced"
     )
     if resolution == "replace":
         newer = runtime.beta.list_docs(project, "work_rules_proposal").items
         assert len(newer) == 1 and newer[0].key != doc.key
-        assert (
-            await client.get(f"/v1/projects/{project}/factory/work-rules-proposals/{newer[0].key}")
-        ).json()["state"] == "pending"
+        assert (await client.get(f"{path}/{newer[0].key}")).json()["state"] == "pending"
 
 
 @pytest.mark.asyncio
-async def test_replaced_proposal_stays_replaced_after_failed_cleanup_and_dismissal(
-    make: Any, monkeypatch: pytest.MonkeyPatch
+async def test_replaced_proposal_stays_unacceptable_after_failed_cleanup_and_expiry(
+    make: Any, monkeypatch: pytest.MonkeyPatch, db_uri: str
 ) -> None:
-    from sqlalchemy.exc import OperationalError
-
-    app, client, project, session, older = await _pending_proposal(make)
-    runtime = app.state.factory
+    app, client, project, session = await make("factory", opted_in=True)
+    beta, clock = _use_fake_clock(app, db_uri)
+    await asyncio.to_thread(_lead, app, project, session)
     before = await _revision(app, project)
-    real_delete = runtime.beta.delete_doc
+    error, output = await _tool(
+        client, session, "work_rules_set", _added_approval(before, "Owner approval")
+    )
+    assert not error, output
+    (older,) = beta.list_docs(project, "work_rules_proposal").items
+    real_delete = beta.delete_doc
 
     def fail_cleanup(project_id: str, kind: str, key: str) -> bool:
         if key == older.key:
-            raise OperationalError("DELETE", {}, Exception("database unavailable"))
+            raise _database_unavailable()
         return real_delete(project_id, kind, key)
 
-    monkeypatch.setattr(runtime.beta, "delete_doc", fail_cleanup)
+    monkeypatch.setattr(beta, "delete_doc", fail_cleanup)
+    clock.now += 1
     error, output = await _tool(
-        client,
-        session,
-        "work_rules_set",
-        {
-            "base_revision": before,
-            "work_rules": {
-                "format": 3,
-                "kinds": [],
-                "approvals": [{"id": "owner-ok", "name": "Owner check", "when": [{}]}],
-            },
-        },
+        client, session, "work_rules_set", _added_approval(before, "Owner check")
     )
     assert not error, output
-    monkeypatch.setattr(runtime.beta, "delete_doc", real_delete)
-    stored = {doc.key for doc in runtime.beta.list_docs(project, "work_rules_proposal").items}
+    monkeypatch.setattr(beta, "delete_doc", real_delete)
+    stored = {doc.key for doc in beta.list_docs(project, "work_rules_proposal").items}
     assert older.key in stored and len(stored) == 2
     (newer_key,) = stored - {older.key}
     path = f"/v1/projects/{project}/factory/work-rules-proposals"
@@ -527,13 +548,11 @@ async def test_replaced_proposal_stays_replaced_after_failed_cleanup_and_dismiss
     assert (await client.get(f"{path}/{newer_key}")).json()["state"] == "pending"
     assert (await client.post(f"{path}/{newer_key}/dismiss")).status_code == 200
     assert (await client.get(f"{path}/{older.key}")).json()["state"] == "replaced"
-    response = await client.post(f"{path}/{older.key}/accept")
-    assert (
-        response.status_code == 409
-        and "A newer proposal from the same session replaced this one" in response.text
-    )
-    assert runtime.beta.list_docs(project, "work_rules_proposal").items == []
-    assert (await client.get(f"{path}/{older.key}")).json()["state"] == "replaced"
+    # Past every record's time to live, nothing makes the older proposal acceptable again.
+    clock.now += 401 * 86_400
+    await asyncio.to_thread(beta.purge_steps()[0])
+    assert (await client.get(f"{path}/{older.key}")).status_code == 404
+    assert (await client.post(f"{path}/{older.key}/accept")).status_code == 404
     assert await _revision(app, project) == before
 
 

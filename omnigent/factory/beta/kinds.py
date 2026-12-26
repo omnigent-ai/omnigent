@@ -255,10 +255,11 @@ DOC_KINDS: dict[str, DocKind] = {
         ),
         ttl_days=30,
     ),
-    "work_rules_proposal": DocKind(code=123, cap=50, key=key_format(ID)),
+    "work_rules_proposal": DocKind(code=123, cap=50, key=key_format(ID), ttl_days=90),
     "work_rules_outcome": DocKind(code=124, cap=100, key=key_format(ID), ttl_days=30),
-    # Each Lead session's newest proposal, so an older one stays replaced once that is gone.
-    "work_rules_newest": DocKind(code=125, cap=1_000, key=key_format(SESSION_ID), ttl_days=400),
+    # Each Lead session's newest proposal and whether it still waits; only that one
+    # can be accepted, so a proposal this doesn't name stays inert.
+    "work_rules_current": DocKind(code=125, cap=1_000, key=key_format(SESSION_ID), ttl_days=90),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
     # How a person resolved a mandate proposal, and its text, keyed by its id, so its
     # chat card can still show them once the proposal is gone. Each holds up to a
