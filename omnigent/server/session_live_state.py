@@ -17,7 +17,11 @@ also enqueues a row write here. Writes are:
 - **best-effort** — failures are logged and dropped. A dropped write invalidates
   its dedupe entry, so the next identical publish can try again.
 - **ordered** — a single-worker executor serializes writes, so a
-  ``running`` → ``idle`` pair can never apply out of order.
+  ``running`` → ``idle`` pair can never apply out of order. Sub-agent
+  fan-outs to the parent's stream write no row, so the same worker runs them
+  in their own submission order but only when no write is waiting
+  (``submit(..., fan_out=True)``): a write queues behind at most the one
+  fan-out already running, not behind every fan-out of a burst.
 - **off the event loop** — the store is synchronous SQLAlchemy; callers
   (the SSE relay, the tunnel handlers, the pub-sub hot path) only pay a
   dict check and a queue put. The write runs in a copy of the caller's
@@ -43,6 +47,7 @@ import functools
 import logging
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any
@@ -79,6 +84,12 @@ _host_session_recoverer: HostSessionRecoverer | None = None
 _scheduled_task_store: ScheduledTaskStore | None = None
 # Single worker => writes apply in submission order (see module docstring).
 _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-live-state")
+# Jobs waiting for the worker. Each ``submit`` appends one job, then queues one
+# ``_run_next`` that runs the oldest write, or the oldest fan-out when no write
+# waits. Fan-outs read the child and publish to the parent's stream but write
+# no row, so no write or barrier depends on them. Only the worker pops.
+_waiting_writes: deque[Callable[[], None]] = deque()
+_waiting_fan_outs: deque[Callable[[], None]] = deque()
 # Last status seen per session, for dedupe — the value whose write was
 # enqueued, or (for an unencodable status) the value whose warning was
 # already logged, so repeats of either are suppressed. Unbounded like the
@@ -228,6 +239,7 @@ def submit(
     fn: Callable[..., Any],
     *args: Any,
     on_failure: Callable[[], None] | None = None,
+    fan_out: bool = False,
 ) -> Future[Any]:
     """
     Run one store-backed task on the ordered background worker.
@@ -249,6 +261,9 @@ def submit(
         thread) when the write raises. Used to evict a dedupe entry so a
         dropped write's value can be re-attempted by the next identical
         publish instead of being swallowed.
+    :param fan_out: Run only when no other task waits, ordered among other
+        fan-outs. For tasks that write no live-state row and that no other
+        task waits for.
     :returns: Future containing the result, or ``None`` after a logged write failure.
     """
     ctx = contextvars.copy_context()
@@ -268,7 +283,24 @@ def submit(
                 on_failure()
             return None
 
-    return _executor.submit(ctx.run, _run)
+    future: Future[Any] = Future()
+
+    def _job() -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            future.set_result(ctx.run(_run))
+        except BaseException as exc:  # noqa: BLE001 - as ``ThreadPoolExecutor`` futures do
+            future.set_exception(exc)
+
+    (_waiting_fan_outs if fan_out else _waiting_writes).append(_job)
+    _executor.submit(_run_next)
+    return future
+
+
+def _run_next() -> None:
+    """Run the oldest waiting write, else the oldest waiting fan-out (worker only)."""
+    (_waiting_writes or _waiting_fan_outs).popleft()()
 
 
 def persist_live_status(session_id: str, status: str) -> None:
