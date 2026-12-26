@@ -392,13 +392,12 @@ async def test_a_stalled_first_start_needs_repair_and_gets_a_fresh_deadline(
         assert shown["manager_state"] == "needs_repair"
         assert shown["manager_reason"] == "The watcher didn't finish starting."
     else:
-        shown = await _shown(client, project, binding["id"])
-        assert shown["manager_state"] == "needs_repair"
-        assert shown["manager_reason"].startswith("The Slack manager's sandbox didn't start: ")
-        assert "the sandbox image failed to start" in shown["manager_reason"]
-        assert shown["manager_reason"].endswith("Use Repair to try again.")
+        # A failed launch retries, so its link shows starting until the deadline.
+        assert (await _shown(client, project, binding["id"]))["manager_state"] == "starting"
         now = task.created_at + 20 * 60 + 1
         monkeypatch.setattr(time, "time", lambda: now)
+        shown = await _shown(client, project, binding["id"])
+        assert shown["manager_reason"] == "The watcher didn't finish starting."
     repaired = await _repair(client, project, binding)
     assert repaired.status_code == 200, repaired.text
     assert repaired.json()["manager_state"] == "starting"
@@ -451,7 +450,7 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
     if left == "unmarked":
         from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
 
-        assert (await _shown(client, project, binding["id"]))["manager_state"] == "needs_repair"
+        assert (await _shown(client, project, binding["id"]))["manager_state"] == "starting"
         assert app.state.factory.beta.update_claim_metadata(
             project,
             slack_link.BINDING_KIND,
@@ -478,13 +477,13 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
     if left == "unmarked":
         from omnigent.stores.conversation_store import STARTUP_SETTLED_BY_LABEL
 
-        assert "manager_session_missing" in [run.error_code for run in tasks.list_runs(task.id)[0]]
         with recorded_statements(engines=[sa.Engine]) as failed_statements:
             shown = await _shown(client, project, binding["id"])
         assert shown["manager_state"] == "needs_repair"
         assert "Repair" in shown["manager_reason"]
         conversations = app.state.factory.conversation_store
         # Even an empty settlement marker distinguishes a move from an initial launch.
+        tasks.update(task.id, state="active")  # The refused poll paused the watcher.
         conversations.set_labels(failed_session, {STARTUP_SETTLED_BY_LABEL: ""})
         assert (await _shown(client, project, binding["id"]))["manager_state"] == "active"
         conversations.delete_label(failed_session, STARTUP_SETTLED_BY_LABEL)
