@@ -2440,6 +2440,61 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("deleted_mid_transfer", [False, True])
+async def test_transfer_writes_sandbox_labels_only_while_the_target_exists(
+    db_uri: str,
+    runner_globals_reset: None,
+    deleted_mid_transfer: bool,
+) -> None:
+    """Transfer carries only sandbox labels, and none to a target deleted after placement."""
+    from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY, REQUESTED_HOST_ID_LABEL_KEY
+    from omnigent.stores.conversation_store import ConversationNotFoundError
+
+    del runner_globals_reset
+    host_id = uuid.uuid4().hex
+    seed = SqlAlchemyConversationStore(db_uri)
+    source = seed.create_conversation()
+    target = seed.create_conversation()
+    seed.set_host_id(source.id, host_id, "/workspace/project")
+    sandbox_labels = {
+        REQUESTED_HOST_ID_LABEL_KEY: host_id,
+        f"{MANAGED_REPO_LABEL_KEY}.0": "https://git.example.com/team/app.git#main",
+    }
+    seed.set_labels(source.id, {**sandbox_labels, "team": "platform"})
+
+    class _DeletesTargetAfterPlacement(SqlAlchemyConversationStore):
+        def set_host_id(self, conversation_id: str, *args: Any, **kwargs: Any) -> Conversation:
+            placed = super().set_host_id(conversation_id, *args, **kwargs)
+            if deleted_mid_transfer:
+                asyncio.run(self.delete_conversation(conversation_id))
+            return placed
+
+    store = _DeletesTargetAfterPlacement(db_uri)
+    set_runner_router(
+        _FakeRunnerRouter(_FakeRunnerClient(payload={"id": "terminal_bash_s1"}))  # type: ignore[arg-type]
+    )
+    transport = httpx.ASGITransport(app=_sessions_app(store))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(transport=transport, base_url="http://server") as client:
+        transfer = client.post(
+            f"/v1/sessions/{source.id}/resources/terminals/terminal_bash_s1/transfer",
+            json={"target_session_id": target.id},
+        )
+        if deleted_mid_transfer:
+            with pytest.raises(ConversationNotFoundError):
+                await transfer
+        else:
+            assert (await transfer).status_code == 200
+
+    placed = seed.get_conversation(target.id)
+    if deleted_mid_transfer:
+        assert placed is None
+        assert seed.get_labels(target.id, (*sandbox_labels, "team")) == {}
+    else:
+        assert placed is not None
+        assert placed.labels == sandbox_labels
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "runner_status,runner_payload,expected_status,expected_code,expected_message",
     [

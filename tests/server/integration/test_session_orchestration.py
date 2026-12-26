@@ -1683,7 +1683,9 @@ async def test_scheduled_origin_allows_new_controls_children_and_reads(
         response = await auth_client.post(
             "/v1/sessions", json={"agent_id": source["agent_id"], "labels": labels}
         )
-        assert response.status_code == 400, response.text
+        assert response.status_code == 201, response.text
+        forged = conversations.get_conversation(response.json()["id"])
+        assert SCHEDULED_TASK_ORIGIN_LABEL_KEY not in forged.labels
     response = await auth_client.patch(f"/v1/sessions/{scheduled_id}", json={"labels": {}})
     assert response.status_code == 200, response.text
     assert (
@@ -2235,7 +2237,9 @@ async def test_launches_from_a_run_tree_are_shared_with_the_automation_grantees(
         response = await auth_client.post(
             "/v1/sessions", json={"agent_id": source["agent_id"], "labels": labels}
         )
-        assert response.status_code == 400, response.text
+        assert response.status_code == 201, response.text
+        forged = conversations.get_conversation(response.json()["id"])
+        assert SCHEDULED_TASK_LAUNCH_LABEL_KEY not in forged.labels
         response = await auth_client.patch(f"/v1/sessions/{worker.id}", json={"labels": labels})
         assert response.status_code == 400, response.text
     assert conversations.get_conversation(worker.id).labels[SCHEDULED_TASK_LAUNCH_LABEL_KEY] == (
@@ -2717,7 +2721,9 @@ async def test_same_host_creation_uses_current_source_and_stays_private(
         response = await auth_client.post(
             "/v1/sessions", json={"agent_id": source["agent_id"], "labels": labels}
         )
-        assert response.status_code == 400, response.text
+        assert response.status_code == 201, response.text
+        forged = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+        assert CREATED_BY_SESSION_LABEL_KEY not in forged.labels
     response = await auth_client.patch(f"/v1/sessions/{created_id}", json={"labels": {}})
     assert response.status_code == 200, response.text
     assert (

@@ -1159,14 +1159,14 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_replays_a
     assert forwarded_caps(old_id) == {waiting_id: LEVEL_EDIT}
     # A move refused after it closed the queue, here on a copied internal label, reopens
     # the queue: a capped input then claims normally, and the next valid move goes ahead.
-    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY
 
     refused_move = await client.post(
         "/v1/sessions",
         json=clear_replacement_create_body(
             capped_snapshot,
             agent_id=capped_snapshot["agent_id"],
-            labels={**capped_snapshot["labels"], _TURN_ACTOR_LABEL: "copied"},
+            labels={**capped_snapshot["labels"], ARCHIVED_AT_LABEL_KEY: "copied"},
         ),
         headers=headers,
     )

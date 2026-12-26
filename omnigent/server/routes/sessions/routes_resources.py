@@ -158,6 +158,7 @@ from omnigent.server.routes._sessions.helpers import (
     tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    WAKE_LABEL_KEYS,
     ensure_runner_connected,
 )
 from omnigent.server.schemas import (
@@ -2729,9 +2730,9 @@ def register_resources_routes(
         Used by native Claude ``/clear`` rotation: ownership changes
         from the previous conversation to the fresh one while the tmux
         pane keeps running. A successful transfer also carries the
-        source host, workspace, and git branch to the target because the
-        live terminal remains on that same placement. The caller must own
-        both sessions and the source host.
+        source host, workspace, git branch, and sandbox relaunch labels to
+        the target because the live terminal remains on that same placement.
+        The caller must own both sessions and the source host.
 
         :param request: The incoming FastAPI request (for auth) with
             JSON body ``{"target_session_id": "conv_new"}``.
@@ -2800,13 +2801,21 @@ def register_resources_routes(
             )
 
         if conv.host_id is not None:
-            await asyncio.to_thread(
-                conversation_store.set_host_id,
-                target_session_id,
-                conv.host_id,
-                conv.workspace,
-                conv.git_branch,
-            )
+            host_id = conv.host_id
+            sandbox_labels = {
+                key: conv.labels[key] for key in WAKE_LABEL_KEYS if key in conv.labels
+            }
+
+            def _carry_placement() -> None:
+                conversation_store.set_host_id(
+                    target_session_id, host_id, conv.workspace, conv.git_branch
+                )
+                if sandbox_labels:
+                    conversation_store.set_labels(
+                        target_session_id, sandbox_labels, require_conversation=True
+                    )
+
+            await asyncio.to_thread(_carry_placement)
 
         # Announce both sides back to back on the loop, as the synchronous calls
         # did, so no other request's event can land between them. Then append both
