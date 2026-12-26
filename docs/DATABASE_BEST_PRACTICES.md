@@ -620,7 +620,9 @@ and also:
   in place. A breaking change creates `beta_<name>_v2`, moves the code, and
   retires the old table by rename before drop.
 - **Data may be lost.** A beta table's downgrade drops it; the migration says
-  so, and the product labels beta views as beta.
+  so, and the product labels beta views as beta. Factory is the exception: its
+  owner decided its beta-storage views carry no visible label during the Factory
+  rollout, accepting that their data may be lost.
 - **Leaving beta.** Before the feature reaches users beyond its beta audience, its
   data moves to reviewed, feature-specific tables in their own schema PR.
 
