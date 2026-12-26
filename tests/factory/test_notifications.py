@@ -2853,12 +2853,7 @@ async def test_worker_mentions_in_review(
         ]
 
 
-@pytest.mark.parametrize(
-    "primary_turn", [False, True], ids=["informational", "closed-during-review"]
-)
-@pytest.mark.asyncio
-async def test_secondary_reviewer_session_reads(board: _Board, primary_turn: bool) -> None:
-    """A co-reviewer's session can close while the primary transport is running."""
+def _review_with_specialist(board: _Board) -> tuple[Project, str, str, str, str]:
     project = board.project()
     author = board.session(project)
     first = board.role(project, "Reviewer")
@@ -2871,6 +2866,24 @@ async def test_secondary_reviewer_session_reads(board: _Board, primary_turn: boo
     assert project
     ticket = board.ticket(project, author)
     tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    return project, ticket, author, reviewer, specialist
+
+
+def _conversation_reads(sql: str, context: Any, sessions: Iterable[str]) -> Iterator[str]:
+    if "FROM conversations " in sql:
+        for values in context.compiled_parameters or []:
+            for sid in sessions:
+                if values.get("conversation_id") in (sid, bytes.fromhex(sid)):
+                    yield sid
+
+
+@pytest.mark.parametrize(
+    "primary_turn", [False, True], ids=["informational", "closed-during-review"]
+)
+@pytest.mark.asyncio
+async def test_secondary_reviewer_session_reads(board: _Board, primary_turn: bool) -> None:
+    """A co-reviewer's session can close while the primary transport is running."""
+    project, ticket, author, reviewer, specialist = _review_with_specialist(board)
 
     async def deliver(session: Conversation, text: str, **options: Any) -> bool | None:
         if session.id == reviewer:
@@ -2892,11 +2905,8 @@ async def test_secondary_reviewer_session_reads(board: _Board, primary_turn: boo
     reads = {reviewer: 0, specialist: 0}
 
     def count_reads(_conn, _cursor, sql, _params, context, _many):
-        if "FROM conversations " in sql:
-            for values in context.compiled_parameters or []:
-                for sid in reads:
-                    if values.get("conversation_id") in (sid, bytes.fromhex(sid)):
-                        reads[sid] += 1
+        for sid in _conversation_reads(sql, context, reads):
+            reads[sid] += 1
 
     engine = get_or_create_engine(board.db_uri)
     sa.event.listen(engine, "before_cursor_execute", count_reads)
@@ -2911,6 +2921,56 @@ async def test_secondary_reviewer_session_reads(board: _Board, primary_turn: boo
     assert board.sent.attempts == board.sent.to() == [reviewer if primary_turn else specialist]
     assert reads[reviewer] == 1
     assert reads[specialist] == (2 if primary_turn else 1)
+
+
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_concurrent_mentions_reuse_only_their_own_review_sessions(board: _Board) -> None:
+    """Only the in-review event has already read the specialist during primary planning."""
+    from contextvars import ContextVar
+
+    project, review, author, reviewer, specialist = _review_with_specialist(board)
+    outside = board.ticket(project, author)
+
+    def comment(ticket: str) -> TicketEvent:
+        [change] = _written(
+            lambda: board.comment(
+                project, ticket, "@Reliability Reviewer the log is attached.", by=author
+            )
+        )
+        return change.events[0]
+
+    events = [comment(review), comment(outside)]
+    current: ContextVar[str] = ContextVar("test_ticket")
+    reads: dict[str, list[str]] = {review: [], outside: []}
+    ticket_reads = {review: 0, outside: 0}
+    planned = threading.Barrier(2, timeout=budget(10))
+
+    def count_reads(_conn, _cursor, sql, _params, context, _many):
+        ticket = current.get()
+        if "FROM project_tickets " in sql:
+            ticket_reads[ticket] += 1
+            if ticket_reads[ticket] == 2:
+                # Both primary plans must finish before either mention can use its results.
+                planned.wait()
+        reads[ticket].extend(_conversation_reads(sql, context, (reviewer, specialist)))
+
+    async def send(event: TicketEvent) -> None:
+        current.set(event.ticket_id)
+        result = await board.worker._event(project, event)
+        assert result and result[1] == NOTIFICATION_QUEUED
+
+    engine = get_or_create_engine(board.db_uri)
+    sa.event.listen(engine, "before_cursor_execute", count_reads)
+    try:
+        await asyncio.gather(*(send(event) for event in events))
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", count_reads)
+    assert reads == {review: [reviewer, specialist], outside: [specialist]}
+    assert board.sent.to() == [specialist, specialist]
+    assert {turn.stable_id for turn in board.sent.turns} == {
+        mention_delivery_id(event, specialist) for event in events
+    }
 
 
 @contextmanager

@@ -36,7 +36,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import copy
 import hashlib
 import logging
 import re
@@ -503,6 +502,12 @@ class _SessionScope(NamedTuple):
 _PUSH_SESSIONS: contextvars.ContextVar[
     dict[tuple[int, str], dict[str, Conversation | _Unread | None] | None] | None
 ] = contextvars.ContextVar("factory_push_sessions", default=None)
+
+# A context follows the event into worker threads, isolating concurrent reads while
+# keeping all primary state, including scalar budgets, on the same notifier.
+_OBSERVED_ROLE_SESSIONS: contextvars.ContextVar[
+    dict[tuple[str, str | None], Conversation | None] | None
+] = contextvars.ContextVar("factory_observed_role_sessions", default=None)
 
 # Set while a project's first planning unit of a pass runs, so it may pass the lookup cap.
 _SESSION_CAP_EXEMPT: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -1844,12 +1849,7 @@ class FactoryNotifications:
             or "@" not in str(event.payload.get("text") or "")
         ):
             return await self._primary_event(project, event, load_roles)
-        try:
-            enabled = await asyncio.to_thread(self._mentions_enabled)
-        except Exception:  # noqa: BLE001 - Optional gate errors must not block primary routing.
-            _logger.warning("Mention gate unavailable for event %s", event.id)
-            enabled = False
-        if not enabled:
+        if not await asyncio.to_thread(self._mentions_enabled):
             return await self._primary_event(project, event, load_roles)
 
         retry_key = None
@@ -1861,21 +1861,16 @@ class FactoryNotifications:
                 return None
 
         sessions: dict[tuple[str, str | None], Conversation | None] = {}
-        primary = self
+        token = None
         if self._resolve_sessions is None and not metadata.get("immediate_route"):
-            # Share the worker's budgets and task registries, but never install an observer
-            # on the worker itself: a concurrent event must not see this event's sessions.
-            primary = copy.copy(self)
-
-            def remember(project: Project, role: ProjectIdentity | None) -> Conversation | None:
-                session = self._role_session(project, role)
-                if role is not None:
-                    sessions[role.id, role.active_session_id] = session
-                return session
-
-            primary._role_session = remember
-
-        result = await primary._primary_event(project, event, load_roles)
+            if "_role_session" not in self.__dict__:
+                self._role_session = self._observed_role_session
+            token = _OBSERVED_ROLE_SESSIONS.set(sessions)
+        try:
+            result = await self._primary_event(project, event, load_roles)
+        finally:
+            if token is not None:
+                _OBSERVED_ROLE_SESSIONS.reset(token)
         result = await self._agent_mentions(project, event, load_roles, result, sessions)
         if retry_key is not None and self._mention_retry_at.get(retry_key) == retry:
             self._mention_retry_at.pop(retry_key, None)
@@ -2993,6 +2988,15 @@ class FactoryNotifications:
         if not any(event_id == event.id for event_id, _ in relays):
             relays.append((event.id, self._clock()))
 
+    def _observed_role_session(
+        self, project: Project, role: ProjectIdentity | None
+    ) -> Conversation | None:
+        session = FactoryNotifications._role_session(self, project, role)
+        sessions = _OBSERVED_ROLE_SESSIONS.get()
+        if sessions is not None and role is not None:
+            sessions[role.id, role.active_session_id] = session
+        return session
+
     def _mentions_enabled(self) -> bool:
         # Every API reader must hide notification_batch before we can store claims.
         return self._agent_role_mentions_enabled() and self._batch_writes_enabled()
@@ -3014,8 +3018,6 @@ class FactoryNotifications:
         load_roles: _HopRoles,
     ) -> tuple[TicketEvent, bool, list[tuple[ProjectIdentity, str]]] | None:
         """Resolve the comment afresh without re-entering primary routing."""
-        if not self._mentions_enabled():
-            return None
         roles = load_roles.read_so_far()
         if roles is None:
             return None
