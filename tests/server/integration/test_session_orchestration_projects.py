@@ -934,7 +934,7 @@ async def test_organizing_tools_rename_pin_archive_and_manage_projects(
         "icon": "📊",
     }
     (project,) = (await auth_client.get("/v1/projects")).json()["data"]
-    assert project["name"] == "Reports" and project["config"] == {"icon": "📊"}
+    assert project["name"] == "Reports" and project["config"] == {"color": "omni", "icon": "📊"}
 
     # The calling session is mid-turn; archiving another session must not touch it.
     # (Listing reconciles live status against the stubbed runner, so set it here.)

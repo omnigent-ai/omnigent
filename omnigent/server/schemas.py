@@ -6884,6 +6884,11 @@ class SessionProjectSummary(BaseModel):
     :param icon: Chosen emoji icon from ``config``, or ``None`` when unset.
     :param muted: Whether the owner muted the project's notifications.
     :param factory_enabled: Whether the project's config enables Factory.
+    :param lucide_icon: The project's chosen lucide-react icon name (e.g.
+        ``"FlaskConical"``), read from its ``config``; ``None`` when unset.
+        The web UI draws it in ``color``.
+    :param color: The project's chosen color (a web theme palette id), read
+        from its ``config``; ``None`` when unset.
     """
 
     id: str
@@ -6891,6 +6896,8 @@ class SessionProjectSummary(BaseModel):
     icon: str | None = None
     muted: bool = False
     factory_enabled: bool = False
+    lucide_icon: str | None = None
+    color: str | None = None
 
 
 class CreateProjectRequest(BaseModel):
@@ -6900,7 +6907,8 @@ class CreateProjectRequest(BaseModel):
     :param name: Human-readable project name. Trimmed; must be non-empty and
         at most 100 characters; unique among the caller's projects.
     :param config: Optional default session settings (opaque JSON object).
-        Omitted / empty stores no defaults.
+        Omitted / empty stores no defaults. Without an ``icon`` or a palette
+        ``color``, the server assigns a ``color``.
     :param factory_enabled: Whether the caller intends to turn on Factory after
         creation. This lets the server validate connected-host runtime defaults
         before the project row is written; Factory opt-in remains a separate route.
