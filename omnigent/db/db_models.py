@@ -1039,6 +1039,67 @@ class SqlProject(OmnigentBase):
     )
 
 
+class SqlProjectSessionCleanupIntent(OmnigentBase):
+    """Durable per-family request to archive sessions on their owning replica."""
+
+    __tablename__ = "project_session_cleanup_intents"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        default=current_workspace_id,
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    host_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    session_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    owner_user_id: Mapped[str | None] = mapped_column(
+        String(128), nullable=True, comment="NULL when the project has no account owner."
+    )
+    created_at: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        comment="Unix epoch seconds when cleanup was requested.",
+    )
+    available_at: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        comment="Unix epoch seconds when the intent may next be claimed.",
+    )
+    lease_token: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, comment="NULL when no worker holds the intent lease."
+    )
+
+    __table_args__ = (
+        *sqlite_value_checks(
+            "project_session_cleanup_intents",
+            text_chars={"owner_user_id": 128, "lease_token": 32},
+        ),
+        *sqlite_value_checks(
+            "project_session_cleanup_intents",
+            uuids=("project_id", "host_id", "session_id"),
+            integers=("workspace_id", "created_at", "available_at"),
+        ),
+        Index(
+            "ix_project_session_cleanup_host_available",
+            "workspace_id",
+            "host_id",
+            "available_at",
+            "project_id",
+            "session_id",
+        ),
+        Index(
+            "ix_project_session_cleanup_host_created",
+            "workspace_id",
+            "host_id",
+            "created_at",
+            "project_id",
+            "session_id",
+        ),
+    )
+
+
 # Byte caps for the project ticket board's storage envelopes, framing included.
 PROJECT_TICKET_TITLE_MAX_STORED_BYTES = 1_024
 PROJECT_TICKET_DESCRIPTION_MAX_STORED_BYTES = 16_383
@@ -2005,6 +2066,11 @@ class SqlHost(OmnigentBase):
 
     __tablename__ = "hosts"
     account_generation: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    project_session_cleanup_generation: Mapped[str | None] = mapped_column(
+        Uuid16(),
+        nullable=True,
+        comment="NULL when this host has no pending project session cleanup signal.",
+    )
 
     # Tenant partition key: Databricks workspace id owning this row (0 = default). Part of the PK.
     workspace_id: Mapped[int] = mapped_column(
@@ -2035,6 +2101,7 @@ class SqlHost(OmnigentBase):
     configured_harnesses: Mapped[str | None] = mapped_column(CompressedText, nullable=True)
 
     __table_args__ = (
+        *sqlite_value_checks("hosts", uuids=("project_session_cleanup_generation",)),
         CheckConstraint(
             "status IN (1, 2)",
             name="ck_hosts_status",
