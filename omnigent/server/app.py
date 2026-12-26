@@ -3203,6 +3203,11 @@ def create_app(
         agent_store=agent_store,
         agent_cache=agent_cache,
     )
+
+    def factory_agent_store() -> AgentStore | None:
+        factory = getattr(app.state, "factory", None)
+        return factory.agent_store if factory is not None and factory.may_be_enabled() else None
+
     runner_session_initializer = RunnerSessionInitializer(
         tunnel_registry,
         server_version=_server_version(),
@@ -3210,7 +3215,7 @@ def create_app(
         file_store=file_store,
         agent_store=agent_store,
         agent_cache=agent_cache,
-        factory_provider=lambda: getattr(app.state, "factory", None),
+        factory_agent_store=factory_agent_store,
     )
     user_settings_store = open_user_settings_store(conversation_store)
     background_title_coordinator = BackgroundSessionTitleCoordinator(

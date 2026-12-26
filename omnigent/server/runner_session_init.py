@@ -39,7 +39,6 @@ from omnigent.update_check import _read_build_info
 
 if TYPE_CHECKING:
     from omnigent.entities import ConversationItem
-    from omnigent.factory.runtime import FactoryRuntime
     from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.stores.agent_store import AgentStore
@@ -227,7 +226,7 @@ class RunnerSessionInitializer:
         file_store: FileStore | None = None,
         agent_store: AgentStore | None = None,
         agent_cache: AgentCache | None = None,
-        factory_provider: Callable[[], FactoryRuntime | None] | None = None,
+        factory_agent_store: Callable[[], AgentStore | None] | None = None,
     ) -> None:
         self._registry = registry
         self._server_version = server_version
@@ -240,7 +239,8 @@ class RunnerSessionInitializer:
         self._file_store = file_store
         self._agent_store = agent_store
         self._agent_cache = agent_cache
-        self._factory_provider = factory_provider
+        # The Factory's agent store when the live gate allows a scoped read, else None.
+        self._factory_agent_store = factory_agent_store
         self._tasks: dict[
             tuple[str, int, str, str, str | None, bool],
             asyncio.Task[httpx.Response],
@@ -442,12 +442,10 @@ class RunnerSessionInitializer:
         agent = None
         scoped_agent = False
         if task is None and self._agent_store is not None:
-            if is_top_level_role_session(conversation) and self._factory_provider is not None:
-                factory = self._factory_provider()
+            if is_top_level_role_session(conversation) and self._factory_agent_store is not None:
+                factory_agent_store = self._factory_agent_store()
                 scoped_agent = (
-                    factory is not None
-                    and factory.may_be_enabled()
-                    and self._agent_store is factory.agent_store
+                    factory_agent_store is not None and factory_agent_store is self._agent_store
                 )
             get_agent = (
                 self._agent_store.get_for_factory if scoped_agent else self._agent_store.get

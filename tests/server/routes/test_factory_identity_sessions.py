@@ -464,7 +464,7 @@ async def test_launch_window_statement_budget(
         agent_store=factory.agent_store
         if label_source == "shared-agent"
         else _Agents(conversation.agent_id),
-        factory_provider=lambda: factory,
+        factory_agent_store=lambda: factory.agent_store if factory.may_be_enabled() else None,
     )
     unregister = register_session_instructions_provider(FactoryInstructionsProvider(factory))
     try:
