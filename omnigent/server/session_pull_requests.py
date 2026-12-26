@@ -400,6 +400,7 @@ class PullRequestRefresher:
         :param turn_end_delay_s: Seconds to wait after a turn ends before refreshing.
         """
         self._refresh: Callable[[str], Awaitable[None]] | None = None
+        self._refresh_listed: Callable[[str], Awaitable[None]] | None = None
         self._semaphore = asyncio.Semaphore(concurrency)
         self._delay_s = turn_end_delay_s
         # Sessions with a turn no read has covered yet, by when that turn ended.
@@ -410,12 +411,20 @@ class PullRequestRefresher:
         self._running: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._closed = False
 
-    def bind(self, refresh: Callable[[str], Awaitable[None]]) -> None:
+    def bind(
+        self,
+        refresh: Callable[[str], Awaitable[None]],
+        *,
+        listed: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
         """Set how one session is refreshed; failures are logged.
 
         :param refresh: Reads the session's PR info from its runner or host and stores it.
+        :param listed: A listing may skip a read if the stored PRs are already current.
+            Defaults to ``refresh``.
         """
         self._refresh = refresh
+        self._refresh_listed = listed or refresh
 
     def turn_ended(self, session_id: str) -> None:
         """Refresh after a turn ends; a no-op outside an event loop."""
@@ -471,22 +480,25 @@ class PullRequestRefresher:
         self._running[key] = loop.create_task(self._run(key, refresh_now))
 
     async def _run(self, key: tuple[int, str], refresh_now: bool) -> None:
-        session_id = key[1]
         try:
             if refresh_now:
-                await self._refresh_once(session_id)
+                await self._refresh_once(key, listed=True)
             while key in self._turn_ended:
                 await asyncio.sleep(self._delay_s)
-                if self._turn_ended.pop(key, None) is not None:
-                    await self._refresh_once(session_id)
+                if key in self._turn_ended:
+                    await self._refresh_once(key, listed=False)
         finally:
             self._running.pop(key, None)
 
-    async def _refresh_once(self, session_id: str) -> None:
-        assert self._refresh is not None
+    async def _refresh_once(self, key: tuple[int, str], *, listed: bool) -> None:
+        refresh = self._refresh_listed if listed else self._refresh
+        assert refresh is not None
         async with self._semaphore:
+            # A client read can cover the turn while every refresh slot is busy.
+            if not listed and self._turn_ended.pop(key, None) is None:
+                return
             try:
-                await self._refresh(session_id)
+                await refresh(key[1])
             except Exception:
                 _logger.debug("Pull request refresh failed", exc_info=True)
 
