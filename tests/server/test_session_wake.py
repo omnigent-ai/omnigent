@@ -141,7 +141,7 @@ class _WakeEnv:
 
 
 @asynccontextmanager
-async def wake_environment(db_uri: str) -> AsyncIterator[_WakeEnv]:
+async def wake_environment(db_uri: str, *, resumable: bool = True) -> AsyncIterator[_WakeEnv]:
     """Keep storage, routing and tunnel registries real; fake only the remote processes."""
     hosts, store = HostStore(db_uri), SqlAlchemyConversationStore(db_uri)
     registry, tunnels = HostRegistry(), TunnelRegistry()
@@ -166,7 +166,7 @@ async def wake_environment(db_uri: str) -> AsyncIterator[_WakeEnv]:
         )
         loop.call_soon_threadsafe(attach, start)
 
-    provider = FakeSandboxLauncher(can_resume=True, on_host_start=register)
+    provider = FakeSandboxLauncher(can_resume=resumable, on_host_start=register)
     deployment = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             server_url="https://server.example.com",
@@ -449,13 +449,17 @@ async def test_same_host_binding_race_reports_runner_change_with_backoff(db_uri:
         assert failed[0] == 1 and failed[1] > began
 
 
-async def test_host_move_during_status_query_leaves_previous_host_untouched(db_uri: str) -> None:
+@pytest.mark.parametrize("status", ["dead", "alive"])
+async def test_host_move_during_status_query_leaves_previous_host_untouched(
+    db_uri: str, status: str
+) -> None:
     """A binding read before a status RPC must not authorize recovery on the previous host."""
     async with wake_environment(db_uri) as env:
         env.store.set_runner_id(env.conv.id, "old-runner")
         env.conv = env.session()
         original = env.provider.host_starts[0].token
         peer = env.peer
+        peer.status = status
         peer.status_release = asyncio.Event()
         task = asyncio.create_task(_start(env, "background", expected_host_id=env.host_id))
         try:
@@ -476,6 +480,56 @@ async def test_host_move_during_status_query_leaves_previous_host_untouched(db_u
         assert env.hosts.resolve_launch_token(env.host_id, original) is not None
         current = env.session()
         assert (current.host_id, current.runner_id) == ("b" * 32, "old-runner")
+
+
+@pytest.mark.parametrize(
+    ("blocked_read", "resumable"),
+    [(1, True), (2, True), (2, False)],
+    ids=["stale-wake", "delegated-resume", "fallback-relaunch"],
+)
+async def test_host_move_during_recovery_read_leaves_previous_host_untouched(
+    db_uri: str, blocked_read: int, resumable: bool
+) -> None:
+    """Host recovery must reject a binding that moves after ensure's initial check."""
+    async with wake_environment(db_uri, resumable=resumable) as env:
+        env.stop_host()
+        original = env.provider.host_starts[0].token
+        entered, release = threading.Event(), threading.Event()
+        engine = get_or_create_engine(db_uri)
+        reads = 0
+
+        def pause_host_read(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            nonlocal reads
+            if (
+                statement.startswith("SELECT")
+                and current_query_name() == "omnigent.host_store.select_host_by_id"
+            ):
+                reads += 1
+                if reads == blocked_read:
+                    entered.set()
+                    assert release.wait(10), "host reader was not released"
+
+        event.listen(engine, "before_cursor_execute", pause_host_read)
+        task = asyncio.create_task(_start(env, "background", expected_host_id=env.host_id))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            env.store.set_host_id(env.conv.id, "b" * 32, workspace="/other")
+            release.set()
+            assert await asyncio.wait_for(task, 10) == "host_changed"
+        finally:
+            release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            event.remove(engine, "before_cursor_execute", pause_host_read)
+        assert env.provider.resumed == []
+        assert len(env.provider.host_starts) == 1
+        assert len(env.provider.provisioned_names) == 1
+        assert env.provider.terminated == []
+        assert all(not host.started for host in env.peers)
+        assert env.hosts.resolve_launch_token(env.host_id, original) is not None
+        current = env.session()
+        assert (current.host_id, current.runner_id) == ("b" * 32, None)
+        assert session_wake.wake_start_failures.get(env.conv.id) is None
 
 
 async def test_move_claim_reports_runner_change_with_failure_backoff(db_uri: str) -> None:

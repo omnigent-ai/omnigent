@@ -7095,6 +7095,23 @@ async def _bind_and_launch_managed_runner(
                 raise asyncio.CancelledError
 
 
+class _WakeHostBindingChanged(Exception):
+    """Carry a moved session back to the wake's outcome boundary."""
+
+    def __init__(self, conversation: Conversation | None) -> None:
+        super().__init__("Session host changed before recovery")
+        self.conversation = conversation
+
+
+async def _check_wake_host_binding(
+    session_id: str, conversation_store: ConversationStore, expected_host_id: str
+) -> None:
+    """Reject a move committed while host liveness or routing was being read."""
+    current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if current is None or current.host_id != expected_host_id:
+        raise _WakeHostBindingChanged(current)
+
+
 async def _maybe_relaunch_managed_sandbox(
     *,
     session_id: str,
@@ -7107,6 +7124,7 @@ async def _maybe_relaunch_managed_sandbox(
     unattended: bool = False,
     launch_wait_s: float | None = None,
     held_local_tunnel: bool = False,
+    expected_host_id: str | None = None,
 ) -> bool:
     """
     Relaunch a dead managed sandbox for a session, if it has one.
@@ -7149,6 +7167,7 @@ async def _maybe_relaunch_managed_sandbox(
     :param held_local_tunnel: Whether the caller found a tunnel to the host on this
         replica before deciding to wake it. Its heartbeats can keep the row online, so even
         a wake no request started then resumes a running sandbox.
+    :param expected_host_id: Refuse recovery if the session moved during liveness checks.
     :returns: ``True`` when a relaunch engaged and settled
         successfully (the session row is re-bound; re-resolve the
         runner client). ``False`` when the host is not a managed
@@ -7193,6 +7212,9 @@ async def _maybe_relaunch_managed_sandbox(
                 keyed_wake = _managed_wake_is_keyed(conv, request)
             # The guard can wait on the provider, so another request may have kicked a
             # wake meanwhile; join it, even once it has finished, rather than start another.
+            launch = watch.joinable()
+        if expected_host_id is not None:
+            await _check_wake_host_binding(session_id, conversation_store, expected_host_id)
             launch = watch.joinable()
     if launch is None:
         # A resumable managed host whose sandbox merely idle-stopped is WOKEN
@@ -7250,6 +7272,8 @@ async def _maybe_relaunch_managed_sandbox(
             await _raise_if_managed_wake_misses_host_tunnel(
                 conv=conv, host=host, request=request, app_state=app_state
             )
+            if expected_host_id is not None:
+                await _check_wake_host_binding(session_id, conversation_store, expected_host_id)
             launch = watch.joinable()
         if launch is None:
             _kick_managed_wake(
@@ -7466,6 +7490,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     request_driven: bool | None = None,
     unattended: bool = False,
     launch_wait_s: float | None = None,
+    expected_host_id: str | None = None,
 ) -> bool:
     """
     Wake a resumable managed host whose persisted liveness has gone stale.
@@ -7492,6 +7517,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         :func:`_maybe_relaunch_managed_sandbox`.
     :param launch_wait_s: How long to wait for the wake before raising 503, or ``None``
         for the rendezvous budget. The wake keeps running after the wait ends.
+    :param expected_host_id: Refuse recovery if the session moved during liveness checks.
     :returns: ``True`` when a managed wake ran and settled.
     """
     host_store = getattr(app_state, "host_store", None)
@@ -7541,6 +7567,8 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     ):
         return False
 
+    if expected_host_id is not None:
+        await _check_wake_host_binding(session_id, conversation_store, expected_host_id)
     if host_registry is not None:
         host_registry.deregister(conv.host_id)
     if tunnel_registry is not None and conv.runner_id is not None:
@@ -7572,6 +7600,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         launch_wait_s=launch_wait_s,
         # A tunnel found above kept the row online, even if its teardown has removed it since.
         held_local_tunnel=host_conn is not None,
+        expected_host_id=expected_host_id,
     )
 
 
@@ -7641,7 +7670,8 @@ async def ensure_runner_connected(
         :func:`_maybe_relaunch_managed_sandbox`).
     :param runner_only: Launch only on a connected host and skip host recovery;
         a reachable runner without a host is still returned.
-    :param expected_host_id: Check the host binding up front and at runner bind.
+    :param expected_host_id: Check the host binding up front, before host recovery,
+        and at runner bind.
         Without ``runner_only``, that host may still be resumed or relaunched.
     :param on_outcome: Optional observer for normal returns; exceptions still propagate.
     :param _checked_host_binding: Row checked without an intervening status query; direct
@@ -7698,19 +7728,25 @@ async def ensure_runner_connected(
     # A resumable managed host whose persisted liveness has gone stale wakes
     # in place; re-read the row and re-resolve, since the wake may have
     # relaunched the runner and rebound the session.
-    if (
-        not runner_only
-        and conv.host_id is not None
-        and await _maybe_wake_stale_resumable_managed_sandbox(
-            session_id=session_id,
-            conv=conv,
-            app_state=app_state,
-            conversation_store=conversation_store,
-            request=request,
-            request_driven=request_driven,
-            unattended=unattended,
+    try:
+        woke = (
+            not runner_only
+            and conv.host_id is not None
+            and await _maybe_wake_stale_resumable_managed_sandbox(
+                session_id=session_id,
+                conv=conv,
+                app_state=app_state,
+                conversation_store=conversation_store,
+                request=request,
+                request_driven=request_driven,
+                unattended=unattended,
+                expected_host_id=expected_host_id,
+            )
         )
-    ):
+    except _WakeHostBindingChanged as moved:
+        report(SessionWakeOutcome.HOST_CHANGED)
+        return None, moved.conversation if moved.conversation is not None else conv
+    if woke:
         attempted_launch = True
         conv = await _reread()
         if expected_host_id is not None and conv.host_id != expected_host_id:
@@ -7829,22 +7865,29 @@ async def ensure_runner_connected(
                     )
             if _refusal_code is None:
                 relaunched_runner_id = launch_attempt.runner_id
-        elif not runner_only and await _maybe_relaunch_managed_sandbox(
-            session_id=session_id,
-            conv=conv,
-            app_state=app_state,
-            conversation_store=conversation_store,
-            request=request,
-            request_driven=request_driven,
-            unattended=unattended,
-        ):
-            attempted_launch = True
-            conv = await _reread()
-            runner_client = await _get_runner_client(
-                session_id,
-                runner_router,
-                conversation=conv,
-            )
+        elif not runner_only:
+            try:
+                relaunched = await _maybe_relaunch_managed_sandbox(
+                    session_id=session_id,
+                    conv=conv,
+                    app_state=app_state,
+                    conversation_store=conversation_store,
+                    request=request,
+                    request_driven=request_driven,
+                    unattended=unattended,
+                    expected_host_id=expected_host_id,
+                )
+            except _WakeHostBindingChanged as moved:
+                report(SessionWakeOutcome.HOST_CHANGED)
+                return None, moved.conversation if moved.conversation is not None else conv
+            if relaunched:
+                attempted_launch = True
+                conv = await _reread()
+                runner_client = await _get_runner_client(
+                    session_id,
+                    runner_router,
+                    conversation=conv,
+                )
         elif runner_only:
             report(SessionWakeOutcome.HOST_NOT_READY)
             return None, conv

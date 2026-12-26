@@ -21,7 +21,7 @@ _logger = logging.getLogger(__name__)
 class SessionWakeOutcome(StrEnum):
     """The completed wake's action, including starts deliberately left alone.
 
-    RUNNER_CHANGED means another start claimed or bound a runner first.
+    RUNNER_CHANGED means a move or another start claimed or bound the runner first.
     """
 
     DEFERRED = "deferred"
@@ -126,6 +126,12 @@ def start_session_wake(
                     host_conn, host_registry, current.runner_id
                 )
                 if status not in ("dead", "unknown"):
+                    if expected_host_id is not None:
+                        refreshed = await asyncio.to_thread(
+                            conversation_store.get_conversation, conv.id
+                        )
+                        if refreshed is None or refreshed.host_id != expected_host_id:
+                            return SessionWakeOutcome.HOST_CHANGED
                     return SessionWakeOutcome.DEFERRED
             runner_client, _ = await ensure_runner_connected(
                 session_id=conv.id,
