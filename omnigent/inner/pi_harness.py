@@ -68,6 +68,7 @@ Env vars read at startup:
   Defaults to true.
 - ``HARNESS_PI_SYSTEM_PROMPT_MODE``: ``append`` (default) or ``replace`` Pi's
   base prompt with Omnigent's composed instructions.
+- ``HARNESS_PI_HISTORY_WINDOW_TURNS``: Maximum user turns per model call. Zero keeps all turns.
 - ``HARNESS_PI_AGENT_NAME``: Agent display name. Reserved for
   future use; currently unused by Pi.
 """
@@ -107,6 +108,7 @@ _ENV_OS_ENV = "HARNESS_PI_OS_ENV"
 _ENV_SKILLS_FILTER = "HARNESS_PI_SKILLS_FILTER"
 _ENV_CONTEXT_FILES = "HARNESS_PI_CONTEXT_FILES"
 _ENV_SYSTEM_PROMPT_MODE = "HARNESS_PI_SYSTEM_PROMPT_MODE"
+_ENV_HISTORY_WINDOW_TURNS = "HARNESS_PI_HISTORY_WINDOW_TURNS"
 _ENV_BUNDLE_DIR = "HARNESS_PI_BUNDLE_DIR"
 _ENV_AGENT_NAME = "HARNESS_PI_AGENT_NAME"
 _ENV_GATEWAY_BASE_URL = "HARNESS_PI_GATEWAY_BASE_URL"
@@ -205,6 +207,7 @@ def _build_pi_executor() -> Executor:
         skills_filter=_resolve_skills_filter(),
         context_files=_parse_truthy(_ENV_CONTEXT_FILES, default=True),
         system_prompt_mode=os.environ.get(_ENV_SYSTEM_PROMPT_MODE, "append"),
+        history_window_turns=int(os.environ.get(_ENV_HISTORY_WINDOW_TURNS, "0")),
     )
 
 

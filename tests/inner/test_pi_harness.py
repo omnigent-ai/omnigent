@@ -80,6 +80,13 @@ def test_executor_factory_reads_system_prompt_mode(
     assert executor.call_args.kwargs["system_prompt_mode"] == (mode or "append")
 
 
+def test_executor_factory_reads_history_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HARNESS_PI_HISTORY_WINDOW_TURNS", "3")
+    with patch("omnigent.inner.pi_harness.PiExecutor") as executor:
+        pi_harness._build_pi_executor()
+    assert executor.call_args.kwargs["history_window_turns"] == 3
+
+
 def test_executor_factory_reads_env_vars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
