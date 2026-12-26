@@ -968,18 +968,36 @@ _SELECT_SESSION_STATE_ROW = (
         SqlConversationMetadata.id == bindparam("conversation_id"),
     )
 )
+# Bounds for single-conversation label reads: rows per keyset page and keys per IN chunk.
+_LABEL_PAGE_SIZE = 500
+_LABEL_KEY_CHUNK_SIZE = 200
 _ORDINARY_LABEL_RANGES = (
     _CONVERSATION_LABELS.c.key < bindparam("receipt_prefix", RECEIPT_LABEL_PREFIX),
     _CONVERSATION_LABELS.c.key >= bindparam("receipt_prefix_end", RECEIPT_LABEL_PREFIX_END),
 )
-_SELECT_LABELS = select(_CONVERSATION_LABELS.c.key, _CONVERSATION_LABELS.c.value).where(
+_SELECT_LABELS_BASE = select(_CONVERSATION_LABELS.c.key, _CONVERSATION_LABELS.c.value).where(
     _CONVERSATION_LABELS.c.workspace_id == bindparam("workspace_id"),
     _CONVERSATION_LABELS.c.conversation_id == bindparam("conversation_id"),
 )
-_SELECT_LABELS_WITH_KEYS = _SELECT_LABELS.where(
+_SELECT_LABELS_BOUNDED_BASE = _SELECT_LABELS_BASE.with_hint(
+    _CONVERSATION_LABELS, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+)
+_SELECT_LABELS_WITH_KEYS = _SELECT_LABELS_BASE.where(
     _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
 )
-_SELECT_LABELS = _SELECT_LABELS.where(or_(*_ORDINARY_LABEL_RANGES))
+_SELECT_LABELS_WITH_KEYS_ORDERED = _SELECT_LABELS_BOUNDED_BASE.where(
+    _CONVERSATION_LABELS.c.key.in_(bindparam("keys", expanding=True))
+).order_by(_CONVERSATION_LABELS.c.key)
+_SELECT_LABELS = _SELECT_LABELS_BASE.where(or_(*_ORDINARY_LABEL_RANGES))
+_SELECT_LABEL_RANGE_FIRST_PAGES = tuple(
+    (
+        key_range,
+        _SELECT_LABELS_BOUNDED_BASE.where(key_range)
+        .order_by(_CONVERSATION_LABELS.c.key)
+        .limit(_LABEL_PAGE_SIZE),
+    )
+    for key_range in _ORDINARY_LABEL_RANGES
+)
 _SELECT_BULK_LABEL_ROWS = select(
     # Raw bytes, converted once per conversation instead of once per label row.
     type_coerce(_CONVERSATION_LABELS.c.conversation_id, LargeBinary),
@@ -1057,6 +1075,11 @@ def _fetch_labels(
     yet — a conversation that was created before its spec
     declared guardrails, or before any policy wrote a label.
 
+    When ``bounded_store_reads`` is enabled, reads execute as bounded
+    primary-key statements (one per key range/page or key chunk). Under
+    ``READ COMMITTED`` isolation, separate statements can observe concurrent
+    commits between ranges or pages rather than one dictionary-wide snapshot.
+
     :param session: The active SQLAlchemy session.
     :param conversation_id: Unique conversation identifier,
         e.g. ``"conv_abc123"``.
@@ -1070,15 +1093,54 @@ def _fetch_labels(
         "workspace_id": current_workspace_id(),
         "conversation_id": conversation_id,
     }
-    statement = _SELECT_LABELS
-    if keys is not None:
-        statement = _SELECT_LABELS_WITH_KEYS
-        params["keys"] = list(keys)
-    if for_update:
-        statement = statement.with_for_update()
+    if not bounded_store_reads_enabled():
+        statement = _SELECT_LABELS
+        if keys is not None:
+            statement = _SELECT_LABELS_WITH_KEYS
+            params["keys"] = list(keys)
+        if for_update:
+            statement = statement.with_for_update()
+        with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
+            rows = session.execute(statement, params).tuples().all()
+        return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
+
+    collected: list[tuple[str, str]] = []
     with query_name_scope("omnigent.conversation_store.select_conversation_labels"):
-        rows = session.execute(statement, params).tuples().all()
-    return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
+        if keys is not None:
+            # Sort keys so chunked FOR UPDATE reads lock rows in primary-key order.
+            unique_keys = sorted(set(keys))
+            statement = _SELECT_LABELS_WITH_KEYS_ORDERED
+            if for_update:
+                statement = statement.with_for_update()
+            for start in range(0, len(unique_keys), _LABEL_KEY_CHUNK_SIZE):
+                chunk = unique_keys[start : start + _LABEL_KEY_CHUNK_SIZE]
+                collected.extend(
+                    session.execute(statement, {**params, "keys": chunk}).tuples().all()
+                )
+        else:
+            # Walk each disjoint non-receipt range in primary-key order so no statement
+            # scans unbounded rows or touches receipt buckets.
+            dialect_name = session.get_bind().dialect.name
+            for key_range, first_stmt in _SELECT_LABEL_RANGE_FIRST_PAGES:
+                first = first_stmt.with_for_update() if for_update else first_stmt
+                page = session.execute(first, params).tuples().all()
+                collected.extend(page)
+                while len(page) == _LABEL_PAGE_SIZE:
+                    later = (
+                        _SELECT_LABELS_BOUNDED_BASE.where(
+                            key_range,
+                            keyset_after(
+                                dialect_name, (_CONVERSATION_LABELS.c.key,), (page[-1][0],)
+                            ),
+                        )
+                        .order_by(_CONVERSATION_LABELS.c.key)
+                        .limit(_LABEL_PAGE_SIZE)
+                    )
+                    if for_update:
+                        later = later.with_for_update()
+                    page = session.execute(later, params).tuples().all()
+                    collected.extend(page)
+    return {key: value for key, value in collected if not key.startswith(RECOVERY_LABEL_PREFIX)}
 
 
 def _oldest_archived(labels_session: Session, member_ids: list[str], count: int) -> list[str]:
