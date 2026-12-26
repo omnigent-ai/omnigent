@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import copy
 import hashlib
 import logging
 import re
@@ -1832,24 +1833,50 @@ class FactoryNotifications:
         event: TicketEvent,
         load_roles: _HopRoles | None = None,
     ) -> tuple[TicketEvent, int] | None:
-        # Standalone retries must not evict digest backoffs or delay a reserved review.
+        metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
+        if (
+            AGENT_MENTIONS_KEY in metadata
+            or metadata.get("immediate_route", {}).get("current")
+            or event.kind != "comment"
+            or not _agent_authored(event)
+            or event.notification_state != NOTIFICATION_PENDING
+            or self._clock() >= event.created_at + PENDING_MAX_AGE_SECONDS
+            or "@" not in str(event.payload.get("text") or "")
+        ):
+            return await self._primary_event(project, event, load_roles)
+        try:
+            enabled = await asyncio.to_thread(self._mentions_enabled)
+        except Exception:  # noqa: BLE001 - Optional gate errors must not block primary routing.
+            _logger.warning("Mention gate unavailable for event %s", event.id)
+            enabled = False
+        if not enabled:
+            return await self._primary_event(project, event, load_roles)
+
         retry_key = None
         retry = None
-        if (
-            self._mention_retry_at
-            and event.kind == "comment"
-            and _agent_authored(event)
-            and "@" in str(event.payload.get("text") or "")
-            and AGENT_MENTIONS_KEY not in event.payload.get(BATCH_PAYLOAD_KEY, {})
-            and not event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route")
-            and await asyncio.to_thread(self._mentions_enabled)
-        ):
+        if self._mention_retry_at and not metadata.get("immediate_route"):
             retry_key = self._singleton_retry_key(event)
             retry = self._mention_retry_at.get(retry_key)
             if retry and self._clock() < min(retry[1], event.created_at + PENDING_MAX_AGE_SECONDS):
                 return None
-        result = await self._primary_event(project, event, load_roles)
-        result = await self._agent_mentions(project, event, load_roles, result)
+
+        sessions: dict[tuple[str, str | None], Conversation | None] = {}
+        primary = self
+        if self._resolve_sessions is None and not metadata.get("immediate_route"):
+            # Share the worker's budgets and task registries, but never install an observer
+            # on the worker itself: a concurrent event must not see this event's sessions.
+            primary = copy.copy(self)
+
+            def remember(project: Project, role: ProjectIdentity | None) -> Conversation | None:
+                session = self._role_session(project, role)
+                if role is not None:
+                    sessions[role.id, role.active_session_id] = session
+                return session
+
+            primary._role_session = remember
+
+        result = await primary._primary_event(project, event, load_roles)
+        result = await self._agent_mentions(project, event, load_roles, result, sessions)
         if retry_key is not None and self._mention_retry_at.get(retry_key) == retry:
             self._mention_retry_at.pop(retry_key, None)
         return result
@@ -3110,20 +3137,13 @@ class FactoryNotifications:
         event: TicketEvent,
         load_roles: _HopRoles | None,
         result: tuple[TicketEvent, int] | None,
+        sessions: dict[tuple[str, str | None], Conversation | None],
     ) -> tuple[TicketEvent, int] | None:
-        metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
-        if (
-            AGENT_MENTIONS_KEY in metadata
-            or metadata.get("immediate_route", {}).get("current")
-            or event.kind != "comment"
-            or not _agent_authored(event)
-            or event.notification_state != NOTIFICATION_PENDING
-            or self._clock() >= event.created_at + PENDING_MAX_AGE_SECONDS
-            or "@" not in str(event.payload.get("text") or "")
-        ):
-            return result
         observed, state = result if result else (event, None)
-        if AGENT_MENTIONS_KEY in observed.payload.get(BATCH_PAYLOAD_KEY, {}):
+        if (
+            AGENT_MENTIONS_KEY in observed.payload.get(BATCH_PAYLOAD_KEY, {})
+            or self._clock() >= event.created_at + PENDING_MAX_AGE_SECONDS
+        ):
             return result
         try:
             prepared = await asyncio.to_thread(
@@ -3152,7 +3172,12 @@ class FactoryNotifications:
             candidates = []
         for role, text in candidates:
             try:
-                session = await asyncio.to_thread(self._role_session, project, role)
+                # A primary turn can outlive the session or its assignment.
+                key = (role.id, role.active_session_id)
+                if state == NOTIFICATION_SKIPPED and key in sessions:
+                    session = sessions[key]
+                else:
+                    session = await asyncio.to_thread(self._role_session, project, role)
             except (
                 _SessionLookupBudgetError,
                 SessionLookupUnavailableError,

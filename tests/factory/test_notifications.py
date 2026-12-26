@@ -2853,6 +2853,66 @@ async def test_worker_mentions_in_review(
         ]
 
 
+@pytest.mark.parametrize(
+    "primary_turn", [False, True], ids=["informational", "closed-during-review"]
+)
+@pytest.mark.asyncio
+async def test_secondary_reviewer_session_reads(board: _Board, primary_turn: bool) -> None:
+    """A co-reviewer's session can close while the primary transport is running."""
+    project = board.project()
+    author = board.session(project)
+    first = board.role(project, "Reviewer")
+    second = board.role(project, "Reliability Reviewer")
+    reviewer, specialist = first.active_session_id, second.active_session_id
+    assert reviewer and specialist
+    project = board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes=reviewer_settings([first.id, second.id])
+    )
+    assert project
+    ticket = board.ticket(project, author)
+    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+
+    async def deliver(session: Conversation, text: str, **options: Any) -> bool | None:
+        if session.id == reviewer:
+            await asyncio.to_thread(
+                board.conversations.set_labels, specialist, {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE}
+            )
+        return await board.sent(session, text, **options)
+
+    worker = FactoryNotifications(
+        board.factory,
+        deliver,
+        batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: True,
+    )
+    update = "pushed 4f9c2ab." if primary_turn else "the log is attached."
+    [change] = _written(
+        lambda: board.comment(project, ticket, f"@Reliability Reviewer {update}", by=author)
+    )
+    reads = {reviewer: 0, specialist: 0}
+
+    def count_reads(_conn, _cursor, sql, _params, context, _many):
+        if "FROM conversations " in sql:
+            for values in context.compiled_parameters or []:
+                for sid in reads:
+                    if values.get("conversation_id") in (sid, bytes.fromhex(sid)):
+                        reads[sid] += 1
+
+    engine = get_or_create_engine(board.db_uri)
+    sa.event.listen(engine, "before_cursor_execute", count_reads)
+    try:
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            result = await worker._event(project, change.events[0])
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", count_reads)
+    if not primary_turn:
+        _assert_mention_budget(board, statements, 11, 2)
+    assert result and result[1] == NOTIFICATION_QUEUED
+    assert board.sent.attempts == board.sent.to() == [reviewer if primary_turn else specialist]
+    assert reads[reviewer] == 1
+    assert reads[specialist] == (2 if primary_turn else 1)
+
+
 @contextmanager
 def _failed_specialist_read(
     board: _Board, session_id: str, *, fault: str = "driver"
@@ -3868,7 +3928,7 @@ async def test_reserved_review_waits_for_receipt_capacity(board: _Board) -> None
 
 @pytest.mark.asyncio
 async def test_agent_mentions_disabled_retry_keeps_replanned_state(board: _Board) -> None:
-    """An in-memory charge cannot override the legacy decision after a lost settlement."""
+    """A prior relay charge must not override SKIPPED when a retry finds the ticket closed."""
     project, ticket, author, reviewer = _legacy_review(board)
     worker = FactoryNotifications(board.factory, board.sent)
     [change] = _written(lambda: board.comment(project, ticket, "Pushed abc1234.", by=author))

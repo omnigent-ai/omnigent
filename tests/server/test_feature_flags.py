@@ -482,6 +482,7 @@ def test_sibling_sessions_explicit_enable_preserves_default_features() -> None:
 @pytest.mark.parametrize(
     ("feature", "override", "enabled", "intent"),
     [
+        (Feature.FACTORY_AGENT_ROLE_MENTIONS, "", False, FeatureIntent.AUTOMATIC),
         (Feature.FACTORY_AGENT_ROLE_MENTIONS, "factory", True, FeatureIntent.AUTOMATIC),
         (
             Feature.FACTORY_AGENT_ROLE_MENTIONS,
