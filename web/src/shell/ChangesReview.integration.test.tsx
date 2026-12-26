@@ -52,7 +52,10 @@ vi.mock("./fileCommands/target", () => ({
   resolveFileCommandTarget: (path: string) => ({ path }),
 }));
 vi.mock("./fileCommands/reviewFileActions", () => ({ reviewFileActions: () => [] }));
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: () => true }));
+vi.mock("@/hooks/usePermissions", () => ({
+  useCanComment: () => true,
+  useCanEdit: () => true,
+}));
 
 const HEAD: EffectiveComparison = { base: "head", note: null, override: false, retry: false };
 const STATUS_ROWS =
