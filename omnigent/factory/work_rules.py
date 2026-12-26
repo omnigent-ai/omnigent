@@ -289,7 +289,10 @@ def _approval_change_parts(
     elif include_additions and any(condition not in previous for condition in conditions):
         parts.append("adds a condition")
     if _approver_choices(old) != _approver_choices(new):
-        parts.append("changes who approves")
+        choices = [*new.approvers.roles, *new.approvers.members] if new.approvers else []
+        parts.append(
+            "changes who approves to " + (", ".join(choices) if choices else "the owner only")
+        )
     if old.ask_at != new.ask_at:
         parts.append("changes when it's asked")
     return parts
@@ -483,6 +486,16 @@ def _approvals_too_large(rules: list[ApprovalRule] | list[_LegacyApprovalRule]) 
     return _exceeds_storage_limit(regular)
 
 
+def _check_work_rules_size(rules: WorkRules | RoleWorkRules) -> None:
+    registry = rules.model_dump(exclude={"approvals"})
+    if _exceeds_storage_limit(registry) or _approvals_too_large(rules.approvals):
+        raise OmnigentError(
+            f"Invalid work_rules: shorten the registry or approval list to fit "
+            f"{WORK_RULES_MAX_STORED} stored characters; non-ASCII text takes more room",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
     """Validate a complete document, naming the field to repair on failure."""
     if draft:
@@ -503,13 +516,7 @@ def validate_work_rules(document: object, *, draft: bool = False) -> WorkRules:
         rule.approvers and not rule.approvers.revision for rule in rules.approvals
     ):
         raise OmnigentError("Missing approver revision", code=ErrorCode.INVALID_INPUT)
-    registry = rules.model_dump(exclude={"approvals"})
-    if _exceeds_storage_limit(registry) or _approvals_too_large(rules.approvals):
-        raise OmnigentError(
-            f"Invalid work_rules: shorten the registry or approval list to fit "
-            f"{WORK_RULES_MAX_STORED} stored characters; non-ASCII text takes more room",
-            code=ErrorCode.INVALID_INPUT,
-        )
+    _check_work_rules_size(rules)
     return rules
 
 
@@ -870,6 +877,7 @@ def _role_change(settings: dict[str, Any], edit: RoleWorkRulesEdit) -> dict[str,
         for rule in edit.rules.approvals
     ):
         raise OmnigentError("Leave id empty for a new approval", code=ErrorCode.INVALID_INPUT)
+    _check_work_rules_size(edit.rules)
     document = {**edit.rules.model_dump(mode="json"), "kinds": kinds}
     saved = check_work_rules_change(settings, document, owner=True, added_kinds=added)
     reasons = [

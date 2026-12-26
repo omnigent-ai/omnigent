@@ -123,14 +123,12 @@ async def test_loosening_proposes_without_applying_and_owner_can_accept(
         if narrow
         else "Removes the approval “Risk approval”."
     ]
-    assert (await client.get(path, params={"limit": 1})).json()["items"][0]["id"] == proposal_id
     doc = runtime.beta.get_doc(project, "work_rules_proposal", proposal_id)
     assert doc.payload["base_revision"] == before and doc.payload["source_session_id"] == session
     response = await client.post(f"{path}/{proposal_id}/accept")
     assert response.status_code == 200, response.text
     assert await _revision(app, project) != before
     assert (await client.get(f"{path}/{proposal_id}")).json()["state"] == "accepted"
-    assert (await client.get(path)).json()["items"] == []
 
 
 @pytest.mark.asyncio
@@ -172,6 +170,8 @@ async def test_stale_proposal_stays_pending_and_can_be_dismissed(make: Any) -> N
     assert response.status_code == 409 and "Ask the Lead to propose it again" in response.text
     assert await _revision(app, project) == before
     assert runtime.beta.get_doc(project, "work_rules_proposal", proposal_id) is not None
+    restored = (await client.get(path)).json()
+    assert restored["state"] == "pending" and restored["stale"] is True
     assert (await client.post(path + "/dismiss")).status_code == 200
     assert (await client.get(path)).json()["state"] == "dismissed"
 
@@ -226,44 +226,61 @@ async def test_manager_can_dismiss_but_cannot_accept_or_act_as_an_agent(
     assert (await client.post(path + "/dismiss", headers=manager)).status_code == 200
 
 
+@pytest.mark.parametrize("same_moment", [False, True])
+@pytest.mark.parametrize("newer_first", [False, True])
 @pytest.mark.asyncio
-async def test_new_proposal_replaces_only_its_sessions_waiting_proposals(make: Any) -> None:
+async def test_new_proposal_replaces_only_its_sessions_waiting_proposals(
+    make: Any, monkeypatch: pytest.MonkeyPatch, same_moment: bool, newer_first: bool
+) -> None:
+    from omnigent.factory.beta import work_rules_tools
+    from omnigent.factory.beta.proposal_order import proposal_order
+
     app, client, project, session = await make("factory", opted_in=True)
     runtime = app.state.factory
     await asyncio.to_thread(_lead, app, project, session)
-    rules = {
-        "format": 3,
-        "kinds": [],
-        "approvals": [{"id": "risk-ok", "name": "Risk approval", "when": [{}]}],
-    }
-    await asyncio.to_thread(
-        runtime.settings.update,
-        project,
-        actor_user_id=None,
-        changes={"work_rules": rules},
-        expected_config=f'"{await _revision(app, project)}"',
-    )
+    cleanup = work_rules_tools._replace_proposals
+    monkeypatch.setattr(work_rules_tools, "_replace_proposals", lambda *_args: None)
+    if same_moment:
+        monkeypatch.setattr(work_rules_tools.time, "time_ns", lambda: 1_800_000_000_000_000_000)
     revision = await _revision(app, project)
-    args = {"base_revision": revision, "work_rules": {**rules, "approvals": []}}
-    error, output = await _tool(client, session, "work_rules_set", args)
-    assert not error, output
-    first = runtime.beta.list_docs(project, "work_rules_proposal").items[0]
+    args = {
+        "base_revision": revision,
+        "work_rules": {
+            "format": 3,
+            "kinds": [],
+            "approvals": [{"id": "owner-ok", "name": "Owner approval", "when": [{}]}],
+        },
+    }
+    for _ in range(2):
+        error, output = await _tool(client, session, "work_rules_set", args)
+        assert not error, output
+    both = runtime.beta.list_docs(project, "work_rules_proposal").items
+    newer, older = sorted(both, key=proposal_order, reverse=True)
     other_id = "b" * 32
     assert runtime.beta.put_doc(
         project,
         "work_rules_proposal",
         other_id,
-        {**first.payload, "source_session_id": "another-session"},
+        {**older.payload, "source_session_id": "another-session"},
     )
-    error, output = await _tool(client, session, "work_rules_set", args)
-    assert not error, output
+    snapshot = work_rules_tools._readable_proposals(runtime, project)
+    monkeypatch.setattr(work_rules_tools, "_readable_proposals", lambda *_args: list(snapshot))
+    recorded = []
+    real_outcome = work_rules_tools._outcome
+    monkeypatch.setattr(
+        work_rules_tools,
+        "_outcome",
+        lambda *args: (recorded.append(args[2]), real_outcome(*args))[1],
+    )
+    for doc in (newer, older) if newer_first else (older, newer):
+        cleanup(runtime, project, doc)
     waiting = runtime.beta.list_docs(project, "work_rules_proposal").items
-    same_session = [doc for doc in waiting if doc.payload["source_session_id"] == session]
-    assert len(same_session) == 1 and same_session[0].key != first.key
+    assert {doc.key for doc in waiting} == {newer.key, other_id}
+    assert recorded == [older.key]
     path = f"/v1/projects/{project}/factory/work-rules-proposals"
-    assert (await client.get(f"{path}/{first.key}")).json()["state"] == "replaced"
+    assert (await client.get(f"{path}/{older.key}")).json()["state"] == "replaced"
+    assert (await client.get(f"{path}/{newer.key}")).json()["state"] == "pending"
     assert (await client.get(f"{path}/{other_id}")).json()["state"] == "pending"
-    assert (await client.post(f"{path}/{first.key}/accept")).status_code == 404
     assert await _revision(app, project) == revision
 
 
@@ -294,7 +311,6 @@ async def test_malformed_proposals_are_skipped(make: Any) -> None:
         )
         assert (await client.get(f"{path}/{proposal_id}")).status_code == 404
         assert (await client.post(f"{path}/{proposal_id}/accept")).status_code == 404
-    assert (await client.get(path)).json()["items"] == []
 
 
 @pytest.mark.asyncio
@@ -320,6 +336,7 @@ async def test_accept_preserves_other_conflict_messages(
     )
 
     def refuse(*args: Any, **kwargs: Any) -> None:
+        assert runtime.beta.get_doc(project, "work_rules_proposal", proposal_id) is None
         raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
 
     monkeypatch.setattr(runtime.settings, "update", refuse)
@@ -368,9 +385,7 @@ async def test_new_signoff_authority_waits_for_owner_acceptance(make: Any) -> No
 
 
 @pytest.mark.asyncio
-async def test_viewer_can_read_sanitized_proposal_but_cannot_list_proposers(
-    make: Any, db_uri: str
-) -> None:
+async def test_viewer_can_read_sanitized_proposal(make: Any, db_uri: str) -> None:
     from omnigent.server.auth import LEVEL_READ
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
@@ -396,9 +411,179 @@ async def test_viewer_can_read_sanitized_proposal_but_cannot_list_proposers(
     )
     path = f"/v1/projects/{project}/factory/work-rules-proposals"
     viewer = {"X-Forwarded-Email": BOB}
-    assert (await client.get(path, headers=viewer)).status_code == 403
     response = await client.get(f"{path}/{proposal_id}", headers=viewer)
     assert response.status_code == 200, response.text
     assert response.json()["changes"] == []
     assert "proposed_by_user_id" not in response.json()
     assert "source_session_id" not in response.json()
+
+
+async def _pending_proposal(make: Any) -> tuple[Any, Any, str, str, Any]:
+    app, client, project, session = await make("factory", opted_in=True)
+    runtime = app.state.factory
+    await asyncio.to_thread(_lead, app, project, session)
+    args = {
+        "base_revision": await _revision(app, project),
+        "work_rules": {
+            "format": 3,
+            "kinds": [],
+            "approvals": [{"id": "owner-ok", "name": "Owner approval", "when": [{}]}],
+        },
+    }
+    error, output = await _tool(client, session, "work_rules_set", args)
+    assert not error, output
+    doc = runtime.beta.list_docs(project, "work_rules_proposal").items[0]
+    return app, client, project, session, doc
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resolution", ["dismiss", "replace"])
+async def test_accept_loses_to_resolution_before_its_claim(
+    make: Any, monkeypatch: pytest.MonkeyPatch, resolution: str
+) -> None:
+    app, client, project, session, doc = await _pending_proposal(make)
+    runtime = app.state.factory
+    before = await _revision(app, project)
+    path = f"/v1/projects/{project}/factory/work-rules-proposals/{doc.key}"
+    real_delete = runtime.beta.delete_doc
+    loop = asyncio.get_running_loop()
+    intercepted = False
+
+    async def resolve_first() -> None:
+        if resolution == "dismiss":
+            response = await client.post(path + "/dismiss")
+            assert response.status_code == 200, response.text
+        else:
+            args = {
+                "base_revision": before,
+                "work_rules": {
+                    "format": 3,
+                    "kinds": [],
+                    "approvals": [{"id": "owner-ok", "name": "Owner check", "when": [{}]}],
+                },
+            }
+            error, output = await _tool(client, session, "work_rules_set", args)
+            assert not error, output
+
+    def delete(project_id: str, kind: str, key: str) -> bool:
+        nonlocal intercepted
+        if kind == "work_rules_proposal" and key == doc.key and not intercepted:
+            intercepted = True
+            asyncio.run_coroutine_threadsafe(resolve_first(), loop).result(timeout=10)
+        return real_delete(project_id, kind, key)
+
+    monkeypatch.setattr(runtime.beta, "delete_doc", delete)
+    response = await client.post(path + "/accept")
+    assert response.status_code == 404, response.text
+    assert await _revision(app, project) == before
+    assert (await client.get(path)).json()["state"] == (
+        "dismissed" if resolution == "dismiss" else "replaced"
+    )
+    if resolution == "replace":
+        newer = runtime.beta.list_docs(project, "work_rules_proposal").items
+        assert len(newer) == 1 and newer[0].key != doc.key
+        assert (
+            await client.get(f"/v1/projects/{project}/factory/work-rules-proposals/{newer[0].key}")
+        ).json()["state"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_accept_refuses_a_replaced_proposal_still_stored(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.factory.beta import work_rules_tools
+    from omnigent.factory.beta.proposal_order import proposal_order
+
+    monkeypatch.setattr(work_rules_tools, "_replace_proposals", lambda *_args: None)
+    app, client, project, session, first = await _pending_proposal(make)
+    runtime = app.state.factory
+    before = await _revision(app, project)
+    error, output = await _tool(
+        client,
+        session,
+        "work_rules_set",
+        {
+            "base_revision": before,
+            "work_rules": {
+                "format": 3,
+                "kinds": [],
+                "approvals": [{"id": "owner-ok", "name": "Owner check", "when": [{}]}],
+            },
+        },
+    )
+    assert not error, output
+    newer, older = sorted(
+        runtime.beta.list_docs(project, "work_rules_proposal").items,
+        key=proposal_order,
+        reverse=True,
+    )
+    assert first.key == older.key
+    path = f"/v1/projects/{project}/factory/work-rules-proposals"
+    response = await client.post(f"{path}/{older.key}/accept")
+    assert (
+        response.status_code == 409
+        and "A newer proposal from the same session replaced this one" in response.text
+    )
+    assert (await client.get(f"{path}/{older.key}")).json()["state"] == "replaced"
+    assert (await client.get(f"{path}/{newer.key}")).json()["state"] == "pending"
+    assert await _revision(app, project) == before
+
+
+@pytest.mark.asyncio
+async def test_oversized_loosening_does_not_save_a_proposal(make: Any) -> None:
+    app, client, project, session = await make("factory", opted_in=True)
+    runtime = app.state.factory
+    await asyncio.to_thread(_lead, app, project, session)
+    before = await _revision(app, project)
+    rules = {
+        "format": 3,
+        "kinds": [
+            {"name": f"Kind {index}", "start": {"instructions": "x" * 512}} for index in range(32)
+        ],
+        "approvals": [{"id": "owner-ok", "name": "Owner approval", "when": [{}]}],
+    }
+    error, output = await _tool(
+        client, session, "work_rules_set", {"base_revision": before, "work_rules": rules}
+    )
+    assert error and "shorten the registry or approval list" in output
+    assert runtime.beta.list_docs(project, "work_rules_proposal").items == []
+    assert await _revision(app, project) == before
+
+
+@pytest.mark.asyncio
+async def test_real_requesters_need_manager_access_to_apply_a_tightening(
+    make: Any, db_uri: str
+) -> None:
+    from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from tests.server.helpers import create_test_session
+    from tests.server.test_factory_access import _shares
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    runtime = app.state.factory
+    session = (await create_test_session(client))["id"]
+
+    def bind() -> None:
+        runtime.conversation_store.set_conversation_project(session, project)
+        runtime.conversation_store.set_runner_id(session, token_bound_runner_id(TOKEN))
+        runtime.conversation_store.set_labels(session, {_TURN_ACTOR_LABEL: BOB})
+        _lead(app, project, session)
+
+    await asyncio.to_thread(bind)
+    before = await _revision(app, project)
+    args = {
+        "base_revision": before,
+        "work_rules": {
+            "format": 3,
+            "kinds": [],
+            "approvals": [{"name": "Extra approval", "when": [{}]}],
+        },
+    }
+    await asyncio.to_thread(_shares, db_uri, project, LEVEL_EDIT)
+    error, output = await _tool(client, session, "work_rules_set", args)
+    assert error, output
+    assert await _revision(app, project) == before
+    await asyncio.to_thread(_shares, db_uri, project, LEVEL_MANAGE)
+    error, output = await _tool(client, session, "work_rules_set", args)
+    assert not error and json.loads(output)["applied"], output
+    assert await _revision(app, project) != before

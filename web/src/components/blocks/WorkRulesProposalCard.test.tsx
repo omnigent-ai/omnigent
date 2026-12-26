@@ -1,3 +1,4 @@
+// Guards work rules proposal permissions, summaries and resolution states in chat.
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -29,7 +30,7 @@ function show({
   conflict = false,
   missingAfterMutation = false,
   changes = ["Renames the kind “Task” to “Chore”.", "Edits “Chore”'s start instructions."] as
-    string[] | undefined,
+    string[] | null,
 } = {}) {
   project.owner = owner;
   project.level = level;
@@ -65,7 +66,7 @@ function show({
       stale: stale || (conflict && attempted),
       base_revision: "b".repeat(64),
       reasons: ["Removes the approval “Risk approval”."],
-      changes,
+      ...(changes === null ? {} : { changes }),
       rules: { format: 3, kinds: [{ name: "Task" }], approvals: [{ name: "Technical review" }] },
     });
   });
@@ -166,7 +167,7 @@ it("shows why acceptance is needed and the proposed changes", async () => {
 });
 
 it("loads proposals from before change summaries were stored", async () => {
-  show({ changes: [] });
+  show({ changes: null });
   await screen.findByText("Needs your acceptance because");
   expect(screen.queryByText("What it changes")).toBeNull();
   expect(screen.getByRole("button", { name: "Accept" })).toBeTruthy();

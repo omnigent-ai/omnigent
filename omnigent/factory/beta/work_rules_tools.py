@@ -7,13 +7,15 @@ import time
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.proposal_order import proposal_order, replaced_among
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
@@ -63,10 +65,7 @@ def _proposal_payload(doc: Doc | None) -> _ProposalPayload | None:
         return None
 
 
-def current(runtime: "FactoryRuntime", project_id: str) -> dict[str, Any]:
-    project = runtime.project(project_id)
-    if project is None:
-        raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+def current(project: Project) -> dict[str, Any]:
     settings = factory_settings(project.config)
     rules = project_work_rules(settings)
     return {
@@ -88,14 +87,16 @@ def record(runtime: "FactoryRuntime", project_id: str, action: str, **detail: An
 
 
 def get_tool(call: "BetaToolCall") -> str:
-    return json.dumps(current(call.runtime, call.project.id))
+    return json.dumps(current(call.project))
 
 
 def set_tool(call: "BetaToolCall") -> str:
     runtime, project = call.runtime, call.project
     if runtime.session_identity(call.conversation.id, project.id) != LEAD_IDENTITY_UUID:
         raise BetaStoreError("Only the project's current Lead can change work rules")
-    runtime.require_coordination(call.conversation.id, "Changing work rules")
+    runtime.require_coordination(
+        call.conversation.id, "Changing work rules", conversation=call.conversation
+    )
     if call.level is None or call.level < LEVEL_MANAGE:
         raise OmnigentError(
             "Manager access required to change work rules", code=ErrorCode.FORBIDDEN
@@ -131,6 +132,7 @@ def set_tool(call: "BetaToolCall") -> str:
         )
     except WorkRulesNeedOwner as exc:
         proposal_id = uuid4().hex
+        proposed_ns = time.time_ns()
         payload = {
             "v": 1,
             "rules": body.work_rules.model_dump(mode="json"),
@@ -139,12 +141,21 @@ def set_tool(call: "BetaToolCall") -> str:
             "changes": exc.changes,
             "source_session_id": call.conversation.id,
             "proposed_by_user_id": asker,
-            "proposed_at": int(time.time()),
+            "proposed_at": proposed_ns // 1_000_000_000,
+            "proposed_ns": proposed_ns,
         }
         if not runtime.beta.put_doc(project.id, "work_rules_proposal", proposal_id, payload):
             raise BetaStoreError("Factory is off for this project") from exc
         record(runtime, project.id, "proposed", **detail, proposal_id=proposal_id)
-        _replace_proposals(runtime, project.id, proposal_id, call.conversation.id)
+        doc = Doc(
+            project_id=project.id,
+            kind="work_rules_proposal",
+            key=proposal_id,
+            payload=payload,
+            updated_at=payload["proposed_at"],
+            expires_day=None,
+        )
+        _replace_proposals(runtime, project.id, doc)
         tag = "work_rules_proposal"
         safe = defuse_tags(json.dumps(payload, ensure_ascii=False), (*WRAPPER_TAGS, tag))
         return (
@@ -168,8 +179,9 @@ def set_tool(call: "BetaToolCall") -> str:
 
 
 def proposal_state(
-    runtime: "FactoryRuntime", project_id: str, proposal_id: str
+    runtime: "FactoryRuntime", project: Project, proposal_id: str
 ) -> dict[str, Any] | None:
+    project_id = project.id
     pending = runtime.beta.get_doc(project_id, "work_rules_proposal", proposal_id)
     payload = _proposal_payload(pending)
     if payload is not None:
@@ -180,7 +192,7 @@ def proposal_state(
             "reasons": payload.reasons,
             "changes": payload.changes,
             "base_revision": payload.base_revision,
-            "stale": payload.base_revision != current(runtime, project_id)["revision"],
+            "stale": payload.base_revision != current(project)["revision"],
         }
     outcome = runtime.beta.get_doc(project_id, "work_rules_outcome", proposal_id)
     if (
@@ -201,28 +213,43 @@ def _outcome(runtime: "FactoryRuntime", project_id: str, proposal_id: str, state
         _log.warning("Could not record a work rules proposal outcome", exc_info=True)
 
 
-def _replace_proposals(
-    runtime: "FactoryRuntime", project_id: str, proposal_id: str, session_id: str
+def _readable_proposals(runtime: "FactoryRuntime", project_id: str) -> list[Doc]:
+    # The cap is below a page, so this reads every waiting proposal.
+    page = runtime.beta.list_docs(project_id, "work_rules_proposal", limit=PAGE_MAX)
+    return [doc for doc in page.items if _proposal_payload(doc) is not None]
+
+
+def _resolve_replaced(
+    runtime: "FactoryRuntime", project_id: str, doc: Doc, replacement_id: str
 ) -> None:
-    """Resolve this session's earlier proposals after its new one has been saved."""
+    if runtime.beta.delete_doc(project_id, "work_rules_proposal", doc.key):
+        _outcome(runtime, project_id, doc.key, "replaced")
+        record(
+            runtime,
+            project_id,
+            "replaced",
+            proposal_id=doc.key,
+            replacement_id=replacement_id,
+            session_id=doc.payload.get("source_session_id"),
+        )
+
+
+def _replace_proposals(runtime: "FactoryRuntime", project_id: str, new_doc: Doc) -> None:
+    """Resolve only proposals older than the newest from this session."""
     try:
-        page = runtime.beta.list_docs(project_id, "work_rules_proposal", limit=PAGE_MAX)
-        for doc in page.items:
-            if (
-                doc.key != proposal_id
-                and doc.payload.get("source_session_id") == session_id
-                and _proposal_payload(doc) is not None
-                and runtime.beta.delete_doc(project_id, "work_rules_proposal", doc.key)
-            ):
-                _outcome(runtime, project_id, doc.key, "replaced")
-                record(
-                    runtime,
-                    project_id,
-                    "replaced",
-                    proposal_id=doc.key,
-                    replacement_id=proposal_id,
-                    session_id=session_id,
-                )
+        docs = _readable_proposals(runtime, project_id)
+        if all(doc.key != new_doc.key for doc in docs):
+            docs.append(new_doc)
+        replaced = replaced_among(docs)
+        same_session = [
+            doc
+            for doc in docs
+            if doc.payload.get("source_session_id") == new_doc.payload.get("source_session_id")
+        ]
+        newest = max(same_session, key=proposal_order)
+        for doc in same_session:
+            if doc.key in replaced:
+                _resolve_replaced(runtime, project_id, doc, newest.key)
     except _BEST_EFFORT_ERRORS:
         _log.warning("Could not resolve replaced work rules proposals", exc_info=True)
 
@@ -230,35 +257,12 @@ def _replace_proposals(
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
     path = "/v1/projects/{project_id}/factory/work-rules-proposals"
 
-    @router.get(path)
-    async def list_proposals(
-        request: Request,
-        caller: Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE))],
-        after: str | None = None,
-        limit: int = Query(default=50, ge=1, le=PAGE_MAX),
-    ) -> dict[str, Any]:
-        page = await asyncio.to_thread(
-            request.app.state.factory.beta.list_docs,
-            caller.project.id,
-            "work_rules_proposal",
-            after=after,
-            limit=limit,
-        )
-        return {
-            "items": [
-                {"id": doc.key, **doc.payload}
-                for doc in page.items
-                if _proposal_payload(doc) is not None
-            ],
-            "next_cursor": page.next_cursor,
-        }
-
     @router.get(path + "/{proposal_id}")
     async def get_state(
         request: Request, proposal_id: str, caller: Annotated[BetaCaller, Depends(gate.project())]
     ) -> dict[str, Any]:
         state = await asyncio.to_thread(
-            proposal_state, request.app.state.factory, caller.project.id, proposal_id
+            proposal_state, request.app.state.factory, caller.project, proposal_id
         )
         if state is None:
             raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
@@ -276,36 +280,59 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             runtime, project_id = request.app.state.factory, caller.project.id
             doc = runtime.beta.get_doc(project_id, "work_rules_proposal", proposal_id)
             payload = _proposal_payload(doc)
-            if payload is None:
+            if doc is None or payload is None:
+                raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
+            docs = _readable_proposals(runtime, project_id)
+            if all(item.key != doc.key for item in docs):
+                docs.append(doc)
+            if doc.key in replaced_among(docs):
+                newest = max(
+                    (
+                        item
+                        for item in docs
+                        if item.payload.get("source_session_id")
+                        == doc.payload.get("source_session_id")
+                    ),
+                    key=proposal_order,
+                )
+                _resolve_replaced(runtime, project_id, doc, newest.key)
+                raise OmnigentError(
+                    "A newer proposal from the same session replaced this one",
+                    code=ErrorCode.CONFLICT,
+                )
+            # Claiming serializes acceptance against dismissal and replacement.
+            if not runtime.beta.delete_doc(project_id, "work_rules_proposal", proposal_id):
                 raise OmnigentError("Proposal not found", code=ErrorCode.NOT_FOUND)
             try:
                 saved = runtime.settings.update(
                     project_id,
                     actor_user_id=caller.user_id,
                     actor_level=caller.level,
-                    changes={
-                        "work_rules": RoleWorkRulesEdit(
-                            payload.rules,
-                            allow_loosening=True,
-                        )
-                    },
+                    changes={"work_rules": RoleWorkRulesEdit(payload.rules, allow_loosening=True)},
                     expected_config=f'"{payload.base_revision}"',
                 )
-            except OmnigentError as exc:
-                if (
-                    exc.code == ErrorCode.CONFLICT
-                    and current(runtime, project_id)["revision"] != payload.base_revision
-                ):
-                    raise OmnigentError(
-                        "The work rules changed after this was proposed. "
-                        "Ask the Lead to propose it again.",
-                        code=ErrorCode.CONFLICT,
-                    ) from exc
+                if saved is None:
+                    raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            except Exception as exc:
+                try:
+                    runtime.beta.put_doc(
+                        project_id, "work_rules_proposal", proposal_id, doc.payload
+                    )
+                except _BEST_EFFORT_ERRORS:
+                    _log.warning(
+                        "Could not restore a work rules proposal after a failed accept",
+                        exc_info=True,
+                    )
+                if isinstance(exc, OmnigentError) and exc.code == ErrorCode.CONFLICT:
+                    fresh = runtime.project(project_id)
+                    if fresh is not None and current(fresh)["revision"] != payload.base_revision:
+                        raise OmnigentError(
+                            "The work rules changed after this was proposed. "
+                            "Ask the Lead to propose it again.",
+                            code=ErrorCode.CONFLICT,
+                        ) from exc
                 raise
-            if saved is None:
-                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-            if runtime.beta.delete_doc(project_id, "work_rules_proposal", proposal_id):
-                _outcome(runtime, project_id, proposal_id, "accepted")
+            _outcome(runtime, project_id, proposal_id, "accepted")
             record(
                 runtime,
                 project_id,

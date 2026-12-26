@@ -209,6 +209,9 @@ The Lead builds a Home page unique to the project's mandate, not another Board v
 Preconditions: A Factory-enabled server, beta availability and a project shared
 with a Viewer and Manager.
 
+Ask the Lead to change kinds or approvals; a loosening shows its proposal card in
+the Lead's chat for the owner to accept.
+
 Open `?tab=rules` as each caller. Check their readable sections and permitted Edit
 links. Load another roles page, open Edit mandate as Manager, save in its dedicated
 Mandate dialog without losing a ticket's unsent comment. Check browser Back between

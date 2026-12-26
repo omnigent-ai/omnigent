@@ -206,6 +206,7 @@ def test_role_edit_kind_lifecycle_and_start_instructions() -> None:
     assert kind["id"].startswith("kind-")
     assert kind["start"]["instructions"] == "Read the plan."
     original_id = kind["id"]
+    kind = deepcopy(kind)
     kind.update(name="Chore", start={"instructions": "Check the result."})
     document["kinds"] = [kind]
     store_work_rules(settings, RoleWorkRulesEdit(RoleWorkRules.model_validate(document)))
@@ -290,7 +291,7 @@ def test_approval_loosenings_preserve_conditions_and_approvers() -> None:
             {"when": [old.when[0].model_copy(update={"requester": "owner"})]},
             "removes or edits a condition",
         ),
-        ({"approvers": None}, "changes who approves"),
+        ({"approvers": None}, "changes who approves to the owner only"),
     ):
         assert approval_loosenings([old], [old.model_copy(update=update)]) == [
             f"Changes the approval “Risk approval”: {reason}."
@@ -308,7 +309,8 @@ def test_approval_loosenings_preserve_conditions_and_approvers() -> None:
     )
     assert approval_loosenings([old], [changed]) == [
         "Changes the approval “Risk approval”: renames it to “Risk check”; "
-        "removes or edits a condition; changes who approves; changes when it's asked."
+        "removes or edits a condition; changes who approves to the owner only; "
+        "changes when it's asked."
     ]
 
 
@@ -535,7 +537,7 @@ def test_work_rules_changes_describes_each_kind_of_change_once() -> None:
         "Adds the kind “Idea”.",
         "Removes the kind “Old”.",
         "Changes the approval “Risk approval”: renames it to “Risk check”; "
-        "removes or edits a condition; changes who approves; changes when it's asked.",
+        "removes or edits a condition; changes who approves to editor; changes when it's asked.",
         "Adds the approval “Extra approval”.",
         "Removes the approval “Product approval”.",
     ]
@@ -564,3 +566,60 @@ def test_work_rules_changes_bounds_long_summaries() -> None:
     changes = work_rules_changes(before, after)
     assert len(changes) == 40
     assert changes[-1] == "25 more changes."
+
+
+@pytest.mark.parametrize(("count", "length", "padding"), [(32, 512, False), (28, 300, True)])
+def test_oversized_role_loosening_is_invalid_before_owner_proposal(
+    count: int, length: int, padding: bool
+) -> None:
+    from omnigent.errors import ErrorCode
+    from omnigent.factory.work_rules import RoleWorkRules, RoleWorkRulesEdit, store_work_rules
+
+    rules = RoleWorkRules.model_validate(
+        {
+            "format": 3,
+            "kinds": [
+                {
+                    "name": f"Kind {index}".ljust(80) if padding else f"Kind {index}",
+                    "start": {"instructions": "x" * length},
+                }
+                for index in range(count)
+            ],
+            "approvals": [{"id": "owner-ok", "name": "Owner approval", "when": [{}]}],
+        }
+    )
+    if padding:
+        canonical = rules.model_dump(mode="json")
+        canonical["kinds"] = [
+            {**kind, "id": f"kind-{index:032x}", "name": kind["name"].strip()}
+            for index, kind in enumerate(canonical["kinds"])
+        ]
+        validate_work_rules(canonical, draft=True)
+    settings = {}
+    with pytest.raises(OmnigentError, match="shorten the registry or approval list") as caught:
+        store_work_rules(settings, RoleWorkRulesEdit(rules))
+    assert caught.value.code == ErrorCode.INVALID_INPUT
+    assert settings == {}
+
+
+def test_approver_change_summary_names_roles_then_members_in_order() -> None:
+    from omnigent.factory.work_rules import RoleWorkRules, work_rules_changes
+
+    before = WorkRules.model_validate(
+        {
+            "format": 3,
+            "kinds": [],
+            "approvals": [{"id": "risk-ok", "name": "Risk approval", "when": [{}]}],
+        }
+    )
+    after = RoleWorkRules.model_validate(before.document())
+    rule = after.approvals[0].model_dump()
+    rule["approvers"] = {
+        "roles": ["owner", "editor"],
+        "members": ["reviewer@example.com", "manager@example.com"],
+    }
+    after = RoleWorkRules.model_validate({**after.model_dump(), "approvals": [rule]})
+    assert work_rules_changes(before, after) == [
+        "Changes the approval “Risk approval”: changes who approves to owner, editor, "
+        "reviewer@example.com, manager@example.com."
+    ]

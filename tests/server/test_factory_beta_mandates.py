@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy.exc import StatementError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
+from omnigent.factory.beta.proposal_order import proposal_order
 from omnigent.factory.beta.store import (
     BetaCapError,
     BetaRateLimitError,
@@ -700,7 +701,7 @@ async def test_two_proposals_made_at_once_leave_exactly_one_current(
         monkeypatch.setattr(mandates.time, "time_ns", lambda: 1_800_000_000_000_000_000)
     first = mandates.propose(runtime, project, "Ship weekly.", session_id=session_id)
     second = mandates.propose(runtime, project, "Ship daily.", session_id=session_id)
-    later, earlier = sorted((first, second), key=mandates._order, reverse=True)
+    later, earlier = sorted((first, second), key=proposal_order, reverse=True)
     both = real_readable(runtime, project)
     monkeypatch.setattr(mandates, "_readable_proposals", lambda _runtime, _project_id: both)
     recorded: list[str] = []
