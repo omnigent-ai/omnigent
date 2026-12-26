@@ -12,7 +12,7 @@ the UI as-is, and can connect their own host to drive a real session.
 
 The omnigent package ships as ``omnigent-package.tar.xz`` because its wheel is
 over the upload cap; it is unpacked at startup, before anything imports omnigent.
-The prebuilt web SPA is shipped separately as ``build.tar.gz`` and extracted into
+The prebuilt web SPA is shipped separately as ``build.tar.xz`` and extracted into
 the unpacked package so the server mounts it at ``/``.
 """
 
@@ -24,7 +24,12 @@ import sys
 import tarfile
 from pathlib import Path
 
-from preview_bundle import PACKAGE_ARCHIVE_NAME, PackageArchiveError, unpack_package_archive
+from preview_bundle import (
+    PACKAGE_ARCHIVE_NAME,
+    SPA_ARCHIVE_NAME,
+    PackageArchiveError,
+    unpack_package_archive,
+)
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, force=True)
 logger = logging.getLogger("omnigent-ui-preview")
@@ -58,12 +63,12 @@ def _unpack_package() -> None:
 def _extract_spa() -> None:
     """Extract the prebuilt SPA into the unpacked omnigent package.
 
-    The build job ships ``build.tar.gz`` (containing a ``web-ui`` dir) next to
+    The build job ships ``build.tar.xz`` (containing a ``web-ui`` dir) next to
     this file; the server serves ``omnigent/server/static/web-ui`` at ``/``.
     """
-    tar_path = HERE / "build.tar.gz"
+    tar_path = HERE / SPA_ARCHIVE_NAME
     if not tar_path.is_file():
-        logger.warning("No build.tar.gz found at %s -- UI will be API-only", tar_path)
+        logger.warning("No %s found at %s -- UI will be API-only", SPA_ARCHIVE_NAME, tar_path)
         return
     import omnigent.server
 

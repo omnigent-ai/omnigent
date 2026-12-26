@@ -24,6 +24,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 PACKAGE_ARCHIVE_NAME = "omnigent-package.tar.xz"
+# The prebuilt web SPA; xz keeps it under the upload cap, where gzip no longer does.
+SPA_ARCHIVE_NAME = "build.tar.xz"
 # Databricks Apps rejects any single uploaded file over 10 MiB.
 UPLOAD_LIMIT_BYTES = 10 * 1024 * 1024
 _XZ_PRESET = 6

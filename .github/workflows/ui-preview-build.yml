@@ -95,7 +95,7 @@ jobs:
 
       - name: Build wheels (no UI)
         # Build the wheels WITHOUT the SPA. The SPA ships separately as
-        # build.tar.gz and is extracted at runtime by app.py. SKIP_WEB_UI skips
+        # build.tar.xz and is extracted at runtime by app.py. SKIP_WEB_UI skips
         # build.sh's own npm build; OMNIGENT_SKIP_WEB_UI makes setup.py skip the
         # in-wheel UI build. Prepare app files packs the omnigent wheel.
         env:
@@ -112,8 +112,9 @@ jobs:
 
       - name: Package UI assets
         run: |
-          tar czf /tmp/build.tar.gz -C omnigent/server/static web-ui
-          UI_SIZE=$(stat -c %s /tmp/build.tar.gz)
+          # xz, not gzip: the gzipped SPA is over the 10MB upload cap.
+          XZ_OPT=-9e tar cJf /tmp/build.tar.xz -C omnigent/server/static web-ui
+          UI_SIZE=$(stat -c %s /tmp/build.tar.xz)
           echo "UI assets size: $(numfmt --to=iec "$UI_SIZE")"
 
       - name: Prepare app files
@@ -121,7 +122,7 @@ jobs:
           mkdir -p /tmp/app-deploy
           cp .github/ui-preview/app.py .github/ui-preview/app.yaml \
             .github/ui-preview/preview_bundle.py /tmp/app-deploy/
-          cp /tmp/build.tar.gz /tmp/app-deploy/
+          cp /tmp/build.tar.xz /tmp/app-deploy/
           # The omnigent wheel is over the 10MB cap, so it is packed as an xz
           # archive that app.py unpacks at start. Only the SDK wheels are
           # uploaded as wheels. uv installs the dependencies from uv.lock.

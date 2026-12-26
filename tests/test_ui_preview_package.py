@@ -109,7 +109,7 @@ def test_upload_cap_refuses_todays_oversize_wheel_layout(tmp_path: Path) -> None
     """Before the archive, the app directory held the omnigent wheel itself."""
     wheel = _sparse(tmp_path / _OMNIGENT_WHEEL_NAME, _TODAY_WHEEL_BYTES)
     _write_wheel(tmp_path / _CLIENT_WHEEL_NAME, {"omnigent_client/__init__.py": b""})
-    _sparse(tmp_path / "build.tar.gz", 1024)
+    _sparse(tmp_path / bundle.SPA_ARCHIVE_NAME, 1024)
 
     assert bundle.oversize_uploads(tmp_path) == [wheel]
     result = _run_bundle("check-uploads", str(tmp_path))
@@ -299,4 +299,9 @@ def test_preview_build_packs_the_wheel_and_checks_every_upload_before_locking() 
     assert "preview_bundle.py check-uploads /tmp/app-deploy" in run
     assert run.index("prepare dist") < run.index("check-uploads") < run.index("uv lock")
     assert run.rindex("check-uploads") > run.index("uv lock")
+    package_ui = next(step for step in steps if step.get("name") == "Package UI assets")["run"]
+    # The SPA is packed as xz under the name app.py extracts, then uploaded and size-checked.
+    assert f"tar cJf /tmp/{bundle.SPA_ARCHIVE_NAME} " in package_ui
+    assert f"cp /tmp/{bundle.SPA_ARCHIVE_NAME} /tmp/app-deploy/" in run
+    assert run.index(bundle.SPA_ARCHIVE_NAME) < run.index("check-uploads")
     assert steps.index(prepare) < steps.index(upload)
