@@ -24,6 +24,7 @@ from tests.e2e.resilience.lab.lab import Lab
 from tests.e2e.resilience.lab.recorder import show_view
 from tests.e2e.resilience.lab.report import ScenarioReport, report_dir
 from tests.e2e.resilience.scenarios import _contract as contract
+from tests.e2e.resilience.scenarios.test_s5_host_offline_user_acts import _host_offline
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
@@ -65,7 +66,7 @@ def test_s9_host_restart_after_offline(
             sync_api.expect(working).to_be_visible(timeout=_UI_TIMEOUT_MS)
 
             started = time.time()
-            faults = contract.host_offline(lab)
+            faults = _host_offline(lab)
             try:
                 time.sleep(contract.GRACE_S + 5)
                 shown = working.is_visible()
