@@ -11,6 +11,7 @@ import { reducedUiPollingEnabled } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
 import { getOmnigentPollIntervals, getOmnigentServerIdentity } from "@/lib/host";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
+import { isRetryableRequestError, queryRetryDelay } from "@/lib/queryRetry";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
 
@@ -228,16 +229,8 @@ async function fetchHostModelOptions(
   const res = await authenticatedFetch(
     `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/model-options`,
   );
-  if (!res.ok) {
-    let detail = `${res.status} ${res.statusText}`;
-    try {
-      const body = (await res.json()) as { detail?: unknown };
-      if (typeof body.detail === "string" && body.detail) detail = body.detail;
-    } catch {
-      // Non-JSON error body — keep the status-line detail.
-    }
-    throw new Error(detail);
-  }
+  // Keep the status: a 4xx (offline host, old daemon, no access) isn't retried.
+  if (!res.ok) throw await apiErrorFromResponse(res);
   const body = (await res.json()) as { models?: NativeModelOption[]; error?: string };
   const models = body.models ?? [];
   // Backward compatibility with servers that encoded probe failure in a 200.
@@ -256,7 +249,17 @@ export function useHostModelOptions(
   { poll = true }: { poll?: boolean } = {},
 ) {
   const queryClient = useQueryClient();
-  const canRefresh = enabled && hostId !== null && poll;
+  const wanted = enabled && hostId !== null;
+  // An offline host answers 409 until it reconnects, so wait for it; the
+  // hosts_changed push flips its row back to online. Unknown rows still load.
+  const { data: hostRows, isPending: hostsPending } = useHosts({
+    enabled: wanted,
+    includeSandbox: true,
+  });
+  const hostRow = hostRows?.find((row) => row.host_id === hostId);
+  const hostReachable = hostRow ? hostRow.status === "online" : !hostsPending;
+  const active = wanted && hostReachable;
+  const canRefresh = active && poll;
   const server = getOmnigentServerIdentity();
   const pollerKey = JSON.stringify([hostId, harness, server]);
   // Only committed selections participate; suspended renders leave retries alone.
@@ -278,17 +281,19 @@ export function useHostModelOptions(
   const query = useQuery({
     queryKey: ["host-model-options", hostId, harness, server],
     queryFn: () => fetchHostModelOptions(hostId as string, harness),
-    enabled: enabled && hostId !== null,
+    enabled: active,
     // Poll the active picker for provider changes; inactive harnesses can
     // fetch eagerly without periodic refreshes or background retries.
     staleTime: 15_000,
     refetchInterval: canRefresh ? 15_000 : false,
     ...(!poll && { refetchOnWindowFocus: false, refetchOnReconnect: false }),
-    // Retry boot-probe races while any picker uses this catalog. Persistent
-    // failures surface after bounded backoff (~22 s).
-    retry: (failureCount) =>
-      (modelCatalogPollers.get(queryClient)?.get(pollerKey) ?? 0) > 0 && failureCount < 6,
-    retryDelay: (attempt) => Math.min(5_000, 1_000 * 2 ** attempt),
+    // Retry transient failures (boot-probe races, throttling) while any picker
+    // uses this catalog. Persistent failures surface after ~15 s of backoff.
+    retry: (failureCount: number, error: Error) =>
+      (modelCatalogPollers.get(queryClient)?.get(pollerKey) ?? 0) > 0 &&
+      failureCount < 4 &&
+      isRetryableRequestError(error),
+    retryDelay: queryRetryDelay,
   });
   const previouslyRefreshing = useRef(canRefresh);
   const { isError, isFetching, refetch } = query;
