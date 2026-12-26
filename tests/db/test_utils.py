@@ -13,6 +13,8 @@ from unittest.mock import MagicMock
 import pytest
 from alembic import command
 from sqlalchemy import Engine, create_engine, event, insert, text
+from sqlalchemy.exc import DBAPIError, IntegrityError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from omnigent.db.db_models import SqlUser
 from omnigent.db.utils import (
@@ -36,6 +38,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     is_cockroachdb,
     is_postgresql_family,
+    is_transient_database_error,
     make_managed_session_maker,
     normalize_database_url,
     rollback_shared_reads,
@@ -1588,6 +1591,56 @@ def test_run_migrations_with_retry_propagates_non_operational_error(
     # Failed on the first attempt without retrying, but still disposed.
     assert slept == []
     engine.dispose.assert_called_once()
+
+
+class _DriverError(Exception):
+    """A DBAPI error carrying driver-specific attributes such as ``sqlstate``."""
+
+    def __init__(self, message: str, **attributes: object) -> None:
+        super().__init__(message)
+        self.__dict__.update(attributes)
+
+
+def _operational(original: Exception) -> OperationalError:
+    return OperationalError("SELECT 1", {}, original)
+
+
+@pytest.mark.parametrize(
+    ("exc", "transient"),
+    [
+        (_operational(Exception(1040, "Too many connections")), True),
+        (_operational(Exception(2006, "MySQL server has gone away")), True),
+        (_operational(_DriverError("connection failed", sqlstate="08006")), True),
+        (_operational(_DriverError("too many clients", pgcode="53300")), True),
+        (_operational(_DriverError("database is locked", sqlite_errorcode=5)), True),
+        (_operational(_DriverError("busy snapshot", sqlite_errorcode=517)), True),
+        (PoolTimeoutError("QueuePool limit of size 5 overflow 10 reached"), True),
+        (DBAPIError("SELECT 1", {}, Exception("lost"), connection_invalidated=True), True),
+        (_operational(_DriverError("no such table: policies", sqlite_errorcode=1)), False),
+        (_operational(Exception(1045, "Access denied for user")), False),
+        (_operational(Exception("(1040, Too many connections)")), False),
+        (IntegrityError("INSERT", {}, Exception("duplicate key")), False),
+        (RuntimeError("boom"), False),
+    ],
+    ids=[
+        "mysql-too-many-connections",
+        "mysql-server-gone",
+        "sqlstate-connection-failure",
+        "postgres-too-many-connections",
+        "sqlite-busy",
+        "sqlite-busy-extended-code",
+        "pool-timeout",
+        "invalidated-connection",
+        "missing-table",
+        "access-denied",
+        "code-only-in-message",
+        "integrity",
+        "non-database",
+    ],
+)
+def test_is_transient_database_error(exc: BaseException, transient: bool) -> None:
+    """Only connection-level database failures count as transient outages."""
+    assert is_transient_database_error(exc) is transient
 
 
 def test_run_migrations_with_retry_rejects_bad_max_attempts() -> None:
