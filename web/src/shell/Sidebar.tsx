@@ -402,6 +402,15 @@ import {
   type SidebarViewPreferences,
 } from "@/lib/sidebarViewPreferences";
 import {
+  ALL_HOSTS,
+  matchesSessionHostFilter,
+  readSessionHostFilter,
+  sessionHostFilterOptions,
+  type SessionHostFilter,
+  type SessionHostFilterOption,
+  writeSessionHostFilter,
+} from "@/lib/sessionHostFilter";
+import {
   ExtensionPrimaryNavigation,
   useExtensionPrimaryNavEntries,
 } from "@/extensions/ExtensionPrimaryNavigation";
@@ -1079,6 +1088,8 @@ function SidebarImpl({
   const ownerFilter = temporaryMine ? "mine" : resolveSidebarOwnerFilter(savedOwner, serverInfo);
   const showArchived = savedArchived && !temporaryMine;
   const activeTab: SidebarTab = showArchived ? "archived" : ownerFilter;
+  // Machine filter from the same menu; narrows the Sessions list on top of the owner filter.
+  const [hostFilter, setHostFilter] = useState<SessionHostFilter>(readSessionHostFilter);
 
   const lastSelectedIdRef = useRef<string | null>(null);
   const getVisibleIdsRef = useRef<() => string[]>(() => []);
@@ -1152,6 +1163,15 @@ function SidebarImpl({
       setTemporaryMine(false);
       setSavedArchived(show);
       writeSidebarArchived(show);
+    },
+    [selectionMode, exitSelectionMode],
+  );
+  // Same selection cleanup as the owner filter: the visible slice changes.
+  const changeHostFilter = useCallback(
+    (value: SessionHostFilter) => {
+      if (selectionMode) exitSelectionMode();
+      setHostFilter(value);
+      writeSessionHostFilter(value);
     },
     [selectionMode, exitSelectionMode],
   );
@@ -2271,6 +2291,8 @@ function SidebarImpl({
                       ownerFilter={ownerFilter}
                       onOwnerFilterChange={changeOwnerFilter}
                       onArchivedChange={changeArchived}
+                      hostFilter={hostFilter}
+                      onHostFilterChange={changeHostFilter}
                       multiUser={multiUser}
                       pinnedConversationIds={pinnedConversationIds}
                       pinnedConversations={pinnedFamilyRows}
@@ -3145,6 +3167,8 @@ interface ConversationListProps {
   ownerFilter: SidebarOwnerFilter;
   onOwnerFilterChange: (value: SidebarOwnerFilter) => void;
   onArchivedChange: (value: boolean) => void;
+  hostFilter: SessionHostFilter;
+  onHostFilterChange: (value: SessionHostFilter) => void;
   /** Multi-user server; gates the "Shared" filter option. */
   multiUser: boolean;
   pinnedConversationIds: string[];
@@ -3197,6 +3221,8 @@ function ConversationList({
   ownerFilter,
   onOwnerFilterChange,
   onArchivedChange,
+  hostFilter,
+  onHostFilterChange,
   multiUser,
   pinnedConversationIds,
   pinnedConversations,
@@ -3403,6 +3429,12 @@ function ConversationList({
     () => withNestedSessionDrafts(authoritativeRows, nestedDrafts, unavailableDraftRows),
     [authoritativeRows, nestedDrafts, unavailableDraftRows],
   );
+  const hostFilterOptions = useMemo(
+    () => sessionHostFilterOptions(allConversations, hosts, hostFilter),
+    [allConversations, hosts, hostFilter],
+  );
+  // Scope key for pagination and auto-load: either filter changing starts over.
+  const listScopeKey = hostFilter === ALL_HOSTS ? activeTab : `${activeTab}|${hostFilter}`;
   useEffect(() => {
     const knownRows = [
       ...pagedConversations,
@@ -3667,7 +3699,13 @@ function ConversationList({
     // The remainder — not pinned, not filed — splits into Shared (other owners')
     // and Sessions (the viewer's own).
     const allOrdered = sortConversations(
-      tabScoped.filter((c) => !pinnedIdSet.has(c.id) && !filedIds.has(c.id)),
+      // The machine filter narrows only the flat list: pins and folders stay put.
+      tabScoped.filter(
+        (c) =>
+          !pinnedIdSet.has(c.id) &&
+          !filedIds.has(c.id) &&
+          (hostFilter === ALL_HOSTS || matchesSessionHostFilter(c, hostFilter, hostsById)),
+      ),
       activeOverride,
       frozenKeys,
       sortBy,
@@ -3757,6 +3795,8 @@ function ConversationList({
     projects,
     projectOrder.data?.sort_mode,
     activeTab,
+    hostFilter,
+    hostsById,
     ownerFilter,
     includeSharedRuns,
     mineSharedRuns,
@@ -3787,7 +3827,7 @@ function ConversationList({
   );
   const displayPagination = useSidebarDisplayPagination(
     listRows,
-    JSON.stringify([activeTab, searchQuery, view.grouping, sortBy]),
+    JSON.stringify([listScopeKey, searchQuery, view.grouping, sortBy]),
     activeTab === "shared"
       ? (config.sharedDisplayPageSize ?? config.displayPageSize)
       : config.displayPageSize,
@@ -4544,7 +4584,7 @@ function ConversationList({
   // so there's no client-side list to normalize against the loaded window —
   // the pinned query returns exactly the pinned sessions, unpinning removes the
   // label, and a deleted session drops out of the query on the server.
-  const autoLoadBudget = useRef<AutoLoadBudget>({ scope: activeTab, count: 0 });
+  const autoLoadBudget = useRef<AutoLoadBudget>({ scope: listScopeKey, count: 0 });
   const hasMorePages = displayPagination.hasMore;
   const fetchNextPage = displayPagination.loadMore;
   const { isFetchingNextPage } = conversationsQuery;
@@ -4786,6 +4826,9 @@ function ConversationList({
       owners={viewChoices.display}
       archived={activeTab === "archived"}
       onArchivedChange={onArchivedChange}
+      hostValue={hostFilter}
+      hostOptions={hostFilterOptions}
+      onHostChange={onHostFilterChange}
       view={groupingUi ? view : null}
       onViewChange={updateView}
     />
@@ -4968,7 +5011,7 @@ function ConversationList({
               user on a false "empty" state. */}
                   {hasMorePages && (
                     <InfiniteScrollSentinel
-                      scopeKey={activeTab}
+                      scopeKey={listScopeKey}
                       budgetRef={autoLoadBudget}
                       maxAutoLoads={displayPagination.maxAutoLoads}
                       hasMore={hasMorePages}
@@ -5265,7 +5308,13 @@ function ConversationList({
                           title="Sessions"
                           conversations={sections.sessions}
                           familyConversations={loadedSections.sessions}
-                          emptyMessage={sessionStatus ? undefined : SIDEBAR_FILTER_EMPTY[activeTab]}
+                          emptyMessage={
+                            sessionStatus
+                              ? undefined
+                              : hostFilter === ALL_HOSTS
+                                ? SIDEBAR_FILTER_EMPTY[activeTab]
+                                : "No sessions on this machine"
+                          }
                           footer={sessionStatus}
                           collapsed={effectiveCollapsedSections.includes("Chats")}
                           onToggleCollapsed={() => effectiveToggleSectionCollapsed("Chats")}
@@ -5286,7 +5335,7 @@ function ConversationList({
               collapsed group reads orphaned). */}
                   {!listSectionKeys.every((key) => effectiveCollapsedSections.includes(key)) && (
                     <InfiniteScrollSentinel
-                      scopeKey={activeTab}
+                      scopeKey={listScopeKey}
                       budgetRef={autoLoadBudget}
                       maxAutoLoads={displayPagination.maxAutoLoads}
                       hasMore={hasMorePages}
@@ -5738,17 +5787,29 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
   owners,
   archived,
   onArchivedChange,
+  hostValue,
+  hostOptions,
+  onHostChange,
   view,
   onViewChange,
 }: {
   owners: SidebarViewChoices["display"];
   archived: boolean;
   onArchivedChange: (value: boolean) => void;
+  hostValue: SessionHostFilter;
+  hostOptions: SessionHostFilterOption[];
+  onHostChange: (value: SessionHostFilter) => void;
   /** Null while the sidebar_grouping_ui release flag is off: only Owner and archived sessions are offered. */
   view: SidebarViewPreferences | null;
   onViewChange: (patch: Partial<SidebarViewPreferences>) => void;
 }) {
-  const triggerLabel = view === null ? "Filter sessions" : "Group, sort, and filter sessions";
+  const baseLabel = view === null ? "Filter sessions" : "Group, sort, and filter sessions";
+  const hostFiltered = hostValue !== ALL_HOSTS;
+  const hostLabel = hostOptions.find((option) => option.value === hostValue)?.label;
+  // A stale pick stays listed (see sessionHostFilterOptions), so it can be undone.
+  const showHosts = hostOptions.length > 1 || hostFiltered;
+  // The machine filter hides rows, so make it visible while it's on.
+  const triggerLabel = hostFiltered ? `${baseLabel} · ${hostLabel ?? ""}` : baseLabel;
   const [menuOpen, setMenuOpen] = useState(false);
   const [openPage, setOpenPage] = useState<string | null>(null);
   const isMobile = useIsMobileViewport();
@@ -5775,6 +5836,46 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
             }}
           >
             {owner.menuLabel}
+          </DropdownMenuRadioItem>
+        ))}
+      </DropdownMenuRadioGroup>
+    </FilterMenuSub>
+  );
+  const hostOptionsMenu = showHosts && (
+    <FilterMenuSub
+      label="Machine"
+      value={hostFiltered ? hostLabel : "All machines"}
+      testId="session-host-menu"
+      pages={pages}
+    >
+      <DropdownMenuRadioGroup
+        value={hostValue}
+        onValueChange={(next) => onHostChange(next as SessionHostFilter)}
+      >
+        <DropdownMenuRadioItem
+          value={ALL_HOSTS}
+          className="mobile-touch-target"
+          data-testid="session-host-filter-all"
+        >
+          All machines
+        </DropdownMenuRadioItem>
+        {hostOptions.map((option) => (
+          <DropdownMenuRadioItem
+            key={option.value}
+            value={option.value}
+            className="mobile-touch-target"
+            data-testid={`session-host-filter-${option.value}`}
+          >
+            <span className="min-w-0 flex-1 truncate">{option.label}</span>
+            {option.status && (
+              <span
+                aria-label={option.status}
+                className={cn(
+                  "ml-2 inline-block size-1.5 shrink-0 rounded-full",
+                  option.status === "online" ? "bg-green-500" : "bg-muted-foreground",
+                )}
+              />
+            )}
           </DropdownMenuRadioItem>
         ))}
       </DropdownMenuRadioGroup>
@@ -5828,10 +5929,17 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
                 size="icon-xs"
                 aria-label={triggerLabel}
                 data-testid="session-filter"
-                className="text-muted-foreground mobile-touch-target"
+                data-active={String(hostFiltered)}
+                className={cn(
+                  "relative mobile-touch-target",
+                  hostFiltered ? "text-foreground" : "text-muted-foreground",
+                )}
                 onClick={(event) => event.stopPropagation()}
               >
                 <ListFilterIcon className="size-3.5" />
+                {hostFiltered && (
+                  <span className="absolute top-0.5 right-0.5 size-1.5 rounded-full bg-primary" />
+                )}
               </Button>
             </DropdownMenuTrigger>
           </span>
@@ -5844,6 +5952,7 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
         // Remove with the sidebar_grouping_ui flag (review by 0.19.0).
         <DropdownMenuContent align="end" className="min-w-44 [&_[role=menuitemradio]]:text-ui">
           {ownerOptionsMenu}
+          {hostOptionsMenu}
           {archivedOption}
         </DropdownMenuContent>
       ) : (
@@ -5871,6 +5980,7 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
             </DropdownMenuRadioGroup>
           </FilterMenuSub>
           {ownerOptionsMenu}
+          {hostOptionsMenu}
           <FilterMenuSub
             label="Ordering"
             value={ORDERING_LABELS[view.ordering]}
