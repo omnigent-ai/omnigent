@@ -99,7 +99,8 @@ class ScheduledTaskDispatchStore(Protocol):
 
         A timer runs one firing at a time: while its previous run is unfinished, this
         returns None and changes nothing. Otherwise it first deletes the timer's
-        finished runs, so a timer keeps only its newest one.
+        finished runs, so a timer keeps only its newest one. When that run was handed
+        back (``timer_host_moved``), the claimed run has ``follows_hand_back`` set.
         """
         ...
 

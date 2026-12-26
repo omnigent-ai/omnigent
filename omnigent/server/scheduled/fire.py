@@ -4290,6 +4290,8 @@ class _ClaimedRunRecorder:
         self._task = task
         self._lease = lease
         self._registration_timeout_s = registration_timeout_s
+        # Read at the claim: later writes replace the lease's run.
+        self.follows_hand_back = lease.run.follows_hand_back
 
     @property
     def run_id(self) -> str:
@@ -4746,7 +4748,8 @@ async def _fire_timer(
     ``/loop`` timer the session no longer names as its running loop, or whose
     session another has superseded: nothing else can reach it, so it retires. A session
     whose timer route moved gets the firing back unsent, for the replica that owns the
-    new route to claim at its next poll. The session's input policies check the wake as
+    new route to claim at its next poll; one handed back already waits for its next
+    occurrence instead. The session's input policies check the wake as
     they would a message. A cancel stops later firings; one already on its way may still
     arrive.
     """
@@ -4780,6 +4783,17 @@ async def _fire_timer(
         route, routed_host = await asyncio.to_thread(
             timer_fire_route_host_id, deps.host_store, deps.host_registry, conv, task.host_id
         )
+        if route != task.host_id and recorder.follows_hand_back:
+            # Its tunnel is on neither route's replica, so wait for the next occurrence
+            # rather than pass the firing back and forth.
+            _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
+            await recorder.finish(
+                "skipped",
+                conversation_id=conv.id,
+                error="the timer's session is on neither of its routes",
+                error_code="timer_route_bounced",
+            )
+            return
         if route != task.host_id:
             _logger.info(
                 "scheduled fire: timer %s follows its session to %s",

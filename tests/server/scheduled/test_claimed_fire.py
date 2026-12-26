@@ -3651,6 +3651,71 @@ async def test_a_live_unkeyed_sandboxs_timer_fires_where_its_tunnel_is(
     assert handed_back.next_run_at - claimed.task.next_run_at in range(delay, delay + 3)
 
 
+@pytest.mark.parametrize(
+    "saved_host", [_SANDBOX_HOST_ID, None], ids=["from_the_sandbox", "from_the_workspace"]
+)
+async def test_a_firing_whose_tunnel_is_on_neither_route_is_handed_back_once_then_skipped(
+    store, monkeypatch, saved_host
+) -> None:
+    """A live sandbox's firing moves once; asked to move again, it waits for its next run."""
+    import omnigent.server.routes._host_launch as host_launch
+
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    claimed = _claim_timer(store, repeat=True, host_id=saved_host)
+    sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID, labels={}))
+    hosts = FakeHostStore(
+        {
+            _SANDBOX_HOST_ID: _FakeHost(
+                _SANDBOX_HOST_ID,
+                "local",
+                sandbox_provider="agent_sandbox",
+                status="online",
+                updated_at=int(time.time()),
+            )
+        }
+    )
+    # The tunnel is on a third replica, so neither route's replica holds it.
+    registry = FakeHostRegistry(sandbox_hosts=set())
+    dispatch = AsyncMock()
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, conversation_store=sessions, host_store=hosts, host_registry=registry),
+        launch_dispatch=dispatch,
+    )
+
+    async def claim_and_fire(task: ScheduledTask) -> int:
+        """Claim *task*'s due firing on its saved route and fire it; return its next occurrence."""
+        assert task.next_run_at is not None
+        now = task.next_run_at
+        next_occurrence = next_scheduled_time(task, now)
+        run = store.claim_scheduled_run(
+            task,
+            now=now,
+            next_run_at=next_occurrence,
+            host_id=task.host_id,
+            lease_seconds=_LEASE_SECONDS,
+        )
+        assert run is not None
+        await executor.fire(
+            task, StartupLease(store, run, now=FakeClock(now).now, lease_seconds=_LEASE_SECONDS)
+        )
+        return next_occurrence
+
+    await executor.fire(claimed.task, claimed.lease)
+    handed_back = store.get(claimed.task.id)
+    other_route = None if saved_host is not None else _SANDBOX_HOST_ID
+    assert handed_back.host_id == other_route
+    next_occurrence = await claim_and_fire(handed_back)
+    dispatch.assert_not_awaited()
+    skipped = store.get(claimed.task.id)
+    assert (skipped.host_id, skipped.next_run_at) == (other_route, next_occurrence)
+    [run] = _runs(store, skipped)
+    assert (run.status, run.error_code) == ("skipped", "timer_route_bounced")
+    # The next occurrence may move once again: the tunnel may have moved by then.
+    await claim_and_fire(skipped)
+    assert store.get(claimed.task.id).host_id == saved_host
+    assert [run.error_code for run in _runs(store, skipped)] == ["timer_host_moved"]
+
+
 async def test_an_offline_unkeyed_sandboxs_timer_reads_its_host_row_once_before_the_wake(
     store, monkeypatch
 ) -> None:
