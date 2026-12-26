@@ -42,8 +42,12 @@ import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateSchedule
 import { AutomationListPaletteCommands } from "@/components/scheduled/automationListPaletteCommands";
 import { AutomationsIntro } from "@/components/scheduled/AutomationsIntro";
 import { ScheduledTaskRow } from "@/components/scheduled/ScheduledTaskRow";
-import { AUTOMATION_TEMPLATES } from "@/components/scheduled/automationTemplates";
+import {
+  resolveAutomationTemplates,
+  type AutomationTemplateCard,
+} from "@/components/scheduled/automationTemplates";
 import { SESSION_LINK_ID_PLACEHOLDER } from "@/components/scheduled/triggerTemplates";
+import { useExtensions } from "@/extensions/ExtensionProvider";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useNavigate, useRebasePath, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
@@ -167,7 +171,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
     prompt: string;
     schedule?: string;
   } | null>(null);
-  const selectedTemplate = AUTOMATION_TEMPLATES.find((template) => template.id === templateId);
+  const extensions = useExtensions();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const replaceSearchParams = useReplaceSearchParams();
@@ -207,6 +211,11 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
     info !== "loading" &&
     info.scheduled_task_session_modes === true &&
     isFeatureEnabled(info, "session_orchestration");
+  const templates = useMemo(
+    () => resolveAutomationTemplates(extensions, triggersSupported),
+    [extensions, triggersSupported],
+  );
+  const selectedTemplate = templates.find((template) => template.id === templateId);
   // Workers' links are posted outside Omnigent, so they go through the same
   // share-link path as the Share dialog, host transform included.
   const rebasePath = useRebasePath();
@@ -430,9 +439,9 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
       onOpenChange={handleManualOpenChange}
       initialName={linkedDraft?.name ?? selectedTemplate?.prefill.name}
       initialPrompt={linkedDraft?.prompt ?? selectedTemplate?.prefill.prompt}
-      initialSchedule={linkedDraft?.schedule}
+      initialSchedule={linkedDraft?.schedule ?? selectedTemplate?.prefill.schedule}
       initialTrigger={selectedTemplate?.trigger}
-      initialTemplateId={selectedTemplate?.id}
+      initialTemplateId={selectedTemplate ? (selectedTemplate.trigger ?? "custom") : undefined}
       sessionLink={sessionLink}
       editingTask={editingTask}
       onCreated={handleCreated}
@@ -579,8 +588,8 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
               ))}
             </div>
           )}
-          {!isError && !isLoading && filter === "all" && !search.trim() && triggersSupported && (
-            <TemplateGallery onPick={openFromTemplate} preview />
+          {!isError && !isLoading && filter === "all" && !search.trim() && templates.length > 0 && (
+            <TemplateGallery templates={templates} onPick={openFromTemplate} preview />
           )}
         </TabsContent>
         <TabsContent value="shared" className="mt-4">
@@ -648,10 +657,14 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
           )}
         </TabsContent>
         <TabsContent value="templates" className="mt-4">
-          {triggersSupported ? (
-            <TemplateGallery onPick={openFromTemplate} />
+          {templates.length > 0 ? (
+            <TemplateGallery templates={templates} onPick={openFromTemplate} />
           ) : (
-            <p className="py-8 text-ui text-muted-foreground">{templatesFallbackText}</p>
+            <p className="py-8 text-ui text-muted-foreground">
+              {triggersSupported
+                ? "No automation templates are configured."
+                : templatesFallbackText}
+            </p>
           )}
         </TabsContent>
       </Tabs>
@@ -792,9 +805,11 @@ function EmptyState({ hasAny }: { hasAny: boolean }) {
 }
 
 function TemplateGallery({
+  templates,
   onPick,
   preview = false,
 }: {
+  templates: AutomationTemplateCard[];
   onPick: (id: string) => void;
   preview?: boolean;
 }) {
@@ -806,15 +821,18 @@ function TemplateGallery({
     >
       {preview && <h2 className="mb-3 text-base font-semibold">Suggested</h2>}
       <div className="grid gap-3 md:grid-cols-2">
-        {AUTOMATION_TEMPLATES.map((template) => {
+        {templates.map((template) => {
           const Icon = template.icon;
           const detailsId = `automation-template-${template.id}`;
+          const describedBy = template.needs
+            ? `${detailsId}-description ${detailsId}-requirements`
+            : `${detailsId}-description`;
           return (
             <button
               key={template.id}
               type="button"
               aria-label={template.title}
-              aria-describedby={`${detailsId}-description ${detailsId}-requirements`}
+              aria-describedby={describedBy}
               onClick={() => onPick(template.id)}
               data-testid={template.testId}
               className="flex cursor-pointer items-start gap-4 rounded-[20px] border border-border bg-card p-4 text-left text-ui transition-colors hover:border-foreground/20 hover:bg-muted/50 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none"
@@ -827,12 +845,14 @@ function TemplateGallery({
                 <span id={`${detailsId}-description`} className="text-sm text-muted-foreground">
                   {template.description}
                 </span>
-                <span
-                  id={`${detailsId}-requirements`}
-                  className="text-caption text-muted-foreground"
-                >
-                  {template.needs}
-                </span>
+                {template.needs && (
+                  <span
+                    id={`${detailsId}-requirements`}
+                    className="text-caption text-muted-foreground"
+                  >
+                    {template.needs}
+                  </span>
+                )}
               </span>
             </button>
           );

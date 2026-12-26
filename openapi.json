@@ -3779,6 +3779,89 @@
         "title": "ExtensionAssetErrorResponse",
         "type": "object"
       },
+      "ExtensionAutomationTemplateResponse": {
+        "description": "One Suggested automation template contribution.",
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "icon": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Icon"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "needs": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Needs"
+          },
+          "order": {
+            "format": "int64",
+            "title": "Order",
+            "type": "integer"
+          },
+          "prompt": {
+            "title": "Prompt",
+            "type": "string"
+          },
+          "schedule": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Schedule"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description",
+          "name",
+          "prompt",
+          "schedule",
+          "needs",
+          "icon",
+          "order"
+        ],
+        "title": "ExtensionAutomationTemplateResponse",
+        "type": "object"
+      },
       "ExtensionBrowserBundleResponse": {
         "description": "Opaque browser-bundle availability and content-addressed asset URLs.",
         "properties": {
@@ -4004,6 +4087,13 @@
       "ExtensionResponse": {
         "description": "Public metadata for one accepted extension.",
         "properties": {
+          "automation_templates": {
+            "items": {
+              "$ref": "#/components/schemas/ExtensionAutomationTemplateResponse"
+            },
+            "title": "Automation Templates",
+            "type": "array"
+          },
           "browser": {
             "$ref": "#/components/schemas/ExtensionBrowserBundleResponse"
           },
@@ -4019,6 +4109,13 @@
             "format": "int64",
             "title": "Extension Api",
             "type": "integer"
+          },
+          "hidden_automation_templates": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Hidden Automation Templates",
+            "type": "array"
           },
           "id": {
             "title": "Id",
@@ -4074,6 +4171,8 @@
           "permissions",
           "pages",
           "primary_navigation",
+          "automation_templates",
+          "hidden_automation_templates",
           "browser"
         ],
         "title": "ExtensionResponse",

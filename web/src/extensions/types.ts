@@ -14,6 +14,18 @@ export interface ExtensionPrimaryNavigation {
   when: string | null;
 }
 
+export interface ExtensionAutomationTemplate {
+  id: string;
+  title: string;
+  description: string;
+  name: string | null;
+  prompt: string;
+  schedule: string | null;
+  needs: string | null;
+  icon: string | null;
+  order: number;
+}
+
 export interface ExtensionSessionSummary {
   id: string;
   title: string | null;
@@ -67,6 +79,8 @@ export interface ExtensionCatalogItem {
   permissions: string[];
   pages: ExtensionPage[];
   primary_navigation: ExtensionPrimaryNavigation[];
+  automation_templates?: ExtensionAutomationTemplate[];
+  hidden_automation_templates?: string[];
   browser: ExtensionBrowserBundle;
 }
 
