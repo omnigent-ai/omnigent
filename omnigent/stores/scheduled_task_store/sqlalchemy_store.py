@@ -22,6 +22,8 @@ from sqlalchemy import (
     Select,
     and_,
     asc,
+    bindparam,
+    case,
     delete,
     desc,
     or_,
@@ -1048,6 +1050,45 @@ _LATEST_RUN_CLASSES = tuple(
     for status in SCHEDULED_TASK_RUN_STATUS.values()
     for kind in (None, *SCHEDULED_TASK_RUN_TRIGGER_KIND.values())
     if not _is_skipped_retry(status, kind)
+)
+
+# A scalar lookup can report the skipped retry alongside ordinary statuses in one
+# index seek. NULL means no run, so use a marker outside the SMALLINT range.
+_SKIPPED_RETRY_MARKER = 1 << 16
+_NEWEST_RUN_STATUS = (
+    select(
+        case(
+            (
+                and_(
+                    SqlScheduledTaskRun.status == _SKIPPED,
+                    SqlScheduledTaskRun.trigger_kind == _RETRY_KIND,
+                ),
+                _SKIPPED_RETRY_MARKER,
+            ),
+            else_=SqlScheduledTaskRun.status,
+        )
+    )
+    .where(
+        SqlScheduledTaskRun.workspace_id == bindparam("workspace_id"),
+        SqlScheduledTaskRun.scheduled_task_id == SqlScheduledTask.id,
+    )
+    # Include the equal key columns so MySQL walks the index backward without sorting.
+    .order_by(
+        desc(SqlScheduledTaskRun.workspace_id),
+        desc(SqlScheduledTaskRun.scheduled_task_id),
+        desc(SqlScheduledTaskRun.scheduled_at),
+        desc(SqlScheduledTaskRun.id),
+    )
+    .limit(1)
+    .with_hint(
+        SqlScheduledTaskRun, "FORCE INDEX (ix_scheduled_task_runs_scheduled_task_id)", "mysql"
+    )
+    .correlate(SqlScheduledTask)
+    .scalar_subquery()
+)
+_SELECT_LATEST_RUN_STATUSES = select(SqlScheduledTask.id, _NEWEST_RUN_STATUS).where(
+    SqlScheduledTask.workspace_id == bindparam("workspace_id"),
+    SqlScheduledTask.id.in_(bindparam("task_ids", expanding=True)),
 )
 
 
@@ -2659,52 +2700,20 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             return {}
         workspace_id = current_workspace_id()
 
-        def newest(column: Any) -> Any:
-            return (
-                select(column)
-                .where(
-                    SqlScheduledTaskRun.workspace_id == workspace_id,
-                    SqlScheduledTaskRun.scheduled_task_id == SqlScheduledTask.id,
-                )
-                # The equal key columns let MySQL read the correlated lookup backward
-                # from its newest run instead of sorting the task's whole history.
-                .order_by(
-                    desc(SqlScheduledTaskRun.workspace_id),
-                    desc(SqlScheduledTaskRun.scheduled_task_id),
-                    desc(SqlScheduledTaskRun.scheduled_at),
-                    desc(SqlScheduledTaskRun.id),
-                )
-                .limit(1)
-                # The status index holds the task's runs too, but not in time order.
-                .with_hint(
-                    SqlScheduledTaskRun,
-                    "FORCE INDEX (ix_scheduled_task_runs_scheduled_task_id)",
-                    "mysql",
-                )
-                .correlate(SqlScheduledTask)
-                .scalar_subquery()
-            )
-
         with self._session("list_latest_run_status_for_tasks") as session:
             rows = [
                 row
                 for task_ids in batched(sorted(set(scheduled_task_ids)), _TASK_ID_BATCH_SIZE)
                 for row in session.execute(
-                    select(
-                        SqlScheduledTask.id,
-                        newest(SqlScheduledTaskRun.status),
-                        newest(SqlScheduledTaskRun.trigger_kind),
-                    ).where(
-                        SqlScheduledTask.workspace_id == workspace_id,
-                        SqlScheduledTask.id.in_(task_ids),
-                    )
+                    _SELECT_LATEST_RUN_STATUSES,
+                    {"workspace_id": workspace_id, "task_ids": task_ids},
                 )
             ]
             statuses = {}
-            for task_id, status, kind in rows:
-                if status is not None and _is_skipped_retry(status, kind):
+            for task_id, status in rows:
+                if status == _SKIPPED_RETRY_MARKER:
                     run = _latest_run(session, workspace_id, task_id)
-                    status = run.status if run is not None else status
+                    status = run.status if run is not None else _SKIPPED
                 statuses[task_id] = status
             return {
                 task_id: decode_scheduled_task_run_status(status)

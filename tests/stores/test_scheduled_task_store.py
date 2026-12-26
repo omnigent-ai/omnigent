@@ -2073,9 +2073,9 @@ def test_list_latest_run_status_work_stays_flat_as_run_history_grows(
         # Each task's lookup reads back from its newest run, not its sorted history.
         assert "ix_scheduled_task_runs_scheduled_task_id" in plan and "Sort:" not in plan, plan
         examined = re.findall(r"Index lookup on scheduled_task_runs .*?rows=([\d.]+) loops", plan)
-        assert examined and max(map(float, examined)) <= 1, plan
+        assert len(examined) == 1 and float(examined[0]) <= 1, plan
     elif plan:
-        assert "ix_scheduled_task_runs_scheduled_task_id" in plan
+        assert plan.count("ix_scheduled_task_runs_scheduled_task_id") == 1, plan
         assert "SCAN scheduled_task_runs" not in plan and "TEMP B-TREE" not in plan
 
 
