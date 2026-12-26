@@ -32,6 +32,11 @@ TUNNEL_KEEPALIVE_PING_TIMEOUT_S = 90.0
 # within an old server's 90-second grace. Request-owned work keeps its tolerance.
 RUNNER_TUNNEL_SILENCE_TIMEOUT_S = 2 * TUNNEL_KEEPALIVE_PING_INTERVAL_S
 
+# Consecutive handshake recycle failures before the prompt cadence gives way
+# to normal backoff. An ingress cycle is brief; sustained 502 responses are an
+# outage and shouldn't hammer the endpoint twice a second.
+TUNNEL_RECYCLE_PROMPT_MAX_STREAK = 10
+
 # A 401/403 tunnel refusal (not a ban or a 429) lasts until the credential is renewed
 # or the network is allowed again. A client that has connected before retries once
 # promptly, then backs off from the base to the cap and keeps retrying there, so it

@@ -93,6 +93,7 @@ from omnigent.util.tunnel_limits import (
     RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
     TUNNEL_KEEPALIVE_PING_INTERVAL_S,
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
+    TUNNEL_RECYCLE_PROMPT_MAX_STREAK,
     tunnel_auth_retry_delay_s,
 )
 from omnigent.util.ws_proxy import (
@@ -584,6 +585,7 @@ async def serve_tunnel(
     login_redirect_streak = 0
     # HTTP 401/403 rejections; only a successful upgrade resets it. Paces the auth backoff.
     http_auth_rejection_streak = 0
+    recycle_streak = 0
     connected_this_attempt = False
     connect_monotonic: float | None = None
     # Debug-log correlation: the attempt ordinal within the current reconnect
@@ -602,6 +604,7 @@ async def serve_tunnel(
         nonlocal ever_connected
         nonlocal login_redirect_streak
         nonlocal http_auth_rejection_streak
+        nonlocal recycle_streak
         nonlocal connect_monotonic
         record_websocket_connected("runner", reconnect=ever_connected)
         # Tell the launching host's connect watchdog this runner made it.
@@ -610,6 +613,7 @@ async def serve_tunnel(
         ever_connected = True
         login_redirect_streak = 0
         http_auth_rejection_streak = 0
+        recycle_streak = 0
         connect_monotonic = time.monotonic()
 
     # Set by the per-connection suspend watcher (in _serve_tunnel_once) when it
@@ -926,19 +930,26 @@ async def serve_tunnel(
                         close_code in _TUNNEL_RECYCLE_CLOSE_CODES
                         or http_status in _TUNNEL_RECYCLE_HTTP_STATUSES
                     ):
-                        # Routine ingress recycle — reconnect promptly, don't
-                        # escalate the backoff (which would leave the runner
-                        # unregistered for seconds each recycle and drop
-                        # in-flight message delivery).
-                        delay_s = _INITIAL_RECONNECT_DELAY_S
-                        recycle = True
-                        server_recycle = True
+                        recycle_streak += 1
                         detail = (
                             f"close {close_code}" if close_code else f"HTTP {http_status or 0}"
                         )
-                        retry_reason = (
-                            f"server recycled the tunnel ({detail}); reconnecting promptly"
-                        )
+                        if recycle_streak > TUNNEL_RECYCLE_PROMPT_MAX_STREAK:
+                            retry_reason = (
+                                f"server recycled the tunnel ({detail}) "
+                                f"{recycle_streak} times without connecting; backing off"
+                            )
+                        else:
+                            # Routine ingress recycle — reconnect promptly, don't
+                            # escalate the backoff (which would leave the runner
+                            # unregistered for seconds each recycle and drop
+                            # in-flight message delivery).
+                            delay_s = _INITIAL_RECONNECT_DELAY_S
+                            recycle = True
+                            server_recycle = True
+                            retry_reason = (
+                                f"server recycled the tunnel ({detail}); reconnecting promptly"
+                            )
                     else:
                         retry_reason = str(exc)
         except (ConnectionError, OSError, ValueError) as exc:
