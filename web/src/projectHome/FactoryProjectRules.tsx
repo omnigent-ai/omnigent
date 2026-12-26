@@ -17,6 +17,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { FactoryTeamEditor, TEAM_ROUTING, teamAccess } from "./FactoryTeamDialog";
+import { resolveReviewStageName } from "./FactoryReviewerStatus";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import {
   type TeamEditorReturn,
@@ -213,6 +214,7 @@ export function FactoryProjectRules({
                   <p role="status">Config is unavailable. Reload the page to check access again.</p>
                 ) : (
                   <FactoryTeamEditor
+                    reviewStageName={resolveReviewStageName(settings)}
                     projectId={projectId}
                     access={teamAccess(owner, settings.permission_level)}
                     active={viewActive}

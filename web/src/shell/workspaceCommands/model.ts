@@ -68,6 +68,8 @@ export interface WorkspaceCommandFacts {
     availability?: CommandAvailability;
   }[];
   browser: boolean;
+  /** Offers the session's host Chrome browser, with whether it opens now; absent when it can't. */
+  chromeBrowser?: CommandAvailability;
   sideChat: boolean;
   /** `null` when the agent declares no terminals. */
   shells: ShellFacts | null;
@@ -80,7 +82,7 @@ export interface WorkspaceCommandFacts {
 
 export type WorkspaceCommand =
   | (WorkspaceCommandBase & { kind: "panel"; tab: DefaultWorkspaceTab })
-  | (WorkspaceCommandBase & { kind: "browser" | "side-chat" })
+  | (WorkspaceCommandBase & { kind: "browser" | "chrome-browser" | "side-chat" })
   | (WorkspaceCommandBase & {
       kind: "shell";
       shell: string;
@@ -190,7 +192,7 @@ export function shellCommands(shells: ShellFacts, chordsBound: boolean): Workspa
   ];
 }
 
-/** Everything the "+" menu opens, in its order: panels, browser, side chat, shells. */
+/** Everything the "+" menu opens, in its order: panels, browser, Chrome browser, side chat, shells. */
 export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCommand[] {
   return [
     ...facts.openablePanels.map(({ tab, label, availability }): WorkspaceCommand => ({
@@ -212,6 +214,18 @@ export function workspaceOpenCommands(facts: WorkspaceCommandFacts): WorkspaceCo
             keywords: ["workspace", "browser", "web", "preview"],
             shortcut: facts.boundChords.browser ? "browser.new" : undefined,
             availability: AVAILABLE,
+          } satisfies WorkspaceCommand,
+        ]
+      : []),
+    ...(facts.chromeBrowser
+      ? [
+          {
+            kind: "chrome-browser",
+            id: "chrome-browser",
+            label: "Open a new Chrome browser tab",
+            menuLabel: "Chrome browser",
+            keywords: ["workspace", "chrome", "browser", "web"],
+            availability: facts.chromeBrowser,
           } satisfies WorkspaceCommand,
         ]
       : []),
@@ -360,6 +374,8 @@ export function workspaceHistoryCommands(facts: WorkspaceHistoryFacts): Workspac
 export interface WorkspaceTabListFacts {
   /** A closed tab can be reopened. */
   canReopen: boolean;
+  /** Why Reopen can't bring a tab back, such as a full sidebar; absent for no closed tab. */
+  reopenRefusal?: string;
   /** The selected tab's position, and how many tabs there are. */
   selectedIndex: number;
   tabCount: number;
@@ -391,6 +407,8 @@ export interface WorkspaceTabListFacts {
 export const SIDEBAR_CLOSED_REASON = "The workspace sidebar is closed.";
 
 export const NO_CLOSED_TAB_REASON = "There's no closed workspace tab to reopen.";
+export const FULL_STRIP_REOPEN_REASON =
+  "The sidebar holds as many tabs as it can. Close a tab to reopen one.";
 export const NO_OTHER_TABS_REASON = "No other workspace tabs are open.";
 export const FIRST_TAB_REASON = "This is the first workspace tab.";
 export const LAST_TAB_REASON = "This is the last workspace tab.";
@@ -503,7 +521,7 @@ export function workspaceTabActionCommands(
       "Reopen closed tab",
       ["reopen", "restore", "undo close"],
       // Reopening shows the sidebar, as after its last tab closed.
-      facts.canReopen ? AVAILABLE : unavailableBecause(NO_CLOSED_TAB_REASON),
+      facts.canReopen ? AVAILABLE : unavailableBecause(facts.reopenRefusal ?? NO_CLOSED_TAB_REASON),
       "workspace.reopenTab",
     ),
     command(

@@ -29,6 +29,7 @@ import { getSessionSharePath } from "@/lib/shareLink";
 import { cn } from "@/lib/utils";
 import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { FactoryAvatar } from "./FactoryAvatar";
+import { FactoryHarnessIcon, factorySessionHarness } from "./FactoryHarnessLabel";
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
 import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
 
@@ -211,7 +212,7 @@ function statusText(
   if (session.archived) return "Archived";
   switch (kind) {
     case "running":
-      return "Running";
+      return "";
     case "error":
       return "Error";
     case "disconnected":
@@ -220,6 +221,7 @@ function statusText(
       return "Waiting for approval";
   }
   const status = session.status ?? "";
+  if (status === "idle") return "";
   return status.charAt(0).toUpperCase() + status.slice(1);
 }
 
@@ -248,6 +250,7 @@ function SessionCard({
   const [state] = useSessionBadgeStates(badgeRows);
   // A refusal, or no read yet that succeeded, is unavailable; a failed refresh keeps its row.
   const unavailable = denied || (query.isError && query.dataUpdatedAt === 0);
+  const harness = unavailable ? null : factorySessionHarness(session);
   const live = !unavailable && Boolean(session) && !session?.archived;
   const respond = live && (raisedAsk || state?.kind === "awaiting");
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
@@ -273,6 +276,8 @@ function SessionCard({
           <span className="col-start-1 row-start-1 flex min-w-0 items-center gap-2.5">
             {card.role ? (
               <FactoryAvatar name={card.role.name} colorKey={card.role.id} />
+            ) : harness ? (
+              <FactoryHarnessIcon agent={harness} className="size-5" />
             ) : (
               <BotIcon aria-hidden className="size-5 shrink-0 text-muted-foreground" />
             )}

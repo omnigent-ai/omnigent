@@ -1,6 +1,6 @@
 // Covers how the real rail hook settles Chrome tabs from the pane's reports.
 import { act, renderHook } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   type ChromeBrowserTabsReport,
   takeChromeBrowserCloses,
@@ -8,7 +8,11 @@ import {
 } from "@/lib/chromeBrowserCommands";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import type { ChromeBrowserTab, TabRequestAnswers } from "./chromeBrowserProtocol";
-import { resetChromeBrowserTabsForTests, useChromeBrowserTab } from "./useChromeBrowserTab";
+import {
+  CLOSE_LAST_WAIT_MS,
+  resetChromeBrowserTabsForTests,
+  useChromeBrowserTab,
+} from "./useChromeBrowserTab";
 
 const TABS = [
   { id: "t1", title: "Home", url: "https://example.com/" },
@@ -184,5 +188,29 @@ describe("useChromeBrowserTab picks", () => {
     expect(result.current.opening).toEqual([]);
     expect(result.current.tabs?.map((tab) => tab.id)).toEqual(["b0"]);
     expect(result.current.selectedTabId).toBe("b0");
+  });
+});
+
+describe("useChromeBrowserTab closing its last tab", () => {
+  afterEach(() => vi.useRealTimers());
+  const PLAIN = "closes on a plain show";
+  const CANCELLING = "stays open when the show cancels the close, as a link's does";
+  const REPLACED = "the host replaces the last tab";
+  const TIMED_OUT = "the wait for the host runs out";
+  it.each<[string, { cancelClosingLast?: boolean }, string, boolean]>([
+    [PLAIN, {}, REPLACED, false],
+    [PLAIN, {}, TIMED_OUT, false],
+    [CANCELLING, { cancelClosingLast: true }, REPLACED, true],
+    [CANCELLING, { cancelClosingLast: true }, TIMED_OUT, true],
+  ])("%s, then %s", (_name, options, end, open) => {
+    vi.useFakeTimers();
+    const { result } = renderHook(() => useChromeBrowserTab("conv_h"));
+    report(result.current, [TABS[0]], "t1");
+    act(() => result.current.close("t1", { whileShown: true }));
+    act(() => result.current.setOpen(true, options));
+    if (end === REPLACED) report(result.current, [blank("b1")], "b1");
+    // The controller waits a while for the host before closing anyway.
+    else act(() => void vi.advanceTimersByTime(CLOSE_LAST_WAIT_MS));
+    expect(result.current.open).toBe(open);
   });
 });

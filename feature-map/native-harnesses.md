@@ -184,6 +184,10 @@ implements them separately, so a fix for one harness does not reach the others.
   submitted during a brief Omnigent outage still reaches Claude. If the web
   question can't be shown or its wait expires, Claude receives a request to
   ask in chat text.
+- `parent-questions`: the live default-off `child_questions_to_parent` flag lets
+  Claude native and Codex native children send `child_question` for a direct
+  parent's `sys_session_answer_question` answer within 60 seconds. Claude SDK
+  shares this flow; pass-up, expiry or failed delivery preserves the human card.
 - `devin-questions`: Devin's native question picker appears in Chat and Inbox;
   selected options and custom answers return to the running tool.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare
@@ -262,6 +266,25 @@ implements them separately, so a fix for one harness does not reach the others.
   session's pane is neither rewound nor stopped: it keeps the full
   conversation, a message sent there resumes it, and otherwise it closes on
   idle reap. Unlike a native `/clear`, the terminal does not move to the new session.
+- `claude-terminal-rewind`: Claude Code's own `/rewind` run in the terminal
+  (Restore conversation) opens a fork of the session up to the last kept
+  reply, moves the terminal to it, and sends chat viewers there with a notice on
+  the old session, which keeps the full conversation. Claude writes nothing to
+  its transcript when it rewinds, and the pane's dialog and restored draft are
+  not trusted (a cancelled dialog looks the same), so the chat follows one
+  prompt later: when the next prompt continues from an earlier record. A rewind
+  to before the first prompt continues in an empty fork of the same session,
+  shared as it is. Rewinding only the code or summarizing is not a rewind. Needs
+  the server feature `terminal_rewind_continuation`; off, or on an older server,
+  a rewind is left as it was. If the terminal transfer's result is lost, or a
+  repeated rewind finds the terminal already moved, the session stops forwarding
+  and logs an error until someone checks which fork owns the terminal; another
+  rewind does not clear it, and a runner restart forwards again, so check the
+  newest fork first. To drive it: in the session's Terminal run `/rewind`, pick a
+  message, choose Restore conversation and confirm, then send the next prompt.
+  Check that the chat moves to a new session holding history up to that point and
+  the new prompt, and that the old session shows a notice linking to it. Cancelling
+  the dialog instead must leave the chat where it is.
 - `idle-reap`: a finished native pane left alone past the idle window closes
   with its forwarder, helper server and tool relay; the next message brings it
   back with the conversation. Kimi is exempt; live work and open prompts stay.
@@ -444,7 +467,9 @@ without opening its session. Antigravity's Chat and Inbox cards both offer
 the advertised session and saved-rule choices. A closed sub-agent's or a
 Claude Code sub-agent's pending approval stays visible without answer
 controls in its own chat, on Cmd/Ctrl+Enter, and, with
-`OMNIGENT_FEATURES=inbox_subagent_read_only`, in Inbox.
+`OMNIGENT_FEATURES=inbox_subagent_read_only`, in Inbox. In those sessions a
+failed turn's error shows no **Retry** or **Resume session**, and a code block
+offers no **Run in a new shell**.
 
 **Devin questions:** start Devin from the CLI or the new-session picker and ask
 it to use `ask_user_question` with selectable options. Answer in Chat or open Inbox

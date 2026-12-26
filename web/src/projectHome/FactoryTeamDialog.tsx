@@ -47,7 +47,7 @@ import {
   type IdentityPage,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
-import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { grantCovers, LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 import { getCliServerUrl } from "@/lib/host";
@@ -141,17 +141,20 @@ export interface TeamAccess {
 }
 
 export function teamAccess(owner: boolean, level: number): TeamAccess {
-  return { owner, canManage: owner || level >= LEVEL_MANAGE };
+  // Ranked, so a Comment grant (raw value 5) does not count as manage.
+  return { owner, canManage: owner || grantCovers(level, LEVEL_MANAGE) };
 }
 
 export function FactoryTeamDialog({
   projectId,
+  reviewStageName,
   projectName,
   access,
   initialSelection = LEAD_IDENTITY_ID,
   onClose,
 }: {
   projectId: string;
+  reviewStageName?: string | null;
   projectName: string;
   access: TeamAccess;
   /** The member the dialog opens on, or `TEAM_ROUTING`; the Lead unless one was chosen. */
@@ -182,6 +185,7 @@ export function FactoryTeamDialog({
           </DialogDescription>
         </DialogHeader>
         <FactoryTeamEditor
+          reviewStageName={reviewStageName}
           projectId={projectId}
           access={access}
           focusOnEntry={initialSelection === TEAM_ROUTING}
@@ -195,6 +199,7 @@ export function FactoryTeamDialog({
 /** Shared Team editor used by the Rules page and the legacy-server dialog shell. */
 export function FactoryTeamEditor({
   projectId,
+  reviewStageName,
   access,
   active = true,
   focusOnEntry = false,
@@ -203,6 +208,7 @@ export function FactoryTeamEditor({
   onSelectionChange,
 }: {
   projectId: string;
+  reviewStageName?: string | null;
   access: TeamAccess;
   /** Keeps the page shell mounted without running its editor or reads while it is hidden. */
   active?: boolean;
@@ -408,6 +414,7 @@ export function FactoryTeamEditor({
                 Who receives the board’s routed events, and who reviews changes.
               </p>
               <RoutingChoices
+                reviewStageName={reviewStageName}
                 projectId={projectId}
                 identities={all}
                 access={access}
@@ -562,13 +569,12 @@ function useIdentityWriteState(projectId: string, identityId: string) {
   };
 }
 
-function ReviewerDescription({ owner }: { owner: boolean }) {
+function ReviewerDescription({ reviewStageName }: { reviewStageName?: string | null }) {
   return (
     <p className="text-muted-foreground">
-      A reviewer is an agent that checks a ticket's change before it's approved.{" "}
-      {owner
-        ? "Without one, you review changes yourself."
-        : "Without one, the project owner reviews changes."}
+      {reviewStageName === null
+        ? "This project has no review stage, so the reviewer doesn't get tickets yet."
+        : `The reviewer gets each ticket when it moves to ${reviewStageName ?? "the review stage"}.`}
     </p>
   );
 }
@@ -1547,6 +1553,7 @@ function TeamRoleSelect({
 
 function RoutingChoices({
   projectId,
+  reviewStageName,
   identities,
   access,
   reviewerSupported,
@@ -1554,6 +1561,7 @@ function RoutingChoices({
   reviewerIdentityIds,
 }: {
   projectId: string;
+  reviewStageName?: string | null;
   identities: ProjectIdentity[];
   access: TeamAccess;
   reviewerSupported: boolean;
@@ -1598,6 +1606,7 @@ function RoutingChoices({
       />
       {reviewerSupported && reviewerIdentityIds !== undefined ? (
         <ReviewerChoices
+          reviewStageName={reviewStageName}
           projectId={projectId}
           identities={identities}
           identityIds={reviewerIdentityIds}
@@ -1608,7 +1617,7 @@ function RoutingChoices({
         reviewerSupported && (
           <fieldset className="flex flex-col gap-2">
             <legend className="mb-1">Reviewer</legend>
-            <ReviewerDescription owner={access.owner} />
+            <ReviewerDescription reviewStageName={reviewStageName} />
             {reviewerIdentityId === null && <ReviewerEmptyState owner={access.owner} />}
             <TeamRoleSelect
               label="Reviewer"
@@ -1633,12 +1642,14 @@ function RoutingChoices({
 
 function ReviewerChoices({
   projectId,
+  reviewStageName,
   identities,
   identityIds,
   canManage,
   owner,
 }: {
   projectId: string;
+  reviewStageName?: string | null;
   identities: ProjectIdentity[];
   identityIds: string[];
   canManage: boolean;
@@ -1667,10 +1678,7 @@ function ReviewerChoices({
     }
   }
   const available = identities.filter(
-    (identity) =>
-      !identity.retired &&
-      !identityIds.includes(identity.id) &&
-      (identityIds.length === 0 || identity.created_by_session_id === null),
+    (identity) => !identity.retired && !identityIds.includes(identity.id),
   );
   const unavailableReason = !canManage
     ? REVIEWER_EDIT_ACCESS_MESSAGE
@@ -1684,11 +1692,10 @@ function ReviewerChoices({
   return (
     <fieldset className="flex flex-col gap-2" disabled={!canManage || busy}>
       <legend className="mb-1">Reviewer</legend>
-      <ReviewerDescription owner={owner} />
+      <ReviewerDescription reviewStageName={reviewStageName} />
       <p className="text-muted-foreground">
         Any selected role may approve changes. Tickets entering review go to every selected role.
-        Choose up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a
-        person.
+        Choose up to {FACTORY_REVIEWERS_MAX} roles, including roles created by the Lead.
       </p>
       {identityIds.length === 0 ? (
         <ReviewerEmptyState owner={owner} />
