@@ -9,6 +9,7 @@ import {
   harnessUnavailableReasonOnHost,
   harnessUnconfiguredOnHost,
   harnessWarningBadgeText,
+  hostModelCatalogBlocked,
   isNativeOpenCodeHarness,
   missingHarnessCredentialCopy,
   resolveSetupSteps,
@@ -169,6 +170,27 @@ describe("harnessUnconfiguredOnHost", () => {
     expect(harnessUnconfiguredOnHost("codex", hostWith({ codex: false }))).toBe(true);
     expect(harnessUnconfiguredOnHost("codex", hostWith({ codex: true }))).toBe(false);
   });
+});
+
+describe("hostModelCatalogBlocked", () => {
+  it("keeps the catalog loadable for ready, unknown and unresponsive CLIs", () => {
+    expect(hostModelCatalogBlocked("claude-native", hostWith({ "claude-native": true }))).toBe(
+      false,
+    );
+    expect(
+      hostModelCatalogBlocked("claude-native", hostWith({ "claude-native": "cli-unresponsive" })),
+    ).toBe(false);
+    expect(hostModelCatalogBlocked("claude-native", hostWith(null))).toBe(false);
+  });
+
+  it.each([false, "binary-missing", "needs-auth", "version-too-low", "tmux-unavailable"])(
+    "blocks the catalog while the harness reports %s",
+    (availability) => {
+      expect(
+        hostModelCatalogBlocked("claude-native", hostWith({ "claude-native": availability })),
+      ).toBe(true);
+    },
+  );
 });
 
 describe("harnessReadinessOnHost", () => {

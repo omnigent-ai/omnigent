@@ -19,7 +19,7 @@ import {
   nativePermissionOptions,
 } from "@/lib/nativeHarnessModes";
 import { nativeEffortOptions } from "@/components/HarnessConfigControls";
-import { harnessUnconfiguredOnHost } from "@/lib/harnessSetup";
+import { hostModelCatalogBlocked } from "@/lib/harnessSetup";
 import type { NativeModelOption } from "@/lib/types";
 
 const EMPTY_MODELS: NativeModelOption[] = [];
@@ -47,7 +47,7 @@ export function useScheduledHarnessSettings(
       nativeModelSettings &&
       !sandbox &&
       host?.status === "online" &&
-      !harnessUnconfiguredOnHost(harness, host),
+      !hostModelCatalogBlocked(harness, host),
   );
   const provider = info === "loading" ? null : info.sandbox_provider;
   const capabilities =

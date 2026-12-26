@@ -7176,6 +7176,30 @@ describe("automation harness settings", () => {
     expect(hostsHook.useHostModelOptions).toHaveBeenLastCalledWith("host_1", harness, model);
   });
 
+  it("offers the host's Claude Code catalog when its CLI missed the version check", async () => {
+    mockHarness("claude-native");
+    vi.mocked(hostsHook.useHosts).mockReturnValue({
+      data: [
+        {
+          host_id: "host_1",
+          name: "laptop",
+          owner: "me",
+          status: "online",
+          configured_harnesses: { "claude-native": "cli-unresponsive" },
+        },
+      ],
+    } as unknown as ReturnType<typeof hostsHook.useHosts>);
+    vi.mocked(hostsHook.useHostModelOptions).mockImplementation(
+      (_hostId, _harness, enabled) =>
+        ({ data: enabled ? models : undefined }) as ReturnType<
+          typeof hostsHook.useHostModelOptions
+        >,
+    );
+    renderDialog();
+    await choose("model", "Model A");
+    expect(screen.getByTestId("task-model-trigger")).toHaveTextContent("Model A");
+  });
+
   it.each([
     ["Full Access", "full-access"],
     ["Bypass approvals & sandbox", "bypass"],
