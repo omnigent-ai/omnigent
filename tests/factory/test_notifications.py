@@ -9414,15 +9414,14 @@ async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
     assert sum(q.startswith("INSERT") for q in sql) == notifications.AGENT_MENTION_LIMIT
     counts = notification_outcomes(by_reason=True)
     assert counts["missed:no_taker"] == len(names)
+    events = board.factory.tickets.list_events(project.id, ticket).items
     if in_review:
         assert counts["missed:relay_limit"] == 1
     else:
         assert board.sent.to() == [lead]
-        comment = board.factory.tickets.first_event(project.id, ticket, "comment")
-        assert comment is not None
+        [comment] = [event for event in events if event.kind == "comment"]
         saved = comment.payload[ticket_store.BATCH_PAYLOAD_KEY][ticket_store.NOTICE_KEY]
         assert [name for _, _, name in saved] == ["Support", "Design", "QA"]
-    events = board.factory.tickets.list_events(project.id, ticket).items
     expected = [
         "Not delivered to Support: no available session",
         "Not delivered to Design: no available session",
