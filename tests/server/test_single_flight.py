@@ -439,6 +439,7 @@ async def test_board_poll_burst_executes_one_store_read(
         "/health",
         "/v1/hosts",
         "/v1/hosts/host",
+        "/v1/skills",
         "/v1/hosts/host/harnesses/claude-native/model-options",
         "/v1/hosts/host/mcp-servers",
         "/v1/hosts/host/plugins",
