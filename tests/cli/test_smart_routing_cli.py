@@ -71,10 +71,18 @@ def _mock_info(
 
 
 def _mock_hosts(gateway: dict[str, Any] | None) -> None:
+    """Mock ``GET /v1/hosts/{id}``: this host exists, any other id is a 404.
+
+    The full ``GET /v1/hosts`` list is deliberately left unmocked, so a lookup
+    that scans it fails the test (respx rejects unmatched requests).
+    """
     host: dict[str, Any] = {"host_id": _HOST_ID, "status": "online"}
     if gateway is not None:
         host["gateway_inference"] = gateway
-    respx.get(f"{_BASE}/v1/hosts").mock(return_value=httpx.Response(200, json={"hosts": [host]}))
+    respx.get(f"{_BASE}/v1/hosts/{_HOST_ID}").mock(return_value=httpx.Response(200, json=host))
+    respx.get(url__regex=rf"^{_BASE}/v1/hosts/[^/]+$").mock(
+        return_value=httpx.Response(404, json={"detail": "host not found"})
+    )
 
 
 def _mock_create(**session: Any) -> respx.Route:
@@ -448,7 +456,9 @@ def test_the_decision_routes_hostlessly_when_the_server_does_not_know_the_host(
 ) -> None:
     """An unregistered host degrades to a hostless create, not a failed one."""
     _mock_info()
-    respx.get(f"{_BASE}/v1/hosts").mock(return_value=httpx.Response(200, json={"hosts": []}))
+    respx.get(f"{_BASE}/v1/hosts/{_HOST_ID}").mock(
+        return_value=httpx.Response(404, json={"detail": "host not found"})
+    )
     route = _mock_create(harness="claude-native")
 
     host_id = _smart_routing_preflight(server=_BASE, harness="claude-native")
@@ -475,6 +485,38 @@ def test_known_host_id_requires_the_server_to_have_seen_the_host() -> None:
         assert known_host_id(base_url=_BASE, host_id=_HOST_ID) == _HOST_ID
         assert known_host_id(base_url=_BASE, host_id="host_other") is None
         assert known_host_id(base_url=_BASE, host_id=None) is None
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(403, json={"detail": "not your host"}),
+        httpx.Response(404, json={"detail": "host not found"}),
+        httpx.Response(500),
+        httpx.Response(200, json={"host_id": "host_other", "gateway_inference": {"codex": True}}),
+        httpx.Response(200, json=["not", "an", "object"]),
+    ],
+    ids=["other-users-host", "missing", "server-error", "different-id", "non-object"],
+)
+def test_single_host_reads_treat_any_other_answer_as_unknown(response: httpx.Response) -> None:
+    """Only a body for the asked-about host counts; everything else is "unknown"."""
+    from omnigent.smart_routing_cli import _gateway_inference_for_host
+
+    with respx.mock:
+        respx.get(f"{_BASE}/v1/hosts/{_HOST_ID}").mock(return_value=response)
+        assert known_host_id(base_url=_BASE, host_id=_HOST_ID) is None
+        assert _gateway_inference_for_host(base_url=_BASE, host_id=_HOST_ID) is None
+
+
+def test_single_host_reads_percent_encode_the_host_id() -> None:
+    """A host id is one path component, never a path of its own."""
+    odd_id = "host/../x y"
+    with respx.mock:
+        route = respx.get(f"{_BASE}/v1/hosts/host%2F..%2Fx%20y").mock(
+            return_value=httpx.Response(200, json={"host_id": odd_id})
+        )
+        assert known_host_id(base_url=_BASE, host_id=odd_id) == odd_id
+        assert route.called
 
 
 @respx.mock

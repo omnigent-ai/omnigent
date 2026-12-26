@@ -27,6 +27,7 @@ Two rules shape everything here:
 from __future__ import annotations
 
 import json
+import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -51,7 +52,7 @@ ROUTING_SESSION_LABELS = {"omnigent.smart_routing": "cli-route"}
 #: user into an unrouted session for no good reason.
 _TIMEOUT = httpx.Timeout(10.0, read=60.0)
 
-#: Budget for the preflight reads (``/v1/info``, ``/v1/hosts``). These ARE
+#: Budget for the preflight reads (``/v1/info``, ``/v1/hosts/{id}``). These ARE
 #: routing calls, they answer in milliseconds on a healthy server, and every
 #: failure already degrades to "unknown" — which does not gate — so there is
 #: nothing to win by waiting. Keeping it short stops a wedged server from
@@ -117,7 +118,7 @@ def check_smart_routing_available(
     answer comes from this machine's own config first
     (:func:`local_gateway_inference`) — the launch happens here, so the local
     answer is authoritative and needs no host row — and failing that from the
-    host row the server holds for this machine (``GET /v1/hosts``
+    host row the server holds for this machine (``GET /v1/hosts/{id}``
     ``gateway_inference``), which is what an older CLI had to rely on.
 
     An absent ``gateway_inference`` map — or an absent entry in it — is
@@ -293,39 +294,44 @@ def known_host_id(*, base_url: str, host_id: str | None) -> str | None:
 
     :param base_url: Omnigent server base URL.
     :param host_id: This machine's host id, or ``None``.
-    :returns: *host_id* when it appears in ``GET /v1/hosts``, else ``None``.
+    :returns: *host_id* when ``GET /v1/hosts/{host_id}`` returns it, else
+        ``None`` (unknown, another user's, or unreadable).
     """
     if host_id is None:
         return None
-    payload = _get_json(base_url=base_url, path="/v1/hosts", host_id=host_id)
-    hosts = payload.get("hosts") if isinstance(payload, dict) else None
-    if not isinstance(hosts, list):
-        return None
-    for host in hosts:
-        if isinstance(host, dict) and host.get("host_id") == host_id:
-            return host_id
-    return None
+    host = _get_host(base_url=base_url, host_id=host_id)
+    return host_id if host is not None else None
 
 
 def _gateway_inference_for_host(*, base_url: str, host_id: str) -> dict[str, Any] | None:
     """
-    Read this host's ``gateway_inference`` map from ``GET /v1/hosts``.
+    Read this host's ``gateway_inference`` map from ``GET /v1/hosts/{host_id}``.
 
     :param base_url: Omnigent server base URL.
     :param host_id: Host id to match, e.g. ``"host_abc123"``.
     :returns: The map, or ``None`` when the host, the field, or the request is
         unavailable (all of which mean "unknown", which does not gate).
     """
-    payload = _get_json(base_url=base_url, path="/v1/hosts", host_id=host_id)
-    hosts = payload.get("hosts") if isinstance(payload, dict) else None
-    if not isinstance(hosts, list):
-        return None
-    for host in hosts:
-        if not isinstance(host, dict) or host.get("host_id") != host_id:
-            continue
-        gateway = host.get("gateway_inference")
-        return gateway if isinstance(gateway, dict) else None
-    return None
+    host = _get_host(base_url=base_url, host_id=host_id)
+    gateway = host.get("gateway_inference") if host is not None else None
+    return gateway if isinstance(gateway, dict) else None
+
+
+def _get_host(*, base_url: str, host_id: str) -> dict[str, Any] | None:
+    """
+    Read one host row with ``GET /v1/hosts/{host_id}``.
+
+    The by-id read costs one row; the full ``GET /v1/hosts`` list can run to
+    tens of thousands of rows for some users.
+
+    :param base_url: Omnigent server base URL.
+    :param host_id: Host id to read, e.g. ``"host_abc123"``.
+    :returns: The host object, or ``None`` when the server does not return
+        that host (404/403/any failure, or a body for a different id).
+    """
+    path = f"/v1/hosts/{urllib.parse.quote(host_id, safe='')}"
+    host = _get_json(base_url=base_url, path=path, host_id=host_id)
+    return host if host.get("host_id") == host_id else None
 
 
 def _gateway_state(gateway: dict[str, Any], harness: str) -> Any:
