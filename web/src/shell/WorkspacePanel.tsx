@@ -93,6 +93,7 @@ import {
 } from "@/lib/chromeBrowserLinks";
 import { browserViewId, useBrowserTabs } from "@/hooks/useBrowserTabs";
 import { useInertRef } from "@/hooks/useInertRef";
+import { draggableWidth } from "@/hooks/useResizableInlinePanel";
 import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "./WorkspaceMaskPlaceholder";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
 import { useWorkspaceTabHotkeys } from "@/hooks/useWorkspaceTabHotkeys";
@@ -2685,8 +2686,8 @@ function WorkspacePanelImpl({
         maximized
           ? undefined
           : ({
-              width: open ? width : 0,
-              "--omnigent-reserved-width": `${width}px`,
+              width: open ? draggableWidth(width, resizing) : 0,
+              "--omnigent-reserved-width": draggableWidth(width, resizing),
             } as CSSProperties)
       }
     >
@@ -2698,7 +2699,7 @@ function WorkspacePanelImpl({
           // never shows the outgoing session's contents but pays no full recalc.
           masked && "[content-visibility:hidden]",
         )}
-        style={{ width: maximized ? "100%" : width }}
+        style={{ width: maximized ? "100%" : draggableWidth(width, resizing) }}
       >
         {/* Left-edge horizontal resize handle — suppressed while maximized. */}
         {!maximized && <WorkspaceRailEdgeHandle handleProps={handleProps} pending={pending} />}

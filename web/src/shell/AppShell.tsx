@@ -184,7 +184,7 @@ import {
   livenessRowFromSession,
   useSessionLiveness,
 } from "@/hooks/useSessionLiveness";
-import { useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
+import { draggableWidth, useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
 import { FactoryLeadPortrait } from "@/projectHome/FactorySessionIdentity";
@@ -1401,12 +1401,15 @@ function AppShellImpl() {
     preferredContentWidth: preferredConversationWidth,
     handleProps: inlinePanelHandleProps,
     isDragging: inlinePanelResizing,
+    headerOffsetRef: inlinePanelHeaderOffsetRef,
   } = useResizableInlinePanel(
     railWidthSessionId,
     inlinePanelMinWidth,
     (sidebarOpen ? sidebarWidth : 0) + (canvasMode ? canvasReservedWidth : 0),
     rootSessionResolved && !warmRailSessionId,
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
+    // Canvas sizes its column from the panel width, so it follows a drag live.
+    canvasMode,
   );
   // How many children are actively working — surfaced in the tab badge so
   // "something's happening" is visible without opening the panel.
@@ -3609,8 +3612,9 @@ function AppShellImpl() {
   // Only an inline rail, or a Factory board's tools column, takes room beside the header;
   // below md the rail is a drawer.
   let headerRightOffset = "0px";
-  if (workspacePanelVisible && !mobileViewport) headerRightOffset = `${inlinePanelWidth}px`;
-  else if (projectHomeName !== null && projectToolsWidth !== null) {
+  if (workspacePanelVisible && !mobileViewport) {
+    headerRightOffset = draggableWidth(inlinePanelWidth, inlinePanelResizing);
+  } else if (projectHomeName !== null && projectToolsWidth !== null) {
     headerRightOffset = projectToolsWidth;
   }
   // ⇧⌘F and its ⌘K row: a hidden workspace opens straight into full screen.
@@ -3867,6 +3871,7 @@ function AppShellImpl() {
                     conversationId={headerConversationId}
                     workspaceConversationId={columnConversationId ?? null}
                     workspacePanelOffset={headerRightOffset}
+                    workspacePanelOffsetRef={inlinePanelHeaderOffsetRef}
                     // The switch reads the routed session's view, so it waits for the route.
                     viewToggleHidden={columnPending}
                     workingDirectory={
