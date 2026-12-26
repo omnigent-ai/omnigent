@@ -57,3 +57,17 @@ What an uploaded revision declares beside its page. Read it before writing a rev
   instruction. `schedule` is an optional RRULE such as
   `FREQ=WEEKLY;BYDAY=MO;BYHOUR=8;BYMINUTE=0`. Prefer this to an automation
   button on the page.
+
+## Record shape and change notices
+
+- Limits: a record is at most 32 KiB of compact JSON, a collection holds at most 1,000 records, a space has at
+  most 16 collections, and a `list` page takes 1 to 200 records.
+- A `list` page reads every record it returns. On a store that reads records one at a time, a page of 50 small
+  records makes about 50 reads, so a page loads faster from a few records than from many tiny ones.
+- `data.v1.changes` reports the collections that moved, not the records. Without live push, a watch re-reads its
+  first page after any change to its collection; with live push, a change notice names the records that moved,
+  and a watch re-reads only when its records differ. So keep a record that changes often out of a collection of
+  many records that rarely change, or each write to it makes every watcher re-read the others.
+- There is no partial update: `replace` stores the whole value as a new version, and a live record keeps every
+  version in its history. A large record that changes often adds a full copy of its value on every change, and
+  two writers of one record get `CONFLICT`, so don't pack items that are edited separately into one record.
