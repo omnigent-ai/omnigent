@@ -107,6 +107,7 @@ def test_invalid_times_are_rejected(args: dict[str, object], error: str) -> None
     assert error in result
 
 
+@pytest.mark.usefixtures("frozen_recurrence_clock")
 @pytest.mark.parametrize(
     "created,delay",
     [

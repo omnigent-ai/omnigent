@@ -72,8 +72,8 @@ import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryConnectionsMenu, useFactoryConnectionsAvailable } from "./FactoryConnectionsMenu";
-import { reviewerEmptyStateText, teamAccess } from "./FactoryTeamDialog";
-import { useReviewerSetupNeeded } from "./FactoryReviewerStatus";
+import { teamAccess } from "./FactoryTeamDialog";
+import { REVIEWER_SETUP_ATTENTION, useReviewerSetupNeeded } from "./FactoryReviewerStatus";
 import { AttentionCount, AttentionDot } from "./FactoryAttentionBadges";
 import { ProjectLeadButton, useProjectLeadToggle } from "./ProjectLeadButton";
 import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
@@ -651,9 +651,9 @@ function ProjectHomeActionsMenu({
   const teamNeeds = useReviewerSetupNeeded(
     isMobile ? factory.projectId : null,
     factory.owner,
-    factory.reviewWorkflow,
+    factory.reviewStage,
   )
-    ? reviewerEmptyStateText(true)
+    ? REVIEWER_SETUP_ATTENTION
     : null;
   const { canCreateSession } = factory;
   const stagesProjectId = factory.canEdit ? factory.projectId : null;

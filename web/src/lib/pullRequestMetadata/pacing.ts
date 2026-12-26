@@ -1,5 +1,5 @@
-// How often an entry is confirmed while someone looks at it. The browser's clock schedules
-// reads; only the host's `read_at` orders their answers.
+// How often an entry is confirmed on its own while it's shown. The browser's clock schedules
+// reads; only the host's `read_at` orders answers.
 
 import type { CatalogEntry } from "./types";
 
@@ -10,13 +10,18 @@ export const DAY_MS = 24 * HOUR_MS;
 
 /** Due times round up to this, so pull requests due together share one call. */
 export const DUE_STEP_MS = 5 * SECOND_MS;
-/** CI asked about less recently than this is read again. */
-export const CI_CONFIRM_MS = 5 * MINUTE_MS;
-/** An open pull request's review states are read again this often while shown. */
-export const REVIEWS_REFRESH_MS = 10 * MINUTE_MS;
-/** An idle tab confirms this many times less often. */
-export const IDLE_FACTOR = 4;
+/** CI asked about less recently than this is read again with the next confirmation. */
+export const CI_CONFIRM_MS = 30 * MINUTE_MS;
+/** A tab nobody has used for this long checks pending CI every 15 minutes and the rest hourly. */
 export const IDLE_AFTER_MS = 3 * MINUTE_MS;
+/** Pending CI is checked this long after its last read, doubling while it stays pending. */
+export const PENDING_CI_FIRST_MS = 3 * MINUTE_MS;
+export const PENDING_CI_MAX_MS = 15 * MINUTE_MS;
+/**
+ * The backstop: a shown open pull request is confirmed at least this often in an idle tab,
+ * and its review states read at least this often, whatever else says they're current.
+ */
+export const BACKSTOP_MS = 60 * MINUTE_MS;
 
 /** What the tab asking for a key is doing. */
 export interface Activity {
@@ -27,27 +32,28 @@ export interface Activity {
 }
 
 /**
- * How long after an entry's last answer to confirm it, or null for never automatically:
- * merged pull requests change only on Refresh, opening them, or a mutation's answer.
+ * How long after an entry's last answer to confirm it on its own, or null for never on its
+ * own (closed, merged and missing ones): open pull requests every 15 minutes, drafts
+ * every 30, pending CI from 3 minutes doubling to 15. An idle tab watches pending CI every
+ * 15 minutes and the rest hourly.
+ *
+ * @param pendingReads How many reads in a row have found its CI still pending.
  */
-export function confirmationInterval(entry: CatalogEntry, activity: Activity): number | null {
-  const base = baseInterval(entry);
-  if (base === null) return null;
-  return activity.idleMs >= IDLE_AFTER_MS ? base * IDLE_FACTOR : base;
-}
-
-function baseInterval(entry: CatalogEntry): number | null {
-  if (entry.status === "missing") return 10 * MINUTE_MS;
-  const { state, isDraft, ci, updatedAt } = entry.data;
-  if (state === "MERGED") return null;
-  if (state === "CLOSED") return DAY_MS;
-  if (ci?.rollup === "pending") return 30 * SECOND_MS;
-  if (isDraft) return 15 * MINUTE_MS;
-  // Without an update time, treat it as recently active so it isn't left stale.
-  const age = updatedAt === undefined ? 0 : Date.now() - updatedAt;
-  if (age < HOUR_MS) return MINUTE_MS;
-  if (age < DAY_MS) return 5 * MINUTE_MS;
-  return 15 * MINUTE_MS;
+export function confirmationInterval(
+  entry: CatalogEntry,
+  activity: Activity,
+  pendingReads = 0,
+): number | null {
+  if (entry.status === "missing") return null;
+  const { state, isDraft, ci } = entry.data;
+  // Without a state, it's read as open so it isn't left stale.
+  if (state === "MERGED" || state === "CLOSED") return null;
+  if (ci?.rollup === "pending")
+    return activity.idleMs >= IDLE_AFTER_MS
+      ? PENDING_CI_MAX_MS
+      : Math.min(PENDING_CI_FIRST_MS * 2 ** pendingReads, PENDING_CI_MAX_MS);
+  if (activity.idleMs >= IDLE_AFTER_MS) return BACKSTOP_MS;
+  return isDraft ? 30 * MINUTE_MS : 15 * MINUTE_MS;
 }
 
 /** `time` rounded up to the next due step. */

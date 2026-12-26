@@ -15,6 +15,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { factoryKeys, setHomeSpace, writeErrorMessage } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import { useSpaces } from "@/spaces/ui/spaceQueries";
 import { readFactorySettings } from "./useFactoryProject";
@@ -54,14 +55,26 @@ export function FactoryHomeSpaceDialog({
   }, [projectId]);
 
   const save = useMutation({
-    mutationFn: (spaceId: string | null) => setHomeSpace(projectId, spaceId),
-    onSuccess: (updated, spaceId) => {
+    mutationFn: ({
+      spaceId,
+      expectedHomeSpaceId,
+    }: {
+      spaceId: string | null;
+      expectedHomeSpaceId?: string;
+    }) => setHomeSpace(projectId, spaceId, expectedHomeSpaceId),
+    onSuccess: (updated, { spaceId }) => {
       queryClient.setQueryData(factoryKeys.settings(projectId), updated);
       void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
       // Do not navigate after the dialog unmounts or switches to another project.
       if (activeProject.current !== projectId) return;
       onSaved?.(spaceId);
       onClose();
+    },
+    onError: (error) => {
+      if (error instanceof ApiError && error.status === 409) {
+        setChosenId(undefined);
+        void queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) });
+      }
     },
   });
   if (removeHomeSpaceFor !== null && removeHomeSpaceFor !== currentId && !save.isPending) {
@@ -86,7 +99,7 @@ export function FactoryHomeSpaceDialog({
           save.isError ? `Couldn’t remove Home space: ${writeErrorMessage(save.error)}` : undefined
         }
         onClose={() => setRemoveHomeSpaceFor(null)}
-        onConfirm={() => save.mutate(null)}
+        onConfirm={() => save.mutate({ spaceId: null, expectedHomeSpaceId: removeHomeSpaceFor })}
       />
     );
   }
@@ -211,7 +224,7 @@ export function FactoryHomeSpaceDialog({
               type="button"
               disabled={!canSave}
               onClick={() => {
-                if (selectedId !== null) save.mutate(selectedId);
+                if (selectedId !== null) save.mutate({ spaceId: selectedId });
               }}
             >
               Save

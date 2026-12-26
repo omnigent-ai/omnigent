@@ -26,7 +26,6 @@ import { useLinkedSpacesSync, useSpace } from "./spaceQueries";
 export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
   const location = useLocation();
-  const inApp = spaceOpenIsInApp(location);
   const isMobile = useIsMobileViewport();
   const fullScreen = useMemo(
     () => (isMobile ? true : spaceOpensFullScreen(spaceId)),
@@ -72,10 +71,11 @@ export function SpaceOpenPage() {
   const failed = error !== undefined;
   // A link opened in this tab shows the opening screen until the space is on screen beside its
   // session, instead of the session it moves to (see `opening` in the space rail's store). Each
-  // attempt begins it again, so Retry is covered too.
+  // attempt begins it again, so Retry is covered too. Read in the effect, after the app root
+  // records the committed path in its layout effect.
   useEffect(() => {
-    if (!inApp && !failed) beginSpaceOpening(spaceId, data?.name ?? null);
-  }, [spaceId, inApp, data?.name, attempt, failed]);
+    if (!failed && !spaceOpenIsInApp(location)) beginSpaceOpening(spaceId, data?.name ?? null);
+  }, [spaceId, location, data?.name, attempt, failed]);
   useEffect(() => {
     if (failed) endSpaceOpening(spaceId);
   }, [failed, spaceId]);
