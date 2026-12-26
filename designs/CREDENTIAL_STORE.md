@@ -212,7 +212,9 @@ One route (`routes/host_credentials.py`) serves every provider that registers a
 resolver — connect-only, or on-demand delivery not built yet — returns `404`. A
 new provider is one registry entry, not another hand-copied route + client. The
 resolver is best-effort: a fault degrades to `{"connected": false}` rather than
-a 500, and the token is never persisted in the sandbox.
+a 500. Harnesses fetch the token on demand instead of persisting it in the
+sandbox; the one exception is native Pi, whose runner keeps the Databricks token
+in a private session cache for at most fifteen minutes, bounded by its expiry.
 
 ## Revocation & audit note
 
