@@ -44,7 +44,7 @@ from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.runner.test_routing import _FakeWebSocket
-from tests.server.helpers import create_test_agent, register_test_runner
+from tests.server.helpers import create_test_agent, observe_activity, register_test_runner
 from tests.server.integration.test_session_conversation_read_budget import (
     _conversation_point_reads,
 )
@@ -381,6 +381,7 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         )
                     return interrupted
 
+            observer = observe_activity()
             for as_tool in (True,) if no_stop else (False, True):
                 target, _ = _session_of(_agent_in(db_uri, project))
                 if remote:
@@ -640,6 +641,18 @@ async def test_lead_interrupt_matches_a_persons_stop(
                         assert response.status_code == 202, response.text
                         result = response.json()
                     assert turn.cancelled()
+                    if state in ("lead", "remote"):
+                        # Tool stops have no HTTP response, including across replicas.
+                        # Ignore logs from replicas that refused routing, and the
+                        # interruption marker the runner saves once the turn is cancelled.
+                        (stop,) = [
+                            r
+                            for r in observer.named("session.input")
+                            if r.session_id == target
+                            and r.error is None
+                            and r.body.type == "interrupt"
+                        ]
+                        assert stop.http_status == (None if as_tool else 202)
                     assert target not in receiver.state.active_turns
                     assert store.get_item(target, original[0].id).data == original[0].data
                     outcomes.append(

@@ -533,6 +533,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `agent-pending-draft`: while a session's agent binding is still resolving
   ("Waiting for agents…"), the message box and its reply-quote text stay
   editable and selectable; only sending waits for the agent.
+- `access-lock`: a collaborator without edit access can't message the agent.
+  The message box is disabled and reads "You have read-only access to this
+  session" for a Viewer, or "You have comment-only access to this session" for a
+  Commenter, who can still comment on the session's files. Send and Interrupt
+  are unavailable, and Escape doesn't stop a running turn. A structural
+  read-only reason, such as a mirrored transcript, replaces either placeholder.
 - `browser-pointer-queue`: desktop Design-mode instructions (older shells) follow
   the same queue and always-steer preference, keeping their element screenshots.
   Annotate/Draw requests skip the queue: they wait in their own outbox, saved in
@@ -793,10 +799,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   automatic-review mode (Auto on Claude, Approve for me on Codex), or its default
   where Factory offers none, and the note says so. An agent whose Lead can't
   start (Pi on a server that declares no Pi role mode, or Cursor without Ask,
-  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker shows and keeps the
-  provider's default profile, which the project's sandboxes use; a provider
-  without a default, or whose default it no longer lists, is refused the same
-  way; if it lists profiles, the picker reads **No default profile**. File tags
+  Plan or Auto-review) gets a note and a disabled Create. In a sandbox, the profile picker is hidden,
+  because the project's sandboxes use the provider's default profile; ✕ brings
+  it back with the composer's pick. A provider without a default, or whose
+  default it no longer lists, is refused the same way. File tags
   work only when the project uses the current folder. Create makes the folder
   and project, then
   opens its Lead with the prompt and tags. A failed create keeps the prompt and

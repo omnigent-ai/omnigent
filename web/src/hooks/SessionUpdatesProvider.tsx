@@ -50,6 +50,8 @@ import {
   withPendingTitle,
 } from "@/hooks/useConversations";
 import { muteReadMarker, onMuteRecheck, reconcileMuteLabel } from "@/lib/sessionMute";
+import { sessionBelongsToProject } from "@/shell/sidebarNav";
+import { compareSessionRows } from "@/lib/sidebarData";
 import {
   type ConversationsInfiniteData,
   type MembershipChange,
@@ -62,6 +64,7 @@ import {
   mergeItemsIntoPages,
   nullsToUndefined,
   parseProjectSessionsQueryKey,
+  refreshRecentlyCreated,
   removeIdsFromPages,
   settleOpenSessionRow,
   unmarkRecentlyCreated,
@@ -103,7 +106,8 @@ function listIds(data: ConversationsInfiniteData | undefined): Set<string> {
 }
 
 /**
- * Overlay wire items onto every cached `["conversations", ...]` variant.
+ * Overlay wire items onto every cached session list: each `["conversations", ...]`
+ * variant and each project folder's own `["project-sessions", ...]` list.
  *
  * @param queryClient - The app QueryClient.
  * @param items - Wire items from a snapshot/changed frame.
@@ -131,6 +135,11 @@ function applyItemsToCache(
   const readMarker = muteReadMarker();
   for (const item of items) {
     if (isSessionDeleting(item.id)) continue;
+    // A kept-alive row's own copy stands in once no cache holds the row, so it
+    // follows the stream too, or a remote move would restore it where it was.
+    // It takes the server's row: reads overlay pending writes, which a failed
+    // archive or move must not leave behind in it.
+    refreshRecentlyCreated(nullsToUndefined(item));
     itemsById.set(
       item.id,
       nullsToUndefined(
@@ -210,8 +219,9 @@ function applyItemsToCache(
     // Surface a brand-new watched session (a create here or elsewhere, a share)
     // at the top now, instead of after the debounced refetch (which lags the
     // search index). An unfiled row is fully placed → mark it found so it skips
-    // that refetch; a filed row can't be placed in its folder locally → leave it
-    // missing so the folder still reconciles via the scheduled refetch.
+    // that refetch. A filed row is placed by its folder's own list below; while
+    // no cached folder list takes it, it stays missing so its folder still
+    // reconciles via the scheduled refetch.
     const missingHere = new Map([...itemsById].filter(([id]) => !found.has(id)));
     const { data: next, inserted } = insertNewRowsIntoPages(
       merged,
@@ -238,21 +248,49 @@ function applyItemsToCache(
   const projectEntries = queryClient.getQueriesData<ConversationsInfiniteData>({
     queryKey: ["project-sessions"],
   });
+  const projects = queryClient.getQueryData<ProjectSummary[]>(["projects"]);
   for (const [key, data] of projectEntries) {
     const filters = filtersFromProjectQueryKey(key);
     const {
-      data: next,
+      data: merged,
       found,
       needsRefetch,
       changes: listChanges,
     } = mergeItemsIntoPages(data, itemsById, filters);
     for (const id of found) foundAnywhere.add(id);
     noteChanges(listChanges);
+    // Insert sessions newly filed under this folder (a create, a fork, a remote
+    // move) at their sort positions now instead of on its next refetch; the
+    // archived slice takes none. The keep-alive holds each one while the folder's
+    // fetch lags the write. It covers only the first page, so one sorting below
+    // that page stays missing and the folder refetches.
+    const { project: folderName, sortBy } = parseProjectSessionsQueryKey(key);
+    const folder = {
+      id: projects?.find((p) => p.name === folderName)?.id ?? null,
+      name: folderName,
+    };
+    const missingHere = new Map(
+      [...itemsById].filter(
+        ([id, wire]) => !found.has(id) && sessionBelongsToProject(wire, folder, viewerId ?? null),
+      ),
+    );
+    const { data: next, inserted } = insertNewRowsIntoPages(
+      merged,
+      missingHere,
+      filters,
+      skipInsert,
+      viewerId,
+      (a, b) => compareSessionRows(a, b, sortBy),
+    );
+    for (const row of inserted) {
+      foundAnywhere.add(row.id);
+      markRecentlyCreated(row);
+    }
     if (next !== data) queryClient.setQueryData(key, next);
     lists.push({
       queryHash: hashKey(key),
       filters,
-      folder: parseProjectSessionsQueryKey(key).project,
+      folder: folderName,
       ids: listIds(next),
       needsRefetch,
     });
