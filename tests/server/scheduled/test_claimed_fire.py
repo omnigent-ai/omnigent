@@ -25,6 +25,7 @@ import pytest
 
 from omnigent.db.account_authority import account_checks_scope
 from omnigent.entities import ErrorData, ScheduledTask, ScheduledTaskRun
+from omnigent.errors import WrongReplicaError
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -3847,6 +3848,50 @@ async def test_a_timer_wake_reads_the_sandboxs_host_row_after_its_policy_check(
     else:
         # The dropped sandbox's replacement starts with its recovery claim.
         assert hosts.recovery_claims == [_SANDBOX_HOST_ID]
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
+@pytest.mark.parametrize("prompt_begun", [False, True], ids=["prompt_unsent", "prompt_begun"])
+async def test_a_wake_whose_host_tunnel_moved_hands_the_firing_back_while_unsent(
+    store, monkeypatch, caplog, repeat, prompt_begun
+) -> None:
+    """The host's tunnel came up on another replica mid-wake, so that replica claims the firing.
+
+    Once the prompt may be on its way, the firing fails as any other would.
+    """
+    import omnigent.server.routes._host_launch as host_launch
+
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    # The host is offline here, so the workspace route runs the firing itself.
+    claimed = _claim_timer(store, repeat=repeat, host_id=None)
+    sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID, labels={}))
+    hosts = FakeHostStore(
+        {_SANDBOX_HOST_ID: _FakeHost(_SANDBOX_HOST_ID, "local", sandbox_provider="agent_sandbox")}
+    )
+    woken: list[str] = []
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        woken.append(conv.id)
+        if prompt_begun:
+            await fire_mod._PROMPT_SEND_PROGRESS.get().begin()
+        raise WrongReplicaError(
+            f"host {_SANDBOX_HOST_ID} is live on another replica", host_id=_SANDBOX_HOST_ID
+        )
+
+    await ClaimedRunExecutor(
+        _timer_deps(store, conversation_store=sessions, host_store=hosts), launch_dispatch=dispatch
+    ).fire(claimed.task, claimed.lease)
+    assert woken == [_CONV_ID]
+    if prompt_begun:
+        assert _startup_outcomes(caplog) == [("failed", "launch_failed")]
+        saved = store.get(claimed.task.id)
+        assert saved is None or saved.host_id is None
+        return
+    assert _startup_outcomes(caplog) == [("skipped", "timer_host_moved")]
+    handed_back = store.get(claimed.task.id)
+    assert (handed_back.state, handed_back.host_id) == ("active", _SANDBOX_HOST_ID)
+    assert handed_back.next_run_at == claimed.task.next_run_at + 1
 
 
 @pytest.mark.parametrize("cancelled", ["before_the_hand_back", "after_it"])
