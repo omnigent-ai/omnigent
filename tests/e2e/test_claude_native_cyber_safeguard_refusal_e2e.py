@@ -1,11 +1,11 @@
-"""E2E: a model's cybersecurity safeguard refusal is reported as a safeguard refusal.
+"""E2E: a provider's safeguard, credential or request rejection gets its specific code.
 
 A real server and runner run end to end. The runner launches the session's Claude
 pane in tmux with the real bridge settings and hooks. A STAND-IN ``claude`` executable
 (a test double for Claude Code; no model or provider calls) records the web message in
 its transcript, runs the bridge's real UserPromptSubmit hook, then runs its real
-StopFailure hook with the error Claude Code reports when a gateway-served OpenAI model's
-cybersecurity safeguard refuses the request. The runner's real forwarder fails the turn
+StopFailure hook with the error Claude Code reports when the model provider refuses the
+request. The runner's real forwarder fails the turn
 and the server classifies it; the failed status edge is read off the session's live
 event stream.
 """
@@ -45,7 +45,19 @@ CYBER_REFUSAL = (
     "cyber permissive safeguards, apply for Daybreak access via "
     "https://platform.openai.com/settings/organization/status-and-access before retrying."
 )
-OTHER_REJECTION = "API Error: 400 messages.3.content.0.marks: Extra inputs are not permitted"
+SESSION_SAFEGUARD = (
+    "API Error: Claude Opus 5's safeguards flagged this session "
+    "(https://www.anthropic.com/legal/aup). You may be seeing this for the first time."
+)
+TOKEN_HELPER_FAILED = (
+    "Your apiKeyHelper script is failing · This usually means you need to re-authenticate "
+    "with your provider · Run /status to see the script's error output"
+)
+CALL_ID_TOO_LONG = (
+    "Invalid 'input[312].call_id': string too long. Expected a string with maximum length "
+    "64, but got a string with length 1024 instead."
+)
+OTHER_REJECTION = "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)"
 
 _STANDIN_TUI = r"""
 import datetime, json, os, re, subprocess, sys, termios, tty, uuid
@@ -169,10 +181,13 @@ def _watch_for_failure(
     ("details", "expected_code"),
     [
         pytest.param(CYBER_REFUSAL, "content_policy_refusal", id="cyber-safeguard"),
+        pytest.param(SESSION_SAFEGUARD, "content_policy_refusal", id="session-safeguard"),
+        pytest.param(TOKEN_HELPER_FAILED, "provider_auth_failed", id="token-helper"),
+        pytest.param(CALL_ID_TOO_LONG, "provider_invalid_request", id="call-id-too-long"),
         pytest.param(OTHER_REJECTION, "native_turn_error", id="other-rejection"),
     ],
 )
-def test_cyber_safeguard_refusal_is_a_content_policy_refusal(
+def test_provider_rejection_gets_its_specific_code(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, details: str, expected_code: str
 ) -> None:
     tui = tmp_path / "claude-standin.py"
