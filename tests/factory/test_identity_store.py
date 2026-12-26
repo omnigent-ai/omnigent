@@ -29,7 +29,7 @@ from omnigent.factory.identity_store import (
     SESSION_OVERRIDE_KEYS,
     SqlAlchemyProjectIdentityStore,
 )
-from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.stores.project_store.access import LEVEL_MANAGE
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
@@ -324,42 +324,6 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
         project, identity.id, actor_user_id=OWNER, session_overrides={}
     )
     assert cleared is not None and cleared.session_overrides == {}
-
-
-@pytest.mark.parametrize("limit", ["count", "bytes"])
-def test_permission_clocks_trim_oldest_choice_not_insertion_order(
-    store: SqlAlchemyProjectIdentityStore,
-    project: str,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    limit: str,
-) -> None:
-    roles = [
-        store.create_identity(project, actor_user_id=OWNER, name=f"Role {index}")
-        for index in range(3)
-    ]
-    projects = SqlAlchemyProjectStore(db_uri)
-    for index, at in ((0, 10), (1, 20), (0, 30), (2, 40)):
-        monkeypatch.setattr(identity_store, "now_epoch_us", lambda at=at: at)
-        store.update_identity(
-            project,
-            roles[index].id,
-            actor_user_id=OWNER,
-            session_overrides={"permission_mode": "auto" if at == 30 else "plan"},
-        )
-        clocks = factory_settings(projects.get(project, user_id=OWNER).config)[
-            identity_store.ROLE_PERMISSION_CLOCKS_SETTING
-        ]
-        if at == 30:
-            if limit == "count":
-                monkeypatch.setattr(identity_store, "IDENTITY_MAX_COUNT", 1)
-            else:
-                monkeypatch.setattr(
-                    identity_store,
-                    "ROLE_PERMISSION_CLOCKS_MAX_BYTES",
-                    len(json.dumps(clocks, separators=(",", ":"))) + 1,
-                )
-    assert set(clocks) == {roles[0].id, roles[2].id}
 
 
 def test_only_tuning_overrides_are_open_to_managers() -> None:

@@ -3402,6 +3402,7 @@ async def _resolve_elicitation(
     runner_forwarded: bool = False,
     agents_by_id: Mapping[str, Agent] | None = None,
     person_permission_choice: bool = False,
+    factory: FactoryRuntime | None = None,
 ) -> Literal["stale"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3580,6 +3581,12 @@ async def _resolve_elicitation(
 
                 updates = role_person_permission_labels(conversation, "auto")
                 if updates:
+                    from omnigent.factory.identities import role_fresh_permission_mode
+
+                    fresh_mode = await asyncio.to_thread(
+                        role_fresh_permission_mode, factory, conversation
+                    )
+                    updates = role_person_permission_labels(conversation, "auto", fresh=fresh_mode)
                     updates["omnigent.claude_native.launch_permission_mode"] = "auto"
                 # Record the owner's choice before pinning args, so a label race cannot widen them.
                 if updates and not await asyncio.to_thread(

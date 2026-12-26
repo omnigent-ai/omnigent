@@ -66,13 +66,15 @@ Only project owners can edit **Approvals**.
   reject stale settings with Reload. At each initialization, a role prepares its next harness
   start using the last owner choice from the session's picker, **Approve & switch to
   auto mode**, or the plan card's **Yes, and use auto mode** (`ExitPlanMode` with
-  `allow_all_edits`), unless the role's saved mode changed later. An Editor's approval
-  switches only the live session. Without a proven saved-mode timestamp, the end of the
-  role's last edit is used conservatively; an untouched role uses its creation time.
-  Without a timestamped person choice it uses the saved order. That order is the role's
+  `allow_all_edits`), while the role's fresh-start mode still matches the mode recorded
+  with that choice. An unrelated role edit does not discard it. An Editor's or admin's
+  approval or switch changes only the live session. If the fresh-start mode was unknown
+  when the choice was recorded, its time must be later than the end of the role's last
+  edit (or its creation for an untouched role). Otherwise the saved order applies: the role's
   saved permission mode, then the eligible project default, then the agent definition's
   harness-matched mode or launch settings, then the Factory default. A mode
-  that skips approval is never used. Team shows this saved order for a fresh start;
+  that skips approval is never used. An incompatible saved role mode or agent pin leaves
+  the mode undecided until repaired. Team shows this saved order for a fresh start;
   the session's own picker shows its live mode. A reconnect keeps the live pane and its
   mode; it isn't a harness restart. Agent plan toggles and observations never become
   person choices. The owner's choice is stored in the role's server-owned permission

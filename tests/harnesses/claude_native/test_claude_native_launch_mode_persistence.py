@@ -415,6 +415,7 @@ def test_create_drops_copied_permission_state_labels() -> None:
         LAUNCH_MODE_LABEL: "bypassPermissions",
         REVISION_LABEL: "abc",
         PERMISSION_MODE_LABEL: "auto",
+        PERMISSION_MODE_LABEL.upper(): "plan",
         "user.label": "kept",
     }
     helpers._reject_server_reserved_label_seed(labels, at_creation=True)

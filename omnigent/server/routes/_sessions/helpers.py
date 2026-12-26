@@ -12847,7 +12847,16 @@ def _reject_server_reserved_label_seed(
     }
     if not at_creation:
         server_permission_keys.add(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY.casefold())
-    permission_keys = [key for key in labels if key.casefold() in server_permission_keys]
+    permission_keys = [
+        key
+        for key in labels
+        if key.casefold() in server_permission_keys
+        or (
+            at_creation
+            and key != _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+            and key.casefold() == _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY.casefold()
+        )
+    ]
     if at_creation:
         for key in permission_keys:
             labels.pop(key)

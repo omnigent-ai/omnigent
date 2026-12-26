@@ -5729,7 +5729,7 @@ async def test_smart_routing_role_settings_wait_for_a_concrete_harness(
         "devin-native",
         "transient",
         "cache-recovery",
-        "derive-error",
+        "unsupported-pin",
     ],
 )
 async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
@@ -5738,9 +5738,8 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     tmp_path: Path,
     bundle: str,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    from unittest.mock import Mock, patch
+    from unittest.mock import patch
 
     from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 
@@ -5781,7 +5780,7 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     }.get(bundle)
     cold = bundle in {"cold", "cold-native"}
     transient = bundle in {"transient", "cache-recovery"}
-    cached = explicit_modes is not None or bundle == "derive-error"
+    cached = explicit_modes is not None or bundle == "unsupported-pin"
     inherited_mode = cold or cached or bundle == "cache-recovery"
     SqlAlchemyAgentStore(db_uri).create(
         BROKEN_AGENT_ID,
@@ -5789,25 +5788,24 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
         f"{BROKEN_AGENT_ID}/bundle",
     )
     if cold or transient or cached:
-        harness = bundle if explicit_modes else "codex-native"
+        harness = (
+            bundle
+            if explicit_modes
+            else "claude-native"
+            if bundle == "unsupported-pin"
+            else "codex-native"
+        )
         executor = f"harness: {harness}"
         if bundle == "cursor-native":
             executor += "\n    permission_mode: auto"
+        elif bundle == "unsupported-pin":
+            executor += "\n    permission_mode: read-only"
         LocalArtifactStore(str(tmp_path / "artifacts")).put(
             f"{BROKEN_AGENT_ID}/bundle",
             bundle_files({"config.yaml": _spec("broken-agent", executor)}),
         )
     if cached:
         cache.load_spec(BROKEN_AGENT_ID, f"{BROKEN_AGENT_ID}/bundle")
-    if bundle == "derive-error":
-        from omnigent.factory import role_launch
-
-        caplog.set_level("INFO", logger="omnigent.factory.role_launch")
-        monkeypatch.setattr(
-            role_launch,
-            "_derive_terminal_launch_args_from_spec",
-            Mock(side_effect=ValueError("invalid terminal arguments")),
-        )
     cache.load_spec(IDENTITY_AGENT_ID, f"{IDENTITY_AGENT_ID}/bundle")
     healthy = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
         project_id, actor_user_id=ALICE, name="Healthy", agent_id=IDENTITY_AGENT_ID
@@ -5853,9 +5851,7 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
     )
     [role] = [item for item in listed.json()["data"] if item["id"] == identity_id]
     assert role["saved_permission_mode"] == (None if inherited_mode else "plan")
-    assert role["effective_permission_mode"] == {
-        "derive-error": "approve-for-me",
-    }.get(bundle)
+    assert role["effective_permission_mode"] is None
     if explicit_modes:
         assert role["effective_harness"] == bundle
         assert set(role["available_permission_modes"]) == explicit_modes
@@ -5869,11 +5865,14 @@ async def test_a_role_whose_agent_bundle_is_unreadable_refuses_a_changed_mode(
             assert repaired.json()["effective_permission_mode"] == "auto-review"
         return
     assert role["effective_harness"] == (
-        "codex-native" if bundle in {"cold-native", "derive-error"} else None
+        "codex-native"
+        if bundle == "cold-native"
+        else "claude-native"
+        if bundle == "unsupported-pin"
+        else None
     )
-    if bundle == "derive-error":
-        assert "approve-for-me" in role["available_permission_modes"]
-        assert "Ignoring inapplicable agent permission args" in caplog.text
+    if bundle == "unsupported-pin":
+        assert "default" in role["available_permission_modes"]
         return
     offered = set(role["available_permission_modes"])
     assert offered and not offered & APPROVAL_SKIPPING_PERMISSION_MODES
@@ -6843,6 +6842,7 @@ async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
     assert len(ancestor_reads) == 23, ancestor_reads
 
 
+@pytest.mark.parametrize("actor", ["owner", "admin", "pin-only"])
 @pytest.mark.parametrize(
     "harness,initial,selected,picker",
     [
@@ -6858,6 +6858,7 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     initial: str,
     selected: str,
     picker: str,
+    actor: str,
 ) -> None:
     from omnigent.factory.role_launch import (
         ROLE_PERMISSION_MODE_LABEL_KEY,
@@ -6871,14 +6872,19 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     native = (
         CLAUDE_NATIVE_CODING_AGENT if harness == "claude-native" else CODEX_NATIVE_CODING_AGENT
     )
-    monkeypatch.setitem(AGENT_SPECS, NATIVE_AGENT_ID, (native.agent_name, f"harness: {harness}"))
+    monkeypatch.setitem(
+        AGENT_SPECS,
+        NATIVE_AGENT_ID,
+        (native.agent_name, f"harness: {harness}\n    permission_mode: {initial}"),
+    )
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     SqlAlchemyProjectIdentityStore(db_uri).update_identity(
         project_id,
         identity_id,
         actor_user_id=ALICE,
-        session_overrides={"permission_mode": initial},
+        agent_id=NATIVE_AGENT_ID,
+        session_overrides={"permission_mode": initial} if actor != "pin-only" else {},
     )
     store = SqlAlchemyConversationStore(db_uri)
     session = store.create_conversation(
@@ -6895,7 +6901,13 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
             ROLE_PERMISSION_MODE_LABEL_KEY: initial,
         },
     )
+    if actor == "pin-only":
+        spec = client._transport.app.state.factory.agent_cache.load_spec(
+            NATIVE_AGENT_ID, f"{NATIVE_AGENT_ID}/bundle"
+        )
+        assert spec.executor.config["permission_mode"] == initial
     permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("admin@example.test", is_admin=True)
     permissions.grant(ALICE, session.id, LEVEL_OWNER)
     permissions.grant(BOB, session.id, LEVEL_EDIT)
     runner = install_recording_runner(monkeypatch)
@@ -6906,14 +6918,22 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         assert (
             store.get_conversation(session.id).terminal_launch_args == session.terminal_launch_args
         )
-        response = await client.patch(url, json={picker: selected}, headers=HEADERS)
+        headers = {"X-Forwarded-Email": "admin@example.test"} if actor == "admin" else HEADERS
+        response = await client.patch(url, json={picker: selected}, headers=headers)
         assert response.status_code == 200, response.text
         resumed = store.get_conversation(session.id)
         assert resumed is not None
         assert resumed.terminal_launch_args == role_permission_args(harness, selected)
         person_choice = role_person_permission_choice(resumed.labels)
-        assert person_choice is not None
-        assert person_choice["mode"] == selected and person_choice["at"] > 0
+        if actor == "admin":
+            assert person_choice is None
+        else:
+            assert person_choice is not None
+            assert person_choice["mode"] == selected and person_choice["at"] > 0
+            if actor == "pin-only":
+                assert "fresh" not in person_choice
+            else:
+                assert person_choice["fresh"] == initial
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
@@ -8968,10 +8988,10 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     with recorded_statements(db_uri) as statements:
         moved = await move(off, solo_role, other_id)
     assert moved.status_code == 200, moved.text
-    # An exact real-route SQL budget: the off path reads no session owner. Five are the
-    # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
-    # fresh app, which it then remembers.
-    assert len(statements) == 71, statements
+    # Combined access avoids two admin/grant SELECTs and their four setup PRAGMAs;
+    # conversation/label/provenance reads remain. Five statements are the fresh app's
+    # one-time Mac Chrome provenance check.
+    assert len(statements) == 65, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}

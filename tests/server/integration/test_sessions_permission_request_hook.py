@@ -893,16 +893,23 @@ async def test_permission_request_hook_auto_mode_round_trip(
     answerer: str,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
+    from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
     from omnigent.factory.role_launch import (
         role_permission_config_labels,
         role_person_permission_choice,
         role_person_permission_labels,
     )
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
     from omnigent.native.native_coding_agents import CLAUDE_NATIVE_CODING_AGENT
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 
     client = auth_client
     client.headers["X-Forwarded-Email"] = "owner@example.test"
@@ -912,10 +919,36 @@ async def test_permission_request_hook_auto_mode_round_trip(
     editor = answerer.startswith("editor")
     role = tool_name == "Bash" and permission_mode == "default" and answerer != "non-role-url"
     if role:
+        import uuid
+
+        auth_app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        project_id = uuid.uuid4().hex
+        projects = SqlAlchemyProjectStore(db_uri)
+        projects.create(project_id, "Factory", "owner@example.test")
+        factory = FactoryRuntime(
+            db_uri,
+            enabled_for=auth_app.state.factory_enabled_for,
+            access_provider=SqlProjectShareProvider(db_uri),
+            may_be_enabled=lambda: auth_app.state.feature_flags.may_be_enabled(Feature.FACTORY),
+            conversation_store=store,
+            project_store=projects,
+        )
+        monkeypatch.setattr(auth_app.state, "factory", factory)
+        request.addfinalizer(factory.close)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id="owner@example.test", changes={"enabled": True}
+        )
+        identity = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+            project_id,
+            actor_user_id="owner@example.test",
+            name="Reviewer",
+            session_overrides={"permission_mode": "default"},
+        )
+        store.set_conversation_project(session_id, project_id)
         store.set_labels(
             session_id,
             {
-                PROJECT_IDENTITY_LABEL_KEY: "reviewer",
+                PROJECT_IDENTITY_LABEL_KEY: identity.id,
                 "omnigent.wrapper": CLAUDE_NATIVE_CODING_AGENT.wrapper_label,
                 **role_permission_config_labels(
                     "claude-native", "default", ["--permission-mode", "default"]
@@ -1006,6 +1039,7 @@ async def test_permission_request_hook_auto_mode_round_trip(
     assert (person is not None) == (role and not editor)
     if role and not editor:
         assert person is not None and person["mode"] == "auto"
+        assert person["fresh"] == "default"
         assert saved.terminal_launch_args == ["--permission-mode", "auto"]
     elif role:
         assert saved.terminal_launch_args == before.terminal_launch_args

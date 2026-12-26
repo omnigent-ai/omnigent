@@ -74,8 +74,10 @@ from omnigent.errors import (
     StaleCursorError,
     WrongReplicaError,
 )
+from omnigent.factory.identities import role_fresh_permission_mode
 from omnigent.factory.role_launch import (
     ROLE_PERMISSION_CONFIG_LABEL_KEY,
+    is_top_level_role_session,
     role_person_permission_labels,
 )
 from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_side_chat_child
@@ -170,6 +172,9 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
+)
+from omnigent.server.routes._auth_helpers import (
+    granted_root_owner as _granted_root_owner,
 )
 from omnigent.server.routes._auth_helpers import (
     is_session_owner as _is_session_owner,
@@ -5461,14 +5466,10 @@ def register_core_routes(
             required_level = LEVEL_EDIT
         # The access check's read of the session serves every check below: nothing is
         # written before them. The check still reads the caller's grants live.
-        pre_write_conv = await _require_access(
-            user_id,
-            session_id,
-            required_level,
-            permission_store,
-            conversation_store,
-            read_conversation=True,
+        patch_access = await _require_access_and_level(
+            user_id, session_id, required_level, permission_store, conversation_store
         )
+        pre_write_conv = patch_access.conversation
         if pre_write_conv is None:  # Without permissions the check reads nothing.
             pre_write_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
@@ -5655,6 +5656,7 @@ def register_core_routes(
             family_pin_value = str(int(time.time() * 1000)) if body.family_pinned else ""
         labels_to_set = dict(body.labels or {})
         person_permission_mode: str | None = None
+        person_fresh_mode: str | None = None
         if PINNED_LABEL_KEY in labels_to_set:
             pin_source = pre_write_conv
             owner_grant = (
@@ -6568,6 +6570,32 @@ def register_core_routes(
                 _codex_plan_enabled,
                 _runner_result,
             )
+        person_owner = False
+        if (
+            live_forward
+            and (
+                requested_permission_mode is not None or requested_codex_approval_mode is not None
+            )
+            and not request_from_agent(request)
+            and is_top_level_role_session(updated)
+        ):
+            owner = _granted_root_owner(
+                patch_access if updated.id == session_id else None,
+                updated,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            )
+            person_owner = (
+                owner
+                if owner is not None
+                else await asyncio.to_thread(
+                    _is_session_owner,
+                    user_id,
+                    updated,
+                    auth_provider=auth_provider,
+                    permission_store=permission_store,
+                )
+            )
         if requested_permission_mode is not None and live_forward:
             if await _session_change_runner_resolvable(session_id, runner_router):
                 _mode_result = await _forward_session_change_to_runner(
@@ -6600,11 +6628,19 @@ def register_core_routes(
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
                 16
             )
-            if not request_from_agent(request):
+            if person_owner:
                 person_permission_mode = _confirmed_permission_mode
-                labels_to_set.update(
-                    role_person_permission_labels(updated, _confirmed_permission_mode)
-                )
+                if role_person_permission_labels(updated, _confirmed_permission_mode):
+                    person_fresh_mode = await asyncio.to_thread(
+                        role_fresh_permission_mode,
+                        getattr(request.app.state, "factory", None),
+                        updated,
+                    )
+                    labels_to_set.update(
+                        role_person_permission_labels(
+                            updated, _confirmed_permission_mode, fresh=person_fresh_mode
+                        )
+                    )
             # The launcher restores the mode from terminal_launch_args, not the
             # label above, so pin the confirmed mode there too — otherwise a
             # relaunch reopens in the launch mode, which is Claude's default
@@ -6664,11 +6700,19 @@ def register_core_routes(
                 _approval_result,
             )
             labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] = requested_codex_approval_mode
-            if not request_from_agent(request):
+            if person_owner:
                 person_permission_mode = requested_codex_approval_mode
-                labels_to_set.update(
-                    role_person_permission_labels(updated, requested_codex_approval_mode)
-                )
+                if role_person_permission_labels(updated, requested_codex_approval_mode):
+                    person_fresh_mode = await asyncio.to_thread(
+                        role_fresh_permission_mode,
+                        getattr(request.app.state, "factory", None),
+                        updated,
+                    )
+                    labels_to_set.update(
+                        role_person_permission_labels(
+                            updated, requested_codex_approval_mode, fresh=person_fresh_mode
+                        )
+                    )
             if (
                 PROJECT_IDENTITY_LABEL_KEY in updated.labels
                 and updated.parent_conversation_id is None
@@ -6729,7 +6773,9 @@ def register_core_routes(
             ):
                 fresh = await asyncio.to_thread(conversation_store.get_conversation, session_id)
                 retry = (
-                    role_person_permission_labels(fresh, person_permission_mode)
+                    role_person_permission_labels(
+                        fresh, person_permission_mode, fresh=person_fresh_mode
+                    )
                     if fresh is not None
                     else {}
                 )

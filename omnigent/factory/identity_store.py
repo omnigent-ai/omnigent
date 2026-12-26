@@ -46,7 +46,6 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
-    now_epoch_us,
     run_write_transaction,
 )
 from omnigent.entities import Project
@@ -99,8 +98,6 @@ IDENTITY_MAX_COUNT = 20
 IDENTITY_NAME_MAX_CHARS = 60
 IDENTITY_INSTRUCTIONS_MAX_BYTES = 8_000
 SESSION_OVERRIDES_MAX_BYTES = 8_192
-ROLE_PERMISSION_CLOCKS_SETTING = "role_permission_mode_clocks"
-ROLE_PERMISSION_CLOCKS_MAX_BYTES = 4_096
 IDENTITY_PAGE_MAX = 100
 
 _STRING_OVERRIDES = frozenset(
@@ -275,68 +272,13 @@ def _serialized_overrides(overrides: Mapping[str, Any]) -> str | None:
     return stored
 
 
-def permission_mode_changed_at(settings: Mapping[str, Any], identity: ProjectIdentity) -> int:
-    """Use a proven field clock, or conservatively the end of the last identity edit."""
-    clocks = settings.get(ROLE_PERMISSION_CLOCKS_SETTING)
-    entry = clocks.get(identity.id) if isinstance(clocks, dict) else None
-    if (
-        isinstance(entry, dict)
-        and "mode" in entry
-        and "identity_updated_at" in entry
-        and entry.get("mode") == identity.session_overrides.get("permission_mode")
-        and entry.get("identity_updated_at") == identity.updated_at
-        and type(entry.get("at")) is int
-        and entry["at"] > 0
-    ):
-        return entry["at"]
+def permission_mode_changed_at(identity: ProjectIdentity) -> int:
+    """Conservatively date a legacy person choice against the role's last edit."""
     return (
         (identity.updated_at + 1) * 1_000_000
         if identity.updated_at is not None
         else identity.created_at * 1_000_000
     )
-
-
-def _store_mode_clock(project: SqlProject, row: SqlProjectIdentity, at: int | None) -> None:
-    """Keep bounded clock metadata under the already-locked project's Factory namespace."""
-    config = decode_config(project.config)
-    settings = _settings(project)
-    previous = settings.get(ROLE_PERMISSION_CLOCKS_SETTING)
-    clocks = dict(previous) if isinstance(previous, dict) else {}
-    if at is None:
-        clocks.pop(row.id, None)
-    else:
-        clocks[row.id] = {
-            "mode": _stored_overrides(row.session_overrides).get("permission_mode"),
-            "at": at,
-            "identity_updated_at": row.updated_at,
-        }
-
-    def clock_time(key: str) -> int:
-        entry = clocks[key]
-        at = entry.get("at") if isinstance(entry, dict) else None
-        return at if type(at) is int else 0
-
-    while len(clocks) > IDENTITY_MAX_COUNT + 1:
-        clocks.pop(min(clocks, key=clock_time))
-    while (
-        clocks
-        and len(json.dumps(clocks, separators=(",", ":"))) > ROLE_PERMISSION_CLOCKS_MAX_BYTES
-    ):
-        clocks.pop(min(clocks, key=clock_time))
-    if clocks == previous:
-        return
-    if clocks:
-        settings[ROLE_PERMISSION_CLOCKS_SETTING] = clocks
-    else:
-        settings.pop(ROLE_PERMISSION_CLOCKS_SETTING, None)
-    config[FACTORY_CONFIG_KEY] = settings
-    try:
-        encoded = encode_config(config)
-    except OmnigentError:
-        # Optional history must not make an otherwise valid role edit exceed the config cap.
-        settings.pop(ROLE_PERMISSION_CLOCKS_SETTING, None)
-        encoded = encode_config(config)
-    project.config = encoded
 
 
 def _owner_only_changes(before: str | None, after: str | None) -> list[str]:
@@ -540,14 +482,6 @@ def _forget_identity(session: Session, project: SqlProject, identity_id: str) ->
     if not isinstance(config.get(FACTORY_CONFIG_KEY), dict):
         return
     settings = open_factory_settings(config[FACTORY_CONFIG_KEY])
-    clocks = settings.get(ROLE_PERMISSION_CLOCKS_SETTING)
-    clock_pruned = isinstance(clocks, dict) and identity_id in clocks
-    if clock_pruned:
-        clocks = {key: value for key, value in clocks.items() if key != identity_id}
-        if clocks:
-            settings[ROLE_PERMISSION_CLOCKS_SETTING] = clocks
-        else:
-            settings.pop(ROLE_PERMISSION_CLOCKS_SETTING, None)
     normalized = normalize_extra_reviewers(session, project.id, settings)
     retired = retired_identities(settings)
     named = retired.pop(identity_id, None) is not None
@@ -571,7 +505,7 @@ def _forget_identity(session: Session, project: SqlProject, identity_id: str) ->
         # Only a person deletes a role, so dropping a reviewer is a person's choice too.
         settings.pop(REVIEWER_CHOICE_OPEN_SETTING, None)
         named = True
-    if named or normalized or clock_pruned:
+    if named or normalized:
         config[FACTORY_CONFIG_KEY] = settings
         project.config = encode_config(config)
         project.updated_at = now_epoch()
@@ -1152,10 +1086,6 @@ class SqlAlchemyProjectIdentityStore:
                     overrides[field] = value
             row.session_overrides = _serialized_overrides(overrides)
             row.updated_at = now_epoch()
-            settings = _settings(project_row)
-            clocks = settings.get(ROLE_PERMISSION_CLOCKS_SETTING)
-            if (isinstance(clocks, dict) and identity.id in clocks) or identity.updated_at is None:
-                _store_mode_clock(project_row, row, permission_mode_changed_at(settings, identity))
             flush_envelope_rows(session)
             return _identity(row, self._session_ids), True
 
@@ -1224,11 +1154,6 @@ class SqlAlchemyProjectIdentityStore:
                 return None
             previous = _identity(row, self._session_ids)
             settings = _settings(project)
-            mode_changed_at = permission_mode_changed_at(settings, previous)
-            clocks = settings.get(ROLE_PERMISSION_CLOCKS_SETTING)
-            refresh_clock = (
-                isinstance(clocks, dict) and previous.id in clocks
-            ) or previous.updated_at is None
             protected = protected_identities(settings)
             router = effective_router(settings, identity_ids(session, key[1]))
             if router is not None:
@@ -1298,15 +1223,8 @@ class SqlAlchemyProjectIdentityStore:
                     _owner_only_changes(row.session_overrides, next_overrides),
                     "change",
                 )
-                if previous.session_overrides.get("permission_mode") != _stored_overrides(
-                    next_overrides
-                ).get("permission_mode"):
-                    mode_changed_at = now_epoch_us()
-                    refresh_clock = True
                 row.session_overrides = next_overrides
             row.updated_at = now_epoch()
-            if refresh_clock:
-                _store_mode_clock(project, row, mode_changed_at)
             flush_envelope_rows(session)
             return previous, _identity(row, self._session_ids)
 

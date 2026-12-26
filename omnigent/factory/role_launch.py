@@ -169,6 +169,16 @@ def role_chosen_permission_mode(
     role_changed_at: int | None = None,
 ) -> str | None:
     """Resolve person, role and eligible project choices without requiring an agent spec."""
+    person_fresh = (
+        _applicable_role_permission_mode(harness, person_choice.get("fresh"))
+        if person_choice is not None
+        else None
+    )
+    if person_fresh is not None:
+        assert person_choice is not None
+        fresh = role_chosen_permission_mode(harness, role_mode, project_mode)
+        person_mode = _applicable_role_permission_mode(harness, person_choice.get("mode"))
+        return person_mode if person_fresh == fresh and person_mode is not None else fresh
     # Missing times from an older writer always retain the saved-order policy.
     person_mode = None
     if (
@@ -179,10 +189,15 @@ def role_chosen_permission_mode(
         and person_choice["at"] > role_changed_at
     ):
         person_mode = person_choice.get("mode")
-    for mode in (person_mode, role_mode, project_mode):
+    for mode, saved_role in ((person_mode, False), (role_mode, True), (project_mode, False)):
         chosen = _applicable_role_permission_mode(harness, mode)
         if chosen is not None:
             return chosen
+        if saved_role and mode is not None and mode not in APPROVAL_SKIPPING_PERMISSION_MODES:
+            raise UnsupportedRolePermissionMode(
+                f"The role's permission mode {mode!r} cannot launch a {harness!r} role",
+                code=ErrorCode.INVALID_INPUT,
+            )
     return None
 
 
@@ -194,9 +209,18 @@ def role_saved_permission_mode(
     spec: AgentSpec | None = None,
     person_choice: Mapping[str, Any] | None = None,
     role_changed_at: int | None = None,
-    refuse_unusable_pin: bool = False,
 ) -> str:
     """Resolve role, eligible project and agent choices before the Factory default."""
+    person_fresh = (
+        _applicable_role_permission_mode(harness, person_choice.get("fresh"))
+        if person_choice is not None
+        else None
+    )
+    if person_fresh is not None:
+        assert person_choice is not None
+        fresh = role_saved_permission_mode(harness, role_mode, project_mode, spec=spec)
+        person_mode = _applicable_role_permission_mode(harness, person_choice.get("mode"))
+        return person_mode if person_fresh == fresh and person_mode is not None else fresh
     chosen = role_chosen_permission_mode(
         harness,
         role_mode,
@@ -214,7 +238,9 @@ def role_saved_permission_mode(
     chosen = _applicable_role_permission_mode(harness, spec_mode)
     if chosen is not None:
         return chosen
-    if refuse_unusable_pin and spec_mode is not None:
+    if spec_mode is not None and not (
+        isinstance(spec_mode, str) and spec_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+    ):
         raise UnsupportedRolePermissionMode(
             f"The agent's permission mode {spec_mode!r} cannot launch a {harness!r} role",
             code=ErrorCode.INVALID_INPUT,
@@ -244,13 +270,25 @@ def _role_permission_record(labels: Mapping[str, str]) -> dict[str, Any] | None:
     return record if isinstance(record, dict) else None
 
 
-def _valid_person_permission_choice(person: object) -> dict[str, Any] | None:
+def _valid_person_permission_choice(person: object, harness: object) -> dict[str, Any] | None:
     if (
         isinstance(person, dict)
         and isinstance(person.get("mode"), str)
         and type(person.get("at")) is int
         and 0 < person["at"] <= now_epoch_us() + 60_000_000
     ):
+        if "fresh" in person:
+            choice = dict(person)
+            fresh = (
+                _applicable_role_permission_mode(harness, choice["fresh"])
+                if isinstance(harness, str)
+                else None
+            )
+            if fresh is None:
+                choice.pop("fresh")
+            else:
+                choice["fresh"] = fresh
+            return choice
         return person
     return None
 
@@ -258,7 +296,11 @@ def _valid_person_permission_choice(person: object) -> dict[str, Any] | None:
 def role_person_permission_choice(labels: Mapping[str, str]) -> Mapping[str, Any] | None:
     """Read a timestamped person choice from the server-owned permission record."""
     record = _role_permission_record(labels)
-    return _valid_person_permission_choice(record.get("person")) if record is not None else None
+    return (
+        _valid_person_permission_choice(record.get("person"), record.get("harness"))
+        if record is not None
+        else None
+    )
 
 
 def is_top_level_role_session(conversation: Conversation) -> bool:
@@ -269,7 +311,9 @@ def is_top_level_role_session(conversation: Conversation) -> bool:
     )
 
 
-def role_person_permission_labels(conversation: Conversation, mode: str) -> dict[str, str]:
+def role_person_permission_labels(
+    conversation: Conversation, mode: str, *, fresh: str | None = None
+) -> dict[str, str]:
     """Record a confirmed person choice separately from pane observations."""
     if not is_top_level_role_session(conversation):
         return {}
@@ -280,10 +324,11 @@ def role_person_permission_labels(conversation: Conversation, mode: str) -> dict
     record = _role_permission_record(conversation.labels)
     if record is None or record.get("harness") != harness:
         return {}
+    person: dict[str, Any] = {"mode": mode, "at": now_epoch_us()}
+    if (fresh_mode := _applicable_role_permission_mode(harness, fresh)) is not None:
+        person["fresh"] = fresh_mode
     return {
-        ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(
-            {**record, "person": {"mode": mode, "at": now_epoch_us()}}, sort_keys=True
-        )
+        ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps({**record, "person": person}, sort_keys=True)
     }
 
 
@@ -362,7 +407,7 @@ def role_permission_config_labels(
         "configured_mode": configured_mode,
         "default_mode": default_mode,
     }
-    if (choice := _valid_person_permission_choice(person)) is not None:
+    if (choice := _valid_person_permission_choice(person, harness)) is not None:
         record["person"] = choice
     return {ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(record, sort_keys=True)}
 

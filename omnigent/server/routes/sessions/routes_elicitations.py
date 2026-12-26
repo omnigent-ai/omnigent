@@ -175,6 +175,7 @@ def register_elicitations_routes(
             resolved_by=_attribution_user(user_id),
             conversation=conv,
             person_permission_choice=person_choice_allowed,
+            factory=getattr(request.app.state, "factory", None),
         )
         await settle_pending_count_writes()
         # Apply any policy writes deferred by the relay tool-call ASK gate

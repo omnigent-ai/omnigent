@@ -55,7 +55,7 @@ from omnigent.factory.identity_store import (
     reviewer_identities,
     reviewer_settings,
 )
-from omnigent.factory.project_settings import factory_settings, validate_reviewers
+from omnigent.factory.project_settings import factory_enabled, factory_settings, validate_reviewers
 from omnigent.factory.role_agents import (
     PreparedAgent,
     effective_native_copy,
@@ -68,7 +68,10 @@ from omnigent.factory.role_agents import (
 from omnigent.factory.role_launch import (
     MissingRolePermissionDefault,
     UnsupportedRolePermissionMode,
+    is_top_level_role_session,
+    role_chosen_permission_mode,
     role_create_permission_args,
+    role_permission_harness,
     role_saved_permission_mode,
 )
 from omnigent.factory.runtime import FactoryRuntime
@@ -92,6 +95,7 @@ from omnigent.server.launch_resolver import (
     resolve_launch_harness,
 )
 from omnigent.spec import AgentSpec
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
@@ -428,7 +432,7 @@ class _RoleAgents:
 
     def session_permission_spec(
         self, identity: ProjectIdentity, conversation: Conversation
-    ) -> tuple[AgentSpec | None, bool]:
+    ) -> tuple[AgentSpec | None, bool, Agent | None]:
         """Resolve an init's agent with one bounded read and only cached spec metadata."""
         explicit, automatic = split_agent_reference(self.project, identity.id, identity.agent_id)
         candidates = (
@@ -440,10 +444,10 @@ class _RoleAgents:
             parsed for key in candidates if isinstance(key, str) and (parsed := parse_id(key))
         }
         if not agent_ids:
-            return None, True
+            return None, True, None
         store, cache = self.factory.agent_store, self.factory.agent_cache
         if store is None or cache is None:
-            return None, False
+            return None, False, None
         loaded = store.get_many(list(agent_ids), include_project=True)
         self.agents.update({key: loaded.get(key) for key in agent_ids})
         settings = self._launch_settings(identity.session_overrides)
@@ -451,7 +455,9 @@ class _RoleAgents:
             # This session already selected its host default; do not look it up again at init.
             session_agent_id = parse_id(conversation.agent_id or "")
             self.defaults[settings.get("host_id")] = loaded.get(session_agent_id or "")
+        agent = None
         try:
+            agent = self.resolve(explicit or automatic, settings)
             _, spec = self.launch(
                 explicit or automatic,
                 identity.session_overrides,
@@ -461,8 +467,8 @@ class _RoleAgents:
                 and not agent_is_role_copy(self.project, identity),
             )
         except OmnigentError:
-            return None, False
-        return spec, spec is not None
+            return None, False, agent
+        return spec, spec is not None, agent
 
     def permission_view(self, identity: ProjectIdentity, *, owner: bool) -> dict[str, Any]:
         """Keep the saved choice visible even when the next start cannot be resolved."""
@@ -479,6 +485,9 @@ class _RoleAgents:
                 self.project, identity.id, identity.agent_id
             )
             role_copy = (identity.id, automatic) if automatic else None
+            agent = self.resolve(
+                explicit, self._launch_settings(identity.session_overrides), role_copy
+            )
             settings = identity_launch_settings(
                 self.project,
                 replace(
@@ -489,9 +498,7 @@ class _RoleAgents:
                         if key != "permission_mode"
                     },
                 ),
-                agent=self.resolve(
-                    explicit, self._launch_settings(identity.session_overrides), role_copy
-                ),
+                agent=agent,
             )
             harness, spec = self.launch(
                 explicit,
@@ -543,9 +550,8 @@ class _RoleAgents:
                 view["effective_permission_mode"] = role_saved_permission_mode(
                     harness or "",
                     saved,
-                    settings.get("permission_mode"),
+                    identity_permission_modes(self.project, identity, agent=agent, spec=spec)[1],
                     spec=spec,
-                    refuse_unusable_pin=True,
                 )
             except (MissingRolePermissionDefault, UnsupportedRolePermissionMode):
                 return view
@@ -625,6 +631,79 @@ def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
     return identity.agent_id == role_agent_id(
         current_workspace_id(), project.id, identity.id, configured
     )
+
+
+def identity_permission_modes(
+    project: Project,
+    identity: ProjectIdentity,
+    *,
+    agent: Agent | None = None,
+    spec: AgentSpec | None = None,
+) -> tuple[str | None, str | None]:
+    """Keep role and project choices separate, using a known selected agent when available."""
+    project_settings = identity_launch_settings(
+        project,
+        replace(
+            identity,
+            session_overrides={
+                key: value
+                for key, value in identity.session_overrides.items()
+                if key != "permission_mode"
+            },
+        ),
+        agent=agent,
+        spec=spec,
+    )
+    return identity.session_overrides.get("permission_mode"), project_settings.get(
+        "permission_mode"
+    )
+
+
+def role_fresh_permission_mode(
+    factory: FactoryRuntime | None, conversation: Conversation
+) -> str | None:
+    """Read only this role and project on an owner switch; never load an agent bundle."""
+    if (
+        factory is None
+        or not is_top_level_role_session(conversation)
+        or conversation.project_id is None
+    ):
+        return None
+    try:
+        if not factory.may_be_enabled():
+            return None
+        project = factory.project(conversation.project_id, refresh_gate=False)
+        identity = factory.identities.get_identity(
+            conversation.project_id, conversation.labels[PROJECT_IDENTITY_LABEL_KEY]
+        )
+        if (
+            project is None
+            or identity is None
+            or not factory.enabled_for(project.user_id)
+            or not factory_enabled(project.config)
+        ):
+            _logger.info("Role permission settings are unavailable for %s", conversation.id)
+            return None
+        role_mode, project_mode = identity_permission_modes(project, identity)
+        if (
+            role_chosen_permission_mode(
+                role_permission_harness(conversation) or "", role_mode, project_mode
+            )
+            is None
+        ):
+            _logger.info("Fresh permission mode requires an agent spec for %s", conversation.id)
+            return None
+        return role_saved_permission_mode(
+            role_permission_harness(conversation) or "", role_mode, project_mode
+        )
+    except Exception as exc:
+        _logger.info(
+            "Could not resolve fresh permission mode for %s: %s",
+            conversation.id,
+            exc,
+            exc_info=True,
+        )
+        return None
 
 
 def identity_launch_settings(
