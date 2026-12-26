@@ -84,6 +84,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "workspace_api_server_access": False,
         "main_session": False,
         "floating_composer": False,
+        "factory_config_templates": False,
         "factory_home_ideas": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,

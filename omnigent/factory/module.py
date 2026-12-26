@@ -26,6 +26,13 @@ from omnigent.factory.access import (
     not_found,
     require_project,
 )
+from omnigent.factory.config_template import (
+    MAX_TEMPLATE_BYTES,
+    ConfigTemplate,
+    invalid,
+    parse_template,
+    template_yaml,
+)
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
@@ -55,6 +62,7 @@ from omnigent.factory.work_rules import (
 )
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
+from omnigent.server.feature_flags import Feature
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import (
@@ -235,6 +243,70 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             response.headers["Cache-Control"] = "no-store"
             response.headers["Access-Control-Expose-Headers"] = "ETag"
         return settings
+
+    async def template_owner(request: Request, project_id: str) -> FactoryCaller:
+        if not request.app.state.feature_flags.enabled(Feature.FACTORY_CONFIG_TEMPLATES):
+            raise not_found()
+        return await require_project(request, project_id, access, owner_only=True, human_only=True)
+
+    template_caller = Annotated[FactoryCaller, Depends(template_owner)]
+
+    @router.get("/projects/{project_id}/factory/template")
+    async def export_template(
+        request: Request, response: Response, caller: template_caller
+    ) -> Any:
+        factory = factory_for(request, caller.project.user_id)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Vary"] = "Accept"
+        document = await asyncio.to_thread(
+            factory.settings.read_config_template, caller.project.id, caller.user_id
+        )
+        if request.headers.get("accept") == "application/yaml":
+            return Response(
+                await asyncio.to_thread(template_yaml, document),
+                media_type="application/yaml",
+                headers={
+                    "Cache-Control": "no-store",
+                    "Vary": "Accept",
+                    "Content-Disposition": 'attachment; filename="factory-template.yaml"',
+                },
+            )
+        return document
+
+    async def template_body(request: Request) -> ConfigTemplate:
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > MAX_TEMPLATE_BYTES:
+                raise invalid("Template exceeds 512 KiB.")
+            data.extend(chunk)
+        return await asyncio.to_thread(parse_template, bytes(data))
+
+    @router.post("/projects/{project_id}/factory/template/preview")
+    async def preview_template(request: Request, caller: template_caller) -> dict[str, Any]:
+        factory = factory_for(request, caller.project.user_id)
+        return await asyncio.to_thread(
+            factory.settings.read_config_template,
+            caller.project.id,
+            caller.user_id,
+            await template_body(request),
+        )
+
+    @router.put("/projects/{project_id}/factory/template")
+    async def import_template(request: Request, caller: template_caller) -> dict[str, Any]:
+        factory = factory_for(request, caller.project.user_id)
+        revision = request.headers.get("if-match")
+        if not revision:
+            raise invalid("Preview the template before importing.")
+        preview, updated = await asyncio.to_thread(
+            factory.settings.import_config_template,
+            caller.project.id,
+            caller.user_id,
+            await template_body(request),
+            revision,
+        )
+        if updated is not None:
+            refresh_after_project_text_edit(request.app, updated)
+        return preview
 
     @router.get("/projects/{project_id}/factory/connections")
     async def get_project_connections(request: Request, caller: reader) -> dict[str, Any]:

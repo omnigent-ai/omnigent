@@ -109,6 +109,7 @@ class Feature(StrEnum):
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
+    FACTORY_CONFIG_TEMPLATES = "factory_config_templates"
     FACTORY_HOME_IDEAS = "factory_home_ideas"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
@@ -710,6 +711,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Run the ⌘K command palette on the fuzzy-matching QuickPick list",
         owner="web",
         review_by_release="0.24.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_CONFIG_TEMPLATES,
+        description="Allow owners to export, preview and import portable Factory configuration",
+        owner="server",
+        review_by_release="0.30.0",
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_HOME_IDEAS,

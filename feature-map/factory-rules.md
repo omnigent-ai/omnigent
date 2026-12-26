@@ -222,3 +222,39 @@ configured from the owner's ⋯ menu **Home space** dialog when both `factory` a
 `spaces` are enabled) sits beside Board and Config and clears `tab=home`
 when searching tickets; the global shell, the right rail, a new editor,
 and ownership transfer remain outside Config.
+
+### Project templates
+
+With Factory and `factory_config_templates` enabled, the project owner can
+open **Config → Advanced → Export template** to download
+`factory-template.yaml` (version 1). Review the file for private text before sharing.
+Secret scanning can
+catch recognizable credentials but cannot identify all sensitive prose.
+
+In another Factory project you own, choose **Import template** and select the
+file (UTF-8 `.yaml` or `.yml`, up to 512 KiB). Use a single YAML document
+with unique keys, without tags, anchors, aliases or merge keys. Quote text
+like `"yes"`, `"00123"` or `"null"`. Use `|` for multiline instructions.
+Review the proposed changes and instructions.
+Agents will follow the imported guidance. **Cancel** discards the preview.
+**Confirm import** applies all changes together after checking the preview
+against the destination again. If the setup changed, reopen the file to
+preview it again.
+
+- The mandate and Lead charter fill empty fields. A different existing value
+  blocks import. Empty incoming text leaves existing guidance alone.
+- Active roles and ticket kinds match by name. Identical definitions are
+  reused. New ones receive local IDs. Different definitions and retired role
+  name collisions block import. Adding kinds is blocked when an approval
+  depends on **No kind**.
+- A different workflow can replace only the default stages of an empty
+  board without saved stage choices or approvals. Stage order, instructions,
+  appearance and end outcomes travel together.
+- Access, credentials, approval rules and decisions, routing, role bindings,
+  agent and host settings, sessions and tickets stay with each project.
+  Check **Agent teams → Routing** and **Approvals** before starting work.
+
+Existing projects require no migration. The flag defaults to off. Older
+servers omit it and older clients ignore it. If a request reaches a server
+without support, retry the preview on a supported server. Unknown template
+versions and fields are refused. Reimporting the same setup adds no duplicates.
