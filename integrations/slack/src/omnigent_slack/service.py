@@ -12,6 +12,7 @@ from omnigent_slack.approvals import (
     Verdict,
 )
 from omnigent_slack.auth_manager import pack_user_key
+from omnigent_slack.code_channels import CodeChannelDetector, set_session_status
 from omnigent_slack.elicitation import ElicitationController, ElicitationTurnState
 from omnigent_slack.models import SlackTurn, ThreadKey, event_is_dm
 from omnigent_slack.notifications import (
@@ -118,6 +119,11 @@ _RUNNER_UNAVAILABLE_TEXT = (
     ":warning: No runner is available for this session yet. Try again in a moment."
 )
 
+# A code channel runs one turn at a time; a message sent meanwhile is not queued.
+_CODE_CHANNEL_BUSY_TEXT = (
+    "I'm still working on the last message. Send yours again when I've answered, or press Stop."
+)
+
 
 class _TurnAborted(Exception):
     """A turn can't proceed; ``text`` is the public user-facing reason to deliver."""
@@ -201,6 +207,7 @@ class SlackOmnigentService:
         server_url: str,
         bot_user_id: str | None = None,
         elicitations: ElicitationCoordinator | None = None,
+        code_channels: CodeChannelDetector | None = None,
     ) -> None:
         self._store = store
         self._pool = pool
@@ -239,6 +246,10 @@ class SlackOmnigentService:
         self._active_threads: set[ThreadKey] = set()
         # In-flight turn tasks, tracked so shutdown can cancel them.
         self._turn_tasks: set[asyncio.Task[None]] = set()
+        # Slack code channels, or ``None`` when the deployment hasn't opted in.
+        self._code_channels = code_channels
+        # Code channels whose turn was stopped from Slack: Stop already set the status.
+        self._stopped_code_channels: set[str] = set()
 
     @property
     def elicitations(self) -> ElicitationCoordinator:
@@ -269,6 +280,12 @@ class SlackOmnigentService:
             event.get("user"),
             body.get("event_id") or event.get("client_msg_id"),
         )
+        code_key = await self._code_channel_key(body, event, client)
+        if code_key is not None:
+            await self._handle_code_channel_event(
+                code_key, body, event, client, context, kind="app_mention"
+            )
+            return
         accepted, bot_user_id = await self._accept_event(body, event, context, kind="app_mention")
         if not accepted:
             return
@@ -323,6 +340,16 @@ class SlackOmnigentService:
             event.get("user"),
             body.get("event_id") or event.get("client_msg_id"),
         )
+        code_key = await self._code_channel_key(body, event, client)
+        if code_key is not None:
+            bot_user_id = self._resolve_bot_user_id(context)
+            if bot_user_id and f"<@{bot_user_id}" in str(event.get("text") or ""):
+                # Its app_mention copy is the one routed; claiming this would dedupe it.
+                return
+            await self._handle_code_channel_event(
+                code_key, body, event, client, context, kind="message"
+            )
+            return
         accepted, bot_user_id = await self._accept_event(body, event, context, kind="message")
         if not accepted:
             return
@@ -372,6 +399,104 @@ class SlackOmnigentService:
         except Exception:
             await self._unclaim_event(body, event)
             raise
+
+    async def _code_channel_key(
+        self, body: dict[str, Any], event: dict[str, Any], client: SlackClientProtocol
+    ) -> ThreadKey | None:
+        """The channel's session key when the event is in a code channel, else ``None``."""
+        if self._code_channels is None or event_is_dm(event):
+            return None
+        channel_id = str(event.get("channel") or "")
+        if not channel_id or not await self._code_channels.is_code_channel(client, channel_id):
+            return None
+        thread_ts = event.get("thread_ts")
+        reply_thread = str(thread_ts) if thread_ts and thread_ts != event.get("ts") else None
+        return ThreadKey.for_code_channel(_team_id(body, event), channel_id, reply_thread)
+
+    async def _handle_code_channel_event(
+        self,
+        key: ThreadKey,
+        body: dict[str, Any],
+        event: dict[str, Any],
+        client: SlackClientProtocol,
+        context: dict[str, Any] | None,
+        *,
+        kind: str,
+    ) -> None:
+        """Run a code-channel message as a turn of the channel's one session.
+
+        Every message is a turn, mentioned or not, threaded or not, from anyone in
+        the channel. The session is owned by whoever started the Slack agent session
+        (else whoever wrote first): every turn runs with the owner's Omnigent login,
+        and the agent gets ``<@author>: text`` so it knows who is talking.
+        """
+        accepted, bot_user_id = await self._accept_event(body, event, context, kind=kind)
+        if not accepted:
+            return
+        try:
+            text = strip_bot_mention(str(event.get("text") or ""), bot_user_id)
+            author = str(event.get("user") or "")
+            if not text or not author:
+                return
+            if key in self._active_threads:
+                await self._notifier.post_ephemeral(client, key, author, _CODE_CHANNEL_BUSY_TEXT)
+                return
+            record = await self._store.get_session(key)
+            owner = record.owner_user_id if record is not None else None
+            if not owner and self._code_channels is not None:
+                owner = self._code_channels.initiator(key.channel_id)
+            owner = owner or author
+            self._logger.info(
+                "Accepted Slack code-channel %s channel=%s author=%s owner=%s chars=%s",
+                kind,
+                key.channel_id,
+                author,
+                owner,
+                len(text),
+            )
+            # Without parent_user_id: every thread in a code channel is the channel's
+            # session, so a reply in someone else's thread is not a foreign thread.
+            owner_event = {k: v for k, v in event.items() if k != "parent_user_id"}
+            owner_event["user"] = owner
+            await self._route_turn(
+                key=key,
+                event=owner_event,
+                text=f"<@{author}>: {text}",
+                client=client,
+                in_channel=True,
+            )
+        except Exception:
+            await self._unclaim_event(body, event)
+            raise
+
+    async def handle_agent_session_stopped(
+        self, *, body: dict[str, Any], event: dict[str, Any], client: SlackClientProtocol
+    ) -> None:
+        """Interrupt a code channel's session when anyone in it presses Stop.
+
+        Slack does not change the status on Stop, so it is set ``active`` here.
+        """
+        if self._code_channels is None:
+            return
+        channel_id = str(event.get("channel") or "")
+        if not channel_id:
+            return
+        team_id = _team_id(body, event)
+        record = await self._store.get_session(ThreadKey.for_code_channel(team_id, channel_id))
+        if record is None or not record.owner_user_id:
+            return
+        self._stopped_code_channels.add(channel_id)
+        await set_session_status(client, channel_id, "active")
+        omnigent = await self._pool.get(
+            self._server_url, pack_user_key(team_id, record.owner_user_id)
+        )
+        await omnigent.interrupt_session(record.session_id)
+        self._logger.info(
+            "Stopped code-channel session=%s channel=%s by=%s",
+            record.session_id,
+            channel_id,
+            event.get("user"),
+        )
 
     async def _route_turn(
         self,
@@ -594,6 +719,10 @@ class SlackOmnigentService:
         task.add_done_callback(self._turn_tasks.discard)
 
     async def _run_turn_tracked(self, turn: SlackTurn) -> None:
+        channel_id = turn.key.channel_id
+        if turn.key.code_channel:
+            self._stopped_code_channels.discard(channel_id)
+            await set_session_status(turn.slack_client, channel_id, "processing")
         try:
             await self._run_turn(turn)
         except asyncio.CancelledError:
@@ -602,6 +731,8 @@ class SlackOmnigentService:
             self._logger.exception("Slack turn failed for %s", turn.key.display())
         finally:
             self._active_threads.discard(turn.key)
+            if turn.key.code_channel and channel_id not in self._stopped_code_channels:
+                await set_session_status(turn.slack_client, channel_id, "active")
 
     async def _run_turn(self, turn: SlackTurn) -> None:
         self._logger.info("Starting turn thread=%s chars=%s", turn.key.display(), len(turn.text))
