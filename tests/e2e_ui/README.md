@@ -1,9 +1,10 @@
 # UI timing artifacts
 
 Every UI CI shard uploads `e2e-ui-timings-<run>-<attempt>-shard<N>` with one or
-more `ui-timings*.jsonl` files, retained for 14 days. This only records measurements;
-the existing round-robin sharding, test selection, order, and retries stay the
-same. Timings are not used to schedule or exclude tests.
+more `ui-timings*.jsonl` files, retained for 14 days. Recording does not change
+test selection, order, or retries. CI shards split the suite by the per-test
+seconds in `shard_durations.json`; refresh it from these artifacts when shard
+times drift apart. Tests missing from it count as the median recorded test.
 
 Each file contains:
 
