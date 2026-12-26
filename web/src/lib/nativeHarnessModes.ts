@@ -367,7 +367,7 @@ export function nativePermissionOptions(harness: string | null | undefined) {
     case "cursor-native":
       return CURSOR_NATIVE_EXEC_MODES;
     case "antigravity-native":
-      return [AGY_NATIVE_HARNESS_DEFAULT_MODE, ...AGY_NATIVE_SKIP_MODES];
+      return AGY_NATIVE_SKIP_MODES;
     case "devin-native":
       return DEVIN_NATIVE_PERMISSION_MODES;
     case "genie":
@@ -375,6 +375,21 @@ export function nativePermissionOptions(harness: string | null | undefined) {
     default:
       return [];
   }
+}
+
+/** An automation's permission choices: New Chat's, plus agy's own mode, which Default names. */
+export function scheduledPermissionOptions(harness: string | null | undefined) {
+  return harness === "antigravity-native"
+    ? [AGY_NATIVE_HARNESS_DEFAULT_MODE, ...AGY_NATIVE_SKIP_MODES]
+    : nativePermissionOptions(harness);
+}
+
+/** *mode* when New Chat's agy toggle offers it, else Ask every time. */
+export function agyToggleMode(mode: string | null | undefined): string {
+  return (
+    AGY_NATIVE_SKIP_MODES.find((option) => option.value === mode)?.value ??
+    AGY_NATIVE_DEFAULT_SKIP_MODE
+  );
 }
 
 /** The named mode each harness starts in by default, e.g. Codex's "default". */
