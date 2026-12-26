@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import gc
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -14,7 +15,7 @@ import posixpath
 import re
 import tarfile
 import time
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import cache, partial
@@ -94,6 +95,7 @@ from omnigent.harness_plugins import (
 from omnigent.host.launch_audit import request_client_audit_attributes
 from omnigent.planes.home_spaces import HomeSpaceReads
 from omnigent.planes.routes import iter_effective_routes
+from omnigent.process_logging import log_once
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
 from omnigent.runner.chrome_browser_profile import (
@@ -296,6 +298,9 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+_DEFAULT_FACTORY_CONNECTION_PROVIDERS = ("slack", "jira", "linear", "github", "pagerduty")
+_FACTORY_CONNECTION_PROVIDERS_TIMEOUT_SECONDS = 2.0
+
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
 # The ``Retry-After`` a ``RATE_LIMITED`` error sends when the limit gave no hint, and
@@ -371,6 +376,7 @@ class FilesystemAttachmentsInfo(BaseModel):
 
 class ServerInfoResponse(BaseModel):
     factory_available: bool = False
+    factory_connection_providers: list[str]
     factory_ticket_cleanup: bool = True
     accounts_enabled: bool
     single_user: bool
@@ -2721,6 +2727,8 @@ def create_app(
     *,
     plane: str = "all",
     automations: bool | Callable[[], bool] | None = None,
+    factory_connection_providers: Callable[[Request], list[str] | Awaitable[list[str]]]
+    | None = None,
     default_agents_seeded: bool = False,
     suppressed_agent_names: frozenset[str] = frozenset(),
     preference_store: PreferenceStore | None = None,
@@ -2964,6 +2972,15 @@ def create_app(
         open to ``ON`` when unset or unrecognized. Reported by
         ``GET /v1/info`` as ``sharing_mode`` so the web app can gate its
         Share controls to match.
+    :param factory_connection_providers: Resolve the Factory Connections create-provider
+        list for each ``GET /v1/info`` request. May be sync or async; it must not block
+        the event loop (use an async resolver for I/O). Deployments can read live,
+        workspace-scoped flags here. Must tolerate unauthenticated pre-login probes
+        without identity/workspace context.
+        Async resolvers have a two-second timeout. Failure, timeout or an invalid result
+        reports the full default list (Slack, Jira, Linear, GitHub and PagerDuty), so every
+        provider's create controls show again: a failing resolver cannot hide providers.
+        Existing connections remain manageable regardless of the list.
     :param sidebar_owner_filter_all_default: Optional override for the sidebar owner
         default. A callable is evaluated on each /v1/info request. If omitted, use
         the frontend feature value from the current feature provider.
@@ -4069,6 +4086,12 @@ def create_app(
     # Read by the import route per request.
     app.state.import_save_concurrency = import_save_concurrency
     app.state.sidebar_owner_filter_all_default = sidebar_owner_filter_all_default
+    # Pre-login probes need defaults without identity or workspace context.
+    app.state.factory_connection_providers = (
+        factory_connection_providers
+        if factory_connection_providers is not None
+        else lambda _request: list(_DEFAULT_FACTORY_CONNECTION_PROVIDERS)
+    )
     app.state.mcp_disabled_servers = app_mcp_disabled_servers
     app.state.automations = True if automations is None else automations
     app.state.policy_modules = list(policy_modules or [])
@@ -5440,7 +5463,7 @@ def create_app(
         }
 
     @app.get("/v1/info", response_model=ServerInfoResponse)
-    async def info() -> ServerInfoResponse:
+    async def info(request: Request) -> ServerInfoResponse:
         """Runtime capabilities probe for the SPA + CLI.
 
         Returned at app boot by the frontend (and by ``omnigent
@@ -5611,11 +5634,32 @@ def create_app(
             frontend_features[Feature.WORKFLOWS.value]
             and workflows.open_store(conversation_store) is not None
         )
+        try:
+            factory_connection_providers = app.state.factory_connection_providers(request)
+            if inspect.isawaitable(factory_connection_providers):
+                factory_connection_providers = await asyncio.wait_for(
+                    factory_connection_providers,
+                    timeout=_FACTORY_CONNECTION_PROVIDERS_TIMEOUT_SECONDS,
+                )
+            if not isinstance(factory_connection_providers, list) or not all(
+                isinstance(provider, str) for provider in factory_connection_providers
+            ):
+                raise TypeError("factory_connection_providers must return list[str]")
+        except Exception as exc:  # noqa: BLE001 — a failing resolver must not fail /v1/info
+            log_once(
+                _logger,
+                logging.WARNING,
+                "factory_connection_providers resolver failed (%s); using defaults",
+                type(exc).__name__,
+                exc_info=True,
+            )
+            factory_connection_providers = list(_DEFAULT_FACTORY_CONNECTION_PROVIDERS)
         return ServerInfoResponse.model_validate(
             {
                 "factory_available": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),
+                "factory_connection_providers": factory_connection_providers,
                 "accounts_enabled": accounts_enabled,
                 "single_user": single_user,
                 "login_url": login_url,

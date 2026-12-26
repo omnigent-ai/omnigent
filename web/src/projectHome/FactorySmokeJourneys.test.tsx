@@ -175,6 +175,7 @@ function serve({
   let remainingRoutingRefusals = routingRefusals;
   let projectConfig = config;
   const state = {
+    info: { ...INFO, ticket_activity_push: push } as ServerInfo,
     enabled,
     agents: [{ id: "intake-agent", name: "intake", harness: null as string | null, skills: [] }],
     ownedProjects: [{ id: PROJECT_ID, name: "Payments" }] as ProjectSummary[],
@@ -269,7 +270,7 @@ function serve({
     if (method === "POST" && path.startsWith(LINKS) && remainingRoutingRefusals-- > 0)
       return json({ error: { code: "wrong_replica", slice_key: "owner-host" } }, 400);
     if (path === "/v1/me") return json({ user_id: OWNER });
-    if (path === "/v1/info") return json({ ...INFO, ticket_activity_push: push });
+    if (path === "/v1/info") return json(state.info);
     if (path === "/v1/scheduled-tasks" && method === "POST") {
       state.taskCreates.push(body);
       const row = { ...body, id: "created-task", state: "active", owner_user_id: OWNER };
@@ -3976,3 +3977,84 @@ it("keeps mixed PR links usable while GitLab status fails and recovers", async (
   expect(within(region).queryByText("Status unavailable: timed out.")).not.toBeInTheDocument();
   expect(within(region).getByText("Unavailable: private or no access")).toBeVisible();
 });
+
+it.each([
+  { mode: "default", providers: ["slack", "jira", "linear", "github", "pagerduty"] },
+  { mode: "old server", providers: undefined },
+  { mode: "restricted", providers: ["linear", "github", "接続", "x".repeat(4096), "<b>jira</b>"] },
+  { mode: "empty", providers: [] },
+])(
+  "offers only advertised Factory providers and preserves saved connections: $mode",
+  async ({ mode, providers }) => {
+    const server = serve();
+    server.info = { ...CONNECTIONS_INFO, factory_connection_providers: providers };
+    server.taskRows = [{ ...sourceAutomation(), id: "saved-intake", name: "Saved Jira intake" }];
+    const restricted = mode === "restricted" || mode === "empty";
+    if (restricted) {
+      server.links = [
+        {
+          id: "saved-link",
+          channel_id: "C0123ABCD",
+          channel_name: "saved-channel",
+          team_id: "T0123ABCD",
+          linked_by: OWNER,
+          linked_at: 1,
+          manager_task_id: "saved-watcher",
+          desired_state: "paused",
+          manager_state: "needs_repair",
+        },
+      ];
+    }
+    await resolveIdentity();
+    // Refresh the real capability parser even when a prior journey populated its cache.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(
+      Date.now() + (["default", "old server", "restricted", "empty"].indexOf(mode) + 1) * 3_600_000,
+    );
+    const info = await resolveServerInfo(true);
+    vi.useRealTimers();
+    mount(<ConnectionsView />, undefined, info);
+    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+    await screen.findByText("Saved Jira intake");
+    const offered = providers ?? ["slack", "jira", "linear", "github", "pagerduty"];
+    for (const provider of ["jira", "linear", "github", "pagerduty"] as const) {
+      const region = screen.queryByRole("region", { name: triggerServiceName(provider) });
+      if (provider === "jira" || offered.includes(provider)) {
+        expect(region).toBeVisible();
+        expect(within(region!).queryByRole("button", { name: "Set up automation" }) !== null).toBe(
+          offered.includes(provider),
+        );
+      } else {
+        expect(region).toBeNull();
+      }
+    }
+    const jira = screen.getByRole("region", { name: "Jira" });
+    expect(within(jira).getByRole("link", { name: "View settings and runs" })).toHaveAttribute(
+      "href",
+      "/tasks/saved-intake",
+    );
+    expect(within(jira).getByRole("link", { name: "Account settings" })).toBeVisible();
+    for (const unknown of ["接続", "x".repeat(4096), "<b>jira</b>"]) {
+      expect(screen.queryByText(unknown)).toBeNull();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Manage channel links" }));
+    const slack = await screen.findByRole("region", { name: "Slack channels" });
+    if (restricted) {
+      const repair = await within(slack).findByRole("button", { name: "Repair #saved-channel" });
+      expect(within(slack).getByRole("link", { name: "Open watcher" })).toBeVisible();
+      expect(within(slack).getByRole("button", { name: "Resume #saved-channel" })).toBeEnabled();
+      fireEvent.click(repair);
+      await waitFor(() =>
+        expect(within(slack).queryByRole("button", { name: "Repair #saved-channel" })).toBeNull(),
+      );
+      fireEvent.click(within(slack).getByRole("button", { name: "Unlink #saved-channel" }));
+    }
+    await within(slack).findByText("No Slack channels linked.");
+    expect(within(slack).queryByRole("button", { name: "Link channel" }) !== null).toBe(
+      offered.includes("slack"),
+    );
+    expect(within(slack).queryByRole("textbox", { name: "Channel link or ID" }) !== null).toBe(
+      offered.includes("slack"),
+    );
+  },
+);

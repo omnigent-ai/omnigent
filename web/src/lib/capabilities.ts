@@ -128,6 +128,8 @@ export interface ServerInfo {
   memory_search?: boolean;
   /** Ticket routes may serve an enabled project owner, independent of the viewer’s flag. */
   factory_available?: boolean;
+  /** Factory providers offered for creation; absent on older servers. */
+  factory_connection_providers?: string[];
   ticket_activity_push?: boolean;
   factory_project_updates?: boolean;
   /** The per-project updates socket pushes `settings_changed` to an opted-in owner. */
@@ -931,6 +933,9 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         memory: data.memory === true,
         memory_search: data.memory_search === true,
         factory_available: data.factory_available === true,
+        factory_connection_providers: Array.isArray(data.factory_connection_providers)
+          ? data.factory_connection_providers.filter((provider) => typeof provider === "string")
+          : undefined,
         sibling_sessions: data.sibling_sessions === true,
         session_nest_moves: data.session_nest_moves === true,
         sibling_session_destinations: parseSiblingSessionDestinations(
@@ -1132,6 +1137,14 @@ export function getCachedServerInfo(): ServerInfo | null {
  */
 export function isSingleUserMode(info: ServerInfo | "loading"): boolean {
   return info !== "loading" && info.single_user;
+}
+
+const FACTORY_CONNECTION_PROVIDERS = ["slack", "jira", "linear", "github", "pagerduty"] as const;
+
+/** Older servers offer every known provider; an explicit empty list offers none. */
+export function factoryConnectionProviders(info: ServerInfo | "loading") {
+  const offered = info === "loading" ? undefined : info.factory_connection_providers;
+  return FACTORY_CONNECTION_PROVIDERS.filter((provider) => offered?.includes(provider) ?? true);
 }
 
 /** Why Share controls are disabled while the server turns sharing off. */
