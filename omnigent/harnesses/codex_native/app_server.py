@@ -2466,15 +2466,23 @@ class CodexLaunchModels:
     :param cached_fallback: Whether the rows are ucode's cached workspace
         listing, read because live discovery failed. That copy can predate a
         newly served model, so a pick it lacks is unknown rather than missing.
+    :param from_store: Whether a profile's rows were read from the shared store
+        rather than listed in this launch, so a pick they lack is unconfirmed.
     """
 
     rows: list[_JsonObject]
     stale: bool
     cached_fallback: bool = False
+    from_store: bool = False
 
 
 async def codex_launch_models(
-    *, codex_path: str | None = None, launch: NativeCodexLaunch, reload: bool = False
+    *,
+    codex_path: str | None = None,
+    launch: NativeCodexLaunch,
+    reload: bool = False,
+    outcome: ProfileListingOutcome | None = None,
+    host: str | None = None,
 ) -> CodexLaunchModels | None:
     """
     Resolve the models one launch shape can run.
@@ -2486,17 +2494,21 @@ async def codex_launch_models(
 
     :param codex_path: Optional Codex executable override.
     :param launch: An already-resolved ``model=None`` launch shape.
-    :param reload: Await a fresh Codex catalog instead of reading the store.
-    :returns: The shape's models, or ``None`` when the list is unknown
-        (it failed or came back empty).
+    :param reload: Await a fresh list instead of reading the store.
+    :param outcome: Records how a profile launch's listing went, for its builder.
+    :param host: The profile's workspace origin, when the caller already resolved
+        it; ``None`` resolves it here.
+    :returns: The shape's models, or ``None`` when the list is unknown. A
+        profile whose workspace answered with no models returns empty rows.
     """
     if launch.profile is not None:
-        listing = await asyncio.to_thread(databricks_profile_codex_models, launch.profile)
-        if not listing.ids:
+        if host is None:
+            host = await asyncio.to_thread(_profile_gateway_host, launch.profile)
+        if host is None:
             return None
-        rows: list[_JsonObject] = [{"id": model, "model": model} for model in listing.ids]
-        rows[0]["isDefault"] = True
-        return CodexLaunchModels(rows=rows, stale=False, cached_fallback=listing.cached)
+        return await _profile_codex_launch_models(
+            launch.profile, host, reload=reload, outcome=outcome or ProfileListingOutcome()
+        )
     if reload:
         fresh = await codex_reprobed_launch_catalog(codex_path=codex_path, launch=launch)
         return CodexLaunchModels(rows=fresh, stale=False) if fresh else None
@@ -2504,6 +2516,184 @@ async def codex_launch_models(
     stale = await codex_launch_catalog_is_stale(codex_path=codex_path, launch=launch)
     stored = await codex_launch_catalog(codex_path=codex_path, launch=launch)
     return CodexLaunchModels(rows=stored, stale=stale) if stored else None
+
+
+#: Shared-store harness key for one Databricks profile's workspace listing. Its
+#: entries are the ids the workspace serves, not Codex's ``model/list``, so they
+#: stay apart from the ``codex-native`` catalogs.
+_PROFILE_CATALOG_HARNESS = "codex-native-databricks-profile"
+
+
+class _ProfileListingUnavailable(Exception):
+    """Live discovery for a profile failed; carries the fallback listing, which is never stored."""
+
+    def __init__(self, listing: DatabricksCodexModelListing) -> None:
+        super().__init__("live Databricks model listing unavailable")
+        self.listing = listing
+
+
+@dataclass
+class ProfileListingOutcome:
+    """
+    What a profile launch's workspace listing established, filled in as it runs.
+
+    :param listed: Whether a live listing ran for this launch.
+    :param failed: Whether that listing failed.
+    :param fallback_ids: Ids of the cached copy read after a failed listing, in
+        launch order; empty when none could be read.
+    """
+
+    listed: bool = False
+    failed: bool = False
+    fallback_ids: tuple[str, ...] = ()
+
+
+#: The last failed listing per profile store key, so a launch that joined another
+#: launch's probe learns of the failure. A probe clears it when it starts.
+_failed_profile_listings: dict[str, DatabricksCodexModelListing] = {}
+
+
+def _fallback_launch_models(model_ids: tuple[str, ...]) -> CodexLaunchModels | None:
+    """Models served from a cached copy after a failed listing, or ``None`` when it has none."""
+    if not model_ids:
+        return None
+    return CodexLaunchModels(
+        rows=_profile_model_rows(model_ids), stale=False, cached_fallback=True
+    )
+
+
+async def _profile_codex_launch_models(
+    profile: str, host: str, *, reload: bool, outcome: ProfileListingOutcome
+) -> CodexLaunchModels | None:
+    """
+    Serve a Databricks profile's workspace listing through the shared store.
+
+    The first launch for a (profile, host) lists the workspace and stores it;
+    later launches read the store. A stale entry serves at once and refreshes
+    in the background. A failed live listing is never stored: this launch uses
+    the locally cached copy, marked as a fallback, and the next launch lists
+    the workspace again. A reload re-lists the workspace. A successful empty
+    listing is stored as an empty list.
+
+    :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
+    :param host: Workspace origin the profile's launch posts to.
+    :param reload: Re-list the workspace instead of reading the store.
+    :param outcome: Records whether a listing ran in this launch and how it went.
+    :returns: The workspace's models, default first; empty rows when it serves
+        none; ``None`` when no list could be read.
+    """
+    from omnigent.models import model_catalog_store
+
+    fingerprint = model_catalog_store.fingerprint_of(profile, host)
+
+    def _probe_for(carry_fallback: bool) -> Callable[[], Awaitable[list[_JsonObject] | None]]:
+        # Only a miss can carry the fallback; a refresh or reload keeps the stored list.
+        async def _probe() -> list[_JsonObject] | None:
+            _failed_profile_listings.pop(fingerprint, None)
+            listing = await asyncio.to_thread(_databricks_servable_codex_models, host, profile)
+            outcome.listed = True
+            if listing.failed:
+                _failed_profile_listings[fingerprint] = listing
+                outcome.failed = True
+                outcome.fallback_ids = listing.ids
+                if carry_fallback:
+                    raise _ProfileListingUnavailable(listing)
+                return None
+            return _profile_model_rows(listing.ids) if listing.ids else []
+
+        return _probe
+
+    if reload:
+        rows = await model_catalog_store.reprobe_catalog(
+            _PROFILE_CATALOG_HARNESS, fingerprint, _probe_for(carry_fallback=False)
+        )
+        if rows is not None:
+            return CodexLaunchModels(rows=rows, stale=False)
+        joined_failure = _failed_profile_listings.get(fingerprint)
+        if not outcome.listed and joined_failure is not None:
+            # This launch joined another launch's probe; its failure stands for both.
+            outcome.listed = True
+            outcome.failed = True
+            outcome.fallback_ids = joined_failure.ids
+        return _fallback_launch_models(outcome.fallback_ids) if outcome.failed else None
+    # Read staleness and presence before ensure_catalog can start a background refresh.
+    stale = await asyncio.to_thread(
+        model_catalog_store.catalog_is_stale, _PROFILE_CATALOG_HARNESS, fingerprint
+    )
+    from_store = (
+        await asyncio.to_thread(
+            model_catalog_store.read_catalog, _PROFILE_CATALOG_HARNESS, fingerprint
+        )
+    ) is not None
+    try:
+        rows = await model_catalog_store.ensure_catalog(
+            _PROFILE_CATALOG_HARNESS, fingerprint, _probe_for(carry_fallback=not from_store)
+        )
+    except _ProfileListingUnavailable as unavailable:
+        outcome.listed = True
+        outcome.failed = True
+        outcome.fallback_ids = unavailable.listing.ids
+        return _fallback_launch_models(unavailable.listing.ids)
+    if rows is None:
+        return None
+    return CodexLaunchModels(rows=rows, stale=stale, from_store=from_store)
+
+
+async def codex_profile_servable_models(
+    profile: str, *, host: str | None = None
+) -> tuple[str, ...] | None:
+    """
+    List the ids a profile launch's builder may pin, from the shared store.
+
+    An answered listing gives its ids, ``()`` when the workspace serves none. A
+    failed listing gives its cached copy's ids, or ``()`` when there is none, so
+    the builder does not list the workspace again. A stale stored list is
+    re-listed first, since it is not launch authority for the default model; if
+    that re-listing fails, the stored list stands in.
+
+    :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
+    :param host: The workspace origin the caller resolved for this launch; the
+        ids are listed from it. ``None`` resolves it here.
+    :returns: Servable ids in launch preference order; ``None`` when the profile
+        resolves no workspace host, or when no listing ran and its outcome is
+        unknown, so the builder lists live.
+    """
+    from omnigent.models import model_catalog_store
+
+    if host is None:
+        host = await asyncio.to_thread(_profile_gateway_host, profile)
+    if host is None:
+        return None
+    fingerprint = model_catalog_store.fingerprint_of(profile, host)
+    outcome = ProfileListingOutcome()
+    if await asyncio.to_thread(
+        model_catalog_store.catalog_is_stale, _PROFILE_CATALOG_HARNESS, fingerprint
+    ):
+        models = await _profile_codex_launch_models(profile, host, reload=True, outcome=outcome)
+        if models is None:
+            stored = await asyncio.to_thread(
+                model_catalog_store.read_catalog, _PROFILE_CATALOG_HARNESS, fingerprint
+            )
+            return tuple(str(row["id"]) for row in stored or [])
+    else:
+        models = await _profile_codex_launch_models(profile, host, reload=False, outcome=outcome)
+    if models is not None:
+        return tuple(str(row["id"]) for row in models.rows)
+    if outcome.listed and outcome.failed:
+        return ()
+    return None
+
+
+def _profile_model_rows(model_ids: tuple[str, ...]) -> list[_JsonObject]:
+    """
+    Build ``model/list``-shaped rows for workspace ids, launch default first.
+
+    :param model_ids: Non-empty ids in the order the launch prefers.
+    :returns: One row per id, e.g. ``[{"id": "m", "model": "m", "isDefault": True}]``.
+    """
+    rows: list[_JsonObject] = [{"id": model, "model": model} for model in model_ids]
+    rows[0]["isDefault"] = True
+    return rows
 
 
 def _backfill_lease_is_running(db_path: Path) -> bool:
@@ -4308,7 +4498,11 @@ class CodexDatabricksProfileMissingError(OmnigentError, OSError):
 
 
 def _databricks_launch_materialization(
-    *, model: str | None, profile: str
+    *,
+    model: str | None,
+    profile: str,
+    servable_models: Sequence[str] | None = None,
+    servable_host: str | None = None,
 ) -> _DatabricksLaunchMaterialization:
     """
     Resolve the Databricks-profile routing pieces of a Codex launch.
@@ -4323,6 +4517,9 @@ def _databricks_launch_materialization(
     :param model: Optional explicit model pin; ``None`` resolves the
         catalog default.
     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
+    :param servable_models: Ids the caller already listed, or ``None`` to list here.
+    :param servable_host: The workspace origin ``servable_models`` were listed from.
+        Ids for any other host are ignored, so the workspace is listed here.
     :returns: The materialized overrides, pinned model, and host.
     :raises CodexDatabricksProfileMissingError: When the profile resolves no
         workspace host.
@@ -4331,7 +4528,8 @@ def _databricks_launch_materialization(
     if not host:
         raise CodexDatabricksProfileMissingError(profile)
     host = host.rstrip("/")
-    resolved_model = _resolve_databricks_codex_model(host, profile, model)
+    listed = servable_models if servable_host == host else None
+    resolved_model = _resolve_databricks_codex_model(host, profile, model, servable_models=listed)
     base_url, auth_command, auth_refresh_interval_ms, auth_config = _databricks_codex_gateway(
         host, profile
     )
@@ -4386,7 +4584,13 @@ def _databricks_codex_gateway(
 
 
 # DATABRICKS-PATCH(codex-live-model-discovery)
-def _resolve_databricks_codex_model(host: str, profile: str, requested: str | None) -> str:
+def _resolve_databricks_codex_model(
+    host: str,
+    profile: str,
+    requested: str | None,
+    *,
+    servable_models: Sequence[str] | None = None,
+) -> str:
     """Resolve the codex launch model against what the workspace serves.
 
     Codex used to take its model from the bundled MLflow catalog — a
@@ -4407,11 +4611,16 @@ def _resolve_databricks_codex_model(host: str, profile: str, requested: str | No
     :param profile: Databricks CLI profile backing the launch.
     :param requested: Explicit model id, or ``None`` to take the newest
         servable one.
+    :param servable_models: Ids the caller already listed; ``None`` lists the
+        workspace here.
     :returns: The model id to pin on the codex launch.
     """
     from omnigent.models.databricks_model_discovery import select_servable_model
 
-    servable = _databricks_servable_codex_models(host, profile).ids
+    if servable_models is None:
+        servable = _databricks_servable_codex_models(host, profile).ids
+    else:
+        servable = tuple(servable_models)
     if requested:
         return select_servable_model(requested, servable) or requested
     if servable:
@@ -4428,21 +4637,21 @@ class DatabricksCodexModelListing:
         empty when no listing could be read.
     :param cached: Whether *ids* are ucode's cached copy, read because live
         discovery failed.
+    :param failed: Whether live discovery failed. An empty listing with this
+        unset is an authoritative answer; with it set, nothing was learned.
     """
 
     ids: tuple[str, ...] = ()
     cached: bool = False
+    failed: bool = False
 
 
-def databricks_profile_codex_models(profile: str) -> DatabricksCodexModelListing:
+def _profile_gateway_host(profile: str) -> str | None:
     """
-    List the codex-servable ids a Databricks profile's workspace serves.
-
-    Reads the same listing a profile launch resolves its model from.
+    Return the workspace origin a profile launch posts to, without a trailing slash.
 
     :param profile: ``~/.databrickscfg`` profile name, e.g. ``"oss"``.
-    :returns: The workspace's listing; its ids are empty when the profile
-        resolves no host or no listing could be read.
+    :returns: The origin, or ``None`` when the profile resolves none or raises.
     """
     try:
         host = _databricks_gateway_host(profile)
@@ -4453,10 +4662,8 @@ def databricks_profile_codex_models(profile: str) -> DatabricksCodexModelListing
             exc,
             exc_info=_logger.isEnabledFor(logging.DEBUG),
         )
-        return DatabricksCodexModelListing()
-    if not host:
-        return DatabricksCodexModelListing()
-    return _databricks_servable_codex_models(host.rstrip("/"), profile)
+        return None
+    return host.rstrip("/") if host else None
 
 
 def _databricks_servable_codex_models(host: str, profile: str) -> DatabricksCodexModelListing:
@@ -4467,7 +4674,9 @@ def _databricks_servable_codex_models(host: str, profile: str) -> DatabricksCode
     if not listing.ids:
         return listing
     return DatabricksCodexModelListing(
-        order_by_codex_catalog(listing.ids, _codex_catalog_models()), cached=listing.cached
+        order_by_codex_catalog(listing.ids, _codex_catalog_models()),
+        cached=listing.cached,
+        failed=listing.failed,
     )
 
 
@@ -4515,13 +4724,13 @@ def _databricks_listed_codex_models(host: str, profile: str) -> DatabricksCodexM
             workspace_state = read_ucode_state(host)
             if workspace_state is not None:
                 return DatabricksCodexModelListing(
-                    tuple(workspace_state.codex_models), cached=True
+                    tuple(workspace_state.codex_models), cached=True, failed=True
                 )
         except Exception:
             _logger.warning(
                 "native-codex: could not read ucode state for %r", profile, exc_info=True
             )
-    return DatabricksCodexModelListing()
+    return DatabricksCodexModelListing(failed=True)
 
 
 def build_codex_native_server(
@@ -4531,6 +4740,8 @@ def build_codex_native_server(
     cwd: Path,
     model: str | None,
     profile: str | None,
+    servable_models: Sequence[str] | None = None,
+    servable_host: str | None = None,
     bridge_dir: Path,
     session_id: str | None = None,
     ap_server_url: str | None = None,
@@ -4557,6 +4768,11 @@ def build_codex_native_server(
     :param model: Optional Codex model id, e.g. ``"gpt-5.4-mini"``.
     :param profile: Optional Databricks CLI profile, e.g.
         ``"<your-profile>"``.
+    :param servable_models: The profile workspace's servable ids, already
+        listed by the caller; ``None`` lists the workspace here.
+    :param servable_host: The workspace origin ``servable_models`` were listed
+        from. The ids are used only when the profile resolves to this host;
+        otherwise the workspace is listed here.
     :param bridge_dir: Native Codex bridge directory; the policy hook is
         pointed at it and reads the session id + Omnigent coordinates from it.
     :param session_id: Owning session for diagnostics before bridge state exists.
@@ -4623,7 +4839,12 @@ def build_codex_native_server(
     config_overrides: list[str] = []
     pinned_model = model
     if profile is not None:
-        databricks = _databricks_launch_materialization(model=model, profile=profile)
+        databricks = _databricks_launch_materialization(
+            model=model,
+            profile=profile,
+            servable_models=servable_models,
+            servable_host=servable_host,
+        )
         config_overrides.extend(databricks.config_overrides)
         env["DATABRICKS_HOST"] = databricks.host
         # A launch that names no model still routes through the profile's

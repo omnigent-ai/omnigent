@@ -588,7 +588,7 @@ def test_resolve_native_codex_launch_connect_broker_managed_host(
     monkeypatch.setattr(
         codex_native_app_server,
         "_resolve_databricks_codex_model",
-        lambda host, profile, model: "system.ai.gpt-6-astra",
+        lambda host, profile, model, **_kwargs: "system.ai.gpt-6-astra",
     )
 
     launch = codex_native_app_server.resolve_native_codex_launch(model=None)

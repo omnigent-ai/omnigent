@@ -6019,8 +6019,11 @@ async def _auto_create_codex_terminal(
     from omnigent.harnesses.codex_native.app_server import (
         CodexAppServerClient,
         CodexAppServerResponseError,
+        ProfileListingOutcome,
+        _profile_gateway_host,
         apply_codex_thread_effort,
         build_codex_native_server,
+        codex_profile_servable_models,
         codex_remote_resume_omits_permission_args,
         codex_session_meta_model_provider,
         fresh_codex_launch_catalog,
@@ -6154,6 +6157,18 @@ async def _auto_create_codex_terminal(
     # Validate an explicit pick against the launch's model list. A Default launch on
     # codex's own login pins the account default, so a ``model =`` line copied from the
     # shared config never governs it. Profile shapes resolve their default when built.
+    # Whether this launch already listed its profile's models, and the result, for the builder.
+    _profile_listing_attempted = False
+    _profile_listing_raised = False
+    _profile_listed_empty = False
+    _profile_outcome = ProfileListingOutcome()
+    _launch_models = None
+    # Read once per launch: the listings and the builder's pin must name the same workspace.
+    _profile_host = (
+        await asyncio.to_thread(_profile_gateway_host, _codex_launch.profile)
+        if _codex_launch.profile is not None
+        else None
+    )
     if codex_binding is None and (
         launch_config.model_override
         or (_codex_launch.model is None and _codex_launch.profile is None)
@@ -6177,9 +6192,23 @@ async def _auto_create_codex_terminal(
                 )
             # The list and any reload must use this session's provider.
             _launch_models = await codex_launch_models(
-                codex_path=_codex_cli_path, launch=_catalog_launch
+                codex_path=_codex_cli_path,
+                launch=_catalog_launch,
+                outcome=_profile_outcome,
+                host=_profile_host,
+            )
+            # An authoritative empty profile list reads as no list for the pick checks.
+            # A stale empty one is kept, so the pick check and the builder refresh it first.
+            _profile_listed_empty = (
+                _launch_models is not None and not _launch_models.rows and not _launch_models.stale
+            )
+            if _profile_listed_empty:
+                _launch_models = None
+            _profile_listing_attempted = (
+                _catalog_launch is not None and _catalog_launch.profile is not None
             )
         except Exception:  # discovery must not prevent a launch
+            _profile_listing_raised = True
             _logger.warning(
                 "codex launch model list unavailable for session=%s",
                 session_id,
@@ -6189,10 +6218,23 @@ async def _auto_create_codex_terminal(
         if launch_config.model_override and _launch_models is not None:
             pick = launch_config.model_override
             reachable = codex_reachable_model_slug(pick, _launch_models.rows)
-            if reachable is None and _launch_models.stale and _catalog_launch is not None:
+            # A stored profile list may predate a model the workspace added: confirm a
+            # pick it lacks with one live listing before retiring the pick.
+            if (
+                reachable is None
+                and (_launch_models.stale or _launch_models.from_store)
+                and _catalog_launch is not None
+            ):
                 _launch_models = await codex_launch_models(
-                    codex_path=_codex_cli_path, launch=_catalog_launch, reload=True
+                    codex_path=_codex_cli_path,
+                    launch=_catalog_launch,
+                    reload=True,
+                    outcome=_profile_outcome,
+                    host=_profile_host,
                 )
+                _profile_listed_empty = _launch_models is not None and not _launch_models.rows
+                if _profile_listed_empty:
+                    _launch_models = None
                 if _launch_models is not None:
                     reachable = codex_reachable_model_slug(pick, _launch_models.rows)
             if _launch_models is None or (reachable is None and _launch_models.cached_fallback):
@@ -6601,6 +6643,50 @@ async def _auto_create_codex_terminal(
         memory_suppressed=memory_preference is not False,
         memory_guidance_task=_codex_memory_guidance_task,
     )
+    # The builder takes its profile's ids without listing the workspace again: reuse
+    # the override path's listing when it ran, else read the shared store.
+    _servable_models: tuple[str, ...] | None = None
+    # The builder's ids come from a listing that answered, or from a failed listing's
+    # cached copy. A failed listing with no copy means the builder would fail the same
+    # way, so it gets none; only an unknown outcome leaves the builder to list live.
+    # The ids name ``_profile_host``, and the builder uses them only for that host.
+    if (
+        _codex_launch.profile is not None
+        and _profile_host is not None
+        and not _profile_listing_raised
+    ):
+        if not _profile_listing_attempted:
+            try:
+                _servable_models = await codex_profile_servable_models(
+                    _codex_launch.profile, host=_profile_host
+                )
+            except Exception:  # the builder lists the workspace itself when this fails
+                _logger.warning(
+                    "codex profile model list unavailable for session=%s",
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+        elif _launch_models is not None and not _launch_models.stale:
+            _servable_models = tuple(str(row["id"]) for row in _launch_models.rows)
+        elif _launch_models is not None and _profile_outcome.failed:
+            # This launch's own refresh already failed and kept the stored list; listing
+            # again would repeat that failure.
+            _servable_models = tuple(str(row["id"]) for row in _launch_models.rows)
+        elif _launch_models is not None:
+            try:
+                _servable_models = await codex_profile_servable_models(
+                    _codex_launch.profile, host=_profile_host
+                )
+            except Exception:  # the builder lists the workspace itself when this fails
+                _logger.warning(
+                    "codex profile model list unavailable for session=%s",
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+        elif _profile_listed_empty or (_profile_outcome.listed and _profile_outcome.failed):
+            _servable_models = ()
     # SDK initialization can block on DNS/auth before model discovery times out.
     # Keep it off the runner loop so heartbeats and other sessions can progress.
     app_server = await asyncio.to_thread(
@@ -6612,6 +6698,8 @@ async def _auto_create_codex_terminal(
         cwd=Path(workspace),
         model=_codex_launch.model,
         profile=_codex_launch.profile,
+        servable_models=_servable_models,
+        servable_host=_profile_host,
         extra_config_overrides=[
             *_codex_launch.config_overrides,
             *mcp_overrides,
