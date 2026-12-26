@@ -23,6 +23,7 @@ export type NewTabAppId =
   | "tasks"
   | "side-chat"
   | "browser"
+  | "chrome-browser"
   | "search"
   | "space";
 
@@ -82,6 +83,7 @@ const ORDER: readonly NewTabAppId[] = [
   "agents",
   "tasks",
   "browser",
+  "chrome-browser",
   "space",
   "search",
 ];
@@ -166,6 +168,16 @@ export function newTabEntries({ commands, textSearch, spaces = [] }: NewTabFacts
           shortcut: command.shortcut,
           disabledReason: reasonOf(command.availability),
           action: { kind: "place", place: { kind: "web" } },
+        });
+        break;
+      // Runs as ⌘K's does: the host opens the tab, and the New tab page gives way to it.
+      case "chrome-browser":
+        entries.push({
+          id: "chrome-browser",
+          label: command.menuLabel,
+          keywords: command.keywords,
+          disabledReason: reasonOf(command.availability),
+          action: { kind: "command", command },
         });
         break;
       case "side-chat":
