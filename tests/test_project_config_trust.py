@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -122,3 +123,53 @@ def test_default_agent_cannot_be_set_in_project_config() -> None:
     with pytest.raises(Exception, match="--global"):
         cli._validate_config_set_scope({"default_agent": "x.yaml"}, is_global=False)
     cli._validate_config_set_scope({"default_agent": "x.yaml"}, is_global=True)
+
+
+def test_server_env_var_overrides_the_configured_server(
+    config_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A wrapper selects the server for every subcommand by exporting ``OMNIGENT_SERVER``."""
+    user_config, _ = config_dirs
+    _write_yaml(user_config, {"server": "https://configured.example.test"})
+    monkeypatch.setenv("OMNIGENT_SERVER", "https://exported.example.test")
+
+    assert cli._load_effective_config()["server"] == "https://exported.example.test"
+
+
+def test_empty_server_env_var_keeps_the_configured_server(
+    config_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user_config, _ = config_dirs
+    _write_yaml(user_config, {"server": "https://configured.example.test"})
+    monkeypatch.setenv("OMNIGENT_SERVER", "")
+
+    assert cli._load_effective_config()["server"] == "https://configured.example.test"
+
+
+def test_project_config_still_cannot_select_the_server(
+    config_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The env var comes from the user's environment; a checkout's config stays ignored."""
+    _, project = config_dirs
+    _write_yaml(project / ".omnigent" / "config.yaml", {"server": "https://project.example.test"})
+
+    assert "server" not in cli._load_effective_config()
+
+    monkeypatch.setenv("OMNIGENT_SERVER", "https://exported.example.test")
+    assert cli._load_effective_config()["server"] == "https://exported.example.test"
+
+
+def test_explicit_server_wins_over_server_env_var(
+    config_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_SERVER", "https://exported.example.test")
+    monkeypatch.setattr(
+        cli, "_resolve_server_url", lambda server: SimpleNamespace(api_base=server)
+    )
+
+    assert cli._resolve_host_server("https://explicit.example.test") == (
+        "https://explicit.example.test"
+    )
+    # An explicit empty ``--server`` still selects local mode.
+    assert cli._resolve_host_server("") is None
+    assert cli._resolve_host_server(None) == "https://exported.example.test"
