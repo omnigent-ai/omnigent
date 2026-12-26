@@ -178,7 +178,7 @@ from omnigent.server.project_session_cleanup import (
     invalidate_cleared_runner_receipt,
     project_cleanup_available,
     project_fence_options,
-    project_uses_factory,
+    project_requires_session_cleanup,
     runner_binding_options,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
@@ -5781,7 +5781,7 @@ def register_core_routes(
             )
             project_id = placements.get(normalize_uuid(session_id) or session_id)
             project = await asyncio.to_thread(factory.project, project_id) if project_id else None
-            if project is None or not project_uses_factory(project, factory):
+            if project is None or not project_requires_session_cleanup(project, factory):
                 raise error
             levels = await asyncio.to_thread(
                 permission_store.get_permission_levels, user_id, list(placements)

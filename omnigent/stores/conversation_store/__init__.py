@@ -915,6 +915,10 @@ class ProjectFenceOptions(TypedDict, total=False):
     fence_project: ProjectFence
 
 
+class RunnerBindingOptions(TypedDict, total=False):
+    launch_binding: Conversation
+
+
 class ConversationStore(ABC):
     """
     Abstract base for conversation persistence.
@@ -1118,6 +1122,7 @@ class ConversationStore(ABC):
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
         self.saved_message_delivery_enabled: Callable[[], bool] | None = None
         self.cleared_runner_receipts_enabled: Callable[[Conversation], bool] | None = None
+        self.runner_binding_project: Callable[[Conversation], str | None] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -2719,14 +2724,25 @@ class ConversationStore(ABC):
         del explicit_clear
         return conversation
 
-    def invalidate_cleared_runner_receipt(self, conversation: Conversation) -> None:
+    def invalidate_cleared_runner_receipt(self, conversation: Conversation) -> bool:
         """Invalidate an already-loaded receipt before claiming launch work."""
-        if PROJECT_CLEANUP_CLEARED_LABEL_KEY in conversation.labels:
+        enabled = self.cleared_runner_receipts_enabled
+        if (
+            conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+            and enabled
+            and enabled(conversation)
+        ):
             raise NotImplementedError
+        return False
 
     @abstractmethod
     def set_runner_id(
-        self, conversation_id: str, runner_id: str, *, expected_project_id: str | None = None
+        self,
+        conversation_id: str,
+        runner_id: str,
+        *,
+        expected_project_id: str | None = None,
+        launch_binding: Conversation | None = None,
     ) -> bool:
         """
         Atomically pin ``conversations.runner_id`` only if currently NULL.
@@ -3063,6 +3079,7 @@ class ConversationStore(ABC):
         expected_runner_id: str | None,
         keep_hostless: bool = False,
         profile_snapshot: dict[str, Any] | None = None,
+        launch_binding: Conversation | None = None,
     ) -> None:
         """Rotate a runner after accepting its profile, preserving its last host link."""
         raise NotImplementedError
@@ -3088,6 +3105,7 @@ class ConversationStore(ABC):
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
         expected_project_id: str | None = None,
+        launch_binding: Conversation | None = None,
     ) -> ProfileHostBinding:
         """
         Bind host/profile; stale replacement requires the expected binding on the same host.

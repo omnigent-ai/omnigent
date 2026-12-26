@@ -427,7 +427,9 @@ class SandboxProfileCatalog:
         profile_snapshot: dict[str, Any] | None = None,
     ) -> None:
         try:
-            if runner_id is not None and PROJECT_CLEANUP_CLEARED_LABEL_KEY in conversation.labels:
+            if runner_id is not None and conversation.labels.get(
+                PROJECT_CLEANUP_CLEARED_LABEL_KEY
+            ):
                 conversation_store.invalidate_cleared_runner_receipt(conversation)
             conversation_store.reassign_runner_with_host(
                 conversation.id,
@@ -436,6 +438,12 @@ class SandboxProfileCatalog:
                 expected_runner_id=conversation.runner_id,
                 keep_hostless=keep_hostless,
                 profile_snapshot=profile_snapshot,
+                **(
+                    {"launch_binding": conversation}
+                    if runner_id is not None
+                    and getattr(conversation_store, "runner_binding_project", None)
+                    else {}
+                ),
             )
             if runner_id is None and getattr(
                 conversation_store, "cleared_runner_receipts_enabled", None

@@ -537,6 +537,19 @@ async def _answer_runner_status_then_wait_for_launch(
         "split-pending",
         "receipt-recheck",
         "split-receipt-recheck",
+        "inline-archived",
+        "host-archived",
+        "inline-flip",
+        "host-flip",
+        "receipt-write-failed",
+        "off-admission-empty",
+        "off-admission-live",
+        "off-set_host-empty",
+        "off-set_host-live",
+        "off-replace-empty",
+        "off-replace-live",
+        "off-relaunch-empty",
+        "off-relaunch-live",
     ],
 )
 async def test_inline_launch_binds_runner_and_returns_host(
@@ -554,6 +567,9 @@ async def test_inline_launch_binds_runner_and_returns_host(
             return feature is Feature.FACTORY and factory_on
 
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return self.enabled(feature)
+
+        def may_be_enabled(self, feature: Feature) -> bool:
             return self.enabled(feature)
 
     projects = SqlAlchemyProjectStore(db_uri)
@@ -578,20 +594,103 @@ async def test_inline_launch_binds_runner_and_returns_host(
                 has_cleared_runner_receipt,
             )
 
-            factory_on = True
+            factory_on = not binding.endswith("-flip")
             project_id = (await client.post("/v1/projects", json={"name": "Launch"})).json()["id"]
             assert app.state.factory.settings.update(
                 project_id, actor_user_id=None, changes={"enabled": True}
             )
             store = app.state.factory.conversation_store
-            if binding != "inline-race":
+            if binding == "receipt-write-failed":
+                failed_receipt = False
+
+                def fail_receipt(_connection, _cursor, statement, *_args):
+                    nonlocal failed_receipt
+                    if (
+                        not failed_receipt
+                        and (current_query_name() or "").endswith("change_cleared_runner_receipt")
+                        and statement.startswith("INSERT INTO conversation_labels")
+                    ):
+                        failed_receipt = True
+                        raise RuntimeError("Receipt storage unavailable")
+
+                sa.event.listen(store._conv_engine, "before_cursor_execute", fail_receipt)
+                try:
+                    saved = store.create_conversation(
+                        agent_id=agent["id"],
+                        project_id=project_id,
+                        host_id=_HOST_ID,
+                        workspace=_WORKSPACE,
+                    )
+                finally:
+                    sa.event.remove(store._conv_engine, "before_cursor_execute", fail_receipt)
+                assert failed_receipt
+                assert store.get_conversation(saved.id) is not None
+                assert not has_cleared_runner_receipt(store.get_conversation(saved.id))
+                refused = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+                assert refused.status_code == 409, refused.text
+                assert refused.json()["error"]["cleanup_code"] == "runner_generation_missing"
+                await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                await comm.wait()
+                return
+            if not binding.startswith("inline-"):
                 created = store.create_conversation(
                     agent_id=agent["id"],
                     project_id=project_id,
                     host_id=_HOST_ID,
                     workspace=_WORKSPACE,
                 )
-                assert has_cleared_runner_receipt(created)
+                assert has_cleared_runner_receipt(created) is factory_on
+                if binding.startswith("off-"):
+                    from omnigent.server.routes.sessions import _launch_runner_on_host
+                    from tests._helpers.statements import recorded_statements
+
+                    receipt = created.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY]
+                    factory_on = False
+                    store.update_conversation(created.id, archived=True)
+                    connection = app.state.host_registry.get(_HOST_ID)
+                    operation = binding.split("-")[1]
+                    captured = []
+                    for leftover in (None, "" if binding.endswith("-empty") else receipt):
+                        store.clear_runner_id(created.id)
+                        if leftover is None:
+                            store.delete_label(created.id, PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+                        else:
+                            store.set_labels(
+                                created.id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: leftover}
+                            )
+                        if operation == "set_host":
+                            assert store.set_runner_id(created.id, "off-runner")
+                        current = store.get_conversation(created.id)
+                        with recorded_statements(db_uri, own_work_only=True) as statements:
+                            if operation == "admission":
+                                await app.state.host_registry.admit_launch(connection, created.id)
+                            elif operation == "set_host":
+                                await asyncio.to_thread(
+                                    store.set_host_id, created.id, _HOST_ID, _WORKSPACE
+                                )
+                            elif operation == "replace":
+                                await asyncio.to_thread(
+                                    store.replace_runner_id,
+                                    created.id,
+                                    "off-runner",
+                                    expected_runner=current,
+                                )
+                            else:
+                                responder = asyncio.create_task(
+                                    _serve_one_launch(comm, launch_status="launched")
+                                )
+                                attempt = await _launch_runner_on_host(
+                                    current, store, app.state.host_registry, connection
+                                )
+                                await responder
+                                assert attempt.error is None
+                        captured.append(list(statements))
+                        after = store.get_conversation(created.id)
+                        assert after.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY) == leftover
+                    assert captured[0] == captured[1], (operation, captured)
+                    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                    await comm.wait()
+                    return
                 if binding == "never-launched":
                     cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
                     assert cleaned.status_code == 200, cleaned.text
@@ -644,6 +743,17 @@ async def test_inline_launch_binds_runner_and_returns_host(
                 (session_id,) = await asyncio.to_thread(
                     store.list_project_conversation_ids_page, project_id
                 )
+                if binding.endswith("-archived"):
+                    await asyncio.to_thread(store.update_conversation, session_id, archived=True)
+                    return
+                if binding.endswith("-flip"):
+                    nonlocal factory_on
+                    factory_on = True
+                    moved = await client.patch(
+                        f"/v1/sessions/{session_id}", json={"archived": True, "project_id": ""}
+                    )
+                    assert moved.status_code == 200, moved.text
+                    return
                 if binding == "pending":
                     # A stale host-placement result must not recreate a voided receipt.
                     await asyncio.to_thread(store.record_cleared_runner_receipt, created)
@@ -666,9 +776,17 @@ async def test_inline_launch_binds_runner_and_returns_host(
 
             def interleave(_connection, _cursor, statement, *_args):
                 nonlocal raced
-                if not (current_query_name() or "").endswith(
-                    ("set_runner_id", "claim_factory_runner")
+                operation = current_query_name() or ""
+                if (
+                    binding.endswith("-flip")
+                    and not raced
+                    and operation.endswith("admit_runner_launch")
                 ):
+                    raced = True
+                    asyncio.run_coroutine_threadsafe(clear_and_clean(), loop).result(
+                        timeout=budget(10)
+                    )
+                if not operation.endswith(("set_runner_id", "claim_factory_runner")):
                     return
                 if statement.startswith("UPDATE"):
                     updates.append(statement)
@@ -681,7 +799,7 @@ async def test_inline_launch_binds_runner_and_returns_host(
             responder = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
             sa.event.listen(store._engine, "before_cursor_execute", interleave)
             try:
-                if binding == "inline-race":
+                if binding.startswith("inline-"):
                     refused = await client.post(
                         "/v1/sessions",
                         json={
@@ -703,13 +821,16 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     await responder
                     assert len(updates) == 1
                     return
-                assert refused.status_code == (409 if binding == "inline-race" else 400), (
+                assert refused.status_code == (409 if binding.startswith("inline-") else 400), (
                     refused.text
                 )
                 assert updates == []
                 current = store.get_conversation(session_id)
                 assert (
-                    current.runner_id is None and current.archived and current.project_id is None
+                    current.runner_id is None
+                    and current.archived
+                    and current.project_id
+                    == (project_id if binding.endswith("-archived") else None)
                 )
             finally:
                 sa.event.remove(store._engine, "before_cursor_execute", interleave)

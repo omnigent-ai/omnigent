@@ -9019,6 +9019,23 @@ class SqlAlchemyConversationStore(ConversationStore):
     def record_cleared_runner_receipt(
         self, conversation: Conversation, *, explicit_clear: bool = False
     ) -> Conversation:
+        try:
+            return self._record_cleared_runner_receipt(conversation, explicit_clear=explicit_clear)
+        except Exception:
+            _logger.warning(
+                "Could not record cleared-runner receipt for session %s",
+                conversation.id,
+                exc_info=True,
+            )
+            return conversation
+
+    def _live_binding_project(self, conversation: Conversation | None) -> str | None:
+        resolve = self.runner_binding_project
+        return resolve(conversation) if conversation is not None and resolve is not None else None
+
+    def _record_cleared_runner_receipt(
+        self, conversation: Conversation, *, explicit_clear: bool = False
+    ) -> Conversation:
         enabled = self.cleared_runner_receipts_enabled
         if (
             conversation.host_id is None
@@ -9052,11 +9069,17 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         return conversation
 
-    def invalidate_cleared_runner_receipt(self, conversation: Conversation) -> None:
-        if PROJECT_CLEANUP_CLEARED_LABEL_KEY not in conversation.labels:
-            return
+    def invalidate_cleared_runner_receipt(self, conversation: Conversation) -> bool:
+        enabled = self.cleared_runner_receipts_enabled
+        if (
+            not conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+            or enabled is None
+            or not enabled(conversation)
+        ):
+            return False
         if not self._change_cleared_runner_receipt(conversation, clear=True):
             raise ValueError("The session binding or archive state changed; retry the request")
+        return True
 
     def _change_cleared_runner_receipt(
         self, expected: Conversation, *, clear: bool, explicit_clear: bool = False
@@ -9127,10 +9150,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
     def _after_runner_binding(self, conversation: Conversation) -> Conversation:
-        if PROJECT_CLEANUP_CLEARED_LABEL_KEY not in conversation.labels:
+        if not conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY):
             return conversation
         try:
-            self.invalidate_cleared_runner_receipt(conversation)
+            if not self.invalidate_cleared_runner_receipt(conversation):
+                return conversation
         except ValueError:
             # A stale launch must not retain its claim after cleanup detached the session.
             def undo(session: Session) -> None:
@@ -9175,7 +9199,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 metadata.commit()
 
     def set_runner_id(
-        self, conversation_id: str, runner_id: str, *, expected_project_id: str | None = None
+        self,
+        conversation_id: str,
+        runner_id: str,
+        *,
+        expected_project_id: str | None = None,
+        launch_binding: Conversation | None = None,
     ) -> bool:
         """
         Pin a conversation to a runner via atomic
@@ -9197,6 +9226,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``False`` if the row was already pinned or doesn't
             exist.
         """
+        if launch_binding is not None:
+            expected_project_id = self._live_binding_project(launch_binding)
+
         from sqlalchemy import update
 
         def write(session: Session) -> bool:
@@ -9558,6 +9590,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         if previous is not None:
             self.invalidate_cleared_runner_receipt(previous)
 
+        expected_project_id = self._live_binding_project(previous)
+
         def write(session: Session) -> SqlConversationMetadata:
             meta = session.get(
                 SqlConversationMetadata,
@@ -9568,6 +9602,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationNotFoundError(
                     f"conversation {conversation_id!r} does not exist",
                 )
+            if expected_project_id is not None and meta.project_id != expected_project_id:
+                raise ValueError("The session binding changed; retry the request")
             if expected_binding is not None and (
                 meta.runner_id != expected_binding.runner_id
                 or meta.host_id != expected_binding.host_id
@@ -9575,25 +9611,32 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")
-            if expected_runner_id is None:
-                _bind_runner(meta, runner_id)
-            else:
-                # The old runner's background work is not the new runner's to report.
-                reset = (
-                    {"background_work_running": None, "background_work_reported_at": None}
-                    if runner_id != expected_runner_id
-                    else {}
-                )
-                session.execute(
-                    update(SqlConversationMetadata)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id == conversation_id,
-                        SqlConversationMetadata.runner_id == expected_runner_id,
+            with self._runner_binding_scope(
+                session, conversation_id, expected_project_id
+            ) as allowed:
+                if not allowed:
+                    raise ValueError(
+                        "The session binding or archive state changed; retry the request"
                     )
-                    .values(runner_id=runner_id, **reset)
-                )
-                session.refresh(meta)
+                if expected_runner_id is None:
+                    _bind_runner(meta, runner_id)
+                else:
+                    # The old runner's background work is not the new runner's to report.
+                    reset = (
+                        {"background_work_running": None, "background_work_reported_at": None}
+                        if runner_id != expected_runner_id
+                        else {}
+                    )
+                    session.execute(
+                        update(SqlConversationMetadata)
+                        .where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id == conversation_id,
+                            SqlConversationMetadata.runner_id == expected_runner_id,
+                        )
+                        .values(runner_id=runner_id, **reset)
+                    )
+                    session.refresh(meta)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "replace_runner_id", write)
@@ -10060,8 +10103,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_runner_id: str | None,
         keep_hostless: bool = False,
         profile_snapshot: dict[str, Any] | None = None,
+        launch_binding: Conversation | None = None,
     ) -> None:
         """Validate the source before accepting labels and transferring its binding."""
+        expected_project_id = self._live_binding_project(launch_binding)
         host_id = uuid_to_bytes(host_id).hex()
 
         def write(session: Session) -> None:
@@ -10077,6 +10122,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationNotFoundError(f"conversation {conversation_id!r} does not exist")
             if meta.runner_id != expected_runner_id or meta.host_id not in (None, host_id):
                 raise ValueError("The session binding changed; retry the request")
+            if expected_project_id is not None and meta.project_id != expected_project_id:
+                raise ValueError("The session binding changed; retry the request")
             candidates = self._runner_binding_candidates(session, runner_id or expected_runner_id)
             source = next(
                 (
@@ -10090,16 +10137,23 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError(
                     "Bind the replacement session before detaching the managed runner"
                 )
-            if profile_snapshot is not None:
-                with self._profile_label_session(session) as labels:
-                    self._accept_profile_labels(labels, conversation_id, profile_snapshot)
-            if runner_id is not None and not keep_hostless:
-                meta.host_id, meta.workspace, meta.git_branch = (
-                    source.host_id,
-                    source.workspace,
-                    source.git_branch,
-                )
-            _bind_runner(meta, runner_id)
+            with self._runner_binding_scope(
+                session, conversation_id, expected_project_id
+            ) as allowed:
+                if not allowed:
+                    raise ValueError(
+                        "The session binding or archive state changed; retry the request"
+                    )
+                if profile_snapshot is not None:
+                    with self._profile_label_session(session) as labels:
+                        self._accept_profile_labels(labels, conversation_id, profile_snapshot)
+                if runner_id is not None and not keep_hostless:
+                    meta.host_id, meta.workspace, meta.git_branch = (
+                        source.host_id,
+                        source.workspace,
+                        source.git_branch,
+                    )
+                _bind_runner(meta, runner_id)
 
         run_write_transaction(self._session_immediate, "rotate_profiled_runner", write)
 
@@ -10145,7 +10199,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
         expected_project_id: str | None = None,
+        launch_binding: Conversation | None = None,
     ) -> ProfileHostBinding:
+        if launch_binding is not None:
+            expected_project_id = self._live_binding_project(launch_binding)
         host_id = uuid_to_bytes(host_id).hex()
 
         def write(session: Session) -> ProfileHostBinding:

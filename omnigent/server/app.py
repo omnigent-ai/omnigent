@@ -3059,6 +3059,12 @@ def create_app(
         lambda: app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY),
         "saved_message_delivery",
     )
+    conversation_store.cleared_runner_receipts_enabled = lambda conversation: (
+        runner_binding_project(app.state.factory, conversation) is not None
+    )
+    conversation_store.runner_binding_project = lambda conversation: runner_binding_project(
+        app.state.factory, conversation, refuse_missing=True
+    )
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )
@@ -4217,9 +4223,6 @@ def create_app(
     )
     if app.state.factory is not None:
         app.state.factory.configure_slack_managers(app.state)
-    conversation_store.cleared_runner_receipts_enabled = lambda conversation: (
-        runner_binding_project(app.state.factory, conversation) is not None
-    )
     app.state.session_events = (
         session_events
         if session_events is not None

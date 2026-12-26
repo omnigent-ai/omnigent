@@ -1253,6 +1253,24 @@ async def test_project_cleanup_recovers_missing_family_history(
                 {sibling.id} if history != "all_missing" else set()
             )
 
+            if history == "host_gone":
+                from omnigent.factory.ticket_store import EventActor
+
+                app.state.factory.tickets.create_ticket(
+                    project_id, title="Ticket", description="", stage_id="open", actor=EventActor()
+                )
+                deleted_tickets = await client.post(
+                    f"/v1/projects/{project_id}/tickets:delete-all", headers=AS_ALICE
+                )
+                assert deleted_tickets.status_code == 200, deleted_tickets.text
+                assert deleted_tickets.json()["remaining"] == 0
+                assert (
+                    app.state.factory.project(project_id, refresh_gate=False).config["factory"][
+                        "enabled"
+                    ]
+                    is False
+                )
+
             cleanup_url = f"/v1/projects/{project_id}/sessions:cleanup"
 
             def relaunch_before_detach(_connection, _cursor, _statement, *_args):
@@ -1328,7 +1346,7 @@ async def test_project_cleanup_recovers_missing_family_history(
                 if history in {"unknown", "host_gone"}:
                     repair_url = f"/v1/sessions/{root.id}"
                     repair: dict[str, Any] = {"archived": True, "project_id": ""}
-                    if history == "host_gone":
+                    if history == "unknown":
                         repair["labels"] = {"omni_project": ""}
                     permissions.grant(BOB, root.id, LEVEL_EDIT)
                     refused = await client.patch(repair_url, headers=AS_BOB, json=repair)
@@ -1337,10 +1355,11 @@ async def test_project_cleanup_recovers_missing_family_history(
                     refused = await client.patch(repair_url, headers=AS_ALICE, json=repair)
                     assert refused.status_code == 404, refused.text
                     enabled_users.add(ALICE)
-                    _set_opt_in(db_uri, project_id, enabled=False)
-                    refused = await client.patch(repair_url, headers=AS_ALICE, json=repair)
-                    assert refused.status_code == 404, refused.text
-                    _set_opt_in(db_uri, project_id, enabled=True)
+                    if history == "unknown":
+                        _set_opt_in(db_uri, project_id, enabled=False)
+                        refused = await client.patch(repair_url, headers=AS_ALICE, json=repair)
+                        assert refused.status_code == 404, refused.text
+                        _set_opt_in(db_uri, project_id, enabled=True)
                     refused = await client.patch(
                         repair_url, headers=AS_ALICE, json={**repair, "title": "Example"}
                     )
@@ -1412,6 +1431,20 @@ async def test_project_cleanup_recovers_missing_family_history(
                         == 1
                     )
                     assert sessions.get_conversation(root.id) is None
+                    assert (
+                        sum(
+                            (name or "").endswith("move_session_family")
+                            and statement.startswith(
+                                "UPDATE omnigent_conversation_metadata SET project_id="
+                            )
+                            for name, statement in repair_statements
+                        )
+                        == 1
+                    )
+                    assert not any(
+                        statement.startswith("INSERT INTO conversations")
+                        for _, statement in repair_statements
+                    )
                     assert sessions.get_session_family_placements(root.id) == dict.fromkeys(
                         expected_placements
                     )

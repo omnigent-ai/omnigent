@@ -43,6 +43,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     ConversationStore,
     ProjectFenceOptions,
+    RunnerBindingOptions,
     has_cleared_runner_receipt,
 )
 from omnigent.stores.project_store import (
@@ -70,31 +71,30 @@ def project_fence_options(
     return {}
 
 
-def runner_binding_project(factory: FactoryRuntime | None, member: Conversation) -> str | None:
+def runner_binding_project(
+    factory: FactoryRuntime | None, member: Conversation, *, refuse_missing: bool = False
+) -> str | None:
     """Read only an opted-in launch's project, retaining its placement through admission."""
     if factory is None or not factory.may_be_enabled() or member.project_id is None:
         return None
     project = factory.project(member.project_id, refresh_gate=False)
-    return (
-        member.project_id
-        if project is not None and project_requires_session_cleanup(project, factory)
-        else None
-    )
+    if project is None:
+        return member.project_id if refuse_missing else None
+    return member.project_id if project_requires_session_cleanup(project, factory) else None
 
 
 async def runner_binding_options(
     factory: FactoryRuntime | None, member: Conversation
-) -> dict[str, str]:
-    if factory is None or not factory.may_be_enabled() or member.project_id is None:
+) -> RunnerBindingOptions:
+    if factory is None or member.project_id is None:
         return {}
-    project_id = await asyncio.to_thread(runner_binding_project, factory, member)
-    return {"expected_project_id": project_id} if project_id is not None else {}
+    return {"launch_binding": member}
 
 
 async def invalidate_cleared_runner_receipt(
     conversation_store: ConversationStore, member: Conversation
 ) -> None:
-    if PROJECT_CLEANUP_CLEARED_LABEL_KEY in member.labels:
+    if member.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY):
         await asyncio.to_thread(conversation_store.invalidate_cleared_runner_receipt, member)
 
 
