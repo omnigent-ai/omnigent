@@ -13,7 +13,7 @@ name: Nightly Failure Monitor
 
 on:
   workflow_run:
-    workflows: ["E2E Tests", "E2E UI Tests", "Nightly Release"]
+    workflows: ["E2E Tests", "E2E UI Tests", "Nightly Release", "Claude Code Latest Canary"]
     types: [completed]
 
 permissions:
