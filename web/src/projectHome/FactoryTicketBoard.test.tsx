@@ -8809,17 +8809,32 @@ describe("Factory board under a rate limit", () => {
     expect(attachmentReads).toBe(2);
   }, 15_000);
 
-  it("keeps cached unread markers and sends no read-state while the window is open", async () => {
+  it("keeps cached unread markers while the window is open and reads them again after", async () => {
     let refuseSummary = false;
+    let ticketRead = false;
     const recorded = serve({
       owned: true,
       level: LEVEL_EDIT,
-      override: (_method, path) =>
-        refuseSummary && path === `/v1/projects/${PROJECT_ID}/tickets/summary`
-          ? [429, refused, { "Retry-After": "30" }]
-          : undefined,
+      override: (_method, path, _body, url) => {
+        if (refuseSummary && path === `/v1/projects/${PROJECT_ID}/tickets/summary`)
+          return [429, refused, { "Retry-After": "2" }];
+        if (
+          ticketRead &&
+          path === `/v1/projects/${PROJECT_ID}/read-state` &&
+          url.searchParams.get("stage_id") === "open"
+        )
+          return [
+            200,
+            {
+              object: "list",
+              data: [{ ticket_id: TICKET_ID, last_position: 1, seen_position: 1, unread: false }],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
     });
-    const client = renderHome(true);
+    const client = renderHome(true, "/projects/Payments", { banner: true });
     const lane = await screen.findByRole("region", { name: "Open" });
     const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
     const marker = () => within(card.parentElement!).getByTestId("factory-card-comments");
@@ -8836,10 +8851,12 @@ describe("Factory board under a rate limit", () => {
       await client.invalidateQueries({ predicate: (query) => query.queryKey.includes("summary") });
     });
     await waitFor(() => expect(rateLimitRemainingMs()).toBeGreaterThan(0));
+    refuseSummary = false;
     expect(marker()).toHaveAttribute("data-unread");
 
     // The lanes reload while the window is open: the tickets load, the cached markers stay,
-    // and no read-state is sent.
+    // and no read-state is sent. Meanwhile the ticket is read elsewhere.
+    ticketRead = true;
     const readsBeforeRefresh = readStateReads();
     const listsBeforeRefresh = ticketListReads();
     await act(async () => {
@@ -8849,7 +8866,11 @@ describe("Factory board under a rate limit", () => {
     expect(readStateReads()).toBe(readsBeforeRefresh);
     expect(marker()).toHaveAttribute("data-unread");
     expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toBeInTheDocument();
-  });
+
+    // Once the window ends, the page's cached markers are read again and the stale dot clears.
+    await waitFor(() => expect(marker()).not.toHaveAttribute("data-unread"), { timeout: 5_000 });
+    expect(readStateReads()).toBeGreaterThan(readsBeforeRefresh);
+  }, 15_000);
 
   it("reads a page's markers again once the rate-limit window ends", async () => {
     // Another panel's refused request opens a one-second window before this board loads,
