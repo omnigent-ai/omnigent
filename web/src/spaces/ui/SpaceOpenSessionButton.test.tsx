@@ -590,7 +590,11 @@ describe("SpaceOpenSessionButton", () => {
       expect(
         await within(popover).findByText("Which format should we export?"),
       ).toBeInTheDocument();
-      expect(sessionsApi.getSession).toHaveBeenCalledWith("conv_wait");
+      expect(sessionsApi.getSession).toHaveBeenCalledWith("conv_wait", {
+        includeItems: false,
+        includeLiveness: false,
+        includeUsage: false,
+      });
 
       fireEvent.click(within(popover).getByRole("radio", { name: /Parquet/i }));
       fireEvent.click(within(popover).getByRole("button", { name: "Submit" }));

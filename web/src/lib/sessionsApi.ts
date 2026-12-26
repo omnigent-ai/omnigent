@@ -1835,6 +1835,16 @@ export async function bindOnlyOnlineRunner(sessionId: string): Promise<Session |
   return updateSession(sessionId, { runnerId: runners[0]!.runnerId });
 }
 
+/** Parts of the snapshot `getSession` can skip; each defaults to included. */
+export interface GetSessionOptions {
+  /** `false` skips the committed-items window; the snapshot's `items` come back empty. */
+  includeItems?: boolean;
+  /** `false` skips the runner/host liveness lookup. */
+  includeLiveness?: boolean;
+  /** `false` skips the subtree usage read; `usageIncluded` comes back false. */
+  includeUsage?: boolean;
+}
+
 /**
  * Snapshot a session. Per the reconnect contract
  * (`omnigent/server/API.md` §Reconnect Contract), callers should
@@ -1842,9 +1852,17 @@ export async function bindOnlyOnlineRunner(sessionId: string): Promise<Session |
  * `id`. Calling this alone returns committed state at that moment
  * with no transient (delta) coverage.
  */
-export async function getSession(sessionId: string): Promise<Session> {
+export async function getSession(
+  sessionId: string,
+  options: GetSessionOptions = {},
+): Promise<Session> {
+  const params = new URLSearchParams();
+  if (options.includeItems === false) params.set("include_items", "false");
+  if (options.includeLiveness === false) params.set("include_liveness", "false");
+  if (options.includeUsage === false) params.set("include_usage", "false");
+  const query = params.toString() ? `?${params.toString()}` : "";
   const readMarker = muteReadMarker();
-  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}`);
+  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}${query}`);
   return reconcileMuteLabel(
     sessionFromWire(await readJsonOrThrow<SessionResponseWire>(res)),
     readMarker,
