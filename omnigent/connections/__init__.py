@@ -34,6 +34,8 @@ class ConnectionStore(ABC, Generic[EntityT]):
 
     def __init__(self, storage_location: str, secret_cipher: SecretCipher) -> None:
         self._store = CredentialStore(storage_location, secret_cipher)
+        #: The key this instance reads and writes; a façade may narrow it.
+        self._provider = self._PROVIDER
 
     @staticmethod
     @abstractmethod
@@ -46,13 +48,13 @@ class ConnectionStore(ABC, Generic[EntityT]):
         ``with_tokens=True`` decrypts the secret onto the entity (vend path);
         the default metadata-only view is the safe shape for status endpoints.
         """
-        conn = self._store.get(user_id, self._PROVIDER, with_secret=with_tokens)
+        conn = self._store.get(user_id, self._provider, with_secret=with_tokens)
         return self._to_entity(conn) if conn is not None else None
 
     def delete(self, user_id: str) -> bool:
         """Remove the user's connection for this provider. ``True`` if a row went."""
-        return self._store.delete(user_id, self._PROVIDER)
+        return self._store.delete(user_id, self._provider)
 
     def list_all(self) -> list[EntityT]:
         """All connections for this provider (metadata only) — tests/admin."""
-        return [self._to_entity(c) for c in self._store.list_all(provider=self._PROVIDER)]
+        return [self._to_entity(c) for c in self._store.list_all(provider=self._provider)]

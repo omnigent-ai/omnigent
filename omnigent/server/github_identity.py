@@ -13,6 +13,7 @@ import httpx
 
 from omnigent.connections.github import GithubConnectionStore
 from omnigent.db.utils import now_epoch
+from omnigent.git_providers.github_host import DEFAULT_HOST, github_host_from_env
 from omnigent.server.github_app import GitHubAppError
 from omnigent.server.github_app_client import GitHubAppClient
 
@@ -106,6 +107,9 @@ async def resolve_github_credential(
     token plus the attribution metadata git needs (``username``/``login``), or
     ``None`` when the owner has not linked GitHub. The ``owner``/``login`` let
     the host attribute commits to the human, decoupled from the push credential.
+
+    The broker route binds the payload to the server's GitHub host afterwards
+    (:func:`bind_github_credential_host`).
     """
     token = await resolve_access_token(user_id, store=store, client=client)
     if token is None:
@@ -116,6 +120,41 @@ async def resolve_github_credential(
         "token": token,
         "login": connection.github_login if connection is not None else None,
     }
+
+
+def configured_github_host(config: object | None) -> str:
+    """The GitHub host this server's connection lives on.
+
+    :param config: ``app.state.github_config``; a stand-in without a ``github``
+        host (or ``None``) falls back to the server's environment, never to an
+        assumed github.com.
+    :returns: e.g. ``"github.com"`` or ``"ghe.example.com"``.
+    :raises ValueError: When the environment's host settings are malformed.
+    """
+    github = getattr(config, "github", None) or github_host_from_env()
+    return github.host
+
+
+def bind_github_credential_host(
+    body: dict[str, object], *, config: object | None, requested_host: str | None
+) -> dict[str, object]:
+    """Bind a broker response to this server's GitHub host.
+
+    The secret stays only when the request names the configured host; a request
+    naming none means github.com, so a client that predates host binding gets no
+    GitHub Enterprise Server token. A non-default server names its ``host`` in
+    every response, so a sandbox can scope its helper and ask again by name.
+
+    :param body: The route's response, connected or not.
+    :param requested_host: The ``credential_host`` the request named, or ``None``.
+    :returns: *body*, with ``host`` added and ``token`` withheld as needed.
+    """
+    host = configured_github_host(config)
+    if host != DEFAULT_HOST:
+        body = {**body, "host": host}
+    if (requested_host or DEFAULT_HOST).strip().lower() != host:
+        body = {key: value for key, value in body.items() if key != "token"}
+    return body
 
 
 async def _run_sync(func, /, *args, **kwargs):
