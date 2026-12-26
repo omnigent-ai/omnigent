@@ -1,3 +1,5 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EXTENSION_RPC_SOURCE, EXTENSION_RPC_VERSION } from "./rpc/protocol";
@@ -14,6 +16,7 @@ vi.mock("./rpc/host", () => ({
   buildExtensionDocument: buildDocumentMock,
 }));
 
+import { SessionReadLimiter, listSessionPage } from "./services/sessions";
 import { ExtensionViewHost } from "./ExtensionViewHost";
 
 const page: ExtensionPage = {
@@ -417,6 +420,113 @@ describe("ExtensionViewHost", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent("bundle missing");
     expect(await screen.findByTitle("Dashboard")).toBeInTheDocument();
+  });
+
+  it("paces a failed session-list RPC, cancels queued HTTP work, and recovers", async () => {
+    const requestTimes: number[] = [];
+    let requestCount = 0;
+    const server = createServer((_request, response) => {
+      requestTimes.push(Date.now());
+      requestCount += 1;
+      response.setHeader("Content-Type", "application/json");
+      if (requestCount === 1) {
+        response.statusCode = 503;
+        response.end(JSON.stringify({ detail: "temporarily unavailable" }));
+        return;
+      }
+      response.statusCode = 200;
+      response.end(JSON.stringify({ data: [], has_more: false, last_id: null }));
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const nativeFetch = globalThis.fetch.bind(globalThis);
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const path =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      return nativeFetch(new URL(path, baseUrl), init);
+    });
+
+    const limiter = new SessionReadLimiter();
+    const signals: AbortSignal[] = [];
+    const listPage = (params: unknown, signal: AbortSignal) => {
+      signals.push(signal);
+      return limiter.run(signal, () => listSessionPage(params, signal));
+    };
+    const methods = { "sessions.listPage": listPage };
+    const rendered = render(
+      <ExtensionViewHost extension={extension} page={page} refresh={refresh} methods={methods} />,
+    );
+
+    const send = (type: "request" | "cancel", requestId: string) => {
+      act(() => {
+        FakeMessageChannel.latest!.port1.onmessage?.({
+          data: {
+            ...identity,
+            source: EXTENSION_RPC_SOURCE,
+            type,
+            requestId,
+            ...(type === "request" ? { method: "sessions.listPage", params: {} } : {}),
+          },
+        } as MessageEvent<unknown>);
+      });
+    };
+
+    try {
+      await screen.findByTitle("Dashboard");
+      await waitFor(() => expect(FakeMessageChannel.latest).not.toBeNull());
+      act(() => {
+        FakeMessageChannel.latest!.port1.onmessage?.({
+          data: { ...identity, source: EXTENSION_RPC_SOURCE, type: "ready" },
+        } as MessageEvent<unknown>);
+      });
+
+      send("request", "failed-list");
+      await waitFor(() =>
+        expect(FakeMessageChannel.latest!.port1.postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "response",
+            requestId: "failed-list",
+            error: { code: "Unavailable", message: "Session list is unavailable" },
+          }),
+        ),
+      );
+
+      send("request", "cancelled-list");
+      await waitFor(() => expect(signals).toHaveLength(2));
+      send("cancel", "cancelled-list");
+      expect(signals[1]?.aborted).toBe(true);
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 120);
+      });
+      expect(requestCount).toBe(1);
+
+      send("request", "recovered-list");
+      await waitFor(() =>
+        expect(FakeMessageChannel.latest!.port1.postMessage).toHaveBeenCalledWith(
+          expect.objectContaining({
+            type: "response",
+            requestId: "recovered-list",
+            result: { sessions: [], nextCursor: null, hasMore: false },
+          }),
+        ),
+      );
+      expect(requestCount).toBe(2);
+      expect(requestTimes[1]! - requestTimes[0]!).toBeGreaterThanOrEqual(90);
+    } finally {
+      rendered.unmount();
+      await new Promise<void>((resolve, reject) => {
+        server.close((error) => {
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        });
+      });
+    }
   });
 
   it("isolates bundle load failures behind an extension-local error", async () => {
