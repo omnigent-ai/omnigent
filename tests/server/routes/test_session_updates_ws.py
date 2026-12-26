@@ -42,6 +42,8 @@ from omnigent.server.auth import (
     UnifiedAuthProvider,
 )
 from omnigent.server.client_capabilities import ClientCapabilitiesMiddleware
+from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.routes._sessions.helpers import _publish_status
 from omnigent.server.routes.sessions import SessionLiveness, create_sessions_router
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -1413,6 +1415,41 @@ def test_projects_changed_event_forwards_to_client(
         sessions_routes.user_session_stream.publish(ALICE, {"type": "projects_changed"})
         frame = _recv_until(ws, {"projects_changed"})
         assert frame["type"] == "projects_changed"
+
+
+def test_status_edge_pushes_changed_frame_only_while_flag_is_on(
+    app: FastAPI, stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 60)
+    s1 = _seed_session(stores, owner=ALICE, title="watched")
+    app.state.feature_flags = FeatureFlags()
+    try:
+        with TestClient(app).websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as ws:
+            ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+            _recv_until(ws, {"snapshot"})
+            _publish_status(s1, "running")
+            with pytest.raises(TimeoutError):
+                receive_json_before(ws, time.monotonic() + 0.5)
+
+            app.state.feature_flags = FeatureFlags(
+                enabled_features=frozenset({Feature.SIDEBAR_STATUS_PUSH})
+            )
+            ws.send_text(json.dumps({"type": "watch", "session_ids": [s1]}))
+            snapshot = _recv_until(ws, {"snapshot"})
+            assert snapshot["items"][0]["status"] == "running"  # type: ignore[index]
+            _publish_status(s1, "idle")
+            changed = receive_json_before(ws, time.monotonic() + 5)
+            assert changed["type"] == "changed"
+            assert [(item["id"], item["status"]) for item in changed["items"]] == [(s1, "idle")]
+
+            app.state.feature_flags = FeatureFlags()
+            _publish_status(s1, "running")
+            with pytest.raises(TimeoutError):
+                receive_json_before(ws, time.monotonic() + 0.5)
+    finally:
+        sessions_routes._session_status_cache.pop(s1, None)
 
 
 def test_updates_disconnect_does_not_close_a_socket_the_client_left(

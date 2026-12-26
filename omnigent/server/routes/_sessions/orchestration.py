@@ -167,7 +167,12 @@ from omnigent.runtime.policies.builder import (
 from omnigent.runtime.policies.engine import PATHS_NEEDING_APPROVAL_PREFIX, PolicyEngine
 from omnigent.runtime.workflow import _find_spec_by_name
 from omnigent.scheduled_context import scheduled_run_scope
-from omnigent.server import session_live_state, session_pull_requests, shutdown_state
+from omnigent.server import (
+    session_live_state,
+    session_pull_requests,
+    session_status_watch,
+    shutdown_state,
+)
 from omnigent.server._elicitation_registry import (
     _discard_pre_resolved_harness_elicitation,
     _harness_elicitation_owners,
@@ -5795,6 +5800,7 @@ async def _publish_runner_recovered_status_impl(
         _session_last_applied_intake[session_id] = max(
             _session_last_applied_intake.get(session_id, 0), status_intake
         )
+        session_status_watch.publish(session_id)
     session_live_state.persist_live_status(session_id, "idle")
     event = SessionStatusEvent(
         type="session.status",
@@ -18731,6 +18737,7 @@ async def _run_runner_status_probe(
                         return published_status
                     raw = str(payload.get("status", "idle"))
                     _session_status_cache[session_id] = raw
+                    session_status_watch.publish(session_id)
                     if raw in ("idle", "running", "waiting", "failed"):
                         session_live_state.persist_live_status(session_id, raw)
                         _publish_child_status_to_parent(session_id, raw)

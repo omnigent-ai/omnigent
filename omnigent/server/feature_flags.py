@@ -129,6 +129,7 @@ class Feature(StrEnum):
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
+    SIDEBAR_STATUS_PUSH = "sidebar_status_push"
 
 
 class FeatureIntent(StrEnum):
@@ -978,6 +979,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SIDEBAR_STATUS_PUSH,
+        description=(
+            "Push a watched session's status change to the session-updates stream by "
+            "re-reading only that session, instead of waiting for the next 4 s rescan"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
         frontend_visible=False,
         default_enabled=False,
     ),
