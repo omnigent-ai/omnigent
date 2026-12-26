@@ -121,14 +121,22 @@ describe("the team card", () => {
     expect(card).toHaveTextContent("· 3 roles");
     const rows = within(card).getAllByTestId("factory-team-row");
     expect(rows.map((row) => row.textContent)).toEqual([
-      expect.stringContaining("OttoCoordinates the project"),
-      expect.stringContaining("Frontend EngineerBuilds the interface"),
+      expect.stringMatching(/Otto.*Coordinates the project/),
+      expect.stringMatching(/Frontend Engineer.*Builds the interface/),
       expect.stringContaining("QA Engineer· No session yetTests the feature"),
     ]);
     expect(rows[2]).toHaveTextContent("No session yet");
     // A session's harness badges its role's avatar.
     const badged = rows.map((row) => within(row).queryByTestId("factory-team-harness") !== null);
     expect(badged).toEqual([true, true, false]);
+    const lead = within(rows[0]).getByRole("link", { name: "Edit Otto" });
+    expect(lead).toHaveAttribute("title", "Edit role · Claude Code");
+    expect(lead).toHaveAccessibleDescription("Claude Code");
+    // The stretched link owns the whole row's hover and click target.
+    expect(lead).toHaveClass("after:absolute", "after:inset-0");
+    const engineer = within(rows[1]).getByRole("link", { name: "Edit Frontend Engineer" });
+    expect(engineer).toHaveAttribute("title", "Edit role · Codex");
+    expect(engineer).toHaveAccessibleDescription("Codex");
     expect(requests).toEqual([]);
   });
 
@@ -171,7 +179,7 @@ describe("the team card", () => {
     expect(rows.map((row) => within(row).getAllByRole("link").length)).toEqual([1, 1, 1]);
     expect(screen.queryByText("Edit")).toBeNull();
     const engineer = within(rows[1]!).getByRole("link", { name: "Edit Frontend Engineer" });
-    expect(engineer).toHaveAttribute("title", "Edit role");
+    expect(engineer).toHaveAttribute("title", "Edit role · Codex");
     expect(within(rows[2]!).getByRole("link", { name: "Edit QA Engineer" })).toBeVisible();
     fireEvent.click(engineer);
     expect(opened()).toEqual({
@@ -190,7 +198,7 @@ describe("the team card", () => {
     show({ ...MANAGER, canManage: false });
     expect(screen.queryByRole("link", { name: /^Edit / })).toBeNull();
     const engineer = screen.getByRole("link", { name: "View Frontend Engineer" });
-    expect(engineer).toHaveAttribute("title", "View role");
+    expect(engineer).toHaveAttribute("title", "View role · Codex");
     fireEvent.click(engineer);
     // Outside a role's chat, the editor has no chat to go back to.
     expect(opened()).toMatchObject({
@@ -209,7 +217,7 @@ describe("the team card", () => {
     } as IdentityPage);
     show();
     const [, engineer] = screen.getAllByTestId("factory-team-row");
-    expect(engineer).toHaveTextContent("Frontend Engineer· RetiredBuilds the interface");
+    expect(engineer).toHaveTextContent(/Frontend Engineer.*· RetiredBuilds the interface/);
     fireEvent.click(within(engineer!).getByRole("link", { name: "Edit Frontend Engineer" }));
     expect(opened().search).toMatchObject({ team_member: ENGINEER_ID });
   });

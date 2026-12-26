@@ -219,8 +219,8 @@ class Conversation:
         people with *view* (read-only) access browse the session's
         workspace files — the Files/Changes/GitHub-diff surfaces and the
         file contents behind them. ``False`` (the default) keeps those
-        surfaces edit-only, so a plain read grant shares the conversation
-        without exposing the workspace (which routinely holds secrets like
+        surfaces to commenters and editors, so a plain read grant shares the
+        conversation without exposing the workspace (which routinely holds secrets like
         ``.env`` / key files). Set from the share dialog (manage-gated) via
         ``PATCH /v1/sessions/{id}``; never widens absolute-path browsing,
         which stays owner-only. See ``designs/SESSIONS_AUTH.md``.
@@ -557,11 +557,13 @@ class FunctionCallOutputData(BaseModel):
         e.g. ``"call_abc123"``.
     :param output: The tool's string result.
     :param subagent_return_id: Native task id of an explicitly completed child.
+    :param cancelled: Whether the tool was interrupted before completing.
     """
 
     call_id: str
     output: str
     subagent_return_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    cancelled: bool | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ErrorData(BaseModel):
