@@ -7815,6 +7815,29 @@ async def test_disabled_mcp_not_applied_early_exit_does_not_retry(disabled_mcp_s
     assert RELAUNCH_WITHOUT_OVERRIDES_EVENT not in caplog.text
 
 
+async def test_disabled_mcp_early_exit_diagnoses_only_the_fallback_launch(disabled_mcp_session):
+    harness = disabled_mcp_session
+    session = harness.session
+    launches = []
+
+    async def initialize(*_args, **_kwargs):
+        launches.append((session._explain_startup_exit, session._startup_config_check))
+        if len(harness.spawns) == 1:
+            harness.processes[-1].returncode = 1
+            raise BrokenPipeError
+        return {"result": {}}
+
+    harness.initialize.side_effect = initialize
+    try:
+        await session.start()
+    finally:
+        await session.close()
+    assert [(explain, check.config_overrides) for explain, check in launches] == [
+        (False, ("base=true", "mcp_servers.fixture.enabled=false")),
+        (True, ("base=true",)),
+    ]
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Codex reads /etc layers only on POSIX")
 async def test_strict_mcp_refuses_launch_before_spawn(disabled_mcp_session):
     from omnigent import mcp_disabled_servers as disabled
