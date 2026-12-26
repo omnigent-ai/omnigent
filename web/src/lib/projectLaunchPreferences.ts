@@ -1,6 +1,6 @@
 // Per-project memory of how the project's last session started (agent, harness
-// pick and options, host, working directory), keyed by project id and ignored
-// once the project's stored settings change after that start.
+// pick and options, host, working directory, MCP services), keyed by project id
+// and ignored once the project's stored settings change after that start.
 
 import { z } from "zod";
 import { AUTO_NATIVE_HARNESS_ID } from "./agentLabels";
@@ -16,6 +16,7 @@ const entrySchema = z.object({
   harnessOptions: z.record(z.string(), z.string()).optional(),
   hostId: z.string().optional(),
   workspace: z.string().optional(),
+  mcpRegistryServices: z.array(z.string()).optional(),
   configSignature: z.string(),
 });
 
@@ -34,6 +35,9 @@ export interface ProjectLaunchDefaults {
   hostId?: string;
   /** Working directory on that host; unset for a sandbox. */
   workspace?: string;
+  /** MCP registry services the session started with; unset when the server
+   *  offers none, so the start leaves the project's MCP default alone. */
+  mcpRegistryServices?: string[];
 }
 
 /**
@@ -58,6 +62,9 @@ export function projectConfigWithLaunch(
   if (launch.hostId !== undefined) {
     merged.host_id = launch.hostId;
     merged.workspace = launch.workspace;
+  }
+  if (launch.mcpRegistryServices !== undefined) {
+    merged.mcp_registry_services = launch.mcpRegistryServices;
   }
   return merged;
 }

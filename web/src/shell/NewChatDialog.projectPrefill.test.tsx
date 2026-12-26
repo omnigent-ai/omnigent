@@ -22,6 +22,11 @@ import {
   useProjects,
 } from "@/hooks/useConversations";
 
+vi.mock("@/lib/mcpRegistry", () => ({
+  authorizeRegistryService: vi.fn(),
+  registryRequest: vi.fn(),
+}));
+
 vi.mock("@/hooks/useSidebarData", async () => ({
   useLoadedConversations: () => useTestConversations(),
   useOptionalLoadedConversations: () => useTestConversations().data,
@@ -42,6 +47,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import type { ReactNode } from "react";
 
 import { authenticatedFetch } from "@/lib/identity";
+import { registryRequest } from "@/lib/mcpRegistry";
+import { readLastMcpServices, writeLastMcpServices } from "@/lib/mcpPreferences";
 import type * as SandboxProfilesModule from "@/lib/sandboxProfilesApi";
 import { fetchSandboxProfiles } from "@/lib/sandboxProfilesApi";
 import type { Host } from "@/hooks/useHosts";
@@ -51,6 +58,7 @@ import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import type { ProjectConfig } from "@/lib/projectsApi";
 import {
   clearProjectLaunchDefaults,
+  readProjectLaunchDefaults,
   writeProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
 import { useHostWorktrees } from "@/hooks/useHostWorktrees";
@@ -201,7 +209,10 @@ function setRepoIsGit(): void {
   });
 }
 
-function renderLanding(onClose?: () => void): {
+function renderLanding(
+  onClose?: () => void,
+  infoOverrides: Partial<ServerInfo> = {},
+): {
   rerender: (ui: ReactNode) => void;
   unmount: () => void;
 } {
@@ -224,6 +235,7 @@ function renderLanding(onClose?: () => void): {
     harness_install_enabled: false,
     installable_harnesses: [],
     dictation_available: false,
+    ...infoOverrides,
   };
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   function Wrapper({ children }: { children: ReactNode }) {
@@ -1815,5 +1827,166 @@ describe("NewChatLandingScreen project repository prefill", () => {
     await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
     const body = await submitAndReadBody();
     expect(body.workspaces).toEqual([]);
+  });
+});
+
+describe("NewChatLandingScreen project MCP default", () => {
+  const MCP: Partial<ServerInfo> = { enabled_connections: ["mcp"] };
+
+  beforeEach(() => {
+    vi.mocked(registryRequest).mockReset();
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [
+        { id: "tracker", title: "Tracker", connected: true },
+        { id: "notes", title: "Notes", connected: true },
+      ],
+    });
+  });
+
+  async function openMcpPicker(): Promise<void> {
+    fireEvent.click(await screen.findByTestId("new-chat-landing-mcp-registry-chip"));
+    await screen.findByRole("switch", { name: "Tracker" });
+  }
+
+  function closeMcpPicker(): void {
+    fireEvent.keyDown(document, { key: "Escape" });
+  }
+
+  it("starts from the project's default and carries a change into the project's next chat", async () => {
+    writeLastMcpServices(["notes"]);
+    const config = { mcp_registry_services: ["tracker"] };
+    setProjectConfig(config);
+    renderLanding(undefined, MCP);
+    await openMcpPicker();
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Tracker" })).toBeChecked());
+    expect(screen.getByRole("switch", { name: "Notes" })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("switch", { name: "Notes" }));
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Notes" })).toBeChecked());
+    closeMcpPicker();
+
+    const body = await submitAndReadBody();
+    expect(body.mcp_registry_services).toEqual(["tracker", "notes"]);
+    await waitFor(() =>
+      expect(readProjectLaunchDefaults("proj_alpha", config)?.mcpRegistryServices).toEqual([
+        "tracker",
+        "notes",
+      ]),
+    );
+  });
+
+  it("keeps the remembered selection while the project has no MCP default", async () => {
+    writeLastMcpServices(["tracker"]);
+    renderLanding(undefined, MCP);
+    await openMcpPicker();
+    expect(screen.getByRole("switch", { name: "Tracker" })).toBeChecked();
+    closeMcpPicker();
+    expect((await submitAndReadBody()).mcp_registry_services).toEqual(["tracker"]);
+  });
+
+  it("starts from the project's last start over its saved default", async () => {
+    writeLastMcpServices(["notes"]);
+    const config = { mcp_registry_services: ["tracker"] };
+    setProjectConfig(config);
+    writeProjectLaunchDefaults("proj_alpha", { mcpRegistryServices: [] }, config);
+    renderLanding(undefined, MCP);
+    await openMcpPicker();
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Notes" })).not.toBeChecked());
+    expect(screen.getByRole("switch", { name: "Tracker" })).not.toBeChecked();
+    closeMcpPicker();
+    expect("mcp_registry_services" in (await submitAndReadBody())).toBe(false);
+    // A project default seeds the picker without becoming the browser-wide memory.
+    expect(readLastMcpServices()).toEqual(["notes"]);
+  });
+
+  it("doesn't carry a project's default into another project through a parked draft", async () => {
+    writeLastMcpServices(["notes"]);
+    vi.mocked(useProjectConfig).mockImplementation(
+      (id) =>
+        ({
+          data: id === "proj_alpha" ? { mcp_registry_services: ["tracker"] } : {},
+          isLoading: false,
+        }) as ReturnType<typeof useProjectConfig>,
+    );
+    const { unmount } = renderLanding(undefined, MCP);
+    await openMcpPicker();
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Tracker" })).toBeChecked());
+    closeMcpPicker();
+    // Leaving parks the composer, Alpha's seeded selection included.
+    unmount();
+
+    searchParams = new URLSearchParams("project=Beta");
+    renderLanding(undefined, MCP);
+    await openMcpPicker();
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Notes" })).toBeChecked());
+    expect(screen.getByRole("switch", { name: "Tracker" })).not.toBeChecked();
+  });
+
+  it("keeps a pick made while the next project's defaults load after an in-place switch", async () => {
+    let betaLoading = true;
+    vi.mocked(useProjectConfig).mockImplementation(
+      (id) =>
+        (id === "proj_beta"
+          ? {
+              data: betaLoading ? undefined : { mcp_registry_services: ["tracker"] },
+              isLoading: betaLoading,
+            }
+          : { data: {}, isLoading: false }) as ReturnType<typeof useProjectConfig>,
+    );
+    const { rerender } = renderLanding(undefined, MCP);
+    await screen.findByTestId("new-chat-landing-mcp-registry-chip");
+
+    searchParams = new URLSearchParams("project=Beta");
+    rerender(<NewChatLandingScreen />);
+    await openMcpPicker();
+    fireEvent.click(screen.getByRole("switch", { name: "Notes" }));
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Notes" })).toBeChecked());
+
+    betaLoading = false;
+    rerender(<NewChatLandingScreen />);
+    await waitFor(() =>
+      expect(vi.mocked(useProjectConfig).mock.results.at(-1)?.value.isLoading).toBe(false),
+    );
+    expect(screen.getByRole("switch", { name: "Notes" })).toBeChecked();
+    expect(screen.getByRole("switch", { name: "Tracker" })).not.toBeChecked();
+  });
+
+  it("seeds the project's default on a visit that arrives with a linked prompt", async () => {
+    let loading = true;
+    vi.mocked(useProjectConfig).mockImplementation(
+      () =>
+        ({
+          data: loading ? undefined : { mcp_registry_services: ["tracker"] },
+          isLoading: loading,
+        }) as ReturnType<typeof useProjectConfig>,
+    );
+    searchParams = new URLSearchParams("project=Alpha&prompt=hello");
+    const { rerender } = renderLanding(undefined, MCP);
+    await screen.findByTestId("new-chat-landing-mcp-registry-chip");
+    loading = false;
+    rerender(<NewChatLandingScreen />);
+    await openMcpPicker();
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Tracker" })).toBeChecked());
+  });
+
+  it("reseeds the picker when another project's composer opens in place", async () => {
+    writeLastMcpServices(["notes"]);
+    vi.mocked(useProjectConfig).mockImplementation(
+      (id) =>
+        ({
+          data: id === "proj_alpha" ? { mcp_registry_services: ["tracker"] } : {},
+          isLoading: false,
+        }) as ReturnType<typeof useProjectConfig>,
+    );
+    const { rerender } = renderLanding(undefined, MCP);
+    await openMcpPicker();
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Tracker" })).toBeChecked());
+    closeMcpPicker();
+
+    // Beta has no default, so it starts from the remembered selection.
+    searchParams = new URLSearchParams("project=Beta");
+    rerender(<NewChatLandingScreen />);
+    await openMcpPicker();
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Notes" })).toBeChecked());
+    expect(screen.getByRole("switch", { name: "Tracker" })).not.toBeChecked();
   });
 });

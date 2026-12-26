@@ -34,6 +34,20 @@ export function projectRepository(value: unknown): ProjectRepository | undefined
 }
 
 /**
+ * Read a stored project MCP default, or `undefined` when the value is not one.
+ *
+ * Project config is opaque client JSON, so anything other than a list of
+ * service ids reads as no default; non-string entries and repeats are dropped.
+ *
+ * @param value The raw `config.mcp_registry_services` value, e.g. `["tracker"]`.
+ * @returns The service ids in their stored order; `[]` is a default of none.
+ */
+export function projectMcpRegistryServices(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return [...new Set(value.filter((id): id is string => typeof id === "string" && id !== ""))];
+}
+
+/**
  * A project's session defaults, as the composer consumes them: its stored
  * config overlaid with how its last session started (withProjectLaunchDefaults).
  * This is the ONLY project-driven prefill source: a set field seeds the
@@ -65,13 +79,18 @@ export interface ProjectPrefillConfig {
   sandboxProvider?: string;
   /** Repository a project was created with; seeded into a sandbox pick. */
   repository?: ProjectRepository;
+  /** MCP registry services to pre-select; unset keeps the picker's remembered
+   *  selection. Not seeded by this machine: the composer's MCP seed effect
+   *  consumes it, since the MCP selection lives in its own hook. */
+  mcpRegistryServices?: string[];
 }
 
 /**
  * Overlay how a project's last session started on its stored defaults. The
  * started agent becomes `launchAgentId`; when it is the stored agent and the
  * start recorded its own harness options, those replace the stored model and
- * effort. A started host replaces the stored host and its working directory.
+ * effort. A started host replaces the stored host and its working directory,
+ * and the start's MCP services replace the stored ones.
  */
 export function withProjectLaunchDefaults(
   config: ProjectPrefillConfig,
@@ -89,6 +108,9 @@ export function withProjectLaunchDefaults(
   if (launch.hostId !== undefined) {
     merged.hostId = launch.hostId;
     merged.workspace = launch.workspace;
+  }
+  if (launch.mcpRegistryServices !== undefined) {
+    merged.mcpRegistryServices = launch.mcpRegistryServices;
   }
   return merged;
 }

@@ -29,6 +29,9 @@ import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { useStableCallback } from "@/hooks/useStableCallback";
 import { useHosts } from "@/hooks/useHosts";
+import { useMcpRegistryCatalog } from "@/hooks/useMcpRegistry";
+import { ProjectMcpServicesField } from "@/shell/ProjectMcpServicesField";
+import { projectMcpRegistryServices } from "@/shell/projectPrefill";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -126,6 +129,9 @@ export function ProjectSettingsDialog({
   // can only fail on create.
   const managedSandboxesEnabled = info !== "loading" && info.managed_sandboxes_enabled;
   const sandboxProvider = info !== "loading" ? info.sandbox_provider : null;
+  // Like the composer's MCP picker, offered only when the server has a registry.
+  const mcpRegistryEnabled = info !== "loading" && !!info.enabled_connections?.includes("mcp");
+  const mcpCatalog = useMcpRegistryCatalog(open && mcpRegistryEnabled);
 
   // Draft fields. Seeded from the stored config each time the dialog opens (or
   // the fetched config arrives); local until saved.
@@ -151,6 +157,9 @@ export function ProjectSettingsDialog({
   // Default reasoning effort, offered alongside the model for harnesses with an
   // effort ladder; NONE stores no default (unset key).
   const [effort, setEffort] = useState<string>(NONE);
+  // MCP services new chats start with; `null` = no default.
+  const [mcpServices, setMcpServices] = useState<string[] | null>(null);
+  const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [connectOpen, setConnectOpen] = useState(false);
   const [factoryStatus, setFactoryStatus] = useState<{
@@ -248,6 +257,7 @@ export function ProjectSettingsDialog({
     setPendingRepoUrl("");
     setRepositoryChanged(false);
     setRepositoryProblem(null);
+    setMcpServices(projectMcpRegistryServices(c.mcp_registry_services) ?? null);
     setWorkspaceOpen(false);
     setConnectOpen(false);
     setRuntimeIssue(null);
@@ -365,6 +375,12 @@ export function ProjectSettingsDialog({
       if (permissionMode === NONE) delete config.permission_mode;
       else config.permission_mode = permissionMode;
     }
+
+    // Without a registry there is nothing to pick, so the saved default is kept,
+    // not one a last start filled in.
+    const mcpDefault = mcpRegistryEnabled ? mcpServices : stored?.mcp_registry_services;
+    if (mcpDefault != null) config.mcp_registry_services = mcpDefault;
+    else delete config.mcp_registry_services;
 
     const runtimeChanged = factoryRuntimeConfigChanged(stored ?? {}, config);
     const workspaceChangedHosts =
@@ -819,6 +835,28 @@ export function ProjectSettingsDialog({
             onDropdownOpenChange={onDropdownOpenChange}
           />
 
+          {mcpRegistryEnabled && (
+            <Field
+              label="MCP services"
+              hint={
+                mcpServices === null
+                  ? "New chats start with your last MCP selection"
+                  : mcpServices.length === 0
+                    ? "New chats start with no MCP services"
+                    : "Selected for new chats; change them per chat"
+              }
+            >
+              <ProjectMcpServicesField
+                value={mcpServices}
+                onChange={setMcpServices}
+                catalog={mcpCatalog}
+                disabled={isLoading || updateConfig.isPending}
+                onDropdownOpenChange={onDropdownOpenChange}
+                onAuthorizingChange={setMcpAuthorizing}
+              />
+            </Field>
+          )}
+
           {projectId !== null && (
             <FactoryOptInField
               projectId={projectId}
@@ -859,7 +897,7 @@ export function ProjectSettingsDialog({
               type="submit"
               data-testid="project-settings-save"
               loading={updateConfig.isPending}
-              disabled={inputsDisabled || loadFailed}
+              disabled={inputsDisabled || loadFailed || mcpAuthorizing}
             >
               Save
             </Button>
