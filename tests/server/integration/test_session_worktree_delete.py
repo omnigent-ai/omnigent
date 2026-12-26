@@ -504,7 +504,9 @@ async def test_sharded_delete_with_flag_redirects_when_host_is_on_another_replic
         configure_host_sharding(False)
 
     assert resp.status_code == 400, resp.text
-    assert resp.json()["error"]["code"] == "wrong_replica"
+    error = resp.json()["error"]
+    assert error["code"] == "wrong_replica"
+    assert error["slice_key"] == _HOST_ID
     _assert_session_still_exists(db_uri, conv_id)
 
 
