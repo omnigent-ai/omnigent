@@ -73,6 +73,7 @@ import {
   isSystemUserContent,
   parseSystemMessage,
   stripAutomationContext,
+  unwrapClaudePastedContent,
 } from "@/lib/systemMessage";
 import { Button } from "@/components/ui/button";
 import { BrandLogo } from "@/components/BrandLogo";
@@ -167,15 +168,20 @@ function sliceByCodePoint(str: string, limit: number): string {
 // value and UserBubble reads it, so the gate lives in one place.
 export const SessionSharedContext = createContext(false);
 
+/** A user message's text without paste wrappers or runtime context. */
+function userMessageText(content: MessageContentBlock[]): string {
+  return stripAutomationContext(unwrapClaudePastedContent(joinTextBlocks(content)));
+}
+
 /** A user message's raw text, minus runtime context and any sender prefix. */
 function userMessageBody(content: MessageContentBlock[]): string {
-  const text = stripAutomationContext(joinTextBlocks(content));
+  const text = userMessageText(content);
   return codexAsyncQuestionReplyText(splitSessionMessageOrigin(text)?.body ?? text);
 }
 
 /** The sending session of a user message another session sent, or null. */
 export function userMessageOrigin(content: MessageContentBlock[]): SessionMessageOrigin | null {
-  return splitSessionMessageOrigin(stripAutomationContext(joinTextBlocks(content)));
+  return splitSessionMessageOrigin(userMessageText(content));
 }
 
 /** A user message's text for reading and copying: mention markers become ``@name``. */
