@@ -467,7 +467,15 @@ def test_private_manager_launch_send_read_and_sharing(
                     harness,
                 )
                 assert delivered.get("queued") is True or "item_id" in delivered
-                assert "access cannot send messages" not in json.dumps(get_mock_requests(mock))
+                model_requests = json.dumps(get_mock_requests(mock))
+                # No owner-private refusal reached the model.
+                # Compare a short list, so a failure doesn't diff the whole request log.
+                refusals = [
+                    phrase
+                    for phrase in ("private tools or data", "access cannot send messages")
+                    if phrase in model_requests
+                ]
+                assert refusals == []
 
                 configure(
                     "SCHEDULED_MANAGER_TASK",

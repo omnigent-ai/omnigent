@@ -230,14 +230,27 @@ def _write_usage_state(bridge_dir: Path, acc: _UsageAccumulator) -> None:
     os.replace(tmp, bridge_dir / _USAGE_STATE_FILE)
 
 
-def _read_usage_lines(bridge_dir: Path) -> list[dict[str, object]]:
-    """Read every usage line currently in ``cursor_usage.jsonl`` (skip junk)."""
+def _read_usage_lines(
+    bridge_dir: Path, byte_offset: int = 0
+) -> tuple[list[dict[str, object]], int]:
+    """Read the complete usage lines after *byte_offset* in ``cursor_usage.jsonl`` (skip junk).
+
+    :returns: The parsed lines and the offset after the last complete line. A
+        file now shorter than *byte_offset* is read from its start.
+    """
     out: list[dict[str, object]] = []
     try:
-        text = (bridge_dir / USAGE_FILE).read_text(encoding="utf-8")
+        with open(bridge_dir / USAGE_FILE, "rb") as handle:
+            if os.fstat(handle.fileno()).st_size < byte_offset:
+                byte_offset = 0
+            handle.seek(byte_offset)
+            appended = handle.read()
+    except FileNotFoundError:
+        return out, 0
     except OSError:
-        return out
-    for raw in text.splitlines():
+        return out, byte_offset
+    complete, _, partial = appended.rpartition(b"\n")
+    for raw in complete.split(b"\n"):
         raw = raw.strip()
         if not raw:
             continue
@@ -247,7 +260,7 @@ def _read_usage_lines(bridge_dir: Path) -> list[dict[str, object]]:
             continue
         if isinstance(obj, dict):
             out.append(obj)
-    return out
+    return out, byte_offset + len(appended) - len(partial)
 
 
 def _usage_post_body(acc: _UsageAccumulator) -> dict[str, object]:
@@ -280,7 +293,7 @@ async def forward_cursor_usage_to_session(
 ) -> None:
     """Tail ``cursor_usage.jsonl`` and POST cumulative usage to the AP session.
 
-    Each poll re-reads the append-only usage log, folds any unseen turns into
+    Each poll reads the lines appended to the usage log, folds any unseen turns into
     the cumulative accumulator (deduped by ``generation_id``), and — when the
     totals advanced — POSTs an ``external_session_usage`` event. The accumulator
     is persisted to ``bridge_dir`` so a supervisor restart resumes without
@@ -295,13 +308,16 @@ async def forward_cursor_usage_to_session(
     import httpx
 
     acc = _read_usage_state(bridge_dir)
+    usage_offset = 0
     timeout = httpx.Timeout(_POST_TIMEOUT_S)
     from omnigent.cli_auth import open_server_client
 
     async with open_server_client(base_url, headers=headers, auth=auth, timeout=timeout) as client:
         while True:
             try:
-                lines = await asyncio.to_thread(_read_usage_lines, bridge_dir)
+                lines, next_offset = await asyncio.to_thread(
+                    _read_usage_lines, bridge_dir, usage_offset
+                )
                 changed = False
                 for line in lines:
                     if acc.add_line(line):
@@ -315,6 +331,7 @@ async def forward_cursor_usage_to_session(
                     # Persist only after a successful POST so a failed flush is
                     # retried (the unseen turns stay unseen until they land).
                     await asyncio.to_thread(_write_usage_state, bridge_dir, acc)
+                usage_offset = next_offset
             except asyncio.CancelledError:
                 raise
             except Exception:

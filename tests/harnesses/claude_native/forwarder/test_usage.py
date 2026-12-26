@@ -17,7 +17,13 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native import bridge
+from tests._helpers import file_access
+from tests._helpers.file_access import count_bytes_read
 from tests.harnesses.claude_native.forwarder._support import _ForwarderClock
+from tests.harnesses.claude_native.test_claude_native_bridge import (
+    _assistant_entry,
+    _write_transcript_jsonl,
+)
 
 
 def test_usage_from_status_state_surfaces_cumulative_cost() -> None:
@@ -332,11 +338,16 @@ def test_transcript_cost_size_cached_recomputes_only_on_growth(
     """
     calls: list[Path] = []
 
-    def fake_compute(path: Path, *, include_sidechains: bool) -> float | None:
+    def fake_tally(
+        path: Path, *, include_sidechains: bool, tally: bridge.TranscriptCostTally | None = None
+    ) -> bridge.TranscriptCostTally:
         calls.append(path)
-        return float(path.stat().st_size)
+        return bridge.TranscriptCostTally(
+            include_sidechains=include_sidechains,
+            cost_by_response={("record", 1): float(path.stat().st_size)},
+        )
 
-    monkeypatch.setattr(forwarder, "compute_transcript_cumulative_cost", fake_compute)
+    monkeypatch.setattr(forwarder, "tally_transcript_cost", fake_tally)
     cache: dict[Path, forwarder._TranscriptCostCacheEntry] = {}
     path = tmp_path / "t.jsonl"
     path.write_text("abc", encoding="utf-8")  # 3 bytes
@@ -363,6 +374,100 @@ def test_transcript_cost_size_cached_recomputes_only_on_growth(
     )
 
 
+def test_transcript_cost_reprices_only_appended_records(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A grown transcript is priced from its appended records, not re-read from byte 0,
+    and a later record for an already-priced response still replaces that response's cost."""
+    from omnigent.llms.context_window import ModelPricing
+
+    pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
+    monkeypatch.setattr("omnigent.llms.context_window.fetch_model_pricing", lambda model: pricing)
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    monkeypatch.setattr(bridge, "_TRANSCRIPT_PRICING_CACHE", {})
+    path = tmp_path / "session.jsonl"
+    _write_transcript_jsonl(
+        path,
+        [
+            _assistant_entry(model="m", input_tokens=1, output_tokens=1, message_id=f"msg_{index}")
+            for index in range(2000)
+        ],
+    )
+    cache: dict[Path, forwarder._TranscriptCostCacheEntry] = {}
+    assert forwarder._transcript_cost_size_cached(
+        path, include_sidechains=False, cache=cache
+    ) == pytest.approx(60_000.0)
+
+    priced_size = path.stat().st_size
+    appended = "".join(
+        json.dumps(entry) + "\n"
+        for entry in (
+            _assistant_entry(model="m", input_tokens=2, output_tokens=3, message_id="msg_1999"),
+            _assistant_entry(model="m", input_tokens=1, output_tokens=1, message_id="msg_new"),
+        )
+    )
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(appended)
+    bytes_read = count_bytes_read(monkeypatch, tmp_path)
+    cost = forwarder._transcript_cost_size_cached(path, include_sidechains=False, cache=cache)
+
+    assert cost == pytest.approx(60_080.0)
+    reread = bytes_read.get("session.jsonl", 0)
+    assert reread < priced_size // 4, (
+        f"re-read {reread} bytes of a {priced_size}-byte transcript it had already priced "
+        f"to price {len(appended)} appended bytes"
+    )
+
+
+@pytest.mark.parametrize("rewrite", ["shrunk", "rewritten_larger", "rewritten_as_read_ends"])
+def test_transcript_cost_reprices_a_rewritten_transcript_from_its_start(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, rewrite: str
+) -> None:
+    """A transcript rewritten in place, as compaction does, is priced from its new contents
+    rather than from the tally of the records it replaced, even when the rewrite lands
+    while the poll that priced the old records still has the file open."""
+    from omnigent.llms.context_window import ModelPricing
+
+    pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
+    monkeypatch.setattr("omnigent.llms.context_window.fetch_model_pricing", lambda model: pricing)
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    monkeypatch.setattr(bridge, "_TRANSCRIPT_PRICING_CACHE", {})
+    path = tmp_path / "session.jsonl"
+
+    def write_records(prefix: str, count: int, tokens: int) -> None:
+        _write_transcript_jsonl(
+            path,
+            [
+                _assistant_entry(
+                    model="m",
+                    input_tokens=tokens,
+                    output_tokens=tokens,
+                    message_id=f"{prefix}_{index}",
+                )
+                for index in range(count)
+            ],
+        )
+
+    write_records("old", 3, 1)
+    priced_size = path.stat().st_size
+    new_count = 1 if rewrite == "shrunk" else 4
+    if rewrite == "rewritten_as_read_ends":
+        file_access.run_at_end_of_file(
+            monkeypatch, path, lambda: write_records("new", new_count, 2)
+        )
+    cache: dict[Path, forwarder._TranscriptCostCacheEntry] = {}
+    assert forwarder._transcript_cost_size_cached(
+        path, include_sidechains=False, cache=cache
+    ) == pytest.approx(90.0)
+
+    if rewrite != "rewritten_as_read_ends":
+        write_records("new", new_count, 2)
+    assert (path.stat().st_size > priced_size) == (rewrite != "shrunk")
+    assert forwarder._transcript_cost_size_cached(
+        path, include_sidechains=False, cache=cache
+    ) == pytest.approx(60.0 * new_count)
+
+
 def test_session_cost_estimate_takes_max_of_status_and_transcript_sum(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -383,10 +488,16 @@ def test_session_cost_estimate_takes_max_of_status_and_transcript_sum(
 
     per_path_cost = {parent: 0.10, sub_path: 0.55}
 
-    def fake_compute(path: Path, *, include_sidechains: bool) -> float | None:
-        return per_path_cost.get(path)
+    def fake_tally(
+        path: Path, *, include_sidechains: bool, tally: bridge.TranscriptCostTally | None = None
+    ) -> bridge.TranscriptCostTally:
+        cost = per_path_cost.get(path)
+        return bridge.TranscriptCostTally(
+            include_sidechains=include_sidechains,
+            cost_by_response={} if cost is None else {("record", 1): cost},
+        )
 
-    monkeypatch.setattr(forwarder, "compute_transcript_cumulative_cost", fake_compute)
+    monkeypatch.setattr(forwarder, "tally_transcript_cost", fake_tally)
     entries = [
         forwarder.SubagentEntry(subagent_id="aaa", child_conversation_id="conv_child"),
         # No transcript on disk yet: unpriceable, so it has no estimate.
