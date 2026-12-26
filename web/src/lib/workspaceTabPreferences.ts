@@ -1,6 +1,8 @@
 // Browser-local fallback for the selected tab in a session's Workspace rail.
 // A session's remembered tab and file-opening signals take precedence.
 
+import { useMemo, useSyncExternalStore } from "react";
+
 import {
   resetSessionWorkspaceTabSelections,
   unpinSessionWorkspaceTabs,
@@ -141,6 +143,20 @@ export function resetPinnedWorkspaceTabs(layout: WorkspaceTabsLayout = "classic"
   }
 }
 
+/** Pin one built-in Workspace page if it is not already pinned. */
+export function pinWorkspaceTab(tab: DefaultWorkspaceTab): void {
+  const current = readPinnedWorkspaceTabs();
+  if (current.includes(tab)) return;
+  writePinnedWorkspaceTabs([...current, tab]);
+}
+
+/** Unpin one built-in Workspace page if it is currently pinned. */
+export function unpinWorkspaceTab(tab: DefaultWorkspaceTab): void {
+  const current = readPinnedWorkspaceTabs();
+  if (!current.includes(tab)) return;
+  writePinnedWorkspaceTabs(current.filter((item) => item !== tab));
+}
+
 /** Unpinned pages only open after an explicit selection or deep link. */
 export function readInitialWorkspaceTab(
   layout: WorkspaceTabsLayout = "classic",
@@ -148,4 +164,28 @@ export function readInitialWorkspaceTab(
   const pinned = readPinnedWorkspaceTabs(layout);
   const preferred = readDefaultWorkspaceTab();
   return pinned.includes(preferred) ? preferred : (pinned[0] ?? null);
+}
+
+function readPreferencesSnapshotKey(layout: WorkspaceTabsLayout): string {
+  return `${readPinnedWorkspaceTabs(layout).join(",")}|${readDefaultWorkspaceTab()}`;
+}
+
+/** Live Workspace tab pinning and default-tab preferences for React views. */
+export function useWorkspaceTabPreferences(layout: WorkspaceTabsLayout = "classic"): {
+  defaultTab: DefaultWorkspaceTab;
+  pinnedTabs: DefaultWorkspaceTab[];
+  initialTab: DefaultWorkspaceTab | null;
+} {
+  const key = useSyncExternalStore(
+    subscribeWorkspaceTabPreferences,
+    () => readPreferencesSnapshotKey(layout),
+    () => readPreferencesSnapshotKey(layout),
+  );
+  return useMemo(() => {
+    const [rawPinned, rawDefault] = key.split("|");
+    const pinnedTabs = rawPinned ? rawPinned.split(",").filter(isDefaultWorkspaceTab) : [];
+    const defaultTab = normalizeDefaultWorkspaceTab(rawDefault);
+    const initialTab = pinnedTabs.includes(defaultTab) ? defaultTab : (pinnedTabs[0] ?? null);
+    return { defaultTab, pinnedTabs, initialTab };
+  }, [key]);
 }

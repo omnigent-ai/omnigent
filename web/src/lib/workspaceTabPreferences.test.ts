@@ -5,11 +5,13 @@ import {
   normalizeDefaultWorkspaceTab,
   notifyWorkspaceTabPreferencesChanged,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
+  pinWorkspaceTab,
   readDefaultWorkspaceTab,
   readInitialWorkspaceTab,
   readPinnedWorkspaceTabs,
   resetPinnedWorkspaceTabs,
   subscribeWorkspaceTabPreferences,
+  unpinWorkspaceTab,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
 } from "./workspaceTabPreferences";
@@ -205,6 +207,27 @@ describe("workspaceTabPreferences — change notifications", () => {
     stop();
     notifyWorkspaceTabPreferencesChanged();
     expect(heard).toHaveBeenCalledTimes(6);
+  });
+
+  it("pinWorkspaceTab and unpinWorkspaceTab update pins idempotently in canonical order", () => {
+    const heard = vi.fn();
+    const stop = subscribeWorkspaceTabPreferences(heard);
+    unpinWorkspaceTab("changes");
+    expect(readPinnedWorkspaceTabs()).toEqual(["files", "github", "subagents", "tasks"]);
+    expect(heard).toHaveBeenCalledTimes(1);
+
+    // Unpinning an already-unpinned tab is a no-op.
+    unpinWorkspaceTab("changes");
+    expect(heard).toHaveBeenCalledTimes(1);
+
+    pinWorkspaceTab("changes");
+    expect(readPinnedWorkspaceTabs()).toEqual(defaultWorkspaceTabs);
+    expect(heard).toHaveBeenCalledTimes(2);
+
+    // Pinning an already-pinned tab is a no-op.
+    pinWorkspaceTab("changes");
+    expect(heard).toHaveBeenCalledTimes(2);
+    stop();
   });
 });
 

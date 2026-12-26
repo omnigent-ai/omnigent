@@ -126,6 +126,7 @@ import {
   isDefaultWorkspaceTab,
   readInitialWorkspaceTab,
   readPinnedWorkspaceTabs,
+  useWorkspaceTabPreferences,
 } from "@/lib/workspaceTabPreferences";
 import {
   Dialog,
@@ -1462,11 +1463,12 @@ function AppShellImpl() {
     canShow: Boolean(conversationId) && hasRailContent,
     width: inlinePanelWidthInWiderWindow,
   };
-  const initialWorkspaceTab = readInitialWorkspaceTab();
+  const { pinnedTabs: pinnedWorkspaceTabs, initialTab: initialWorkspaceTab } =
+    useWorkspaceTabPreferences();
   const fallbackWorkspaceTab =
     initialWorkspaceTab !== null && railTabsAvailable[initialWorkspaceTab]
       ? initialWorkspaceTab
-      : (readPinnedWorkspaceTabs().find((tab) => railTabsAvailable[tab]) ?? null);
+      : (pinnedWorkspaceTabs.find((tab) => railTabsAvailable[tab]) ?? null);
   // Mount the relay at the always-present shell level (not BrowserPane, which
   // only mounts while its tab is selected) so it's listening before the first
   // browser_navigate. No-op outside Electron / with no conversation.
@@ -1930,13 +1932,21 @@ function AppShellImpl() {
     });
   }, [railTabsAvailable, rightRailTab, openPanels, fallbackWorkspaceTab, serverInfo]);
 
-  // Closing a file must not reveal an unpinned scope that was never opened.
+  // Pinning a panel moves it out of the closable unpinned list so later unpinning doesn't revive it.
+  useEffect(() => {
+    setOpenPanels((previous) => {
+      const next = previous.filter((panel) => !pinnedWorkspaceTabs.includes(panel));
+      return next.length === previous.length ? previous : next;
+    });
+  }, [pinnedWorkspaceTabs]);
+
+  // Closing a file or unpinning the active tab must not reveal an unpinned scope that isn't open.
   useEffect(() => {
     if (
       selectedFilePath === null &&
       selectedTerminalKey === null &&
       isDefaultWorkspaceTab(rightRailTab) &&
-      !readPinnedWorkspaceTabs().includes(rightRailTab) &&
+      !pinnedWorkspaceTabs.includes(rightRailTab) &&
       !openPanels.includes(rightRailTab)
     )
       setRightRailTab(
@@ -1945,6 +1955,7 @@ function AppShellImpl() {
   }, [
     rightRailTab,
     openPanels,
+    pinnedWorkspaceTabs,
     selectedFilePath,
     selectedTerminalKey,
     fallbackWorkspaceTab,

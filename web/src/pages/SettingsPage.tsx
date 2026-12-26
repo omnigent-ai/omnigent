@@ -41,7 +41,6 @@ import {
   useMemo,
   useRef,
   useState,
-  useSyncExternalStore,
 } from "react";
 import { pullRequestOpenDestinationSetting } from "@/shell/settingsCommands";
 import { useTabsSidebar } from "@/shell/useTabsSidebar";
@@ -339,10 +338,8 @@ import {
   DEFAULT_WORKSPACE_TAB,
   defaultWorkspaceTabs,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
-  readDefaultWorkspaceTab,
-  readPinnedWorkspaceTabs,
   resetPinnedWorkspaceTabs,
-  subscribeWorkspaceTabPreferences,
+  useWorkspaceTabPreferences,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
   type DefaultWorkspaceTab,
@@ -836,13 +833,9 @@ function WorkspacePanelDefaultControl() {
 
 /** Pinned pages and the first tab for sessions without a remembered selection. */
 function WorkspaceTabsControl() {
-  const [value, setValue] = useState(() => readDefaultWorkspaceTab());
   // The tabs sidebar starts with nothing pinned, so Settings shows that layout's default.
   const layout = useTabsSidebar() ? "tabs" : "classic";
-  const pinnedKey = useSyncExternalStore(subscribeWorkspaceTabPreferences, () =>
-    readPinnedWorkspaceTabs(layout).join(","),
-  );
-  const pinned = defaultWorkspaceTabs.filter((tab) => pinnedKey.split(",").includes(tab));
+  const { defaultTab: value, pinnedTabs: pinned } = useWorkspaceTabPreferences(layout);
   const labelId = settingsLabelId(DEFAULT_WORKSPACE_TAB_ENTRY);
   const pinnedLabelId = settingsLabelId(WORKSPACE_TABS_ENTRY);
   const pinnedCards = workspaceTabCards.filter((card) => pinned.includes(card.value));
@@ -851,7 +844,6 @@ function WorkspaceTabsControl() {
     ? [firstTab, ...pinnedCards.filter((card) => card !== firstTab)]
     : [];
   const choose = useCallback((next: DefaultWorkspaceTab) => {
-    setValue(next);
     writeDefaultWorkspaceTab(next);
   }, []);
   const togglePin = (tab: DefaultWorkspaceTab, checked: boolean) => {

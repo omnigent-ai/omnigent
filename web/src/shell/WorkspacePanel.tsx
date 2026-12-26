@@ -11,6 +11,8 @@ import {
   MinimizeIcon,
   MonitorPlayIcon,
   PencilIcon,
+  PinIcon,
+  PinOffIcon,
   PlusIcon,
   TerminalIcon,
   XIcon,
@@ -49,8 +51,11 @@ import { focusedBrowserView, supportsDesktopCommands } from "@/lib/nativeBridge"
 import {
   type DefaultWorkspaceTab,
   defaultWorkspaceTabs,
-  readDefaultWorkspaceTab,
-  readPinnedWorkspaceTabs,
+  isDefaultWorkspaceTab,
+  pinWorkspaceTab,
+  unpinWorkspaceTab,
+  useWorkspaceTabPreferences,
+  writeDefaultWorkspaceTab,
 } from "@/lib/workspaceTabPreferences";
 import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import {
@@ -264,6 +269,56 @@ const COMPACT_OPEN_TAB_SIZE_CLASS = "shrink-0";
 const OPEN_TAB_INACTIVE_CLASS =
   "text-muted-foreground hover:bg-[color-mix(in_srgb,var(--muted-foreground)_15%,var(--card))] hover:text-foreground";
 
+/** Right-click menu for a pinned built-in panel tab (Unpin / Set as default). */
+function PinnedTabMenu({
+  label,
+  shortcut,
+  isDefault,
+  onUnpin,
+  onSetDefault,
+  children,
+}: {
+  label: string;
+  shortcut?: string | readonly string[];
+  isDefault: boolean;
+  onUnpin: () => void;
+  onSetDefault: () => void;
+  children: ReactElement;
+}) {
+  const menuOpenRef = useRef(false);
+  const [tooltipOpen, setTooltipOpen] = useState(false);
+  return (
+    <WorkspaceTabTooltip
+      label={label}
+      shortcut={shortcut}
+      open={tooltipOpen}
+      onOpenChange={(open) => setTooltipOpen(open && !menuOpenRef.current)}
+    >
+      <ContextMenu
+        onOpenChange={(open) => {
+          menuOpenRef.current = open;
+          if (open) setTooltipOpen(false);
+        }}
+      >
+        <ContextMenuTrigger asChild>
+          <span className="inline-flex shrink-0">{children}</span>
+        </ContextMenuTrigger>
+        <ContextMenuContent onCloseAutoFocus={(event) => event.preventDefault()}>
+          <SuppressBrowserView />
+          <ContextMenuItem onSelect={onUnpin}>
+            <PinOffIcon className="size-4" />
+            Unpin tab
+          </ContextMenuItem>
+          <ContextMenuItem disabled={isDefault} onSelect={onSetDefault}>
+            <CheckIcon className={cn("size-4", !isDefault && "opacity-0")} />
+            Set as default tab
+          </ContextMenuItem>
+        </ContextMenuContent>
+      </ContextMenu>
+    </WorkspaceTabTooltip>
+  );
+}
+
 /**
  * Inline editor for a tab's name; a blank name restores the default label. `onDone`
  * gets whether the edit ended from the keyboard (Enter or Escape).
@@ -339,18 +394,20 @@ function useTabRename(onRenamingChange?: (renaming: boolean) => void) {
 }
 
 /**
- * Right-click menu for an open tab (Rename when offered, Close / Close other tabs / Close
- * all tabs). Icon-only tabs also get a tooltip naming them.
+ * Right-click menu for an open tab (Rename / Pin tab when offered, Close / Close other
+ * tabs / Close all tabs). Icon-only tabs also get a tooltip naming them.
  */
 function OpenTabMenu({
   label,
   actions,
   onRename,
+  pinAction,
   children,
 }: {
   label: string;
   actions: OpenTabCloseActions;
   onRename?: () => void;
+  pinAction?: { label: string; onSelect: () => void };
   children: ReactElement;
 }) {
   const compact = useCompactWorkspaceTabs();
@@ -371,9 +428,15 @@ function OpenTabMenu({
       <ContextMenuContent onCloseAutoFocus={(event) => event.preventDefault()}>
         {/* The native browser view would otherwise paint over the menu. */}
         <SuppressBrowserView />
-        {onRename && (
+        {(onRename || pinAction) && (
           <>
-            <ContextMenuItem onSelect={onRename}>Rename</ContextMenuItem>
+            {onRename && <ContextMenuItem onSelect={onRename}>Rename</ContextMenuItem>}
+            {pinAction && (
+              <ContextMenuItem onSelect={pinAction.onSelect}>
+                <PinIcon className="size-4" />
+                {pinAction.label}
+              </ContextMenuItem>
+            )}
             <ContextMenuSeparator />
           </>
         )}
@@ -419,6 +482,7 @@ function OpenTab({
   onRename,
   onRenamingChange,
   closeActions,
+  pinAction,
   selectDisabled = false,
   closeDisabled = false,
 }: {
@@ -432,6 +496,7 @@ function OpenTab({
   onRename?: (name: string) => void;
   onRenamingChange?: (renaming: boolean) => void;
   closeActions: OpenTabCloseActions;
+  pinAction?: { label: string; onSelect: () => void };
   /** The tab can't be picked for now, as a Chrome tab while Draw holds another's page. */
   selectDisabled?: boolean;
   /** The tab can't be closed for now. */
@@ -464,6 +529,7 @@ function OpenTab({
       label={label}
       actions={closeDisabled ? {} : { ...closeActions, close: onClose }}
       onRename={startRename}
+      pinAction={pinAction}
     >
       <div
         ref={tabRef}
@@ -631,6 +697,7 @@ function NewTabMenu({
   conversationId,
   panels,
   onOpenPanel,
+  onPinPanel,
   onOpenTerminal,
   onOpenBrowser,
   onOpenChromeBrowser,
@@ -647,6 +714,7 @@ function NewTabMenu({
   conversationId: string;
   panels: readonly DefaultWorkspaceTab[];
   onOpenPanel: (tab: DefaultWorkspaceTab) => void;
+  onPinPanel?: (tab: DefaultWorkspaceTab) => void;
   /** Open a freshly-created terminal as a rail tab by its tab key. */
   onOpenTerminal: (key: string) => void;
   onOpenBrowser?: () => void;
@@ -794,15 +862,29 @@ function NewTabMenu({
         <DropdownMenuLabel>Open new</DropdownMenuLabel>
         {panels.map((tab) => {
           const { label, icon: Icon } = WORKSPACE_PANEL_TABS[tab];
-          return (
+          const item = (
             <DropdownMenuItem
               key={tab}
               onSelect={() => onOpenPanel(tab)}
-              className="cursor-pointer"
+              className={cn("cursor-pointer", onPinPanel && "flex-1")}
             >
               <Icon className="size-4" />
               {label}
             </DropdownMenuItem>
+          );
+          if (!onPinPanel) return item;
+          return (
+            <div key={tab} className="flex items-center gap-0.5 pr-1">
+              {item}
+              <DropdownMenuItem
+                aria-label={`Pin ${label}`}
+                title={`Pin ${label}`}
+                onSelect={() => onPinPanel(tab)}
+                className="size-7 shrink-0 cursor-pointer justify-center p-0 text-muted-foreground hover:text-foreground focus:text-foreground"
+              >
+                <PinIcon className="size-3.5" />
+              </DropdownMenuItem>
+            </div>
           );
         })}
         {panels.length > 0 &&
@@ -2112,7 +2194,7 @@ function WorkspacePanelImpl({
     },
     [terminals],
   );
-  const defaultTab = readDefaultWorkspaceTab();
+  const { defaultTab, pinnedTabs } = useWorkspaceTabPreferences();
   const tabOrder = [defaultTab, ...defaultWorkspaceTabs.filter((tab) => tab !== defaultTab)];
   const availablePanels = tabOrder.filter((tab) => {
     if (tab === "subagents") return true;
@@ -2120,7 +2202,6 @@ function WorkspacePanelImpl({
     if (tab === "tasks") return showTasksTab;
     return pending || showFilesPanel;
   });
-  const pinnedTabs = readPinnedWorkspaceTabs();
   const visiblePermanentTabs = [
     ...availablePanels.filter((tab) => pinnedTabs.includes(tab)),
     ...(showContentSearch && (pending || showFilesPanel) ? ["content-search" as const] : []),
@@ -2178,6 +2259,7 @@ function WorkspacePanelImpl({
       conversationId={conversationId}
       panels={unpinnedTabs}
       onOpenPanel={selectPermanentTab}
+      onPinPanel={pinWorkspaceTab}
       onOpenBrowser={showBrowserTab ? addBrowserFromMenu : undefined}
       onOpenChromeBrowser={chromeBrowserAllowed ? () => openNewChromeTab() : undefined}
       chromeBrowserDisabled={chromeDrawing}
@@ -2335,20 +2417,37 @@ function WorkspacePanelImpl({
     });
     if (presentation === null) return null;
     const { label, icon: Icon, badge } = presentation;
+    const trigger = (
+      <TabsTrigger
+        value={tab}
+        aria-label={presentation.ariaLabel}
+        aria-keyshortcuts={presentation.ariaKeyShortcuts}
+        data-workspace-tab={tab}
+        disabled={pending}
+        className="size-6 shrink-0 p-0 hover:border-1 hover:border-muted rounded-md!"
+      >
+        <Icon />
+        <span className="sr-only">{label}</span>
+        {badge && <span className={badge.className}>{badge.text}</span>}
+      </TabsTrigger>
+    );
+    if (!pending && isDefaultWorkspaceTab(tab)) {
+      return (
+        <PinnedTabMenu
+          key={tab}
+          label={label}
+          shortcut={presentation.tooltipShortcut}
+          isDefault={tab === defaultTab}
+          onUnpin={() => unpinWorkspaceTab(tab)}
+          onSetDefault={() => writeDefaultWorkspaceTab(tab)}
+        >
+          {trigger}
+        </PinnedTabMenu>
+      );
+    }
     return (
       <WorkspaceTabTooltip key={tab} label={label} shortcut={presentation.tooltipShortcut}>
-        <TabsTrigger
-          value={tab}
-          aria-label={presentation.ariaLabel}
-          aria-keyshortcuts={presentation.ariaKeyShortcuts}
-          data-workspace-tab={tab}
-          disabled={pending}
-          className="size-6 shrink-0 p-0 hover:border-1 hover:border-muted rounded-md!"
-        >
-          <Icon />
-          <span className="sr-only">{label}</span>
-          {badge && <span className={badge.className}>{badge.text}</span>}
-        </TabsTrigger>
+        {trigger}
       </WorkspaceTabTooltip>
     );
   };
@@ -2765,6 +2864,10 @@ function WorkspacePanelImpl({
                       onSelect={() => selectPermanentTab(tab)}
                       onClose={() => closePanel(tab)}
                       closeActions={closeActionsFor(tab)}
+                      pinAction={{
+                        label: "Pin tab",
+                        onSelect: () => pinWorkspaceTab(tab),
+                      }}
                     />
                   );
                 })}
