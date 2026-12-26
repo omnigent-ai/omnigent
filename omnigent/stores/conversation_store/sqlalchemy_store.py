@@ -9077,6 +9077,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             or not enabled(conversation)
         ):
             return False
+        return self._invalidate_cleared_runner_receipt(conversation)
+
+    def _invalidate_cleared_runner_receipt(self, conversation: Conversation) -> bool:
         if not self._change_cleared_runner_receipt(conversation, clear=True):
             raise ValueError("The session binding or archive state changed; retry the request")
         return True
@@ -9587,10 +9590,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
 
         previous = expected_binding or expected_runner
-        if previous is not None:
-            self.invalidate_cleared_runner_receipt(previous)
-
         expected_project_id = self._live_binding_project(previous)
+        if (
+            previous is not None
+            and expected_project_id is not None
+            and previous.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+        ):
+            self._invalidate_cleared_runner_receipt(previous)
 
         def write(session: Session) -> SqlConversationMetadata:
             meta = session.get(
@@ -9647,7 +9653,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                     f"conversation {conversation_id!r} does not exist",
                 )
             labels = _fetch_labels(ap_sess, conversation_id)
-        return self._after_runner_binding(_to_conversation(ap_row, meta, labels))
+        conversation = _to_conversation(ap_row, meta, labels)
+        if (
+            previous is not None
+            and self.runner_binding_project is not None
+            and expected_project_id is None
+        ):
+            # The bind already checked that receipt invalidation is inactive.
+            return conversation
+        return self._after_runner_binding(conversation)
 
     def clear_runner_id(
         self,

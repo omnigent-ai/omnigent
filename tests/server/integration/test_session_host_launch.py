@@ -542,6 +542,8 @@ async def _answer_runner_status_then_wait_for_launch(
         "inline-flip",
         "host-flip",
         "receipt-write-failed",
+        "replace-receipt",
+        "replace-disabled-receipt",
         "off-admission-empty",
         "off-admission-live",
         "off-set_host-empty",
@@ -640,6 +642,29 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     workspace=_WORKSPACE,
                 )
                 assert has_cleared_runner_receipt(created) is factory_on
+                if binding in {"replace-receipt", "replace-disabled-receipt"}:
+                    from tests._helpers.statements import recorded_statements
+
+                    disabled = binding == "replace-disabled-receipt"
+                    if disabled:
+                        app.state.factory.settings.update(
+                            project_id, actor_user_id=None, changes={"enabled": False}
+                        )
+                    with recorded_statements(db_uri, own_work_only=True) as statements:
+                        bound = await asyncio.to_thread(
+                            store.replace_runner_id,
+                            created.id,
+                            "replacement",
+                            expected_runner=created,
+                        )
+                    assert sum("FROM projects" in statement for statement in statements) == 1
+                    assert bound.runner_id == "replacement"
+                    assert bound.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == (
+                        created.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] if disabled else ""
+                    )
+                    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                    await comm.wait()
+                    return
                 if binding.startswith("off-"):
                     from omnigent.server.routes.sessions import _launch_runner_on_host
                     from tests._helpers.statements import recorded_statements

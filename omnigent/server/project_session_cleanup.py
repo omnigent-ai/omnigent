@@ -75,7 +75,7 @@ def runner_binding_project(
     factory: FactoryRuntime | None, member: Conversation, *, refuse_missing: bool = False
 ) -> str | None:
     """Read only an opted-in launch's project, retaining its placement through admission."""
-    if factory is None or not factory.may_be_enabled() or member.project_id is None:
+    if member.project_id is None or factory is None or not factory.may_be_enabled():
         return None
     project = factory.project(member.project_id, refresh_gate=False)
     if project is None:
