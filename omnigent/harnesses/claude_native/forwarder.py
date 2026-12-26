@@ -5553,6 +5553,35 @@ def _compaction_status_for_record(record: ClaudeHookRecord) -> str | None:
     return None
 
 
+def _restore_saved_tasks(
+    todos: object,
+    task_subjects: dict[str, str],
+    task_statuses: dict[str, str],
+    task_order: list[str],
+) -> None:
+    """
+    Fill the empty task maps from a session snapshot's ``todos``.
+
+    ``TodoWrite`` entries carry no task id and are skipped: Claude always
+    sends that list whole.
+
+    :param todos: Snapshot value, e.g. ``[{"id": "1", "content": "Write
+        tests", "status": "pending", "activeForm": "Write tests"}]``.
+    :param task_subjects: Map of task id to subject, filled in place.
+    :param task_statuses: Map of task id to status, filled in place.
+    :param task_order: Task ids in creation order, filled in place.
+    :returns: None.
+    """
+    for todo in todos if isinstance(todos, list) else []:
+        if not isinstance(todo, dict):
+            continue
+        task_id, subject, status = todo.get("id"), todo.get("content"), todo.get("status")
+        if isinstance(task_id, str) and isinstance(subject, str) and isinstance(status, str):
+            task_order.append(task_id)
+            task_subjects[task_id] = subject
+            task_statuses[task_id] = status
+
+
 async def _forward_available_status_events(
     *,
     client: httpx.AsyncClient,
@@ -5970,6 +5999,35 @@ async def _forward_available_status_events(
             # Handle native task system events (TaskCreated, TaskCompleted,
             # PostToolUse/TaskUpdate). Mutate the caller-owned maps in-place
             # so task state accumulates across multiple polls within a session.
+            if record.task_id is not None and not task_order:
+                # A restarted forwarder has no tasks in memory, and each post
+                # replaces the whole list, so continue from the saved one.
+                tasks_retry_key = f"saved-tasks:{session_id}"
+                if retry_tracker.retry_delay_s(tasks_retry_key) is not None:
+                    return durable
+                try:
+                    saved = await _fetch_session_snapshot(client, session_id)
+                except httpx.HTTPError as exc:
+                    decision = retry_tracker.record_failure(
+                        tasks_retry_key, exc, session_id=session_id
+                    )
+                    _logger.warning(
+                        "Failed to load saved Claude tasks; session=%s event_cursor=%s "
+                        "attempt=%s http_status=%s",
+                        session_id,
+                        record.event_cursor,
+                        decision.attempts,
+                        _http_status_for_log(exc),
+                        exc_info=True,
+                        extra={"session_id": session_id},
+                    )
+                    if not decision.exhausted:
+                        return durable
+                else:
+                    retry_tracker.discard(tasks_retry_key)
+                    _restore_saved_tasks(
+                        saved.get("todos"), task_subjects, task_statuses, task_order
+                    )
             native_todos_changed = False
             if record.event_name == "TaskCreated" and record.task_id is not None:
                 if record.task_id not in task_subjects:
