@@ -253,6 +253,8 @@ _EXPECTED_BUILTIN_AGENT_IDS = {
     # every id above is byte-identical to before, so no persisted
     # conversation.agent_id row is orphaned and no migration is owed.
     "devin-native-ui": "010b5eea4b105dc0af6fb62f46065894",
+    # Same for the copilot-native harness: a new id, not drift.
+    "copilot-native-ui": "5549a90085fb628e1ff7ffddd068a4da",
 }
 
 

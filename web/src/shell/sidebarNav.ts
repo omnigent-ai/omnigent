@@ -139,6 +139,7 @@ export type ConversationIconKind =
   | "kimi"
   | "hermes"
   | "devin"
+  | "copilot"
   | "nessie"
   | null;
 

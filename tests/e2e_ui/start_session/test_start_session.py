@@ -320,6 +320,7 @@ def _hosts_body() -> str:
                         "antigravity-native": True,
                         "claude-native": True,
                         "codex-native": True,
+                        "copilot-native": True,
                         "cursor-native": True,
                         "devin-native": True,
                         "kimi-native": True,

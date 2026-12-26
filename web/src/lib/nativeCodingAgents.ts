@@ -74,7 +74,8 @@ export type NativeCodingAgentIconKind =
   | "antigravity"
   | "kimi"
   | "hermes"
-  | "devin";
+  | "devin"
+  | "copilot";
 export type NativeCodingAgentCapability =
   | "permissionMode"
   | "approvalMode"
@@ -178,6 +179,22 @@ export const NATIVE_CODING_AGENTS = [
     // two, so promoting a brand-new harness there is a product call for a
     // maintainer, not a side effect of adding it. Devin folds into "More" with
     // the other natives; flipping this is a one-line change.
+  },
+  {
+    // The GitHub Copilot CLI's own TUI. Distinct from the in-process `copilot`
+    // SDK harness (see BRAIN_HARNESS_LABELS in agentLabels.ts). Its model list
+    // comes from the signed-in account, and each model carries its own effort
+    // ladder. No brand glyph yet, so it shows the generic bot icon.
+    key: "copilot",
+    agentName: "copilot-native-ui",
+    harness: "copilot-native",
+    wrapperLabel: "copilot-native-ui",
+    displayName: "GitHub Copilot",
+    iconKind: "copilot",
+    sortRank: 29,
+    capabilities: ["modelPicker"],
+    // Not fullySupported: promoting a harness to the primary list is a
+    // maintainer's product call.
   },
   {
     key: "cursor",
@@ -309,6 +326,8 @@ const HARNESS_ALIASES: Record<string, string> = {
   "native-kimi": "kimi-native",
   "native-hermes": "hermes-native",
   "native-opencode": "opencode-native",
+  "native-copilot": "copilot-native",
+  "github-copilot-native": "copilot-native",
 };
 
 // Vendors whose elicitation wire prefix differs from their registry `key`:

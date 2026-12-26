@@ -162,6 +162,19 @@ def test_pi_harnesses_declare_the_pi_effort_family() -> None:
     assert PI_EFFORTS == EFFORT_VALUES
 
 
+def test_copilot_native_accepts_the_copilot_cli_effort_ladder() -> None:
+    """copilot-native keeps a picked effort instead of dropping it as "no effort knob"."""
+    from omnigent.util.reasoning_effort import efforts_for_harness
+
+    caps = harness_capabilities()
+    assert caps["copilot-native"].effort is EffortFamily.COPILOT_NATIVE
+    assert efforts_for_harness("copilot-native") == frozenset(
+        {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+    )
+    # The SDK harness keeps its narrower ladder.
+    assert efforts_for_harness("copilot") == frozenset({"low", "medium", "high", "xhigh"})
+
+
 def test_optional_bench_capabilities_default_to_unknown() -> None:
     capability = HarnessCapabilities(
         IntegrationMode.SDK_IN_PROCESS,

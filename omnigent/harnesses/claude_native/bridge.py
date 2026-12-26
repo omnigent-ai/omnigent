@@ -945,7 +945,7 @@ def _trusted_parent_for_bridge_dir(target: Path) -> Path:
     Return the trusted parent for an allowed bridge directory.
 
     Claude-native files live below the uid-scoped temp bridge root.
-    Codex-, Pi-, Cursor-, Qwen-, Hermes-, Antigravity-, and OpenCode-native reuse
+    Codex-, Pi-, Cursor-, Qwen-, Hermes-, Antigravity-, OpenCode- and Copilot-native reuse
     the relay/MCP implementation but keep bridge files below their own bridge roots.
     All roots use the same owner-only ancestor validation; only the trusted
     anchor differs.
@@ -1054,6 +1054,13 @@ def _trusted_parent_for_bridge_dir(target: Path) -> Path:
         # bridge-owned directories below it.
         return _absolute_syntactic_path(kiro_root.parent.parent)
 
+    from omnigent.harnesses.copilot_native.bridge import bridge_root as copilot_bridge_root
+
+    copilot_root = _absolute_syntactic_path(copilot_bridge_root())
+    if target.is_relative_to(copilot_root):
+        # Same shape as cursor-native ($TMPDIR/omnigent-<uid>/copilot-native).
+        return _absolute_syntactic_path(copilot_root.parent.parent)
+
     # Headless ACP harnesses (acp / goose / qwen) put their Omnigent-MCP relay
     # bridge below ``$TMPDIR/omnigent-<uid>/acp-mcp`` (same uid-scoped shape as
     # cursor/qwen/hermes-native), so trust the uid-scoped temp dir's parent.
@@ -1077,7 +1084,8 @@ def _trusted_parent_for_bridge_dir(target: Path) -> Path:
         f"bridge dir {target!s} is not under an allowed bridge root "
         f"({claude_root!s}, {codex_root!s}, {pi_root!s}, {cursor_root!s}, "
         f"{devin_root!s}, {antigravity_root!s}, {qwen_root!s}, {hermes_root!s}, "
-        f"{opencode_root!s}, {kiro_root!s}, {acp_root!s}, {router_root!s})"
+        f"{opencode_root!s}, {kiro_root!s}, {copilot_root!s}, {acp_root!s}, "
+        f"{router_root!s})"
     )
 
 

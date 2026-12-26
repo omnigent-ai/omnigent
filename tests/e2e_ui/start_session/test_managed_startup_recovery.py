@@ -25,7 +25,7 @@ _CROSS_REPLICA = pytest.mark.parametrize("managed_replicas", [(True, True)], ind
 
 
 async def _create(client: httpx.AsyncClient, rig: ManagedReplicas, **body: Any) -> str:
-    agents = (await client.get(f"{rig.a}/v1/agents")).json()["data"]
+    agents = (await client.get(f"{rig.a}/v1/agents", params={"limit": 100})).json()["data"]
     agent_id = next(agent["id"] for agent in agents if agent["name"] == "routing_probe")
     response = await client.post(
         f"{rig.ingress}/v1/sessions", json={"agent_id": agent_id, "host_type": "managed", **body}

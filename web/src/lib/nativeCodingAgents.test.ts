@@ -90,6 +90,19 @@ describe("nativeCodingAgentForHarness", () => {
     ).toBe(false);
   });
 
+  it("resolves copilot-native with a model picker but leaves the SDK copilot harness out", () => {
+    const copilot = nativeCodingAgentForHarness("copilot-native");
+    expect(copilot?.agentName).toBe("copilot-native-ui");
+    expect(copilot?.capabilities).toEqual(["modelPicker"]);
+    expect(nativeCodingAgentForHarness("native-copilot")).toBe(copilot);
+    expect(nativeCodingAgentForHarness("github-copilot-native")).toBe(copilot);
+    expect(
+      isFullySupportedNativeCodingAgent({ name: "copilot-native-ui", harness: "copilot-native" }),
+    ).toBe(false);
+    // The in-process SDK harness is a brain harness, not a native CLI wrapper.
+    expect(nativeCodingAgentForHarness("copilot")).toBeUndefined();
+  });
+
   it("leaves unknown / non-native harnesses unresolved", () => {
     expect(nativeCodingAgentForHarness("claude-sdk")).toBeUndefined();
     // The in-process Antigravity SDK harness is not a native CLI wrapper.

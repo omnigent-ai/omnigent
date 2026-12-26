@@ -67,7 +67,7 @@ def _as(base_url: str, email: str | None = None) -> httpx.Client:
 
 
 def _agent_id_by_name(client: httpx.Client, name: str) -> str:
-    resp = client.get("/v1/agents")
+    resp = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     assert resp.status_code == 200, resp.text
     for agent in resp.json().get("data", []):
         if agent.get("name") == name:

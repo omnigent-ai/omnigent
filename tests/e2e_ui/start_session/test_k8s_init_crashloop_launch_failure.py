@@ -40,7 +40,7 @@ _FAILFAST_MAX_S = 20.0
 
 def _agent_id(base_url: str) -> str:
     """Resolve the test agent's id from the server's agent list."""
-    response = httpx.get(f"{base_url}/v1/agents", timeout=10.0)
+    response = httpx.get(f"{base_url}/v1/agents", params={"limit": 100}, timeout=10.0)
     response.raise_for_status()
     agents = response.json()["data"]
     matches = [agent["id"] for agent in agents if agent["name"] == AGENT_NAME]

@@ -561,6 +561,26 @@ const DEVIN_MODEL_OPTIONS_RESULT = {
     },
   ],
 };
+const COPILOT_MODEL_OPTIONS_RESULT = {
+  ...SUCCESS_QUERY_STATE,
+  data: [
+    {
+      id: "auto",
+      displayName: "Auto",
+      isDefault: true,
+      supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+    },
+    {
+      id: "claude-opus-5",
+      displayName: "Claude Opus 5",
+      supportedReasoningEfforts: [
+        { reasoningEffort: "medium" },
+        { reasoningEffort: "high" },
+        { reasoningEffort: "max" },
+      ],
+    },
+  ],
+};
 const CODEX_MODEL_OPTIONS_RESULT = {
   ...SUCCESS_QUERY_STATE,
   data: [
@@ -1496,7 +1516,9 @@ function setupLandingMocks() {
       ? CODEX_MODEL_OPTIONS_RESULT
       : harness === "devin-native"
         ? DEVIN_MODEL_OPTIONS_RESULT
-        : CLAUDE_MODEL_OPTIONS_RESULT,
+        : harness === "copilot-native"
+          ? COPILOT_MODEL_OPTIONS_RESULT
+          : CLAUDE_MODEL_OPTIONS_RESULT,
   );
   mockAgents(DEFAULT_LANDING_AGENTS);
 }
@@ -5214,7 +5236,7 @@ describe("NewChatLandingScreen", () => {
         fireEvent.click(screen.getByTestId("new-chat-landing-harness-more"));
       }
 
-      if (["claude", "codex", "pi", "devin", "cursor"].includes(native.key)) {
+      if (["claude", "codex", "pi", "devin", "cursor", "copilot"].includes(native.key)) {
         fireEvent.click(screen.getByTestId(`new-chat-landing-agent-config-${agentId}`));
         expect(screen.getByTestId("new-chat-landing-agent-models")).toBeVisible();
         // Cursor's efforts are model variants, not a separate axis.
@@ -5584,6 +5606,40 @@ describe("NewChatLandingScreen", () => {
     for (const rung of ["low", "xhigh"]) {
       expect(screen.queryByTestId(`new-chat-landing-agent-effort-${rung}`)).toBeNull();
     }
+  });
+
+  it("lists GitHub Copilot under Harnesses and launches it with the picked model and effort", async () => {
+    mockAgents([
+      testAgent("a1", "claude-native-ui", {
+        display_name: "Claude Code",
+        harness: "claude-native",
+      }),
+      testAgent("a_copilot", "copilot-native-ui", {
+        display_name: "GitHub Copilot",
+        harness: "copilot-native",
+      }),
+    ]);
+    mockHosts([{ ...host("online"), configured_harnesses: { "copilot-native": true } } as Host]);
+    renderLanding();
+    openAgentModels("a_copilot");
+
+    const models = screen.getByTestId("new-chat-landing-agent-models");
+    expect(models).toHaveTextContent("Claude Opus 5");
+    // Auto is the account default and offers only its own rungs.
+    expect(screen.getByTestId("new-chat-landing-agent-effort-low")).toBeTruthy();
+    expect(screen.queryByTestId("new-chat-landing-agent-effort-max")).toBeNull();
+
+    pickPrimaryOption("model", "Claude Opus 5");
+    expect(screen.queryByTestId("new-chat-landing-agent-effort-low")).toBeNull();
+    fireEvent.click(screen.getByTestId("new-chat-landing-agent-effort-max"));
+    closeMenu();
+
+    const { body } = await submitAndReadBody();
+    expect(body).toMatchObject({
+      agent_id: "a_copilot",
+      model_override: "claude-opus-5",
+      reasoning_effort: "max",
+    });
   });
 
   it("shows Fusion's Lead/Sidekick selectors and sends the composed variant id", async () => {
