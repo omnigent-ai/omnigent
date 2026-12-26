@@ -69,6 +69,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
     AuthProvider,
+    level_satisfies,
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
@@ -1251,7 +1252,7 @@ def register_hooks_routes(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
         is_read_only = permission_store is not None and (
-            access.level is None or access.level < LEVEL_EDIT
+            access.level is None or not level_satisfies(access.level, LEVEL_EDIT)
         )
         if (
             permission_store is not None
@@ -2020,14 +2021,6 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
-            # Explicit user decline: interrupt the native harness before
-            # returning the decline so the abort signal arrives first.
-            await _forward_session_change_to_runner(
-                session_id,
-                get_server_runner_router(),
-                {"type": "interrupt"},
-            )
         return Response(
             content=result.model_dump_json(),
             media_type="application/json",
