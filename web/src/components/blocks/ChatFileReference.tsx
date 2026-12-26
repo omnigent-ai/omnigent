@@ -1,0 +1,327 @@
+import type React from "react";
+import { createContext, useContext, useMemo } from "react";
+import {
+  FilePathContextMenu,
+  WorkspaceFileLinkContextMenu,
+} from "@/shell/fileCommands/FilePathContextMenu";
+import { isOutputFilePath } from "@/shell/fileCommands/outputFilePath";
+import {
+  INLINE_CODE_LINE_NOTE_ATTR,
+  PROSE_FILE_REFERENCE_ENDS_ATTR,
+} from "@/components/ai-elements/streamdown-security";
+import { showToast } from "@/components/ui/toast";
+import {
+  resolveReferenceCandidate,
+  type ResolvedFileReference,
+  useFileReference,
+} from "@/hooks/useFileReference";
+import { looksLikeWorkspaceFilePath } from "@/hooks/useWorkspaceChangedFiles";
+import { absoluteWorkspacePath } from "@/lib/composerContext";
+import {
+  findProseFileReferences,
+  mergeProseExtents,
+  parseFileReference,
+  shortFileCitationLabel,
+  splitFileCitation,
+} from "@/lib/fileReferences";
+import { cn } from "@/lib/utils";
+import { MessageVideo } from "./MessageVideo";
+import { isVideoFile } from "@/lib/video";
+import { useChatLinkWorkspacePaths, useFileViewerConversationId } from "@/shell/FileViewerContext";
+
+export const InsideMarkdownLinkContext = createContext(false);
+
+export type WithHastNode<T> = T & { node?: unknown };
+
+export const STREAMDOWN_LINK_CLASS = "wrap-anywhere font-medium text-link underline";
+const FILE_LINK_CLASS = cn(STREAMDOWN_LINK_CLASS, "decoration-dotted underline-offset-2");
+
+function activateOnKey(action: () => void) {
+  return (event: React.KeyboardEvent) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      action();
+    }
+  };
+}
+
+function lineNotePosition(note: unknown): { line: number; endLine?: number } | null {
+  if (typeof note !== "string") return null;
+  const [line, endLine] = note.split("-").map(Number);
+  if (!Number.isSafeInteger(line) || line <= 0) return null;
+  return { line, ...(Number.isSafeInteger(endLine) && endLine > line ? { endLine } : {}) };
+}
+
+export function InlineCodeFileReference({
+  children,
+  className,
+  node: _node,
+  [INLINE_CODE_LINE_NOTE_ATTR]: lineNote,
+  ...codeProps
+}: WithHastNode<React.ComponentPropsWithoutRef<"code">> & {
+  [INLINE_CODE_LINE_NOTE_ATTR]?: string;
+}) {
+  const text = typeof children === "string" ? children : "";
+  const reference = useMemo(() => parseFileReference(text, "code"), [text]);
+  const position = useMemo(
+    () => (reference?.citation.hasPosition ? null : lineNotePosition(lineNote)),
+    [reference, lineNote],
+  );
+  const cited = reference?.citation.path ?? "";
+  const insideLink = useContext(InsideMarkdownLinkContext);
+  const { root } = useChatLinkWorkspacePaths();
+  const { open, verified, copyPath } = useFileReference(reference, {
+    position,
+    openWhileAsleep: looksLikeWorkspaceFilePath(cited) || isVideoFile(cited) || /^[~/]/.test(cited),
+  });
+
+  const shortLabel = open ? shortFileCitationLabel(text) : null;
+  const code = open ? (
+    <code
+      role="button"
+      tabIndex={0}
+      data-streamdown="inline-code"
+      className={cn(
+        "font-mono text-ui text-link underline decoration-dotted underline-offset-2 transition-colors cursor-pointer",
+        className,
+      )}
+      aria-label={shortLabel ? text : undefined}
+      title={shortLabel ? text : undefined}
+      data-unverified={verified ? undefined : ""}
+      onClick={open}
+      onKeyDown={activateOnKey(open)}
+      {...codeProps}
+    >
+      {shortLabel ?? children}
+    </code>
+  ) : (
+    <code
+      className={cn("rounded bg-muted px-1.5 py-0.5 font-mono text-ui", className)}
+      data-streamdown="inline-code"
+      {...codeProps}
+    >
+      {children}
+    </code>
+  );
+  const pathShaped = !insideLink && (open || isOutputFilePath(text));
+  return pathShaped ? (
+    <FilePathContextMenu copyPath={copyPath || absoluteWorkspacePath(text, root) || text}>
+      {code}
+    </FilePathContextMenu>
+  ) : (
+    code
+  );
+}
+
+export function ProseFileReference({
+  children,
+  node: _node,
+  [PROSE_FILE_REFERENCE_ENDS_ATTR]: ends,
+}: WithHastNode<{ children?: React.ReactNode }> & { [PROSE_FILE_REFERENCE_ENDS_ATTR]?: string }) {
+  const text = typeof children === "string" ? children : "";
+  const merged = useMemo(() => {
+    const lengths = (ends ?? String(text.length)).split(",").map(Number);
+    return mergeProseExtents(text, lengths);
+  }, [text, ends]);
+  const reference = merged?.reference ?? null;
+  const resolved = useFileReference(reference, {
+    search:
+      !!reference &&
+      new Set(merged?.candidateLengths).size === 1 &&
+      (reference.hasDirectory || reference.citation.hasPosition),
+  });
+  if (!merged) return children;
+  if (!resolved.open && resolved.status === "pending") return children;
+  const length = resolved.open
+    ? resolved.candidateIndex >= 0
+      ? merged.candidateLengths[resolved.candidateIndex]
+      : text.length
+    : Math.min(...merged.candidateLengths);
+  const linked = text.slice(0, length);
+  const tail = <ProseText text={text.slice(length)} />;
+  if (!resolved.open) {
+    return (
+      <>
+        {linked}
+        {tail}
+      </>
+    );
+  }
+  return (
+    <>
+      <WorkspaceFileLinkContextMenu
+        copyPath={resolved.copyPath}
+        path={resolved.path || null}
+        directory={resolved.status === "folder"}
+        onOpen={resolved.open}
+      >
+        <a
+          role="button"
+          tabIndex={0}
+          data-streamdown="link"
+          className={FILE_LINK_CLASS}
+          title={resolved.path}
+          data-unverified={resolved.verified ? undefined : ""}
+          onClick={resolved.open}
+          onKeyDown={activateOnKey(resolved.open)}
+        >
+          {linked}
+        </a>
+      </WorkspaceFileLinkContextMenu>
+      {tail}
+    </>
+  );
+}
+
+function ProseText({ text }: { text: string }) {
+  const references = useMemo(() => findProseFileReferences(text), [text]);
+  const parts: React.ReactNode[] = [];
+  let cursor = 0;
+  for (const reference of references) {
+    const end = reference.extents[0].end;
+    parts.push(
+      text.slice(cursor, reference.start),
+      <ProseFileReference
+        key={reference.start}
+        {...{
+          [PROSE_FILE_REFERENCE_ENDS_ATTR]: reference.extents
+            .map((extent) => extent.end - reference.start)
+            .join(","),
+        }}
+      >
+        {text.slice(reference.start, end)}
+      </ProseFileReference>,
+    );
+    cursor = end;
+  }
+  parts.push(text.slice(cursor));
+  return parts;
+}
+
+export function MarkdownFileLink({
+  path,
+  children,
+  className,
+  title,
+  ...props
+}: Omit<React.ComponentPropsWithoutRef<"a">, "href"> & { path: string }) {
+  const reference = useMemo(() => parseFileReference(path, "link"), [path]);
+  const resolved = useFileReference(reference, { openWhileAsleep: true });
+  const copyPath = resolved.copyPath || path;
+  const targetPath = resolved.path || null;
+  const conversationId = useFileViewerConversationId();
+  const { root, home } = useChatLinkWorkspacePaths();
+
+  if (!resolved.open) {
+    if (resolved.status === "missing" || resolved.status === "invalid") {
+      const explain = () =>
+        showToast(
+          resolved.status === "missing" && resolved.path
+            ? `Can't open ${resolved.path}: it wasn't found in this session's reachable filesystem.`
+            : `Can't open ${path}: it doesn't resolve to an openable file path.`,
+        );
+      return (
+        <WorkspaceFileLinkContextMenu
+          copyPath={copyPath}
+          path={targetPath}
+          directory={false}
+          onOpen={null}
+        >
+          <span
+            role="button"
+            tabIndex={0}
+            className={cn(
+              "cursor-pointer text-muted-foreground underline decoration-dotted underline-offset-2",
+              className,
+            )}
+            title={title ?? path}
+            onClick={explain}
+            onKeyDown={activateOnKey(explain)}
+          >
+            {children}
+          </span>
+        </WorkspaceFileLinkContextMenu>
+      );
+    }
+    return (
+      <WorkspaceFileLinkContextMenu
+        copyPath={copyPath}
+        path={targetPath}
+        directory={resolved.status === "folder"}
+        onOpen={null}
+      >
+        <span className={className} title={title ?? path}>
+          {children}
+        </span>
+      </WorkspaceFileLinkContextMenu>
+    );
+  }
+
+  const linkText = typeof children === "string" ? children : null;
+  const shortLabel =
+    linkText && citesSamePlace(linkText, path, resolved, root, home)
+      ? shortFileCitationLabel(linkText)
+      : null;
+
+  const link = (
+    <WorkspaceFileLinkContextMenu
+      copyPath={copyPath}
+      path={targetPath}
+      directory={resolved.status === "folder"}
+      onOpen={resolved.open}
+    >
+      <a
+        {...props}
+        role="button"
+        tabIndex={0}
+        aria-label={shortLabel && linkText ? linkText : props["aria-label"]}
+        title={title ?? path}
+        data-streamdown="link"
+        data-unverified={resolved.verified ? undefined : ""}
+        className={cn(FILE_LINK_CLASS, className)}
+        onClick={resolved.open}
+        onKeyDown={activateOnKey(resolved.open)}
+      >
+        {shortLabel ?? children}
+      </a>
+    </WorkspaceFileLinkContextMenu>
+  );
+  if (!conversationId || resolved.status !== "file" || !isVideoFile(resolved.path)) return link;
+  return (
+    <>
+      {link}
+      <MessageVideo
+        conversationId={conversationId}
+        path={resolved.path}
+        title={linkText ?? resolved.path.split("/").pop() ?? resolved.path}
+        onOpenFile={resolved.open}
+      />
+    </>
+  );
+}
+
+function citesSamePlace(
+  text: string,
+  target: string,
+  resolved: ResolvedFileReference,
+  root: string | null,
+  home: string | null,
+): boolean {
+  const cited = splitFileCitation(text);
+  const linked = splitFileCitation(target);
+  const citedPath = resolveReferenceCandidate(cited.path.replace(/^(\.\/)+/, ""), root, home);
+  return (
+    !!citedPath &&
+    citedPath !== "pending" &&
+    citedPath.path === resolved.path &&
+    (!cited.hasPosition ||
+      (cited.line === linked.line &&
+        cited.column === linked.column &&
+        cited.endLine === linked.endLine))
+  );
+}
+
+export function useMentionedFile(path: string): (() => void) | null {
+  const reference = useMemo(() => parseFileReference(path, "link"), [path]);
+  return useFileReference(reference, { openWhileAsleep: true }).open;
+}
