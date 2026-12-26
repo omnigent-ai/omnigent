@@ -1590,6 +1590,12 @@ def register_resource_routes(
         try:
             raw_changes = await changes_scans.run((session_id, environment_id), scan)
         except GitStatusUnavailable as exc:
+            from omnigent.runner.environment_filesystem import CallerProcessFilesystem
+
+            env = resource_registry.resolve_environment(session_id, environment_id, agent_spec)
+            root = CallerProcessFilesystem(env)._resolve("")
+            if not root.is_dir():
+                raise _workspace_missing(root) from exc
             return JSONResponse(
                 status_code=500,
                 content={"error": {"code": "git_status_failed", "message": exc.reason}},
@@ -2569,6 +2575,10 @@ def register_resource_routes(
         fs = CallerProcessFilesystem(env, follow_outward_links=follow_outward_links)
         resolved = fs._resolve(path)
 
+        if not path and not resolved.is_dir():
+            # The workspace folder was deleted. That lasts, so answer 404, not
+            # a read of the root, which is refused as a malformed request.
+            raise _workspace_missing(resolved)
         if resolved.is_dir():
             page = await fs.list_dir(
                 path,
@@ -2615,6 +2625,11 @@ def register_resource_routes(
             # Strong validator over the bytes a conditional write compares against.
             headers["ETag"] = f'"{hashlib.sha256(content.data).hexdigest()}"'
         return JSONResponse(status_code=200, content=payload, headers=headers)
+
+    def _workspace_missing(root: Path) -> Exception:
+        from omnigent.entities.environment_filesystem import FilesystemPathNotFound
+
+        return FilesystemPathNotFound(f"The session's workspace folder no longer exists: {root}")
 
     def _fs_entry_to_dict(entry: FilesystemEntry) -> dict[str, object]:
         from omnigent.runner.environment_filesystem import entry_payload
