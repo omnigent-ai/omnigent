@@ -351,6 +351,19 @@ or controls are absent. If the frames contradict the caption, correct it or
 re-record.
 
 Verify that each captioned element is in the recorded viewport and unobstructed.
+Element bounds inside the viewport and `is_visible()` ignore what is drawn on
+top: they still pass when the chat composer, a sticky header or a toast covers
+the element, or when its scroll container clips it. `to_be_in_viewport()` also
+ignores overlays and passes when any part of the element is in view. In browser
+and Electron recordings, scroll each claimed element clear of overlays before the
+closing hold, for example with `scrollIntoView({block: "center"})`. While it is
+held, call `document.elementFromPoint()` at its center and just inside each
+corner; every hit must be the element or one of its descendants. Check each
+claimed part, such as every result row of a tool card, not only its header.
+These samples can miss a small overlay between them, and `elementFromPoint()`
+skips overlays with `pointer-events: none`, so inspect a frame when you can. If
+a part stays covered, caption only what the check found visible.
+
 Quote only text the viewer can see: DOM attributes and hidden accessibility
 labels do not establish what the screen displayed. Describe icon-only controls
 by their visible appearance. If frame inspection is unavailable, disclose that

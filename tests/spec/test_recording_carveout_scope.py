@@ -100,6 +100,12 @@ def test_caption_rules_reach_the_agent_without_treating_hidden_labels_as_visible
     lanes = _normalized(_DEV / "recording-lanes.md")
     instructions = " ".join(load(_REPRO_AGENT, expand_env=False).instructions.split())
     assert "in the recorded viewport and unobstructed" in lanes
+    assert "they still pass when the chat composer, a sticky header or a toast covers" in lanes
+    assert "scroll each claimed element clear of overlays" in lanes
+    assert "call `document.elementFromPoint()` at its center" in lanes
+    assert "every result row of a tool card, not only its header" in lanes
+    assert "These samples can miss a small overlay between them" in lanes
+    assert "caption only what the check found visible" in lanes
     assert "Quote only text the viewer can see" in lanes
     assert "quote only visibly rendered text" in instructions
     assert "hidden accessibility labels and backend logs are not screen evidence" in instructions
