@@ -847,6 +847,17 @@ function runtimeChoiceProblem(
 }
 
 /**
+ * The part a native option's <select> is owned as, for an option inside it: a part's select is the
+ * list the part opens, since a native select has no overlay of its own. Null otherwise.
+ */
+function nativeSelectOwner(element: Element): string | null {
+  if (!element.matches("option")) return null;
+  const select = element.closest("select[data-settings-control]");
+  const control = select?.getAttribute("data-settings-control") ?? null;
+  return control !== null && parseControlId(control).part !== undefined ? control : null;
+}
+
+/**
  * The runtime-choice contract for one element, before any other way to be owned: a marked
  * element must be a runtime choice of its nearest overlay, and any other option of an
  * overlay of runtime choices one of its fixed names. Undefined when the contract doesn't apply.
@@ -858,7 +869,7 @@ function runtimeOptionProblem(
 ): string | null | undefined {
   const overlay = entryFor(
     element.closest("[data-settings-overlay-owner]")?.getAttribute("data-settings-overlay-owner") ??
-      null,
+      nativeSelectOwner(element),
   );
   const marker = element.getAttribute("data-settings-runtime-choice");
   if (marker !== null) return runtimeChoiceProblem(element, name, marker, overlay);

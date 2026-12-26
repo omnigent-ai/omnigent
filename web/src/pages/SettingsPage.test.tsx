@@ -4,6 +4,7 @@
 // Archived sessions list (which moved here out of the sidebar).
 
 import { Fragment, type ReactNode } from "react";
+import userEvent from "@testing-library/user-event";
 import { EmbeddedProvider } from "@/lib/embedded";
 import {
   act,
@@ -250,9 +251,11 @@ vi.mock("@/hooks/useConversations", async () => {
   };
 });
 // Radix Select uses a portal + pointer events jsdom can't drive; stub it to a
-// native <select> so tests can drive both the color-theme dropdown and the
-// archived project filter. The real page puts data-testid on SelectTrigger,
-// so the stub lifts it from the trigger child onto the native <select>.
+// native <select> so tests can drive the Radix selects still on the page (the
+// default browser, the pull request refresh and the nested agents placement).
+// The other Settings selects are native already. The real page puts
+// data-testid on SelectTrigger, so the stub lifts it from the trigger child
+// onto the native <select>.
 vi.mock("@/components/ui/select", async () => {
   const { Children, isValidElement } = await import("react");
   const SelectTrigger = ({ children }: { children?: ReactNode }) => children;
@@ -942,7 +945,9 @@ describe("SettingsPage", () => {
 
   it("asks before terminal copying by default and explains the scope", () => {
     renderPage("/settings/general");
-    const select = screen.getByTestId("terminal-clipboard-preference-select");
+    expect(screen.getByRole("heading", { name: "General" })).toBeInTheDocument();
+    const select = screen.getByRole("combobox", { name: "Copying from terminals" });
+    expect(select).toHaveAttribute("data-testid", "terminal-clipboard-preference-select");
     expect(select).toHaveValue("ask");
     expect(screen.getByText("Copying from terminals")).toBeInTheDocument();
     expect(screen.getByText(/Control copying from all sessions/)).toBeInTheDocument();
@@ -1396,7 +1401,9 @@ describe("SettingsPage", () => {
     localStorage.clear();
     renderPage("/settings/appearance");
 
-    const select = screen.getByTestId("color-theme-select") as HTMLSelectElement;
+    expect(screen.getByRole("heading", { name: "Appearance" })).toBeInTheDocument();
+    const select = screen.getByRole("combobox", { name: "Color theme" }) as HTMLSelectElement;
+    expect(select).toHaveAttribute("data-testid", "color-theme-select");
     // Nothing stored → the default (Omnigent) palette is selected and no
     // data-theme override is applied to the document.
     expect(select.value).toBe("omni");
@@ -2555,6 +2562,25 @@ describe("SettingsPage", () => {
       expect(screen.getByTestId("location").textContent).toBe(expectedPath);
     },
   );
+
+  it("renders Archived settings with a native retention select and persists changes", async () => {
+    const user = userEvent.setup();
+    mocks.projectNames = ["Alpha"];
+    mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
+    renderPage("/settings/archived");
+
+    expect(screen.getByRole("heading", { name: "Archived sessions" })).toBeInTheDocument();
+    const retention = screen.getByRole("combobox", {
+      name: "Mark archived sessions as expired after",
+    }) as HTMLSelectElement;
+    expect(retention).toHaveValue("never");
+    expect(retention.tagName).toBe("SELECT");
+
+    await user.selectOptions(retention, "30");
+
+    expect(retention).toHaveValue("30");
+    expect(localStorage.getItem("omnigent:archived-retention-days")).toBe("30");
+  });
 
   it("deletes an archived session after confirming, with no row-click navigation", () => {
     mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
