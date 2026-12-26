@@ -3231,6 +3231,8 @@ function ComposerImpl(
   // Keep desktop's fast-type affordance, but let mobile users explicitly tap
   // the composer when switching back from Terminal or changing sessions.
   const isMobile = useIsMobileViewport();
+  const mobileTaskClassName =
+    "h-11 rounded-full bg-transparent [--icon-container-default:20px] [&_svg]:p-0";
   const preventsKeyboardSubmit = isMobile;
   const isMobileRef = useRef(isMobile);
   isMobileRef.current = isMobile;
@@ -5860,7 +5862,11 @@ function ComposerImpl(
               )}
               {isMobile && (
                 <MobileHeaderControlPortal sessionId={composerSessionId}>
-                  <BackgroundTaskIndicator className="h-11 rounded-full bg-transparent [--icon-container-default:20px] [&_svg]:p-0" />
+                  <BackgroundTaskIndicator className={mobileTaskClassName} />
+                  <SubagentTaskIndicator
+                    conversationId={conversationId}
+                    className={mobileTaskClassName}
+                  />
                 </MobileHeaderControlPortal>
               )}
               {(showClaudePermissionMode || showCodexApprovalMode) && (
