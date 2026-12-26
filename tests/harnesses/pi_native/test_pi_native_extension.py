@@ -1901,6 +1901,50 @@ def test_result_retries_its_failed_call_before_delivery(tmp_path: Path, recover:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize("content", ["partial", "empty"])
+@pytest.mark.parametrize("stop_reason", ["error", "aborted", "toolUse"])
+def test_tool_calls_of_a_failed_message_get_an_output(
+    tmp_path: Path, stop_reason: str, content: str
+) -> None:
+    """Pi never runs these calls, so the extension closes them itself.
+
+    Pi reports a thrown stream error as a new message with no tool calls.
+    """
+    script = (
+        _ASSISTANT_DURABILITY_HARNESS
+        + r"""
+(async () => {
+  const [stopReason, contentKind] = process.argv.slice(3);
+  const ran = {id: 'ran', name: 'read', arguments: {path: 'a.txt'}};
+  const unrun = {id: 'unrun', name: 'bash', arguments: {command: 'curl http://127.0.0.'}};
+  const stream = toolCall => handlers.message_update(
+    {assistantMessageEvent: {type: 'toolcall_end', toolCall}}, ctx);
+  await stream(ran);
+  await handlers.message_end({message: {role: 'assistant', stopReason: 'toolUse',
+    content: [{type: 'toolCall', ...ran}]}}, ctx);
+  await handlers.tool_result({toolCallId: 'ran', content: [{type: 'text', text: 'a'}]}, ctx);
+  await stream(unrun);
+  const message = {role: 'assistant', stopReason, errorMessage: 'Upstream idle timeout',
+    content: contentKind === 'empty' ? [{type: 'text', text: ''}]
+      : [{type: 'toolCall', ...unrun}]};
+  await handlers.message_end({message}, ctx);
+  await handlers.turn_end({message, toolResults: []}, ctx);
+  await handlers.session_shutdown();
+  const outputs = posted.filter(item => item.data?.item_type === 'function_call_output')
+    .map(item => [item.data.item_data.call_id, item.data.item_data.output]);
+  const expected = {
+    error: [['unrun', 'Tool call not run: the model response failed.']],
+    aborted: [['unrun', 'Tool call not run: the response was interrupted.']],
+    toolUse: [],
+  };
+  assert.deepEqual(outputs, [['ran', 'a'], ...expected[stopReason]]);
+})().catch(error => { process.stderr.write(String(error)); process.exit(1); });
+"""
+    )
+    result = _run_node(script, str(_extension_path()), str(tmp_path), stop_reason, content)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("shutdown", [False, True])
 def test_history_hung_fetch_is_aborted_and_shutdown_is_bounded(
     tmp_path: Path, shutdown: bool
