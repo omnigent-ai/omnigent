@@ -80,6 +80,36 @@ def test_executor_factory_reads_system_prompt_mode(
     assert executor.call_args.kwargs["system_prompt_mode"] == (mode or "append")
 
 
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    [
+        (None, {}),
+        (
+            '{"openai": {"context_window": 262144, "max_output_tokens": 65536},'
+            ' "claude": {"max_output_tokens": 32000}}',
+            {
+                "openai": {"context_window": 262144, "max_output_tokens": 65536},
+                "claude": {"max_output_tokens": 32000},
+            },
+        ),
+        ('{"openai": {"context_window": 0, "max_output_tokens": true}, "claude": 32000}', {}),
+        ('["openai"]', {}),
+        ("{not json", {}),
+    ],
+    ids=["unset", "valid", "invalid-values", "non-object", "invalid-json"],
+)
+def test_executor_factory_reads_gateway_model_limits(
+    monkeypatch: pytest.MonkeyPatch, raw_value: str | None, expected: dict[str, Any]
+) -> None:
+    if raw_value is None:
+        monkeypatch.delenv("HARNESS_PI_GATEWAY_MODEL_LIMITS", raising=False)
+    else:
+        monkeypatch.setenv("HARNESS_PI_GATEWAY_MODEL_LIMITS", raw_value)
+    with patch("omnigent.inner.pi_harness.PiExecutor") as executor:
+        pi_harness._build_pi_executor()
+    assert executor.call_args.kwargs["family_limits"] == expected
+
+
 def test_executor_factory_reads_env_vars(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

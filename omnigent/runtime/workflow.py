@@ -966,7 +966,8 @@ def _apply_provider_to_pi(env: dict[str, str], entry: ProviderEntry) -> None:
     own family names) and a single auth command. When both families are
     configured with different credentials pi can only carry one — it uses the
     ``anthropic`` family's auth when present, else the ``openai`` family's.
-    For a single-key gateway (e.g. a LiteLLM proxy) this is exact.
+    For a single-key gateway (e.g. a LiteLLM proxy) this is exact. Each
+    family's configured token limits go in ``HARNESS_PI_GATEWAY_MODEL_LIMITS``.
 
     A family whose credential env var is unset is skipped (not fatal) so a
     user who exported only one vendor's key can still run pi on that family.
@@ -1018,6 +1019,19 @@ def _apply_provider_to_pi(env: dict[str, str], entry: ProviderEntry) -> None:
     env["HARNESS_PI_GATEWAY_BASE_URLS"] = json.dumps(base_urls, sort_keys=True)
     if openai is not None and openai.wire_api is not None:
         env["HARNESS_PI_GATEWAY_OPENAI_WIRE_API"] = openai.wire_api
+    limits: dict[str, dict[str, int]] = {}
+    for family_name, family in ((ANTHROPIC_FAMILY, anthropic), (OPENAI_FAMILY, openai)):
+        if family is None:
+            continue
+        family_limits = {
+            "context_window": family.context_window,
+            "max_output_tokens": family.max_output_tokens,
+        }
+        configured = {key: value for key, value in family_limits.items() if value is not None}
+        if configured:
+            limits[_PI_FAMILY_KEY[family_name]] = configured
+    if limits:
+        env["HARNESS_PI_GATEWAY_MODEL_LIMITS"] = json.dumps(limits, sort_keys=True)
     env["HARNESS_PI_GATEWAY_HOST"] = _origin_of(next(iter(base_urls.values())))
     env["HARNESS_PI_GATEWAY_AUTH_COMMAND"] = _provider_auth_command(auth_source)
     # Model precedence: spec model > provider ``models.default`` > catalog
