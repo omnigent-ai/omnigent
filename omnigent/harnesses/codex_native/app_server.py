@@ -4606,7 +4606,7 @@ def build_codex_native_server(
         config-file profile (distinct from the Databricks routing profile)
         and the ``--add-dir`` roots the app-server owns.
     :returns: Configured app-server process wrapper.
-    :raises ImportError: If no Codex CLI is available.
+    :raises OmnigentError: With ``HARNESS_NOT_CONFIGURED`` if no Codex CLI is available.
     :raises OSError: If Databricks routing was requested but no
         credentials can be resolved.
     :raises ValueError: If launch arguments select the runner-owned transport.
@@ -4614,10 +4614,11 @@ def build_codex_native_server(
     reject_reserved_codex_transport_args(terminal_launch_args)
     resolved_codex = codex_path or _find_codex_cli()
     if not resolved_codex:
-        raise ImportError(
+        raise OmnigentError(
             "Native Codex requires the 'codex' CLI on PATH. If codex is "
             "installed on a PATH the host daemon didn't inherit (e.g. an "
-            "nvm-managed bin dir), set OMNIGENT_CODEX_PATH=/path/to/codex."
+            "nvm-managed bin dir), set OMNIGENT_CODEX_PATH=/path/to/codex.",
+            code=ErrorCode.HARNESS_NOT_CONFIGURED,
         )
     env = _clean_codex_env()
     config_overrides: list[str] = []
