@@ -147,6 +147,11 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
 )
 #: Setting naming the Space shown in the project's Home tab (owner-only).
 HOME_SPACE_SETTING = "home_space_id"
+#: The Space the project's Lead built for Home and offers the owner while none is linked
+#: (owner-only; linking any Home clears it).
+HOME_SPACE_SUGGESTION_SETTING = "home_space_suggestion_id"
+#: Set once the owner hides the Home suggestion, so no later one shows (owner-only).
+HOME_SPACE_SUGGESTION_DISMISSED_SETTING = "home_space_suggestion_dismissed"
 #: The settings a write may name. Keys a newer server stored are kept, but only that
 #: server writes them; ``stages`` changes through
 #: :meth:`SqlAlchemyFactorySettingsStore.update_stages`.
@@ -157,6 +162,8 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "board_readers",
         "landing",
         HOME_SPACE_SETTING,
+        HOME_SPACE_SUGGESTION_SETTING,
+        HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
         WORK_RULES_SETTING,
         ROUTER_SETTING,
         REVIEWER_SETTING,
@@ -353,8 +360,12 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
-    if key == HOME_SPACE_SETTING and home_space_id_or_none(value) is None:
-        raise _invalid("home_space_id must be a space id")
+    if key in (HOME_SPACE_SETTING, HOME_SPACE_SUGGESTION_SETTING) and (
+        home_space_id_or_none(value) is None
+    ):
+        raise _invalid(f"{key} must be a space id")
+    if key == HOME_SPACE_SUGGESTION_DISMISSED_SETTING and value is not True:
+        raise _invalid(f"{key} can only be set to true")
     if key == MAX_CONCURRENT_HELPERS_SETTING:
         return validate_max_concurrent_helpers(value)
     return value
@@ -638,6 +649,7 @@ class SqlAlchemyFactorySettingsStore:
         actor_level: int | None = None,
         expected_config: Mapping[str, Any] | str | None = None,
         expected_home_space_id: str | None = None,
+        require_no_home_space: bool = False,
         authorize: Callable[[Project, Session], None] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
@@ -654,6 +666,7 @@ class SqlAlchemyFactorySettingsStore:
         :param expected_config: The full project config for opt-in, or the quoted work rules
             ETag for a registry edit. Both are checked under the project lock.
         :param expected_home_space_id: If given, unlink only this Home space under the lock.
+        :param require_no_home_space: Link only if no Home space is set under the lock.
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
             ``INVALID_INPUT`` for a key outside :data:`SETTINGS_KEYS`, an invalid
@@ -669,6 +682,9 @@ class SqlAlchemyFactorySettingsStore:
         unknown = sorted(set(changes) - SETTINGS_KEYS)
         if unknown:
             raise _invalid(f"Unknown Factory settings: {', '.join(unknown)}")
+        # A hidden suggestion stays hidden: clearing it with null is refused like false.
+        if changes.get(HOME_SPACE_SUGGESTION_DISMISSED_SETTING, True) is not True:
+            raise _invalid(f"{HOME_SPACE_SUGGESTION_DISMISSED_SETTING} can only be set to true")
         checked = {
             key: None if value is None else _checked(key, value, project_id)
             for key, value in changes.items()
@@ -679,6 +695,8 @@ class SqlAlchemyFactorySettingsStore:
             or checked[HOME_SPACE_SETTING] is not None
         ):
             raise _invalid("expected_home_space_id requires unlinking a valid Home space id")
+        if require_no_home_space and checked.get(HOME_SPACE_SETTING) is None:
+            raise _invalid("require_no_home_space requires linking a Home space")
         enabled = checked.get("enabled")
 
         def write(session: Session) -> Project | None:
@@ -698,7 +716,7 @@ class SqlAlchemyFactorySettingsStore:
                     code=ErrorCode.CONFLICT,
                 )
             settings = factory_settings(config)
-            if expected_home_space_id is not None:
+            if expected_home_space_id is not None or require_no_home_space:
                 current = home_space_id_or_none(settings.get(HOME_SPACE_SETTING))
                 if current != expected_home_space_id:
                     raise OmnigentError(
@@ -781,6 +799,9 @@ class SqlAlchemyFactorySettingsStore:
                     settings.pop(key, None)
                 else:
                     settings[key] = value
+            if checked.get(HOME_SPACE_SETTING) is not None:
+                # A linked Home answers the suggestion, so unlinking later doesn't revive it.
+                settings.pop(HOME_SPACE_SUGGESTION_SETTING, None)
             if EXTRA_REVIEWERS_SETTING in checked and checked[EXTRA_REVIEWERS_SETTING] is not None:
                 proposed = checked[EXTRA_REVIEWERS_SETTING]
                 if not isinstance(proposed, dict) or not extra_reviewer_identities(settings):

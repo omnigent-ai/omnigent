@@ -29,8 +29,11 @@ from omnigent.factory.access import (
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
+    HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
+    HOME_SPACE_SUGGESTION_SETTING,
     FactorySettingsSnapshot,
     factory_turned_on,
+    home_space_id_or_none,
 )
 from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
@@ -100,6 +103,10 @@ class FactorySettingsChange(BaseModel):
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
     expected_home_space_id: str | None = Field(default=None, max_length=64)
+    # Link only while no Home space is set. Older servers refuse the field, so they never link.
+    require_no_home_space: StrictBool | None = None
+    # Only true is accepted; the settings store refuses false and null.
+    home_space_suggestion_dismissed: StrictBool | None = None
     work_rules: WorkRules | KindEdit | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
@@ -163,6 +170,12 @@ def settings_view(
         view["board_readers"] = list(settings.get("board_readers") or [])
         home_space_id = settings.get(HOME_SPACE_SETTING)
         view["home_space_id"] = home_space_id if isinstance(home_space_id, str) else None
+        view[HOME_SPACE_SUGGESTION_SETTING] = home_space_id_or_none(
+            settings.get(HOME_SPACE_SUGGESTION_SETTING)
+        )
+        view[HOME_SPACE_SUGGESTION_DISMISSED_SETTING] = (
+            settings.get(HOME_SPACE_SUGGESTION_DISMISSED_SETTING) is True
+        )
     # Read only for an opted-in project, so a project with Factory off shows no limit.
     if factory_turned_on(snapshot):
         view[MAX_CONCURRENT_HELPERS_SETTING] = max_concurrent_helpers(settings)
@@ -346,11 +359,12 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Managers may edit kinds, the mandate and helper limit. Approval edits are owner-only."""
         changes = body.model_dump(exclude_unset=True)
+        require_no_home_space = changes.pop("require_no_home_space", None) is True
         expected_home_space_id = changes.pop("expected_home_space_id", None)
         if isinstance(body.work_rules, KindEdit):
             changes["work_rules"] = body.work_rules
         factory = factory_for(request, caller.project.user_id)
-        if not changes and expected_home_space_id is None:
+        if not changes and expected_home_space_id is None and not require_no_home_space:
             return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
 
         def check_manager(project: Project, session: Session) -> None:
@@ -367,6 +381,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             changes=changes,
             expected_config=request.headers.get("if-match"),
             expected_home_space_id=expected_home_space_id,
+            require_no_home_space=require_no_home_space,
             authorize=check_manager if "work_rules" in changes and not caller.is_owner else None,
         )
         if project is None:

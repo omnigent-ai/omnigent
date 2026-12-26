@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.home_space import link_home_space
+from omnigent.factory.home_space import link_home_space, suggest_home_space
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -194,6 +194,38 @@ def test_a_shared_home_changed_after_validation_is_not_relinked(
         _link(runtime, project_id, OWNER, spaces, current, None)
     assert refused.value.code == ErrorCode.CONFLICT
     assert _linked(runtime, project_id) == owner_pick
+
+
+def test_a_suggestion_read_while_home_was_linked_is_refused_after_an_unlink(
+    db_uri: str, runtime: FactoryRuntime, spaces: LocalSpaceStore
+) -> None:
+    """A shared project read while A was its Home, then the owner unlinks A: the stale read
+    mustn't let A, which has no build marker, be recorded as the suggestion."""
+    project_id = _project(db_uri, OWNER)
+    current = published_space(spaces, "a", owner=OWNER)
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": current})
+    stale = runtime.project(project_id)
+    assert stale is not None
+    SqlProjectShareProvider(db_uri).grant(stale, "bob@example.test", LEVEL_EDIT, actor=OWNER)
+    settings.update(project_id, actor_user_id=OWNER, changes={"home_space_id": None})
+    caller = FactoryCaller(
+        user_id=OWNER, project=stale, level=LEVEL_MANAGE, source_session_id=uuid.uuid4().hex
+    )
+    with pytest.raises(OmnigentError, match="already has a Home space") as refused:
+        suggest_home_space(
+            runtime,
+            caller,
+            stale,
+            space_id=current,
+            space_store=spaces,
+            spaces_on=True,
+            registration=None,
+        )
+    assert refused.value.code == ErrorCode.CONFLICT
+    project = runtime.project(project_id)
+    assert project is not None
+    assert factory_settings(project.config).get("home_space_suggestion_id") is None
 
 
 @pytest.mark.parametrize("level", [LEVEL_EDIT, LEVEL_MANAGE])
