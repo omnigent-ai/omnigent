@@ -1,11 +1,12 @@
 """Conversation store — manages conversations and their items."""
 
+import asyncio
 import hashlib
 import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -1118,6 +1119,23 @@ class ConversationStore(ABC):
                     _logger.exception("A session deletion hook failed")
         finally:
             _shared_read_sessions.reset(token)
+
+    def create_background_task[T](
+        self, coroutine: Coroutine[Any, Any, T], *, name: str | None = None
+    ) -> asyncio.Task[T]:
+        """
+        Start work that may outlive the request that started it.
+
+        When called from a request, call before it ends. A store whose calls
+        depend on per-request state can override it so the task keeps that
+        state after the request ends. Overrides must also support callers
+        without request state.
+
+        :param coroutine: The work to run.
+        :param name: Task name, e.g. ``"continue-conv_abc123"``.
+        :returns: The started task.
+        """
+        return asyncio.create_task(coroutine, name=name)
 
     @abstractmethod
     def create_conversation(

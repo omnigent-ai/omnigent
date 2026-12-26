@@ -81,6 +81,7 @@ from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import MANAGED_RESUME_LEASE, Host, HostStore
+from tests._helpers.conversation_store import record_background_tasks
 from tests._helpers.import_host_harness import serving_features
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
@@ -183,6 +184,11 @@ class _StubAgentStore:
         if self._error:
             raise RuntimeError("simulated agent-store failure")
         return self._agents.get(agent_id)
+
+
+def _task_starting_store() -> SimpleNamespace:
+    """Conversation-store stand-in that only starts background work, as a plain task."""
+    return SimpleNamespace(create_background_task=asyncio.create_task)
 
 
 # ── parse_sandbox_config ────────────────────────────────────
@@ -5105,6 +5111,7 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     fake = _StatusIsloFake(
         running=True, on_host_start=_connect_on_start(host_store), can_resume=True
     )
+    started = record_background_tasks(conv_store, monkeypatch)
     app_state = SimpleNamespace(
         host_store=host_store,
         sandbox_config=_injected_config(fake),
@@ -5187,6 +5194,8 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     # Flag on or off, the host is then live on no tunnel here: the caller is sent elsewhere.
     assert exc.value.code == ErrorCode.WRONG_REPLICA
     assert host_store.is_online(host.host_id) is True
+    # Each wake, the joined one too, ran in a task the conversation store started.
+    assert {task.get_coro().__name__ for task in started} == {"_run_managed_wake"}
     original = "tok-" + host.host_id[:6]
     if caller == "timer-after-host-reconnects":
         # The wake no request started leaves the running, live host alone.
@@ -7003,7 +7012,7 @@ async def test_kick_managed_relaunch_defers_the_classifier_to_the_launch_task(
         host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
         sandbox_config=SimpleNamespace(configs=()),
         tracker=tracker,
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(agent_store=store),
     )
@@ -7055,7 +7064,7 @@ async def test_relaunch_claim_and_launch_task_are_one_synchronous_step(
         host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
         sandbox_config=SimpleNamespace(configs=()),
         tracker=tracker,
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(agent_store=_StubAgentStore()),
     )
@@ -7088,7 +7097,7 @@ async def test_kick_managed_relaunch_without_agent_store_threads_none(
         host=SimpleNamespace(user_id=_OWNER, sandbox_provider="modal"),
         sandbox_config=SimpleNamespace(configs=()),
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(),
     )
@@ -7261,7 +7270,7 @@ async def test_kick_managed_wake_defers_the_classifier_to_the_wake_task(
         conv=conv,
         sandbox_config=SimpleNamespace(configs=()),
         tracker=ManagedLaunchTracker(),
-        conversation_store=SimpleNamespace(),
+        conversation_store=_task_starting_store(),
         host_store=SimpleNamespace(),
         app_state=SimpleNamespace(agent_store=store),
     )
@@ -7297,7 +7306,7 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
     )
     shared = {
         "sandbox_config": SimpleNamespace(configs=()),
-        "conversation_store": SimpleNamespace(),
+        "conversation_store": _task_starting_store(),
         "host_store": SimpleNamespace(),
         "app_state": SimpleNamespace(agent_store=_StubAgentStore()),
     }
@@ -7667,7 +7676,7 @@ async def test_concurrent_relaunch_messages_kick_a_single_launch(
                 session_id="conv_1",
                 conv=conv,
                 app_state=app_state,
-                conversation_store=SimpleNamespace(),
+                conversation_store=_task_starting_store(),
             )
             for _ in range(2)
         )
@@ -7727,7 +7736,7 @@ async def test_unattended_relaunch_backs_off_after_failed_launches(
                 session_id="conv_1",
                 conv=conv,
                 app_state=app_state,
-                conversation_store=SimpleNamespace(),
+                conversation_store=_task_starting_store(),
                 unattended=unattended,
             )
         finally:
