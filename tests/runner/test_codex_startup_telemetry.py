@@ -18,6 +18,7 @@ from omnigent.harnesses.codex_native import forwarder
 from omnigent.harnesses.codex_native.app_server import CodexAppServerClient, CodexNativeAppServer
 from omnigent.harnesses.codex_native.bridge import (
     read_bridge_startup_error,
+    read_bridge_startup_failure,
     read_bridge_state,
     write_bridge_startup_error,
 )
@@ -325,6 +326,51 @@ async def test_terminal_exit_fails_without_waiting_for_thread_timeout(
     assert "private-early-exit-token" not in str(row) + local_line + error
     assert "\x1b" not in str(row) + local_line + error
     assert startup.close_order == ["client", "app_server", "subagent", "turn"]
+
+
+@pytest.mark.parametrize(
+    ("pane_output", "expected_code"),
+    [
+        (
+            "RuntimeError: can't start new thread\nPane is dead (status 1)",
+            "host_process_limit",
+        ),
+        ("Error: something unrecognized\nPane is dead (status 1)", "codex_thread_not_started"),
+    ],
+)
+async def test_classified_pre_thread_exit_records_specific_code(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    startup: _Startup,
+    pane_output: str,
+    expected_code: str,
+) -> None:
+    """A recognized TUI exit before thread/start names its cause, not the generic code."""
+    monkeypatch.setenv(_STDERR_ENV, "1")
+    terminal = _exited_terminal(startup.bridge_dir)
+    terminal._remember_exit_status("1 1")
+    terminal._last_exit_snapshot = pane_output
+
+    async def thread_never_starts(*_args: object, **_kwargs: object) -> str:
+        await asyncio.Future()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(forwarder, "wait_for_thread_started", thread_never_starts)
+    with caplog.at_level(logging.ERROR, logger="omnigent.runner.app"):
+        await asyncio.wait_for(_discover(startup, terminal_instance=terminal), timeout=1)
+
+    failure = read_bridge_startup_failure(startup.bridge_dir)
+    assert failure is not None
+    assert failure.code == expected_code
+    [record] = _failure_records(caplog)
+    if expected_code == "host_process_limit":
+        assert failure.title == "The host ran out of processes"
+        assert failure.remediation is not None and "Close sessions" in failure.remediation
+        assert record.attributes["error_code"] == "host_process_limit"
+        assert record.attributes["error_category"] == "host"
+    else:
+        assert failure.title is None
+        assert "error_code" not in record.attributes
 
 
 @pytest.mark.parametrize("capture", [None, "1"])

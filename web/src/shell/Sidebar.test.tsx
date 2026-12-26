@@ -3379,6 +3379,52 @@ describe("Sidebar sections", () => {
     },
   );
 
+  it.each(
+    (["sessions", "project", "pinned"] as const).flatMap((scope) =>
+      (["updated", "created"] as const).map((ordering) => [scope, ordering] as const),
+    ),
+  )(
+    "lists nested sessions by the selected ordering beneath their parent (%s, %s)",
+    (scope, ordering) => {
+      localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ ordering }));
+      const pinned = scope === "pinned";
+      const family = {
+        id: "family",
+        representative_id: "conv_parent",
+        pinned,
+        ...(pinned ? { pinned_at: "1" } : {}),
+      };
+      if (scope === "project") projectsMock.push("Customer X");
+      mockConversations(
+        (
+          [
+            ["conv_parent", 1, 10],
+            ["conv_newer", 3, 30],
+            ["conv_older", 2, 50],
+          ] as const
+        ).map(([id, created_at, updated_at]) =>
+          conv(id, "Claude Code", {
+            created_at,
+            updated_at,
+            family,
+            project_id: scope === "project" ? "p_Customer X" : null,
+            labels: {},
+          }),
+        ),
+      );
+      if (pinned) seedPins(["conv_parent"]);
+      renderGroupingSidebar();
+      if (scope === "project") fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+      expect(
+        screen.getAllByRole("link", { name: /^conv_/ }).map((link) => link.textContent),
+      ).toEqual(
+        ordering === "updated"
+          ? ["conv_parent", "conv_older", "conv_newer"]
+          : ["conv_parent", "conv_newer", "conv_older"],
+      );
+    },
+  );
+
   it("names each row's family role in its tooltip", async () => {
     const family = { id: "family", representative_id: "conv_parent", pinned: false };
     mockConversations([
@@ -4636,6 +4682,80 @@ describe("Sidebar project Show more", () => {
         Reflect.deleteProperty(HTMLUListElement.prototype, "offsetHeight");
         window.matchMedia = matchMedia;
       }
+    },
+  );
+
+  it.each([
+    ...(["project", "sessions"] as const).flatMap((scope) =>
+      [false, true].map((initiallyCollapsed) => ({ scope, initiallyCollapsed, exactFit: false })),
+    ),
+    { scope: "project" as const, initiallyCollapsed: true, exactFit: true },
+  ])(
+    "keeps a session family together at the display page boundary ($scope, collapsed: $initiallyCollapsed, exact fit: $exactFit)",
+    async ({ scope, initiallyCollapsed, exactFit }) => {
+      if (scope === "project") projectsMock.push("Customer X");
+      const family = { id: "family", representative_id: "conv_parent", pinned: false };
+      if (initiallyCollapsed) {
+        localStorage.setItem(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY, JSON.stringify([family.id]));
+      }
+      const sessions = [
+        ...filedSessions(4),
+        conv("conv_parent", "Claude Code", {
+          project_id: "p_Customer X",
+          updated_at: 50,
+          family,
+        }),
+        conv("conv_nested", "Claude Code", {
+          project_id: "p_Customer X",
+          updated_at: 49,
+          created_at: 1,
+          family,
+        }),
+        ...filedSessions(exactFit ? 4 : 12)
+          .slice(4)
+          .map((row, index) => ({ ...row, updated_at: 40 - index })),
+      ];
+      mockConversations(
+        scope === "project" ? sessions : sessions.map((row) => ({ ...row, project_id: null })),
+      );
+      renderSidebar(true, "/", undefined, undefined, [], vi.fn(), {
+        ...sidebarConfig,
+        displayPageSize: 5,
+      });
+      if (scope === "project") toggleFolder();
+
+      const parent = screen.getByText("conv_parent").closest("li")!;
+      const rowIds = () =>
+        Array.from(
+          parent.closest("section")!.querySelectorAll("[data-sidebar-session-id]"),
+          (row) => row.getAttribute("data-sidebar-session-id"),
+        );
+      const moreLabel = scope === "project" ? "Show more" : "Load more";
+      if (initiallyCollapsed) {
+        expect(rowIds()).toEqual([...filedIds(4), "conv_parent"]);
+        fireEvent.click(within(parent).getByRole("button", { name: "Expand session family" }));
+      }
+      expect(rowIds()).toEqual([...filedIds(4), "conv_parent", "conv_nested"]);
+      expect(screen.getByText("conv_nested").closest("li")).toHaveAttribute(
+        "data-sibling-session",
+        "true",
+      );
+      fireEvent.click(within(parent).getByRole("button", { name: "Collapse session family" }));
+      expect(screen.queryByText("conv_nested")).toBeNull();
+      fireEvent.click(within(parent).getByRole("button", { name: "Expand session family" }));
+      expect(rowIds()).toEqual([...filedIds(4), "conv_parent", "conv_nested"]);
+      if (!exactFit) {
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: moreLabel })));
+        expect(rowIds()).toEqual([
+          ...filedIds(4),
+          "conv_parent",
+          "conv_nested",
+          ...filedIds(9).slice(4),
+        ]);
+        await act(async () => fireEvent.click(screen.getByRole("button", { name: moreLabel })));
+        expect(rowIds()).toHaveLength(14);
+      }
+      expect(screen.queryByRole("button", { name: moreLabel })).toBeNull();
     },
   );
 

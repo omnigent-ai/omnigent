@@ -37,9 +37,17 @@ and the recording protocol for comparing revisions.
 ## How to get to it (user POV)
 
 - `files`: open a session's Workspace panel, select Files, then a Markdown file.
+  Below edit access, and in a read-only sub-agent session (a Claude Code
+  sub-agent, or a closed sub-agent other than a Codex side chat) even for its
+  owner, the session's files open read-only.
 - `changes`: select an existing changed Markdown file, then exit diff to edit it.
   Deleted files stay in diff; select another file to continue editing.
 - `direct-link`: open a session URL with a selected Markdown file.
+- `commenter`: open a session shared with you at Comment level (granted only
+  while the server's `comment_sharing` is on), then a Markdown file. The file
+  is read-only and never saves, but selected text takes comments, and you can
+  edit or delete your own. Selected text in an HTML file's Preview or in a PDF
+  also shows **Add comment**, as it does for an Editor.
 - `project-files`: open Markdown from a project's Files or a ticket's uploaded
   files to view Preview or Source and comment with project permissions. Document
   editing is deferred; project files never mount the rich-text or code editor.
@@ -83,6 +91,13 @@ and the recording protocol for comparing revisions.
   groups file tabs under **Files**, whose **Close all** (⌘K: **Close all file tabs**)
   keeps pinned tabs and asks once about unsaved edits; cancelling closes none. A file tab's
   breadcrumb lists each folder's files; picking one opens it in the same tab.
+  A text file's **Show comments** lists its comments beside the editor. **Add comment** on a
+  selection there, or in the Changes tab's uncommitted diff, opens them with a comment box on
+  that selection; a previewed file takes the Changes selection in the app's viewer. A Commenter
+  gets both **Add comment** actions, and a Viewer gets neither. In a text
+  file's editor, while that box is open the editor is read-only, with a notice whose **Discard
+  comment** drops the comment and unlocks it, and leaving the file with a typed comment asks
+  **Unsent comment**: **Keep writing** stays, **Discard comment** leaves without it.
 - `mobile`: use the session Files surface or a file link at a phone width.
 
 ## Driving it with the repro environment
@@ -195,6 +210,17 @@ These runs do not cover every Markdown shape or establish the limits for every m
   caret mapping are covered by component tests
   (`MarkdownRichTextViewer.integration.test.tsx`,
   `MonacoCodeEditor.autosave.test.tsx`, `TipTapEditorHelpers.test.ts`).
+- `commenter`, `review`: no browser run opens Markdown as a Commenter.
+  `tests/e2e_ui/collaboration/test_comment_permission_level.py::test_commenter_can_review_but_not_drive_the_agent`
+  comments as a Commenter, then edits and deletes only that comment, on a code
+  file. For Markdown, `web/src/shell/MarkdownCommentPlugin.test.tsx` offers Add
+  comment on a selection only when the viewer can comment. Manually open a
+  Markdown file as a Commenter: it stays read-only and never saves, and selected
+  text takes a comment that you can then edit and delete. Manually select text
+  as a Commenter in an HTML file's Preview and in a PDF too: each shows
+  **Add comment**. `web/src/shell/workspaceTabs/WorkspaceTabsPanel.test.tsx` hands a
+  Commenter's **Add comment** in the Changes tab to the file tab, and offers
+  none to a Viewer.
 - `files`, `review`:
   `tests/e2e_ui/comments/test_markdown_editor_comments.py::test_markdown_rich_text_editor_add_comment`
   submits a comment and checks its stored anchor. The heading variant is
