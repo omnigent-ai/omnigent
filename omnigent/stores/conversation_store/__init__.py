@@ -762,6 +762,26 @@ class ConversationNotFoundError(Exception):
     """
 
 
+class RunnerLivenessReadsFailed(Exception):
+    """
+    Raised by :meth:`ConversationStore.get_runner_liveness_many` when some
+    sessions' reads failed, with every session's own outcome.
+
+    :ivar found: Liveness of the sessions read successfully, as
+        :meth:`ConversationStore.get_runner_liveness_many` returns it.
+    :ivar errors: Each failed session's own exception, by session id.
+    """
+
+    def __init__(
+        self,
+        found: dict[str, tuple[str | None, int | None]],
+        errors: dict[str, Exception],
+    ) -> None:
+        super().__init__(f"runner liveness read failed for {len(errors)} session(s)")
+        self.found = found
+        self.errors = errors
+
+
 class ConversationAlreadyExistsError(Exception):
     """Raised when a caller-supplied conversation id is already in use."""
 
@@ -889,6 +909,19 @@ class ConversationStore(ABC):
     paginated listing, appending items, full-text search,
     updates, and deletion.
     """
+
+    @property
+    def read_sharing_key(self) -> int:
+        """
+        Identity of the storage this store reads, for sharing one read among callers.
+
+        A proxy that forwards attribute access to a wrapped store (one that binds
+        a per-task request context, say) reports the wrapped store's key, so
+        callers holding different proxies of one store can share a read.
+
+        :returns: ``id()`` of the store object that defines this property.
+        """
+        return id(self)
 
     def sessions_with_pending_inputs(self, session_ids: list[str]) -> list[str]:
         """Find undelivered saved inputs among at most 200 sessions in the current workspace."""
@@ -1314,6 +1347,40 @@ class ConversationStore(ABC):
             metadata row is missing. Either field may be ``None``.
         """
         ...
+
+    def get_runner_liveness_many(
+        self, conversation_ids: Sequence[str]
+    ) -> dict[str, tuple[str | None, int | None]]:
+        """Return :meth:`get_runner_liveness` for a batch of sessions.
+
+        Lets the sessions of one lost runner share a read instead of
+        taking an executor thread each. This default issues one
+        :meth:`get_runner_liveness` per id, so a store that maps ids or
+        reads elsewhere keeps its semantics; stores override it with one
+        query.
+
+        :param conversation_ids: Session/conversation IDs to look up,
+            e.g. ``["conv_abc123", "conv_def456"]``. Duplicates are
+            read once.
+        :returns: Mapping ``conversation_id -> (runner_id,
+            runner_last_seen)``; ids without a metadata row are omitted.
+        :raises RunnerLivenessReadsFailed: When any id's read raised. This
+            default reads every id regardless, and the error carries both
+            the successes and each failed id's own exception.
+        """
+        found: dict[str, tuple[str | None, int | None]] = {}
+        errors: dict[str, Exception] = {}
+        for conversation_id in dict.fromkeys(conversation_ids):
+            try:
+                liveness = self.get_runner_liveness(conversation_id)
+            except Exception as exc:  # noqa: BLE001 — reported per id below
+                errors[conversation_id] = exc
+                continue
+            if liveness is not None:
+                found[conversation_id] = liveness
+        if errors:
+            raise RunnerLivenessReadsFailed(found, errors) from next(iter(errors.values()))
+        return found
 
     @abstractmethod
     def get_session_connectivity(
