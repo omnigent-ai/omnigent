@@ -10,6 +10,8 @@ import {
   deleteProjectTickets,
   clearProjectTickets,
   deleteProject,
+  cleanupProjectSessions,
+  ProjectDeletionAttempt,
   getProject,
   listProjects,
   renameProject,
@@ -205,9 +207,29 @@ describe("deleteProject", () => {
     expect(init.method).toBe("DELETE");
   });
 
-  it("throws on non-2xx", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 404 }));
-    await expect(deleteProject("missing")).rejects.toThrow();
+  it.each([
+    [404, "missing"],
+    [409, "factory_off"],
+    [409, "family_spans_projects"],
+  ] as const)("preserves structured refusal fields %s/%s", async (status, cleanupCode) => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse(
+        {
+          error: {
+            code: "conflict",
+            cleanup_code: cleanupCode,
+            message: "Cleanup refused",
+          },
+        },
+        { ok: false, status },
+      ),
+    );
+    await expect(deleteProject("p_1")).rejects.toMatchObject({
+      status,
+      message: "Cleanup refused",
+      errorFields: { cleanup_code: cleanupCode },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -317,5 +339,175 @@ describe("ticket cleanup", () => {
     if (dryRun) fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1" }));
     fetchMock.mockResolvedValueOnce(mockResponse(body, { ok: false, status }));
     await expect(deleteProjectTickets("p_1", dryRun)).rejects.toThrow();
+  });
+});
+
+describe("session cleanup", () => {
+  let attempt: ProjectDeletionAttempt;
+  beforeEach(() => {
+    attempt = new ProjectDeletionAttempt();
+    attempt.begin({ remaining_members: 1, cleanup_batch_size: 256, tickets_remaining: false });
+  });
+
+  it.each(["completed", "routing-cycle", "uncertified"])(
+    "resumes cleanup at the member's host (%s)",
+    async (mode) => {
+      const refusal = (host: string, certified: boolean) =>
+        new Response(
+          JSON.stringify({
+            error: { code: "wrong_replica", slice_key: host, replay_safe: certified },
+          }),
+          { status: 400 },
+        );
+      fetchMock.mockResolvedValueOnce(refusal("host-a", mode !== "uncertified"));
+      fetchMock.mockImplementation(() =>
+        mode === "routing-cycle"
+          ? refusal("host-a", true)
+          : new Response(
+              JSON.stringify({ remaining: false, remaining_members: 0, progressed: true }),
+            ),
+      );
+      if (mode === "completed") {
+        await cleanupProjectSessions("p_1", attempt);
+        expect(
+          new Headers(fetchMock.mock.calls[1][1].headers).get("X-Databricks-Omnigent-Slice-Key"),
+        ).toBe("host-a");
+      } else {
+        await expect(cleanupProjectSessions("p_1", attempt)).rejects.toThrow();
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(
+        mode === "uncertified" ? 1 : mode === "routing-cycle" ? 3 : 2,
+      );
+    },
+  );
+
+  it("honors Retry-After when a partial failure also reports membership", async () => {
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockImplementation(
+        () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "conflict",
+                cleanup_code: "partly_completed",
+                retryable: true,
+                remaining_members: 1,
+              },
+            }),
+            { status: 409, headers: { "Retry-After": "2" } },
+          ),
+      );
+      const result = expect(cleanupProjectSessions("p_1", attempt)).rejects.toThrow(
+        "Cleanup paused",
+      );
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await result;
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("pauses unchanged truncated counts and resumes on a new attempt", async () => {
+    vi.useFakeTimers();
+    try {
+      const preview = {
+        remaining_members: 2561,
+        remaining_members_truncated: true,
+        cleanup_batch_size: 256,
+        tickets_remaining: false,
+      };
+      attempt.begin(preview);
+      expect(attempt.remainingLabel).toBe("more than 2560");
+      expect(attempt.limit).toBe(769);
+      for (const [remaining, truncated] of [
+        [2561, true],
+        [2561, true],
+        [2561, true],
+        [2561, true],
+        [2560, true],
+        [2560, true],
+        [2560, true],
+        [1, false],
+        [0, false],
+      ] as const) {
+        fetchMock.mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              remaining: remaining > 0,
+              remaining_members: remaining,
+              remaining_members_truncated: truncated,
+              progressed: true,
+            }),
+          ),
+        );
+      }
+      const paused = expect(cleanupProjectSessions("p_1", attempt)).rejects.toThrow(
+        "Cleanup paused",
+      );
+      await vi.advanceTimersByTimeAsync(249);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(499);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      await paused;
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(attempt.requests).toBe(3);
+      expect(attempt.limit).toBe(769);
+      expect(attempt.remainingTruncated).toBe(true);
+      expect(attempt.remainingMembers).toBe(2561);
+
+      const nextAttempt = new ProjectDeletionAttempt();
+      nextAttempt.begin(preview);
+      const resumed = expect(cleanupProjectSessions("p_1", nextAttempt)).resolves.toBeUndefined();
+      await vi.runAllTimersAsync();
+      await resumed;
+      expect(fetchMock).toHaveBeenCalledTimes(9);
+      expect(attempt.requests).toBe(3);
+      expect(nextAttempt.requests).toBe(6);
+      expect(nextAttempt.limit).toBe(769);
+      expect(nextAttempt.remainingTruncated).toBe(false);
+      expect(nextAttempt.remainingMembers).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("requires a complete summary before beginning cleanup", () => {
+    expect(() =>
+      new ProjectDeletionAttempt().begin({
+        cleanup_batch_size: 100,
+        tickets_remaining: false,
+      }),
+    ).toThrow("Upgrade the server");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("surfaces partial failures without an endless retry", async () => {
+    fetchMock.mockImplementation(
+      () =>
+        new Response(
+          JSON.stringify({
+            error: {
+              code: "conflict",
+              cleanup_code: "partly_completed",
+              retryable: true,
+              message: "Retry cleanup",
+            },
+          }),
+          { status: 409 },
+        ),
+    );
+    await expect(cleanupProjectSessions("p_1", attempt)).rejects.toThrow("Cleanup paused");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 });

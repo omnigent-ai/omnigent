@@ -1469,3 +1469,84 @@ def test_the_recorders_grouping_is_independent_of_the_scheduler_wake(stores: _St
         assert session_triggers.max_event_runs_per_minute(task) == 10
     finally:
         session_triggers.install_scheduler_wake(None)
+
+
+def test_cleanup_event_reads_only_matching_trigger_labels(stores: _Stores, db_uri: str) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+
+    matching = stores.task(events=["session.archived"], labels={"env": "prod"})
+    excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
+    stores.task(
+        events=["session.archived"], agent_id=uuid.uuid4().hex, labels={"unneeded": "value"}
+    )
+    creator = stores.session()
+    creator_only = stores.task(events=["session.archived"], created_by_session_id=creator.id)
+    continued = stores.session(project_id=uuid.uuid4().hex)
+    stores.task(events=["session.archived"], session_mode="continue", session_id=continued.id)
+    conv = stores.session(
+        labels={
+            CREATED_BY_SESSION_LABEL_KEY: creator.id,
+            "env": "prod",
+            **{f"extra.{i}": "x" for i in range(256)},
+        }
+    )
+    assert conv.parent_conversation_id is None and conv.root_conversation_id != creator.id
+    engine = get_or_create_engine(db_uri)
+    reads: list[str] = []
+    keys_read: list[str] = []
+
+    def record(_conn, _cursor, statement, _params, _ctx, _many):
+        sql = " ".join(statement.lower().replace('"', "").split())
+        if sql.startswith("select") and "conversation_labels" in sql:
+            reads.append(sql)
+            keys_read.extend(value for value in _params if isinstance(value, str))
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    try:
+        _notify("session.archived", conv.id, bounded_labels=True)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record)
+    assert stores.events(matching) == [{"type": "session.archived", "session_id": conv.id}]
+    assert stores.events(excluded) == []
+    assert [
+        event_from_trigger_key(run.trigger_key)
+        for run in stores.tasks.list_pending_runs()
+        if run.scheduled_task_id == creator_only.id
+    ] == [{"type": "session.archived", "session_id": conv.id}]
+    assert reads
+    assert all(".key in (" in sql for sql in reads), reads
+    assert keys_read.count("env") == 1, keys_read
+    assert "unneeded" not in keys_read
+
+
+def test_cleanup_event_rechecks_edited_trigger_during_hold(
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    matched = stores.task(events=["session.archived"], labels={"env": "prod"})
+    excluded = stores.task(events=["session.archived"], labels={"env": "staging"})
+    conv = stores.session(labels={"env": "prod", "region": "west"})
+    monkeypatch.setattr(session_triggers, "BATCH_SECONDS", 600)
+    future = session_triggers.notify(
+        "session.archived", conv.id, occurrence=uuid.uuid4().hex, bounded_labels=True
+    )
+    assert future is not None
+    matched_barrier = session_triggers._submit(lambda: None)
+    assert matched_barrier is not None
+    matched_barrier.result(timeout=10)
+    assert not future.done()
+
+    stores.conversations.set_labels(conv.id, {"env": "changed", "region": "east"})
+    stores.tasks.update(
+        matched.id,
+        trigger_config={**matched.trigger_config, "labels": {"env": "prod", "region": "east"}},
+    )
+    stores.tasks.update(
+        excluded.id, trigger_config={**excluded.trigger_config, "labels": {"env": "changed"}}
+    )
+    session_triggers.flush(timeout=10)
+    future.result(timeout=10)
+    assert stores.events(matched) == []
+    assert stores.events(excluded) == []

@@ -555,9 +555,23 @@ async def test_failed_delete_of_replaced_session_leaves_the_import_matched(
     assert reimported.json()["session_id"] == import_id
 
 
-@pytest.mark.parametrize("host_owner,expected_status", [(None, 404), ("bob@example.com", 403)])
+@pytest.mark.parametrize(
+    ("host_owner", "expected_status", "destination_state"),
+    [
+        (None, 404, None),
+        ("bob@example.com", 403, None),
+        (None, 409, "deleting"),
+        (None, 201, "racing"),
+    ],
+    ids=["missing_host", "other_owner", "deleting_destination", "deletion_race"],
+)
 async def test_rejected_force_import_preserves_existing_session(
-    db_uri: str, host_owner: str | None, expected_status: int
+    db_uri: str,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    host_owner: str | None,
+    expected_status: int,
+    destination_state: str | None,
 ) -> None:
     _seed_claude_agent(db_uri)
     caller = "alice@example.com"
@@ -578,6 +592,19 @@ async def test_rejected_force_import_preserves_existing_session(
         ),
         prefix="/v1",
     )
+    if destination_state:
+        from omnigent.server.feature_flags import Feature, FeatureFlags
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+        from tests.server.test_factory_access import _app
+
+        class FactoryOn(FeatureFlags):
+            def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                return feature is Feature.FACTORY and user_id == caller
+
+        app, _ = _app(db_uri, tmp_path, FactoryOn(), conversation_store=conversation_store)
+        request.addfinalizer(app.state.factory.close)
+        destination = "a" * 32
+        SqlAlchemyProjectStore(db_uri).create(destination, "Destination", caller)
     _render_omnigent_errors(app)
     payload = {
         "source": "claude",
@@ -602,19 +629,66 @@ async def test_rejected_force_import_preserves_existing_session(
         created = await import_client.post("/v1/imports", json=payload)
         assert created.status_code == 201, created.text
         session_id = created.json()["session_id"]
+        if destination_state:
+            replaced = await import_client.post(
+                "/v1/imports", json={**payload, "force": True, "project_id": destination}
+            )
+            assert replaced.status_code == 201, replaced.text
+            assert replaced.json()["session_id"] == session_id
+            if destination_state == "deleting":
+                app.state.factory.file_lifecycle.mark_project_deleting(destination)
         original = conversation_store.get_conversation(session_id)
         original_items = conversation_store.list_items(session_id).data
         assert original is not None
         assert len(original_items) == 1
 
-        rejected = await import_client.post(
-            "/v1/imports",
-            json={**payload, "force": True, "host_id": host_id, "workspace": "/repo/new"},
+        replacement = {**payload, "force": True, "workspace": "/repo/new"}
+        replacement.update(
+            {"project_id": destination} if destination_state else {"host_id": host_id}
         )
+        if destination_state == "racing":
+            from sqlalchemy import event
+
+            deleted = False
+            raced = False
+
+            def after_delete(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+                nonlocal deleted
+                if sql.startswith("DELETE FROM conversations "):
+                    deleted = True
+
+            def start_deletion(_conn: Any, _cursor: Any, sql: str, *_args: Any) -> None:
+                nonlocal raced
+                if deleted and not raced and sql == "BEGIN IMMEDIATE":
+                    raced = True
+                    app.state.factory.file_lifecycle.mark_project_deleting(destination)
+
+            replacement["items"] = [{**payload["items"][0], "response_id": "replacement-response"}]
+            engine = conversation_store._engine
+            event.listen(engine, "after_cursor_execute", after_delete)
+            event.listen(engine, "before_cursor_execute", start_deletion)
+            try:
+                rejected = await import_client.post("/v1/imports", json=replacement)
+            finally:
+                event.remove(engine, "after_cursor_execute", after_delete)
+                event.remove(engine, "before_cursor_execute", start_deletion)
+            assert raced
+        else:
+            rejected = await import_client.post("/v1/imports", json=replacement)
 
     assert rejected.status_code == expected_status, rejected.text
-    assert conversation_store.get_conversation(session_id) == original
-    assert conversation_store.list_items(session_id).data == original_items
+    if destination_state == "racing":
+        assert rejected.json() == {"session_id": session_id, "status": "imported", "item_count": 1}
+        saved = conversation_store.get_conversation(session_id)
+        assert saved is not None and saved.project_id is None
+        assert saved.workspace == "/repo/new"
+        saved_items = conversation_store.list_items(session_id).data
+        assert len(saved_items) == 1
+        assert saved_items[0].response_id == "replacement-response"
+        assert saved_items[0].data == original_items[0].data
+    else:
+        assert conversation_store.get_conversation(session_id) == original
+        assert conversation_store.list_items(session_id).data == original_items
     assert permission_store.get_permission_level(caller, session_id) == LEVEL_OWNER
 
 

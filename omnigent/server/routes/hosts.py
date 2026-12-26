@@ -90,6 +90,10 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.managed_hosts import parse_project_repository
+from omnigent.server.project_session_cleanup import (
+    restore_unlaunched_receipt,
+    runner_binding_options,
+)
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
@@ -1536,8 +1540,11 @@ def create_hosts_router(
                     workspace = worktree.workspace or worktree.worktree_path
                     git_branch = worktree.branch
 
+            binding_options = await runner_binding_options(
+                getattr(request.app.state, "factory", None), target.conv
+            )
             try:
-                await host_registry.admit_launch(
+                voided = await host_registry.admit_launch(
                     conn,
                     body.session_id,
                     allow_unbound=True,
@@ -1551,8 +1558,11 @@ def create_hosts_router(
                 conversation_store.set_runner_id,
                 body.session_id,
                 runner_id,
+                **binding_options,
             )
             if not bound:
+                # Refused before any launch frame, so this attempt's void launched nothing.
+                await restore_unlaunched_receipt(conversation_store, voided, (), bind_refused=True)
                 await _rollback_worktree()
                 raise HTTPException(
                     status_code=400,
@@ -1614,8 +1624,12 @@ def create_hosts_router(
                             git_branch=git_branch,
                             expected_binding=profile_binding,
                             replace_stale_runner=True,
+                            **binding_options,
                         )
                     except ValueError as exc:
+                        await restore_unlaunched_receipt(
+                            conversation_store, voided, (), bind_refused=True
+                        )
                         raise HTTPException(status_code=409, detail=str(exc)) from exc
                 else:
                     await asyncio.to_thread(
@@ -1677,6 +1691,7 @@ def create_hosts_router(
                 workspace=workspace,
                 session_id=body.session_id,
                 harness=harness,
+                stop_evidence=host_registry.runner_stop_evidence_enabled(),
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 inference_config=(
                     target.conv.inference_snapshot["runtime_config"]

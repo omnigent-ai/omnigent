@@ -131,7 +131,7 @@ from omnigent.runner.mcp_execution_registry import (
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
     RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_id
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import (
     ROUTING_DECISION_LABEL_KEY,
@@ -204,7 +204,12 @@ from omnigent.server.child_questions import child_questions_turn_flag
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.feature_flags import Feature
-from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
+from omnigent.server.host_registry import (
+    HostConnection,
+    HostRegistry,
+    RunnerExitReports,
+    launch_admissions,
+)
 from omnigent.server.launch_resolver import (
     _derive_terminal_launch_args_from_spec,
     _spec_routes_its_own_harness,
@@ -215,6 +220,7 @@ from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEY,
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedHostLaunch,
+    ManagedLaunch,
     ManagedLaunchTracker,
     ManagedSandboxDeployment,
     RepoWorkspace,
@@ -227,6 +233,36 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
+from omnigent.server.project_cleanup_walks import (
+    CLEANUP_WALK_MEMBER_CAP,
+    CleanupAncestry,
+    CleanupCollectionTooLarge,
+    CleanupPending,
+    RunnerStatusWalk,
+    current_cleanup_budget,
+    require_cleanup_collection_size,
+    runner_status_walks,
+)
+from omnigent.server.project_session_cleanup import (
+    _COMPLETION_CERTIFICATE_LABEL,
+    _MEMBER_TEARDOWN_LABEL,
+    _STOP_RECEIPT_LABEL,
+    STOP_EVIDENCE_LABEL_KEYS,
+    DescendantStopRequired,
+    HostUpgradeRequired,
+    RunnerExitEvidenceUnavailable,
+    _completion_certificate_value,
+    _member_teardown_value,
+    _stop_receipt_value,
+    cleanup_descendant_stop_confirmed,
+    cleanup_stop_bindings_unchanged,
+    invalidate_cleared_runner_receipt,
+    project_fence_options,
+    query_session_stop_status,
+    restore_unlaunched_receipt,
+    runner_binding_options,
+    runner_stop_receipt_host,
+)
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
     require_access_and_level_sync,
@@ -337,6 +373,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
 # primitives) live in _sessions.helpers.
 from omnigent.server.routes._sessions.helpers import (
     _PER_PROMPT_ELICITATION_ID_RE,
+    ManagedLaunchWaitTimeoutError,
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
@@ -555,17 +592,21 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_LABEL_PREFIX,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    ClearedRunnerReceiptVoid,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     SessionActivity,
     SpawnTreeUsage,
+    has_cleared_runner_receipt,
     muted_label_key,
     muted_labels,
     pinned_label_key,
@@ -1062,10 +1103,56 @@ def _schedule_deferred_elicitation_clear(
     task.add_done_callback(_deferred_elicitation_clear_tasks.discard)
 
 
+async def _prepare_cleanup_descendant_stop(
+    session_id: str,
+    conversation_store: ConversationStore,
+) -> list[str]:
+    """Check descendant and runner-sharing cleanup limits before the archive write."""
+
+    budget = current_cleanup_budget()
+    assert budget is not None
+    descendant_ids = await _collect_descendant_conversation_ids(
+        conversation_store, session_id, cleanup=True
+    )
+    walk = budget.descendant_snapshots[session_id]
+    ids = [session_id, *descendant_ids]
+    budget.take(0)
+    budget.take(0)
+    budget.take(len(ids))
+    targets = await asyncio.to_thread(
+        conversation_store.get_conversations, ids, label_keys=STOP_EVIDENCE_LABEL_KEYS
+    )
+    walk.targets = {target_id: targets.get(target_id) for target_id in ids}
+    walk.ancestry = CleanupAncestry(conversation_store, walk.targets)
+    checked_runners: set[str] = set()
+    for target_id in ids:
+        target = walk.targets[target_id]
+        if (
+            target is not None
+            and target.runner_id is not None
+            and target.runner_id not in checked_runners
+            and await _owns_host_runner(
+                target, conversation_store, label_keys=(), ancestry=walk.ancestry
+            )
+        ):
+            walk.runner_ids.add(target.runner_id)
+            lock = _intentional_runner_stop_locks.setdefault(target.runner_id, asyncio.Lock())
+            async with lock:
+                await _collect_runner_stop_statuses(
+                    target_id, target.runner_id, conversation_store, cleanup=True
+                )
+            checked_runners.add(target.runner_id)
+    return descendant_ids
+
+
 async def _best_effort_stop(
     session_id: str,
     conversation_store: ConversationStore,
     runner_router: Any,
+    *,
+    cleanup: bool = False,
+    cleanup_descendant_ids: list[str] | None = None,
+    cleanup_host_registry: HostRegistry | None = None,
 ) -> list[str]:
     """Stop a running session before a destructive lifecycle action.
 
@@ -1081,6 +1168,8 @@ async def _best_effort_stop(
     the others, and none of this may block the caller from archiving or
     deleting the session.
 
+    Cleanup requires confirmed child stops or a wholly detached stored tree.
+
     :param session_id: Session/conversation identifier.
     :param conversation_store: Store for descendant-id lookup.
     :param runner_router: The ``RunnerRouter`` for runner-client
@@ -1089,10 +1178,27 @@ async def _best_effort_stop(
         clean them up too; empty when the lookup failed.
     """
     try:
-        descendant_ids = await _collect_descendant_conversation_ids(conversation_store, session_id)
+        if cleanup:
+            descendant_ids = (
+                cleanup_descendant_ids
+                if cleanup_descendant_ids is not None
+                else await _prepare_cleanup_descendant_stop(session_id, conversation_store)
+            )
+            if cleanup_descendant_ids is None:
+                budget = current_cleanup_budget()
+                assert budget is not None
+                budget.reserve_consumer(len(descendant_ids) + 1)
+        else:
+            descendant_ids = await _collect_descendant_conversation_ids(
+                conversation_store, session_id
+            )
         status = _session_status_with_child_rollup(session_id, descendant_ids)
         own_status = _session_status_from_cache(session_id)
-    except Exception:  # noqa: BLE001
+    except CleanupPending:
+        raise
+    except Exception:
+        if cleanup:
+            raise
         _logger.warning(
             "Descendant lookup failed for %s; skipping best-effort stop",
             session_id,
@@ -1107,13 +1213,61 @@ async def _best_effort_stop(
     has_background_tasks = (
         own_status != "failed" and _session_background_task_count_cache.get(session_id, 0) > 0
     )
-    if status != "running" and not has_background_tasks:
+    if not cleanup and status != "running" and not has_background_tasks:
         return descendant_ids
 
-    async def _stop(target_id: str) -> None:
+    recheck_bindings = False
+
+    async def _stop(target_id: str, *, require_ack: bool = False) -> None:
+        nonlocal recheck_bindings
         try:
-            await _stop_session_via_runner(target_id, runner_router)
-        except Exception:  # noqa: BLE001
+            if cleanup:
+                budget = current_cleanup_budget()
+                assert budget is not None
+                target = budget.descendant_snapshots[session_id].targets.get(target_id)
+                from omnigent.runtime import get_runner_client
+
+                control_router = None if get_runner_client() is not None else runner_router
+                remote_error = None
+                try:
+                    stopped = await _stop_session_via_runner(
+                        target_id, control_router, conversation=target, cleanup=True
+                    )
+                except WrongReplicaError as error:
+                    stopped = False
+                    remote_error = error
+                if require_ack and not stopped:
+                    if target is None or not await cleanup_descendant_stop_confirmed(
+                        target,
+                        conversation_store,
+                        cleanup_host_registry,
+                        budget.descendant_snapshots[session_id].ancestry,
+                    ):
+                        if remote_error is not None:
+                            raise DescendantStopRequired(
+                                f"Stop descendant session '{target_id}' with POST "
+                                f"/v1/sessions/{target_id}/events (type stop_session), routed "
+                                f"with host '{remote_error.host_id}' as the slice key, "
+                                "then retry project cleanup.",
+                                code=ErrorCode.CONFLICT,
+                                fields={
+                                    "cleanup_code": "descendant_stop_required",
+                                    "session_id": target_id,
+                                    "host_id": remote_error.host_id,
+                                    "retryable": True,
+                                },
+                            ) from remote_error
+                        raise OmnigentError(
+                            "Descendant stop was not confirmed; retry project cleanup.",
+                            code=ErrorCode.CONFLICT,
+                        )
+                if require_ack:
+                    recheck_bindings = True
+            else:
+                await _stop_session_via_runner(target_id, runner_router)
+        except Exception:
+            if require_ack:
+                raise
             _logger.debug(
                 "Best-effort stop failed for %s; proceeding anyway",
                 target_id,
@@ -1121,11 +1275,45 @@ async def _best_effort_stop(
                 extra={"session_id": target_id},
             )
 
+    detached_tree = False
+    if cleanup:
+        from omnigent.runtime import get_runner_client
+
+        budget = current_cleanup_budget()
+        assert budget is not None
+        targets = budget.descendant_snapshots[session_id].targets
+        root = targets.get(session_id)
+        # Without any binding or ancestor, this whole tree has no runner to stop.
+        detached_tree = (
+            root is not None
+            and root.parent_conversation_id is None
+            and get_runner_client() is None
+            and all(
+                target is not None
+                and target.host_id is None
+                and target.runner_id is None
+                and target.side_chat_parent_id is None
+                for target in targets.values()
+            )
+        )
     if own_status == "running" or has_background_tasks:
         await _stop(session_id)
     for descendant_id in descendant_ids:
-        if _session_status_cache.get(descendant_id) in ("running", "waiting"):
+        if cleanup:
+            if not detached_tree:
+                await _stop(descendant_id, require_ack=True)
+        elif _session_status_cache.get(descendant_id) in ("running", "waiting"):
             await _stop(descendant_id)
+    if recheck_bindings:
+        budget = current_cleanup_budget()
+        assert budget is not None
+        if not await cleanup_stop_bindings_unchanged(
+            budget.descendant_snapshots[session_id].ancestry, conversation_store
+        ):
+            raise OmnigentError(
+                "Descendant runner binding changed; retry project cleanup.",
+                code=ErrorCode.CONFLICT,
+            )
     return descendant_ids
 
 
@@ -1144,7 +1332,7 @@ def _cancel_runner_relays(session_ids: list[str]) -> None:
 # Strong references to detached archive stops so the tasks can't be
 # garbage-collected mid-stop (asyncio only holds weak refs to tasks).
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
-_detached_stop_tasks: set[asyncio.Task[None]] = set()
+_detached_stop_tasks: set[asyncio.Task[bool]] = set()
 
 # Deferred archive stops still inside the undo grace, keyed by session id.
 # Scheduling a stop cancels the session's prior pending one, and an unarchive
@@ -1153,7 +1341,7 @@ _detached_stop_tasks: set[asyncio.Task[None]] = set()
 # fast path; the persisted ``archived`` re-check in _archive_stop is the
 # cross-replica backstop. One entry per session.
 # custom-lint: disable-next=workspace-scoped-cache -- undo-window teardown timers
-_pending_archive_stops: dict[str, asyncio.Task[None]] = {}
+_pending_archive_stops: dict[str, asyncio.Task[bool]] = {}
 
 # When the deferred archive stop re-reads the row and that read fails, retry a
 # few times before giving up: a transient blip must not force a blind stop-or-
@@ -1169,6 +1357,81 @@ _SELF_ARCHIVE_TURN_WAIT_S = 60 * 60
 _RUNNER_STOP_STATUS_BATCH_SIZE = 200
 
 
+async def _collect_runner_stop_statuses(
+    session_id: str,
+    runner_id: str,
+    conversation_store: ConversationStore,
+    *,
+    cleanup: bool = False,
+) -> dict[str, str | None]:
+    """Collect runner stop targets, retaining bounded cleanup walks for reuse."""
+
+    budget = current_cleanup_budget() if cleanup else None
+    walk = (
+        runner_status_walks.setdefault(runner_id, RunnerStatusWalk())
+        if budget is not None
+        else RunnerStatusWalk()
+    )
+    if budget is not None:
+        budget.runner_snapshots[runner_id] = walk
+    statuses = walk.statuses
+    after = walk.after
+    try:
+        while not walk.complete:
+            limit = (
+                budget.take(CLEANUP_WALK_MEMBER_CAP + 1 - len(statuses))
+                if budget is not None
+                else _RUNNER_STOP_STATUS_BATCH_SIZE
+            )
+            batch = await asyncio.to_thread(
+                conversation_store.list_runner_session_statuses,
+                runner_id,
+                after=after,
+                limit=limit,
+            )
+            if budget is not None:
+                budget.read(len(batch), limit)
+            if cleanup:
+                size = walk.payload_bytes + sum(
+                    len(key.encode()) + len((value or "").encode()) + 32 for key, value in batch
+                )
+                require_cleanup_collection_size(len(statuses) + len(batch), size)
+                walk.payload_bytes = size
+            statuses.update(batch)
+            if len(batch) < limit:
+                walk.complete = True
+                break
+            after = walk.after = batch[-1][0]
+        if cleanup:
+            require_cleanup_collection_size(
+                len(statuses) + (session_id not in statuses),
+                walk.payload_bytes + len(session_id.encode()) + 32,
+            )
+    except CleanupCollectionTooLarge:
+        runner_status_walks.pop(runner_id, None)
+        raise
+    except CleanupPending:
+        raise
+    except Exception:
+        if cleanup:
+            raise
+        # Keep Stop available during a store outage; only known sessions can
+        # inherit intent, so unseen cold sessions keep normal disconnect handling.
+        _logger.warning(
+            "Cannot load all sessions for intentionally stopped runner %s; "
+            "using partial results and live relays",
+            runner_id,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+    if not cleanup:
+        for related_id, handle in _runner_relay_tasks.items():
+            if handle.runner_id == runner_id and not handle.task.done():
+                statuses.setdefault(related_id, None)
+    statuses.setdefault(session_id, None)
+    return statuses
+
+
 async def _stop_host_runner_intentionally(
     session_id: str,
     host_id: str,
@@ -1177,6 +1440,9 @@ async def _stop_host_runner_intentionally(
     conversation_store: ConversationStore,
     *,
     host_session_recoverer: HostSessionRecoverer | None = None,
+    expect_already_stopped: bool = False,
+    cleanup_ack: bool = False,
+    attempt: _HostRunnerStopAttempt | None = None,
 ) -> bool:
     """Carry stop intent to the active sessions sharing the terminated runner.
 
@@ -1189,34 +1455,13 @@ async def _stop_host_runner_intentionally(
     # An unsuccessful concurrent stop must not roll back a delivered stop's intent.
     lock = _intentional_runner_stop_locks.setdefault(runner_id, asyncio.Lock())
     async with lock:
-        statuses: dict[str, str | None] = {}
-        after: str | None = None
-        try:
-            while True:
-                batch = await asyncio.to_thread(
-                    conversation_store.list_runner_session_statuses,
-                    runner_id,
-                    after=after,
-                    limit=_RUNNER_STOP_STATUS_BATCH_SIZE,
-                )
-                statuses.update(batch)
-                if len(batch) < _RUNNER_STOP_STATUS_BATCH_SIZE:
-                    break
-                after = batch[-1][0]
-        except Exception:  # noqa: BLE001
-            # Keep Stop available during a store outage; only known sessions can
-            # inherit intent, so unseen cold sessions keep normal disconnect handling.
-            _logger.warning(
-                "Cannot load all sessions for intentionally stopped runner %s; "
-                "using partial results and live relays",
-                runner_id,
-                exc_info=True,
-                extra={"session_id": session_id},
-            )
-        for related_id, handle in _runner_relay_tasks.items():
-            if handle.runner_id == runner_id and not handle.task.done():
-                statuses.setdefault(related_id, None)
-        statuses.setdefault(session_id, None)
+        statuses = await _collect_runner_stop_statuses(
+            session_id, runner_id, conversation_store, cleanup=cleanup_ack
+        )
+        budget = current_cleanup_budget() if cleanup_ack else None
+        if budget is not None:
+            # Includes conversation, recovery, settlement and control work.
+            budget.reserve_consumer(len(statuses))
         marked: set[str] = set()
         stop_targets: set[str] = set()
         completed_stop_relays: dict[str, tuple[_RelayHandle, int]] = {}
@@ -1240,23 +1485,46 @@ async def _stop_host_runner_intentionally(
                     completed_stop_relays[related_id] = (handle, handle.running_event_count)
                 handle.intentional_stop_turn_ended = False
 
-        if host_session_recoverer is not None:
+        if not cleanup_ack and host_session_recoverer is not None:
             for related_id in stop_targets:
                 related = await asyncio.to_thread(conversation_store.get_conversation, related_id)
                 if related is not None:
                     await asyncio.to_thread(host_session_recoverer.stop_recovery, related)
 
+        recovery_stops: list[tuple[str, SessionRecovery | None, SessionRecovery]] = []
         acknowledged = False
-        attempt = _HostRunnerStopAttempt()
+        attempt = attempt if attempt is not None else _HostRunnerStopAttempt()
+
+        def fence_recovery(related: Conversation) -> None:
+            assert host_session_recoverer is not None
+            change = host_session_recoverer.stop_recovery(related, cleanup_ack=True)
+            if change is not None:
+                previous, stopped = change
+                recovery_stops.append((related.id, previous, stopped))
+
         try:
+            if cleanup_ack and host_session_recoverer is not None:
+                for related_id in stop_targets:
+                    related = await asyncio.to_thread(
+                        conversation_store.get_conversation, related_id, label_keys=()
+                    )
+                    if related is not None:
+                        await to_thread_joined(fence_recovery, related)
+
+            options: dict[str, Any] = (
+                {"expect_already_stopped": True} if expect_already_stopped else {}
+            )
+            if cleanup_ack:
+                options["cleanup_ack"] = True
             acknowledged = await _facade._stop_session_host_runner(
-                session_id, host_id, runner_id, host_registry, attempt=attempt
+                session_id, host_id, runner_id, host_registry, attempt=attempt, **options
             )
         finally:
             if not acknowledged and (not attempt.dispatched or attempt.rejected):
-                for related_id in marked:
-                    if _intentional_stop_sessions.get(related_id) == runner_id:
-                        _intentional_stop_sessions.pop(related_id, None)
+                if not cleanup_ack:
+                    for related_id in marked:
+                        if _intentional_stop_sessions.get(related_id) == runner_id:
+                            _intentional_stop_sessions.pop(related_id, None)
                 # Rejection must not revive stale intent from an earlier completed turn.
                 for related_id, (handle, running_event_count) in completed_stop_relays.items():
                     if (
@@ -1267,6 +1535,17 @@ async def _stop_host_runner_intentionally(
                             handle.intentional_stop_turn_ended = True
                         else:
                             _intentional_stop_sessions.pop(related_id, None)
+                if cleanup_ack:
+                    for related_id in marked:
+                        if _intentional_stop_sessions.get(related_id) == runner_id:
+                            _intentional_stop_sessions.pop(related_id, None)
+                    for related_id, previous, stopped in reversed(recovery_stops):
+                        await to_thread_joined(
+                            conversation_store.replace_session_recovery,
+                            related_id,
+                            stopped,
+                            previous,
+                        )
         if acknowledged:
             # Native forwarders can publish activity after the relay closes.
             # The host acknowledgement confirms those publishers have exited.
@@ -1304,7 +1583,11 @@ async def _archive_stop(
     host_store: HostStore | None = None,
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
-) -> None:
+    require_stop_ack: bool = False,
+    cleanup_descendant_ids: list[str] | None = None,
+    cleanup_factory: Any = None,
+    cleanup_caller_id: str | None = None,
+) -> bool:
     """
     Stop an archived session and tear down its host-launched runner.
 
@@ -1349,10 +1632,22 @@ async def _archive_stop(
     # down. So retry a transient blip a few times; only give up (and skip, the
     # conservative choice that never kills a live session) on a sustained
     # outage, which a later lifecycle event then reaps.
+    from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+
+    label_keys = (
+        *ROUTING_LABEL_KEYS,
+        CREATED_BY_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        WORKTREE_ROOT_LABEL_KEY,
+        *([PROJECT_CLEANUP_CLEARED_LABEL_KEY] if require_stop_ack else []),
+    )
+    lookup_options: dict[str, Any] = {"label_keys": label_keys} if require_stop_ack else {}
     conv: Any = None
     for _attempt in range(_ARCHIVE_STOP_LOOKUP_ATTEMPTS):
         try:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, **lookup_options
+            )
             break
         except Exception:  # noqa: BLE001
             if _attempt + 1 >= _ARCHIVE_STOP_LOOKUP_ATTEMPTS:
@@ -1364,23 +1659,44 @@ async def _archive_stop(
                     exc_info=True,
                     extra={"session_id": session_id},
                 )
-                return
+                return False
             await asyncio.sleep(_ARCHIVE_STOP_LOOKUP_RETRY_S)
     # Confirmed read: skip when the session is no longer archived (an Undo,
     # possibly on another replica) — it's live again, so leave its runner alone.
     if conv is None or not conv.archived:
-        return
+        return False
+    if (
+        require_stop_ack
+        and conv.host_id is not None
+        and conv.runner_id is None
+        and not has_cleared_runner_receipt(conv)
+    ):
+        return False
     # Past the point of no return: unregister so a late cancel (an Undo racing
     # this teardown) can't interrupt it mid-stop and strand the intentional-
     # stop marker below, which would exclude the session from child recovery.
     _pending_archive_stops.pop(session_id, None)
 
-    await _facade._best_effort_stop(session_id, conversation_store, runner_router)
+    stop_options: dict[str, Any] = {"cleanup": True} if require_stop_ack else {}
+    if require_stop_ack:
+        stop_options["cleanup_host_registry"] = host_registry
+    if require_stop_ack and cleanup_descendant_ids is not None:
+        stop_options["cleanup_descendant_ids"] = cleanup_descendant_ids
+    await _facade._best_effort_stop(session_id, conversation_store, runner_router, **stop_options)
     # Idle native workers retain processes too. Release only this session's
     # resources so children sharing an ancestor's runner leave the ancestor up.
+    runner_teardown_ok = True
+    runner_client = None
+    routing_options: dict[str, Any] = (
+        {"label_keys": ROUTING_LABEL_KEYS} if require_stop_ack else {}
+    )
     try:
         runner_client = await _facade._get_runner_client(
-            session_id, runner_router, conversation=conv, for_control=True
+            session_id,
+            runner_router,
+            conversation=conv,
+            for_control=True,
+            **routing_options,
         )
         if runner_client is not None:
             # Tunnel transports ignore HTTPX timeouts; bound headers and body consumption.
@@ -1391,32 +1707,142 @@ async def _archive_stop(
                 timeout=_ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S,
             )
             response.raise_for_status()
+        elif conv.runner_id is not None:
+            runner_teardown_ok = False
     except Exception:  # noqa: BLE001
+        runner_teardown_ok = False
         _logger.warning(
             "Archive runner-session teardown failed for %s",
             session_id,
             exc_info=True,
             extra={"session_id": session_id},
         )
-    if conv.host_id and conv.runner_id:
+
+    completion_labels: dict[str, str] = {}
+    receipt_host = None
+    if require_stop_ack and conv.runner_id:
+        receipt_host = await asyncio.to_thread(runner_stop_receipt_host, conv, conversation_store)
+    teardown_host_id = conv.host_id
+    if require_stop_ack and conv.runner_id and teardown_host_id is None:
+        from omnigent.runner.routing import routing_host_session
+
+        owner = await asyncio.to_thread(
+            routing_host_session, conv, conversation_store, label_keys=ROUTING_LABEL_KEYS
+        )
+        if owner is not None and owner.runner_id == conv.runner_id:
+            teardown_host_id = owner.host_id
+        if teardown_host_id is None:
+            teardown_host_id = receipt_host
+    if teardown_host_id and conv.runner_id:
         try:
-            # A sub-agent riding an ancestor's runner leaves it up for the owner.
-            if await _owns_host_runner(conv, conversation_store):
-                await _stop_host_runner_intentionally(
-                    session_id,
-                    conv.host_id,
-                    conv.runner_id,
-                    host_registry,
-                    conversation_store,
-                    host_session_recoverer=host_session_recoverer,
+            ownership_options: dict[str, Any] = {"label_keys": ()} if require_stop_ack else {}
+            owns_runner = await _owns_host_runner(conv, conversation_store, **ownership_options)
+            if require_stop_ack and (not owns_runner or not runner_teardown_ok):
+                receipt = receipt_host == teardown_host_id
+                host_conn = (
+                    host_registry.get(teardown_host_id) if host_registry is not None else None
                 )
+                if host_conn is not None and receipt:
+                    status = await _query_host_runner_status(
+                        host_conn, host_registry, conv.runner_id
+                    )
+                    runner_teardown_ok = status == "dead" or (
+                        status == "unknown"
+                        and await query_session_stop_status(
+                            conv, conversation_store, host_registry
+                        )
+                        == "stopped"
+                    )
+                elif receipt:
+                    runner_teardown_ok = True
+                elif not owns_runner:
+                    runner_teardown_ok = (
+                        await query_session_stop_status(conv, conversation_store, host_registry)
+                    ) == "stopped"
+            if owns_runner:
+                stop_attempt = _HostRunnerStopAttempt() if require_stop_ack else None
+                if not (require_stop_ack and runner_teardown_ok and runner_client is None):
+                    runner_teardown_ok = await _stop_host_runner_intentionally(
+                        session_id,
+                        conv.host_id,
+                        conv.runner_id,
+                        host_registry,
+                        conversation_store,
+                        host_session_recoverer=host_session_recoverer,
+                        expect_already_stopped=require_stop_ack,
+                        cleanup_ack=require_stop_ack,
+                        attempt=stop_attempt,
+                    )
+                if require_stop_ack and not runner_teardown_ok and host_registry is not None:
+                    host_conn = host_registry.get(teardown_host_id)
+                    if host_conn is not None:
+                        runner_teardown_ok = (
+                            await query_session_stop_status(
+                                conv,
+                                conversation_store,
+                                host_registry,
+                                require_exit_evidence=bool(stop_attempt and stop_attempt.rejected),
+                            )
+                        ) == "stopped"
+                record_stop = require_stop_ack
+                if (
+                    not record_stop
+                    and runner_teardown_ok
+                    and cleanup_factory is not None
+                    and conv.project_id
+                    and cleanup_factory.may_be_enabled()
+                    and (not cleanup_factory.authenticated or cleanup_caller_id is not None)
+                    and cleanup_factory.enabled_for(cleanup_caller_id)
+                ):
+                    from omnigent.stores.project_store import factory_config_enabled
+
+                    project = await asyncio.to_thread(
+                        cleanup_factory.project, conv.project_id, refresh_gate=False
+                    )
+                    record_stop = (
+                        project is not None
+                        and factory_config_enabled(project.config)
+                        and cleanup_factory.enabled_for(project.user_id)
+                    )
+                if record_stop and runner_teardown_ok and not require_stop_ack:
+                    # Legacy stop acknowledgements do not attest process exit.
+                    try:
+                        record_stop = (
+                            await query_session_stop_status(
+                                conv, conversation_store, host_registry
+                            )
+                        ) == "stopped"
+                    except HostUpgradeRequired:
+                        record_stop = False
+                if record_stop and runner_teardown_ok:
+                    receipt_labels = {
+                        _STOP_RECEIPT_LABEL: _stop_receipt_value(
+                            session_id, conv.host_id, conv.runner_id
+                        )
+                    }
+                    if require_stop_ack:
+                        completion_labels.update(receipt_labels)
+                    else:
+                        await asyncio.to_thread(
+                            conversation_store.set_labels, session_id, receipt_labels
+                        )
+        except (
+            CleanupPending,
+            CleanupCollectionTooLarge,
+            HostUpgradeRequired,
+            RunnerExitEvidenceUnavailable,
+        ):
+            raise
         except Exception:  # noqa: BLE001
+            runner_teardown_ok = False
             _logger.debug(
                 "Archive host-runner teardown failed for %s",
                 session_id,
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    if require_stop_ack and conv.runner_id and teardown_host_id is None:
+        runner_teardown_ok = False
     # Runs after the runner teardown so the agent isn't left in a deleted cwd.
     if delete_worktree and conv.git_branch and conv.workspace and conv.host_id:
         from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
@@ -1441,9 +1867,40 @@ async def _archive_stop(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
+    if require_stop_ack and runner_teardown_ok:
+        latest = await asyncio.to_thread(
+            conversation_store.get_conversation, session_id, label_keys=()
+        )
+        if (
+            latest is None
+            or not latest.archived
+            or latest.runner_id != conv.runner_id
+            or latest.host_id != conv.host_id
+            or latest.project_id != conv.project_id
+        ):
+            return False
     # Last: the worktree cleanup above needs the sandbox's host online.
     if host_store is not None:
         await stop_archived_session_sandbox(conv, host_store, conversation_store, sandbox_config)
+    if require_stop_ack and runner_teardown_ok:
+        budget = current_cleanup_budget()
+        assert budget is not None
+        walk = budget.descendant_snapshots.get(session_id)
+        if walk is None or not walk.complete:
+            return False
+        certificate = _completion_certificate_value(walk.targets)
+        if certificate is None:
+            return False
+        if cleanup_factory is None or (
+            cleanup_factory.may_be_enabled() and cleanup_factory.enabled_for(cleanup_caller_id)
+        ):
+            completion_labels[_COMPLETION_CERTIFICATE_LABEL] = certificate
+        if conv.runner_id is None:
+            completion_labels[_MEMBER_TEARDOWN_LABEL] = _member_teardown_value(conv)
+        # One write also carries the owning runner's receipt, when present.
+        await asyncio.to_thread(conversation_store.set_labels, session_id, completion_labels)
+        budget.progressed = True
+    return runner_teardown_ok
 
 
 async def _await_archived_turn_end(session_id: str, conversation_store: ConversationStore) -> bool:
@@ -1505,7 +1962,11 @@ def _spawn_archive_stop(
     sandbox_config: ManagedSandboxDeployment | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     after_turn: bool = False,
-) -> None:
+    require_stop_ack: bool = False,
+    cleanup_descendant_ids: list[str] | None = None,
+    cleanup_factory: Any = None,
+    cleanup_caller_id: str | None = None,
+) -> asyncio.Task[bool]:
     """
     Defer :func:`_archive_stop` past the undo grace, as a retained task.
 
@@ -1543,18 +2004,25 @@ def _spawn_archive_stop(
     # Replace any pending stop from an earlier archive of this session.
     _cancel_pending_archive_stop(session_id)
 
-    async def _stop_after_grace() -> None:
+    async def _stop_after_grace() -> bool:
         # Resolve through the facade so a test's monkeypatch of the grace
         # constant is honored here.
         from omnigent.server.routes import sessions as _facade
 
         try:
-            await asyncio.sleep(_facade._ARCHIVE_STOP_UNDO_GRACE_S)
+            if not require_stop_ack:
+                await asyncio.sleep(_facade._ARCHIVE_STOP_UNDO_GRACE_S)
             if after_turn and not await _await_archived_turn_end(session_id, conversation_store):
-                return
+                return False
         except asyncio.CancelledError:
-            return
-        await _archive_stop(
+            return False
+        options: dict[str, Any] = {"require_stop_ack": True} if require_stop_ack else {}
+        if require_stop_ack and cleanup_descendant_ids is not None:
+            options["cleanup_descendant_ids"] = cleanup_descendant_ids
+        if cleanup_factory is not None:
+            options["cleanup_factory"] = cleanup_factory
+            options["cleanup_caller_id"] = cleanup_caller_id
+        return await _archive_stop(
             session_id,
             conversation_store,
             runner_router,
@@ -1563,13 +2031,14 @@ def _spawn_archive_stop(
             host_store=host_store,
             sandbox_config=sandbox_config,
             host_session_recoverer=host_session_recoverer,
+            **options,
         )
 
     task = asyncio.create_task(_stop_after_grace())
     _pending_archive_stops[session_id] = task
     _detached_stop_tasks.add(task)
 
-    def _done(t: asyncio.Task[None]) -> None:
+    def _done(t: asyncio.Task[bool]) -> None:
         _detached_stop_tasks.discard(t)
         # Clear the map entry only if it still points at this task — a
         # re-archive may have already replaced it.
@@ -1577,6 +2046,7 @@ def _spawn_archive_stop(
             del _pending_archive_stops[session_id]
 
     task.add_done_callback(_done)
+    return task
 
 
 def _cancel_pending_archive_stop(session_id: str) -> None:
@@ -7163,6 +7633,8 @@ async def _maybe_relaunch_managed_sandbox(
         return False
     if conv.host_id is None:
         return False
+    voided: ClearedRunnerReceiptVoid | None = None
+    admitted: set[str] = set()
     # Opened before the first await: a launch that succeeds leaves the tracker, so
     # only the watch tells "no launch" from "one finished while this request waited".
     with tracker.watch(session_id) as watch:
@@ -7193,6 +7665,14 @@ async def _maybe_relaunch_managed_sandbox(
             # The guard can wait on the provider, so another request may have kicked a
             # wake meanwhile; join it, even once it has finished, rather than start another.
             launch = watch.joinable()
+            if launch is None:
+                voided = await invalidate_cleared_runner_receipt(conversation_store, conv)
+                launch = watch.joinable()
+                if launch is not None:
+                    # Joining launches nothing, so withdraw this request's token; the other
+                    # flight's own token keeps the receipt withdrawn while it may launch.
+                    await restore_unlaunched_receipt(conversation_store, voided, ())
+                    voided = None
     if launch is None:
         # A resumable managed host whose sandbox merely idle-stopped is WOKEN
         # in place (resume: same sandbox + workspace volume) rather than
@@ -7200,40 +7680,53 @@ async def _maybe_relaunch_managed_sandbox(
         # uses (host_resume_supported). Both run in the background through this
         # same tracker, so the message parks on the rendezvous either way; only
         # the provision step differs.
-        if host_resume_supported(host, sandbox_config):
-            _kick_managed_wake(
-                session_id=session_id,
-                conv=conv,
-                sandbox_config=sandbox_config,
-                tracker=tracker,
-                conversation_store=conversation_store,
-                host_store=host_store,
-                app_state=app_state,
-                provider=host.sandbox_provider,
-                keyed_wake=keyed_wake,
-                # A wake no request started skips a running sandbox whose host is live elsewhere,
-                # unless the row may read online only through a tunnel this replica held.
-                skip_if_running=not (
-                    held_local_tunnel
-                    or (isinstance(request, Request) if request_driven is None else request_driven)
-                ),
-            )
-        else:
-            _kick_managed_relaunch(
-                session_id=session_id,
-                conv=conv,
-                host=host,
-                sandbox_config=sandbox_config,
-                tracker=tracker,
-                conversation_store=conversation_store,
-                host_store=host_store,
-                app_state=app_state,
-                keyed_wake=keyed_wake,
-            )
+        # The background launch inherits this attempt's admission record.
+        with launch_admissions() as admitted:
+            if host_resume_supported(host, sandbox_config):
+                _kick_managed_wake(
+                    session_id=session_id,
+                    conv=conv,
+                    sandbox_config=sandbox_config,
+                    tracker=tracker,
+                    conversation_store=conversation_store,
+                    host_store=host_store,
+                    app_state=app_state,
+                    provider=host.sandbox_provider,
+                    voided=voided,
+                    keyed_wake=keyed_wake,
+                    # A wake no request started skips a running sandbox whose host is live
+                    # elsewhere, unless the row may read online only through a tunnel this
+                    # replica held.
+                    skip_if_running=not (
+                        held_local_tunnel
+                        or (
+                            isinstance(request, Request)
+                            if request_driven is None
+                            else request_driven
+                        )
+                    ),
+                )
+            else:
+                _kick_managed_relaunch(
+                    session_id=session_id,
+                    conv=conv,
+                    host=host,
+                    sandbox_config=sandbox_config,
+                    tracker=tracker,
+                    conversation_store=conversation_store,
+                    host_store=host_store,
+                    app_state=app_state,
+                    keyed_wake=keyed_wake,
+                )
         launch = tracker.get(session_id)
     if launch is not None:
-        await _await_settled_managed_launch(
-            launch, conv, conversation_store, timeout_s=launch_wait_s
+        await _await_kicked_managed_launch(
+            launch,
+            conv,
+            conversation_store,
+            launch_wait_s=launch_wait_s,
+            voided=voided,
+            admitted=admitted,
         )
     local_host_registry = getattr(app_state, "host_registry", None)
     if (
@@ -7245,29 +7738,43 @@ async def _maybe_relaunch_managed_sandbox(
     ):
         # This request joined a wake no request started, which left the running sandbox
         # alone, and still has no tunnel to it here: start the wake it would have started.
+        voided = None
         with tracker.watch(session_id) as watch:
             await _raise_if_managed_wake_misses_host_tunnel(
                 conv=conv, host=host, request=request, app_state=app_state
             )
             launch = watch.joinable()
+            if launch is None:
+                voided = await invalidate_cleared_runner_receipt(conversation_store, conv)
+                launch = watch.joinable()
+                if launch is not None:
+                    await restore_unlaunched_receipt(conversation_store, voided, ())
+                    voided = None
         if launch is None:
-            _kick_managed_wake(
-                session_id=session_id,
-                conv=conv,
-                sandbox_config=sandbox_config,
-                tracker=tracker,
-                conversation_store=conversation_store,
-                host_store=host_store,
-                app_state=app_state,
-                provider=host.sandbox_provider,
-                keyed_wake=(
-                    _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
-                ),
-            )
+            with launch_admissions() as admitted:
+                _kick_managed_wake(
+                    session_id=session_id,
+                    conv=conv,
+                    sandbox_config=sandbox_config,
+                    tracker=tracker,
+                    conversation_store=conversation_store,
+                    host_store=host_store,
+                    app_state=app_state,
+                    provider=host.sandbox_provider,
+                    voided=voided,
+                    keyed_wake=(
+                        _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
+                    ),
+                )
             launch = tracker.get(session_id)
         if launch is not None:
-            await _await_settled_managed_launch(
-                launch, conv, conversation_store, timeout_s=launch_wait_s
+            await _await_kicked_managed_launch(
+                launch,
+                conv,
+                conversation_store,
+                launch_wait_s=launch_wait_s,
+                voided=voided,
+                admitted=admitted,
             )
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
@@ -7295,6 +7802,32 @@ async def _maybe_relaunch_managed_sandbox(
             host_id=conv.host_id,
         )
     return True
+
+
+async def _await_kicked_managed_launch(
+    launch: ManagedLaunch,
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    launch_wait_s: float | None,
+    voided: ClearedRunnerReceiptVoid | None,
+    admitted: set[str],
+) -> None:
+    """Wait for a managed launch; restore this request's void unless it passed admission.
+
+    A timed-out launch is still running, so its void stays.
+    """
+    try:
+        await _await_settled_managed_launch(
+            launch, conv, conversation_store, timeout_s=launch_wait_s
+        )
+    except ManagedLaunchWaitTimeoutError:
+        raise
+    except OmnigentError:
+        await restore_unlaunched_receipt(conversation_store, voided, admitted)
+        raise
+    # A wake that left a running host alone settles without launching a runner.
+    await restore_unlaunched_receipt(conversation_store, voided, admitted)
 
 
 def _managed_wake_is_keyed(conv: Conversation, request: Any) -> bool:
@@ -7977,9 +8510,23 @@ async def _recover_side_chat_runner_via_source(
                 if side_chat.runner_id is None:
                     # Absent-only bind: a concurrent recovery wins the
                     # NULL → runner transition instead of being overwritten.
-                    await asyncio.to_thread(
-                        conversation_store.set_runner_id, side_chat.id, source.runner_id
+                    binding_options = await runner_binding_options(
+                        getattr(app_state, "factory", None), side_chat
                     )
+                    voided = await invalidate_cleared_runner_receipt(conversation_store, side_chat)
+                    # Joining the source's runner launches nothing, and a refusal binds nothing.
+                    try:
+                        bound = await asyncio.to_thread(
+                            conversation_store.set_runner_id,
+                            side_chat.id,
+                            source.runner_id,
+                            **binding_options,
+                        )
+                    except Exception:
+                        await restore_unlaunched_receipt(conversation_store, voided, ())
+                        raise
+                    if not bound:
+                        await restore_unlaunched_receipt(conversation_store, voided, ())
                     refreshed = await asyncio.to_thread(
                         conversation_store.get_conversation, side_chat.id
                     )
@@ -8117,9 +8664,8 @@ def _kick_managed_relaunch(
     re-stamped — resolved by the launch task through the same built-in gate the
     initial launch uses, never read from a stored label.
 
-    Stays synchronous so no ``await`` falls between the caller's
-    ``tracker.get`` check and the ``tracker.begin`` claim, and none falls
-    between that claim and the task that settles it.
+    Stays synchronous so the caller can check and claim the tracker without yielding.
+    The caller voids any cleared-runner receipt before this claim.
 
     :param session_id: Session/conversation identifier.
     :param conv: The session row (supplies the repo label and bound agent).
@@ -8189,6 +8735,7 @@ def _kick_managed_wake(
     provider: str | None = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    voided: ClearedRunnerReceiptVoid | None = None,
 ) -> None:
     """
     Spawn the background wake for a dormant resumable host.
@@ -8209,6 +8756,7 @@ def _kick_managed_wake(
         provider=provider,
         keyed_wake=keyed_wake,
         skip_if_running=skip_if_running,
+        voided=voided,
     )
 
 
@@ -8224,6 +8772,7 @@ def _kick_managed_wake_impl(
     provider: str | None = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    voided: ClearedRunnerReceiptVoid | None = None,
 ) -> None:
     """
     Register and spawn the background WAKE for a dormant resumable host.
@@ -8248,6 +8797,7 @@ def _kick_managed_wake_impl(
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     :param skip_if_running: Whether the resume leaves a running sandbox alone while its
         host is live elsewhere (see :func:`resume_managed_host`), as for a wake no request started.
+    :param voided: The kicking request's receipt void, handed to the wake's runner launch.
     """
     _logger.info(
         "Managed host %s (session %s) is dormant but resumable; waking in background",
@@ -8267,6 +8817,7 @@ def _kick_managed_wake_impl(
             session_id,
             extra={"session_id": session_id},
         )
+    factory = getattr(app_state, "factory", None)
     wake_task = asyncio.create_task(
         _run_managed_wake(
             session_id=session_id,
@@ -8282,6 +8833,13 @@ def _kick_managed_wake_impl(
             sandbox_profiles=getattr(app_state, "sandbox_profiles", None),
             keyed_wake=keyed_wake,
             skip_if_running=skip_if_running,
+            # Factory's stale-launch check needs the filing the wake started from.
+            original_project_id=(
+                conv.project_id
+                if conv.project_id is not None and factory is not None and factory.may_be_enabled()
+                else None
+            ),
+            voided=voided,
         )
     )
     _managed_launch_tasks.add(wake_task)
@@ -8303,6 +8861,8 @@ async def _run_managed_wake(
     sandbox_profiles: Any = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    original_project_id: str | None = None,
+    voided: ClearedRunnerReceiptVoid | None = None,
 ) -> None:
     """
     Wake a dormant resumable managed host in the background, settling the
@@ -8340,6 +8900,10 @@ async def _run_managed_wake(
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     :param skip_if_running: Whether the resume leaves a running sandbox alone while its
         host is live elsewhere (see :func:`resume_managed_host`).
+    :param original_project_id: The project the session was filed in when the wake was
+        kicked, kept through the launch's re-read; ``None`` while Factory is off.
+    :param voided: The kicking request's receipt void; a launch bind refused before any
+        frame restores it, since nothing launched.
     """
     from omnigent.onboarding.sandboxes.base import SandboxGoneError
     from omnigent.server.managed_hosts import (
@@ -8511,6 +9075,8 @@ async def _run_managed_wake(
                 conversation_store,
                 host_registry,
                 host_conn,
+                **({"original_project_id": original_project_id} if original_project_id else {}),
+                **({"request_void": voided} if voided is not None else {}),
             )
             if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
                 reason = launch_attempt.error or "harness not configured on the sandbox host"
@@ -15477,6 +16043,7 @@ async def _create_session_from_existing_agent(
         )
         # Continuations retain live filing, without applying new-project launch defaults.
         body.model_fields_set.discard("project_id")
+
     factory = getattr(request.app.state, "factory", None)
     if role_session is None:
         project_resolution = await resolve_project_session_create(
@@ -16700,6 +17267,7 @@ async def _create_session_from_existing_agent(
                     git_branch=git_branch,
                     terminal_launch_args=validated_launch_args,
                     project_id=project_id,
+                    **project_fence_options(factory, user_id),
                     labels=initial_labels or None,
                     model_override=model_override,
                     reasoning_effort=reasoning_effort,
@@ -16732,6 +17300,7 @@ async def _create_session_from_existing_agent(
                     body.sibling_source_id,
                     conv.id,
                     user_id=user_id,
+                    **project_fence_options(factory, user_id),
                 )
                 conv = (
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
@@ -17232,6 +17801,7 @@ def _create_session_from_bundle(
             }
         )
 
+    factory = getattr(request.app.state, "factory", None) if request is not None else None
     if agent_store is not None and metadata.parent_session_id is None:
         agent = uploaded_agent_for(
             agent_store,
@@ -17249,6 +17819,7 @@ def _create_session_from_bundle(
                 inference_snapshot=inference_snapshot,
                 inference_model=inference_model,
                 git_branch=git_branch,
+                **project_fence_options(factory, created_by),
             )
 
     agent_id = generate_agent_id()
@@ -17274,6 +17845,7 @@ def _create_session_from_bundle(
         inference_model=inference_model,
         git_branch=git_branch,
         created_by=created_by,
+        **project_fence_options(factory, created_by),
     )
 
 

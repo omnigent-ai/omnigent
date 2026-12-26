@@ -116,7 +116,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
-from omnigent.server.host_registry import host_owner_scope
+from omnigent.server.host_registry import host_owner_scope, launch_admissions
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEYS,
     is_repo_workspace,
@@ -127,6 +127,11 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
+from omnigent.server.project_session_cleanup import (
+    invalidate_cleared_runner_receipt,
+    project_fence_options,
+    restore_unlaunched_receipt,
+)
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -1359,7 +1364,14 @@ async def _run_fire_for_task(
     await recorder.check()
     try:
         start_fire_stage("sandbox_create" if managed else "runner_start", session_id=conv.id)
-        await dispatch(conv, effective)
+        with launch_admissions() as admitted:
+            voided = await invalidate_cleared_runner_receipt(deps.conversation_store, conv)
+            try:
+                await dispatch(conv, effective)
+            except Exception:
+                # No launch passed admission, so the kept session's receipt still holds.
+                await restore_unlaunched_receipt(deps.conversation_store, voided, admitted)
+                raise
     except Exception as exc:
         # The session + grant are already persisted and owner-visible, so a
         # launch/dispatch failure still records a run — just a failed one.
@@ -3117,6 +3129,7 @@ async def _create_session_resources(
                 terminal_launch_args=launch_args,
                 labels=labels,
                 project_id=project.id if project else None,
+                **project_fence_options(factory, task.user_id),
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
@@ -3260,6 +3273,7 @@ async def _copy_source_session_for_run(
             agent_id=task.agent_id,
             created_by=task.user_id or RESERVED_USER_LOCAL,
             project_id=project_id,
+            **project_fence_options(getattr(deps.app_state, "factory", None), task.user_id),
             carry_history_into_native=carry,
             labels=labels,
             dropped_label_keys=dropped,

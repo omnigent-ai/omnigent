@@ -1,6 +1,7 @@
 """Conversation store — manages conversations and their items."""
 
 import hashlib
+import json
 import logging
 import math
 import time
@@ -12,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypedDict
 from omnigent.chrome_browser_desktop_binding import (
     CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
 )
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.entities import (
     Agent,
     Conversation,
@@ -27,6 +29,64 @@ from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_RESPONSE_LABEL_KEY,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
+
+# Ten cleanup batches; the extra row is a truncation sentinel, never an exact total.
+PROJECT_MEMBER_COUNT_CAP = 2560
+PROJECT_CLEANUP_CLEARED_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.cleared.v1"
+
+
+def cleared_runner_receipt_value(
+    session_id: str, host_id: str | None, workspace: str | None, git_branch: str | None
+) -> str:
+    binding = [session_id, host_id, workspace, git_branch]
+    return hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest()
+
+
+_VOIDED_RECEIPT_PREFIX = "voided:"
+
+
+def voided_cleared_runner_receipt(tokens: Sequence[str], live: str) -> str:
+    """The receipt value while attempts *tokens* may launch; *live* returns once none can."""
+    return f"{_VOIDED_RECEIPT_PREFIX}{','.join(tokens)}:{live}"
+
+
+def voided_receipt_claims(value: str | None) -> tuple[list[str], str]:
+    """The attempts a receipt value is voided for, and the live receipt it carries."""
+    if not value or not value.startswith(_VOIDED_RECEIPT_PREFIX):
+        return [], value or ""
+    tokens, _, live = value.removeprefix(_VOIDED_RECEIPT_PREFIX).partition(":")
+    return tokens.split(","), live
+
+
+def is_live_cleared_runner_receipt(value: str | None) -> bool:
+    """Whether a stored receipt label still claims its binding: not absent, empty or voided."""
+    return bool(value) and not value.startswith(_VOIDED_RECEIPT_PREFIX)
+
+
+@dataclass(frozen=True)
+class ClearedRunnerReceiptVoid:
+    """One launch attempt's void; only that attempt may withdraw its token.
+
+    :param conversation: The session as read before the void; a restore requires its binding.
+    :param token: Unique to the attempt, one of the tokens the voided value lists.
+    :param stored: The voided label value the attempt wrote.
+    """
+
+    conversation: Conversation
+    token: str
+    stored: str
+
+
+def has_cleared_runner_receipt(conversation: Conversation) -> bool:
+    return (
+        conversation.runner_id is None
+        and conversation.host_id is not None
+        and conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+        == cleared_runner_receipt_value(
+            conversation.id, conversation.host_id, conversation.workspace, conversation.git_branch
+        )
+    )
+
 
 _logger = logging.getLogger(__name__)
 
@@ -151,6 +211,7 @@ if TYPE_CHECKING:
 # chat session. Canonical home is the store layer; the server route and
 # the SQLAlchemy store both import it.
 FORK_SOURCE_LABEL_KEY = "omnigent.fork.source_id"
+PROJECT_CLEANUP_MEMBER_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.member.v1"
 
 # One-shot fork directive: the SOURCE session's runtime-native session id
 # (e.g. the source claude-native Claude Code session uuid), stamped on the
@@ -541,6 +602,7 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
+    PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     # The launch choice belongs to the source session, not its fork.
     "omnigent.claude_native.launch_permission_mode",
     # Pending inputs do not move to forks, so their outstanding caps cannot move either,
@@ -881,6 +943,17 @@ class ProjectTextRefreshPage:
     next_after: str | None
 
 
+ProjectFence = bool | Callable[[str | None], bool]
+
+
+class ProjectFenceOptions(TypedDict, total=False):
+    fence_project: ProjectFence
+
+
+class RunnerBindingOptions(TypedDict, total=False):
+    launch_binding: Conversation
+
+
 class ConversationStore(ABC):
     """
     Abstract base for conversation persistence.
@@ -1083,6 +1156,8 @@ class ConversationStore(ABC):
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
         self.saved_message_delivery_enabled: Callable[[], bool] | None = None
+        self.cleared_runner_receipts_enabled: Callable[[Conversation], bool] | None = None
+        self.runner_binding_project: Callable[[Conversation], str | None] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -1142,6 +1217,8 @@ class ConversationStore(ABC):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -1408,11 +1485,13 @@ class ConversationStore(ABC):
         *,
         after: tuple[int, str] | None = None,
         limit: int = 128,
+        keyset: bool = False,
     ) -> list[tuple[str, int]]:
         """Return one parent's children as (ID, creation time) in descending key order.
 
         Pass the last row's (creation time, ID) as *after* to continue via
         the workspace/parent/creation-time/ID index.
+        Cleanup continuations opt into dialect-aware keyset predicates with *keyset*.
         """
         ...
 
@@ -1488,6 +1567,10 @@ class ConversationStore(ABC):
         are bounded by the budget whatever the matches. Each read runs on the database that
         holds its table.
         """
+        raise NotImplementedError
+
+    def count_project_members(self, project_id: str) -> int:
+        """Count metadata up to PROJECT_MEMBER_COUNT_CAP + 1 (the overflow sentinel)."""
         raise NotImplementedError
 
     def list_project_conversation_ids_page(
@@ -2360,7 +2443,13 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        fence_project: ProjectFence = False,
     ) -> None:
         """Join the source's family, detaching its oldest archived workers if full."""
         raise NotImplementedError
@@ -2375,16 +2464,51 @@ class ConversationStore(ABC):
         del source_id
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        fence_project: ProjectFence = False,
     ) -> None:
         """Move one independent session into a nest, or detach it with ``None``."""
         raise NotImplementedError
 
-    def get_session_family(self, session_id: str) -> list[Conversation]:
-        """Return family members in stable creation order, including archived members."""
+    def get_project_cleanup_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
+        """Return surviving family members when project cleanup's source history is missing."""
+        if label_keys is None:
+            return self.get_session_family(session_id)
+        return self.get_session_family(session_id, label_keys=label_keys)
+
+    def get_session_family_placements(self, session_id: str) -> dict[str, str | None]:
+        """Return metadata project placements for a family, including missing history rows."""
+        return {member.id: member.project_id for member in self.get_session_family(session_id)}
+
+    def archive_conversation_if_project(
+        self,
+        conversation_id: str,
+        *,
+        expected_project_id: str,
+        return_transition: bool = False,
+    ) -> bool | None:
+        """Archive while the session still belongs to the expected project.
+
+        By default return success. With ``return_transition``, return whether the
+        locked row changed, or ``None`` when the session or project did not match.
+        """
         raise NotImplementedError
 
-    def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
+    def get_session_family(
+        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> list[Conversation]:
+        """Return members in stable order, with exact label keys or all when omitted."""
+        raise NotImplementedError
+
+    def get_session_families(
+        self, family_ids: list[str], *, label_keys: tuple[str, ...] | None = None
+    ) -> dict[str, list[Conversation]]:
         """Batch-load bounded families in stable creation order, including archived members."""
         raise NotImplementedError
 
@@ -2397,6 +2521,13 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        expected_project_id: str | None = None,
+        require_archived: bool = False,
+        expected_runner_bindings: Mapping[str, tuple[str | None, str | None]] | None = None,
+        expected_cleared_receipts: Mapping[str, str] | None = None,
+        expected_member_ids: frozenset[str] | None = None,
+        fence_project: ProjectFence = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -2406,8 +2537,13 @@ class ConversationStore(ABC):
 
         :param conversation_id: The conversation to update, e.g. ``"conv_abc"``.
         :param project_id: The project id to file under, or ``None`` to unfile.
+        :param expected_project_id: Required source project for every updated member.
+        :param require_archived: Detach only if every member remains archived through commit.
+        :param expected_runner_bindings: Runner and host generations whose stops were verified.
+        :param expected_cleared_receipts: Empty-binding receipts rechecked under the locks.
+        :param expected_member_ids: Require the authorized family membership under its lock.
         :returns: ``True`` if a metadata row was updated; ``False`` if the
-            conversation has no metadata row.
+            conversation has no matching metadata row. A changed family raises a conflict.
         """
 
     @abstractmethod
@@ -2616,8 +2752,46 @@ class ConversationStore(ABC):
         """
         ...
 
+    def record_cleared_runner_receipt(
+        self, conversation: Conversation, *, explicit_clear: bool = False
+    ) -> Conversation:
+        """Record an empty binding only when this server's project gate opts in."""
+        del explicit_clear
+        return conversation
+
+    def invalidate_cleared_runner_receipt(
+        self, conversation: Conversation
+    ) -> ClearedRunnerReceiptVoid | None:
+        """Void an already-loaded receipt with a fresh token before claiming launch work."""
+        enabled = self.cleared_runner_receipts_enabled
+        if (
+            conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+            and enabled
+            and enabled(conversation)
+        ):
+            raise NotImplementedError
+        return None
+
+    def restore_cleared_runner_receipt(
+        self, voided: ClearedRunnerReceiptVoid, *, bind_refused: bool = False
+    ) -> bool:
+        """Withdraw a refused attempt's token; ``True`` once the receipt is live again.
+
+        :param bind_refused: The attempt's bind was refused before any launch frame, so
+            the restore also applies once cleanup archived or unfiled the session.
+        """
+        del voided, bind_refused
+        return False
+
     @abstractmethod
-    def set_runner_id(self, conversation_id: str, runner_id: str) -> bool:
+    def set_runner_id(
+        self,
+        conversation_id: str,
+        runner_id: str,
+        *,
+        expected_project_id: str | None = None,
+        launch_binding: Conversation | None = None,
+    ) -> bool:
         """
         Atomically pin ``conversations.runner_id`` only if currently NULL.
 
@@ -2631,6 +2805,7 @@ class ConversationStore(ABC):
             ``"conv_abc123"``.
         :param runner_id: Runner id to bind to, e.g.
             ``"runner_abc123"``.
+        :param expected_project_id: Require this placement and an unarchived history row.
         :returns: ``True`` if this call won the bind (NULL → runner_id);
             ``False`` if already bound or the row doesn't exist.
         """
@@ -2952,6 +3127,7 @@ class ConversationStore(ABC):
         expected_runner_id: str | None,
         keep_hostless: bool = False,
         profile_snapshot: dict[str, Any] | None = None,
+        launch_binding: Conversation | None = None,
     ) -> None:
         """Rotate a runner after accepting its profile, preserving its last host link."""
         raise NotImplementedError
@@ -2976,6 +3152,8 @@ class ConversationStore(ABC):
         expected_binding: ProfileHostBinding | None = None,
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
+        expected_project_id: str | None = None,
+        launch_binding: Conversation | None = None,
     ) -> ProfileHostBinding:
         """
         Bind host/profile; stale replacement requires the expected binding on the same host.
@@ -3287,6 +3465,7 @@ class ConversationStore(ABC):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        fence_project: ProjectFence = False,
     ) -> CreatedSession:
         """
         Atomically create a session and its session-scoped agent.
@@ -3376,6 +3555,7 @@ class ConversationStore(ABC):
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
         max_copied_items: int | None = None,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.

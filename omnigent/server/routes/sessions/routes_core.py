@@ -58,6 +58,7 @@ from omnigent.entities import (
     Agent,
     CommentsFingerprint,
     Conversation,
+    Project,
     ScheduledTask,
     StoredFile,
     synthesize_conversation_title,
@@ -98,7 +99,12 @@ from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
-from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runtime import (
     pending_elicitations,
@@ -129,6 +135,7 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
     AuthProvider,
+    effective_admin,
     level_satisfies,
 )
 from omnigent.server.background_session_titles import (
@@ -158,6 +165,21 @@ from omnigent.server.proactive_agent import (
 from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
+)
+from omnigent.server.project_cleanup_walks import (
+    CleanupCollectionTooLarge,
+    CleanupPending,
+    current_cleanup_budget,
+    discard_cleanup_walks,
+)
+from omnigent.server.project_session_cleanup import (
+    _completion_certificate_value,
+    factory_project_resolver,
+    project_cleanup_available,
+    project_fence_options,
+    project_requires_session_cleanup,
+    restore_unlaunched_receipt,
+    runner_binding_options,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
@@ -304,6 +326,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _NativeTerminalCheck,
     _persist_external_conversation_item,
     _persist_model_change_note,
+    _prepare_cleanup_descendant_stop,
     _publish_runner_recovered_status,
     _read_session_snapshot_inputs,
     _run_managed_launch,
@@ -814,6 +837,8 @@ async def _require_archive_teardown_replica(
     session_id: str,
     conversation_store: ConversationStore,
     conversation: Conversation | None = None,
+    *,
+    wait_for_stop: bool = False,
 ) -> None:
     """
     Reject an archive this replica cannot tear down, before the flag commits.
@@ -838,11 +863,16 @@ async def _require_archive_teardown_replica(
     host_store = getattr(request.app.state, "host_store", None)
     if host_registry is None or host_store is None:
         return
-    conv = conversation or await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    lookup_options: dict[str, Any] = {"label_keys": ROUTING_LABEL_KEYS} if wait_for_stop else {}
+    conv = conversation or await asyncio.to_thread(
+        conversation_store.get_conversation, session_id, **lookup_options
+    )
     if conv is None or conv.runner_id is None:
         return
     # A sub-agent or side chat on its ancestor's runner inherits that ancestor's host.
-    owner = await asyncio.to_thread(routing_host_session, conv, conversation_store)
+    owner = await asyncio.to_thread(
+        routing_host_session, conv, conversation_store, **lookup_options
+    )
     if owner is None or owner.host_id is None or owner.runner_id != conv.runner_id:
         return
     host_id = owner.host_id
@@ -860,6 +890,8 @@ async def _require_archive_spares_source_runner(
     request: Request,
     session_id: str,
     conversation_store: ConversationStore,
+    *,
+    wait_for_stop: bool = False,
 ) -> None:
     """
     Refuse an agent-tool archive whose teardown would stop the caller's runner.
@@ -879,12 +911,17 @@ async def _require_archive_spares_source_runner(
     source_id = normalize_uuid(raw_source)
     if not source_id or source_id == normalize_uuid(session_id):
         return
-    target = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-    source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+    lookup_options: dict[str, Any] = {"label_keys": ()} if wait_for_stop else {}
+    target = await asyncio.to_thread(
+        conversation_store.get_conversation, session_id, **lookup_options
+    )
+    source = await asyncio.to_thread(
+        conversation_store.get_conversation, source_id, **lookup_options
+    )
     if target is None or source is None or not source.runner_id:
         return
     if source.runner_id == target.runner_id and await _owns_host_runner(
-        target, conversation_store
+        target, conversation_store, **lookup_options
     ):
         raise OmnigentError(
             "An agent cannot archive a session that owns the runner it runs on",
@@ -2034,7 +2071,10 @@ def register_core_routes(
                 sandbox_profiles=getattr(request.app.state, "sandbox_profiles", None),
             )
         conn = target.conn
-        await host_registry.admit_launch(conn, session_id)
+        binding_options = await runner_binding_options(
+            getattr(request.app.state, "factory", None), target.conv
+        )
+        voided = await host_registry.admit_launch(conn, session_id)
         binding_token = secrets.token_urlsafe(32)
         runner_id = token_bound_runner_id(binding_token)
         # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU.
@@ -2042,8 +2082,11 @@ def register_core_routes(
             conversation_store.set_runner_id,
             session_id,
             runner_id,
+            **binding_options,
         )
         if not bound:
+            # Refused before any launch frame, so this attempt's void launched nothing.
+            await restore_unlaunched_receipt(conversation_store, voided, (), bind_refused=True)
             raise OmnigentError(
                 f"Session {session_id!r} already has a runner bound",
                 code=ErrorCode.CONFLICT,
@@ -2091,6 +2134,7 @@ def register_core_routes(
                 # spawning. None (agent not resolvable) skips the
                 # host-side check.
                 harness=harness,
+                stop_evidence=host_registry.runner_stop_evidence_enabled(),
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 inference_config=(
                     target.conv.inference_snapshot["runtime_config"]
@@ -3427,6 +3471,9 @@ def register_core_routes(
                         parsed_metadata.sibling_source_id,
                         result.session_id,
                         user_id=user_id,
+                        **project_fence_options(
+                            getattr(request.app.state, "factory", None), user_id
+                        ),
                     )
                 await record_profile(
                     request, result.session_id, sandbox_profile, conversation_store
@@ -3541,10 +3588,10 @@ def register_core_routes(
     # would otherwise be captured by the ``{session_id}`` path param and 404
     # as a missing conversation.
 
-    @router.get("/sessions/projects")
+    @router.get("/sessions/projects", response_model=list[SessionProjectSummary])
     async def list_session_projects(
         request: Request,
-    ) -> list[SessionProjectSummary]:
+    ) -> JSONResponse:
         """
         Return the caller's project summaries in their preferred display order.
 
@@ -3570,6 +3617,9 @@ def register_core_routes(
                         [project_id for _, project_id in source.sessions if project_id],
                         user_id=user_id,
                     )
+                uses_factory = factory_project_resolver(
+                    getattr(request.app.state, "factory", None), include_cleanup=True
+                )
                 for proj in projects:
                     icon = proj.config.get("icon")
                     summaries.append(
@@ -3579,6 +3629,7 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=factory_config_enabled(proj.config),
+                            project_sessions_cleanup=uses_factory(proj),
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
@@ -3591,7 +3642,17 @@ def register_core_routes(
                 project_name=lambda p: p.name,
             )
 
-        return await asyncio.to_thread(_list_projects)
+        summaries = await asyncio.to_thread(_list_projects)
+        return JSONResponse(
+            content=[
+                summary.model_dump(
+                    exclude=set()
+                    if summary.project_sessions_cleanup
+                    else {"project_sessions_cleanup"}
+                )
+                for summary in summaries
+            ]
+        )
 
     # ── PUT /sessions/{session_id}/read-state ─────────────────────
     #
@@ -5238,7 +5299,7 @@ def register_core_routes(
         session_id: str,
         body: UpdateSessionRequest,
         include_usage: bool = Query(default=True),
-    ) -> SessionResponse:
+    ) -> SessionResponse | JSONResponse:
         """
         Update a session's mutable fields. When ``runner_id`` is
         provided, this is the mutable affinity primitive for the Alpha
@@ -5293,9 +5354,32 @@ def register_core_routes(
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
         withdraw_startup: bool = False,
+        cleanup_project_id: str | None = None,
+        cleanup_pin_key: str | None = None,
+        wait_for_stop: bool = False,
+        cleanup_caller_id: str | None = None,
     ) -> bool:
         """Persist archive state and schedule teardown only after a successful write."""
+        cleanup_descendant_ids = (
+            await _prepare_cleanup_descendant_stop(
+                normalize_uuid(session_id) or session_id, conversation_store
+            )
+            if archived and wait_for_stop
+            else None
+        )
+        cleanup_runner_ids: set[str] = set()
+        if cleanup_descendant_ids is not None:
+            budget = current_cleanup_budget()
+            assert budget is not None
+            budget.reserve_remaining_teardown(len(cleanup_descendant_ids))
+            budget.reserve_consumer(len(cleanup_descendant_ids) + 1)
+            cleanup_walk = budget.descendant_snapshots[normalize_uuid(session_id) or session_id]
+            cleanup_runner_ids = set(cleanup_walk.runner_ids)
+        cleanup_overflow = False
+        updated: Conversation | None = None
         if expected_runner is not None:
+            if cleanup_project_id is not None and expected_runner.project_id != cleanup_project_id:
+                return False
             archive_options: dict[str, Any] = (
                 {"expected_identity": expected_identity, "stopped_by": stopped_by}
                 if expected_identity is not None
@@ -5312,9 +5396,45 @@ def register_core_routes(
             if updated is None:
                 return False
         else:
-            updated = await asyncio.to_thread(
-                conversation_store.update_conversation, session_id, archived=archived
-            )
+            if cleanup_project_id is not None:
+                transitioned = await asyncio.to_thread(
+                    conversation_store.archive_conversation_if_project,
+                    session_id,
+                    expected_project_id=cleanup_project_id,
+                    return_transition=True,
+                )
+                if transitioned is None:
+                    return False
+                await asyncio.to_thread(
+                    conversation_store.delete_label,
+                    session_id,
+                    cleanup_pin_key or pinned_label_key(cleanup_caller_id),
+                )
+                if transitioned:
+                    session_triggers.notify("session.archived", session_id, bounded_labels=True)
+            else:
+                updated = await asyncio.to_thread(
+                    conversation_store.update_conversation, session_id, archived=archived
+                )
+        if cleanup_descendant_ids is not None:
+            lifecycle_id = normalize_uuid(session_id) or session_id
+            for runner_id in cleanup_runner_ids:
+                discard_cleanup_walks(lifecycle_id, runner_id)
+            discard_cleanup_walks(lifecycle_id)
+            try:
+                current_descendant_ids = await _prepare_cleanup_descendant_stop(
+                    lifecycle_id, conversation_store
+                )
+            except CleanupCollectionTooLarge:
+                # The archive committed; stop its validated targets before retrying.
+                cleanup_overflow = True
+            else:
+                budget = current_cleanup_budget()
+                assert budget is not None
+                budget.reserve_consumer(
+                    len(set(current_descendant_ids) - set(cleanup_descendant_ids))
+                )
+                cleanup_descendant_ids = current_descendant_ids
         # Archiving hides the session from the default view (and its unread
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
@@ -5329,19 +5449,118 @@ def register_core_routes(
             # waits for that turn to end. The canonical id keys the pending stop and
             # the store and status reads, whatever spelling the path used.
             lifecycle_id = normalize_uuid(session_id) or session_id
-            _spawn_archive_stop(
-                lifecycle_id,
-                conversation_store,
-                runner_router,
-                getattr(request.app.state, "host_registry", None),
-                delete_worktree=delete_worktree,
-                host_store=getattr(request.app.state, "host_store", None),
-                sandbox_config=getattr(request.app.state, "sandbox_config", None),
-                host_session_recoverer=getattr(request.app.state, "host_session_recoverer", None),
-                after_turn=normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+            options: dict[str, Any] = {
+                "delete_worktree": delete_worktree,
+                "host_store": getattr(request.app.state, "host_store", None),
+                "sandbox_config": getattr(request.app.state, "sandbox_config", None),
+                "host_session_recoverer": getattr(
+                    request.app.state, "host_session_recoverer", None
+                ),
+                "after_turn": normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
                 == lifecycle_id,
-            )
+                "cleanup_factory": getattr(request.app.state, "factory", None),
+                "cleanup_caller_id": cleanup_caller_id,
+            }
+            if wait_for_stop:
+                assert cleanup_descendant_ids is not None
+                from omnigent.db.db_models import current_workspace_id
+
+                tasks = getattr(request.app.state, "project_cleanup_stop_tasks", None)
+                if tasks is None:
+                    tasks = {}
+                    request.app.state.project_cleanup_stop_tasks = tasks
+                key = (current_workspace_id(), lifecycle_id)
+                budget = current_cleanup_budget()
+                assert budget is not None
+                walk = budget.descendant_snapshots[lifecycle_id]
+                # Missing rows retain their identity in the task snapshot.
+                snapshot = tuple(
+                    (target_id, _completion_certificate_value({target_id: target}))
+                    for target_id, target in sorted({**walk.ancestry, **walk.targets}.items())
+                )
+                deadline = asyncio.get_running_loop().time() + 30.0
+                while True:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        stopped = False
+                        break
+                    entry = tasks.get(key)
+                    if entry is None:
+                        task = _spawn_archive_stop(
+                            lifecycle_id,
+                            conversation_store,
+                            runner_router,
+                            getattr(request.app.state, "host_registry", None),
+                            require_stop_ack=True,
+                            cleanup_descendant_ids=cleanup_descendant_ids,
+                            **options,
+                        )
+                        entry = (snapshot, task)
+                        tasks[key] = entry
+
+                        def forget(done: asyncio.Task[bool], expected=entry) -> None:
+                            if tasks.get(key) is expected:
+                                tasks.pop(key, None)
+
+                        task.add_done_callback(forget)
+                    retained_snapshot, task = entry
+                    try:
+                        stopped = await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+                    except TimeoutError:
+                        stopped = False
+                        break
+                    except asyncio.CancelledError:
+                        caller = asyncio.current_task()
+                        if caller is not None and caller.cancelling():
+                            raise
+                        stopped = False
+                        break
+                    except CleanupCollectionTooLarge:
+                        if not cleanup_overflow:
+                            raise
+                        stopped = False
+                        break
+                    if stopped:
+                        # A child can appear while this request's own stop task runs.
+                        discard_cleanup_walks(lifecycle_id)
+                        try:
+                            cleanup_descendant_ids = await asyncio.wait_for(
+                                _prepare_cleanup_descendant_stop(lifecycle_id, conversation_store),
+                                timeout=max(0, deadline - asyncio.get_running_loop().time()),
+                            )
+                        except TimeoutError:
+                            stopped = False
+                            break
+                        walk = budget.descendant_snapshots[lifecycle_id]
+                        snapshot = tuple(
+                            (target_id, _completion_certificate_value({target_id: target}))
+                            for target_id, target in sorted(
+                                {**walk.ancestry, **walk.targets}.items()
+                            )
+                        )
+                    if retained_snapshot == snapshot:
+                        break
+                    # Completion proves only the retained task's original bindings.
+                    budget.reserve_consumer(len(cleanup_descendant_ids) + 1)
+                    if tasks.get(key) is entry:
+                        tasks.pop(key, None)
+                if cleanup_overflow:
+                    raise CleanupPending
+                if not stopped:
+                    return False
+            else:
+                _spawn_archive_stop(
+                    lifecycle_id,
+                    conversation_store,
+                    runner_router,
+                    getattr(request.app.state, "host_registry", None),
+                    **options,
+                )
         elif archived is False:
+            discard_cleanup_walks(
+                normalize_uuid(session_id) or session_id,
+                updated.runner_id if updated is not None else None,
+            )
             # Cancel local teardown immediately; the deferred flag check handles
             # Undo arriving on another replica.
             _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
@@ -5350,19 +5569,63 @@ def register_core_routes(
 
     async def archive_session_for_person(
         request: Request,
-        user_id: str,
+        user_id: str | None,
         session_id: str,
         *,
+        cleanup_project: Project | None = None,
         expected_runner: Conversation | None = None,
         expected_identity: tuple[str, str] | None = None,
         stopped_by: str | None = None,
         withdraw_startup: bool = False,
+        wait_for_stop: bool = False,
     ) -> bool:
-        """Archive a session for a verified owner through the normal lifecycle path."""
-        await _require_access(
-            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+        """Archive under session ownership or verified Factory project ownership."""
+        member: Conversation | None = None
+        if cleanup_project is None:
+            await _require_access(
+                user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+            )
+        else:
+            current_project = (
+                await asyncio.to_thread(project_store.get, cleanup_project.id, user_id=user_id)
+                if project_store is not None
+                else None
+            )
+            if current_project is None or not project_cleanup_available(
+                current_project, getattr(request.app.state, "factory", None)
+            ):
+                raise OmnigentError(
+                    "Factory is off; archive and unfile sessions individually.",
+                    code=ErrorCode.CONFLICT,
+                    fields={"cleanup_code": "factory_off"},
+                )
+            member = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
+            )
+            if (
+                cleanup_project.user_id != user_id
+                or member is None
+                or member.project_id != cleanup_project.id
+            ):
+                raise OmnigentError("Project member changed", code=ErrorCode.CONFLICT)
+            if request.headers.get(ORCHESTRATION_SOURCE_HEADER):
+                await asyncio.to_thread(
+                    require_archive_outside_source_lineage,
+                    request,
+                    session_id,
+                    conversation_store,
+                    wait_for_stop=wait_for_stop,
+                )
+                await _require_archive_spares_source_runner(
+                    request, session_id, conversation_store, wait_for_stop=wait_for_stop
+                )
+        await _require_archive_teardown_replica(
+            request,
+            session_id,
+            conversation_store,
+            member if cleanup_project is not None else None,
+            wait_for_stop=wait_for_stop,
         )
-        await _require_archive_teardown_replica(request, session_id, conversation_store)
         if not await _set_session_archived(
             request,
             session_id,
@@ -5371,12 +5634,17 @@ def register_core_routes(
             expected_identity=expected_identity,
             stopped_by=stopped_by,
             withdraw_startup=withdraw_startup,
+            cleanup_project_id=cleanup_project.id if cleanup_project is not None else None,
+            wait_for_stop=wait_for_stop,
+            cleanup_caller_id=user_id if permission_store is not None else None,
+            cleanup_pin_key=pinned_label_key(user_id) if cleanup_project is not None else None,
         ):
             return False
-        await asyncio.to_thread(
-            conversation_store.delete_label, session_id, pinned_label_key(user_id)
-        )
-        session_triggers.notify("session.archived", session_id)
+        if cleanup_project is None:
+            await asyncio.to_thread(
+                conversation_store.delete_label, session_id, pinned_label_key(user_id)
+            )
+            session_triggers.notify("session.archived", session_id)
         return True
 
     if register_session_archive is not None:
@@ -5392,7 +5660,7 @@ def register_core_routes(
         suppress_recovery_turn: bool = False,
         acting_user_id: str | None = None,
         activity: ActivityLog | None = None,
-    ) -> SessionResponse:
+    ) -> SessionResponse | JSONResponse:
         """Apply the PATCH that :func:`update_session` documents."""
         began = live_change.position() if live_change is not None else 0
         user_id = acting_user_id or _get_user_id(request, auth_provider)
@@ -5457,14 +5725,94 @@ def register_core_routes(
             required_level = LEVEL_EDIT
         # The access check's read of the session serves every check below: nothing is
         # written before them. The check still reads the caller's grants live.
-        pre_write_conv = await _require_access(
-            user_id,
-            session_id,
-            required_level,
-            permission_store,
-            conversation_store,
-            read_conversation=True,
+        missing_history_repair = (
+            body.model_fields_set - {"labels"} == {"archived", "project_id"}
+            and body.archived is True
+            and body.project_id == ""
+            and (not body.labels or body.labels == {RETIRED_PROJECT_LABEL_KEY: ""})
         )
+        try:
+            pre_write_conv = await _require_access(
+                user_id,
+                session_id,
+                required_level,
+                permission_store,
+                conversation_store,
+                read_conversation=True,
+            )
+            if pre_write_conv is None and permission_store is not None:
+                factory = getattr(request.app.state, "factory", None)
+                if (
+                    missing_history_repair
+                    and factory is not None
+                    and factory.may_be_enabled()
+                    and factory.enabled_for(user_id)
+                ):
+                    # Admin access may succeed even when the history row is absent.
+                    raise _session_not_found()
+        except OmnigentError as error:
+            factory = getattr(request.app.state, "factory", None)
+            if (
+                error.code != ErrorCode.NOT_FOUND
+                or not missing_history_repair
+                or agent_scope_enabled(request)
+                or factory is None
+                or not factory.may_be_enabled()
+                or not factory.enabled_for(user_id)
+                or permission_store is None
+                or project_store is None
+            ):
+                raise
+            # Only this owner repair can act without surviving history.
+            level = await asyncio.to_thread(
+                permission_store.get_permission_level, user_id, session_id
+            )
+            if user_id is None or not level_satisfies(level, LEVEL_OWNER):
+                raise error
+            if (
+                await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                is not None
+            ):
+                raise error
+            placements = await asyncio.to_thread(
+                conversation_store.get_session_family_placements, session_id
+            )
+            project_id = placements.get(normalize_uuid(session_id) or session_id)
+            project = await asyncio.to_thread(factory.project, project_id) if project_id else None
+            if project is None or not project_requires_session_cleanup(project, factory):
+                raise error
+            levels = await asyncio.to_thread(
+                permission_store.get_permission_levels, user_id, list(placements)
+            )
+            if any(
+                not level_satisfies(levels[member_id], LEVEL_OWNER) for member_id in placements
+            ):
+                raise error
+            if not await asyncio.to_thread(
+                conversation_store.set_conversation_project,
+                session_id,
+                None,
+                expected_project_id=project_id,
+                require_archived=True,
+                expected_member_ids=frozenset(placements),
+            ):
+                raise error
+            # Missing history has no agent or timestamps; return empty sentinels, not a new row.
+            return _build_session_response(
+                Conversation(
+                    id=session_id,
+                    root_conversation_id=session_id,
+                    created_at=0,
+                    updated_at=0,
+                    agent_id="",
+                    archived=True,
+                ),
+                [],
+                "idle",
+                permission_level=level,
+                harness=None,
+                viewer_id=user_id,
+            )
         if pre_write_conv is None:  # Without permissions the check reads nothing.
             pre_write_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
@@ -6306,6 +6654,7 @@ def register_core_routes(
                 session_id,
                 body.nest_source_id,
                 user_id=user_id,
+                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
             )
         # Revoke first; an incomplete metadata write cannot grant a launch mode.
         if launch_memory_mode is not None:
@@ -6677,13 +7026,20 @@ def register_core_routes(
             )
         if set_project:
             filed = await asyncio.to_thread(
-                conversation_store.set_conversation_project, session_id, body.project_id or None
+                conversation_store.set_conversation_project,
+                session_id,
+                body.project_id or None,
+                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
             )
             if not filed:
                 raise _session_not_found()
         if body.archived is not None:
             await _set_session_archived(
-                request, session_id, body.archived, delete_worktree=body.delete_worktree
+                request,
+                session_id,
+                body.archived,
+                delete_worktree=body.delete_worktree,
+                cleanup_caller_id=user_id if permission_store is not None else None,
             )
             if body.archived is True and not archived_before:
                 session_triggers.notify("session.archived", session_id)
@@ -7694,6 +8050,7 @@ def register_core_routes(
                 continue_source=continue_source,
                 conversation_id=fork_id,
                 project_id=fork_project_id,
+                **project_fence_options(getattr(request.app.state, "factory", None), user_id),
                 file_id_map=fork_file_id_map,
                 created_by=user_id,
                 side_chat_parent_id=source.id if body.side_chat else None,

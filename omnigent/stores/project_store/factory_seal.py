@@ -32,6 +32,7 @@ from omnigent.db.envelope import (
     open_envelope_values,
     seal,
 )
+from omnigent.stores.project_store import PROJECT_SESSION_CLEANUP_STARTED
 
 #: Key under ``config["factory"]`` that holds the base64 envelope of the other settings.
 SEALED_SETTINGS_KEY = "sealed_settings"
@@ -40,7 +41,7 @@ SEALED_LENGTH_KEY = "sealed_length"
 FACTORY_KEY = "factory"
 #: Settings that stay in plain text, so gates and deletion never need a key call.
 #: ``files_deleting`` is set while a project's files are removed.
-PLAIN_SETTINGS_KEYS = frozenset({"enabled", "files_deleting"})
+PLAIN_SETTINGS_KEYS = frozenset({"enabled", "files_deleting", PROJECT_SESSION_CLEANUP_STARTED})
 #: A cache entry's key: the workspace id, then the SHA-256 of the sealed bytes.
 _OpenedKey = tuple[int, str]
 #: Most opened settings kept per process, counted as UTF-8 JSON text. Least recently

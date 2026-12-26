@@ -2259,12 +2259,9 @@ async def test_move_launch_queued_behind_a_refused_relaunch_still_starts(
     monkeypatch.setattr(env.conv_store, "get_conversation", first_read_waits)
     admissions: list[str] = []
 
-    class _Registry:
+    class _Registry(HostRegistry):
         async def admit_launch(self, conn: object, conversation_id: str, **_: object) -> None:
             admissions.append(conversation_id)
-
-        def mcp_disabled_servers_active_harnesses(self) -> tuple[str, ...]:
-            return ()
 
         def send_text(self, conn: object, text: str) -> None:
             # The runner is bound by now; the host's answer isn't under test.

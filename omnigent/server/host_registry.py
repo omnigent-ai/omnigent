@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict
 
 from cachetools import TTLCache
 
@@ -63,13 +63,44 @@ from omnigent.runner.transports.ws_tunnel.registry import (
     runner_workspace_scope_enforced,
     warn_workspace_mismatch,
 )
-from omnigent.server.feature_flags import FeatureFlags, McpDisabledServersGate, active_harnesses
+from omnigent.server.feature_flags import (
+    FeatureFlags,
+    McpDisabledServersGate,
+    active_harnesses,
+    factory_enabled,
+)
+
+if TYPE_CHECKING:
+    from omnigent.stores.conversation_store import ClearedRunnerReceiptVoid
 
 _logger = logging.getLogger(__name__)
 
 _expected_host_owner: ContextVar[AccountAuthority | None] = ContextVar(
     "expected_host_owner", default=None
 )
+# Sessions whose runner launch passed admission within the current launch attempt.
+_admitted_launch_sessions: ContextVar[set[str] | None] = ContextVar(
+    "admitted_launch_sessions", default=None
+)
+
+
+@contextmanager
+def launch_admissions() -> Iterator[set[str]]:
+    """Collect the sessions this attempt admitted a launch for; nested attempts share one set.
+
+    Admission precedes every runner bind and launch frame, so a session absent from the
+    set had no launch from this attempt or the tasks it started.
+    """
+    admitted = _admitted_launch_sessions.get()
+    if admitted is not None:
+        yield admitted
+        return
+    admitted = set()
+    token = _admitted_launch_sessions.set(admitted)
+    try:
+        yield admitted
+    finally:
+        _admitted_launch_sessions.reset(token)
 
 
 @contextmanager
@@ -630,7 +661,10 @@ class HostConnection:
     pending_launches: dict[str, asyncio.Future[HostLaunchResult]] = field(
         default_factory=dict,
     )
-    pending_stops: dict[str, asyncio.Future[dict[str, str | None]]] = field(
+    pending_stops: dict[str, asyncio.Future[dict[str, str | bool | None]]] = field(
+        default_factory=dict,
+    )
+    pending_session_stop_status: dict[str, asyncio.Future[dict[str, str | None]]] = field(
         default_factory=dict,
     )
     pending_runner_status: dict[str, asyncio.Future[dict[str, str | None]]] = field(
@@ -796,12 +830,20 @@ class HostRegistry:
             tuple[int, str], list[tuple[asyncio.AbstractEventLoop, asyncio.Event]]
         ] = {}
         self.launch_authorizer: (
-            Callable[[str, str, str | None, str | None, bool, str | None], None] | None
+            Callable[
+                [str, str, str | None, str | None, bool, str | None],
+                ClearedRunnerReceiptVoid | None,
+            ]
+            | None
         ) = None
 
     def mcp_disabled_servers_active_harnesses(self) -> list[str] | None:
         """Resolve launch activation; omit the wire field when no harness is active."""
         return active_harnesses(self._mcp_disabled_servers, self._feature_flags) or None
+
+    def runner_stop_evidence_enabled(self) -> bool:
+        """Read the live Factory gate at launch without adding store reads."""
+        return factory_enabled(self._feature_flags)
 
     def live_newer_duplicate(
         self,
@@ -1175,10 +1217,14 @@ class HostRegistry:
         *,
         allow_unbound: bool = False,
         transfer_from_host_id: str | None = None,
-    ) -> None:
-        """Reauthorize immediately before a new runner binding is created."""
+    ) -> ClearedRunnerReceiptVoid | None:
+        """Reauthorize immediately before a new runner binding is created.
+
+        :returns: The receipt void admission wrote; the caller restores it if its bind is refused.
+        """
+        voided = None
         if self.launch_authorizer is not None:
-            await asyncio.to_thread(
+            voided = await asyncio.to_thread(
                 self.launch_authorizer,
                 conn.host_id,
                 session_id,
@@ -1187,6 +1233,9 @@ class HostRegistry:
                 allow_unbound,
                 transfer_from_host_id,
             )
+        if (admitted := _admitted_launch_sessions.get()) is not None:
+            admitted.add(session_id)
+        return voided
 
     def send_text(self, conn: HostConnection, data: str) -> None:
         """Enqueue a text frame for sending to the host.

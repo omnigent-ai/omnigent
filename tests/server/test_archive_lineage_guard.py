@@ -32,8 +32,15 @@ class _Conversations:
                 labels={},
             )
 
-    def get_conversation(self, session_id: str):
-        return self.rows.get(session_id)
+    def get_conversation(self, session_id: str, *, label_keys: tuple[str, ...] | None = None):
+        row = self.rows.get(session_id)
+        if row is None or label_keys is None:
+            return row
+        return SimpleNamespace(
+            id=row.id,
+            parent_conversation_id=row.parent_conversation_id,
+            labels={key: row.labels[key] for key in label_keys if key in row.labels},
+        )
 
 
 def _check(conversations, target: str, source: str | None = None) -> None:

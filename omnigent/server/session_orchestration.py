@@ -247,7 +247,11 @@ _MAX_ARCHIVE_LINEAGE_DEPTH = 32
 
 
 def require_archive_outside_source_lineage(
-    request: Request, session_id: str, conversations: ConversationStore
+    request: Request,
+    session_id: str,
+    conversations: ConversationStore,
+    *,
+    wait_for_stop: bool = False,
 ) -> None:
     """
     Refuse an agent-tool archive of any session the calling session runs under.
@@ -263,7 +267,10 @@ def require_archive_outside_source_lineage(
         return
     target = normalize_uuid(session_id)
     source_id = normalize_uuid(raw_source)
-    current = conversations.get_conversation(source_id) if source_id else None
+    from omnigent.runner.routing import ROUTING_LABEL_KEYS
+
+    lookup_options: dict[str, Any] = {"label_keys": ROUTING_LABEL_KEYS} if wait_for_stop else {}
+    current = conversations.get_conversation(source_id, **lookup_options) if source_id else None
     seen: set[str] = set()
     while current is not None:
         if current.id == target and current.id != source_id:
@@ -281,7 +288,7 @@ def require_archive_outside_source_lineage(
         next_id = current.parent_conversation_id
         if next_id is None and current.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
             next_id = current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
-        current = conversations.get_conversation(next_id) if next_id else None
+        current = conversations.get_conversation(next_id, **lookup_options) if next_id else None
 
 
 def require_named_source_private(

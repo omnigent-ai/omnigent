@@ -353,6 +353,16 @@ def process_create_time(pid: int) -> float | None:
     return None
 
 
+def process_identity_proves_exit(pid: int, create_time: float) -> bool:
+    """Confirm absence or PID reuse; unreadable process identities stay unknown."""
+    try:
+        return _process_start_stamp(psutil.Process(pid)) != create_time
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.Error, OSError, ValueError, OverflowError):
+        return False
+
+
 def _process_start_stamp(proc: psutil.Process) -> float:
     """Return ``proc``'s creation time on a clock that wall-clock steps can't move.
 

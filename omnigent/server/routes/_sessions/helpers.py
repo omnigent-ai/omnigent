@@ -29,7 +29,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC
 from functools import partial
 from pathlib import PurePath
@@ -115,7 +115,12 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runner.launch_failure import classify_native_turn_error, diagnose_model_unavailable
-from omnigent.runner.routing import ROUTING_LABEL_KEYS, RoutedRunner, RunnerRouter
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RoutedRunner,
+    RunnerRouter,
+    routing_host_session,
+)
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
 from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
@@ -197,6 +202,16 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxDeployment,
     RepoWorkspace,
 )
+from omnigent.server.project_cleanup_walks import (
+    CLEANUP_WALK_MEMBER_CAP,
+    CleanupCollectionTooLarge,
+    CleanupPending,
+    DescendantWalk,
+    current_cleanup_budget,
+    descendant_walks,
+    require_cleanup_collection_size,
+)
+from omnigent.server.project_session_cleanup import restore_unlaunched_receipt
 from omnigent.server.routes._auth_helpers import (
     require_access as _require_access,
 )
@@ -432,6 +447,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_SETTLED_BY_LABEL,
     ConversationNotFoundError,
     NameAlreadyExistsError,
+    ProjectFence,
     muted_label_key,
     runner_seen_is_fresh,
 )
@@ -460,6 +476,7 @@ if TYPE_CHECKING:
     from omnigent.server.host_session_recovery import HostSessionRecoverer
     from omnigent.server.runner_session_init import RunnerSessionInitializer
     from omnigent.session_recovery import SessionRecovery
+    from omnigent.stores.conversation_store import ClearedRunnerReceiptVoid
 
 
 def _codex_plan_mode_enabled(mode: str) -> bool:
@@ -1844,6 +1861,8 @@ def _blocked_on_for(conversation_id: str, db_value: str | None) -> str | None:
 async def _collect_descendant_conversation_ids(
     conversation_store: ConversationStore,
     root_id: str,
+    *,
+    cleanup: bool = False,
 ) -> list[str]:
     """
     Return every sub-agent descendant of ``root_id``, at any depth.
@@ -1857,6 +1876,59 @@ async def _collect_descendant_conversation_ids(
     :returns: Descendant ids in breadth-first order. Empty if ``root_id``
         has no sub-agent descendants.
     """
+    if cleanup:
+        budget = current_cleanup_budget()
+        assert budget is not None
+        previous = descendant_walks.setdefault(
+            root_id, DescendantWalk([(root_id, None)], {root_id})
+        )
+        # Each request owns its cursor and completed snapshot across page reads.
+        walk = replace(
+            previous,
+            pending=list(previous.pending),
+            seen=set(previous.seen),
+            descendants=list(previous.descendants),
+            runner_ids=set(previous.runner_ids),
+            targets=dict(previous.targets),
+            ancestry=dict(previous.ancestry),
+        )
+        budget.descendant_snapshots[root_id] = walk
+        try:
+            while walk.pending:
+                limit = budget.take(CLEANUP_WALK_MEMBER_CAP + 1 - len(walk.descendants))
+                parent_id, after = walk.pending[-1]
+                page = await asyncio.to_thread(
+                    conversation_store.list_child_conversation_ids_page,
+                    parent_id,
+                    after=after,
+                    limit=limit,
+                    keyset=after is not None,
+                )
+                budget.read(len(page), limit)
+                if len(page) < limit:
+                    walk.pending.pop()
+                else:
+                    last_id, created_at = page[-1]
+                    walk.pending[-1] = (parent_id, (created_at, last_id))
+                for child_id, _ in page:
+                    if child_id not in walk.seen:
+                        size = walk.payload_bytes + 3 * len(child_id.encode()) + 32
+                        require_cleanup_collection_size(len(walk.descendants) + 1, size)
+                        walk.payload_bytes = size
+                        walk.seen.add(child_id)
+                        walk.descendants.append(child_id)
+                        walk.pending.append((child_id, None))
+        except CleanupCollectionTooLarge:
+            if descendant_walks.get(root_id) is previous:
+                descendant_walks.pop(root_id, None)
+            raise
+        finally:
+            # An invalidation or another checkout's publication wins over this copy.
+            if descendant_walks.get(root_id) is previous:
+                descendant_walks[root_id] = walk
+        walk.complete = True
+        return list(walk.descendants)
+
     descendant_ids: list[str] = []
     seen = {root_id}
     frontier = [root_id]
@@ -7522,7 +7594,13 @@ def _runner_rebind_signal(session_id: str) -> Iterator[asyncio.Event]:
 _OWNERSHIP_ANCESTOR_LOOKUP_LIMIT = 16
 
 
-async def _owns_host_runner(conv: Conversation, conversation_store: ConversationStore) -> bool:
+async def _owns_host_runner(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> bool:
     """
     Whether ``conv`` owns the host runner it is bound to.
 
@@ -7541,16 +7619,63 @@ async def _owns_host_runner(conv: Conversation, conversation_store: Conversation
     """
     if not conv.host_id or not conv.runner_id:
         return False
+    if conv.parent_conversation_id is None:
+        return True
+    owner = await asyncio.to_thread(
+        _host_runner_owner,
+        conv,
+        conversation_store,
+        label_keys=label_keys,
+        resolve_shared=False,
+        ancestry=ancestry,
+    )
+    return owner is not None
+
+
+def _host_runner_owner(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    *,
+    label_keys: tuple[str, ...] | None = None,
+    resolve_shared: bool = True,
+    ancestry: dict[str, Conversation | None] | None = None,
+) -> Conversation | None:
+    """Resolve runner ownership within the bounded ancestor walk.
+
+    Ordinary stop checks refuse inherited runners immediately; cleanup resolves
+    their owning ancestor so evidence uses the owner's session identity.
+    """
+    if resolve_shared and conv.host_id is None:
+        routed = routing_host_session(
+            conv, conversation_store, label_keys=label_keys, ancestry=ancestry
+        )
+        if routed is None:
+            return None
+        conv = routed
+    if not conv.host_id or not conv.runner_id:
+        return None
+
+    budget = current_cleanup_budget()
+    owner = conv
     visited = {conv.id}
     ancestor_id = conv.parent_conversation_id
     for _ in range(_OWNERSHIP_ANCESTOR_LOOKUP_LIMIT):
         if ancestor_id is None:
-            return True
+            return owner
         if ancestor_id in visited:
             break
         visited.add(ancestor_id)
+        if budget is not None and ancestry is None:
+            budget.take(1)
         try:
-            ancestor = await asyncio.to_thread(conversation_store.get_conversation, ancestor_id)
+            if ancestry is not None:
+                ancestor = ancestry[ancestor_id]
+            elif label_keys is None:
+                ancestor = conversation_store.get_conversation(ancestor_id)
+            else:
+                ancestor = conversation_store.get_conversation(ancestor_id, label_keys=label_keys)
+        except CleanupPending:
+            raise
         except Exception:  # noqa: BLE001
             _logger.warning(
                 "Runner ownership check for %s could not read ancestor %s; leaving the runner up",
@@ -7559,17 +7684,19 @@ async def _owns_host_runner(conv: Conversation, conversation_store: Conversation
                 exc_info=True,
                 extra={"session_id": conv.id},
             )
-            return False
+            return None
         # A missing or unbound ancestor row could hide the owner, so leave the runner up.
-        if (
-            ancestor is None
-            or ancestor.runner_id == conv.runner_id
-            or (ancestor.runner_id is None and ancestor.host_id == conv.host_id)
-        ):
-            return False
+        if ancestor is None or (ancestor.runner_id is None and ancestor.host_id == conv.host_id):
+            return None
+        if ancestor.runner_id == conv.runner_id:
+            if not resolve_shared:
+                return None
+            if ancestor.host_id not in (None, conv.host_id):
+                return None
+            owner = ancestor
         ancestor_id = ancestor.parent_conversation_id
     if ancestor_id is None:
-        return True
+        return owner
     _logger.warning(
         "Runner ownership check for %s stopped at ancestor %s (cycle or more than %d "
         "ancestors); leaving the runner up",
@@ -7578,7 +7705,7 @@ async def _owns_host_runner(conv: Conversation, conversation_store: Conversation
         _OWNERSHIP_ANCESTOR_LOOKUP_LIMIT,
         extra={"session_id": conv.id},
     )
-    return False
+    return None
 
 
 def _spawn_superseded_runner_stop(
@@ -7687,6 +7814,8 @@ async def _launch_runner_on_host_impl(
     replace_move_claim: bool = False,
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
+    original_project_id: str | None = None,
+    request_void: ClearedRunnerReceiptVoid | None = None,
 ) -> _HostLaunchAttempt:
     """
     Ask a host to spawn a runner for a session and capture the result.
@@ -7714,6 +7843,9 @@ async def _launch_runner_on_host_impl(
     :param host_conn: The live ``HostConnection`` for the host.
     :param replace_move_claim: Whether this launch may replace a move's claim
         on the runner; only the move's own sandbox launch may.
+    :param original_project_id: Preserve the launch's filing identity through refreshes.
+    :param request_void: The receipt void of the request that started this launch; a bind
+        refused before any launch frame restores it with the launch's own.
     :returns: The :class:`_HostLaunchAttempt` — the new runner id plus any
         structured refusal from the host.
     """
@@ -7772,6 +7904,8 @@ async def _launch_runner_on_host_impl(
             replace_move_claim=replace_move_claim,
             recovery=recovery,
             recovery_allowed=recovery_allowed,
+            original_project_id=conv.project_id or original_project_id,
+            request_void=request_void,
         )
         # Re-insert so the plain dict's insertion order is newest-last, then
         # evict from the front once past the cap.
@@ -7839,6 +7973,8 @@ async def _launch_runner_on_host_locked(
     replace_move_claim: bool = False,
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
+    original_project_id: str | None = None,
+    request_void: ClearedRunnerReceiptVoid | None = None,
 ) -> _HostLaunchAttempt:
     """The launch round-trip proper; runs under the conversation's lock."""
     from dataclasses import replace
@@ -7851,7 +7987,7 @@ async def _launch_runner_on_host_locked(
     if is_move_claim(conv.runner_id) and not replace_move_claim:
         # The session is moving onto a new sandbox; that launch starts its runner.
         return _move_in_progress_attempt(conv.runner_id or "")
-    await host_registry.admit_launch(host_conn, conv.id)
+    voided = await host_registry.admit_launch(host_conn, conv.id)
     if recovery is not None and (
         recovery_allowed is None
         or not await asyncio.to_thread(recovery_allowed)
@@ -7886,9 +8022,17 @@ async def _launch_runner_on_host_locked(
             conversation_store.replace_runner_id,
             conv.id,
             new_runner_id,
-            expected_runner=conv,
+            expected_runner=(
+                replace(conv, project_id=conv.project_id or original_project_id)
+                if original_project_id is not None
+                else conv
+            ),
         )
     except ValueError:
+        # Refused before any launch frame, so neither this attempt's void nor its
+        # request's launched anything.
+        for void in (voided, request_void):
+            await restore_unlaunched_receipt(conversation_store, void, (), bind_refused=True)
         return _HostLaunchAttempt(
             runner_id=conv.runner_id or "",
             error_code="session_binding_changed",
@@ -7964,6 +8108,7 @@ async def _launch_runner_on_host_locked(
                 workspace=conv.workspace,
                 session_id=conv.id,
                 harness=harness,
+                stop_evidence=host_registry.runner_stop_evidence_enabled(),
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 inference_config=(
                     conv.inference_snapshot["runtime_config"] if conv.inference_snapshot else None
@@ -9653,6 +9798,7 @@ async def _stop_session_via_runner_impl(
     runner_router: Any,
     *,
     conversation: Conversation | None = None,
+    cleanup: bool = False,
 ) -> bool:
     """
     Forward a ``stop_session`` request to the bound runner, surfacing
@@ -9692,11 +9838,20 @@ async def _stop_session_via_runner_impl(
     """
     from omnigent.runtime import get_runner_client
 
+    routing_options: dict[str, Any] = (
+        {"label_keys": ROUTING_LABEL_KEYS, "raise_wrong_replica": True} if cleanup else {}
+    )
     if conversation is None:
-        runner_client = await _get_runner_client(session_id, runner_router, for_control=True)
+        runner_client = await _get_runner_client(
+            session_id, runner_router, for_control=True, **routing_options
+        )
     else:
         runner_client = await _get_runner_client(
-            session_id, runner_router, conversation=conversation, for_control=True
+            session_id,
+            runner_router,
+            conversation=conversation,
+            for_control=True,
+            **routing_options,
         )
     if runner_client is None and conversation is None:
         runner_client = cast("httpx.AsyncClient | None", get_runner_client())
@@ -9738,6 +9893,7 @@ async def _stop_session_host_runner(
     host_registry: Any,
     *,
     expect_already_stopped: bool = False,
+    cleanup_ack: bool = False,
     attempt: _HostRunnerStopAttempt | None = None,
 ) -> bool:
     """
@@ -9776,10 +9932,9 @@ async def _stop_session_host_runner(
     :param host_registry: The :class:`HostRegistry` tracking live host
         tunnels on this replica, or ``None`` when host support is not wired
         (in-process / test setups without a host tunnel).
-    :param expect_already_stopped: Log a host-reported ``failed`` at debug
-        instead of warning, for callers that race another reaper for the same
-        runner (the relaunch belt: see
-        :func:`_spawn_superseded_runner_stop`). Delivery failures still warn.
+    :param expect_already_stopped: Log host-reported failures at debug. Delivery
+        failures still warn.
+    :param cleanup_ack: Require a stopped acknowledgement with confirmed process exit.
     :param attempt: Optional caller-owned progress record that survives cancellation.
     :returns: ``True`` after a successful acknowledgement; ``False`` for an
         unavailable host, rejected send, timeout, or host-reported failure.
@@ -9803,10 +9958,12 @@ async def _stop_session_host_runner(
     from omnigent.host.frames import HostStopRunnerFrame, encode_host_frame
 
     request_id = secrets.token_hex(8)
-    future: asyncio.Future[dict[str, str | None]] = asyncio.get_running_loop().create_future()
+    future: asyncio.Future[dict[str, str | bool | None]] = (
+        asyncio.get_running_loop().create_future()
+    )
     conn.pending_stops[request_id] = future
     stop_frame = encode_host_frame(
-        HostStopRunnerFrame(request_id=request_id, runner_id=runner_id),
+        HostStopRunnerFrame(request_id=request_id, runner_id=runner_id, stop_evidence=cleanup_ack),
     )
     try:
         try:
@@ -9853,7 +10010,9 @@ async def _stop_session_host_runner(
             extra={"session_id": session_id},
         )
         return False
-    return True
+    return not cleanup_ack or (
+        result.get("status") == "stopped" and result.get("exit_confirmed") is True
+    )
 
 
 def _build_new_item(
@@ -12968,6 +13127,7 @@ def _persist_stored_session_bundle(
     inference_model: str | None = None,
     git_branch: str | None = None,
     created_by: str | None = None,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist database rows for a bundle already written to artifacts.
@@ -12998,6 +13158,9 @@ def _persist_stored_session_bundle(
         inference_kwargs["inference_snapshot"] = inference_snapshot
     if inference_model is not None:
         inference_kwargs["model_override"] = inference_model
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         created = conversation_store.create_session_with_agent(
             agent_id=agent_id,
@@ -13013,6 +13176,7 @@ def _persist_stored_session_bundle(
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
             project_id=metadata.project_id,
+            **fence_options,
             host_id=metadata.host_id,
             created_by=created_by,
             **inference_kwargs,
@@ -13068,6 +13232,7 @@ def _persist_session_for_uploaded_agent(
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
     git_branch: str | None = None,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist a top-level session bound to the agent row of an earlier, identical upload.
@@ -13083,6 +13248,9 @@ def _persist_session_for_uploaded_agent(
     :raises SQLAlchemyError: If the database transaction fails for
         any non-integrity reason.
     """
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         conversation = conversation_store.create_conversation(
             agent_id=agent.id,
@@ -13093,6 +13261,7 @@ def _persist_session_for_uploaded_agent(
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
             project_id=metadata.project_id,
+            **fence_options,
             inference_snapshot=inference_snapshot,
             labels=metadata.labels,
             reasoning_effort=metadata.reasoning_effort,

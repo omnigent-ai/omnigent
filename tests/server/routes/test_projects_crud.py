@@ -25,13 +25,17 @@ from pathlib import Path
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 from fastapi import FastAPI
 
+from omnigent.db.db_models import SqlConversationMetadata
+from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.runtime import user_session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -404,15 +408,73 @@ async def test_patch_empty_config_clears_it(project_client: httpx.AsyncClient) -
     assert resp.json()["config"] == {}
 
 
-async def test_delete_project(project_client: httpx.AsyncClient) -> None:
-    """DELETE removes the project; a second delete 404s."""
-    created = (await project_client.post("/v1/projects", json={"name": "Doomed"})).json()
+@pytest.mark.parametrize(
+    ("strict_cleanup", "gate_on"),
+    [(False, False), (True, False), (True, True)],
+    ids=["ordinary", "cached_cleanup", "strict_gate_on"],
+)
+async def test_delete_project(
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    db_uri: str,
+    strict_cleanup: bool,
+    gate_on: bool,
+) -> None:
+    """Ordinary DELETE leaves members untouched, even when a family spans projects."""
+    created = (await project_client.post("/v1/projects", json={"name": "Disposable"})).json()
+    sessions = SqlAlchemyConversationStore(db_uri)
+    member = sessions.create_conversation(
+        project_id=created["id"], labels={"omni_project": "Disposable"}
+    )
+    other = (await project_client.post("/v1/projects", json={"name": "Other"})).json()
+    peer = sessions.create_conversation(project_id=other["id"])
+    sessions.add_new_sibling(member.id, peer.id, user_id=None, move_existing=True)
+    sessions.set_labels(member.id, {"omni_project": "Disposable"})
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == peer.id)
+            .values(project_id=other["id"])
+        )
+    before = {sid: sessions.get_conversation(sid) for sid in (member.id, peer.id)}
+    if strict_cleanup:
+        project_app.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            created["id"], actor_user_id=None, changes={"enabled": True}
+        )
+        advertised = await project_client.get("/v1/sessions/projects")
+        assert (
+            next(row for row in advertised.json() if row["id"] == created["id"])[
+                "project_sessions_cleanup"
+            ]
+            is True
+        )
+        if not gate_on:
+            project_app.state.feature_flags = FeatureFlags()
+        refused = await project_client.delete(
+            f"/v1/projects/{created['id']}", params={"require_session_cleanup": "true"}
+        )
+        assert refused.status_code == 409, refused.text
+        error = refused.json()["error"]
+        if gate_on:
+            assert error["cleanup_code"] == "members_remaining"
+            assert error["remaining_members"] == 1
+            assert error["remaining_members_truncated"] is False
+            assert error["cleanup_batch_size"] == 100
+        else:
+            assert error["cleanup_code"] == "factory_off"
+            assert "archive and unfile sessions individually" in error["message"]
+        assert (await project_client.get(f"/v1/projects/{created['id']}")).status_code == 200
+        assert {sid: sessions.get_conversation(sid) for sid in before} == before
+        project_app.state.feature_flags = FeatureFlags()
     resp = await project_client.delete(f"/v1/projects/{created['id']}")
-    assert resp.status_code == 200
-    assert resp.json()["deleted"] is True
-
-    second_delete = await project_client.delete(f"/v1/projects/{created['id']}")
-    assert second_delete.status_code == 404
+    assert resp.status_code == 200 and resp.json()["deleted"] is True
+    kept = sessions.get_conversation(member.id)
+    assert kept is not None and not kept.archived and kept.project_id == created["id"]
+    assert kept.labels["omni_project"] == "Disposable"
+    assert {sid: sessions.get_conversation(sid) for sid in before} == before
+    assert (await project_client.get(f"/v1/projects/{other['id']}")).status_code == 200
+    assert (await project_client.delete(f"/v1/projects/{created['id']}")).status_code == 404
 
 
 async def test_session_projects_ignores_retired_labels(
@@ -455,8 +517,12 @@ async def test_session_projects_ignores_retired_labels(
     assert members.json()["data"] == []
 
 
+@pytest.mark.parametrize("factory_config_on", [False, True], ids=["plain", "factory"])
 async def test_session_projects_surfaces_config_icon(
     project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    db_uri: str,
+    factory_config_on: bool,
 ) -> None:
     """A first-class project's ``config.icon`` surfaces in the sidebar listing
     so the folder can render the emoji; a non-string/absent icon stays None."""
@@ -470,18 +536,60 @@ async def test_session_projects_surfaces_config_icon(
         )
     ).json()
 
-    resp = await project_client.get("/v1/sessions/projects")
-    assert resp.status_code == 200
-    assert resp.json() == [
-        {"id": fire["id"], "name": "Fire", "icon": "🔥", "muted": False, "factory_enabled": False},
-        {
-            "id": plain["id"],
-            "name": "Plain",
-            "icon": None,
-            "muted": False,
-            "factory_enabled": False,
-        },
-    ]
+    if factory_config_on:
+        settings = SqlAlchemyFactorySettingsStore(db_uri)
+        for project in (fire, plain):
+            settings.update(project["id"], actor_user_id=None, changes={"enabled": True})
+
+    resolutions: list[tuple[str, str | None]] = []
+    deployment_enabled = owner_enabled = False
+
+    class RecordingFlags(FeatureFlags):
+        def may_be_enabled(self, feature: Feature) -> bool:
+            if feature is Feature.FACTORY:
+                resolutions.append(("deployment", None))
+                return deployment_enabled
+            return super().may_be_enabled(feature)
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            if feature is Feature.FACTORY:
+                resolutions.append(("owner", user_id))
+                return owner_enabled
+            return super().enabled_for(feature, user_id)
+
+    project_app.state.feature_flags = RecordingFlags()
+    for deployment_enabled, owner_enabled in ((False, False), (True, False), (True, True)):
+        resolutions.clear()
+        resp = await project_client.get("/v1/sessions/projects")
+        assert resp.status_code == 200
+        assert resolutions == (
+            [("deployment", None), *([("owner", None)] if deployment_enabled else [])]
+            if factory_config_on
+            else []
+        )
+        cleanup = (
+            {"project_sessions_cleanup": True}
+            if factory_config_on and deployment_enabled and owner_enabled
+            else {}
+        )
+        assert resp.json() == [
+            {
+                "id": fire["id"],
+                "name": "Fire",
+                "icon": "🔥",
+                "muted": False,
+                "factory_enabled": factory_config_on,
+                **cleanup,
+            },
+            {
+                "id": plain["id"],
+                "name": "Plain",
+                "icon": None,
+                "muted": False,
+                "factory_enabled": factory_config_on,
+                **cleanup,
+            },
+        ]
 
 
 async def test_session_projects_surfaces_config_muted(

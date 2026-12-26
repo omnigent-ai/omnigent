@@ -1,7 +1,7 @@
 import { authenticatedFetch } from "./identity";
 import { SLICE_KEY_HEADER } from "./routingKey";
 
-async function routingRefusal(
+export async function routingRefusal(
   response: Response,
   requireReplaySafe: boolean,
 ): Promise<{ slice_key: string | null; replay_safe?: boolean } | null> {

@@ -891,3 +891,7 @@ def clear_runner_liveness(runner_id: str) -> None:
         runner_id,
         last_liveness_stamp(runner_id),
     )
+
+
+# Shared relay status for session views and cleanup.
+session_status_cache: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
