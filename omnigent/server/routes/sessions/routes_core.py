@@ -77,8 +77,8 @@ from omnigent.errors import (
 from omnigent.factory.identities import role_fresh_permission_mode
 from omnigent.factory.role_launch import (
     ROLE_PERMISSION_CONFIG_LABEL_KEY,
-    is_top_level_role_session,
     role_person_permission_labels,
+    role_person_permission_recordable,
 )
 from omnigent.harnesses.codex_native.side_chat import EFFORT_RESET_LABEL, is_side_chat_child
 from omnigent.harnesses.codex_native.timeouts import (
@@ -6578,7 +6578,7 @@ def register_core_routes(
                 requested_permission_mode is not None or requested_codex_approval_mode is not None
             )
             and not request_from_agent(request)
-            and is_top_level_role_session(updated)
+            and role_person_permission_recordable(updated)
         ):
             # Read the owner grant live; the PATCH's access check doesn't cache grants either.
             person_owner = await asyncio.to_thread(
@@ -6620,14 +6620,14 @@ def register_core_routes(
             labels_to_set[_CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY] = secrets.token_hex(
                 16
             )
-            if person_owner:
-                person_permission_mode = _confirmed_permission_mode
-                if role_person_permission_labels(updated, _confirmed_permission_mode):
-                    person_fresh_mode = await asyncio.to_thread(
-                        role_fresh_permission_mode,
-                        getattr(request.app.state, "factory", None),
-                        updated,
-                    )
+            if person_owner and role_person_permission_recordable(updated):
+                person_fresh_mode = await asyncio.to_thread(
+                    role_fresh_permission_mode,
+                    getattr(request.app.state, "factory", None),
+                    updated,
+                )
+                if person_fresh_mode is not None:
+                    person_permission_mode = _confirmed_permission_mode
                     labels_to_set.update(
                         role_person_permission_labels(
                             updated, _confirmed_permission_mode, fresh=person_fresh_mode
@@ -6692,14 +6692,14 @@ def register_core_routes(
                 _approval_result,
             )
             labels_to_set[_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY] = requested_codex_approval_mode
-            if person_owner:
-                person_permission_mode = requested_codex_approval_mode
-                if role_person_permission_labels(updated, requested_codex_approval_mode):
-                    person_fresh_mode = await asyncio.to_thread(
-                        role_fresh_permission_mode,
-                        getattr(request.app.state, "factory", None),
-                        updated,
-                    )
+            if person_owner and role_person_permission_recordable(updated):
+                person_fresh_mode = await asyncio.to_thread(
+                    role_fresh_permission_mode,
+                    getattr(request.app.state, "factory", None),
+                    updated,
+                )
+                if person_fresh_mode is not None:
+                    person_permission_mode = requested_codex_approval_mode
                     labels_to_set.update(
                         role_person_permission_labels(
                             updated, requested_codex_approval_mode, fresh=person_fresh_mode

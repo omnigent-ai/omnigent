@@ -6890,7 +6890,7 @@ async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
     assert len(ancestor_reads) == 23, ancestor_reads
 
 
-@pytest.mark.parametrize("actor", ["owner", "admin", "pin-only", "deleted-agent"])
+@pytest.mark.parametrize("actor", ["owner", "admin", "pin-only", "deleted-agent", "record-absent"])
 @pytest.mark.parametrize(
     "harness,initial,selected,picker",
     [
@@ -6910,6 +6910,7 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
 ) -> None:
     from omnigent.factory.role_launch import (
         ROLE_FRESH_UNSET,
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABELS,
         role_permission_args,
@@ -6975,7 +6976,15 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
             ROLE_PERMISSION_MODE_LABEL_KEY: initial,
         },
     )
-    if actor in {"pin-only", "deleted-agent"}:
+    if actor == "record-absent":
+        store.delete_label(session.id, ROLE_PERMISSION_CONFIG_LABEL_KEY)
+    baseline_unavailable = actor == "pin-only" and harness == "claude-native"
+    if baseline_unavailable:
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions.routes_core.role_fresh_permission_mode",
+            lambda *_args: None,
+        )
+    if actor in {"pin-only", "deleted-agent", "record-absent"}:
         spec = client._transport.app.state.factory.agent_cache.load_spec(
             NATIVE_AGENT_ID, f"{NATIVE_AGENT_ID}/bundle"
         )
@@ -6999,7 +7008,7 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         assert resumed is not None
         assert resumed.terminal_launch_args == role_permission_args(harness, selected)
         person_choice = role_person_permission_choice(resumed.labels)
-        if actor == "admin":
+        if actor == "admin" or baseline_unavailable:
             assert person_choice is None
         else:
             assert person_choice is not None
@@ -7008,10 +7017,15 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
                 assert person_choice["fresh"] == ROLE_FRESH_UNSET
             else:
                 assert person_choice["fresh"] == initial
+        if actor == "record-absent":
+            assert set(json.loads(resumed.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])) == {
+                "harness",
+                "person",
+            }
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
-        if actor in {"pin-only", "deleted-agent"}:
+        if actor in {"pin-only", "deleted-agent", "record-absent"}:
             if actor == "pin-only":
                 project = projects.get(project_id, user_id=ALICE)
                 assert project is not None
@@ -7202,7 +7216,7 @@ async def test_a_role_session_never_switches_to_a_mode_that_skips_approval(
         identities = client._transport.app.state.factory.identities
         set_active = identities.set_active_session
         old_id = session.id
-        person_labels = role_person_permission_labels(session, "default")
+        person_labels = role_person_permission_labels(session, "default", fresh="auto")
         assert person_labels
         conversations.set_labels(session.id, person_labels)
         person = role_person_permission_choice(person_labels)

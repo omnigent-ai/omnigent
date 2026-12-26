@@ -168,7 +168,6 @@ def role_chosen_permission_mode(
     project_mode: str | None,
     *,
     person_choice: Mapping[str, Any] | None = None,
-    role_changed_at: int | None = None,
 ) -> str | None:
     """Resolve person, role and eligible project choices without requiring an agent spec."""
     person_fresh = person_choice.get("fresh") if person_choice is not None else None
@@ -184,17 +183,7 @@ def role_chosen_permission_mode(
             and person_mode is not None
             else fresh
         )
-    # Missing times from an older writer always retain the saved-order policy.
-    person_mode = None
-    if (
-        person_choice is not None
-        and type(role_changed_at) is int
-        and role_changed_at > 0
-        and type(person_choice.get("at")) is int
-        and person_choice["at"] > role_changed_at
-    ):
-        person_mode = person_choice.get("mode")
-    for mode, saved_role in ((person_mode, False), (role_mode, True), (project_mode, False)):
+    for mode, saved_role in ((role_mode, True), (project_mode, False)):
         chosen = _applicable_role_permission_mode(harness, mode)
         if chosen is not None:
             return chosen
@@ -213,7 +202,6 @@ def role_saved_permission_mode(
     *,
     spec: AgentSpec | None = None,
     person_choice: Mapping[str, Any] | None = None,
-    role_changed_at: int | None = None,
 ) -> str:
     """Resolve role, eligible project and agent choices before the Factory default."""
     person_fresh = person_choice.get("fresh") if person_choice is not None else None
@@ -235,7 +223,6 @@ def role_saved_permission_mode(
         role_mode,
         project_mode,
         person_choice=person_choice,
-        role_changed_at=role_changed_at,
     )
     if chosen is not None:
         return chosen
@@ -322,24 +309,32 @@ def is_top_level_role_session(conversation: Conversation) -> bool:
     )
 
 
+def role_person_permission_recordable(conversation: Conversation) -> bool:
+    """Whether a role session supports recording a confirmed owner choice."""
+    return (
+        is_top_level_role_session(conversation)
+        and role_permission_harness(conversation) in ROLE_PERMISSION_MODE_LABELS
+    )
+
+
 def role_person_permission_labels(
-    conversation: Conversation, mode: str, *, fresh: str | None = None
+    conversation: Conversation, mode: str, *, fresh: str | None
 ) -> dict[str, str]:
-    """Record a confirmed person choice separately from pane observations."""
-    if not is_top_level_role_session(conversation):
+    """Record a confirmed person choice only with a valid fresh-start baseline."""
+    if not role_person_permission_recordable(conversation):
         return {}
     harness = role_permission_harness(conversation)
-    if harness not in ROLE_PERMISSION_MODE_LABELS:
+    assert harness is not None
+    fresh_mode = (
+        fresh if fresh == ROLE_FRESH_UNSET else _applicable_role_permission_mode(harness, fresh)
+    )
+    if fresh_mode is None:
         return {}
     role_create_permission_args(harness, mode)
     record = _role_permission_record(conversation.labels)
     if record is None or record.get("harness") != harness:
-        return {}
-    person: dict[str, Any] = {"mode": mode, "at": now_epoch_us()}
-    if fresh == ROLE_FRESH_UNSET:
-        person["fresh"] = fresh
-    elif (fresh_mode := _applicable_role_permission_mode(harness, fresh)) is not None:
-        person["fresh"] = fresh_mode
+        record = {"harness": harness}
+    person = {"mode": mode, "at": now_epoch_us(), "fresh": fresh_mode}
     return {
         ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps({**record, "person": person}, sort_keys=True)
     }

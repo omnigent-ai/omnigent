@@ -3575,17 +3575,22 @@ async def _resolve_elicitation(
                     ROLE_PERMISSION_CONFIG_LABEL_KEY,
                     role_permission_args,
                     role_person_permission_labels,
+                    role_person_permission_recordable,
                 )
 
-                updates = role_person_permission_labels(conversation, "auto")
-                if updates:
+                updates = {}
+                if role_person_permission_recordable(conversation):
                     from omnigent.factory.identities import role_fresh_permission_mode
 
                     fresh_mode = await asyncio.to_thread(
                         role_fresh_permission_mode, factory, conversation
                     )
-                    updates = role_person_permission_labels(conversation, "auto", fresh=fresh_mode)
-                    updates["omnigent.claude_native.launch_permission_mode"] = "auto"
+                    if fresh_mode is not None:
+                        updates = role_person_permission_labels(
+                            conversation, "auto", fresh=fresh_mode
+                        )
+                        if updates:
+                            updates["omnigent.claude_native.launch_permission_mode"] = "auto"
                 # Record the owner's choice before pinning args, so a label race cannot widen them.
                 if updates and not await asyncio.to_thread(
                     conversation_store.set_labels_if_match,
@@ -16554,7 +16559,7 @@ async def _create_session_from_existing_agent(
         initial_labels.update(
             role_permission_config_labels(
                 selected_harness,
-                json.loads(permission_record)["configured_mode"],
+                json.loads(permission_record).get("configured_mode"),
                 default_args,
                 person=(
                     role_person_permission_choice(continuation.labels)

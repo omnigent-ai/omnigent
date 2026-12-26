@@ -26,7 +26,6 @@ from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
 from omnigent.factory.identity_store import (
     LEAD_IDENTITY_UUID,
     SqlAlchemyProjectIdentityStore,
-    permission_mode_changed_at,
 )
 from omnigent.factory.instructions import (
     UNTRUSTED_INPUT_NOTICE,
@@ -1103,60 +1102,42 @@ async def test_role_init_reapplies_saved_mode(
                     saved.terminal_launch_args
                 )
 
-            for saved_mode, fresh, newer, edit, expected in (
-                ("plan", "plan", False, None, "auto"),
-                ("default", "plan", True, None, "default"),
-                ("plan", "plan", False, "instructions", "auto"),
-                ("plan", None, True, None, "auto"),
-                ("plan", None, False, None, "plan"),
-                ("plan", "read-only", True, None, "auto"),
-                ("plan", None, True, "base-forged-label", "plan"),
-                ("plan", None, True, "created-at", "auto"),
-                (None, "plan", True, "project-default", "default"),
+            for saved_mode, fresh, edit, expected in (
+                ("plan", "plan", None, "auto"),
+                ("default", "plan", None, "default"),
+                ("plan", "plan", "instructions", "auto"),
+                ("plan", None, None, "plan"),
+                ("plan", "read-only", None, "plan"),
+                ("plan", None, "base-forged-label", "plan"),
+                (None, "plan", "project-default", "default"),
             ):
-                target = role
-                if edit == "created-at":
-                    before_create = projects.get(project_id, user_id=None)
-                    target = identities.create_identity(
+                if edit == "project-default":
+                    project = projects.get(project_id, user_id=None)
+                    assert project is not None
+                    projects.update(
                         project_id,
-                        actor_user_id=None,
-                        name="Untouched",
-                        agent_id=agent.id,
-                        session_overrides={"permission_mode": "plan"},
+                        user_id=None,
+                        config={
+                            **project.config,
+                            "agent_id": agent.id,
+                            "harness": harness,
+                            "permission_mode": "default",
+                        },
                     )
-                    assert projects.get(project_id, user_id=None).config == before_create.config
-                    assert target.updated_at is None
-                else:
-                    if edit == "project-default":
-                        project = projects.get(project_id, user_id=None)
-                        assert project is not None
-                        projects.update(
-                            project_id,
-                            user_id=None,
-                            config={
-                                **project.config,
-                                "agent_id": agent.id,
-                                "harness": harness,
-                                "permission_mode": "default",
-                            },
-                        )
+                target = identities.update_identity(
+                    project_id,
+                    role.id,
+                    actor_user_id=None,
+                    agent_id=None if edit == "project-default" else agent.id,
+                    session_overrides={"permission_mode": saved_mode} if saved_mode else {},
+                )
+                assert target is not None
+                if edit == "instructions":
                     target = identities.update_identity(
-                        project_id,
-                        role.id,
-                        actor_user_id=None,
-                        agent_id=None if edit == "project-default" else agent.id,
-                        session_overrides={"permission_mode": saved_mode} if saved_mode else {},
+                        project_id, role.id, actor_user_id=None, instructions="Same mode."
                     )
                     assert target is not None
-                    if edit == "instructions":
-                        target = identities.update_identity(
-                            project_id, role.id, actor_user_id=None, instructions="Same mode."
-                        )
-                        assert target is not None
-                person = {
-                    "mode": "auto",
-                    "at": permission_mode_changed_at(target) + (1 if newer else -1),
-                }
+                person = {"mode": "auto", "at": 1}
                 if fresh is not None:
                     person["fresh"] = fresh
                 updates = {

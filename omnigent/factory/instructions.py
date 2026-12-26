@@ -362,7 +362,6 @@ class FactoryInstructionsProvider:
         launch = session_init_launch()
         if launch is not None and identity is not None:
             from omnigent.factory.identities import _RoleAgents, identity_permission_modes
-            from omnigent.factory.identity_store import permission_mode_changed_at
             from omnigent.factory.role_launch import (
                 ROLE_PERMISSION_CONFIG_LABEL_KEY,
                 ROLE_PERMISSION_MODE_LABEL_KEY,
@@ -376,7 +375,6 @@ class FactoryInstructionsProvider:
             )
 
             try:
-                role_changed_at = permission_mode_changed_at(identity)
                 harness = role_permission_harness(conversation)
                 spec, spec_ready, permission_agent = None, True, None
                 if (
@@ -409,7 +407,6 @@ class FactoryInstructionsProvider:
                                     project_mode,
                                     spec=spec,
                                     person_choice=choice,
-                                    role_changed_at=role_changed_at,
                                 )
                             else:
                                 # Higher-tier choices do not depend on a cold agent spec.
@@ -418,7 +415,6 @@ class FactoryInstructionsProvider:
                                     mode,
                                     project_mode,
                                     person_choice=choice,
-                                    role_changed_at=role_changed_at,
                                 )
                         except UnsupportedRolePermissionMode:
                             resolved_mode = None

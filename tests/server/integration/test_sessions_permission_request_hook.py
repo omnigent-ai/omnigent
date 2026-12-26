@@ -1030,7 +1030,9 @@ async def test_permission_request_hook_auto_mode_round_trip(
 
     def record_grant(*args: Any, **kwargs: Any) -> bool | None:
         if answerer == "owner-race" and not grant_calls:
-            store.set_labels(session_id, role_person_permission_labels(before, "plan"))
+            store.set_labels(
+                session_id, role_person_permission_labels(before, "plan", fresh="default")
+            )
         grant_calls.append(session_id)
         return granted_root_owner(*args, **kwargs)
 
