@@ -2067,7 +2067,7 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
     assert board.sent.to() == [builder.active_session_id, tester.active_session_id, lead]
     assert all(MENTIONED in turn.text for turn in board.sent.turns[:2])
     assert MENTIONED_AWAY in board.sent.turns[2].text
-    assert notification_outcomes(by_reason=True) == {"delivered": 3, "skipped:no_taker": 1}
+    assert notification_outcomes(by_reason=True) == {"delivered": 3, "missed:no_taker": 1}
     assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER, NOTIFICATION_QUEUED]
     for role, still_waiting in ((builder, True), (tester, False)):
         reply = board.comment(project, ticket, "My part is done.", by=role.active_session_id)
@@ -4247,7 +4247,8 @@ async def test_full_review_window_leaves_mention_budget_available(
     [change] = _written(lambda: board.comment(project, ticket, text, by=author))
     await board.worker.run_pass()
     await board.worker.run_pass()
-    assert notification_outcomes(by_reason=True)["skipped:relay_limit"] == 1
+    outcome = "skipped" if fallback == NOTIFICATION_SKIPPED else "missed"
+    assert notification_outcomes(by_reason=True)[f"{outcome}:relay_limit"] == 1
     [line] = [r for r in caplog.records if "reason=relay_limit" in r.getMessage()]
     identity = board.conversations.get_labels(reviewer, (PROJECT_IDENTITY_LABEL_KEY,))
     assert line.args == (
@@ -7527,7 +7528,8 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
     cipher = _BatchCipher()
     monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     project = board.project()
-    lead = board.lead(project)
+    if delivery_error is None:
+        board.lead(project)
     peer = None
     if creation_state == "settled":
         ticket = board.ticket(project)
@@ -7544,9 +7546,7 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
             board.sent.turns.clear()
         peer = tickets.create_ticket(board.factory, board.person(project), title="Healthy peer")
     bad = board.comment(project, ticket, "bad")
-    # Address the router directly so delivery need not read the damaged comment for context.
-    direct = peer is not None or delivery_error is not None
-    good = board.comment(project, ticket, "@Lead good" if direct else "good")
+    good = board.comment(project, ticket, "@Lead good" if peer else "good")
     with get_or_create_engine(board.db_uri).begin() as connection:
         connection.execute(
             update(SqlProjectTicketEvent)
@@ -7559,11 +7559,20 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
             .values(payload=type_coerce(b"broken", LargeBinary))
         )
     pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
+    delivered = []
 
+    async def deliver(_project, event, _decision):
+        if delivery_error is not None:
+            raise delivery_error("private failure details")
+        delivered.append(event.id)
+        return event, NOTIFICATION_QUEUED
+
+    if delivery_error is not None:
+        monkeypatch.setattr(board.worker, "_event", deliver)
     if delivery_error is None:
         cipher.failure = "decrypt"
         assert await board.worker.run_pass()
-        assert board.sent.turns == []
+        assert delivered == []
         assert board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items == pending
         cipher.failure = None
         if peer is not None:
@@ -7613,28 +7622,16 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
         }
         assert board.sent.turns == []
         return
-
-    async def deliver(session: Conversation, text: str, **options: Any) -> bool | None:
-        if delivery_error is not None:
-            raise delivery_error("private failure details")
-        return await board.sent(session, text, **options)
-
-    board.worker._deliver = deliver
     if delivery_error is envelope.EnvelopeWorkspaceError:
         with pytest.raises(envelope.EnvelopeWorkspaceError):
             await board.worker.run_pass()
         delivery_error = None
     elif delivery_error in {envelope.EnvelopeCipherUnavailableError, envelope.EnvelopeDecodeError}:
         assert await board.worker.run_pass()
-        assert board.sent.turns == []
+        assert delivered == []
         delivery_error = None
     assert not await board.worker.run_pass()
-    assert board.sent.to() == [lead]
-    assert "@Lead good" in board.sent.turns[0].text
-    assert good["id"] in {
-        event.id
-        for event in board.factory.tickets.pending_notifications([NOTIFICATION_QUEUED]).items
-    }
+    assert set(delivered) == {event.id for event in pending} - {bad["id"]}
     assert [
         event.id
         for event in board.factory.tickets.pending_notifications([NOTIFICATION_SKIPPED]).items

@@ -33,18 +33,19 @@ class Decision:
     missed: list[tuple[Reason, str]] = field(default_factory=list)
 
     def record(self, event: PendingNotification | TicketEvent, state: int) -> None:
-        # A router digest does not deliver the suppressed relay.
-        if state == NOTIFICATION_SKIPPED or (
-            state == NOTIFICATION_DIGEST_PENDING and self.reason == "relay_limit"
-        ):
+        if state == NOTIFICATION_SKIPPED:
             record_skip(event, self.reason, self.role_id, self.message)
+        elif state == NOTIFICATION_DIGEST_PENDING and self.reason == "relay_limit":
+            # The digest still goes to the router, but the relay was suppressed.
+            record_miss(event, self.reason, self.role_id)
         for reason, role_id in self.missed:
-            record_skip(event, reason, role_id)
+            record_miss(event, reason, role_id)
 
 
 @telemetry_guarded
 def record_outcome(
-    outcome: Literal["delivered", "skipped", "failed", "deferred"], reason: Reason | None = None
+    outcome: Literal["delivered", "skipped", "missed", "failed", "deferred"],
+    reason: Reason | None = None,
 ) -> None:
     """Count notification attempts and decisions. A digest is one attempt."""
     attributes: dict[str, str] = {"outcome": outcome}
@@ -52,7 +53,10 @@ def record_outcome(
         attributes["reason"] = reason
     metrics.get_meter("omnigent.factory.notifications").create_counter(
         "omnigent.factory.notification.outcomes",
-        description="Notification delivery attempts and outbox skip decisions.",
+        description=(
+            "Notification attempts, skipped events and missed role deliveries. "
+            "Only local turns report no_host. Two-process HTTP turns omit it."
+        ),
     ).add(1, attributes=attributes)
 
 
@@ -76,6 +80,13 @@ def log_notice(
         event.position,
         role_id or "-",
     )
+
+
+def record_miss(
+    event: PendingNotification | TicketEvent, reason: Reason | None, role_id: str | None
+) -> None:
+    record_outcome("missed", reason)
+    log_notice(event, "Ticket notification missed role", role_id, reason)
 
 
 def record_skip(
@@ -114,8 +125,8 @@ async def observed_turn(
         if accepted is None and no_host_retry.get():
             outcome = "failed" if optional else "deferred"
             record_outcome(outcome, "no_host")
-            if event is not None:
-                log_notice(event, f"Notification {outcome}", session_role(session), "no_host")
+            if optional and event is not None:
+                log_notice(event, "Notification failed", session_role(session), "no_host")
         return accepted
     finally:
         no_host_retry.reset(token)

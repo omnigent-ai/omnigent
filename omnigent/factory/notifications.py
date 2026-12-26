@@ -95,6 +95,7 @@ from omnigent.factory.notification_outcomes import (
     Reason,
     log_notice,
     observed_turn,
+    record_miss,
     record_skip,
     session_role,
 )
@@ -3347,7 +3348,7 @@ class FactoryNotifications:
         if claimed is None:
             return result
         for reason, role_id in missed:
-            record_skip(event, reason, role_id)
+            record_miss(event, reason, role_id)
         accepted = []
         for index, (key, delivery) in enumerate(deliveries.items()):
             limited = not self._mention_allowed(event, RELAY_LIMIT + AGENT_MENTION_LIMIT - 1)
@@ -3356,7 +3357,7 @@ class FactoryNotifications:
                 if not limited and self._clock() >= event.created_at + PENDING_MAX_AGE_SECONDS:
                     stop = "expired"
                 for remaining in list(deliveries.values())[index:]:
-                    record_skip(event, stop, session_role(remaining.session))
+                    record_miss(event, stop, session_role(remaining.session))
                 break
             taken = await self._send_mention(event, delivery, key)
             if taken == "cancelled":
