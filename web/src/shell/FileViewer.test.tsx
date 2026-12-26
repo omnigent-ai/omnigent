@@ -104,6 +104,8 @@ vi.mock("./CommentsPanel", () => ({
     comments,
     addressedComments,
     activeSelection,
+    canAddress,
+    canComment,
     addressCount,
     addressFileCount,
     pendingBodyRef,
@@ -116,6 +118,8 @@ vi.mock("./CommentsPanel", () => ({
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     addressedComments?: any[];
     activeSelection?: { comment_id?: string } | null;
+    canAddress?: boolean;
+    canComment?: boolean;
     addressCount?: number;
     addressFileCount?: number;
     pendingBodyRef?: { current: string };
@@ -123,6 +127,8 @@ vi.mock("./CommentsPanel", () => ({
     <div
       data-testid="comments-panel"
       data-active-comment-id={activeSelection?.comment_id ?? ""}
+      data-can-address={String(!!canAddress)}
+      data-can-comment={String(canComment ?? true)}
       data-selection={JSON.stringify(activeSelection)}
       data-address-count={addressCount}
       data-address-file-count={addressFileCount}
@@ -345,6 +351,7 @@ interface RenderProps {
   onShowChanges?: () => void;
   /** The client the tree reads through, so a test can wait for a query to settle. */
   queryClient?: QueryClient;
+  permissionLevel?: number | null;
 }
 
 /**
@@ -382,6 +389,7 @@ function viewerTree({
   comparisonDiff,
   onShowChanges,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  permissionLevel,
 }: RenderProps = {}) {
   const url = initialSearch ? `/?${initialSearch}` : "/";
   return (
@@ -413,6 +421,7 @@ function viewerTree({
           commentSelection={commentSelection}
           comparisonDiff={comparisonDiff}
           onShowChanges={onShowChanges}
+          permissionLevel={permissionLevel}
         />
       </MemoryRouter>
     </QueryClientProvider>
@@ -1708,6 +1717,27 @@ describe("FileViewer Address All", () => {
       expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-address-count", "2");
     },
   );
+});
+
+describe("FileViewer comment permissions", () => {
+  // Comment-only collaborators (level 5) may write comments but must never
+  // send them to the agent; read-only viewers may do neither.
+  it.each([
+    [1, "false", "false"],
+    [5, "true", "false"],
+    [2, "true", "true"],
+    [4, "true", "true"],
+  ])("level %d → canComment %s, canAddress %s", (level, canComment, canAddress) => {
+    useOptionalCommentSenderMock.mockReturnValue({ mutate: vi.fn(), isPending: false });
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py", permissionLevel: level });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+
+    const panel = screen.getByTestId("comments-panel");
+    expect(panel).toHaveAttribute("data-can-comment", canComment);
+    expect(panel).toHaveAttribute("data-can-address", canAddress);
+  });
 });
 
 describe("FileViewer copy-link button", () => {
