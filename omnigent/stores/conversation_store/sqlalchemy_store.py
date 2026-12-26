@@ -1855,6 +1855,74 @@ def _bulk_insert_conversation_items(session: Session, rows: list[dict[str, Any]]
         session.execute(insert(SqlConversationItem).values(chunk))
 
 
+def _take_pending_positions(
+    session: Session,
+    conversation_id: str,
+    requests: list[tuple[str, str]],
+) -> dict[str, tuple[int, int]]:
+    """Consume (pending ID, receipt ID) pairs under the append's conversation lock.
+
+    Return the position and creation time inherited by each matching receipt.
+    """
+    if not requests:
+        return {}
+    item = SqlConversationItem
+    scope = (
+        item.workspace_id == current_workspace_id(),
+        item.conversation_id == conversation_id,
+    )
+    pending = item.response_id == PENDING_INPUT_RESPONSE_ID
+    # Let the dialect decode binary IDs (D1 transports them as base64 text).
+    lookup = select(type_coerce(item.id, LargeBinary), item.position, item.created_at).where(
+        *scope, pending
+    )
+    batch_size = MAX_PENDING_INPUTS
+    if session.get_bind().dialect.name == "cloudflare_d1":
+        # The delete binds three fixed values and two per primary key.
+        batch_size = min(batch_size, (_D1_MAX_BOUND_PARAMETERS - 3) // 2)
+
+    positions: dict[str, tuple[int, int]] = {}
+    for batch in batched(requests, batch_size):
+        if len(batch) > 1:
+            rows = session.execute(
+                lookup.where(item.id.in_([old for old, _ in batch])).limit(MAX_PENDING_INPUTS + 1)
+            ).all()
+            if not rows:
+                continue
+            by_id = {
+                _binary_id_hex(old_id): (position, created_at)
+                for old_id, position, created_at in rows
+            }
+            if len(by_id) == len(rows) <= MAX_PENDING_INPUTS:
+                # As with sequential deletes, only the first receipt gets the slot.
+                keys = []
+                for pending_id, receipt_id in batch:
+                    key = _binary_id_hex(pending_id)
+                    slot = by_id.pop(key, None)
+                    if slot is not None:
+                        positions[receipt_id] = slot
+                        keys.append((key, slot[1]))
+                session.execute(
+                    delete(item)
+                    .where(*scope, pending, tuple_(item.id, item.created_at).in_(sorted(keys)))
+                    .execution_options(synchronize_session=False)
+                )
+                continue
+
+        # Keep the point lookup for single receipts and ambiguous IDs (the
+        # primary key includes created_at, so an ID alone need not be unique).
+        for pending_id, receipt_id in batch:
+            row = session.execute(lookup.where(item.id == pending_id).limit(1)).first()
+            if row is not None:
+                positions[receipt_id] = (row.position, row.created_at)
+                session.execute(
+                    delete(item).where(
+                        *scope, item.id == pending_id, item.created_at == row.created_at
+                    )
+                )
+    return positions
+
+
 def _to_item(row: SqlConversationItem | Row[Any], data_json: str) -> ConversationItem:
     """
     Convert an item row to a :class:`ConversationItem` entity.
@@ -6733,34 +6801,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                         seen_stable_ids.add(item.stable_id)
                 append_rows.append((item, prepared, search))
 
-            replacements: dict[str, tuple[int, int]] = {}
-            for item, prepared, _ in prepared_rows:
-                if item.replaces_pending_id is None or item.stable_id in deduped_by_id:
-                    continue
-                row = session.execute(
-                    select(
-                        SqlConversationItem.id,
-                        SqlConversationItem.position,
-                        SqlConversationItem.created_at,
-                    )
-                    .where(
-                        SqlConversationItem.workspace_id == workspace_id,
-                        SqlConversationItem.conversation_id == conversation_id,
-                        SqlConversationItem.id == item.replaces_pending_id,
-                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                    )
-                    .limit(1)
-                ).first()
-                if row is not None:
-                    replacements[cast(str, prepared["id"])] = (row.position, row.created_at)
-                    session.execute(
-                        delete(SqlConversationItem).where(
-                            SqlConversationItem.workspace_id == workspace_id,
-                            SqlConversationItem.conversation_id == conversation_id,
-                            SqlConversationItem.id == row.id,
-                            SqlConversationItem.created_at == row.created_at,
-                        )
-                    )
+            replacements = _take_pending_positions(
+                session,
+                conversation_id,
+                [
+                    (item.replaces_pending_id, cast(str, prepared["id"]))
+                    for item, prepared, _ in prepared_rows
+                    if item.replaces_pending_id is not None and item.stable_id not in deduped_by_id
+                ],
+            )
 
             new_pending = {}
             seen_stable_ids = set(deduped_by_id)

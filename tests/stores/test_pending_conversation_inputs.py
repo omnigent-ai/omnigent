@@ -504,6 +504,79 @@ def test_native_receipt_replaces_pending_row_once_and_keeps_order(db_uri, conver
         ) == [committed.id, second.id]
 
 
+@pytest.mark.parametrize("conversation_db_uri", ["shared", "separate"], indirect=True)
+def test_receipts_take_each_pending_position_once_in_one_batch(
+    db_uri, conversation_db_uri, monkeypatch
+):
+    store = SqlAlchemyConversationStore(db_uri, conversation_db_uri)
+    session = store.create_conversation()
+    first, second, waiting = store.append(session.id, [_input(str(i)) for i in range(3)])
+    received_at = first.created_at + 60
+    monkeypatch.setattr(
+        "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: received_at
+    )
+
+    def receipt(pending_id, data):
+        return NewConversationItem(
+            type="message",
+            response_id="native-turn",
+            stable_id=uuid4().hex,
+            replaces_pending_id=pending_id,
+            data=data,
+        )
+
+    batch = [
+        receipt(second.id, second.data),
+        receipt(f"msg_{first.id}", first.data),
+        receipt(first.id, first.data),
+        receipt(uuid4().hex, second.data),
+    ]
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        result = store.append(session.id, batch)
+    assert all(item.deduplicated for item in store.append(session.id, batch))
+    assert store.list_pending_inputs(session.id) == [waiting]
+    assert store.list_items(session.id).data == [result[1], result[0], result[2], result[3]]
+    assert [item.created_at for item in result] == [
+        second.created_at,
+        first.created_at,
+        received_at,
+        received_at,
+    ]
+
+    # One stable-ID probe, one replacement lookup and one full-key delete.
+    reads = [sql for sql in statements if "FROM conversation_items" in sql and "SELECT" in sql]
+    assert len(reads) == 2, reads
+    assert "conversation_items.created_at" in _item_write_predicate(statements)
+
+
+def test_batched_receipt_only_consumes_one_row_for_an_ambiguous_pending_id(db_uri):
+    from omnigent.db.db_models import current_workspace_id
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation()
+    first, second = store.append(session.id, [_input(), _input()])
+    with store._conv_session("test_setup") as db:
+        row = db.get(
+            SqlConversationItem, (current_workspace_id(), session.id, first.id, first.created_at)
+        )
+        assert row is not None
+        values = {column.key: getattr(row, column.key) for column in row.__table__.columns}
+        values.update(created_at=first.created_at + 1, position=2)
+        db.add(SqlConversationItem(**values))
+
+    receipts = [
+        NewConversationItem(
+            type="message", response_id="turn", replaces_pending_id=item.id, data=item.data
+        )
+        for item in (first, second)
+    ]
+    replaced, other = store.append(session.id, receipts)
+    [remaining] = store.list_pending_inputs(session.id)
+    assert remaining.id == first.id
+    assert {replaced.created_at, remaining.created_at} == {first.created_at, first.created_at + 1}
+    assert other.created_at == second.created_at
+
+
 @pytest.mark.parametrize("status", ["in_progress", "failed"])
 def test_factory_receipt_queries_are_absent_from_ordinary_inputs(db_uri, status, monkeypatch):
     # Keep updated_at unchanged so a second boundary cannot add an ORM flush.
