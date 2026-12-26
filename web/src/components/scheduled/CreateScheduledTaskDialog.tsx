@@ -350,7 +350,7 @@ function ScheduledTaskDialogContent({
   /** Seed values applied when opening from a template card. */
   initialName?: string;
   initialPrompt?: string;
-  /** Open on a Jira/Slack/GitHub/Linear trigger template instead of a plain prompt. */
+  /** Open on a Jira/Slack/GitHub/GitLab/Linear trigger template instead of a plain prompt. */
   initialTrigger?: TriggerSource | null;
   /** The owning project selected by a project-scoped setup entry point. */
   initialProject?: { id: string; name: string };

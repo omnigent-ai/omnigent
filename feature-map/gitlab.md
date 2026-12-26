@@ -18,6 +18,9 @@ or GitLab token reads the MR; agent CLI and MCP writes associate it with the ses
   including alongside GitHub and Azure DevOps remotes.
 - `tracking`: successful mutations persist; reads, comments, failures, and replay
   do not create extra associations.
+- `intake`: GitLab is a polling automation/Factory intake source (new issues
+  and/or merge requests in watched projects, incl. nested groups and
+  self-managed/Dedicated instances by project URL); see automation-templates.
 - `render-recovery`: Panel render failures offer **Try again** without removing
   chat, Workspace tabs or mobile Close.
 

@@ -943,7 +943,7 @@ async def test_connection_summary_budgets_deleted_rows_for_a_local_owner(
         app.state.scheduled_task_store.create(
             uuid.uuid4().hex,
             "Source intake",
-            "This automation watches Jira and starts one Omnigent session per matching issue.",
+            "This automation watches GitLab and starts one Omnigent session per matching issue.",
             "FREQ=MINUTELY",
             None,
             uuid.uuid4().hex,
@@ -964,7 +964,7 @@ async def test_connection_summary_budgets_deleted_rows_for_a_local_owner(
     monkeypatch.setattr(module, "CONNECTION_TASK_SCAN_MAX", 5)
     summary = (await client.get(f"/v1/projects/{project}/factory/connections")).json()
     assert summary["sources"] == [
-        {"provider": "jira", "automation_count": 1, "states": ["active"]}
+        {"provider": "gitlab", "automation_count": 1, "states": ["active"]}
     ]
     assert summary["configured_count"] == 1
     assert summary["source_scan_complete"] and not summary["configured_count_more"]

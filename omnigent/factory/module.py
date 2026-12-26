@@ -69,7 +69,7 @@ from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 SHARED_PROJECTS_PAGE = 100
 CONNECTION_TASK_PAGE = 100
 CONNECTION_TASK_SCAN_MAX = 200
-CONNECTION_SOURCES = {"Jira", "Linear", "GitHub", "PagerDuty"}
+CONNECTION_SOURCES = {"Jira", "Linear", "GitHub", "GitLab", "PagerDuty"}
 SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
 SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
 
@@ -286,7 +286,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                 "automation_count": counts[service],
                 "states": sorted(states[service]),
             }
-            for service in ("Jira", "Linear", "GitHub", "PagerDuty")
+            for service in ("Jira", "Linear", "GitHub", "GitLab", "PagerDuty")
             if service in counts
         ]
         count = sum(counts.values()) + slack_count

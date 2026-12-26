@@ -370,11 +370,12 @@ describe("TasksPage list", () => {
     const suggestions = screen.getByTestId("tasks-suggestions");
     expect(within(suggestions).getByText("Suggested")).toBeInTheDocument();
     const cards = within(suggestions).getAllByTestId(/^suggestion-/);
-    expect(cards).toHaveLength(6);
+    expect(cards).toHaveLength(7);
     expect(cards.map((r) => r.getAttribute("data-testid"))).toEqual([
       "suggestion-trigger-jira",
       "suggestion-trigger-slack",
       "suggestion-trigger-github",
+      "suggestion-trigger-gitlab",
       "suggestion-trigger-linear",
       "suggestion-trigger-pagerduty",
       "suggestion-trigger-google_calendar",
@@ -382,6 +383,7 @@ describe("TasksPage list", () => {
     expect(within(suggestions).getByText("Jira tickets")).toBeInTheDocument();
     expect(within(suggestions).getByText("Slack messages")).toBeInTheDocument();
     expect(within(suggestions).getByText("GitHub")).toBeInTheDocument();
+    expect(within(suggestions).getByText("GitLab")).toBeInTheDocument();
     expect(within(suggestions).getByText("Linear issues")).toBeInTheDocument();
     expect(within(suggestions).getByText("PagerDuty incidents")).toBeInTheDocument();
     expect(within(suggestions).getByText("Google Calendar events")).toBeInTheDocument();
@@ -400,11 +402,12 @@ describe("TasksPage list", () => {
     const suggestions = screen.getByTestId("tasks-suggestions");
     expect(screen.getByRole("tab", { name: "Templates" })).toHaveAttribute("aria-selected", "true");
     const cards = within(suggestions).getAllByTestId(/^suggestion-/);
-    expect(cards).toHaveLength(6);
+    expect(cards).toHaveLength(7);
     expect(cards.map((c) => c.getAttribute("data-testid"))).toEqual([
       "suggestion-trigger-jira",
       "suggestion-trigger-slack",
       "suggestion-trigger-github",
+      "suggestion-trigger-gitlab",
       "suggestion-trigger-linear",
       "suggestion-trigger-pagerduty",
       "suggestion-trigger-google_calendar",
@@ -1141,7 +1144,7 @@ describe("trigger templates", () => {
     expect(screen.getByTestId("manual-dialog-open").getAttribute("data-initial-trigger")).toBe("");
   });
 
-  it.each(["jira", "slack", "github", "linear", "pagerduty", "google_calendar"])(
+  it.each(["jira", "slack", "github", "gitlab", "linear", "pagerduty", "google_calendar"])(
     "opens the %s builder from its gallery card",
     (source) => {
       vi.mocked(useViewerId).mockReturnValue("alice");
