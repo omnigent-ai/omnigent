@@ -17,10 +17,13 @@ delivery still can't be confirmed on this runner.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
@@ -1494,3 +1497,285 @@ def test_stranded_wake_rescue_has_nothing_for_a_codex_only_parent() -> None:
     ]
 
     assert subagent_work.latest_wake_eligible_subagent_work(entries) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "delivery_state",
+    [
+        "ready",
+        "disabled_during_reload",
+        "side_chat",
+        "wake_expired",
+        "wake_disabled",
+        "wake_server_disabled",
+    ],
+)
+async def test_child_question_queues_and_wakes_without_completing_child(
+    _clean_subagent_registry: None,
+    delivery_state: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import time
+    import uuid
+
+    from omnigent.runner.tool_dispatch import _drain_inbox
+
+    posted = asyncio.Event()
+    notices = []
+    reload_spec = False
+    resolving = asyncio.Event()
+    release_resolver = asyncio.Event()
+    delivery_ready = asyncio.Event()
+    rate_limited = asyncio.Event()
+    wake_attempts: list[dict[str, Any]] = []
+    clock = [time.time()]
+    if delivery_state in ("wake_expired", "wake_disabled", "wake_server_disabled"):
+        monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    async def wake_transport(request: httpx.Request) -> httpx.Response:
+        wake_attempts.append(json.loads(request.content))
+        if len(wake_attempts) == 1:
+            await delivery_ready.wait()
+            if delivery_state == "wake_expired":
+                clock[0] += 61
+            elif delivery_state == "wake_disabled":
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={**payload, "child_questions_to_parent": False},
+                )
+                assert response.status_code == 204
+            rate_limited.set()
+            return httpx.Response(429, headers={"Retry-After": "0.01"})
+        if delivery_state == "wake_server_disabled" and "question_wake" in wake_attempts[-1]:
+            from omnigent.runtime import child_questions_stamp
+
+            assert child_questions_stamp() is True
+            return httpx.Response(409, json={"error": {"question_wake_not_run": True}})
+        notices.append(wake_attempts[-1])
+        posted.set()
+        return httpx.Response(200, json={"queued": True})
+
+    class QuestionServer(_SnapshotServerClient):
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            if url == f"/v1/sessions/{PARENT_SESSION_ID}/events":
+                if delivery_state in ("wake_expired", "wake_disabled", "wake_server_disabled"):
+                    async with httpx.AsyncClient(
+                        transport=httpx.MockTransport(wake_transport),
+                        base_url="http://example.com",
+                    ) as peer:
+                        return await peer.post(url, **kwargs)
+                notices.append(kwargs["json"])
+                posted.set()
+            return await super().post(url, **kwargs)
+
+    async def resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        if reload_spec:
+            resolving.set()
+            await release_resolver.wait()
+        return AgentSpec(
+            spec_version=1,
+            name="parent",
+            executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
+        )
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
+        spec_resolver=resolver,
+        server_client=QuestionServer(
+            _child_snapshot(sub_agent_name="worker", parent_session_id=PARENT_SESSION_ID),
+            {"agent_id": "parent", "harness": "claude-sdk"},
+        ),
+    )
+    async with _runner_client(app) as client:
+        response = await client.post(
+            "/v1/sessions", json={"session_id": PARENT_SESSION_ID, "agent_id": "parent"}
+        )
+        assert response.status_code == 201
+        entry = subagent_work.register_subagent_work(
+            parent_session_id=PARENT_SESSION_ID,
+            child_session_id=CHILD_SESSION_ID,
+            agent="worker",
+            title="question",
+        )
+        subagent_work.mark_subagent_work_started(CHILD_SESSION_ID)
+        payload = {
+            "type": "child_question",
+            "child_questions_to_parent": True,
+            "generation": uuid.uuid4().hex,
+            "conversation_id": CHILD_SESSION_ID,
+            "elicitation_id": "question",
+            "parent_deadline": time.time() + 60,
+            "questions": [{"question": "Color?", "options": [{"label": "Blue"}]}],
+        }
+        for _ in range(2):
+            response = await client.post(f"/v1/sessions/{PARENT_SESSION_ID}/events", json=payload)
+            assert response.status_code == 200
+            assert response.json() == {
+                "child_question": payload["generation"],
+                "parent_answerable_questions": True,
+            }
+        if delivery_state in ("wake_expired", "wake_disabled", "wake_server_disabled"):
+            subagent_work.register_subagent_work(
+                parent_session_id=PARENT_SESSION_ID,
+                child_session_id="conv_other_child",
+                agent="analyst",
+                title="analysis",
+            )
+            completion = app.state.mark_subagent_terminal_and_wake(
+                "conv_other_child", status="completed", output="Analysis complete"
+            )
+            assert completion.delivered_now and notices == []
+        delivery_ready.set()
+        if delivery_state in ("wake_expired", "wake_disabled", "wake_server_disabled"):
+            await asyncio.wait_for(rate_limited.wait(), 5)
+            wake_tasks = [
+                task
+                for task in asyncio.all_tasks()
+                if getattr(task.get_coro(), "__qualname__", "").endswith(
+                    "._post_subagent_wake_notice"
+                )
+            ]
+            assert len(wake_tasks) == 1
+            await asyncio.wait_for(asyncio.gather(*wake_tasks), 5)
+            await asyncio.wait_for(posted.wait(), 5)
+            assert len(wake_attempts) == (3 if delivery_state == "wake_server_disabled" else 2)
+            assert wake_attempts[0]["data"]["stable_id"] != wake_attempts[-1]["data"]["stable_id"]
+            assert wake_attempts[0]["question_wake"] == {
+                "conversation_id": CHILD_SESSION_ID,
+                "elicitation_id": "question",
+                "generation": payload["generation"],
+                "expires_at": payload["parent_deadline"],
+            }
+            notice = notices[0]["data"]["content"][0]["text"]
+            assert "analysis" in notice and "asks a question" not in notice
+        await asyncio.wait_for(posted.wait(), 3)
+        assert len(notices) == 1
+        inbox = subagent_work._session_inboxes_ref[PARENT_SESSION_ID]
+        assert inbox.qsize() == 1
+        if delivery_state in ("wake_expired", "wake_disabled", "wake_server_disabled"):
+            drained = await _drain_inbox(inbox)
+            assert "conv_other_child completed" in drained and "Blue" not in drained
+            assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is entry
+            assert entry.status == "running" and not entry.delivered
+            return
+        if delivery_state == "side_chat":
+            from omnigent.entities import Conversation
+            from omnigent.harnesses.codex_native import app_server, bridge
+            from omnigent.server import feature_flags
+            from omnigent.server.routes._sessions.common import (
+                _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY,
+            )
+            from omnigent.server.routes._sessions.orchestration import (
+                _forward_codex_side_chat_turn,
+            )
+            from omnigent.server.schemas import SessionEventInput
+            from tests.runner.test_app_sessions_native_events_lifecycle import (
+                _RecordingCodexAppServerClient,
+            )
+
+            side_parent_id = "conv_side_parent"
+            monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "bridge")
+            bridge.write_bridge_state(
+                bridge.bridge_dir_for_bridge_id(side_parent_id),
+                bridge.CodexNativeBridgeState(
+                    session_id=side_parent_id,
+                    socket_path="ws://example.com/app-server",
+                    thread_id="thread_parent",
+                    codex_home=str(tmp_path / "codex-home"),
+                ),
+            )
+            peer = _RecordingCodexAppServerClient("ws://example.com/app-server", "runner")
+            monkeypatch.setattr(app_server, "client_for_transport", lambda *args, **kwargs: peer)
+            monkeypatch.setattr(feature_flags, "_serving_feature_flags", None)
+            side_child = Conversation(
+                id="conv_side_child",
+                created_at=0,
+                updated_at=0,
+                root_conversation_id=side_parent_id,
+                parent_conversation_id=side_parent_id,
+                labels={_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "thread_side"},
+            )
+            side_turn = SessionEventInput(
+                type="message", data={"content": [{"type": "input_text", "text": "Follow up"}]}
+            )
+
+            async def standalone_runner(request: httpx.Request) -> httpx.Response:
+                # The runner process receives only the wire stamp, not the server provider.
+                feature_flags.serve_feature_flags(None)
+                return await client.post(request.url.path, json=json.loads(request.content))
+
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(standalone_runner), base_url="http://example.com"
+            ) as server_to_runner:
+                for legacy in (False, True, False):
+                    if legacy:
+                        response = await client.post(
+                            f"/v1/sessions/{side_parent_id}/events",
+                            json={
+                                "type": "message",
+                                "content": side_turn.data["content"],
+                                "codex_side_thread_id": "thread_side",
+                            },
+                        )
+                        assert response.status_code == 202, response.text
+                        assert await _drain_inbox(inbox) == "Inbox is empty — no completed tasks."
+                        assert inbox.qsize() == 1
+                    else:
+                        feature_flags.serve_feature_flags(
+                            lambda: feature_flags.FeatureFlags(
+                                enabled_features=frozenset(
+                                    {feature_flags.Feature.CHILD_QUESTIONS_TO_PARENT}
+                                )
+                            )
+                        )
+                        await _forward_codex_side_chat_turn(
+                            side_child, side_turn, server_to_runner
+                        )
+                        from omnigent.runner.tool_dispatch import _ungranted_tool_reason
+
+                        assert (
+                            _ungranted_tool_reason(
+                                "sys_session_answer_question", await resolver("parent")
+                            )
+                            is None
+                        )
+                assert [method for method, _ in peer.requests] == ["turn/start"] * 3
+        assert "Blue" in await _drain_inbox(inbox)
+        assert subagent_work.get_subagent_work(CHILD_SESSION_ID) is entry
+        assert entry.status == "running" and not entry.delivered
+        try:
+            if delivery_state == "disabled_during_reload":
+                reload_spec = True
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={
+                        "type": "message",
+                        "agent_id": "parent",
+                        "agent_revision": uuid.uuid4().hex,
+                        "harness_override": "claude-sdk",
+                        "content": [{"type": "text", "text": "Continue"}],
+                    },
+                )
+                assert response.status_code == 202
+                await asyncio.wait_for(resolving.wait(), 3)
+            payload["generation"] = uuid.uuid4().hex
+            async with asyncio.timeout(3):
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={**payload, "child_questions_to_parent": False},
+                )
+                assert response.status_code == 204
+                response = await client.post(
+                    f"/v1/sessions/{PARENT_SESSION_ID}/events",
+                    json={
+                        key: value
+                        for key, value in payload.items()
+                        if key != "child_questions_to_parent"
+                    },
+                )
+                assert response.status_code == 204
+            assert inbox.empty() and len(notices) == 1
+        finally:
+            release_resolver.set()

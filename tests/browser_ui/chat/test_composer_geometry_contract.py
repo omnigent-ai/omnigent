@@ -478,6 +478,71 @@ def test_mention_tokens_overlay_the_textarea_text(
         assert mirror[edge] == pytest.approx(field[edge], abs=TOLERANCE)
 
 
+_QUOTED_PASSAGE = " ".join(
+    f"Passage sentence {index} runs long enough to truncate in the quote card."
+    for index in range(4)
+)
+# The card is whichever element paints the quote's left accent border.
+_REPLY_QUOTE_PARTS = """row => {
+    const rect = element => {
+        const {x, y, width, height} = element.getBoundingClientRect();
+        return {x, y, width, height};
+    };
+    const card = [row, ...row.querySelectorAll('*')].find(
+        element => parseFloat(getComputedStyle(element).borderLeftWidth) > 0);
+    return {
+        card: rect(card),
+        preview: rect(row.querySelector('blockquote span')),
+        remove: rect(row.querySelector('[aria-label="Remove quote"]')),
+    };
+}"""
+
+
+@pytest.mark.parametrize("engine", ["textarea", "codemirror"])
+def test_reply_quote_dismiss_sits_centered_inside_its_card(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    engine: str,
+) -> None:
+    chat = chat_session_contract
+    seed_items(
+        chat,
+        [
+            message_item("quote-assistant", "assistant", _QUOTED_PASSAGE, response_id="quote"),
+            message_item("quote-user", "user", "Share a passage", response_id="quote"),
+        ],
+    )
+    if engine == "codemirror":
+        chat.contract.json(
+            "/v1/info", {"single_user": True, "features": {"chat_composer_codemirror": True}}
+        )
+    open_live(page, chat, DESKTOP)
+    if engine == "codemirror":
+        expect(page.get_by_label("Message the agent")).to_have_class(
+            re.compile(r"\bcm-content\b"), timeout=30_000
+        )
+    passage = page.locator('[data-role="assistant"]').get_by_text(_QUOTED_PASSAGE, exact=True)
+    passage.evaluate(
+        """element => {
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            window.getSelection().removeAllRanges();
+            window.getSelection().addRange(range);
+            document.dispatchEvent(new Event("selectionchange"));
+        }"""
+    )
+    page.get_by_role("button", name="Reply", exact=True).click()
+    quote = page.get_by_test_id("composer-reply-quote")
+    expect(quote).to_have_count(1)
+    expect(quote.get_by_role("button", name="Remove quote")).to_be_visible()
+    parts = quote.evaluate(_REPLY_QUOTE_PARTS)
+    card, remove = parts["card"], parts["remove"]
+    assert card["x"] <= remove["x"], parts
+    assert right_inset(card, remove) >= 0, parts
+    assert_same_vertical_center(card, remove)
+    assert_no_overlap(parts["preview"], remove)
+
+
 @pytest.mark.parametrize("surface", ["landing", "live"])
 @pytest.mark.parametrize("viewport", [PHONE, DESKTOP], ids=["phone", "desktop"])
 def test_picker_rows_follow_the_row_grid(

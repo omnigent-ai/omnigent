@@ -58,6 +58,7 @@ from omnigent.db.db_models import (
 )
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
+    EnvelopeCipherUnavailableError,
     EnvelopeDecodeError,
     EnvelopedJSON,
     EnvelopedText,
@@ -125,6 +126,7 @@ LABEL_ROUTINE_PAYLOAD_KEY = "label_routine"
 TICKET_OWNER_PAYLOAD_KEY = "ticket_owner_id"
 # Readers must hide this key before digest workers begin writing frozen manifests.
 BATCH_PAYLOAD_KEY = "notification_batch"
+AGENT_MENTIONS_KEY = "agent_mentions_v1"
 BATCH_TEXT_MAX_BYTES = 8192
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
@@ -1529,11 +1531,13 @@ class SqlAlchemyProjectTicketStore:
         waiting: str | None = None,
         recipient: str | None = None,
         remote: bool = False,
+        clear_ask: Callable[[TicketEvent], bool] | None = None,
     ) -> bool:
         """Append once under the ticket lock, only while its snapshot is current.
 
         A *recipient* delivers the reminder to that one session instead of the digest;
         *waiting* also clears that label, and needs a recipient.
+        *clear_ask* can settle the latest ask under the same ticket lock.
         """
         _check_actor(actor, self._session_ids)
         if waiting is not None and recipient is None:
@@ -1560,6 +1564,25 @@ class SqlAlchemyProjectTicketStore:
                     return False
                 row.labels = [label for label in row.labels if label["key"] != "waiting"]
                 payload["changes"] = {"labels": row.labels}
+            if clear_ask is not None and any(
+                label["key"] == "needs-human" for label in row.labels
+            ):
+                try:
+                    latest = select_envelope_rows(
+                        session, _latest_event_query(key, "ask"), SqlProjectTicketEvent
+                    )
+                    latest_ask = _event(latest[0], self._session_ids) if latest else None
+                except (EnvelopeDecodeError, EnvelopeCipherUnavailableError):
+                    _logger.warning("Board scan skipped unreadable ask on T-%s", snapshot.number)
+                    latest_ask = None
+                if latest_ask is not None and clear_ask(latest_ask):
+                    from omnigent.factory.asks import without_needs_human
+
+                    row.labels = without_needs_human(row.labels)
+                    payload["changes"] = {"labels": row.labels}
+                    payload["cleared_needs_human"] = True
+                    payload["cleared_by"] = "merge"
+                    payload["text"] += " The merge ask was cleared because this PR has merged."
             if recipient is not None:
                 # Version 1 readers defer unknown versions until the normal retry window ends.
                 payload[BATCH_PAYLOAD_KEY] = {
@@ -2784,6 +2807,60 @@ class SqlAlchemyProjectTicketStore:
         return run_write_transaction(
             self._session_immediate, "update_ticket_notification_route", write
         )
+
+    def save_agent_mentions(
+        self,
+        event: TicketEvent,
+        mention_ids: Sequence[str],
+        *,
+        enabled: Callable[[], bool],
+        accepted: bool = False,
+    ) -> TicketEvent | None:
+        """Claim one fan-out, or acknowledge a standalone claim, without advancing its route."""
+        if current_workspace_id() != event.workspace_id:
+            raise TicketStoreError("mention delivery requires its workspace scope")
+
+        # SQLite locks at transaction entry. Recheck before writing in case the lock waited.
+        if not enabled():
+            return None
+
+        def write(session: Session) -> TicketEvent | None:
+            row = get_envelope_row(
+                session,
+                SqlProjectTicketEvent,
+                (event.workspace_id, event.project_id, event.ticket_id, event.id),
+                with_for_update=True,
+            )
+            if row is None or row.notification_state != NOTIFICATION_PENDING:
+                return None
+            metadata = row.payload.get(BATCH_PAYLOAD_KEY, {})
+            route = metadata.get("immediate_route")
+            # A changed route invalidates recipient exclusions. An empty claim sends nothing.
+            if mention_ids and route != event.payload.get(BATCH_PAYLOAD_KEY, {}).get(
+                "immediate_route"
+            ):
+                return None
+            if accepted:
+                saved = metadata.get(AGENT_MENTIONS_KEY, {})
+                if route or not all(key in saved for key in mention_ids):
+                    return None
+                claims = {**saved, **dict.fromkeys(mention_ids, "accepted")}
+            else:
+                if AGENT_MENTIONS_KEY in metadata:
+                    return None
+                claims = dict.fromkeys(mention_ids, "spent")
+            payload = {
+                **row.payload,
+                BATCH_PAYLOAD_KEY: {**metadata, AGENT_MENTIONS_KEY: claims},
+            }
+            if not enabled() or not _update_notifications(
+                session, [(row, NOTIFICATION_PENDING)], [payload]
+            ):
+                return None
+            set_committed_value(row, "payload", payload)
+            return _event(row, self._session_ids)
+
+        return run_write_transaction(self._session_immediate, "save_ticket_agent_mentions", write)
 
     def reserve_notification_batch(
         self,

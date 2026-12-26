@@ -527,9 +527,7 @@ def test_denied_transcript_read_is_not_cached_as_zero_cost(
     monkeypatch.setattr("omnigent.llms.context_window.compute_llm_cost", lambda *a, **k: 0.25)
     transcript_path = tmp_path / "parent.jsonl"
     transcript_path.write_text(_priced_assistant_line("a1") + "\n", encoding="utf-8")
-    expected = forwarder.compute_transcript_cumulative_cost(
-        transcript_path, include_sidechains=False
-    )
+    expected = bridge.compute_transcript_cumulative_cost(transcript_path, include_sidechains=False)
     assert expected is not None
     cache: dict[Path, Any] = {}
 

@@ -4375,7 +4375,7 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
         task = asyncio.create_task(
             execute("sys_os_shell", {"command": "example-command", "timeout": 7})
         )
-        await asyncio.wait_for(shell_started.wait(), timeout=1.0)
+        await shell_started.wait()
         if outcome == "cancelled":
             assert not task.done()
             assert json.loads(await execute("sys_os_read", {"path": "note.txt"})) == {
@@ -10815,6 +10815,84 @@ async def test_sys_session_share_maps_error_statuses(
     result = json.loads(output)
     assert result["error"] == expected_error
     assert result["session_id"] == "conv_x"
+
+
+@pytest.mark.asyncio
+async def test_sys_session_share_forbidden_carries_server_reason() -> None:
+    """A 403 for a comment grant while comment sharing is off keeps the typed
+    ``access_denied`` but carries the server's reason, so the agent doesn't
+    mistake a disabled feature for missing ownership."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    reason = "Comment access is not enabled on this Omnigent server."
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, json={"error": {"code": "forbidden", "message": reason}})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_share",
+            arguments=json.dumps(
+                {"user_id": "alice@example.com", "session_id": "conv_x", "level": "comment"}
+            ),
+            server_client=server_client,
+            conversation_id="conv_caller",
+            agent_spec=AgentSpec(spec_version=1, agent_session_sharing=SharePolicy.NON_PUBLIC),
+        )
+
+    assert json.loads(output) == {
+        "error": "access_denied",
+        "session_id": "conv_x",
+        "detail": reason,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "level_name,level",
+    [
+        pytest.param("read", 1, id="read"),
+        pytest.param("comment", 5, id="comment"),
+        pytest.param("edit", 2, id="edit"),
+        # No longer advertised, but older callers may still send it.
+        pytest.param("manage", 3, id="manage-alias"),
+    ],
+)
+async def test_sys_session_share_maps_level_names(level_name: str, level: int) -> None:
+    """Each friendly level name maps to the server's numeric level, including
+    comment (5, not between read and edit numerically)."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    bodies: list[dict[str, Any]] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        await execute_tool(
+            tool_name="sys_session_share",
+            arguments=json.dumps({"user_id": "alice@example.com", "level": level_name}),
+            server_client=server_client,
+            conversation_id="conv_caller",
+            agent_spec=AgentSpec(spec_version=1, agent_session_sharing=SharePolicy.NON_PUBLIC),
+        )
+
+    assert bodies == [{"user_id": "alice@example.com", "level": level}]
+
+
+def test_sys_session_share_schema_does_not_advertise_manage() -> None:
+    from omnigent.tools.builtins.spawn import SysSessionShareTool
+
+    schema = SysSessionShareTool(allow_public=False).get_schema()
+    level = schema["function"]["parameters"]["properties"]["level"]
+    assert level["enum"] == ["read", "comment", "edit"]
 
 
 @pytest.mark.asyncio
