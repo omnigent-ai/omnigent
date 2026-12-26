@@ -1866,6 +1866,19 @@ def test_build_hook_settings_registers_policy_hooks_when_omnigent_server_url_set
     )
     # The forwarder's status hook must survive (the policy hook is appended).
     assert any("evaluate-policy" not in cmd for cmd in user_prompt_cmds)
+    # Claude runs the tool when a hook times out, so an unanswered ASK needs the day-long wait.
+    policy_timeouts = {
+        event: [
+            policy_hook.get("timeout")
+            for entry in hooks[event]
+            for policy_hook in entry["hooks"]
+            if "evaluate-policy" in policy_hook["command"]
+        ]
+        for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit")
+    }
+    assert policy_timeouts == {event: [86400] for event in policy_timeouts}
+    # The hook must answer before Claude's timer, but not give up on the approval early.
+    assert "--max-time 86340 " in pre_tool_use_cmd
 
 
 def test_build_hook_settings_captures_observer_stderr(tmp_path: Path) -> None:

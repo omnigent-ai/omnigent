@@ -354,9 +354,9 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 # on its MCP stdout. Standard MCP notification — unrelated to the
 # experimental Claude Channels feature that this module no longer
 # uses.
-# Match Claude's default until an explicit evaluate-policy timeout is configured.
-# If that timeout changes, use this same constant for it and the deadline.
-_CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
+# Claude runs the tool when a policy hook times out, so hold an unanswered ASK for a day,
+# like PermissionRequest. The hook's own deadline derives from this same value.
+_CLAUDE_POLICY_HOOK_TIMEOUT_S = 86400.0
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
 # A new session's relay is advertised only after its MCP tools are listed, which the
 # runner bounds by TOOLS_CHANGED_READY_TIMEOUT_S; callers stop waiting at that bound.
@@ -3229,6 +3229,7 @@ def build_hook_settings(
             "command": policy_allow_cache.guarded_hook_command(
                 bridge_dir, evaluate_policy_command
             ),
+            "timeout": int(_CLAUDE_POLICY_HOOK_TIMEOUT_S),
         }
 
         # AskUserQuestion needs no PreToolUse forwarder: Claude Code raises its
