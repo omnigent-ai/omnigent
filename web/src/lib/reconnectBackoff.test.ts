@@ -8,6 +8,7 @@ import {
   RECONNECT_MAX_MS,
   RECONNECT_STRETCH_AFTER,
   RECONNECT_STRETCHED_MAX_MS,
+  scheduledReconnectDelay,
 } from "./reconnectBackoff";
 import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
 
@@ -81,8 +82,10 @@ describe("nextReconnectDelay under a rate limit", () => {
     noteRateLimited(20_000);
     expect(nextReconnectDelay(1, false)).toBe(20_000);
     expect(nextReconnectDelay(12, false)).toBe(20_000);
+    expect(scheduledReconnectDelay(30_000, false)).toBe(20_000);
     vi.advanceTimersByTime(20_000);
     expect(nextReconnectDelay(1, false)).toBe(RECONNECT_BASE_MS / 2);
+    expect(scheduledReconnectDelay(30_000, false)).toBe(15_000);
   });
 });
 

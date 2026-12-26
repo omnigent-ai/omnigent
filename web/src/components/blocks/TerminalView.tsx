@@ -66,6 +66,8 @@ import {
 } from "@/lib/terminals";
 import { getSessionHost, markHostKeyless, isHostKeyless } from "@/lib/sessionHost";
 import { noteTerminalInput } from "@/lib/terminalInputTimes";
+import { scheduledReconnectDelay } from "@/lib/reconnectBackoff";
+import { closeReasonRetryAfterMs, noteRateLimited, rateLimitWaitMs } from "@/lib/throttleWindow";
 import {
   TerminalClipboardPrompt,
   type TerminalClipboardDecision,
@@ -106,7 +108,7 @@ export const RECONNECT_BACKOFF_MS = [
   500, 1000, 2000, 4000, 8000, 15000,
   // Then hold at 30s for the rest of a ~5-minute budget, so a longer
   // outage still auto-recovers at a calm cadence instead of dead-ending.
-  30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000,
+  30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000,
 ] as const;
 
 /**
@@ -972,6 +974,10 @@ export function TerminalView({
       setReconnectPending(false);
       return;
     }
+    if (state.code === 1013) {
+      const retryAfterMs = closeReasonRetryAfterMs(state.reason);
+      if (retryAfterMs !== null) noteRateLimited(retryAfterMs);
+    }
     // A connection that survived RECONNECT_STABLE_MS before dropping
     // is a fresh outage — restore the full retry budget before
     // charging this attempt.
@@ -986,7 +992,7 @@ export function TerminalView({
       setReconnectPending(false);
       return;
     }
-    const delay = RECONNECT_BACKOFF_MS[reconnectAttemptsRef.current];
+    const delay = scheduledReconnectDelay(RECONNECT_BACKOFF_MS[reconnectAttemptsRef.current]);
     reconnectAttemptsRef.current += 1;
     setReconnectPending(true);
     // Re-dial on whichever fires first: the backoff timer (visible
@@ -1000,9 +1006,16 @@ export function TerminalView({
       disposeActiveSession();
       setConnectAttempt((attempt) => attempt + 1);
     };
-    const timer = window.setTimeout(redial, delay);
+    let timer = window.setTimeout(redial, delay);
     const onVisible = () => {
-      if (document.visibilityState === "visible") redial();
+      if (document.visibilityState !== "visible") return;
+      const waitMs = rateLimitWaitMs();
+      if (waitMs <= 0) {
+        redial();
+        return;
+      }
+      window.clearTimeout(timer);
+      timer = window.setTimeout(redial, waitMs);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
