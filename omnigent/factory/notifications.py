@@ -1464,7 +1464,7 @@ class FactoryNotifications:
                 await self._settle_all(
                     own_events,
                     NOTIFICATION_SKIPPED,
-                    Decision(role_id=session_role(router), message="Router's own digest skipped"),
+                    Decision("routine", session_role(router), "Router's own digest skipped"),
                 )
                 group = [event for event in group if event.actor.session_id != router.id]
                 if not group:
@@ -2081,6 +2081,9 @@ class FactoryNotifications:
                         )
                         if not handoff_started:
                             return None
+                        # A frozen route resumes without looking up the missing roles again.
+                        if event.notification_state == NOTIFICATION_PENDING:
+                            decision.record_misses(event)
                         event = replace(event, notification_state=claimed_state)
             pending = False
             ambiguous_recipients: set[str] = set()
@@ -2808,7 +2811,7 @@ class FactoryNotifications:
             sessions = [self._role_session(project, roles[role_id]) for role_id in mentioned]
             # A router fallback or another named role may take the turn on its own.
             for role_id, session in zip(mentioned, sessions, strict=True):
-                if session is None:
+                if session is None and event.notification_state == NOTIFICATION_PENDING:
                     decision.missed.append(("no_taker", role_id))
             tier = [delivery(session, MENTIONED) for session in sessions if session is not None]
             away = [[delivery(router, MENTIONED_AWAY)]] if router is not None else []

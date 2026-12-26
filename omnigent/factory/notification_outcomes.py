@@ -38,8 +38,12 @@ class Decision:
         elif state == NOTIFICATION_DIGEST_PENDING and self.reason == "relay_limit":
             # The digest still goes to the router, but the relay was suppressed.
             record_miss(event, self.reason, self.role_id)
+        self.record_misses(event)
+
+    def record_misses(self, event: PendingNotification | TicketEvent) -> None:
         for reason, role_id in self.missed:
             record_miss(event, reason, role_id)
+        self.missed.clear()
 
 
 @telemetry_guarded
