@@ -60,6 +60,8 @@ from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     DeliveryClaim,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -2437,6 +2439,57 @@ async def test_transfer_terminal_authorizes_sessions_and_proxies_to_runner(
     assert target.host_id == "host_arca"
     assert target.workspace == "/home/alice/workspace"
     assert target.git_branch == "feature/clear"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_labels", "target_labels", "expected_status"),
+    [
+        pytest.param({}, {PROJECT_IDENTITY_LABEL_KEY: "ident_1"}, 400, id="ordinary-to-role"),
+        pytest.param(
+            {}, {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}, 400, id="ordinary-to-role-descendant"
+        ),
+        # A role's /clear or /fork moves its pane into its replacement.
+        pytest.param(
+            {PROJECT_IDENTITY_LABEL_KEY: "ident_1"},
+            {PROJECT_IDENTITY_LABEL_KEY: "ident_1"},
+            200,
+            id="role-to-its-continuation",
+        ),
+        pytest.param(
+            {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+            {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+            200,
+            id="role-descendant-to-its-continuation",
+        ),
+    ],
+)
+async def test_transfer_terminal_into_a_role_needs_a_role_source(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    source_labels: dict[str, str],
+    target_labels: dict[str, str],
+    expected_status: int,
+) -> None:
+    """A role's session takes only a pane its role's runner started, never another's."""
+    conversation_store: _ConversationStore = app.state.test_conversation_store
+    source = conversation_store.get_conversation("79b22ebd2309e48fdeb450c65611d51b")
+    target = conversation_store.get_conversation("5d29bee4350489d66feafecfebd94a97")
+    assert source is not None and target is not None
+    source.labels = source_labels
+    target.labels = target_labels
+    fake_runner = _FakeRunnerClient(
+        payload={"id": "terminal_claude_main", "session_id": target.id}
+    )
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+
+    resp = await client.post(
+        f"/v1/sessions/{source.id}/resources/terminals/terminal_claude_main/transfer",
+        json={"target_session_id": target.id},
+    )
+
+    assert resp.status_code == expected_status, resp.text
+    assert bool(fake_runner.post_json_calls) == (expected_status == 200)
 
 
 @pytest.mark.asyncio

@@ -49,7 +49,7 @@ from omnigent.entities.session_resources import (
     session_resource_view_to_dict,
 )
 from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError, WrongReplicaError
-from omnigent.factory.role_launch import require_role_runner_launch
+from omnigent.factory.role_launch import require_role_runner_launch, require_role_terminal_source
 from omnigent.host.frames import PullRequestVouch
 from omnigent.host.workspace_tokens import mint_token
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
@@ -2753,7 +2753,8 @@ def register_resources_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         await require_session_scope(request, target_session_id)
-        await _validate_session(target_session_id, request, LEVEL_OWNER)
+        target = await _validate_session(target_session_id, request, LEVEL_OWNER)
+        require_role_terminal_source(conv.labels or {}, target.labels or {})
 
         user_id = _get_user_id(request, auth_provider)
         # Sub-agents inherit their parent's host; check the host the terminal runs on.

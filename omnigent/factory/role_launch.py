@@ -114,6 +114,18 @@ def require_role_runner_launch(labels: Mapping[str, Any], body: Mapping[str, Any
         )
 
 
+def require_role_terminal_source(
+    source_labels: Mapping[str, Any], target_labels: Mapping[str, Any]
+) -> None:
+    """Reject moving a terminal into a role's session from a session that isn't one."""
+    # A role's pane comes from its runner's validated launch; a /clear or /fork keeps it.
+    if role_requires_approval(target_labels) and not role_requires_approval(source_labels):
+        raise OmnigentError(
+            "A Factory role's session can only take a terminal from another role's session",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def role_create_permission_args(harness: str | None, mode: str) -> list[str] | None:
     """A role override must be a valid session-create choice and preserve approval."""
     try:
