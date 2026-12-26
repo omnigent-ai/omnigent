@@ -7687,6 +7687,7 @@ async def _launch_runner_on_host_impl(
     replace_move_claim: bool = False,
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
+    expected_host_id: str | None = None,
 ) -> _HostLaunchAttempt:
     """
     Ask a host to spawn a runner for a session and capture the result.
@@ -7735,6 +7736,12 @@ async def _launch_runner_on_host_impl(
                 error_code="session_not_found",
                 error="session was deleted while its relaunch was in flight",
             )
+        if expected_host_id is not None and fresh.host_id != expected_host_id:
+            return _HostLaunchAttempt(
+                runner_id=fresh.runner_id or "",
+                error_code="session_binding_changed",
+                error="the session's host changed before runner launch",
+            )
         from omnigent.server.managed_hosts import is_move_claim
 
         if is_move_claim(fresh.runner_id) and not replace_move_claim:
@@ -7772,6 +7779,7 @@ async def _launch_runner_on_host_impl(
             replace_move_claim=replace_move_claim,
             recovery=recovery,
             recovery_allowed=recovery_allowed,
+            **({"expected_host_id": expected_host_id} if expected_host_id is not None else {}),
         )
         # Re-insert so the plain dict's insertion order is newest-last, then
         # evict from the front once past the cap.
@@ -7839,6 +7847,7 @@ async def _launch_runner_on_host_locked(
     replace_move_claim: bool = False,
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
+    expected_host_id: str | None = None,
 ) -> _HostLaunchAttempt:
     """The launch round-trip proper; runs under the conversation's lock."""
     from dataclasses import replace
@@ -7879,14 +7888,18 @@ async def _launch_runner_on_host_locked(
             )
         recovery = launching
     try:
-        # Only while the runner is still the one this launch read, so a claim a
-        # move took meanwhile isn't overwritten. The host may have changed: an
-        # admitted launch still goes ahead after its host is revoked.
+        # Do not overwrite a newer runner claim. A host constraint also survives
+        # admission; unconstrained launches may outlive host revocation.
+        binding_options: dict[str, Any] = (
+            {"expected_binding": conv}
+            if expected_host_id is not None
+            else {"expected_runner": conv}
+        )
         bound_conv = await asyncio.to_thread(
             conversation_store.replace_runner_id,
             conv.id,
             new_runner_id,
-            expected_runner=conv,
+            **binding_options,
         )
     except ValueError:
         return _HostLaunchAttempt(

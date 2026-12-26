@@ -1,0 +1,349 @@
+"""Guard runner-only wake limits, host binding and reported outcomes on real stores."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from omnigent.entities import Conversation
+from omnigent.host.frames import (
+    HostHelloFrame,
+    HostLaunchRunnerFrame,
+    HostRunnerStatusFrame,
+    HostStopRunnerFrame,
+    decode_host_frame,
+)
+from omnigent.runner.identity import token_bound_runner_id
+from omnigent.runner.routing import RunnerRouter
+from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.server import session_wake
+from omnigent.server.host_registry import (
+    HostConnection,
+    HostLaunchResult,
+    HostRegistry,
+    RunnerExitReports,
+)
+from omnigent.server.managed_hosts import (
+    ManagedLaunchTracker,
+    ManagedSandboxConfig,
+    ManagedSandboxDeployment,
+    launch_managed_host,
+)
+from omnigent.server.routes._sessions.orchestration import ensure_runner_connected
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
+from tests.server.helpers import FakeRunnerWebSocket, FakeSandboxLauncher, HostStartInvocation
+
+
+@dataclass
+class _HostPeer:
+    """Answer the host protocol at the external process boundary."""
+
+    connection: HostConnection
+    tunnels: TunnelRegistry
+    status: str | None = "dead"
+    refused: bool = False
+    started: list[str] = field(default_factory=list)
+    status_entered: asyncio.Event = field(default_factory=asyncio.Event)
+    status_release: asyncio.Event | None = None
+
+    def connect_runner(self, runner_id: str) -> None:
+        self.tunnels.register(
+            runner_id,
+            FakeRunnerWebSocket(),
+            HelloFrame(
+                runner_version="0.1.0-test",
+                frame_protocol_version=1,
+                harnesses=["claude-native"],
+                envs=["os_sandbox"],
+            ),
+            owner=None,
+        )
+
+    async def serve(self) -> None:
+        while (outbound := await self.connection.outbound_queue.get()) is not None:
+            assert isinstance(outbound.data, str)
+            frame = decode_host_frame(outbound.data)
+            if isinstance(frame, HostRunnerStatusFrame):
+                self.status_entered.set()
+                if self.status_release is not None:
+                    await self.status_release.wait()
+                future = self.connection.pending_runner_status.get(frame.request_id)
+                if future is not None and not future.done():
+                    status = "alive" if frame.runner_id in self.started else self.status
+                    future.set_result({"status": status})
+            elif isinstance(frame, HostLaunchRunnerFrame):
+                if self.refused:
+                    result: HostLaunchResult = {
+                        "status": "failed",
+                        "error_code": "harness_not_configured",
+                        "error": "The requested harness is unavailable.",
+                    }
+                else:
+                    runner_id = token_bound_runner_id(frame.binding_token)
+                    self.started.append(runner_id)
+                    self.connect_runner(runner_id)
+                    result = {"status": "launched"}
+                self.connection.pending_launches[frame.request_id].set_result(result)
+            elif isinstance(frame, HostStopRunnerFrame):
+                self.connection.pending_stops[frame.request_id].set_result({"status": "stopped"})
+            else:
+                raise AssertionError(f"Unexpected host frame: {type(frame).__name__}")
+
+
+@dataclass
+class _WakeEnv:
+    store: SqlAlchemyConversationStore
+    hosts: HostStore
+    provider: FakeSandboxLauncher
+    state: Any
+    router: RunnerRouter
+    conv: Conversation
+    peers: list[_HostPeer]
+
+    @property
+    def peer(self) -> _HostPeer:
+        return self.peers[-1]
+
+    def stop_host(self) -> None:
+        self.hosts.set_offline(self.host_id)
+        self.state.host_registry.deregister(self.host_id)
+
+    @property
+    def host_id(self) -> str:
+        assert self.conv.host_id is not None
+        return self.conv.host_id
+
+    def session(self) -> Conversation:
+        current = self.store.get_conversation(self.conv.id)
+        assert current is not None
+        return current
+
+
+@asynccontextmanager
+async def wake_environment(db_uri: str) -> AsyncIterator[_WakeEnv]:
+    """Keep storage, routing and tunnel registries real; fake only the remote processes."""
+    hosts, store = HostStore(db_uri), SqlAlchemyConversationStore(db_uri)
+    registry, tunnels = HostRegistry(), TunnelRegistry()
+    peers: list[_HostPeer] = []
+    serving: list[asyncio.Task[None]] = []
+    loop = asyncio.get_running_loop()
+
+    def attach(start: HostStartInvocation) -> None:
+        connection = registry.register(
+            start.host_id,
+            FakeRunnerWebSocket(),
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name=start.host_name),
+            owner=None,
+        )
+        peer = _HostPeer(connection, tunnels)
+        peers.append(peer)
+        serving.append(asyncio.create_task(peer.serve()))
+
+    def register(start: HostStartInvocation) -> None:
+        hosts.upsert_on_connect(
+            start.host_id, start.host_name, "owner@example.com", managed_token=start.token
+        )
+        loop.call_soon_threadsafe(attach, start)
+
+    provider = FakeSandboxLauncher(can_resume=True, on_host_start=register)
+    deployment = ManagedSandboxDeployment.single(
+        ManagedSandboxConfig(
+            server_url="https://server.example.com",
+            launcher_factory=lambda: provider,
+            token_ttl_s=3600,
+            provider=provider.provider,
+        )
+    )
+    launch = await launch_managed_host(
+        config=deployment, owner="owner@example.com", host_store=hosts
+    )
+    conv = store.create_conversation(
+        host_id=launch.host_id, workspace=launch.workspace, harness_override="claude-native"
+    )
+    router = RunnerRouter(
+        registry=tunnels, conversation_store=store, host_registry=registry, host_store=hosts
+    )
+    state = SimpleNamespace(
+        host_store=hosts,
+        host_registry=registry,
+        tunnel_registry=tunnels,
+        sandbox_config=deployment,
+        managed_launches=ManagedLaunchTracker(),
+        runner_exit_reports=RunnerExitReports(),
+    )
+    try:
+        await asyncio.sleep(0)
+        yield _WakeEnv(store, hosts, provider, state, router, conv, peers)
+    finally:
+        task = session_wake.wake_starts.get(conv.id)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        session_wake.wake_starts.pop(conv.id, None)
+        session_wake.wake_start_failures.pop(conv.id, None)
+        for task in serving:
+            task.cancel()
+        await asyncio.gather(*serving, return_exceptions=True)
+        await router.aclose()
+
+
+async def _start(env: _WakeEnv, api: str, **options: Any) -> str:
+    if api == "background":
+        returned = session_wake.start_session_wake(
+            env.conv,
+            env.state,
+            env.store,
+            env.router,
+            failure_message="Could not wake session %s",
+            **options,
+        )
+        assert returned is not None
+        return await asyncio.wait_for(returned, 10)
+    outcomes: list[str] = []
+    await ensure_runner_connected(
+        session_id=env.conv.id,
+        conv=env.conv,
+        app_state=env.state,
+        conversation_store=env.store,
+        runner_router=env.router,
+        on_outcome=outcomes.append,
+        **options,
+    )
+    assert len(outcomes) == 1
+    return outcomes[0]
+
+
+@pytest.mark.parametrize("api", ["direct", "background"])
+@pytest.mark.parametrize("runner_only", [False, True], ids=["default", "runner-only"])
+async def test_stopped_host_wakes_only_when_host_recovery_is_allowed(
+    db_uri: str, api: str, runner_only: bool
+) -> None:
+    """Runner-only recovery must leave stopped compute and its credential untouched."""
+    async with wake_environment(db_uri) as env:
+        env.stop_host()
+        original = env.provider.host_starts[0].token
+        options = {"runner_only": True} if runner_only else {}
+        outcome = await _start(env, api, **options)
+        assert outcome == ("host_not_ready" if runner_only else "launched")
+        assert len(env.provider.resumed) == (0 if runner_only else 1)
+        assert len(env.provider.host_starts) == (1 if runner_only else 2)
+        assert (env.hosts.resolve_launch_token(env.host_id, original) is not None) is runner_only
+        current = env.session()
+        assert bool(current.runner_id) is not runner_only
+
+
+@pytest.mark.parametrize("api", ["direct", "background"])
+@pytest.mark.parametrize("runner_connected", [False, True], ids=["asleep", "connected"])
+async def test_expected_host_rejects_a_stale_callers_binding(
+    db_uri: str, api: str, runner_connected: bool
+) -> None:
+    """A wake authorized for one host cannot follow a session rebound to another."""
+    async with wake_environment(db_uri) as env:
+        if runner_connected:
+            env.store.set_runner_id(env.conv.id, "existing-runner")
+            env.peer.connect_runner("existing-runner")
+            env.conv = env.session()
+        env.store.set_host_id(env.conv.id, "b" * 32, workspace="/other")
+        assert await _start(env, api, expected_host_id=env.conv.host_id) == "host_changed"
+        current = env.session()
+        assert (current.host_id, current.runner_id) == (
+            "b" * 32,
+            "existing-runner" if runner_connected else None,
+        )
+        assert env.provider.resumed == []
+        assert env.peer.started == []
+
+
+@pytest.mark.parametrize("api", ["direct", "background"])
+async def test_runner_only_rejects_a_host_with_a_lingering_runner_registration(
+    db_uri: str, api: str
+) -> None:
+    """A lingering runner tunnel must not bypass the required host readiness check."""
+    async with wake_environment(db_uri) as env:
+        env.store.set_runner_id(env.conv.id, "existing-runner")
+        env.peer.connect_runner("existing-runner")
+        env.conv = env.session()
+        env.stop_host()
+        assert await _start(env, api, runner_only=True) == "host_not_ready"
+        assert env.session().runner_id == "existing-runner"
+        assert env.peer.started == []
+        assert env.provider.resumed == []
+
+
+@pytest.mark.parametrize("api", ["direct", "background"])
+async def test_runner_only_launches_on_the_expected_live_host(db_uri: str, api: str) -> None:
+    """The restricted path must still bind a reachable runner on the checked host."""
+    async with wake_environment(db_uri) as env:
+        assert (
+            await _start(env, api, runner_only=True, expected_host_id=env.conv.host_id)
+            == "launched"
+        )
+        current = env.session()
+        assert env.peer.started == [current.runner_id]
+        assert current.host_id == env.conv.host_id
+        assert env.provider.resumed == []
+        assert len(env.provider.host_starts) == 1
+
+
+@pytest.mark.parametrize("status", ["alive", "sign_in_pending", None])
+async def test_background_wake_reports_deferral_without_replacing_a_runner(
+    db_uri: str, status: str | None
+) -> None:
+    """An unconnected process without a definitive dead status must not be replaced."""
+    async with wake_environment(db_uri) as env:
+        env.store.set_runner_id(env.conv.id, "existing-runner")
+        env.peer.status = status
+        assert await _start(env, "background") == "deferred"
+        assert env.session().runner_id == "existing-runner"
+        assert env.peer.started == []
+        assert session_wake.wake_start_failures.get(env.conv.id) is None
+
+
+async def test_background_wake_reports_an_already_connected_runner(db_uri: str) -> None:
+    """Returning an existing runner must be distinguishable from starting one."""
+    async with wake_environment(db_uri) as env:
+        env.store.set_runner_id(env.conv.id, "existing-runner")
+        env.peer.connect_runner("existing-runner")
+        env.peer.status = "dead"
+        assert await _start(env, "background") == "already_running"
+        assert env.peer.started == []
+
+
+async def test_background_wake_reports_a_failed_resume(db_uri: str) -> None:
+    """A provider resume failure must reach the task's result and retain retry backoff."""
+    async with wake_environment(db_uri) as env:
+        env.stop_host()
+        env.provider.fail_on_resume = True
+        assert await _start(env, "background") == "failed"
+        assert env.session().runner_id is None
+        assert len(env.provider.host_starts) == 1
+        assert session_wake.wake_start_failures.get(env.conv.id) is not None
+
+
+async def test_binding_is_checked_again_after_a_runner_status_round_trip(db_uri: str) -> None:
+    """A host change while liveness is in flight must not rotate the runner binding."""
+    async with wake_environment(db_uri) as env:
+        env.store.set_runner_id(env.conv.id, "old-runner")
+        env.conv = env.session()
+        env.peer.status_release = asyncio.Event()
+        task = asyncio.create_task(_start(env, "direct", expected_host_id=env.conv.host_id))
+        try:
+            await asyncio.wait_for(env.peer.status_entered.wait(), 5)
+            env.store.set_host_id(env.conv.id, "b" * 32, workspace="/other")
+            env.peer.status_release.set()
+            assert await task == "host_changed"
+        finally:
+            env.peer.status_release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        current = env.session()
+        assert (current.host_id, current.runner_id) == ("b" * 32, "old-runner")
+        assert env.peer.started == []
