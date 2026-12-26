@@ -8,6 +8,9 @@ import {
   RECONNECT_STRETCH_AFTER,
 } from "./reconnectBackoff";
 import { observeServerResponse } from "./serverRestart";
+import type * as ServerRestartModule from "./serverRestart";
+import type * as SocketModule from "./sessionUpdatesSocket";
+import type * as ThrottleModule from "./throttleWindow";
 import {
   RATE_LIMIT_WAIT_JITTER,
   noteRateLimited,
@@ -1339,5 +1342,103 @@ describe("sessionUpdatesSocket after many opens that never connect", () => {
     expect(FakeWebSocket.instances.length).toBe(dials);
     vi.advanceTimersByTime(40_000);
     expect(FakeWebSocket.instances.length).toBe(dials + 1);
+  });
+});
+
+describe("sessionUpdatesSocket on a project route under a rate limit", () => {
+  // A fresh module graph, so the server info and the page's window are this case's own.
+  let modules: {
+    serverRestart: typeof ServerRestartModule;
+    sockets: typeof SocketModule;
+    throttle: typeof ThrottleModule;
+  };
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(JSON.stringify({ ticket_activity_push: true, factory_project_updates: true })),
+    );
+    vi.resetModules();
+    const { resolveServerInfo } = await import("./capabilities");
+    await resolveServerInfo();
+    modules = {
+      serverRestart: await import("./serverRestart"),
+      sockets: await import("./sessionUpdatesSocket"),
+      throttle: await import("./throttleWindow"),
+    };
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
+    modules.sockets.setFactoryUpdatesProject("first");
+  });
+
+  afterEach(() => {
+    modules.sockets.setFactoryUpdatesProject(null);
+    modules.throttle.resetRateLimitWindowForTests();
+    vi.clearAllTimers();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it("still falls back to the root route after three failed opens while a window is open at the dial", async () => {
+    const answer = (retryAfter: string) =>
+      modules.serverRestart.observeServerResponse(() =>
+        Promise.resolve(
+          new Response("{}", {
+            status: 429,
+            headers: { "content-type": "application/json", "Retry-After": retryAfter },
+          }),
+        ),
+      );
+    await answer("1");
+    const socket = new modules.sockets.SessionUpdatesSocket("/v1/factory/updates");
+    try {
+      // The first dial waits out the window; another panel's 429 then extends it, and that
+      // wait's end dials while the window is still open. No 429 comes during the handshakes.
+      socket.start();
+      vi.advanceTimersByTime(500);
+      await answer("10");
+      vi.advanceTimersByTime(500);
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        expect(FakeWebSocket.instances).toHaveLength(attempt);
+        expect(new URL(latestWs().url).pathname).toBe("/v1/projects/first/factory/updates");
+        latestWs().close(1006);
+        vi.advanceTimersByTime(11_000);
+      }
+      expect(FakeWebSocket.instances).toHaveLength(4);
+      expect(new URL(latestWs().url).pathname).toBe("/v1/factory/updates");
+    } finally {
+      socket.stop();
+    }
+  });
+
+  it("doesn't count a handshake refused while the page is rate limited as a failed open", async () => {
+    const socket = new modules.sockets.SessionUpdatesSocket("/v1/factory/updates");
+    try {
+      socket.start();
+      for (let attempt = 1; attempt <= 4; attempt += 1) {
+        // Another request's 429 opens the window while this handshake is pending.
+        // oxlint-disable-next-line no-await-in-loop -- each attempt follows the previous close
+        await modules.serverRestart.observeServerResponse(() =>
+          Promise.resolve(
+            new Response("{}", {
+              status: 429,
+              headers: { "content-type": "application/json", "Retry-After": "1" },
+            }),
+          ),
+        );
+        expect(FakeWebSocket.instances).toHaveLength(attempt);
+        latestWs().close(1006);
+        vi.advanceTimersByTime(RECONNECT_CEILING_MS);
+        // Three failed opens would fall back to the root route; a refused one keeps the project's.
+        expect(FakeWebSocket.instances).toHaveLength(attempt + 1);
+        expect(new URL(latestWs().url).pathname).toBe("/v1/projects/first/factory/updates");
+      }
+    } finally {
+      socket.stop();
+    }
   });
 });
