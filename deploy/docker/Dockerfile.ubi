@@ -37,7 +37,9 @@ RUN npm install -g pnpm@11.15.1
 RUN pnpm install --frozen-lockfile --filter web
 
 COPY web/ ./web/
-RUN pnpm --filter web run build
+# pnpm 11's default verify-deps-before-run=install re-checks after COPY web/
+# refreshes manifest mtimes and runs an unfiltered install that pulls Electron.
+RUN pnpm --config.verify-deps-before-run=false --filter web run build
 
 # ── Python builder (shared: server + host) ──────────────
 FROM registry.access.redhat.com/ubi9/python-312 AS builder
