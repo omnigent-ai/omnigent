@@ -11347,6 +11347,14 @@ def host(
         )
         return
 
+    from omnigent.host.runner_zygote import (
+        discard_prestarted_runner_zygote,
+        prestart_runner_zygote,
+    )
+
+    prestart_runner_zygote()
+    ctx.call_on_close(discard_prestarted_runner_zygote)
+
     from omnigent.host.connect import run_host_process
 
     # ``host`` IS the daemon (foreground). With no server URL, start (or
@@ -11385,8 +11393,10 @@ def host(
         # (or a headless invocation) fails loud with the command to run.
         if remote_mode:
             from omnigent.host.daemon_lifecycle import resolve_daemon_workspace_id
+            from omnigent.host.identity_env import HOST_TOKEN_ENV_VAR
 
-            _ensure_databricks_server_auth(server, non_interactive=non_interactive)
+            if not os.environ.get(HOST_TOKEN_ENV_VAR):
+                _ensure_databricks_server_auth(server, non_interactive=non_interactive)
             from omnigent.cli_auth import pin_databricks_org_id
             from omnigent.util.server_url import is_workspace_hosted_url
 
