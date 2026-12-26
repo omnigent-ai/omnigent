@@ -262,6 +262,8 @@ RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
 # A separate mention window admits one last fan-out up to RELAY_LIMIT + AGENT_MENTION_LIMIT - 1.
 AGENT_MENTION_LIMIT = 3
+# Leave room for people to comment even when many roles miss a notification.
+NOTICE_COMMENT_RESERVE = 100
 # At most 32,768 timestamps remain idle per notifier until the next admission prunes them.
 # Workspaces share this cap, so one can temporarily crowd out new tickets on this notifier.
 MENTION_TICKETS_MAX = 1024
@@ -1412,6 +1414,7 @@ class FactoryNotifications:
                     payload={"text": f"Not delivered to {name}: {_NOTICE_REASONS[reason]}"},
                     notification_state=NOTIFICATION_DIGEST_PENDING,
                     event_id=event_id,
+                    ordinary_reserve=NOTICE_COMMENT_RESERVE,
                 )
                 if saved is not None:
                     self._runtime.ticket_activity_hinted(project.id, (event.ticket_id,))

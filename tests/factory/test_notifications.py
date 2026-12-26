@@ -34,12 +34,14 @@ from omnigent.db.account_authority import account_authority_scope, current_accou
 from omnigent.db.db_models import (
     SqlProject,
     SqlProjectIdentity,
+    SqlProjectTicket,
     SqlProjectTicketEvent,
     current_workspace_id,
     workspace_scope,
 )
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Conversation, Project
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import background, notifications, ticket_store, tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.asks import ASK_QUESTION_MAX_CHARS, QUESTION, Ask, normalize_question
@@ -5416,7 +5418,6 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 async def test_poll_binds_owner_generation(
     board: _Board, hook: bool, revoke: bool, supplied_scope: bool
 ) -> None:
-    from omnigent.errors import ErrorCode, OmnigentError
     from omnigent.server.accounts_store import SqlAlchemyAccountStore
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
@@ -9601,19 +9602,23 @@ async def test_second_push_saves_a_miss_on_the_same_frozen_route(board: _Board) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("in_review", "reads", "updates"),
-    [(False, 15, 7), (True, 12, 4)],
-    ids=["person", "relay-limit"],
+    ("case", "reads", "updates", "inserts"),
+    [("person", 15, 7, 3), ("relay-limit", 12, 4, 3), ("headroom", 15, 6, 2)],
+    ids=["person", "relay-limit", "headroom"],
 )
 async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
     board: _Board,
     notification_outcomes: Callable[..., dict[str, int]],
     monkeypatch: pytest.MonkeyPatch,
-    in_review: bool,
+    case: str,
     reads: int,
     updates: int,
+    inserts: int,
 ) -> None:
-    """A long mention list must not monopolize the push lock or hide misses from operators."""
+    """Bound notice writes without hiding misses or consuming the last 100 comment slots."""
+    in_review = case == "relay-limit"
+    ordinary_limit = ticket_store.TICKET_EVENT_CAP - ticket_store.STAGE_MOVE_RESERVE
+    boundary = ordinary_limit - 100
     worker = FactoryNotifications(
         board.factory,
         board.sent,
@@ -9621,15 +9626,28 @@ async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
         agent_role_mentions_enabled=lambda: True,
         undelivered_notices_enabled=lambda: True,
     )
+    names = ["Support", "Design", "QA"]
     if in_review:
         monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
         project, ticket, author, _ = _legacy_review(board)
-        names = ["Support", "Design", "QA"]
     else:
         project = board.project()
         ticket = board.ticket(project)
         author = None
-        names = ["Support", "Design", "QA", "Docs", "Build"]
+        if case == "person":
+            names.extend(["Docs", "Build"])
+        else:
+            # Leave two notice slots after the triggering comment.
+            with get_or_create_engine(board.db_uri).begin() as connection:
+                connection.execute(
+                    sa.update(SqlProjectTicket)
+                    .where(
+                        SqlProjectTicket.workspace_id == current_workspace_id(),
+                        SqlProjectTicket.project_id == project.id,
+                        SqlProjectTicket.id == ticket,
+                    )
+                    .values(next_event_position=boundary - 3)
+                )
     lead = board.lead(project)
     for name in reversed(names):
         board.role(project, name, running=False)
@@ -9644,7 +9662,7 @@ async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
         await worker.after_write(changes)
     sql = [q.lstrip().upper() for q in statements]
     _assert_mention_budget(board, sql, reads, updates)
-    assert sum(q.startswith("INSERT") for q in sql) == notifications.AGENT_MENTION_LIMIT
+    assert sum(q.startswith("INSERT") for q in sql) == inserts
     counts = notification_outcomes(by_reason=True)
     assert counts["missed:no_taker"] == len(names)
     events = board.factory.tickets.list_events(project.id, ticket).items
@@ -9662,7 +9680,22 @@ async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
         if in_review
         else "Not delivered to QA: no available session",
     ]
-    assert [e.payload["text"] for e in events if e.kind == "execution"] == expected
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == expected[:inserts]
+    if case == "headroom":
+        if board.db_uri.startswith("sqlite"):
+            last_lock = max(i for i, q in enumerate(sql) if q == "BEGIN IMMEDIATE")
+            [suppressed] = sql[last_lock + 1 :]
+            assert suppressed.startswith("SELECT") and "FROM PROJECT_TICKETS " in suppressed
+        assert [e.position for e in events[-3:]] == list(range(boundary - 3, boundary))
+        for position in range(boundary, ordinary_limit):
+            assert board.comment(project, ticket, "Any update?")["position"] == position
+        with pytest.raises(OmnigentError) as error:
+            board.comment(project, ticket, "One more")
+        assert error.value.code == ErrorCode.CONFLICT
+        moved = tickets.update_ticket(
+            board.factory, board.person(project), ticket, stage_id="review"
+        )
+        assert moved["stage_id"] == "review"
 
 
 @pytest.mark.asyncio

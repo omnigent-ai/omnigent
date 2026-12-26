@@ -2123,11 +2123,14 @@ class SqlAlchemyProjectTicketStore:
         latest_update: str | None = None,
         notification_state: int = NOTIFICATION_PENDING,
         event_id: str | None = None,
+        ordinary_reserve: int = 0,
     ) -> TicketEvent | None:
         """Append at the next position. A missing ticket or repeated event ID returns ``None``.
 
         A ``comment`` also counts toward the ticket's comment count. The ticket row
         is locked for the append, so positions stay unique and gap-free.
+        A positive ``ordinary_reserve`` returns ``None`` if appending would leave
+        fewer ordinary positions than requested.
 
         :raises TicketEventCapError: When the ticket has no room left for it.
         """
@@ -2142,6 +2145,10 @@ class SqlAlchemyProjectTicketStore:
         def write(session: Session) -> TicketEvent | None:
             row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
             if row is None:
+                return None
+            if ordinary_reserve > 0 and not _has_room(
+                row, stage_move=False, reserve=ordinary_reserve
+            ):
                 return None
             if latest_update is not None:
                 row.latest_update = latest_update
@@ -4164,9 +4171,9 @@ def _event_row(
     )
 
 
-def _has_room(ticket: SqlProjectTicket, *, stage_move: bool) -> bool:
+def _has_room(ticket: SqlProjectTicket, *, stage_move: bool, reserve: int = 0) -> bool:
     limit = TICKET_EVENT_CAP if stage_move else TICKET_EVENT_CAP - STAGE_MOVE_RESERVE
-    return ticket.next_event_position < limit
+    return ticket.next_event_position < limit - reserve
 
 
 def _append(

@@ -36,6 +36,9 @@ A comment can produce up to three notices in mention order. A Reviewer
 blocked by the relay limit gets one of those slots even if the comment
 doesn't name the Reviewer. A same-hour duplicate still uses a slot.
 
+Notices stop when 100 ordinary activity positions remain, leaving room for
+comments and other ticket activity. Stage moves have a separate reserve.
+
 A pending retry or an uncertain delivery alone produces no notice. Enable
 notices only after all replicas can restore a saved claim. An older replica
 can settle the event without posting its notices.
