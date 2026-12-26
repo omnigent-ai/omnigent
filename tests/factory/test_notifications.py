@@ -51,7 +51,6 @@ from omnigent.factory.identity_store import (
     ProjectIdentity,
     reviewer_settings,
 )
-from omnigent.factory.notification_outcomes import Decision
 from omnigent.factory.notifications import (
     FactoryNotifications,
     OwnedProjects,
@@ -9283,6 +9282,64 @@ async def test_missed_role_notice_reaches_router_once_per_hour(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("agent", [False, True], ids=["person", "agent"])
+async def test_missed_role_notice_survives_deferred_delivery(
+    board: _Board, agent: bool, notification_outcomes: Callable[..., dict[str, int]]
+) -> None:
+    """A different notifier can finish a deferred route without losing or repeating its miss."""
+    if agent:
+        project, ticket, author, recipient = _legacy_review(board)
+        await board.worker.run_pass()
+        board.sent.turns.clear()
+    else:
+        project = board.project()
+        ticket = board.ticket(project)
+        author = None
+        recipient = board.lead(project)
+    board.role(project, "QA", running=False)
+    changes = _written(lambda: board.comment(project, ticket, "@QA pushed 4f9c2ab.", by=author))
+
+    def notifier() -> FactoryNotifications:
+        return FactoryNotifications(
+            board.factory,
+            board.sent,
+            clock=lambda: changes[0].events[0].created_at,
+            batch_writes_enabled=lambda: True,
+            agent_role_mentions_enabled=lambda: True,
+            undelivered_notices_enabled=lambda: True,
+        )
+
+    board.sent.deferred.add(recipient)
+    with recorded_statements(board.db_uri, own_work_only=True) as first:
+        await notifier().after_write(changes)
+    assert board.states(project, ticket) == [
+        NOTIFICATION_PENDING if agent else NOTIFICATION_ROUTER_PENDING
+    ]
+    assert not board.states(project, ticket, "execution")
+    assert notification_outcomes(by_reason=True)["missed:no_taker"] == 1
+    board.sent.deferred.clear()
+    with recorded_statements(board.db_uri, own_work_only=True) as retry:
+        await notifier().run_pass()
+    with recorded_statements(board.db_uri, own_work_only=True) as replay:
+        await notifier().after_write(changes)
+    for statements, reads, updates, inserts in (
+        (first, 12 if agent else 11, 2, 0),
+        (retry, 18 if agent else 20, 3, 1),
+        (replay, 3, 0, 0),
+    ):
+        sql = [q.lstrip().upper() for q in statements]
+        _assert_mention_budget(board, sql, reads, updates)
+        assert sum(q.startswith("INSERT") for q in sql) == inserts
+    assert board.sent.to() == [recipient]
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    assert notification_outcomes(by_reason=True)["missed:no_taker"] == 1
+    events = board.factory.tickets.list_events(project.id, ticket).items
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == [
+        "Not delivered to QA: no available session"
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("in_review", "reads", "updates"),
     [(False, 15, 7), (True, 12, 4)],
@@ -9321,7 +9378,7 @@ async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
         await worker.run_pass()
         board.comment(project, ticket, "Pushed 4f9c2aa.", by=author)
         await worker.run_pass()
-        text += " @Lead @Reviewer pushed 4f9c2ab."
+        text += " @Lead pushed 4f9c2ab."
     changes = _written(lambda: board.comment(project, ticket, text, by=author))
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
         await worker.after_write(changes)
@@ -9334,33 +9391,41 @@ async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
         assert counts["missed:relay_limit"] == 1
     else:
         assert board.sent.to() == [lead]
+        comment = board.factory.tickets.first_event(project.id, ticket, "comment")
+        assert comment is not None
+        saved = comment.payload[ticket_store.BATCH_PAYLOAD_KEY][ticket_store.NOTICE_KEY]
+        assert [name for _, _, name in saved] == ["Support", "Design", "QA"]
     events = board.factory.tickets.list_events(project.id, ticket).items
-    assert [e.payload["text"] for e in events if e.kind == "execution"] == [
-        f"Not delivered to {name}: no available session"
-        for name in names[: notifications.AGENT_MENTION_LIMIT]
+    expected = [
+        "Not delivered to Support: no available session",
+        "Not delivered to Design: no available session",
+        "Not delivered to Reviewer: relay limit reached"
+        if in_review
+        else "Not delivered to QA: no available session",
     ]
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == expected
 
 
 @pytest.mark.asyncio
-async def test_routine_miss_leaves_room_for_three_notices(board: _Board) -> None:
-    """A telemetry-only miss must not displace the third eligible role on the ticket."""
+async def test_routine_comment_leaves_room_for_three_notices(board: _Board) -> None:
+    """The author's self-mention on a routine comment must leave three slots for missed roles."""
     project = board.project()
     ticket = board.ticket(project)
-    names = ["Support", "Design", "QA", "Docs", "Build"]
-    roles = [board.role(project, name, running=False) for name in names]
-    text = " ".join(f"@{name}" for name in names)
-    [change] = _written(lambda: board.comment(project, ticket, text))
-    decision = Decision(
-        missed=[("routine" if role.name == "Design" else "no_taker", role.id) for role in roles],
-        role_names={role.id: role.name for role in roles},
-    )
+    author = board.role(project, "Design").active_session_id
+    assert author
+    for name in ("Support", "QA", "Docs", "Build"):
+        board.role(project, name, running=False)
+    text = "@Support @Design @QA @Docs @Build the log is attached."
+    changes = _written(lambda: board.comment(project, ticket, text, by=author))
     worker = FactoryNotifications(
         board.factory,
         board.sent,
         batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: True,
         undelivered_notices_enabled=lambda: True,
     )
-    assert await worker._settle_all(change.events, NOTIFICATION_SKIPPED, decision, project)
+    await worker.after_write(changes)
+    assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
     events = board.factory.tickets.list_events(project.id, ticket).items
     assert [e.payload["text"] for e in events if e.kind == "execution"] == [
         f"Not delivered to {name}: no available session" for name in ("Support", "QA", "Docs")

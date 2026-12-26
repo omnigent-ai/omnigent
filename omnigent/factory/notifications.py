@@ -124,6 +124,7 @@ from omnigent.factory.ticket_store import (
     AGENT_MENTIONS_KEY,
     BATCH_PAYLOAD_KEY,
     HANDOFF_PAYLOAD_KEY,
+    NOTICE_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_BATCH_PENDING,
     NOTIFICATION_DIGEST,
@@ -1310,6 +1311,25 @@ class FactoryNotifications:
             and self._clock() < self._retry_at.get(retry_key, (0, 0.0))[1]
         )
 
+    def _claim_notices(
+        self, event: TicketEvent, decision: Decision, missed: list[tuple[Reason, str]]
+    ) -> list[tuple[str, str, str]]:
+        # A later owner can resume a frozen route without reading the roles again.
+        if not missed:
+            return []
+        try:
+            if not self._undelivered_notices_enabled():
+                return []
+        except Exception:  # noqa: BLE001 - An optional gate must not block a delivery claim.
+            log_notice(event, "Could not check delivery notices")
+            return []
+        eligible = (
+            (role, reason, decision.role_names.get(role, role))
+            for reason, role in missed
+            if reason in _NOTICE_REASONS
+        )
+        return list(islice(eligible, AGENT_MENTION_LIMIT))
+
     async def _settle_all(
         self,
         events: Sequence[PendingNotification | TicketEvent],
@@ -1323,16 +1343,23 @@ class FactoryNotifications:
             if not self._runtime.tickets.set_notification_state(event, state):
                 return False
             decision.record(event, state)
-            # Reuse the settlement thread for live gate reads after the transaction commits.
-            if (
-                project is not None
-                and decision.notices
-                and event.actor.agent_id != SYSTEM_ACTOR
-                and self._undelivered_notices_enabled()
-                and self._batch_writes_enabled()
-                and self._runtime.enabled_for(project.user_id)
-            ):
-                self._append_notices(project, event, decision)
+            if project is None or event.actor.agent_id == SYSTEM_ACTOR:
+                return True
+            try:
+                if isinstance(event, TicketEvent):
+                    metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
+                    for role, reason, name in metadata.get(NOTICE_KEY, ()):
+                        decision.notices.setdefault(role, reason)
+                        decision.role_names.setdefault(role, name)
+                if (
+                    decision.notices
+                    and self._undelivered_notices_enabled()
+                    and self._batch_writes_enabled()
+                    and self._runtime.enabled_for(project.user_id)
+                ):
+                    self._append_notices(project, event, decision)
+            except Exception:  # noqa: BLE001 - Settlement has already committed.
+                log_notice(event, "Could not prepare delivery notices")
             return True
 
         settled_all = True
@@ -1356,7 +1383,14 @@ class FactoryNotifications:
             (role, reason) for role, reason in notices.items() if reason in _NOTICE_REASONS
         )
         # Each notice locks the ticket while other pushes wait for this one to finish.
-        for role_id, reason in islice(eligible, AGENT_MENTION_LIMIT):
+        selected = dict(islice(eligible, AGENT_MENTION_LIMIT))
+        # A suppressed review request takes priority even without an explicit @Reviewer.
+        reviewer = decision.role_id
+        if decision.reason == "relay_limit" and reviewer and reviewer not in selected:
+            if len(selected) == AGENT_MENTION_LIMIT:
+                selected.popitem()
+            selected[reviewer] = "relay_limit"
+        for role_id, reason in selected.items():
             name = " ".join(decision.role_names.get(role_id, "").split()) or role_id
             event_id = reminder_id(
                 event.workspace_id,
@@ -2059,6 +2093,12 @@ class FactoryNotifications:
             decision.reason = "lost_access"
             decision.missed.clear()
             return event, NOTIFICATION_SKIPPED
+
+        def reserve(event: TicketEvent, proposed: dict[str, Any]) -> TicketEvent | None:
+            return self._runtime.tickets.reserve_notification_route(
+                event, proposed, notices=self._claim_notices(event, decision, decision.missed)
+            )
+
         found_tier = False
         tiers = iter(plan.tiers)
         while (tier := await asyncio.to_thread(lambda: next(tiers, _NO_TAKER))) is not None:
@@ -2083,9 +2123,7 @@ class FactoryNotifications:
                 **({"router": plan.router_id} if plan.router_id else {}),
             }
             if await asyncio.to_thread(self._batch_writes_enabled):
-                reserved = await to_thread_joined(
-                    self._runtime.tickets.reserve_notification_route, event, proposed
-                )
+                reserved = await to_thread_joined(reserve, event, proposed)
                 if reserved is None:
                     return None
                 event = reserved
@@ -3430,7 +3468,16 @@ class FactoryNotifications:
             )
 
         save = self._runtime.tickets.save_agent_mentions
-        claimed = await to_thread_joined(save, event, list(deliveries), enabled=enabled)
+
+        def claim() -> TicketEvent | None:
+            return save(
+                event,
+                list(deliveries),
+                enabled=enabled,
+                notices=self._claim_notices(event, decision, missed),
+            )
+
+        claimed = await to_thread_joined(claim)
         if claimed is None:
             return result
         for reason, role_id in missed:

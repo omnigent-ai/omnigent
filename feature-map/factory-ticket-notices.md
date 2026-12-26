@@ -32,9 +32,13 @@ off even with Factory enabled.
 
 ## Gotchas
 
-A comment can produce notices for up to three missed roles, in mention order.
-A same-hour duplicate still counts toward that limit.
+A comment can produce up to three notices in mention order. A Reviewer
+blocked by the relay limit gets one of those slots even if the comment
+doesn't name the Reviewer. A same-hour duplicate still uses a slot.
 
-Pending retries and uncertain delivery produce no notice. A role must still be
-known when delivery settles. Silence does not guarantee receipt. Two misses
-across a UTC hour boundary can produce two lines just seconds apart.
+A pending retry or an uncertain delivery alone produces no notice. A miss
+known at claim time can appear when another server completes the delivery.
+Events that expire before they can be opened, legacy digest imports, and
+digests that expire or lose access produce no notice. Silence does not
+guarantee receipt. Two misses across a UTC hour boundary can produce two
+lines just seconds apart.
