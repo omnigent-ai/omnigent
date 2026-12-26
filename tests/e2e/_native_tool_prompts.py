@@ -12,7 +12,7 @@ from typing import Any
 
 import httpx
 
-from tests._helpers.mock_llm import find_captured_tool_result
+from tests._helpers.mock_llm import advertised_tool_names, find_captured_tool_result
 from tests._helpers.polling import poll_until
 from tests._helpers.session import send_user_text
 from tests.e2e.conftest import configure_mock_llm, get_mock_requests
@@ -440,7 +440,23 @@ def wait_for_tools(
             sent += 1
         return False
 
-    poll_until(ready, timeout_s=RUN_TIMEOUT_S, interval_s=1.0)
+    try:
+        poll_until(ready, timeout_s=RUN_TIMEOUT_S, interval_s=1.0)
+    except AssertionError as error:
+        # Collect discovery evidence only after the original wait fails.
+        try:
+            requests = [r for r in get_mock_requests(mock_url) if probe in json.dumps(r)]
+            snapshot = session_snapshot(client, session_id)
+            mcp_startup = snapshot.get("mcp_startup")
+            diagnostics = (
+                f"session {session_id}; probe requests: {len(requests)}; sent: {sent}; "
+                f"last probe tools: {sorted(advertised_tool_names(requests[-1:]))}; "
+                f"status: {snapshot.get('status')!r}; "
+                f"mcp_startup: {'not reported' if mcp_startup is None else repr(mcp_startup)}"
+            )
+        except Exception as exc:
+            diagnostics = f"diagnostics failed: {exc!r}"
+        raise AssertionError(f"{error}; {diagnostics}") from error
     poll_until(lambda: session_snapshot(client, session_id).get("status") == "idle", timeout_s=60)
 
 

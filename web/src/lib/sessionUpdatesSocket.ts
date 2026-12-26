@@ -22,7 +22,12 @@ import {
   resolveServerInfo,
   refreshServerInfoIfStale,
 } from "@/lib/capabilities";
-import { getOmnigentServerIdentity, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
+import {
+  getOmnigentServerIdentity,
+  isHostRoutingEnabled,
+  resolveWebSocketUrl,
+  runHostBackgroundTask,
+} from "@/lib/host";
 import { getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { randomUUID } from "@/lib/randomUUID";
 import { isPageHidden, nextReconnectDelay, RECONNECT_MAX_MS } from "@/lib/reconnectBackoff";
@@ -66,7 +71,9 @@ export type SessionUpdatesFrame =
       position: number;
       approval_membership?: string | null;
     }
-  | { type: "ticket_removed"; project_id: string; ticket_id: string };
+  | { type: "ticket_removed"; project_id: string; ticket_id: string }
+  // Sent only to a project's owner on a socket that opted in with `changes`.
+  | { type: "settings_changed"; project_id: string };
 
 type FrameListener = (frame: SessionUpdatesFrame) => void;
 
@@ -85,6 +92,12 @@ export const HEARTBEAT_WATCHDOG_MS = 70_000;
 
 // The server closes a rate-limited socket with 1013, try again later.
 const RATE_LIMITED_CLOSE_CODE = 1013;
+/**
+ * The server's application close for a project's settings subscription that has ended for
+ * good (refused, or the project or Factory is off). A settings socket stops on it and waits
+ * for its watchers or project to change, instead of reconnecting.
+ */
+export const SETTINGS_ENDED_CLOSE_CODE = 4020;
 const MAX_FAILED_PROJECT_OPENS = 3;
 const FACTORY_UPDATES_PATH = "/v1/factory/updates";
 let factoryProjectId: string | null = null;
@@ -93,6 +106,9 @@ let factoryProjectId: string | null = null;
 // (and, while hidden, earns the fast retry), so a server that accepts and then
 // drops every socket still backs off.
 export const HEALTHY_CONNECTION_MS = 5_000;
+
+/** The socket URL parameter that stands in for `PERMISSION_LEVELS_HEADER`. */
+const PERMISSION_LEVELS_PARAM = "omnigent_permission_levels";
 
 /**
  * Build the `ws(s)://` URL for the session-updates endpoint.
@@ -123,10 +139,11 @@ function buildUpdatesUrl(path = "/v1/sessions/updates", projectId = factoryProje
     const key = encodeURIComponent(projectId);
     return resolveWebSocketUrl(`/v1/projects/${key}/factory/updates?${SLICE_KEY_PARAM}=${key}`);
   }
-  if (!isHostRoutingEnabled()) return resolveWebSocketUrl(path);
-  return resolveWebSocketUrl(
-    `${path}?${SLICE_KEY_PARAM}=${encodeURIComponent(updatesRoutingKey())}`,
-  );
+  // A browser WebSocket can't send PERMISSION_LEVELS_HEADER, so the comment
+  // level is advertised as a query parameter; without it commenters read as read.
+  const params = new URLSearchParams({ [PERMISSION_LEVELS_PARAM]: "comment" });
+  if (isHostRoutingEnabled()) params.set(SLICE_KEY_PARAM, updatesRoutingKey());
+  return resolveWebSocketUrl(`${path}?${params.toString()}`);
 }
 
 /**
@@ -173,17 +190,26 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   private serverWatched: ReadonlySet<string> = new Set();
 
   private readonly path: string;
+  // Project change kinds this socket opts in to; sent only on a per-project route.
+  private readonly changes: readonly string[];
 
-  constructor(path = "/v1/sessions/updates") {
+  constructor(path = "/v1/sessions/updates", changes: readonly string[] = []) {
     this.path = path;
+    this.changes = changes;
+  }
+
+  /** Whether this socket is currently routed to a project (not the root fallback). */
+  routesToProject(): boolean {
+    return this.routedProjectId !== null;
   }
 
   // A restart and a rejected upgrade look alike. Retry on the root route with
   // the same watches and backoff, keeping the tab-sharing group project-specific.
   private get routedProjectId(): string | null {
-    return this.path === FACTORY_UPDATES_PATH && this.failedProjectOpens < MAX_FAILED_PROJECT_OPENS
-      ? factoryProjectId
-      : null;
+    // A settings socket has no root form, so it keeps retrying the project route.
+    const fallsBack =
+      this.failedProjectOpens >= MAX_FAILED_PROJECT_OPENS && this.changes.length === 0;
+    return this.path === FACTORY_UPDATES_PATH && !fallsBack ? factoryProjectId : null;
   }
 
   /** Open the connection (idempotent). */
@@ -191,6 +217,8 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     if (this.started) return;
     if (this.path === FACTORY_UPDATES_PATH && getCachedServerInfo()?.ticket_activity_push !== true)
       return;
+    // A settings socket never dials the root route, so with no project route it stays stopped.
+    if (this.changes.length > 0 && this.routedProjectId === null) return;
     this.started = true;
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
@@ -368,6 +396,10 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       if (event.code === RATE_LIMITED_CLOSE_CODE) {
         noteRateLimited(closeReasonRetryAfterMs(event.reason));
       }
+      if (event.code === SETTINGS_ENDED_CLOSE_CODE && this.changes.length > 0) {
+        this.stop();
+        return;
+      }
       const wasHealthy =
         this.openedAt !== null && Date.now() - this.openedAt >= HEALTHY_CONNECTION_MS;
       this.ws = null;
@@ -517,6 +549,9 @@ export class SessionUpdatesSocket implements UpdatesTransport {
           ...(this.path === FACTORY_UPDATES_PATH && this.ticketsEnabled
             ? { tickets: this.tickets }
             : {}),
+          ...(this.changes.length > 0 && this.routedProjectId !== null
+            ? { changes: this.changes }
+            : {}),
         }),
       );
       this.unansweredWatches.push(this.watched);
@@ -538,16 +573,25 @@ export class SessionUpdatesSocket implements UpdatesTransport {
       const answered = this.unansweredWatches.shift();
       if (answered !== undefined) this.serverWatched = new Set(answered);
     }
-    for (const listener of this.listeners) listener(frame);
+    const dispatch = () => {
+      for (const listener of this.listeners) listener(frame);
+    };
+    // A heartbeat only proves liveness. Any other frame can make listeners
+    // refetch, so it runs as its own host task.
+    if (frame.type === "heartbeat") dispatch();
+    else runHostBackgroundTask("session_update", dispatch);
   }
 }
 
 const SHARED_UPDATES_FEATURE = "shared_session_updates_socket";
 
 /**
- * The part of a socket URL that says which tabs may share it: the endpoint and
- * the routing key, which picks the replica. Anything else a host appends (a
- * CSRF token, say) differs between tabs and must not reach a lock or channel name.
+ * The part of a socket URL that says which tabs may share it: the endpoint, the
+ * routing key, which picks the replica, and the permission levels the socket
+ * asks for. A tab whose socket doesn't ask for the comment level, such as one
+ * still running an older build, reads a commenter as read, so it never shares
+ * with a tab whose socket does. Anything else a host appends (a CSRF token, say)
+ * differs between tabs and must not reach a lock or channel name.
  */
 function sharingScopeUrl(url: string): string | null {
   let parsed: URL;
@@ -556,8 +600,11 @@ function sharingScopeUrl(url: string): string | null {
   } catch {
     return null;
   }
+  const endpoint = parsed.origin + parsed.pathname;
   const routingKey = parsed.searchParams.get(SLICE_KEY_PARAM);
-  return JSON.stringify([parsed.origin + parsed.pathname, routingKey]);
+  const levels = parsed.searchParams.get(PERMISSION_LEVELS_PARAM);
+  // A socket that asks for no levels keeps the scope older builds compute.
+  return JSON.stringify(levels === null ? [endpoint, routingKey] : [endpoint, routingKey, levels]);
 }
 
 /**
@@ -621,12 +668,21 @@ export const factoryUpdatesSocket = new SharedSessionUpdates(
   sharedUpdatesEligibilityPending,
 );
 
+/**
+ * An owner board's own per-project connection for settings changes. It is not
+ * tab-shared: each tab that shows the owner's board opens one, with no ticket watches.
+ */
+export const factorySettingsSocket = new SessionUpdatesSocket(FACTORY_UPDATES_PATH, ["settings"]);
+
 /** Move both the transport and its tab-sharing group to the displayed project. */
 export function setFactoryUpdatesProject(projectId: string | null): void {
   const route = getCachedServerInfo()?.factory_project_updates ? projectId : null;
   if (factoryProjectId === route) return;
   factoryProjectId = route;
   factoryUpdatesSocket.refreshRouting();
+  // Stop first: a started socket reroutes by starting again, which would dial the root route.
+  if (route === null) factorySettingsSocket.stop();
+  else factorySettingsSocket.refreshRouting();
 }
 
 /**

@@ -13,6 +13,8 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import {
   clearSessionTombstones,
+  fetchProjectSessionsPage,
+  keepStreamedLiveness,
   useArchiveConversation,
   useConversations,
   useMoveToProject,
@@ -21,7 +23,16 @@ import {
   type Conversation,
   type ConversationsPage,
 } from "@/hooks/useConversations";
-import { clearRecentlyCreated, type ConversationsInfiniteData } from "@/lib/sessionListCache";
+import {
+  currentLivenessOrder,
+  resetLivenessLedgerForTests,
+  streamLiveness,
+} from "@/lib/livenessLedger";
+import {
+  clearRecentlyCreated,
+  type ConversationsInfiniteData,
+  recentlyCreatedSessions,
+} from "@/lib/sessionListCache";
 import {
   beginMuteSave,
   isConversationMuted,
@@ -56,6 +67,7 @@ import { useCanEdit } from "./usePermissions";
 import { sidebarConfig } from "@/lib/sidebarConfig";
 import { CHILD_ROW_RECHECK_MS, SessionUpdatesProvider } from "./SessionUpdatesProvider";
 import { useSaveProjectOrder } from "./useProjectOrder";
+import * as identity from "@/lib/identity";
 import * as projectsApi from "@/lib/projectsApi";
 import { modalHostId } from "@/lib/sessionHost";
 
@@ -188,6 +200,7 @@ afterEach(() => {
   cleanup();
   clearSessionTombstones();
   clearRecentlyCreated();
+  resetLivenessLedgerForTests();
   vi.unstubAllGlobals();
 });
 
@@ -798,6 +811,172 @@ describe("SessionUpdatesProvider project folders", () => {
       false,
     ]);
     expect(folder!.pages[0].data.map((c) => c.id)).toEqual(["conv_other"]);
+  });
+
+  // The rows on the first page of a project folder's live list.
+  const folderIds = (client: QueryClient, name: string) =>
+    client
+      .getQueryData<ConversationsInfiniteData>(["project-sessions", name, "updated_at", false])!
+      .pages[0].data.map((c) => c.id);
+
+  it("inserts a new session filed under the folder and holds it for the folder's fetch", () => {
+    const client = new QueryClient();
+    seedProjects(client);
+    seedProjectFolder(client, "Sprint 42", ["conv_old"]);
+    renderProvider(client, ["/"]);
+
+    act(() =>
+      frameHandler()({
+        type: "changed",
+        items: [{ ...conv("conv_new"), project_id: "proj_42", updated_at: 20 }],
+      }),
+    );
+
+    expect(folderIds(client, "Sprint 42")).toEqual(["conv_new", "conv_old"]);
+    // Held so the folder's lagging ?project= refetch can't drop it.
+    expect(recentlyCreatedSessions.has("conv_new")).toBe(true);
+  });
+
+  it("inserts a new session filed under a folder at the folder's own sort position", () => {
+    const client = new QueryClient();
+    seedProjects(client);
+    const key = ["project-sessions", "Sprint 42", "created_at", false];
+    const filed = (id: string, created_at: number, updated_at: number) => ({
+      ...conv(id),
+      project_id: "proj_42",
+      created_at,
+      updated_at,
+    });
+    client.setQueryData(key, {
+      pages: [
+        {
+          data: [filed("conv_30", 30, 10), filed("conv_10", 10, 30)],
+          first_id: "conv_30",
+          last_id: "conv_10",
+          has_more: false,
+        },
+      ],
+      pageParams: [undefined],
+    } satisfies ConversationsInfiniteData);
+    renderProvider(client, ["/"]);
+
+    act(() => frameHandler()({ type: "changed", items: [filed("conv_new", 20, 40)] }));
+
+    expect(
+      client.getQueryData<ConversationsInfiniteData>(key)!.pages[0].data.map((c) => c.id),
+    ).toEqual(["conv_30", "conv_new", "conv_10"]);
+  });
+
+  it.each([
+    ["inserts the viewer's own", "me", ["conv_new", "conv_old"]],
+    ["does not insert another user's", "alice", ["conv_old"]],
+  ])("%s new session filed under the folder", (_case, owner, expected) => {
+    const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("me");
+    onTestFinished(() => viewer.mockRestore());
+    const client = new QueryClient();
+    seedProjects(client);
+    seedProjectFolder(client, "Sprint 42", ["conv_old"]);
+    renderProvider(client, ["/"]);
+
+    act(() =>
+      frameHandler()({
+        type: "changed",
+        items: [{ ...conv("conv_new"), project_id: "proj_42", owner, updated_at: 20 }],
+      }),
+    );
+
+    expect(folderIds(client, "Sprint 42")).toEqual(expected);
+  });
+
+  it("does not insert a new session into the folder's archived slice", () => {
+    const client = new QueryClient();
+    seedProjects(client);
+    const archivedKey = ["project-sessions", "Sprint 42", "updated_at", true];
+    client.setQueryData(archivedKey, {
+      pages: [{ data: [], first_id: null, last_id: null, has_more: false }],
+      pageParams: [undefined],
+    } satisfies ConversationsInfiniteData);
+    renderProvider(client, ["/"]);
+
+    act(() =>
+      frameHandler()({ type: "changed", items: [{ ...conv("conv_new"), project_id: "proj_42" }] }),
+    );
+
+    expect(client.getQueryData<ConversationsInfiniteData>(archivedKey)!.pages[0].data).toEqual([]);
+  });
+
+  it.each([
+    ["filed under another folder", { project_id: "proj_other" }],
+    ["unfiled", {}],
+    ["a sub-agent session", { project_id: "proj_42", parent_session_id: "conv_parent" }],
+  ])("does not insert a new session %s into the folder", (_label, fields) => {
+    const client = new QueryClient();
+    seedProjects(client);
+    seedProjectFolder(client, "Sprint 42", ["conv_old"]);
+    renderProvider(client, ["/"]);
+
+    act(() => frameHandler()({ type: "changed", items: [{ ...conv("conv_new"), ...fields }] }));
+
+    expect(folderIds(client, "Sprint 42")).toEqual(["conv_old"]);
+  });
+
+  it("does not refetch a cached search list for a new session its folder placed", () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      seedProjects(client);
+      seedProjectFolder(client, "Sprint 42", ["conv_old"]);
+      // A search list may hold any row, so a session no list placed refetches it.
+      client.setQueryData(["conversations", "sprint", false], {
+        pages: [
+          { data: [conv("conv_hit")], first_id: "conv_hit", last_id: "conv_hit", has_more: false },
+        ],
+        pageParams: [undefined],
+      } satisfies ConversationsInfiniteData);
+      renderProvider(client, ["/"]);
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      act(() =>
+        frameHandler()({
+          type: "changed",
+          items: [{ ...conv("conv_new"), project_id: "proj_42", updated_at: 20 }],
+        }),
+      );
+      act(() => vi.advanceTimersByTime(300)); // past the debounce
+
+      expect(folderIds(client, "Sprint 42")).toEqual(["conv_new", "conv_old"]);
+      expect(invalidatedKeys(client, invalidate)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("refetches the folder instead of inserting while its project id is not cached", () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      // The projects list hasn't caught up with "Sprint 42" yet.
+      client.setQueryData(["projects"], [{ id: "proj_other", name: "Other" }]);
+      seedProjectFolder(client, "Sprint 42", ["conv_old"]);
+      renderProvider(client, ["/"]);
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      act(() =>
+        frameHandler()({
+          type: "changed",
+          items: [{ ...conv("conv_new"), project_id: "proj_42" }],
+        }),
+      );
+      act(() => vi.advanceTimersByTime(300)); // past the debounce
+
+      expect(folderIds(client, "Sprint 42")).toEqual(["conv_old"]);
+      expect(recentlyCreatedSessions.has("conv_new")).toBe(false);
+      expect(invalidatedKeys(client, invalidate)).toEqual([
+        JSON.stringify(["project-sessions", "Sprint 42", "updated_at", false]),
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -1438,7 +1617,7 @@ describe("SessionUpdatesProvider list invalidation", () => {
     }
   });
 
-  it("refetches only the new session's folder when a filed session appears", () => {
+  it("places a new filed session in its cached folder without refetching any list", () => {
     vi.useFakeTimers();
     try {
       const client = new QueryClient();
@@ -1453,15 +1632,21 @@ describe("SessionUpdatesProvider list invalidation", () => {
       act(() =>
         handler({
           type: "changed",
-          items: [{ ...conv("conv_new"), project_id: "proj_42", labels: {} }],
+          items: [{ ...conv("conv_new"), project_id: "proj_42", labels: {}, updated_at: 20 }],
         }),
       );
       act(() => vi.advanceTimersByTime(300)); // past the debounce
 
-      // The flat list placed the row itself; only its folder can't.
-      expect(invalidatedKeys(client, invalidate)).toEqual([
-        JSON.stringify(["project-sessions", "Sprint 42", "updated_at", false]),
-      ]);
+      // The flat list and the session's own folder both placed the row.
+      expect(invalidatedKeys(client, invalidate)).toEqual([]);
+      const folderIds = (name: string) =>
+        client
+          .getQueryData<ConversationsInfiniteData>(["project-sessions", name, "updated_at", false])!
+          .pages[0].data.map((c) => c.id);
+      expect(folderIds("Sprint 42")).toEqual(["conv_new", "conv_s"]);
+      expect(folderIds("Other")).toEqual(["conv_o"]);
+      // Held for the folder's own fetch, which can lag the write like the flat list's.
+      expect(recentlyCreatedSessions.has("conv_new")).toBe(true);
     } finally {
       vi.useRealTimers();
       clearRecentlyCreated();
@@ -1510,31 +1695,215 @@ describe("SessionUpdatesProvider list invalidation", () => {
     }
   });
 
-  it("refetches the two folders a remote move touches, and nothing else", () => {
+  it("places a remotely moved session in its new folder and refetches only the folder it left", () => {
     vi.useFakeTimers();
     try {
       const client = new QueryClient();
       seedConversations(client, ["conv_a"]);
       seedProjects(client);
       seedFolder(client, "Sprint 42", ["conv_s"], true);
-      seedFolder(client, "Other", ["conv_o"]);
+      seedFolder(client, "Other", ["conv_o1", "conv_o2"], true);
       seedFolder(client, "Third", ["conv_t"]);
       renderProvider(client, ["/"]);
       const invalidate = vi.spyOn(client, "invalidateQueries");
       const handler = frameHandler();
 
+      // A move keeps the session's age: it sorts between Other's rows (10 and 9).
       act(() =>
-        handler({ type: "changed", items: [{ ...conv("conv_s"), project_id: "proj_other" }] }),
+        handler({
+          type: "changed",
+          items: [{ ...conv("conv_s"), project_id: "proj_other", updated_at: 9.5 }],
+        }),
       );
       act(() => vi.advanceTimersByTime(300));
 
       expect(invalidatedKeys(client, invalidate)).toEqual([
-        JSON.stringify(["project-sessions", "Other", "updated_at", false]),
+        JSON.stringify(["project-sessions", "Sprint 42", "updated_at", false]),
+      ]);
+      expect(
+        client
+          .getQueryData<ConversationsInfiniteData>([
+            "project-sessions",
+            "Other",
+            "updated_at",
+            false,
+          ])!
+          .pages[0].data.map((c) => c.id),
+      ).toEqual(["conv_o1", "conv_s", "conv_o2"]);
+    } finally {
+      vi.useRealTimers();
+      clearRecentlyCreated();
+    }
+  });
+
+  it("leaves a moved session that sorts onto a folder's second page to its refetch", () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      seedConversations(client, ["conv_s"]);
+      seedProjects(client);
+      seedFolder(client, "Sprint 42", ["conv_s"], true);
+      const otherKey = ["project-sessions", "Other", "updated_at", false];
+      const page = (ids: string[], top: number, hasMore: boolean): ConversationsPage => ({
+        data: ids.map((id, i) => ({ ...conv(id), project_id: "proj_other", updated_at: top - i })),
+        first_id: ids[0],
+        last_id: ids.at(-1)!,
+        has_more: hasMore,
+      });
+      client.setQueryData(otherKey, {
+        pages: [page(["conv_o1", "conv_o2"], 10, true), page(["conv_o3", "conv_o4"], 8, false)],
+        pageParams: [undefined, "conv_o2"],
+      } satisfies ConversationsInfiniteData);
+      renderProvider(client, ["/"]);
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      // Older than Other's first page: it sorts between that folder's rows 8 and 7.
+      act(() =>
+        frameHandler()({
+          type: "changed",
+          items: [{ ...conv("conv_s"), project_id: "proj_other", updated_at: 7.5 }],
+        }),
+      );
+      act(() => vi.advanceTimersByTime(300));
+
+      // The fetch keep-alive holds only the first page, so the row isn't shown
+      // there to be dropped later; both folders refetch.
+      expect(
+        client
+          .getQueryData<ConversationsInfiniteData>(otherKey)!
+          .pages.map((p) => p.data.map((c) => c.id)),
+      ).toEqual([
+        ["conv_o1", "conv_o2"],
+        ["conv_o3", "conv_o4"],
+      ]);
+      expect(recentlyCreatedSessions.has("conv_s")).toBe(false);
+      expect(invalidatedKeys(client, invalidate)).toEqual([
+        JSON.stringify(otherKey),
         JSON.stringify(["project-sessions", "Sprint 42", "updated_at", false]),
       ]);
     } finally {
       vi.useRealTimers();
+      clearRecentlyCreated();
     }
+  });
+
+  it("leaves a watched session that sorts below a folder's loaded rows for its page", () => {
+    vi.useFakeTimers();
+    try {
+      const client = new QueryClient();
+      seedProjects(client);
+      // Loaded elsewhere, this older member sits on a folder page not loaded yet.
+      const older = { ...conv("conv_old"), project_id: "proj_42", updated_at: 1 };
+      client.setQueryData(["conversations", "", false], {
+        pages: [{ data: [older], first_id: "conv_old", last_id: "conv_old", has_more: false }],
+        pageParams: [undefined],
+      } satisfies ConversationsInfiniteData);
+      seedFolder(client, "Sprint 42", ["conv_s1", "conv_s2"], true, true);
+      renderProvider(client, ["/"]);
+      const invalidate = vi.spyOn(client, "invalidateQueries");
+
+      // A replayed frame for it is no reason to pull it onto the loaded page.
+      act(() => frameHandler()({ type: "changed", items: [older] }));
+      act(() => vi.advanceTimersByTime(300));
+
+      expect(
+        client
+          .getQueryData<ConversationsInfiniteData>([
+            "project-sessions",
+            "Sprint 42",
+            "updated_at",
+            false,
+          ])!
+          .pages[0].data.map((c) => c.id),
+      ).toEqual(["conv_s1", "conv_s2"]);
+      expect(recentlyCreatedSessions.has("conv_old")).toBe(false);
+      expect(invalidatedKeys(client, invalidate)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("doesn't restore a remotely moved session to the folder it left once no list holds it", async () => {
+    const client = new QueryClient();
+    seedProjects(client);
+    seedFolder(client, "Sprint 42", ["conv_s"], true);
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const key = ["project-sessions", "Sprint 42", "updated_at", false];
+    const fresh = { ...conv("conv_new"), updated_at: 20 };
+    act(() => handler({ type: "changed", items: [{ ...fresh, project_id: "proj_42" }] }));
+    // Moved to Other, whose folder isn't loaded, while Sprint 42 still holds it.
+    act(() => handler({ type: "changed", items: [{ ...fresh, project_id: "proj_other" }] }));
+    const response = {
+      data: [{ ...conv("conv_s"), project_id: "proj_42" }],
+      first_id: "conv_s",
+      last_id: "conv_s",
+      has_more: false,
+    };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => Promise.resolve(new Response(JSON.stringify(response)))),
+    );
+    // Sprint 42's refetches: the first one drops the last cached copy...
+    for (let round = 0; round < 2; round++) {
+      // eslint-disable-next-line no-await-in-loop
+      const page = await fetchProjectSessionsPage("Sprint 42", client);
+      client.setQueryData(key, { pages: [page], pageParams: [undefined] });
+      expect(page.data.map((c) => c.id)).toEqual(["conv_s"]);
+    }
+    // ...and the second still finds the keep-alive's own copy filed under Other.
+    expect(recentlyCreatedSessions.get("conv_new")?.project_id).toBe("proj_other");
+    clearRecentlyCreated();
+  });
+
+  it("keeps the server's row as the kept-alive copy, so a failed archive leaves it listed", async () => {
+    let settlePatch: (res: Response) => void = () => {};
+    const lagging = {
+      data: [{ ...conv("conv_s"), project_id: "proj_42" }],
+      first_id: "conv_s",
+      last_id: "conv_s",
+      has_more: false,
+    };
+    const fetchMock = vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      init?.method === "PATCH"
+        ? new Promise<Response>((resolve) => {
+            settlePatch = resolve;
+          })
+        : Promise.resolve(new Response(JSON.stringify(lagging))),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new QueryClient();
+    seedProjects(client);
+    seedFolder(client, "Sprint 42", ["conv_s"], true);
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+    const fresh = { ...conv("conv_new"), project_id: "proj_42", updated_at: 20 };
+    act(() => handler({ type: "changed", items: [fresh] }));
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const archive = renderHook(() => useArchiveConversation(), { wrapper });
+
+    archive.result.current.mutate({ id: "conv_new", archived: true });
+    await waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ method: "PATCH" }),
+      ),
+    );
+    // A frame while the archive is in flight shows the row archived, then the archive fails.
+    act(() => handler({ type: "changed", items: [{ ...fresh, title: "Late edit" }] }));
+    settlePatch(new Response(JSON.stringify({ error: { message: "nope" } }), { status: 400 }));
+    await waitFor(() => expect(archive.result.current.isError).toBe(true));
+    // The folder's lagging refetch has dropped the last cached copy.
+    client.setQueryData(["project-sessions", "Sprint 42", "updated_at", false], {
+      pages: [lagging],
+      pageParams: [undefined],
+    });
+
+    const page = await fetchProjectSessionsPage("Sprint 42", client);
+    expect(page.data.map((c) => c.id)).toEqual(["conv_new", "conv_s"]);
+    clearRecentlyCreated();
   });
 
   it("refetches only the folder whose next-page cursor row moved", () => {
@@ -2353,5 +2722,89 @@ describe("SessionUpdatesProvider sub-agent list refetches that must keep working
     }
     // Two windows: one re-read at 5 min, one at 10 min, not one per snapshot.
     expect(fetchChildren.mock.calls.length - before).toBe(2);
+  });
+});
+
+describe("SessionUpdatesProvider liveness ledger", () => {
+  it("records streamed liveness before null-stripping and forgets removed sessions", () => {
+    const client = new QueryClient();
+    seedConversations(client, ["conv_asleep", "conv_local"]);
+    renderProvider(client, ["/"]);
+    const handler = frameHandler();
+
+    act(() =>
+      handler({
+        type: "snapshot",
+        items: [
+          {
+            ...conv("conv_asleep"),
+            runner_online: false,
+            host_online: true,
+            runner_id: "runner_1",
+            host_id: "host_1",
+          },
+          {
+            ...conv("conv_local"),
+            runner_online: true,
+            host_online: null,
+            runner_id: "runner_2",
+            host_id: null,
+          },
+        ],
+      }),
+    );
+
+    expect(streamLiveness("conv_asleep")).toMatchObject({
+      runnerOnline: false,
+      hasHostOnline: true,
+      hostOnline: true,
+      runnerId: "runner_1",
+      hostId: "host_1",
+    });
+    expect(streamLiveness("conv_local")).toMatchObject({
+      runnerOnline: true,
+      hasHostOnline: true,
+      hostOnline: null,
+      runnerId: "runner_2",
+      hostId: null,
+    });
+
+    act(() => handler({ type: "removed", ids: ["conv_asleep"] }));
+    expect(streamLiveness("conv_asleep")).toBeUndefined();
+    expect(streamLiveness("conv_local")).toBeDefined();
+    const reconciled = keepStreamedLiveness(
+      {
+        data: [conv("conv_asleep"), conv("conv_local")],
+        first_id: "conv_asleep",
+        last_id: "conv_local",
+        has_more: false,
+      },
+      0,
+    );
+    expect(reconciled.data[0]?.runner_online).toBeUndefined();
+    expect(reconciled.data[0]?.host_online).toBeUndefined();
+    expect(reconciled.data[1]?.runner_online).toBe(true);
+    expect(reconciled.data[1]?.host_online).toBeNull();
+  });
+
+  it("caches a streamed null host_online as a list read fills it, so a refetch leaves rows unchanged", () => {
+    const client = new QueryClient();
+    seedConversations(client, ["conv_local"]);
+    renderProvider(client, ["/"]);
+    const local = { ...conv("conv_local"), runner_online: true, runner_id: "runner_2" };
+    act(() =>
+      frameHandler()({ type: "snapshot", items: [{ ...local, host_online: null, host_id: null }] }),
+    );
+    const cached = client.getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+      .pages[0].data[0];
+    expect(cached?.host_online).toBeNull();
+
+    // `GET /v1/sessions` omits null fields; the reconcile fills them from the ledger.
+    const refetched = keepStreamedLiveness(
+      { data: [local], first_id: "conv_local", last_id: "conv_local", has_more: false },
+      currentLivenessOrder(),
+    ).data[0];
+    expect(refetched?.host_online).toBe(cached?.host_online);
+    expect(refetched?.runner_online).toBe(cached?.runner_online);
   });
 });

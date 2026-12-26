@@ -1,3 +1,4 @@
+// Guards partial-diff validation against mismatched file text and line endings.
 import { hydratePartialDiff, parsePatchFiles, parseDiffFromFile } from "@pierre/diffs";
 import { describe, expect, it } from "vitest";
 import { fullTextMatchesPatch } from "./fullTextMatchesPatch";
@@ -16,6 +17,32 @@ const after = numbered(20, (line) => (line === "line 6" ? "line 6 changed" : lin
 const text = (contents: string) => ({ name: "a.ts", contents });
 
 describe("fullTextMatchesPatch", () => {
+  it.each([
+    ["a trailing newline", "first\nold\n", "first\nnew\n", ""],
+    ["no trailing newline", "first\nold", "first\nnew", ""],
+    ["CRLF line endings", "first\r\nold\r\n", "first\r\nnew\r\n", "\r"],
+    ["CRLF without a trailing newline", "first\r\nold", "first\r\nnew", "\r"],
+  ])("checks lines with %s", (_label, oldText, newText, firstEnding) => {
+    const lastEnding = oldText.endsWith("\r\n") ? "\r" : "";
+    const partial = patch(
+      "@@ -1,2 +1,2 @@",
+      ` first${firstEnding}`,
+      `-old${lastEnding}`,
+      `+new${lastEnding}`,
+    );
+    expect(fullTextMatchesPatch(partial, { oldFile: text(oldText), newFile: text(newText) })).toBe(
+      true,
+    );
+    expect(fullTextMatchesPatch(partial, { oldFile: text(oldText), newFile: text("") })).toBe(
+      false,
+    );
+  });
+
+  it("accepts an empty file after deleting its only line", () => {
+    const deleted = patch("@@ -1 +0,0 @@", "-old");
+    expect(fullTextMatchesPatch(deleted, { oldFile: text("old\n"), newFile: text("") })).toBe(true);
+  });
+
   it("takes the text the patch was made from", () => {
     expect(fullTextMatchesPatch(changed, { oldFile: text(before), newFile: text(after) })).toBe(
       true,
