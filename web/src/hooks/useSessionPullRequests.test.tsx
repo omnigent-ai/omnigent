@@ -102,6 +102,51 @@ it.each([
   expect(requests).toEqual([scenario.request]);
 });
 
+it("unlinks several PRs in turn and reports how far a failed bulk unlink got", async () => {
+  const first = { ...two, url: one, number: 42 };
+  const third = { ...two, url: "https://github.com/example/two/pull/8", number: 8 };
+  let remaining = [first, two, third];
+  let failOn: string | undefined;
+  const deleted: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "DELETE") return page(remaining);
+      const url = new URL(String(input), "http://localhost").searchParams.get("url")!;
+      if (url === failOn) {
+        return new Response(JSON.stringify({ detail: "Not allowed" }), { status: 403 });
+      }
+      deleted.push(url);
+      remaining = remaining.filter((pr) => pr.url !== url);
+      return page(remaining);
+    }),
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const { result } = renderHook(
+    () => ({ list: useSessionPullRequests("conv_1"), unlink: useUnlinkSessionPr("conv_1") }),
+    { wrapper: wrapper(client, serverInfo(true)) },
+  );
+  await waitFor(() => expect(result.current.list.data?.prs).toEqual([first, two, third]));
+
+  result.current.unlink.mutate([one, third.url]);
+
+  await waitFor(() => expect(result.current.unlink.isSuccess).toBe(true));
+  expect(deleted).toEqual([one, third.url]);
+  expect(result.current.unlink.data?.prs).toEqual([two]);
+  await waitFor(() => expect(result.current.list.data?.prs).toEqual([two]));
+
+  remaining = [first, two, third];
+  deleted.length = 0;
+  failOn = third.url;
+  result.current.unlink.mutate([one, third.url]);
+
+  await waitFor(() => expect(result.current.unlink.isError).toBe(true));
+  expect(deleted).toEqual([one]);
+  expect(result.current.unlink.error?.message).toMatch(/^Unlinked 1 of 2 PRs\. /);
+  // The list is read again so the PR already unlinked drops out.
+  await waitFor(() => expect(result.current.list.data?.prs).toEqual([two, third]));
+});
+
 it("reads the whole list again when an unlink answers with only its first page", async () => {
   const first = { ...two, url: one, number: 42 };
   const third = { ...two, url: "https://github.com/example/two/pull/8", number: 8 };

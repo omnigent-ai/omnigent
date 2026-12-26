@@ -149,37 +149,71 @@ export function storedListToShow(
 }
 
 /**
- * Unlink a PR on the server, which works while the host is offline. Returns
- * the remaining PRs.
+ * Unlink one PR, or several in turn, on the server, which works while the host
+ * is offline. Returns the remaining PRs.
  */
 export function useUnlinkSessionPr(conversationId: string) {
   const queryClient = useQueryClient();
   const serverInfo = useServerInfo();
   const infoKey = ["github-info", conversationId];
   const storedKey = sessionPullRequestsKey(conversationId);
+  const unlinkOne = async (
+    url: string,
+  ): Promise<{ prs: PullRequestAssociation[]; page?: SessionPullRequestList }> => {
+    // @deprecated server-pr-tracking compat, remove in 0.24.0 (~2026-11-24): servers
+    // before 0.20.0 lack this route, so unlink through the runner or host instead.
+    if (!storesSessionPullRequests(serverInfo)) {
+      const info = await updateSessionPr(conversationId, { url, action: "remove" });
+      return { prs: info.prs ?? [] };
+    }
+    const response = await authenticatedFetch(
+      pullRequestsPath(conversationId, new URLSearchParams({ url })),
+      { method: "DELETE" },
+    );
+    if (!response.ok) throw await errorFromResponse(response);
+    const page = (await response.json()) as SessionPullRequestList;
+    return { prs: page.data, page };
+  };
+  const refreshSessionLists = () => {
+    // Sidebar and Canvas read the session's first PR from the session lists.
+    void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+    void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
+  };
   return useMutation({
     // The panel outlives a session switch; a per-session key leaves a running
     // unlink its own session's callbacks and clears its state from the next one.
     mutationKey: ["unlink-session-pr", conversationId],
     mutationFn: async (
-      url: string,
+      urls: string | readonly string[],
     ): Promise<{ prs: PullRequestAssociation[]; page?: SessionPullRequestList }> => {
       if (serverInfo === "loading") throw new Error("Still connecting to the server; try again.");
-      // @deprecated server-pr-tracking compat, remove in 0.24.0 (~2026-11-24): servers
-      // before 0.20.0 lack this route, so unlink through the runner or host instead.
-      if (!storesSessionPullRequests(serverInfo)) {
-        const info = await updateSessionPr(conversationId, { url, action: "remove" });
-        return { prs: info.prs ?? [] };
+      const pending = typeof urls === "string" ? [urls] : urls;
+      let result: { prs: PullRequestAssociation[]; page?: SessionPullRequestList } | undefined;
+      // One at a time: each unlink also rewrites the host's own list of the session's PRs.
+      /* oxlint-disable no-await-in-loop */
+      for (const [index, url] of pending.entries()) {
+        try {
+          result = await unlinkOne(url);
+        } catch (error) {
+          if (index === 0) throw error;
+          const reason = error instanceof Error ? error.message : String(error);
+          throw new Error(`Unlinked ${index} of ${pending.length} PRs. ${reason}`, {
+            cause: error,
+          });
+        }
       }
-      const response = await authenticatedFetch(
-        pullRequestsPath(conversationId, new URLSearchParams({ url })),
-        { method: "DELETE" },
-      );
-      if (!response.ok) throw await errorFromResponse(response);
-      const page = (await response.json()) as SessionPullRequestList;
-      return { prs: page.data, page };
+      /* oxlint-enable no-await-in-loop */
+      return result ?? { prs: [] };
     },
-    onSuccess: async ({ page }, url) => {
+    onError: (_error, urls) => {
+      // A bulk unlink that failed partway removed some PRs; reread what's left.
+      if (typeof urls === "string" || urls.length < 2) return;
+      void queryClient.invalidateQueries({ queryKey: storedKey });
+      void queryClient.invalidateQueries({ queryKey: infoKey });
+      refreshSessionLists();
+    },
+    onSuccess: async ({ page }, urls) => {
+      const removed = new Set(typeof urls === "string" ? [urls] : urls);
       // A read that started before the unlink would bring the PR back.
       await Promise.all([
         queryClient.cancelQueries({ queryKey: storedKey }),
@@ -198,19 +232,19 @@ export function useUnlinkSessionPr(conversationId: string) {
         info?.prs
           ? {
               ...info,
-              prs: info.prs.filter((pr) => pr.url !== url),
-              ...(info.selected_pr_url === url ? { selected_pr_url: undefined, pr: null } : {}),
+              prs: info.prs.filter((pr) => !removed.has(pr.url)),
+              ...(info.selected_pr_url && removed.has(info.selected_pr_url)
+                ? { selected_pr_url: undefined, pr: null }
+                : {}),
             }
           : info,
       );
-      // The removed PR's own query stays put until the panel switches selection.
+      // The removed PRs' own queries stay put until the panel switches selection.
       void queryClient.invalidateQueries({
         queryKey: infoKey,
-        predicate: (query) => query.queryKey[2] !== url,
+        predicate: (query) => !removed.has(query.queryKey[2] as string),
       });
-      // Sidebar and Canvas read the session's first PR from the session lists.
-      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-      void queryClient.invalidateQueries({ queryKey: ["project-sessions"] });
+      refreshSessionLists();
     },
   });
 }
