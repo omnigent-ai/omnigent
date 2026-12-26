@@ -160,6 +160,7 @@ export const WIRE_FULL_ROW = {
     is_draft: false,
     state_checked_at: 1_700_000_080.5,
   },
+  additional_pull_request_numbers: [6, 5],
   pull_requests_synced: true,
 } as const;
 
@@ -202,5 +203,6 @@ export const WIRE_STREAMED_ROW = {
   parent_session_id: null,
   project_id: null,
   pull_request: null,
+  additional_pull_request_numbers: null,
   pull_requests_synced: false,
 } as const;

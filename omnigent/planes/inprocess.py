@@ -602,14 +602,23 @@ class _RoleStart:
 async def finish_role_restart(
     source: Conversation, work: Coroutine[Any, Any, tuple[str, bool]]
 ) -> tuple[str, bool]:
-    """Keep an unbound role's archive and start together if the caller disconnects."""
-    if source.host_id is not None:
-        # The session route already protects the bound role's stop and fork.
-        return await work
+    """Finish a role restart, and report it, if the caller disconnects.
 
+    This keeps an unbound role's archive and start together; the session route also
+    protects a bound role's stop and fork.
+    """
     from omnigent.server.routes.sessions.routes_core import _finish_despite_cancellation
 
     return await _finish_despite_cancellation(work, name=f"replace-role-{source.id}")
+
+
+async def finish_role_adoption(
+    session_id: str, work: Coroutine[Any, Any, RoleSessionReply]
+) -> RoleSessionReply:
+    """Finish adopting a started role session, and report it, if the caller disconnects."""
+    from omnigent.server.routes.sessions.routes_core import _finish_despite_cancellation
+
+    return await _finish_despite_cancellation(work, name=f"adopt-role-{session_id}")
 
 
 async def ensure_role_session_runner(
