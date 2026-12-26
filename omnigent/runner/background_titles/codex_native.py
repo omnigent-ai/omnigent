@@ -75,18 +75,10 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
             client_surface=context.spawn_env.get(CLIENT_SURFACE_ENV_VAR),
         )
         output_path = temp_root / "title.txt"
-        args = [
-            "exec",
-            "--ephemeral",
-            "--ignore-rules",
-            "--skip-git-repo-check",
-            "--sandbox",
-            "read-only",
-            "--output-last-message",
-            str(output_path),
-            "--color",
-            "never",
-        ]
+        # The ``--config`` pairs go before ``exec``: with ``-c`` on both sides of a
+        # subcommand, Codex keeps only the later pairs, which would drop the
+        # wrapper's own.
+        args: list[str] = []
         for override in native_server.config_overrides:
             args.extend(("--config", override))
         for override in (
@@ -103,6 +95,20 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
             "features.tool_search=false",
         ):
             args.extend(("--config", override))
+        args.extend(
+            (
+                "exec",
+                "--ephemeral",
+                "--ignore-rules",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--output-last-message",
+                str(output_path),
+                "--color",
+                "never",
+            )
+        )
         if launch.model:
             args.extend(("--model", launch.model))
         instructions = build_background_title_instructions(context.additional_instructions)

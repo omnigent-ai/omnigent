@@ -15,7 +15,11 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent import harness_startup_config
 from omnigent.harness_plugins import BackgroundTitleGeneratorSpec
+
+# Bound at import, before the autouse fixture replaces it with a config-blind stub.
+from omnigent.harness_startup_config import codex_command as _real_codex_command
 from omnigent.harnesses.codex_native.app_server import NativeCodexLaunch
 from omnigent.inner.codex_executor import _provider_codex_config_overrides
 from omnigent.runner import create_runner_app
@@ -1017,7 +1021,8 @@ async def test_codex_native_title_uses_ephemeral_tool_free_exec(
     assert title == "Debug authentication timeout"
     assert captured["command"] == "codex"
     args = captured["args"]
-    assert args[0] == "exec"
+    exec_at = args.index("exec")
+    assert "--config" not in args[exec_at:]
     assert "--ephemeral" in args
     assert "--ignore-rules" in args
     assert "--skip-git-repo-check" in args
@@ -1104,7 +1109,7 @@ async def test_codex_native_title_starts_through_the_app_server_wrapper(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
-    """The title's Codex starts through the configured app-server wrapper."""
+    """The title's Codex starts through the configured app-server wrapper, keeping its config."""
     commands: list[list[str]] = []
 
     class FakeProcess:
@@ -1131,10 +1136,16 @@ async def test_codex_native_title_starts_through_the_app_server_wrapper(
         "omnigent.inner.codex_executor._codex_home_config_source_from_env",
         lambda: source_home,
     )
-    monkeypatch.setattr(
-        "omnigent.harness_startup_config.codex_command",
-        lambda codex_path, cfg=None: ("wrap", "--", codex_path),
+    config_home = tmp_path / "config-home"
+    config_home.mkdir()
+    (config_home / "config.yaml").write_text(
+        "harness:\n  codex-native:\n    app_server:\n"
+        "      command: team-codex\n      args: ['-c', 'model_provider=\"team\"']\n",
+        encoding="utf-8",
     )
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(config_home))
+    # The autouse stub ignores the user's config; this test reads it as hosts do.
+    monkeypatch.setattr(harness_startup_config, "codex_command", _real_codex_command)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create_subprocess_exec)
 
     await codex_native_titles.generate_background_title(
@@ -1149,7 +1160,13 @@ async def test_codex_native_title_starts_through_the_app_server_wrapper(
 
     title_runs = [command for command in commands if "exec" in command]
     assert len(title_runs) == 1
-    assert title_runs[0][:4] == ["wrap", "--", "codex", "exec"]
+    run = title_runs[0]
+    exec_at = run.index("exec")
+    # With ``-c`` on both sides of ``exec``, Codex keeps only the later pairs, so the
+    # title's pairs join the wrapper's ahead of ``exec``.
+    assert run[:3] == ["team-codex", "-c", 'model_provider="team"']
+    assert 'approval_policy="never"' in run[3:exec_at]
+    assert "--config" not in run[exec_at:]
 
 
 @pytest.mark.asyncio
