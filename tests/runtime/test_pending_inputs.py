@@ -529,6 +529,41 @@ def test_stale_entries_evicted_after_ttl(monkeypatch: pytest.MonkeyPatch) -> Non
     assert pending_inputs.snapshot_for("conv_a") == []
 
 
+def test_mid_turn_session_keeps_a_stale_entry_for_its_late_mirror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A message the TUI holds past the TTL mid-turn drains its own entry, not a newer one."""
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock["t"])
+    busy_sessions = {"conv_a"}
+    monkeypatch.setattr(pending_inputs, "_session_busy_check", busy_sessions.__contains__)
+
+    shell = pending_inputs.record("conv_a", [_text_block("!ls")])
+    pending_inputs.mark_delivery_stage("conv_a", shell, "forward_accepted")
+    held = pending_inputs.record("conv_a", [_text_block("held steer")])
+    taken = pending_inputs.record("conv_a", [_text_block("taken steer")], stable_id="d" * 32)
+    pending_inputs.mark_lifecycle("conv_a", "d" * 32, stage="native_turn_completed")
+    clock["t"] = 1000.0 + pending_inputs._TTL_S + 0.1
+    newer = pending_inputs.record("conv_a", [_text_block("newer message")])
+    pending_inputs.record("conv_b", [_text_block("idle ghost")])
+    clock["t"] += pending_inputs._TTL_S + 0.1
+    assert pending_inputs.pending_ids("conv_a") == [held, taken, newer]
+    assert pending_inputs.pending_ids("conv_b") == []
+    assert not pending_inputs.has_recent_web_input("conv_a")
+
+    match = pending_inputs.resolve_matching_text("conv_a", "held steer")
+    assert match.matched is not None
+    assert match.matched.pending_id == held
+    assert match.skipped == [] and match.uncertain == []
+    assert pending_inputs.mark_handed_off_interrupted("conv_a") == [taken]
+    assert [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv_a")] == [newer]
+    shell_match = pending_inputs.resolve_shell_command("conv_a", "ls")
+    assert shell_match is not None and shell_match.pending_id == shell
+
+    busy_sessions.clear()
+    assert pending_inputs.snapshot_for("conv_a") == []
+
+
 def test_runner_hold_reports_renew_only_the_held_entrys_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

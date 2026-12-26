@@ -98,11 +98,15 @@ text-matched mirror skips it (see :func:`resolve_matching_text`) and the
 persist site records it as undelivered; :data:`_TTL_S` bounds a ghost no
 later message follows: stale entries are evicted lazily on the next
 :func:`record` / :func:`snapshot_for` / :func:`resolve_oldest` for the
-same conversation.
+same conversation. A vendor TUI can also accept a message and hold it until a
+later step of a long turn, so while the server's busy check
+(:func:`set_session_busy_check`) reports the session mid-turn, stale entries
+stay queued for that late mirror instead of letting it drain a newer entry.
 
 Forwarded shell commands can wait behind a native turn longer than the TTL.
 Their identities remain matchable under the queue cap, but their active pending
-lease still expires. Failure, rejection, or cancellation retires its shell input.
+lease still expires, even mid-turn. Failure, rejection, or cancellation retires
+its shell input.
 """
 
 from __future__ import annotations
@@ -113,7 +117,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
@@ -122,8 +126,9 @@ from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
 
-# Active pending work expires after ten minutes. Forwarded shell correlation
-# survives that lease under the per-conversation cap for delayed mirrors.
+# Active pending work expires after ten minutes; a session still mid-turn keeps
+# its queued messages until that turn ends. Forwarded shell correlation survives
+# that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
 
 # Hard cap on unheld queued entries per conversation, enforced by
@@ -364,6 +369,23 @@ _pending: WorkspaceScopedCache[str, dict[str, _Entry]] = WorkspaceScopedCache()
 _cap_drops: WorkspaceScopedCache[str, int] = WorkspaceScopedCache()
 _lock = threading.Lock()
 
+# Optional check the server wires to its cached session status; called under
+# :data:`_lock`, so it must be cheap and non-blocking. ``None`` keeps the plain TTL.
+_session_busy_check: Callable[[str], bool] | None = None
+
+
+def set_session_busy_check(check: Callable[[str], bool] | None) -> None:
+    """
+    Register (or clear) the check that defers TTL expiry mid-turn.
+
+    :param check: Callback invoked as ``check(conversation_id)``; ``True``
+        means the session still has a turn in flight, so its entries older
+        than :data:`_TTL_S` are kept and still read as pending. Pass ``None``
+        to clear.
+    """
+    global _session_busy_check
+    _session_busy_check = check
+
 
 def _awaits_shell_mirror(entry: _Entry) -> bool:
     """Expiry cannot recall a shell already queued behind a native turn."""
@@ -382,12 +404,20 @@ def _awaits_shell_mirror(entry: _Entry) -> bool:
     )
 
 
-def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[str, _Entry]]:
+def _mid_turn(conversation_id: str) -> bool:
+    busy_check = _session_busy_check
+    return busy_check is not None and busy_check(conversation_id)
+
+
+def _active_entries(
+    entries: dict[str, _Entry], now: float, *, mid_turn: bool = False
+) -> Iterable[tuple[str, _Entry]]:
     """Exclude correlation-only records from every active-pending reader."""
     return (
         (pending_id, entry)
         for pending_id, entry in entries.items()
-        if not entry.retired and now - entry.created_at <= _TTL_S
+        if not entry.retired
+        and (now - entry.created_at <= _TTL_S or (mid_turn and not _awaits_shell_mirror(entry)))
     )
 
 
@@ -395,7 +425,8 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
     """
     Drop expired entries, except forwarded shells still awaiting their mirror.
 
-    Caller must hold :data:`_lock`. Pops the conversation key entirely
+    Caller must hold :data:`_lock`. Keeps them while the registered busy
+    check reports the session mid-turn. Pops the conversation key entirely
     once its last entry is evicted so :func:`snapshot_for` returns an
     empty list cleanly.
 
@@ -411,6 +442,8 @@ def _evict_stale_locked(conversation_id: str, now: float) -> None:
         for pid, entry in entries.items()
         if now - entry.created_at > _TTL_S and not _awaits_shell_mirror(entry)
     ]
+    if stale and _mid_turn(conversation_id):
+        return
     for pid in stale:
         entries.pop(pid, None)
     if not entries:
@@ -846,7 +879,9 @@ def resolve_oldest(conversation_id: str, *, hold: bool = False) -> DrainedInput 
         oldest_id = next(
             (
                 pid
-                for pid, entry in _active_entries(entries, now)
+                for pid, entry in _active_entries(
+                    entries, now, mid_turn=_mid_turn(conversation_id)
+                )
                 if not entry.held and not entry.interrupted
             ),
             None,
@@ -897,7 +932,9 @@ def pending_ids(conversation_id: str) -> list[str]:
         _evict_stale_locked(conversation_id, now)
         return [
             pending_id
-            for pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
+            for pending_id, entry in _active_entries(
+                _pending.get(conversation_id, {}), now, mid_turn=_mid_turn(conversation_id)
+            )
             if not entry.held
         ]
 
@@ -941,7 +978,9 @@ def mark_handed_off_interrupted(conversation_id: str) -> list[str]:
         now = _now()
         _evict_stale_locked(conversation_id, now)
         marked: list[str] = []
-        for pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
+        for pending_id, entry in _active_entries(
+            _pending.get(conversation_id, {}), now, mid_turn=_mid_turn(conversation_id)
+        ):
             if not entry.held and entry.last_delivery_stage in _HANDED_OFF_STAGES:
                 entry.interrupted = True
                 marked.append(pending_id)
@@ -1079,7 +1118,11 @@ def resolve_matching_text(
         entries = _pending.get(conversation_id)
         if entries is None:
             return MatchedDrain(matched=None, skipped=[])
-        candidates = list(entries.items() if shell_command else _active_entries(entries, now))
+        candidates = list(
+            entries.items()
+            if shell_command
+            else _active_entries(entries, now, mid_turn=_mid_turn(conversation_id))
+        )
         if shell_command and any(
             not entry.retired and _shell_command_text(entry.content) == exact_needle
             for _pid, entry in candidates
@@ -1182,7 +1225,9 @@ def has_pending(conversation_id: str) -> bool:
         _evict_stale_locked(conversation_id, now)
         return any(
             not entry.interrupted
-            for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
+            for _pending_id, entry in _active_entries(
+                _pending.get(conversation_id, {}), now, mid_turn=_mid_turn(conversation_id)
+            )
         )
 
 
@@ -1268,7 +1313,9 @@ def snapshot_and_dropped(conversation_id: str) -> tuple[list[dict[str, Any]], in
                 **({"created_by": entry.created_by} if entry.created_by is not None else {}),
                 **({"origin": entry.origin} if entry.origin is not None else {}),
             }
-            for _pending_id, entry in _active_entries(entries, now)
+            for _pending_id, entry in _active_entries(
+                entries, now, mid_turn=_mid_turn(conversation_id)
+            )
             if not entry.interrupted
         ]
         return snapshot, _cap_drops.get(conversation_id, 0)

@@ -469,6 +469,8 @@ async def test_request_phase_skips_gate_when_web_prompt_pending(
             "POLICY_ACTION_ALLOW",
             id="restored-held-past-ttl-exempt",
         ),
+        # A running turn keeps the entry visible but must not exempt a later TUI prompt.
+        pytest.param([(700, "mid_turn")], "POLICY_ACTION_DENY", id="mid-turn-only-gated"),
     ],
 )
 async def test_request_phase_dedup_recency_follows_record_or_runner_hold(
@@ -482,11 +484,12 @@ async def test_request_phase_dedup_recency_follows_record_or_runner_hold(
     The request-phase dedup exempts a web prompt by record time or runner hold, not heartbeats.
 
     Each step advances the clock, then applies a runner hold report, a heartbeat
-    renewal, or a drain followed by a restore. The prompt arrives 700 to 800 s
-    after recording. A real DENY policy shows the outcome: exempt prompts return
-    ALLOW, gated ones DENY.
+    renewal, a drain followed by a restore, or a running session status. The
+    prompt arrives 700 to 800 s after recording. A real DENY policy shows the
+    outcome: exempt prompts return ALLOW, gated ones DENY.
     """
     from omnigent.runtime import pending_inputs
+    from omnigent.server.routes import sessions as sessions_module
 
     clock = [1000.0]
     monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
@@ -522,6 +525,8 @@ async def test_request_phase_dedup_recency_follows_record_or_runner_hold(
                 drained = pending_inputs.resolve_oldest(session_id)
                 assert drained is not None and drained.pending_id == queued
                 pending_inputs.restore(session_id, drained)
+            elif action == "mid_turn":
+                monkeypatch.setitem(sessions_module._session_status_cache, session_id, "running")
         assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)] == [
             queued
         ]
