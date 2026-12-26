@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -83,7 +85,13 @@ _OUR_COMMAND = (
 _USER_COMMAND = "bash /home/user/.config/llm-cli/hooks/guard.sh"
 
 
-def _hook(key: str, command: str, trust: str, current_hash: str = "sha256:h") -> dict[str, Any]:
+def _hook(
+    key: str,
+    command: str,
+    trust: str,
+    current_hash: str = "sha256:h",
+    source: str = "user",
+) -> dict[str, Any]:
     """
     Build a ``hooks/list`` hook metadata entry.
 
@@ -91,6 +99,8 @@ def _hook(key: str, command: str, trust: str, current_hash: str = "sha256:h") ->
     :param command: Hook command string (used to identify ownership).
     :param trust: Trust status, e.g. ``"untrusted"`` / ``"trusted"``.
     :param current_hash: The hook's content hash, e.g. ``"sha256:h"``.
+    :param source: Where Codex reports the hook came from, ``"user"``,
+        ``"project"`` or ``"plugin"``.
     :returns: A hook metadata dict shaped like ``hooks/list`` output.
     """
     return {
@@ -98,6 +108,7 @@ def _hook(key: str, command: str, trust: str, current_hash: str = "sha256:h") ->
         "command": command,
         "trustStatus": trust,
         "currentHash": current_hash,
+        "source": source,
     }
 
 
@@ -127,11 +138,41 @@ class _FakeCodexClient:
 
     :param hooks: Initial hook metadata (mutated as trust is written).
     :param flip_on_trust: Whether a matching trusted_hash flips trust.
+    :param stall_on_trust: Whether ``config/batchWrite`` commits trust and then
+        never answers, as when the response is lost after the write lands.
+    :param land_trust_after: When set, ``config/batchWrite`` never answers and its
+        write lands only once this event is set, as a slow app-server does.
+    :param late_hooks: Hook metadata that is not listed until
+        :meth:`reveal_late_hooks`, e.g. a plugin hook that lands after startup.
+    :param list_overrides: Responses for the next ``hooks/list`` calls, in order;
+        ``None`` lists the current hooks.
     """
 
     hooks: list[dict[str, Any]]
     flip_on_trust: bool = True
+    stall_on_trust: bool = False
+    land_trust_after: asyncio.Event | None = None
+    late_hooks: list[dict[str, Any]] = field(default_factory=list)
+    list_overrides: list[dict[str, Any] | None] = field(default_factory=list)
     requests: list[_Req] = field(default_factory=list)
+
+    _landings: list[asyncio.Task[None]] = field(default_factory=list)
+
+    def _apply_trust(self, written: dict[str, Any]) -> None:
+        for hook in self.hooks:
+            update = written.get(hook["key"])
+            if update and update.get("trusted_hash") == hook["currentHash"]:
+                hook["trustStatus"] = "trusted"
+
+    async def _land_late(self, written: dict[str, Any]) -> None:
+        assert self.land_trust_after is not None
+        await self.land_trust_after.wait()
+        self._apply_trust(written)
+
+    def reveal_late_hooks(self) -> None:
+        """Make the late hooks listed, as a plugin refresh after startup does."""
+        self.hooks.extend(self.late_hooks)
+        self.late_hooks = []
 
     async def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """
@@ -144,14 +185,21 @@ class _FakeCodexClient:
         """
         self.requests.append(_Req(method=method, params=params))
         if method == "hooks/list":
-            return {"result": {"data": [{"cwd": _CWD, "hooks": self.hooks}]}}
+            override = self.list_overrides.pop(0) if self.list_overrides else None
+            if override is not None:
+                return override
+            # A snapshot: a caller that kept an earlier response must not see later writes.
+            return {"result": {"data": [{"cwd": _CWD, "hooks": copy.deepcopy(self.hooks)}]}}
         if method == "config/batchWrite":
+            written = params["edits"][0]["value"]
+            if self.land_trust_after is not None:
+                # The app-server owns the write, so cancelling the caller doesn't stop it.
+                self._landings.append(asyncio.create_task(self._land_late(written)))
+                await asyncio.Event().wait()
             if self.flip_on_trust:
-                written = params["edits"][0]["value"]
-                for hook in self.hooks:
-                    update = written.get(hook["key"])
-                    if update and update.get("trusted_hash") == hook["currentHash"]:
-                        hook["trustStatus"] = "trusted"
+                self._apply_trust(written)
+            if self.stall_on_trust:
+                await asyncio.Event().wait()
             return {"result": {"status": "ok"}}
         raise AssertionError(f"unexpected RPC method {method!r}")
 
