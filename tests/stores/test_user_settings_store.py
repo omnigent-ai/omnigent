@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -51,6 +52,151 @@ def _write_raw_value(
                 value=value,
             )
         )
+
+
+def test_session_list_cursor_slots_are_private_scoped_and_expire(
+    store: UserSettingsStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlPreference
+    from omnigent.stores.preference_store.sqlalchemy_store import SqlAlchemyPreferenceStore
+    from omnigent.stores.user_settings_store import is_private_session_list_cursor
+
+    clock = [1000]
+    monkeypatch.setattr("omnigent.stores.user_settings_store.time.time", lambda: clock[0])
+    before, after = store.save_session_list_cursors(
+        user_id=ALICE, query="query-a", before="hidden-first", after="hidden-last"
+    )
+    assert before and after
+    assert is_private_session_list_cursor(before)
+    assert is_private_session_list_cursor(after.upper())
+    assert is_private_session_list_cursor(str(uuid.UUID(after)))
+    assert not is_private_session_list_cursor(after[:-1] + ("0" if after[-1] != "0" else "1"))
+    assert not is_private_session_list_cursor("00000000000000000000000000000000")
+    assert not is_private_session_list_cursor("00000000000040008000000000000000")
+    assert not is_private_session_list_cursor("not-a-cursor")
+    other_replica = UserSettingsStore(db_uri)
+    assert (
+        other_replica.resolve_session_list_cursor(
+            after, user_id=ALICE, query="query-a", direction="after"
+        )
+        == "hidden-last"
+    )
+    assert (
+        store.resolve_session_list_cursor(
+            before, user_id=ALICE, query="query-a", direction="before"
+        )
+        == "hidden-first"
+    )
+    assert (
+        store.resolve_session_list_cursor(
+            after, user_id=ALICE, query="query-a", direction="before"
+        )
+        is None
+    )
+    assert (
+        store.resolve_session_list_cursor(after, user_id=BOB, query="query-a", direction="after")
+        is None
+    )
+    assert (
+        store.resolve_session_list_cursor(after, user_id=ALICE, query="query-b", direction="after")
+        is None
+    )
+    checked_positions = []
+
+    def query_for_position(position: str) -> str:
+        checked_positions.append(position)
+        return "query-a"
+
+    assert (
+        store.resolve_session_list_cursor(
+            after, user_id=ALICE, query=query_for_position, direction="after"
+        )
+        == "hidden-last"
+    )
+    assert checked_positions == ["hidden-last"]
+    assert (
+        store.resolve_session_list_cursor(
+            after, user_id=BOB, query=query_for_position, direction="after"
+        )
+        is None
+    )
+    assert checked_positions == ["hidden-last"]
+    assert (
+        store.resolve_session_list_cursor(
+            after, user_id=ALICE, query=lambda _position: None, direction="after"
+        )
+        is None
+    )
+    with workspace_scope(101):
+        assert (
+            store.resolve_session_list_cursor(
+                after, user_id=ALICE, query="query-a", direction="after"
+            )
+            is None
+        )
+    with get_or_create_engine(db_uri).connect() as conn:
+        values = (
+            conn.execute(select(SqlPreference.value).where(SqlPreference.user_id == ALICE))
+            .scalars()
+            .all()
+        )
+    assert all(after not in value and before not in value for value in values)
+    shared = SqlAlchemyPreferenceStore(db_uri, authority_id="test-authority")
+    public_page = shared.read(user_id=ALICE, limit=20)
+    assert "hidden-first" not in public_page.model_dump_json()
+    assert "hidden-last" not in public_page.model_dump_json()
+    clock[0] += 900
+    assert (
+        store.resolve_session_list_cursor(after, user_id=ALICE, query="query-a", direction="after")
+        is None
+    )
+
+
+def test_session_list_cursor_slots_serialize_and_evict_oldest(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.stores.user_settings_store import is_private_session_list_cursor
+
+    clock = [1000]
+    monkeypatch.setattr("omnigent.stores.user_settings_store.time.time", lambda: clock[0])
+    store = UserSettingsStore(db_uri)
+    occupied = []
+    for index in range(64):
+        _, cursor = store.save_session_list_cursors(
+            user_id=ALICE, query="q", before=None, after=f"occupied-{index}"
+        )
+        assert cursor is not None
+        occupied.append(cursor)
+        clock[0] += 1
+    barrier = threading.Barrier(2)
+
+    def save(position: str) -> str:
+        barrier.wait()
+        _, cursor = UserSettingsStore(db_uri).save_session_list_cursors(
+            user_id=ALICE, query="q", before=None, after=position
+        )
+        assert cursor is not None
+        return cursor
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(save, "first")
+        second = pool.submit(save, "second")
+        cursors = [first.result(), second.result()]
+    assert {
+        store.resolve_session_list_cursor(token, user_id=ALICE, query="q", direction="after")
+        for token in cursors
+    } == {"first", "second"}
+    assert [
+        store.resolve_session_list_cursor(token, user_id=ALICE, query="q", direction="after")
+        for token in occupied
+    ] == [None, None, *(f"occupied-{index}" for index in range(2, 64))]
+    assert all(is_private_session_list_cursor(token) for token in occupied[:2])
+    clock[0] += 900
+    assert all(is_private_session_list_cursor(token) for token in occupied[:2])
 
 
 def test_save_round_trips_stripped_instructions(store: UserSettingsStore) -> None:
