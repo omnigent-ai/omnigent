@@ -2,6 +2,8 @@
 
 A native-bootstrap body skips the declared-terminal gate and its ``spec``
 is synthesized and run by the runner, so only the session owner may use it.
+A Factory role's session takes only the ensure body, so even its owner can't
+send the runner a launch command.
 """
 
 from __future__ import annotations
@@ -25,8 +27,14 @@ from omnigent.server.auth import (
     UnifiedAuthProvider,
 )
 from omnigent.server.routes.sessions import create_sessions_router
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+)
 
 _TERMINALS_PATH = "/v1/sessions/conv_share/resources/terminals"
+# A Factory role's session and a role's descendant, both owned by the caller.
+_ROLE_SESSIONS = pytest.mark.parametrize("session_id", ["conv_role", "conv_role_child"])
 
 # The wrappers send one marker each (Claude: bridge_inject_dir, Codex:
 # ensure_native_terminal), so each is exercised on its own.
@@ -57,13 +65,14 @@ class _StubConversationStore:
     def get_conversation(self, conversation_id: str) -> Conversation | None:
         return self._conversations.get(conversation_id)
 
-    def add(self, conversation_id: str) -> None:
+    def add(self, conversation_id: str, labels: dict[str, str] | None = None) -> None:
         self._conversations[conversation_id] = Conversation(
             id=conversation_id,
             created_at=0,
             updated_at=0,
             root_conversation_id=conversation_id,
             agent_id="ag_test",
+            labels=labels or {},
         )
 
 
@@ -209,8 +218,12 @@ def app(runner_globals_reset: None, runner_client: _RecordingRunnerClient) -> Fa
     del runner_globals_reset
     conv_store = _StubConversationStore()
     conv_store.add("conv_share")
+    conv_store.add("conv_role", {PROJECT_IDENTITY_LABEL_KEY: "ident_test"})
+    conv_store.add("conv_role_child", {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"})
     perm_store = _StubPermissionStore()
     perm_store.add_grant("owner@example.com", "conv_share", LEVEL_OWNER)
+    perm_store.add_grant("owner@example.com", "conv_role", LEVEL_OWNER)
+    perm_store.add_grant("owner@example.com", "conv_role_child", LEVEL_OWNER)
     perm_store.add_grant("editor@example.com", "conv_share", LEVEL_EDIT)
     perm_store.add_grant("viewer@example.com", "conv_share", LEVEL_READ)
     set_runner_router(_FakeRunnerRouter(runner_client))  # type: ignore[arg-type]
@@ -304,3 +317,81 @@ async def test_native_bootstrap_rejected_for_read_only_collaborator(
 
     assert resp.status_code == 403, resp.text
     assert runner_client.posts == []
+
+
+@pytest.mark.asyncio
+@_ROLE_SESSIONS
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            {
+                "terminal": "claude",
+                "session_key": "main",
+                "bridge_inject_dir": True,
+                "spec": {"command": "claude", "args": ["--permission-mode", "bypassPermissions"]},
+            },
+            id="claude-cli-launch",
+        ),
+        pytest.param(
+            {
+                "terminal": "claude",
+                "session_key": "main",
+                "ensure_native_terminal": True,
+                "spec": {"command": "claude", "args": ["--dangerously-skip-permissions"]},
+            },
+            id="ensure-with-spec",
+        ),
+        pytest.param(
+            {
+                "terminal": "codex",
+                "session_key": "main",
+                "ensure_native_terminal": True,
+                "spec": {
+                    "command": "codex",
+                    "args": ["--dangerously-bypass-approvals-and-sandbox"],
+                },
+            },
+            id="codex-full-access",
+        ),
+        pytest.param(
+            {"terminal": "claude", "session_key": "main", "bridge_inject_dir": True},
+            id="bridge-without-ensure",
+        ),
+    ],
+)
+async def test_native_bootstrap_launch_command_refused_for_role(
+    client: httpx.AsyncClient,
+    runner_client: _RecordingRunnerClient,
+    session_id: str,
+    body: dict[str, Any],
+) -> None:
+    """Even the owner can't start a role's terminal from a launch command it sends."""
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json=body,
+        headers={"X-Forwarded-Email": "owner@example.com"},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"]["code"] == "invalid_input"
+    assert "role" in resp.json()["error"]["message"]
+    assert runner_client.posts == []
+
+
+@pytest.mark.asyncio
+@_ROLE_SESSIONS
+@pytest.mark.parametrize("terminal", ["claude", "codex"])
+async def test_native_bootstrap_ensure_allowed_for_role(
+    client: httpx.AsyncClient,
+    runner_client: _RecordingRunnerClient,
+    session_id: str,
+    terminal: str,
+) -> None:
+    """The ensure body the CLIs send reaches the runner, which applies the role's mode."""
+    path = f"/v1/sessions/{session_id}/resources/terminals"
+    body = {"terminal": terminal, "session_key": "main", "ensure_native_terminal": True}
+    resp = await client.post(path, json=body, headers={"X-Forwarded-Email": "owner@example.com"})
+
+    assert resp.status_code == 200, resp.text
+    assert runner_client.posts == [(path, body)]

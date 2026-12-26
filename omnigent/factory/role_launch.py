@@ -101,6 +101,19 @@ def require_role_launch_flags(args: object) -> None:
         )
 
 
+def require_role_runner_launch(labels: Mapping[str, Any], body: Mapping[str, Any]) -> None:
+    """Reject a role's native-terminal create that would run the client's command line."""
+    # Only the runner's ensure path applies the role's validated launch args.
+    if role_requires_approval(labels) and (
+        body.get("spec") or not body.get("ensure_native_terminal")
+    ):
+        raise OmnigentError(
+            "A Factory role's terminal can't start from a launch command the client sends; "
+            "its runner starts it with the role's approval mode",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
 def role_create_permission_args(harness: str | None, mode: str) -> list[str] | None:
     """A role override must be a valid session-create choice and preserve approval."""
     try:
