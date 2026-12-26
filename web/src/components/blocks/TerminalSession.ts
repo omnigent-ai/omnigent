@@ -28,6 +28,7 @@ import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette";
 import { TerminalLinkProvider } from "./TerminalLinkProvider";
 import { TERMINAL_FIND_LIMIT, type TerminalFindResults } from "./terminalFind";
+import { TerminalLocalEcho } from "./terminalLocalEcho";
 import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
 
 const TERMINAL_BOLD_WEIGHT_OFFSET = 300;
@@ -684,6 +685,8 @@ export class TerminalSession implements DraftTerminal {
   private readonly search: SearchAddon;
   /** WebGL renderer addon, or ``null`` when WebGL is unavailable. */
   private readonly webgl: WebglAddon | null;
+  /** Shows typed characters before a slow connection echoes them. */
+  private readonly localEcho: TerminalLocalEcho;
   private readonly ws: WebSocket;
   private readonly listenerCtl: AbortController;
   private readonly resizeObserver: ResizeObserver;
@@ -803,6 +806,7 @@ export class TerminalSession implements DraftTerminal {
     // Load the GPU renderer after open() (it needs the mounted canvas).
     // Falls back to the DOM renderer when WebGL is unavailable.
     this.webgl = loadWebglRenderer(this.term);
+    this.localEcho = new TerminalLocalEcho(this.term);
     try {
       this.fit.fit();
     } catch (err) {
@@ -905,6 +909,7 @@ export class TerminalSession implements DraftTerminal {
       this.lastUserInputAt = performance.now();
       if (this.ws.readyState !== WebSocket.OPEN) return;
       this.ws.send(INPUT_ENCODER.encode(d));
+      this.localEcho.onInput(d);
     });
 
     this.term.attachCustomKeyEventHandler((e) => {
@@ -919,6 +924,7 @@ export class TerminalSession implements DraftTerminal {
         this.lastUserInputAt = performance.now();
         if (this.ws.readyState === WebSocket.OPEN) {
           this.ws.send(INPUT_ENCODER.encode(payload));
+          this.localEcho.onInput(payload);
         }
       }
       return false;
@@ -1105,6 +1111,7 @@ export class TerminalSession implements DraftTerminal {
   sendInput(data: string): boolean {
     if (this.disposed || this.ws.readyState !== WebSocket.OPEN) return false;
     this.ws.send(INPUT_ENCODER.encode(data));
+    this.localEcho.onInput(data);
     return true;
   }
 
@@ -1205,6 +1212,7 @@ export class TerminalSession implements DraftTerminal {
     } catch {
       /* noop */
     }
+    this.localEcho.dispose();
     // Dispose the WebGL renderer before the terminal so its canvas and
     // GL context are released while the terminal still owns them.
     this.webgl?.dispose();
