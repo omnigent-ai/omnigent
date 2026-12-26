@@ -288,6 +288,25 @@ def resolve(
     return True
 
 
+def cancel_unless_answered(elicitation_id: str) -> bool:
+    """
+    Cancel a parked wait unless the user's verdict already reached it.
+
+    Runs in one event-loop step, like :func:`resolve`, so exactly one of them
+    wins: a verdict set first is kept, and a verdict arriving later is refused.
+
+    :param elicitation_id: Correlation id of the parked wait.
+    :returns: ``False`` when a verdict was already set, so the wait was left alone.
+    """
+    fut = _pending.get(elicitation_id)
+    if fut is None:
+        return True
+    if fut.done() and not fut.cancelled() and fut.exception() is None:
+        return False
+    fut.cancel()
+    return True
+
+
 async def wait_for_user_verdict(
     *,
     elicitation_id: str,

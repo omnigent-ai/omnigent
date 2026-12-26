@@ -492,6 +492,8 @@ async def _write(
         return _journal_error(response, conversation_id)
     entry = response.json()
     _publish(publish_event, conversation_id, entry)
+    if entry.get("kind") == "status" and entry["content"].get("status") != "needs_input":
+        await _withdraw_task_questions(conversation_id, entry.get("step"))
     result: dict[str, Any] = {"id": entry["id"], "position": entry["position"]}
     if entry.get("kind") == "plan":
         result["version"] = entry["content"]["version"]
@@ -504,8 +506,9 @@ async def _write(
 # 300s budget and a hosted front door's 300s request cap.
 _ANSWER_WAIT_IN_TURN_S = 240.0
 _STILL_OPEN_DETAIL = (
-    "No answer yet. The question stays in the user's Inbox. Finish work that doesn't depend "
-    "on it, then end your turn; their answer will arrive as a new message."
+    "No answer yet. The question stays in the user's Inbox until you write the task's next "
+    "status. Finish work that doesn't depend on it, then end your turn; their answer will "
+    "arrive as a new message."
 )
 # Once a late answer's message fails every attempt, the next tries wait for the
 # server's reconnect or these delays, whichever comes first.
@@ -517,6 +520,7 @@ class _OpenQuestion:
     """A question whose tool call returned unanswered."""
 
     session_id: str
+    step: str
     answer: asyncio.Task[pending_approvals.Verdict]
     # Sends the answer, or the dismissal, to the session as a message.
     delivery: asyncio.Task[None]
@@ -531,16 +535,33 @@ def answer_arrives_as_message(elicitation_id: str) -> bool:
     return elicitation_id in _answers_by_message
 
 
-async def cancel_session_questions(session_id: str) -> None:
-    """Withdraw a deleted session's open questions and any answer on its way to the session."""
-    owned = [key for key, item in _answers_by_message.items() if item.session_id == session_id]
+async def _withdraw(elicitation_ids: list[str]) -> None:
+    """Close these open questions, clearing them from the Inbox, and stop their deliveries."""
     tasks: list[asyncio.Task[Any]] = []
-    for elicitation_id in owned:
+    for elicitation_id in elicitation_ids:
         question = _answers_by_message.pop(elicitation_id)
         tasks += [question.answer, question.delivery]
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def cancel_session_questions(session_id: str) -> None:
+    """Withdraw a deleted session's open questions and any answer on its way to the session."""
+    await _withdraw(
+        [key for key, item in _answers_by_message.items() if item.session_id == session_id]
+    )
+
+
+async def _withdraw_task_questions(session_id: str, step: str | None) -> None:
+    """Withdraw a task's unanswered questions once a newer status says it no longer waits."""
+    unanswered = [
+        key
+        for key, item in _answers_by_message.items()
+        if item.session_id == session_id and item.step == step and not item.answer.done()
+    ]
+    # An answer already given, even one its wait hasn't picked up yet, still reaches the session.
+    await _withdraw([key for key in unanswered if pending_approvals.cancel_unless_answered(key)])
 
 
 class _InputRequestFailed(Exception):
@@ -731,7 +752,7 @@ def _deliver_answer_as_message(
                 del _answers_by_message[elicitation_id]
 
     delivery = asyncio.create_task(deliver(), name=f"workflow-answer:{elicitation_id}")
-    _answers_by_message[elicitation_id] = _OpenQuestion(conversation_id, answer, delivery)
+    _answers_by_message[elicitation_id] = _OpenQuestion(conversation_id, step, answer, delivery)
 
 
 def _answer_notice(
