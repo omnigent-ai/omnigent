@@ -10699,6 +10699,98 @@ describe("Factory board retained state", () => {
     );
   });
 
+  it("shows a ticket kind's name on its board card", async () => {
+    const kind = { key: "kind", value: "kind-41c18e70" };
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "kind-41c18e70", name: "SEV" }] },
+      }),
+      override: (_method, path, _body, url) => {
+        if (path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`)
+          return [200, ticket({ labels: [kind] })];
+        if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
+          return [200, { data: [ticket({ labels: [kind] })], next_cursor: null }];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    fireEvent.click(card);
+    const panel = await screen.findByTestId("factory-ticket-panel");
+    expect(await within(panel).findByText("kind: SEV")).toBeVisible();
+    const chips = card.parentElement!.querySelector('[data-slot="ticket-card-label-rows"]')!;
+    expect(chips.textContent).toBe("SEV");
+    expect(card).toHaveAccessibleDescription(/Kind: SEV/);
+    expect(card).not.toHaveAccessibleDescription(/kind-41c18e70/);
+    fireEvent.pointerMove(chips.querySelector('[data-slot="tooltip-trigger"]')!, {
+      pointerType: "mouse",
+    });
+    expect((await screen.findByRole("tooltip")).textContent).toBe("kind: SEV");
+  });
+
+  it("lists a card's other labels in its overflow popover beside the kind's name", async () => {
+    installResizableWidth(100);
+    const kind = { key: "kind", value: "kind-41c18e70" };
+    const labels = [
+      kind,
+      { key: "priority", value: "Check the redirect before the next release" },
+      { key: "context", value: "" },
+    ];
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "kind-41c18e70", name: "SEV" }] },
+      }),
+      override: (_method, path, _body, url) => {
+        if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
+          return [200, { data: [ticket({ labels })], next_cursor: null }];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const labelRows = card.parentElement!.querySelector('[data-slot="ticket-card-label-rows"]')!;
+    expect(labelRows.firstElementChild).toHaveTextContent("SEV");
+    const labelsTrigger = within(card.parentElement!).getByRole("button", { name: "+2 labels" });
+    fireEvent.mouseEnter(labelsTrigger);
+    const labelsList = await screen.findByRole("dialog", { name: "Ticket labels" });
+    const items = within(labelsList).getAllByRole("listitem");
+    expect(items.map((item) => item.textContent)).toEqual([
+      "priority: Check the redirect before the next release",
+      "context",
+    ]);
+    expect(card.parentElement).not.toHaveTextContent("kind-41c18e70");
+  });
+
+  it("keeps a ticket kind's id on its card when the work rules don't name it", async () => {
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      extraSettings: () => ({
+        work_rules: { format: 3, approvals: [], kinds: [{ id: "kind-41c18e70", name: "SEV" }] },
+      }),
+      override: (_method, path, _body, url) => {
+        if (path.endsWith("/tickets") && url.searchParams.get("stage_id") === "open")
+          return [
+            200,
+            {
+              data: [ticket({ labels: [{ key: "kind", value: "kind-retired" }] })],
+              next_cursor: null,
+            },
+          ];
+        return undefined;
+      },
+    });
+    renderHome(true);
+    const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const chips = card.parentElement!.querySelector('[data-slot="ticket-card-label-rows"]')!;
+    expect(chips.textContent).toBe("kind-retired");
+    expect(card).toHaveAccessibleDescription(/Kind: kind-retired/);
+  });
+
   it("truncates a long panel label and exposes its full text on keyboard focus", async () => {
     const label = { key: "context", value: "A long label value with details. ".repeat(12).trim() };
     // A card's chip, rendered inside the card's link, takes no focus and has no tooltip.
@@ -11734,6 +11826,98 @@ describe("Factory board controls", () => {
     fireEvent.click(moved());
     expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
   });
+
+  it.each(["agents", "label chip"])(
+    "drags a card from its %s, with no tooltip on the drag preview",
+    async (start) => {
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path, _body, url) => {
+          if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
+          const card_status = {
+            observed_at: Math.floor(Date.now() / 1000),
+            wait: null,
+            agents: [
+              {
+                session_id: "builder",
+                name: "Builder",
+                identity_id: null,
+                state: "idle",
+                last_update: null,
+                raised_ask: false,
+                can_respond: false,
+              },
+            ],
+            agents_total: 1,
+            agents_total_capped: false,
+          };
+          const labeled = ticket({ card_status, labels: [{ key: "area", value: "accounts" }] });
+          const open = url.searchParams.get("stage_id") === "open";
+          return [200, { data: open ? [labeled] : [], next_cursor: null }];
+        },
+      });
+      renderHome(true);
+      const lane = await screen.findByRole("region", { name: "Open" });
+      const card = await within(lane).findByRole("link", { name: /Fix the login redirect/ });
+      // The chip's or the stack's own overlay link, which forwards the card's drag handlers.
+      const startOn = (link: HTMLElement) => {
+        const root = link.closest<HTMLElement>('[data-slot="ticket-card"]')!;
+        return start === "agents"
+          ? within(root).getByTestId("factory-card-agents").parentElement!.querySelector("a")!
+          : root.querySelector<HTMLElement>('[data-slot="ticket-card-label-rows"] a')!;
+      };
+      const target = startOn(card);
+      // The drag starts with the start target's tooltip already open.
+      await userEvent.setup().hover(target);
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(
+        start === "agents" ? "Agents (1): Builder" : "area: accounts",
+      );
+      layOutLanes();
+      const droppedAt = Date.now();
+      vi.spyOn(Date, "now").mockReturnValue(droppedAt);
+      const triggersPerCard = () =>
+        screen
+          .getAllByTestId("factory-ticket-card")
+          .map(
+            (link) =>
+              link
+                .closest('[data-slot="ticket-card"]')!
+                .querySelectorAll('[data-slot="tooltip-trigger"]').length,
+          );
+      await act(async () => {
+        // A browser's press sends pointerdown before mousedown, which starts the drag.
+        fireEvent.pointerDown(target, { button: 0, clientX: 20, clientY: 70 });
+        fireEvent.mouseDown(target, { button: 0, clientX: 20, clientY: 70 });
+      });
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+      });
+      // The press closes the open tooltip. The board card keeps its chip and agents
+      // tooltips; the preview under the pointer has none.
+      await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+      expect(triggersPerCard()).toEqual([2, 0]);
+      await act(async () => {
+        fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+      });
+      await act(async () => {
+        fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+      });
+      await dragSettled();
+      await waitFor(() =>
+        expect(recorded).toContainEqual({
+          method: "PATCH",
+          path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`,
+          body: { stage_id: "done" },
+        }),
+      );
+      expect(screen.queryByRole("tooltip")).toBeNull();
+      // The click a drop ends with doesn't open the card it moved.
+      fireEvent.click(startOn(screen.getByRole("link", { name: /Fix the login redirect/ })));
+      expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+    },
+  );
 
   it("doesn't let a Viewer drag cards", async () => {
     const recorded = serve({ owned: false, level: LEVEL_READ });
@@ -13569,10 +13753,12 @@ it("describes the owner and linked agent avatars without fetching tooltip-only n
     "title",
     "Owner: Lee Park\nAgents (6): Builder, Pat Lee, Untitled session and 3 more",
   );
-  await userEvent.setup().hover(card);
+  // The stack's styled tooltip reuses the listed names rather than fetching its own.
+  await userEvent.setup().hover(chips.parentElement!);
+  expect((await screen.findByRole("tooltip")).textContent).toBe(
+    "Agents (6): Builder, Pat Lee, Untitled session and 3 more",
+  );
   expect(recorded.some(({ path }) => path.includes("names=true"))).toBe(false);
-  expect(card.parentElement!.querySelector('[data-slot="tooltip-trigger"]')).toBeNull();
-  expect(screen.queryByRole("tooltip")).toBeNull();
   const people = within(card.parentElement!)
     .getAllByTestId("factory-avatar")
     .filter((avatar) => !chips.contains(avatar));

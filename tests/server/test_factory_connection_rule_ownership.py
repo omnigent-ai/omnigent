@@ -11,16 +11,13 @@ from typing import Any, Literal, cast
 import pytest
 from fastapi import FastAPI, Request
 from pydantic import ValidationError
-from sqlalchemy import Engine, LargeBinary, event, literal, update
+from sqlalchemy import Engine, event
 
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
-from omnigent.db.db_models import current_workspace_id
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
     get_envelope_cipher,
     set_envelope_cipher,
 )
-from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta.connection_rules import (
     ConnectionAccountRef,
@@ -29,7 +26,7 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
 )
-from omnigent.factory.beta.kinds import DOC_KINDS
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
 from omnigent.factory.beta.slack_link import unlink
 from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBetaFactoryStore
 from omnigent.factory.managed_tasks import (
@@ -51,7 +48,9 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.db.test_envelope import _XorCipher
-from tests.factory._beta_helpers import opt_in_runtime
+from tests.factory._beta_helpers import _damage, opt_in_runtime
+
+UNVERIFIED_OWNER = {"kind": "unverified"}
 
 
 @pytest.fixture
@@ -219,6 +218,7 @@ def test_rule_revisions_do_not_change_watcher_generation(
 @pytest.mark.parametrize(
     ("provider", "document_state"),
     [(provider, "readable") for provider in ("slack", "jira", "linear", "github", "pagerduty")]
+    + [("slack", "damaged")]
     + [
         ("jira", state)
         for state in (
@@ -227,6 +227,8 @@ def test_rule_revisions_do_not_change_watcher_generation(
             "unknown-provider",
             "account-unreadable",
             "missing-state",
+            "null-events",
+            "oversized",
         )
     ],
 )
@@ -238,17 +240,7 @@ def test_owned_watcher_refuses_mutations(
     request, project, beta, tasks, permissions = connections
     task, expected = _owned(connections, provider, watcher)
     if document_state == "damaged":
-        with get_or_create_engine(db_uri).begin() as connection:
-            connection.execute(
-                update(SqlBetaFactoryDoc)
-                .where(
-                    SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
-                    SqlBetaFactoryDoc.project_id == project,
-                    SqlBetaFactoryDoc.kind == DOC_KINDS["connection_rule"].code,
-                    SqlBetaFactoryDoc.doc_key == expected["connection_id"].encode(),
-                )
-                .values(payload=literal(b"damaged", type_=LargeBinary))
-            )
+        _damage(db_uri, project, expected["kind"])
     elif document_state != "readable":
         document = beta.get_doc_after_gate(project, "connection_rule", expected["connection_id"])
         assert document is not None
@@ -259,6 +251,10 @@ def test_owned_watcher_refuses_mutations(
             payload["provider"] = "unknown"
         elif document_state == "account-unreadable":
             payload["account_ref"] = None
+        elif document_state == "null-events":
+            payload["events"] = None
+        elif document_state == "oversized":
+            payload["filters"] = {"padding": "x" * CONNECTION_RULE_MAX_BYTES}
         else:
             payload.pop("desired_state")
         assert beta.put_doc(project, "connection_rule", expected["connection_id"], payload)
@@ -274,10 +270,10 @@ def test_owned_watcher_refuses_mutations(
         assert not any(is_write_statement(sql) for sql in statements)
         if action not in ("clone", "share"):
             assert refused.value.code == "conflict"
-            if document_state != "readable":
-                assert refused.value.message == MANAGED_CONNECTION_MESSAGE
-            elif provider == "slack":
+            if provider == "slack":
                 assert refused.value.message == WATCHER_SETTINGS_MESSAGE
+            elif document_state != "readable":
+                assert refused.value.message == MANAGED_CONNECTION_MESSAGE
             else:
                 display = {
                     "jira": "Jira",
@@ -294,8 +290,9 @@ def test_owned_watcher_refuses_mutations(
     permissions.ensure_user("reader@example.test")
     with pytest.raises(OmnigentError):
         permissions.grant_for_scheduled_task("reader@example.test", task.id, LEVEL_READ)
+    # An unreadable document may still name this task, so its ownership is unverified.
     assert request_managed_tasks(request, [task]) == (
-        {task.id: expected} if document_state == "readable" else {}
+        {task.id: expected} if document_state == "readable" else {task.id: UNVERIFIED_OWNER}
     )
     assert (
         _to_response(task, shareable=False, hide_trigger_rrule=False, managed_by=expected)[
@@ -675,7 +672,7 @@ def test_managed_watcher_lock_with_hidden_connections(
             assert managed == {}
             assert not [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
         elif gate in ("cipher-unavailable", "beta-not-ready"):
-            assert managed == {}
+            assert managed == {task.id: UNVERIFIED_OWNER}
             if gate == "beta-not-ready":
                 assert not any("beta_factory_docs" in sql for sql in statements)
         else:

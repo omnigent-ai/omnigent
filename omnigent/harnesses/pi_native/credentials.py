@@ -26,6 +26,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -637,10 +638,14 @@ def pi_native_model_options(
     # resolver with a zero-argument callable, so a bare picker call must stay
     # bare. The transport is NOT threaded through resolution — the listing is
     # fetched below, off the launch path.
-    if config_loader is None:
-        provider = resolve_pi_native_provider()
-    else:
-        provider = resolve_pi_native_provider(config_loader=config_loader)
+    probe_caps = _probe_output_caps.set(False)
+    try:
+        if config_loader is None:
+            provider = resolve_pi_native_provider()
+        else:
+            provider = resolve_pi_native_provider(config_loader=config_loader)
+    finally:
+        _probe_output_caps.reset(probe_caps)
     if provider is None:
         return pi_own_login_model_options()
     provider = replace(
@@ -959,6 +964,8 @@ def _run_auth_command(auth_command: str, *, timeout: float = 15.0) -> str | None
 # they cannot exceed any observed serving cap. Skipping them keeps launch fast.
 _CAP_PROBE_FLOOR = 16384
 _CAP_PROBE_WORKERS = 8
+# Off while building the picker, which clients poll and which shows no limits.
+_probe_output_caps: ContextVar[bool] = ContextVar("pi_probe_output_caps", default=True)
 
 
 def _clamp_entries_to_output_caps(
@@ -980,7 +987,7 @@ def _clamp_entries_to_output_caps(
     # unchanged endpoints once that field is plumbed through the listing.
     base_url = f"{workspace_url.rstrip('/')}/ai-gateway/mlflow/v1"
     targets = [e for e in entries if (e.get("maxTokens") or 0) > _CAP_PROBE_FLOOR]
-    if not targets:
+    if not targets or not _probe_output_caps.get():
         return
 
     def clamp(entry: _PiModelEntry) -> None:
