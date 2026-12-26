@@ -343,6 +343,17 @@ pane greyed out behind "Bridge closed: terminal session ended", a deleted
 session, a result list emptied by fixture cleanup — means the recording outlived
 the test body. Fix the stop point and re-record; do not caption around it.
 
+Extracting the last frame is not checking it. View the image with a tool that
+returns it to you as an image, such as Claude Code's native `Read`; Omnigent's
+`sys_os_read` does not, and for a PNG returns only a "Binary file not inlined"
+note. If you cannot view the frame, make the driver's assertion of the captioned
+state the last step before the recording stops, and caption only that asserted
+state. A driver check covers only the moment it ran, and the product can leave
+that state on its own afterward: a loading status clears, a retry succeeds. When
+the clip needs a pause to stay readable, assert the state again at the end of
+the pause. Re-record a clip that keeps running after its last such assertion;
+nothing checked its later footage.
+
 Base screen claims on inspected frames or visible-state assertions from that
 recording. Backend logs and transcript storage can differ from what the UI has
 already displayed. Keep backend findings in `evidence`; describe the visible
