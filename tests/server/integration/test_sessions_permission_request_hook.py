@@ -882,6 +882,7 @@ async def test_permission_request_hook_directory_grant_cannot_be_forged(
         ("Bash", "default", "editor"),
         ("Bash", "default", "editor-url"),
         ("Bash", "default", "owner-race"),
+        ("Bash", "default", "owner-reregisters"),
         ("Bash", "default", "non-role-url"),
     ],
 )
@@ -976,6 +977,47 @@ async def test_permission_request_hook_auto_mode_round_trip(
 
     event = await drain_task
     assert event["params"]["allow_auto_mode"] is True
+    if answerer == "owner-reregisters":
+        from fastapi import Request
+
+        from omnigent.factory.identities import role_fresh_permission_mode
+        from omnigent.server.routes._sessions import orchestration
+        from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
+
+        loop = asyncio.get_running_loop()
+        elicitation_id = event["elicitation_id"]
+        abandoned_future = orchestration._harness_elicitation_registry[elicitation_id]
+        replacement_task: asyncio.Task[ElicitationResult | None] | None = None
+
+        async def reregister() -> None:
+            nonlocal replacement_task
+            replacement_task = asyncio.create_task(
+                orchestration._publish_and_wait_for_harness_elicitation(
+                    Request(
+                        {"type": "http"},
+                        receive=asyncio.Queue().get,
+                    ),
+                    session_id=session_id,
+                    elicitation_id=elicitation_id,
+                    params=ElicitationRequestParams.model_validate(event["params"]),
+                    tool_name=tool_name,
+                    timeout_s=budget(5.0),
+                )
+            )
+            # Registration and its stored-verdict check run before the helper's first await.
+            await asyncio.sleep(0)
+            assert (
+                orchestration._harness_elicitation_registry[elicitation_id] is not abandoned_future
+            )
+
+        def fresh_and_reregister(*args: Any, **kwargs: Any) -> str | None:
+            fresh = role_fresh_permission_mode(*args, **kwargs)
+            asyncio.run_coroutine_threadsafe(reregister(), loop).result(timeout=budget(5.0))
+            return fresh
+
+        monkeypatch.setattr(
+            "omnigent.factory.identities.role_fresh_permission_mode", fresh_and_reregister
+        )
     owner_calls: list[str] = []
     grant_calls: list[str] = []
     permission_reads: list[tuple[Any, ...]] = []
@@ -1027,6 +1069,14 @@ async def test_permission_request_hook_auto_mode_round_trip(
     assert not owner_calls
     assert not permission_reads
     assert bool(grant_calls) == role
+    if answerer == "owner-reregisters":
+        assert replacement_task is not None
+        replacement_verdict = await asyncio.wait_for(replacement_task, timeout=budget(5.0))
+        assert replacement_verdict is not None and replacement_verdict.action == "accept"
+        assert replacement_verdict.content is not None
+        assert replacement_verdict.content["allow_auto_mode"] is True
+        # Release the abandoned request after checking delivery to the replacement waiter.
+        abandoned_future.set_result(replacement_verdict)
     response = await hook_task
     assert response.status_code == 200, response.text
     assert response.json()["hookSpecificOutput"]["decision"] == {

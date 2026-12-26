@@ -3547,8 +3547,6 @@ async def _resolve_elicitation(
                     )
                 question_resolution_complete = True
                 return None
-        harness_future = _harness_elicitation_registry.get(elicitation_id)
-        harness_parked = _harness_parked_elicitations.get(elicitation_id)
         if (
             person_permission_choice
             and conversation is not None
@@ -3614,6 +3612,9 @@ async def _resolve_elicitation(
                         "Launch args changed for %s; recorded owner choice applies at init",
                         session_id,
                     )
+        # Capture after the awaits so a hook that re-registered meanwhile gets the verdict.
+        harness_future = _harness_elicitation_registry.get(elicitation_id)
+        harness_parked = _harness_parked_elicitations.get(elicitation_id)
         if harness_future is not None and not harness_future.done():
             # Only the session that owns this elicitation
             # may resolve its server-side Future. A mismatch skips
