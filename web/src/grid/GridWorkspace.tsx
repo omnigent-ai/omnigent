@@ -453,13 +453,12 @@ export function GridWorkspace({
     );
     return () => release.forEach((unretain) => unretain());
   }, [grids?.enabled, gridId, layout]);
-  if (!grids) return content;
-  if (!gridId)
+  if (!grids || !gridId)
     return (
       <div
         className="relative flex min-h-0 min-w-0 flex-1"
-        onDragOver={preventLinkDrop}
-        onDropCapture={preventLinkDrop}
+        onDragOver={grids ? preventLinkDrop : undefined}
+        onDropCapture={grids ? preventLinkDrop : undefined}
       >
         {content}
       </div>

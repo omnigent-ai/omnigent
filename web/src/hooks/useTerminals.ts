@@ -1,5 +1,5 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { authenticatedFetch } from "../lib/identity";
 import { useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
@@ -127,6 +127,15 @@ export function inventoryTerminals(
 // When each conversation's list last came from a complete runner answer. SSE
 // deltas, soft-status answers and failed fetches never set it.
 const completeTerminalListAt = new Map<string, number>();
+
+const onlineRefetchesThisTick = new Set<string>();
+
+function refetchTerminalsOnline(queryClient: QueryClient, conversationId: string): void {
+  if (onlineRefetchesThisTick.has(conversationId)) return;
+  onlineRefetchesThisTick.add(conversationId);
+  queueMicrotask(() => onlineRefetchesThisTick.delete(conversationId));
+  void queryClient.invalidateQueries({ queryKey: terminalsQueryKey(conversationId) });
+}
 
 interface UseTerminalsResult {
   terminals: TerminalInfo[];
@@ -624,7 +633,7 @@ export function useTerminals(
   useEffect(() => {
     if (conversationId !== null) {
       if (runnerOnline === true && wasRunnerOnline.current !== true) {
-        void queryClient.invalidateQueries({ queryKey: terminalsQueryKey(conversationId) });
+        refetchTerminalsOnline(queryClient, conversationId);
       } else if (runnerOnline === false && wasRunnerOnline.current === true) {
         completeTerminalListAt.delete(conversationId);
         queryClient.setQueryData<TerminalInfo[]>(terminalsQueryKey(conversationId), []);
