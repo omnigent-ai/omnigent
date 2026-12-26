@@ -43,13 +43,6 @@ from ._proc import run_isolated
 from ._shell_request import ShellRequestResult, run_shell_worker
 from .agent_env import strip_desktop_session_env
 from .async_utils import run_sync_on_thread
-from .credential_proxy import (
-    CredentialProxyRuntime,
-    CredentialRewriteRule,
-    MaterializedFile,
-    MtlsIdentityRule,
-    prepare_credential_proxy_runtime,
-)
 from .datamodel import CredentialProxySpec, EgressRuleEntry, OSEnvSpec
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .sandbox import (
@@ -78,6 +71,12 @@ if TYPE_CHECKING:
     from ._bwrap_shell_request import BwrapShellRequest
     from ._posix_shell_request import StandaloneShellRequest
     from .claude_model_access import ClaudeModelAccess
+    from .credential_proxy import (
+        CredentialProxyRuntime,
+        CredentialRewriteRule,
+        MaterializedFile,
+        MtlsIdentityRule,
+    )
     from .egress import EgressProxyHandle
     from .egress.proxy import EgressProxy
 from .sandbox import (
@@ -901,6 +900,8 @@ class _HelperProcessClient:
                 helper_cwd = self._tmpdir
                 env["PWD"] = str(self._tmpdir)
             if sandbox.credential_proxy is not None:
+                from .credential_proxy import prepare_credential_proxy_runtime
+
                 # Resolve real secrets in the parent. Real secrets stay
                 # here and are attached to outbound requests by the egress
                 # proxy (swap-on-access). Only entries that opted into
