@@ -9,7 +9,7 @@ from typing import Literal
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.conversation import synthesize_conversation_title
 
-ImportSource = Literal["claude", "codex", "kimi", "kiro", "opencode", "pi", "qwen"]
+ImportSource = Literal["claude", "codex", "kimi", "kiro", "opencode", "pi", "omp", "qwen"]
 
 # How each harness is named in messages to the user.
 IMPORT_SOURCE_LABELS: Mapping[str, str] = {
@@ -19,6 +19,7 @@ IMPORT_SOURCE_LABELS: Mapping[str, str] = {
     "kiro": "Kiro",
     "opencode": "OpenCode",
     "pi": "Pi",
+    "omp": "omp",
     "qwen": "Qwen Code",
 }
 

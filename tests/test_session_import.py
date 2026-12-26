@@ -30,6 +30,7 @@ from omnigent.session_import.local import (
     load_codex_session,
     load_kimi_session,
     load_kiro_session,
+    load_omp_session,
     load_opencode_session,
     load_pi_session,
     load_qwen_session,
@@ -3925,6 +3926,152 @@ def test_list_recent_pi_sessions_supports_custom_ids(tmp_path: Path, monkeypatch
     )
 
     assert list_recent_local_session_ids("pi", limit=10) == ("my-feature",)
+
+
+def test_load_omp_session_reads_title_and_branch(tmp_path: Path) -> None:
+    """omp import scans past the leading title record and follows the active branch."""
+    session_id = "01a2750a-5a65-75ec-87b4-6825982e8c11"
+    transcript = tmp_path / "sessions" / "--repo--" / f"stamp_{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    records = [
+        {"type": "title", "title": "omnigent"},
+        {"type": "session", "version": 3, "id": session_id, "cwd": "/repo"},
+        {
+            "type": "message",
+            "id": "root-user",
+            "parentId": None,
+            "message": {"role": "user", "content": [{"type": "text", "text": "start"}]},
+        },
+        {
+            "type": "message",
+            "id": "stale-assistant",
+            "parentId": "root-user",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "stale branch"}],
+            },
+        },
+        {
+            "type": "message",
+            "id": "active-user",
+            "parentId": "root-user",
+            "message": {"role": "user", "content": "take another approach"},
+        },
+        {
+            "type": "message",
+            "id": "active-assistant",
+            "parentId": "active-user",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "active answer"}],
+            },
+        },
+    ]
+    transcript.write_text(
+        "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
+    )
+
+    imported = load_omp_session(session_id, omp_home=tmp_path)
+
+    assert imported.source == "omp"
+    assert imported.native_title == "omnigent"
+    assert imported.workspace == "/repo"
+    assert [item.data.model_dump()["content"][0]["text"] for item in imported.items] == [
+        "start",
+        "take another approach",
+        "active answer",
+    ]
+
+
+def test_load_omp_session_preserves_tool_calls_and_results(tmp_path: Path) -> None:
+    """omp assistant tool blocks and tool results remain ordinary tool items."""
+    session_id = "019f8648-2797-7170-bf73-837f2655c47e"
+    transcript = tmp_path / "sessions" / "--repo--" / f"stamp_{session_id}.jsonl"
+    transcript.parent.mkdir(parents=True)
+    records = [
+        {"type": "session", "version": 3, "id": session_id, "cwd": "/repo"},
+        {
+            "type": "message",
+            "id": "assistant-tool",
+            "parentId": None,
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Checking."},
+                    {
+                        "type": "toolCall",
+                        "id": "call-1",
+                        "name": "bash",
+                        "arguments": {"cmd": "ls"},
+                    },
+                ],
+            },
+        },
+        {
+            "type": "message",
+            "id": "tool-result",
+            "parentId": "assistant-tool",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "call-1",
+                "content": [{"type": "text", "text": "README.md"}],
+            },
+        },
+    ]
+    transcript.write_text(
+        "".join(f"{json.dumps(record)}\n" for record in records), encoding="utf-8"
+    )
+
+    imported = load_omp_session(session_id, omp_home=tmp_path)
+
+    assert [item.type for item in imported.items] == [
+        "message",
+        "function_call",
+        "function_call_output",
+    ]
+    assert imported.items[1].data.model_dump() == {
+        "agent": "pi-native-ui",
+        "name": "bash",
+        "arguments": '{"cmd":"ls"}',
+        "call_id": "call-1",
+    }
+    assert imported.items[2].data.model_dump() == {
+        "call_id": "call-1",
+        "output": "README.md",
+    }
+
+
+def test_load_omp_session_rejects_missing(tmp_path: Path) -> None:
+    """An omp id with no matching transcript reports not-found."""
+    with pytest.raises(SessionImportNotFoundError):
+        load_omp_session("019f8648-2797-7170-bf73-837f2655c47e", omp_home=tmp_path)
+
+
+def test_list_recent_omp_sessions_scans_project_directories(tmp_path: Path, monkeypatch) -> None:
+    """omp batch discovery extracts session UUIDs from timestamped files."""
+    # omp is a pi-coding-agent fork: it honours PI_CODING_AGENT_DIR (there is no
+    # OMP_CODING_AGENT_DIR), so discovery reads that override.
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+    session_ids = (
+        "019f8648-2797-7170-bf73-837f2655c471",
+        "019f8648-2797-7170-bf73-837f2655c472",
+    )
+    for index, session_id in enumerate(session_ids, start=1):
+        transcript = tmp_path / "sessions" / f"--repo-{index}--" / f"stamp_{session_id}.jsonl"
+        transcript.parent.mkdir(parents=True)
+        # omp leads with a title record, so discovery must scan past it.
+        transcript.write_text(
+            json.dumps({"type": "title", "title": f"repo {index}"})
+            + "\n"
+            + json.dumps({"type": "session", "version": 3, "id": session_id})
+            + "\n",
+            encoding="utf-8",
+        )
+        os.utime(transcript, (index, index))
+
+    recent = list_recent_local_session_ids("omp", limit=10)
+
+    assert recent == tuple(reversed(session_ids))
 
 
 def test_load_kimi_session_normalizes_wire_messages(tmp_path: Path) -> None:

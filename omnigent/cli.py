@@ -7797,7 +7797,7 @@ def _import_rejected_as_too_large(response: httpx.Response) -> bool:
 @click.option(
     "--harness",
     type=click.Choice(
-        ["all", "claude", "codex", "kimi", "kiro", "opencode", "pi", "qwen"],
+        ["all", "claude", "codex", "kimi", "kiro", "opencode", "pi", "omp", "qwen"],
         case_sensitive=False,
     ),
     required=True,
