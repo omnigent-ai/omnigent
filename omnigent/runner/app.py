@@ -5246,7 +5246,9 @@ def create_runner_app(
         _hermes_terminal_ensure_locks.pop(session_id, None)
         _repl_terminal_ensure_locks.pop(session_id, None)
         _interrupted_sessions.discard(session_id)
-        await _native_runtime.teardown_codex_native_app_server(session_id)
+        await _native_runtime.teardown_codex_native_app_server(
+            session_id, stop_mcp_servers_first=True
+        )
         await _cancel_auto_forwarder_task(session_id)
         # The qwen forwarder is gone, so its pending Stops can never be matched.
         from omnigent.harnesses.qwen_native.bridge import (
