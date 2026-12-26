@@ -629,6 +629,8 @@ _FIRST_DIAL_WARMUP_MAX_WAIT_S = 0.5
 _FIRST_LAUNCH_ARRIVAL_WAIT_S = 2.0
 _FIRST_RUNNER_HEAD_START_MAX_S = 10.0
 _FIRST_RUNNER_HEAD_START_POLL_S = 0.05
+_DIAL_GATE_POLL_S = 0.05
+_DIAL_GATE_MAX_WAIT_S = 1800.0
 _RECONNECT_BASE_S = 0.5
 _RECONNECT_CAP_S = 3.0
 _RECONNECT_JITTER = 0.5
@@ -1610,6 +1612,7 @@ class HostProcess:
         """
         self._credential_setup = credential_setup
         self._first_runner_head_start_given = False
+        self._dial_gate_passed = False
         self._credential_setup_wait: asyncio.Future[bool] | None = None
         self._chrome_browser: ChromeBrowserHost | None = None
         self._chrome_profile_setup: ChromeProfileSetup | None = None
@@ -4910,6 +4913,27 @@ class HostProcess:
                 self._serve_workspace_socket(binding), name="host-workspace-socket-start"
             )
 
+    async def _wait_for_dial_gate(self) -> None:
+        """Wait for the launcher's workspace gate before the first dial.
+
+        :raises HostConnectError: When the launcher abandoned the launch or
+            never opened the gate, so the host exits instead of idling.
+        """
+        if self._dial_gate_passed:
+            return
+        if not _dial_gate_open():
+            _print_host_status("Waiting for the workspace to be ready before connecting.")
+            deadline = time.monotonic() + _DIAL_GATE_MAX_WAIT_S
+            while not _dial_gate_open():
+                if self._lifecycle_lost.is_set():
+                    return
+                if time.monotonic() >= deadline:
+                    raise HostConnectError("The launcher never reported the workspace ready.")
+                await asyncio.sleep(_DIAL_GATE_POLL_S)
+        if _dial_gate_abandoned():
+            raise HostConnectError("The launcher could not prepare the workspace.")
+        self._dial_gate_passed = True
+
     async def _give_first_runner_a_head_start(self) -> None:
         """Wait, bounded and once, for a server-launched host's first runner to connect."""
         from omnigent.host.identity import HOST_TOKEN_ENV_VAR
@@ -6356,6 +6380,7 @@ class HostProcess:
                 if self._lifecycle_lost.is_set():
                     break
                 try:
+                    await self._wait_for_dial_gate()
                     await self._connect_and_serve()
                     backoff = _RECONNECT_BASE_S
                     rate_limit_backoff = 0.0
@@ -8057,6 +8082,34 @@ def _serve_host_until_exit(
     )
 
 
+def _dial_gate_open() -> bool:
+    """Return whether the launcher's dial gate is open, or it named none."""
+    from omnigent.host.identity_env import HOST_DIAL_GATE_ENV_VAR
+
+    gate = os.environ.get(HOST_DIAL_GATE_ENV_VAR, "").strip()
+    return not gate or os.path.exists(gate)
+
+
+def _dial_gate_abandoned() -> bool:
+    """Return whether the launcher wrote that it gave up on this launch."""
+    from omnigent.host.identity_env import HOST_DIAL_GATE_ABANDONED, HOST_DIAL_GATE_ENV_VAR
+
+    gate = os.environ.get(HOST_DIAL_GATE_ENV_VAR, "").strip()
+    if not gate:
+        return False
+    try:
+        return Path(gate).read_text(encoding="utf-8").strip() == HOST_DIAL_GATE_ABANDONED
+    except OSError:
+        return False
+
+
+def _block_until_dial_gate_opens() -> None:
+    """Sleep on the calling thread until the dial gate opens or its wait runs out."""
+    deadline = time.monotonic() + _DIAL_GATE_MAX_WAIT_S
+    while not _dial_gate_open() and time.monotonic() < deadline:
+        time.sleep(_DIAL_GATE_POLL_S)
+
+
 def _set_up_owner_credentials(server_url: str, host_id: str) -> None:
     """Apply the owner's GitHub and Databricks credentials to this host.
 
@@ -8075,6 +8128,7 @@ def _set_up_owner_credentials(server_url: str, host_id: str) -> None:
     # Databricks: write the owner's workspace as a ``~/.databrickscfg`` profile so
     # model serving and MCP route through their Databricks Unity Gateway.
     configure_host_databricks(server_url, host_id)
+    _block_until_dial_gate_opens()
     # GitHub: make the broker git's credential helper, attribute commits to the
     # owner, and write their token into gh's hosts.yml (gh ignores git's helper).
     finish_github_setup()
