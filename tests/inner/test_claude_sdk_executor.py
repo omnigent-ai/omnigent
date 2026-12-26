@@ -9286,6 +9286,104 @@ async def test_effort_changes_rebuild_client_with_history(initial_effort, compac
     assert [call.args[0] for call in close.await_args_list] == fake_sdk.created_clients[:2]
 
 
+class _EffortControlQuery:
+    """A live CLI's control channel that applies, ignores or rejects effort changes."""
+
+    def __init__(self, effort: str | None, behavior: str) -> None:
+        self.effort = effort
+        self.behavior = behavior
+        self.requests: list[dict] = []
+
+    async def _send_control_request(self, request: dict, timeout: float = 60.0) -> dict:
+        self.requests.append(request)
+        if self.behavior == "rejects":
+            raise Exception("Unsupported control request subtype: apply_flag_settings")
+        if request["subtype"] == "apply_flag_settings" and self.behavior == "applies":
+            # A cleared effort reports the model default.
+            self.effort = request["settings"]["effortLevel"] or "high"
+        return {"applied": {"model": "claude-opus-4-5", "effort": self.effort}}
+
+
+@pytest.mark.asyncio
+async def test_effort_changes_apply_to_the_live_client() -> None:
+    """A CLI that switches effort in place keeps its client and receives only new input."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import ExecutorConfig
+
+    fake_sdk = _make_recovery_fake_sdk()
+    executor = ClaudeSDKExecutor()
+    messages = []
+    control = _EffortControlQuery("low", "applies")
+    with (
+        patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk),
+        patch.object(executor, "_force_close_client", new_callable=AsyncMock) as close,
+    ):
+        for index, effort in enumerate(["low", "max", "max", None]):
+            messages.append({"role": "user", "content": f"question {index}", "session_id": "e"})
+            events = [
+                event
+                async for event in executor.run_turn(
+                    messages, [], "", ExecutorConfig(extra={"reasoning_effort": effort})
+                )
+            ]
+            assert not [event for event in events if isinstance(event, ExecutorError)]
+            assert executor._clients["e"].effort == effort
+            messages.append({"role": "assistant", "content": f"answer {index}"})
+            fake_sdk.created_clients[0]._query = control
+
+    [client] = fake_sdk.created_clients
+    close.assert_not_awaited()
+    assert client.prompts == [f"question {index}" for index in range(4)]
+    assert [request["settings"] for request in control.requests[::2]] == [
+        {"effortLevel": "max"},
+        {"effortLevel": None},
+    ]
+    assert control.requests[1::2] == [{"subtype": "get_settings"}] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("behavior", "initial", "requested"),
+    [
+        ("ignores", "low", "max"),
+        ("rejects", "low", "max"),
+        # An older CLI keeps the launch effort, so a cleared effort reads back unchanged.
+        ("ignores", "medium", None),
+    ],
+)
+async def test_effort_change_a_cli_cannot_apply_rebuilds_with_history(
+    behavior: str, initial: str, requested: str | None
+) -> None:
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import ExecutorConfig
+
+    fake_sdk = _make_recovery_fake_sdk()
+    executor = ClaudeSDKExecutor()
+    messages = []
+    with (
+        patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk),
+        patch.object(executor, "_force_close_client", new_callable=AsyncMock) as close,
+    ):
+        for index, effort in enumerate([initial, requested]):
+            messages.append({"role": "user", "content": f"question {index}", "session_id": "e"})
+            events = [
+                event
+                async for event in executor.run_turn(
+                    messages, [], "", ExecutorConfig(extra={"reasoning_effort": effort})
+                )
+            ]
+            assert not [event for event in events if isinstance(event, ExecutorError)]
+            messages.append({"role": "assistant", "content": f"answer {index}"})
+            fake_sdk.created_clients[0]._query = _EffortControlQuery(initial, behavior)
+
+    first, rebuilt = fake_sdk.created_clients
+    close.assert_awaited_once_with(first)
+    assert rebuilt.options.effort == requested
+    assert executor._clients["e"].effort == requested
+    assert "question 0" in rebuilt.prompts[-1]
+    assert "answer 0" in rebuilt.prompts[-1]
+
+
 def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> None:
     """Only the in-process ``omnigent`` MCP server's tools come back for dispatch.
 

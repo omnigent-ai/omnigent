@@ -361,6 +361,11 @@ class _ClaudeQuery(Protocol):
     _closed: bool
     _tg: _TaskGroup | None
 
+    # Sends a control request the SDK has no public method for and returns its response.
+    async def _send_control_request(
+        self, request: _JsonObject, timeout: float = ...
+    ) -> dict[str, object]: ...
+
 
 class _Stream(Protocol):
     """Structural view of an anyio text stream. Only ``aclose`` is actually
@@ -512,6 +517,7 @@ _CONNECT_TIMEOUT_SECONDS = 60.0
 _QUERY_START_TIMEOUT_SECONDS = 30.0
 _MCP_STATUS_TIMEOUT_SECONDS = 10.0
 _MCP_RECONNECT_TIMEOUT_SECONDS = 30.0
+_EFFORT_CONTROL_TIMEOUT_SECONDS = 10.0
 # Leaves room under the harness adapter's 2s interrupt settle budget for the turn to end.
 _INTERRUPT_TIMEOUT_SECONDS = 1.5
 # When the response stream is quiet for this long we emit a warning,
@@ -1566,6 +1572,35 @@ async def _reconnect_failed_mcp_servers(client: _ClaudeClient, names: set[str]) 
                 logger.warning("Reconnecting MCP server %r failed", live_name, exc_info=True)
                 retry.add(name)
     return retry
+
+
+async def _apply_live_effort(
+    client: _ClaudeClient, effort: str | None, current: str | None
+) -> bool:
+    """Change a live CLI's reasoning effort in place; return whether it took effect.
+
+    The CLI's ``apply_flag_settings`` control sets the session effort (``None`` restores
+    the model default). Older CLIs reject or ignore it, so the result is read back.
+    """
+    query = client._query
+    if query is None:
+        return False
+    try:
+        await query._send_control_request(
+            {"subtype": "apply_flag_settings", "settings": {"effortLevel": effort}},
+            timeout=_EFFORT_CONTROL_TIMEOUT_SECONDS,
+        )
+        response = await query._send_control_request(
+            {"subtype": "get_settings"}, timeout=_EFFORT_CONTROL_TIMEOUT_SECONDS
+        )
+    except Exception:
+        logger.info("Changing effort on the live Claude CLI failed", exc_info=True)
+        return False
+    applied = response.get("applied")
+    if not isinstance(applied, Mapping) or "effort" not in applied:
+        return False
+    # A cleared effort reads back as the model default, so only a change shows it applied.
+    return applied["effort"] == effort if effort is not None else applied["effort"] != current
 
 
 @dataclass
@@ -3480,6 +3515,22 @@ class ClaudeSDKExecutor(Executor):
         options.cli_path = launcher
         return relay, launcher
 
+    async def _switch_live_effort(self, state: _ClaudeClientState, effort: str | None) -> bool:
+        """Bring a live client to ``effort`` without restarting it.
+
+        :returns: ``False`` when the CLI could not change it, so the client must be replaced.
+        """
+        if state.effort == effort:
+            return True
+        # The CLI answers control requests one at a time; wait out an MCP panel request.
+        async with state.mcp_control_lock:
+            if state.mcp_control_timed_out or not await _apply_live_effort(
+                state.client, effort, state.effort
+            ):
+                return False
+        state.effort = effort
+        return True
+
     async def _reconnect_signed_in_mcp_servers(self, state: _ClaudeClientState) -> bool:
         """Reconnect servers the host reports signed in since this client last checked.
 
@@ -4702,13 +4753,16 @@ class ClaudeSDKExecutor(Executor):
             yield ExecutorError(message=_MCP_BUSY_COMPACT_MESSAGE)
             return
         if state is not None and prompt != "/compact":
-            # Effort is a launch option, and a CLI busy with a timed-out MCP reconnect
-            # holds the prompt. Rebuild with history for conversational turns, but let
-            # /compact operate on the existing client's context.
-            rebuild = state.effort != reasoning_effort or state.mcp_control_timed_out
+            # A CLI busy with a timed-out MCP reconnect holds the prompt, and one that
+            # cannot change effort live needs it as a launch option. Rebuild with history
+            # for conversational turns, but let /compact use the existing client's context.
+            rebuild = state.mcp_control_timed_out
             if not rebuild:
                 try:
-                    rebuild = not await self._reconnect_signed_in_mcp_servers(state)
+                    rebuild = not (
+                        await self._switch_live_effort(state, reasoning_effort)
+                        and await self._reconnect_signed_in_mcp_servers(state)
+                    )
                 except asyncio.CancelledError:
                     self._evict_client_on_cancel(session_key, expected_client=state.client)
                     raise
