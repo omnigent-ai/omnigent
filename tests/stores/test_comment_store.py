@@ -10,6 +10,8 @@ SQLite file and tears it down automatically.
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from sqlalchemy import event
 
@@ -902,6 +904,485 @@ def test_get_comments_fingerprints_reflects_delete_of_older_comment(
     # the newest) — the count drop is what makes the fingerprint move.
     # This is the reason the fingerprint carries a count at all.
     assert after == CommentsFingerprint(count=1, last_updated_at=2_000 * _US)
+
+
+def test_bounded_comment_fingerprints_uses_union_all_keyset_pages_and_isolates_transactions(
+    store: SqlAlchemyCommentStore,
+    db_uri: str,
+    tmp_path: Any,
+) -> None:
+    """Bounded comment fingerprints batch PRIMARY seeks, read atomic single-statement snapshots,
+    and enforce an overall per-call row budget."""
+    import re
+    import uuid
+    from contextlib import contextmanager
+    from typing import Any as _Any
+
+    from sqlalchemy import delete as sa_delete
+    from sqlalchemy import insert as sa_insert
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlComment, current_workspace_id
+    from omnigent.db.enum_codecs import encode_comment_status
+    from omnigent.db.utils import (
+        create_small_pool_engine,
+        get_or_create_engine,
+        shared_read_scope,
+    )
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = get_or_create_engine(db_uri)
+    ws = current_workspace_id()
+
+    # Exercise REAL 20-conversation UNION ALL batch size and 500-row fast-path threshold:
+    # 25 conversations total (2 batches: 20 + 5), with counts covering 0, 1, exact 500,
+    # and 1,050 (where row #1,049 holds a strictly greater timestamp than all rows <= 500!).
+    conv_ids = [f"{idx + 1:032x}" for idx in range(25)]
+    counts = dict.fromkeys(conv_ids, 0)
+    counts[conv_ids[1]] = 1
+    counts[conv_ids[2]] = 500  # exact first-page threshold -> atomic single-statement snapshot
+    counts[conv_ids[3]] = 1_050  # > 500 -> atomic single-statement snapshot with later max ts
+    for idx in range(4, 24):
+        counts[conv_ids[idx]] = (idx % 4) + 1
+
+    rows: list[dict[str, _Any]] = []
+    comment_seq = 1
+    late_max_ts = 5_000_000
+    for cid, cnt in counts.items():
+        for pos in range(cnt):
+            ts = late_max_ts if (cid == conv_ids[3] and pos == 900) else 1_000_000 + pos
+            rows.append(
+                {
+                    "workspace_id": ws,
+                    "conversation_id": cid,
+                    "id": f"{comment_seq:032x}",
+                    "path": "a.py",
+                    "start_index": 0,
+                    "end_index": 1,
+                    "body": "b",
+                    "status": encode_comment_status("draft"),
+                    "created_at": 1_000,
+                    "updated_at": ts,
+                }
+            )
+            comment_seq += 1
+    # Other workspace comments under the same conversation_id must never leak.
+    rows.append(
+        {
+            "workspace_id": ws + 1,
+            "conversation_id": conv_ids[0],
+            "id": f"{comment_seq:032x}",
+            "path": "a.py",
+            "start_index": 0,
+            "end_index": 1,
+            "body": "other-ws",
+            "status": encode_comment_status("draft"),
+            "created_at": 1_000,
+            "updated_at": 9_999_999,
+        }
+    )
+    comment_seq += 1
+    with engine.begin() as conn:
+        for start in range(0, len(rows), 500):
+            conn.execute(sa_insert(SqlComment), rows[start : start + 500])
+
+    def _extract_limits(sql: str, params: _Any) -> list[int]:
+        if isinstance(params, dict):
+            return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+        values: list[int] = []
+        for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+            if match.group(1) is not None:
+                values.append(int(match.group(1)))
+            elif match.group(2) is not None:
+                values.append(int(params[sql[: match.start()].count("?")]))
+            else:
+                values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+        return values
+
+    @contextmanager
+    def _observe_comments() -> _Any:
+        stmts: list[tuple[str, _Any]] = []
+        txns: list[str] = []
+
+        def _on_exec(
+            _conn: _Any, _cur: _Any, stmt: str, params: _Any, _ctx: _Any, _many: bool
+        ) -> None:
+            if "FROM comments" in stmt:
+                stmts.append((stmt, params))
+
+        def _on_begin(_conn: _Any) -> None:
+            txns.append("begin")
+
+        def _on_end(_conn: _Any) -> None:
+            txns.append("end")
+
+        event.listen(engine, "before_cursor_execute", _on_exec)
+        event.listen(engine, "begin", _on_begin)
+        event.listen(engine, "rollback", _on_end)
+        event.listen(engine, "commit", _on_end)
+        try:
+            yield stmts, txns
+        finally:
+            event.remove(engine, "before_cursor_execute", _on_exec)
+            event.remove(engine, "begin", _on_begin)
+            event.remove(engine, "rollback", _on_end)
+            event.remove(engine, "commit", _on_end)
+
+    def _capture(
+        fn: _Any,
+    ) -> tuple[dict[str, CommentsFingerprint], list[tuple[str, _Any]], list[str]]:
+        with _observe_comments() as (stmts, txns):
+            res = fn()
+        return res, stmts, txns
+
+    # Include duplicates, equivalent UUID spellings, and whitespace-containing malformed strings.
+    whitespace_malformed = [" " * 32, " " * 30 + "ab"]
+    query_ids = [
+        *conv_ids,
+        conv_ids[3],
+        str(uuid.UUID(conv_ids[3])),
+        f"conv_{conv_ids[2]}",
+        *whitespace_malformed,
+    ]
+    with serving_features(set()) as active:
+        active.discard(Feature.BOUNDED_STORE_READS)
+        off_res, off_stmts, _ = _capture(lambda: store.get_comments_fingerprints(query_ids))
+        assert len(off_stmts) == 1 and "GROUP BY" in off_stmts[0][0].upper()
+        assert "FORCE INDEX" not in off_stmts[0][0]
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        with shared_read_scope():
+            # Warm the ambient shared-read transaction first.
+            assert store.list_for_conversation(conv_ids[1])
+            on_res, on_stmts, on_txns = _capture(
+                lambda: store.get_comments_fingerprints(query_ids)
+            )
+            assert store.list_for_conversation(conv_ids[1])
+
+        assert on_res == off_res
+        assert on_res[conv_ids[2]].count == 500
+        assert on_res[conv_ids[3]] == CommentsFingerprint(count=1_050, last_updated_at=late_max_ts)
+        assert conv_ids[0] not in on_res
+
+        # 2 UNION ALL batches (20 + 7 including malformed passthroughs) + 1 single-statement
+        # snapshot for conv_ids[2] + 1 single-statement snapshot for conv_ids[3] = 4 statements.
+        assert len(on_stmts) == 4
+        assert on_txns == ["end"] + ["begin", "end"] * 4
+        union_stmts = [s for s, _ in on_stmts if "UNION ALL" in s]
+        assert len(union_stmts) == 2
+        for stmt, params in on_stmts:
+            assert "GROUP BY" not in stmt.upper()
+            assert "comments.conversation_id IN" not in stmt
+            limits = _extract_limits(stmt, params)
+            assert limits and sum(limits) <= 10_001
+            if engine.dialect.name == "mysql":
+                assert "FORCE INDEX (PRIMARY)" in stmt
+            if engine.dialect.name == "sqlite":
+                assert len(params) <= 100
+
+        # Single-conversation large branch (exercises len(branches) == 1 path without UNION ALL).
+        single_res, single_stmts, _ = _capture(
+            lambda: store.get_comments_fingerprints([conv_ids[3]])
+        )
+        assert single_res == {
+            conv_ids[3]: CommentsFingerprint(count=1_050, last_updated_at=late_max_ts)
+        }
+        assert len(single_stmts) == 2
+        assert all("UNION ALL" not in s for s, _ in single_stmts)
+
+        # Deterministic concurrent-mutation regression: 501 comments -> delete one row below
+        # row 500 and insert one row above row 500 in a single committed txn between the batch
+        # probe and the full snapshot. Single-statement snapshot always returns 501, never 502.
+        conv_race = f"{99_001:032x}"
+        race_ids = [f"{800_000 + i:032x}" for i in range(501)]
+        replacement_id = f"{900_000:032x}"
+        replacement_ts = 7_777_777
+        with engine.begin() as conn:
+            conn.execute(
+                sa_insert(SqlComment),
+                [
+                    {
+                        "workspace_id": ws,
+                        "conversation_id": conv_race,
+                        "id": cid,
+                        "path": "race.py",
+                        "start_index": 0,
+                        "end_index": 1,
+                        "body": "r",
+                        "status": encode_comment_status("draft"),
+                        "created_at": 1_000,
+                        "updated_at": 2_000_000 + i,
+                    }
+                    for i, cid in enumerate(race_ids)
+                ],
+            )
+        mutation_fired = False
+
+        def _replace_between_reads(_conn: _Any) -> None:
+            nonlocal mutation_fired
+            if mutation_fired:
+                return
+            mutation_fired = True
+            with engine.begin() as conn:
+                conn.execute(
+                    sa_delete(SqlComment).where(
+                        SqlComment.workspace_id == ws,
+                        SqlComment.conversation_id == conv_race,
+                        SqlComment.id == race_ids[0],
+                    )
+                )
+                conn.execute(
+                    sa_insert(SqlComment),
+                    [
+                        {
+                            "workspace_id": ws,
+                            "conversation_id": conv_race,
+                            "id": replacement_id,
+                            "path": "race.py",
+                            "start_index": 0,
+                            "end_index": 1,
+                            "body": "new",
+                            "status": encode_comment_status("draft"),
+                            "created_at": 1_000,
+                            "updated_at": replacement_ts,
+                        }
+                    ],
+                )
+
+        event.listen(engine, "rollback", _replace_between_reads)
+        try:
+            race_res = store.get_comments_fingerprints([conv_race])
+        finally:
+            event.remove(engine, "rollback", _replace_between_reads)
+        assert mutation_fired
+        assert race_res == {
+            conv_race: CommentsFingerprint(count=501, last_updated_at=replacement_ts)
+        }
+
+        # Populated short-decoded UUID input (" " * 30 + "ab") matches legacy result key & count.
+        short_cid = " " * 30 + "ab"
+        short_comment = store.add(short_cid, "short.py", "short-body", 0, 1)
+        active.discard(Feature.BOUNDED_STORE_READS)
+        off_short = store.get_comments_fingerprints([short_cid])
+        active.add(Feature.BOUNDED_STORE_READS)
+        on_short = store.get_comments_fingerprints([short_cid, "\t" * 30 + "AB"])
+        assert on_short == off_short
+        if engine.dialect.name != "mysql":
+            # SQLite BLOB and PG BYTEA match short-decoded bytes directly; MySQL BINARY(16)
+            # zero-pads on insert so both legacy and bounded return {}.
+            assert len(on_short) == 1
+            assert next(iter(on_short.values())) == CommentsFingerprint(
+                count=1, last_updated_at=short_comment.updated_at
+            )
+
+        # Workspace isolation parity.
+        with workspace_scope(ws + 1):
+            active.add(Feature.BOUNDED_STORE_READS)
+            other_ws = store.get_comments_fingerprints([conv_ids[0], conv_ids[1]])
+            assert other_ws == {
+                conv_ids[0]: CommentsFingerprint(count=1, last_updated_at=9_999_999)
+            }
+
+        # Statement-budget regression: a heavy conversation (9,000 comments) sorted FIRST
+        # followed by 999 empty conversations must stay batched (51 statements, NOT ~982!).
+        heavy_first_id = f"{0x0000_0000_0000_0000_0000_0000_0000_0000:032x}"
+        empty_999 = [f"{2_000_000 + i:032x}" for i in range(999)]
+        heavy_rows = [
+            {
+                "workspace_id": ws,
+                "conversation_id": heavy_first_id,
+                "id": f"{3_000_000 + i:032x}",
+                "path": "h.py",
+                "start_index": 0,
+                "end_index": 1,
+                "body": "h",
+                "status": encode_comment_status("draft"),
+                "created_at": 1_000,
+                "updated_at": 3_000_000 + i,
+            }
+            for i in range(9_000)
+        ]
+        with engine.begin() as conn:
+            for start in range(0, len(heavy_rows), 1_000):
+                conn.execute(sa_insert(SqlComment), heavy_rows[start : start + 1_000])
+        fanout_res, fanout_stmts, _ = _capture(
+            lambda: store.get_comments_fingerprints([heavy_first_id, *empty_999])
+        )
+        assert fanout_res == {
+            heavy_first_id: CommentsFingerprint(count=9_000, last_updated_at=3_008_999)
+        }
+        assert len(fanout_stmts) == 51  # 50 width-20 probes + 1 atomic reread
+
+        # Multi-conversation budget exhaustion: heavy_first_id (9,000) + conv_ids[3] (1,050)
+        # exceeds _FINGERPRINT_MAX_ROWS_PER_CALL (10,000) and raises explicitly without truncating.
+        with pytest.raises(OmnigentError) as multi_exc:
+            store.get_comments_fingerprints([heavy_first_id, conv_ids[3]])
+        assert multi_exc.value.code == ErrorCode.INTERNAL_ERROR
+
+        # Multi-batch exhaustion regression: 20 x 499 (9,980) + 20 x 1 (10,000) + 20 x 1 ->
+        # outer LIMIT (remaining + 1 = 1) stops batch 3 at 1 row so cumulative rows fetched
+        # across the entire call never exceed 10,001 (not 10,020).
+        mb_b1 = [f"{50_000 + i:032x}" for i in range(20)]
+        mb_b2 = [f"{50_020 + i:032x}" for i in range(20)]
+        mb_b3 = [f"{50_040 + i:032x}" for i in range(20)]
+        mb_rows: list[dict[str, _Any]] = []
+        mb_seq = 5_000_000
+        for cid in mb_b1:
+            for j in range(499):
+                mb_rows.append(
+                    {
+                        "workspace_id": ws,
+                        "conversation_id": cid,
+                        "id": f"{mb_seq:032x}",
+                        "path": "mb.py",
+                        "start_index": 0,
+                        "end_index": 1,
+                        "body": "m",
+                        "status": encode_comment_status("draft"),
+                        "created_at": 1_000,
+                        "updated_at": 1_000_000 + j,
+                    }
+                )
+                mb_seq += 1
+        for cid in [*mb_b2, *mb_b3]:
+            mb_rows.append(
+                {
+                    "workspace_id": ws,
+                    "conversation_id": cid,
+                    "id": f"{mb_seq:032x}",
+                    "path": "mb.py",
+                    "start_index": 0,
+                    "end_index": 1,
+                    "body": "m",
+                    "status": encode_comment_status("draft"),
+                    "created_at": 1_000,
+                    "updated_at": 1_000_000,
+                }
+            )
+            mb_seq += 1
+        with engine.begin() as conn:
+            for start in range(0, len(mb_rows), 1_000):
+                conn.execute(sa_insert(SqlComment), mb_rows[start : start + 1_000])
+        with _observe_comments() as (mb_stmts, _):
+            with pytest.raises(OmnigentError) as mb_exc:
+                store.get_comments_fingerprints([*mb_b1, *mb_b2, *mb_b3])
+        assert mb_exc.value.code == ErrorCode.INTERNAL_ERROR
+        assert len(mb_stmts) == 3
+        # Batch 1: 20 x 500 (9,980 rows); Batch 2: 20 x 1 (20 rows);
+        # Batch 3: 20 x 1 with outer LIMIT 1 (1 row) -> exact cumulative total 10,001 <= 10,001.
+        assert _extract_limits(*mb_stmts[2])[-1] == 1
+        with engine.connect() as conn:
+            total_fetched = sum(len(conn.exec_driver_sql(s, p).all()) for s, p in mb_stmts)
+        assert total_fetched == 10_001
+
+        # Genuinely invalid non-UUID string raises StatementError identically flag OFF and ON.
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError):
+            store.get_comments_fingerprints(["not-a-uuid"])
+        active.add(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError):
+            store.get_comments_fingerprints(["not-a-uuid"])
+
+        # Exact single-conversation threshold: extending heavy_first_id (9,000 rows) to 9,500
+        # succeeds (500 probe + 9,500 reread = 10,000 <= 10,000); adding 1 more row (9,501)
+        # exceeds the cumulative 10,000-row budget and raises INTERNAL_ERROR in 2 statements.
+        extra_500 = [
+            {
+                "workspace_id": ws,
+                "conversation_id": heavy_first_id,
+                "id": f"{3_009_000 + i:032x}",
+                "path": "h.py",
+                "start_index": 0,
+                "end_index": 1,
+                "body": "h",
+                "status": encode_comment_status("draft"),
+                "created_at": 1_000,
+                "updated_at": 3_009_000 + i,
+            }
+            for i in range(500)
+        ]
+        with engine.begin() as conn:
+            conn.execute(sa_insert(SqlComment), extra_500)
+        at_cap = store.get_comments_fingerprints([heavy_first_id])
+        assert at_cap == {
+            heavy_first_id: CommentsFingerprint(count=9_500, last_updated_at=3_009_499)
+        }
+        with engine.begin() as conn:
+            conn.execute(
+                sa_insert(SqlComment),
+                [
+                    {
+                        "workspace_id": ws,
+                        "conversation_id": heavy_first_id,
+                        "id": f"{3_009_500:032x}",
+                        "path": "h.py",
+                        "start_index": 0,
+                        "end_index": 1,
+                        "body": "h",
+                        "status": encode_comment_status("draft"),
+                        "created_at": 1_000,
+                        "updated_at": 3_009_500,
+                    }
+                ],
+            )
+        with _observe_comments() as (ov_stmts, _):
+            with pytest.raises(OmnigentError) as exc_info:
+                store.get_comments_fingerprints([heavy_first_id])
+        assert exc_info.value.code == ErrorCode.INTERNAL_ERROR
+        assert len(ov_stmts) == 2
+        assert sum(_extract_limits(s, p)[0] for s, p in ov_stmts) == 10_001
+
+        # Finite-pool regression: register a real 1-connection pool in the engine cache so
+        # SqlAlchemyCommentStore constructs through the real get_or_create_engine path untouched.
+        finite_uri = f"sqlite:///{tmp_path / 'finite_comment_fp.db'}"
+        finite_engine = create_small_pool_engine(finite_uri, pool_size=1, pool_timeout=1)
+        prev_engine = db_utils._engine_cache.get(finite_uri)
+        db_utils._engine_cache[finite_uri] = finite_engine
+        try:
+            finite_store = SqlAlchemyCommentStore(finite_uri)
+            with finite_engine.begin() as conn:
+                conn.execute(sa_insert(SqlComment), rows[:600])
+            with shared_read_scope():
+                assert finite_store.list_for_conversation(conv_ids[1])
+                f_res = finite_store.get_comments_fingerprints(conv_ids[:4])
+                assert f_res[conv_ids[2]].count == 500
+                assert finite_store.list_for_conversation(conv_ids[1])
+        finally:
+            if prev_engine is None:
+                db_utils._engine_cache.pop(finite_uri, None)
+            else:
+                db_utils._engine_cache[finite_uri] = prev_engine
+            finite_engine.dispose()
+
+
+def test_bounded_comment_fingerprints_d1_dialect_compilation_stays_within_bind_limit() -> None:
+    """Both upstream D1 and deployed SQLite-backed D1 shim stay <= 100 binds with outer LIMIT."""
+    from sqlalchemy.dialects.sqlite.base import SQLiteDialect
+
+    d1_mod = pytest.importorskip("sqlalchemy_cloudflare_d1.dialect")
+    from omnigent.stores.comment_store import sqlalchemy_store as comment_mod
+
+    conv_ids = [f"{idx + 1:032x}" for idx in range(comment_mod._FINGERPRINT_UNION_CONVS)]
+    # Check both upstream CloudflareD1Dialect and SQLiteDialect (inherited verbatim as the
+    # statement compiler by deploy/cloudflare/sitecustomize.py's deployed D1 shim).
+    for dialect in (d1_mod.CloudflareD1Dialect(), SQLiteDialect()):
+        for outer in (None, 1, 11):
+            stmt = comment_mod._build_fingerprint_batch_stmt(
+                0,
+                conv_ids,
+                500 if outer is None else 1,
+                is_sqlite_family=True,
+                batch_limit=outer,
+            )
+            compiled = stmt.compile(dialect=dialect)
+            assert len(compiled.params) <= 100, (
+                type(dialect).__name__,
+                outer,
+                len(compiled.params),
+            )
 
 
 def test_pr_anchor_persists_through_comment_lifecycle(store: SqlAlchemyCommentStore) -> None:
