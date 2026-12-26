@@ -2579,6 +2579,16 @@ describe("approve", () => {
     await expect(approve("conv_abc", "elic_xyz", { action: "decline" })).rejects.toThrow();
   });
 
+  it("preserves an already-answered 202 reply for competing submissions", async () => {
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ queued: false, already_answered: true }), { status: 202 }),
+    );
+    expect(await approve("conv_abc", "elic_xyz", { action: "decline" })).toEqual({
+      queued: false,
+      alreadyAnswered: true,
+    });
+  });
+
   it("POSTs the MCP-shape result to the elicitation's resolve URL", async () => {
     fetchMock.mockResolvedValueOnce(mockJsonResponse({ queued: false }));
 

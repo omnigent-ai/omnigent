@@ -2762,7 +2762,30 @@ class _SessionsChatReplAdapter:
 
         task.add_done_callback(_discard_task)
 
-    async def _handle_elicitation(
+    async def _handle_elicitation(self, session_id: str, event: object) -> None:
+        """Restore the keyboard prompt if a competing answer outlasts the server's wait."""
+        from omnigent.server.schemas import ErrorEvent, RetryErrorDetail
+
+        while True:
+            try:
+                await self._submit_elicitation(session_id, event)
+                return
+            except OmnigentError as exc:
+                if exc.code != "parent_answer_in_flight":
+                    raise
+                if self._on_event is not None:
+                    self._on_event(
+                        ErrorEvent(
+                            type="response.error",
+                            source="execution",
+                            error=RetryErrorDetail(
+                                code=exc.code,
+                                message="Another answer is being delivered. Please answer again.",
+                            ),
+                        )
+                    )
+
+    async def _submit_elicitation(
         self,
         session_id: str,
         event: object,

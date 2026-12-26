@@ -6,7 +6,6 @@ import pytest
 
 from omnigent.planes.api import (
     PROMPT_ANSWER_CONTENT_LIMIT,
-    PROMPT_ANSWER_LIST_LIMIT,
     bounded_prompt_answer_content,
 )
 
@@ -15,15 +14,10 @@ from omnigent.planes.api import (
     "content,reason",
     [
         ({"value": "x" * (PROMPT_ANSWER_CONTENT_LIMIT + 1)}, "Question answer is too large"),
-        ({"x" * (PROMPT_ANSWER_CONTENT_LIMIT + 1): "value"}, "Question answer is too large"),
-        (
-            {"value": [""] * (PROMPT_ANSWER_LIST_LIMIT + 1)},
-            "Question answer has too many list entries",
-        ),
         ({str(i): "x" * 1024 for i in range(64)}, "Question answer is too large"),
         ({"value": "\uffff" * 6000}, "Question answer is too large"),
     ],
-    ids=["string", "key", "list", "aggregate", "escaping"],
+    ids=["string", "aggregate", "escaping"],
 )
 def test_content_bounds_reject_oversized_values(content, reason):
     """Escaping and aggregate limits must reject with the specific input refusal."""

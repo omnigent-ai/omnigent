@@ -226,10 +226,14 @@ def _role_ancestry(
     raise _refusal("The target must be a live project role or one of its child workers")
 
 
-def _answer_target(factory: FactoryRuntime, project_id: str, answer: SessionPromptAnswer):
+def _answer_target(
+    factory: FactoryRuntime, project_id: str, answer: SessionPromptAnswer, source_id: str
+):
     found = pending_elicitations.lookup(answer.elicitation_id, conversation_id=answer.session_id)
     mirrored = (found[1].get("params") or {}).get("target_session_id") if found else None
     target, ancestry = _target(factory, project_id, mirrored or answer.session_id)
+    if target.id == source_id:
+        raise _refusal("The router cannot answer its own session prompts")
     if mirrored and answer.session_id not in ancestry:
         raise _refusal("The mirrored prompt must belong to an ancestor of its target")
     return answer.model_copy(update={"session_id": target.id}), target, ancestry
@@ -277,7 +281,7 @@ class PreparedPromptAnswer:
 def prepare_prompt_answer(
     request: Request,
     factory: FactoryRuntime,
-    source_id: str,
+    source: Conversation,
     project_id: str | None,
     user_id: str | None,
     level_cap: int | None,
@@ -289,8 +293,7 @@ def prepare_prompt_answer(
         raise _refusal("The router's source session is unavailable")
     project = _require_project(factory, factory.project(project_id, refresh_gate=False))
     identities: dict[str, ProjectIdentity | None] = {}
-    source = sessions.get_conversation(source_id)
-    if source is None or source.project_id != project.id:
+    if source.project_id != project.id:
         raise _refusal("The router's source session is unavailable")
     caller = agent_caller(
         factory,
@@ -311,7 +314,7 @@ def prepare_prompt_answer(
         conversation=source,
         identities=identities,
     )
-    canonical, target, ancestry = _answer_target(factory, project_id, answer)
+    canonical, target, ancestry = _answer_target(factory, project_id, answer, source.id)
     try:
         _route(request.app, target, ancestry, canonical, allow_remote=True)
     except _DeliveryRefusal as exc:
@@ -445,7 +448,9 @@ async def _receive_prompt_answer(
     def authorize():
         _check_deadline(deadline)
         project = _require_project(factory, factory.project(body.project_id, refresh_gate=False))
-        canonical, target, ancestry = _answer_target(factory, body.project_id, answer)
+        canonical, target, ancestry = _answer_target(
+            factory, body.project_id, answer, body.source_session_id
+        )
         client = _route(
             app,
             target,
@@ -462,6 +467,7 @@ async def _receive_prompt_answer(
         )
         if (
             source is None
+            or source.id == target.id
             or source.project_id != project.id
             or source.runner_id != body.source_runner_id
             or factory.owner_of_session(source) != body.principal_id

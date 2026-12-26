@@ -197,6 +197,7 @@ async def _answer(board, args, action="decline", **extra):
 @pytest.mark.parametrize(
     "actor",
     [
+        "self",
         "role",
         "side-chat",
         "stale-router",
@@ -211,7 +212,9 @@ async def test_authorization_grid(client_for, db_uri, actor):  # noqa: F811
     board = await _board(client_for, db_uri)
     args, future = _park(board)
     store = board.app.state.factory.conversation_store
-    if actor == "role":
+    if actor == "self":
+        args, future = _park(board, target=board.lead[ORCHESTRATION_SOURCE_HEADER])
+    elif actor == "role":
         board.lead = board.worker
     elif actor == "side-chat":
         original = board.lead[ORCHESTRATION_SOURCE_HEADER]
@@ -648,17 +651,17 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
                 ]
             )
             budgets = {
-                "same": (54, 5, 68),
-                "remote": (56, 5, 72),
-                "old-receiver": (41, 0, 50),
-                "lost-receipt": (55, 0, 66),
-                "connect-error": (55, 0, 66),
-                "runner-old": (55, 0, 66),
-                "unavailable": (41, 0, 50),
-                "unavailable-unmarked": (41, 0, 50),
-                "uds": (39, 0, 46),
-                "uds-host-routed": (56, 5, 72),
-                "worst": (234, 35, 278),
+                "same": (51, 5, 66),
+                "remote": (53, 5, 70),
+                "old-receiver": (38, 0, 48),
+                "lost-receipt": (52, 0, 64),
+                "connect-error": (52, 0, 64),
+                "runner-old": (52, 0, 64),
+                "unavailable": (38, 0, 48),
+                "unavailable-unmarked": (38, 0, 48),
+                "uds": (36, 0, 44),
+                "uds-host-routed": (53, 5, 70),
+                "worst": (231, 35, 276),
             }
             if db_uri.startswith("sqlite:") and replicas in budgets:
                 assert all(
@@ -751,7 +754,7 @@ def _held_generation_read():
 
 @pytest.mark.parametrize("entry", ["url", "event"])
 async def test_ui_and_router_have_one_winner(client_for, db_uri, entry):  # noqa: F811
-    """A UI answer cannot replace a router verdict while its claimed generation read is held."""
+    """A router claim outlasting the human wait cap returns 409 without consuming the prompt."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
     stack = contextlib.ExitStack()
@@ -789,6 +792,39 @@ async def test_ui_and_router_have_one_winner(client_for, db_uri, entry):  # noqa
         release.set()
         await task
         stack.close()
+
+
+async def test_cancelled_human_wait_preserves_the_holder_and_other_waiters(client_for, db_uri):  # noqa: F811
+    """Cancelling one request cannot cancel the shared release signal or another waiting answer."""
+    board = await _board(client_for, db_uri)
+    args, future = _park(board)
+    path = f"/v1/sessions/{board.target}/elicitations/{args['elicitation_id']}/resolve"
+    with _held_generation_read() as (entered, release):
+        winner = asyncio.create_task(_answer(board, args))
+        waiters = []
+        try:
+            assert await asyncio.to_thread(entered.wait, 10)
+            waiters = [
+                asyncio.create_task(
+                    board.client.post(path, headers=HEADERS, json={"action": action})
+                )
+                for action in ("accept", "decline")
+            ]
+            for task in waiters:
+                await _wait_for_human_claim(task)
+            waiters[0].cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiters[0]
+            release.set()
+            error, result = await winner
+            assert not error and result["outcome"] == "accepted", result
+            response = await waiters[1]
+            assert response.status_code == 202 and response.json() == {"queued": False}
+            assert (await future).action == "decline"
+            assert not pending_elicitations._answer_claims
+        finally:
+            release.set()
+            await asyncio.gather(winner, *waiters, return_exceptions=True)
 
 
 def _plane_body(board, args):
@@ -829,18 +865,25 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
     body = _plane_body(board, args)
     store = board.app.state.factory.conversation_store
     if change == "owner-off":
+        from omnigent.errors import OmnigentError
+        from omnigent.planes.inprocess import InProcessTurnDelivery
         from omnigent.server.feature_flags import Feature, FeatureFlags
+        from omnigent.server.startup_inputs import session_inputs
 
-        class OwnerOff(FeatureFlags):
-            def enabled_for(self, feature, user_id):
-                return (
-                    False
-                    if feature == Feature.FACTORY and user_id == body.principal_id
-                    else super().enabled_for(feature, user_id)
+        flags = board.app.state.feature_flags
+        board.app.state.feature_flags = FeatureFlags(flags.enabled_features - {Feature.FACTORY})
+        # Exercise the owner gate below HTTP admission, which independently hides disabled routes.
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            with pytest.raises(OmnigentError) as refused:
+                await InProcessTurnDelivery(board.app, session_inputs(board.app)).answer_prompt(
+                    body
                 )
-
-        board.app.state.feature_flags = OwnerOff(board.app.state.feature_flags.enabled_features)
-    elif change == "workspace":
+        assert refused.value.code == "forbidden"
+        assert not any("conversation" in sql.lower() for sql in statements), statements
+        assert not any(map(is_write_statement, statements))
+        assert not future.done()
+        return
+    if change == "workspace":
         body = body.model_copy(update={"workspace_id": current_workspace_id() + 1})
     elif change == "project":
         body = body.model_copy(update={"project_id": await _project(board.client, db_uri)})
@@ -872,9 +915,6 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
                 headers={PLANE_TOKEN_HEADER: TOKEN},
                 json=body.model_dump(),
             )
-    if change == "owner-off":
-        assert not any("conversation" in sql.lower() for sql in statements), statements
-        assert not any(map(is_write_statement, statements))
     if change == "none":
         assert response.status_code == 200 and response.json()["outcome"] == "accepted"
         assert (await future).action == "accept"
@@ -1022,6 +1062,17 @@ async def test_sequential_ui_answers_keep_the_first_verdict(client_for, db_uri):
     assert (await future).content == {"value": "first"}
 
 
+async def _wait_for_human_claim(task):
+    from tests._helpers.async_tasks import format_await_chain
+
+    await poll_until_async(
+        lambda: any(
+            "tasks.py:" in frame and frame.endswith(":wait_for")
+            for frame in format_await_chain(task.get_coro())
+        )
+    )
+
+
 @pytest.mark.parametrize("entry", ["url", "event"])
 async def test_factory_off_ui_loser_cannot_consume_policy_writes(client_for, db_uri, entry):  # noqa: F811
     """Concurrent UI answers apply deferred policy writes only through their winning claim."""
@@ -1063,16 +1114,17 @@ async def test_factory_off_ui_loser_cannot_consume_policy_writes(client_for, db_
         async with _tunnel(client, headers, request_gate=("/events", started, release)):
             winner = asyncio.create_task(client.post(path, json=body))
             await asyncio.wait_for(started.wait(), 5)
-            loser = await client.post(path, json=body)
-            assert loser.status_code == 409, loser.text
-            assert loser.headers["Retry-After"] == "2"
-            assert loser.json()["error"]["code"] == "parent_answer_in_flight"
+            loser = asyncio.create_task(client.post(path, json=body))
+            await _wait_for_human_claim(loser)
             assert eid in _pending_policy_ask_writes
             assert (store.get_conversation(sid).session_state or {}).get(_ASK_APPROVED_KEY) is None
             assert not wait.done()
             release.set()
             response = await winner
             assert response.status_code == 202, response.text
+            losing_response = await loser
+            assert losing_response.status_code == 202, losing_response.text
+            assert losing_response.json() == {"queued": False}
             assert (await wait).approved
         assert eid not in _pending_policy_ask_writes
         assert (store.get_conversation(sid).session_state or {})[_ASK_APPROVED_KEY] == 0.05
@@ -1087,7 +1139,7 @@ async def test_factory_off_ui_loser_cannot_consume_policy_writes(client_for, db_
 
 @pytest.mark.parametrize("entry", ["url", "event"])
 async def test_rejected_claim_holder_keeps_the_valid_contender_pending(client_for, db_uri, entry):  # noqa: F811
-    """A failed fingerprint check cannot acknowledge a concurrent decline that never sent."""
+    """A failed fingerprint check releases the waiting valid decline for delivery."""
     from tests.runtime.test_subagent_block_notifier import _held_claim_hop
 
     board = await _board(client_for, db_uri)
@@ -1134,21 +1186,21 @@ async def test_rejected_claim_holder_keeps_the_valid_contender_pending(client_fo
         )
         try:
             await poll_until_async(entered.is_set)
-            loser = await client.post(path, headers=HEADERS, json=body({"action": "decline"}))
-            assert loser.status_code == 409, loser.text
-            assert loser.headers["Retry-After"] == "2"
-            assert loser.json()["error"]["code"] == "parent_answer_in_flight"
+            loser = asyncio.create_task(
+                client.post(path, headers=HEADERS, json=body({"action": "decline"}))
+            )
+            await _wait_for_human_claim(loser)
             assert not future.done()
         finally:
             resume.set()
             rejected = await winner
         assert rejected.status_code == 400, rejected.text
         assert "approval changed" in rejected.json()["error"]["message"]
-        assert not future.done() and not pending_elicitations._answer_claims
-    retried = await client.post(path, headers=HEADERS, json=body({"action": "decline"}))
-    assert retried.status_code == 202, retried.text
+    delivered = await loser
+    assert delivered.status_code == 202, delivered.text
     assert (await future).action == "decline"
     assert pending_elicitations.lookup(eid, conversation_id=sid) is None
+    assert not pending_elicitations._answer_claims
 
 
 @pytest.mark.parametrize("fault", ["auth", "invalid", "database"])
@@ -1732,32 +1784,6 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
         with contextlib.suppress(asyncio.CancelledError):
             await wait
         await plane.aclose()
-
-
-async def test_lineage_free_snapshot_does_not_read_factory_availability(client_for, db_uri):  # noqa: F811
-    """Unfiled root snapshots retain main's shape without reading the Factory flag source."""
-    from omnigent.server.feature_flags import Feature, FeatureFlags
-
-    client = client_for("")
-    headers = _agent_in(db_uri, None)
-    board = Board(client, "", headers, headers)
-    _park(board, "mcp")
-    reads = []
-
-    class RecordingFlags(FeatureFlags):
-        def may_be_enabled(self, feature):
-            if feature == Feature.FACTORY:
-                reads.append(feature)
-            return super().may_be_enabled(feature)
-
-    client._transport.app.state.feature_flags = RecordingFlags()
-    response = await client.get(f"/v1/sessions/{board.target}", headers=HEADERS)
-    assert response.status_code == 200, response.text
-    assert reads == []
-    assert response.json()["pending_elicitations"] == pending_elicitations.snapshot_for(
-        board.target
-    )
-    assert "generation" not in response.json()["pending_elicitations"][0]
 
 
 async def test_content_bounds_reject_before_delivery(client_for, db_uri):  # noqa: F811

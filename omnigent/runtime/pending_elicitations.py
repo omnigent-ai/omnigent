@@ -45,6 +45,7 @@ import secrets
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -70,6 +71,7 @@ _answer_generations: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScope
 class _AnswerClaim:
     router: bool
     released: threading.Event = field(default_factory=threading.Event)
+    completion: Future[None] = field(default_factory=Future)
 
 
 _answer_claims: WorkspaceScopedCache[tuple[str, str], _AnswerClaim] = WorkspaceScopedCache()
@@ -560,7 +562,15 @@ def claim_answer(
             with _lock:
                 if _answer_claims.get(key) is owned_claim:
                     _answer_claims.pop(key)
-                owned_claim.released.set()
+            owned_claim.released.set()
+            owned_claim.completion.set_result(None)
+
+
+def answer_claim_release(session_id: str, elicitation_id: str) -> Future[None] | None:
+    """Expose release without keeping a worker blocked while a human answer waits."""
+    with _lock:
+        claim = _answer_claims.get((session_id, elicitation_id))
+        return claim.completion if claim is not None else None
 
 
 def router_answer_in_flight(session_id: str, elicitation_id: str) -> bool:

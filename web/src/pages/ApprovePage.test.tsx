@@ -66,37 +66,32 @@ describe("ApprovePage states", () => {
     promptFetch.mockReturnValue(new Promise(() => {}));
   });
 
-  it.each([202, 409])(
-    "keeps a competing answer pending and reloads the request through the page (%s)",
-    async (status) => {
-      let submitted = false;
-      promptFetch.mockImplementation(async (_input, init) => {
-        if (init?.method === "POST") {
-          submitted = true;
-          return status === 409
-            ? jsonResponse(
-                { error: { code: "parent_answer_in_flight", retryable: true } },
-                { ok: false, status },
-              )
-            : jsonResponse({ queued: false, already_answered: true }, { status });
-        }
-        return jsonResponse({
-          status: "pending",
-          message: submitted ? "Still waiting for delivery" : "Approve this action?",
-        });
+  it("keeps a competing answer pending and reloads the request through the page", async () => {
+    let submitted = false;
+    promptFetch.mockImplementation(async (_input, init) => {
+      if (init?.method === "POST") {
+        submitted = true;
+        return jsonResponse(
+          { error: { code: "parent_answer_in_flight", retryable: true } },
+          { ok: false, status: 409 },
+        );
+      }
+      return jsonResponse({
+        status: "pending",
+        message: submitted ? "Still waiting for delivery" : "Approve this action?",
       });
-      renderPage();
-      fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
-      expect(await screen.findByText("Still waiting for delivery")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
-      expect(
-        screen.getByText(
-          "Another answer to this prompt is being delivered. Reload if it's still pending.",
-        ),
-      ).toBeInTheDocument();
-      expect(screen.queryByText("Approved")).toBeNull();
-    },
-  );
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    expect(await screen.findByText("Still waiting for delivery")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Another answer to this prompt is being delivered. Reload if it's still pending.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Approved")).toBeNull();
+  });
 
   it("shows a loading state while the elicitation fetch is in flight", () => {
     // WHY: the `loading` branch renders until the GET settles.
@@ -571,7 +566,7 @@ it.each([false, true])(
     };
     const expired = { status: "resolved", resolution: "unanswered" };
     const fetch = promptFetch;
-    fetch.mockResolvedValue(jsonResponse(cold ? expired : waiting));
+    fetch.mockImplementation(async () => jsonResponse(cold ? expired : waiting));
     const poll = () =>
       act(async () => {
         await vi.advanceTimersByTimeAsync(1000);
@@ -580,32 +575,49 @@ it.each([false, true])(
       await act(async () => {
         renderPage();
       });
-      fetch.mockResolvedValue(jsonResponse(expired));
+      fetch.mockImplementation(async () => jsonResponse(expired));
       await poll();
       expect(screen.getByText("Delivery unconfirmed")).toBeInTheDocument();
       expect(
         screen.queryByRole("button", { name: "Retry sending rejection" }),
       ).not.toBeInTheDocument();
       // Cache eviction or an older replica is not confirmation either.
-      fetch.mockResolvedValue(jsonResponse({ status: "resolved" }));
+      fetch.mockImplementation(async () => jsonResponse({ status: "resolved" }));
       await poll();
       fetch.mockRejectedValue(new Error("offline"));
       await poll();
       expect(screen.getByText("Delivery unconfirmed")).toBeInTheDocument();
-      fetch.mockResolvedValue(jsonResponse(waiting));
+      let submissionReply: Response | undefined;
+      fetch.mockImplementation(async (_input, init) => {
+        if (init?.method === "POST") {
+          submissionReply = jsonResponse({ queued: false }, { status: 202 });
+          return submissionReply;
+        }
+        return jsonResponse(waiting);
+      });
       await poll();
-      fireEvent.click(screen.getByRole("button", { name: "Retry sending rejection" }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Retry sending rejection" }));
+      });
+      expect(submissionReply?.bodyUsed).toBe(true);
+      expect(screen.getByTestId("approval-card")).toHaveAttribute("data-state", "sending");
+      expect(screen.getByText("Waiting for Kiro to confirm")).toBeInTheDocument();
+      expect(screen.queryByText(/Resolve failed:|Network error:/)).not.toBeInTheDocument();
       const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
       expect(posts).toHaveLength(1);
       expect(JSON.parse(posts[0]![1]!.body as string)).toEqual({
         action: "decline",
         _meta: { native_delivery_attempt: "recovered" },
       });
-      fetch.mockResolvedValue(jsonResponse({ status: "resolved", resolution: "confirmed" }));
+      fetch.mockImplementation(async () =>
+        jsonResponse({ status: "resolved", resolution: "confirmed" }),
+      );
       await poll();
       expect(screen.getByText("Elicitation resolved")).toBeInTheDocument();
       const reads = fetch.mock.calls.length;
-      fetch.mockResolvedValue(jsonResponse(waiting));
+      fetch.mockImplementation(async (_input, init) =>
+        jsonResponse(init?.method === "POST" ? { queued: false } : waiting),
+      );
       await poll();
       expect(fetch.mock.calls).toHaveLength(reads);
       expect(

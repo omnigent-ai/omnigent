@@ -1238,7 +1238,7 @@ class FactoryTools:
                 prepare_prompt_answer,
                 request,
                 self._factory,
-                conversation.id,
+                conversation,
                 conversation.project_id,
                 turn.user_id,
                 turn.level_cap,

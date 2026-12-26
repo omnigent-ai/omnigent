@@ -1,12 +1,4 @@
-"""Tests for omnigent.repl._repl helpers.
-
-Covers pure parsing helpers used by the Ctrl+O debug overlay. The
-overlay fetches items from the conversation store and walks
-function_call_output rows looking for sys_session_send handles; the
-parsing logic under test here is the seam that decides whether a
-given output is a sub-agent spawn (and therefore deserves a sidebar
-tab) or an unrelated tool result to skip.
-"""
+"""Guard REPL parsing, rendering, input and approval recovery."""
 
 from __future__ import annotations
 
@@ -3403,3 +3395,68 @@ def test_describe_active_credential_declines_own_auth_acp_harnesses() -> None:
     # resolver: qwen consumes the openai family at spawn.
     qwen_cred = describe_active_credential(config, "qwen")
     assert qwen_cred is not None and qwen_cred.provider_name == "openai"
+
+
+@pytest.mark.asyncio
+async def test_sessions_adapter_restores_a_contended_elicitation() -> None:
+    """A capped competing answer restores an actionable keyboard prompt before retrying."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import httpx
+    from omnigent_client import OmnigentClient, StreamHooks
+    from omnigent_ui_sdk import RichBlockFormatter
+
+    from omnigent.repl._repl import _ApprovalState, _ApprovalVerdict, _make_elicitation_prompt
+    from tests._helpers.polling import poll_until_async
+    from tests.repl.helpers import CapturingHost
+
+    payloads = []
+
+    def reply(request):
+        payloads.append(json.loads(request.content))
+        if len(payloads) == 1:
+            return httpx.Response(
+                409, json={"error": {"code": "parent_answer_in_flight", "message": "Retry"}}
+            )
+        return httpx.Response(202, json={"queued": False})
+
+    state, host = _ApprovalState(), CapturingHost()
+    rendered = []
+    async with OmnigentClient(
+        "http://server.test", transport=httpx.MockTransport(reply)
+    ) as client:
+        adapter = _SessionsChatReplAdapter(
+            client=client,
+            agent_name="test-agent",
+            hooks=StreamHooks(
+                on_elicitation_request=_make_elicitation_prompt(host, RichBlockFormatter(), state)
+            ),
+            session_id="conv_approval",
+        )
+        adapter._on_event = rendered.append
+        event = SimpleNamespace(
+            elicitation_id="elicit_approval",
+            message="Approve?",
+            requested_schema={},
+            mode="form",
+            phase="tool_call",
+            policy_name="test-policy",
+            content_preview="",
+            url=None,
+        )
+        task = asyncio.create_task(adapter._handle_elicitation("conv_approval", event))
+        try:
+            await poll_until_async(lambda: state.pending)
+            assert state.resolve_verdict(_ApprovalVerdict.APPROVE_ONCE)
+            await poll_until_async(lambda: bool(rendered) and state.pending)
+            assert not task.done()
+            assert rendered[0].error.code == "parent_answer_in_flight"
+            assert "Please answer again" in rendered[0].error.message
+            assert state.resolve_verdict(_ApprovalVerdict.REFUSE)
+            await task
+            assert [p["action"] for p in payloads] == ["accept", "decline"]
+            assert not state.pending
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

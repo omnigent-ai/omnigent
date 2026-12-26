@@ -3462,12 +3462,16 @@ async def _resolve_elicitation(
         # A rejected parent verdict sends nothing; humans need not wait for its cleanup.
         await release_question_claim(session_id, elicitation_id, question_claim)
         raise OmnigentError("The parent answer claim was rejected.", code=ErrorCode.CONFLICT)
-    claim = pending_elicitations.claim_answer(
-        session_id,
-        elicitation_id,
-        generation,
-        wait_timeout=1.0 if question_claim is not None else 0,
-    )
+
+    def new_claim():
+        return pending_elicitations.claim_answer(
+            session_id,
+            elicitation_id,
+            generation,
+            wait_timeout=1.0 if question_claim is not None else 0,
+        )
+
+    claim = new_claim()
     entered = False
 
     def enter() -> bool:
@@ -3479,6 +3483,35 @@ async def _resolve_elicitation(
     try:
         # Index publication can hold this lock while copying a question on another thread.
         claimed = await to_thread_joined(enter)
+        if not claimed and generation is None and question_claim is None:
+            wait_deadline = asyncio.get_running_loop().time() + 5.0
+            while not claimed:
+                release = await to_thread_joined(
+                    pending_elicitations.answer_claim_release, session_id, elicitation_id
+                )
+                remaining = wait_deadline - asyncio.get_running_loop().time()
+                if release is not None and remaining > 0:
+                    with contextlib.suppress(TimeoutError):
+                        # Shield the shared signal: a cancelled waiter must not cancel its peers.
+                        await asyncio.wait_for(
+                            asyncio.shield(asyncio.wrap_future(release)), remaining
+                        )
+                await to_thread_joined(claim.__exit__, None, None, None)
+                entered = False
+                claim = new_claim()
+                claimed = await to_thread_joined(enter)
+                # Recheck ownership even at the cap: release can race the timeout callback.
+                if asyncio.get_running_loop().time() >= wait_deadline:
+                    break
+            if (
+                claimed
+                and await to_thread_joined(
+                    pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+                )
+                is None
+            ):
+                # The holder finished this opening; do not consume its deferred writes again.
+                return "stale"
         if not claimed:
             if generation is None:
                 if question_claim is not None:

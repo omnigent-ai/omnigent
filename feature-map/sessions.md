@@ -9,7 +9,10 @@ the header menu), and each place is a separate entry point.
 
 ## Sub-features
 
-- `competing-answers`: chat and the approval page keep the card pending when
+- `competing-answers`: human submissions wait up to five seconds for another
+  answer to finish, then deliver if it failed or return the existing 202 response
+  if it succeeded. A claim still held at the cap returns retryable 409. The REPL
+  restores its prompt on that response. Chat, Inbox and the approval page keep the card pending when
   another answer is being delivered, refresh the pending list, and show
   “Another answer to this prompt is being delivered. Reload if it's still pending.”
   A losing UI submission cannot apply deferred policy writes. The winning

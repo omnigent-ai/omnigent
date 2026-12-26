@@ -3405,8 +3405,6 @@ class SqlAlchemyProjectTicketStore:
         project_id: str,
         ticket_id: str,
         session_ids: Sequence[str],
-        *,
-        session: Session | None = None,
     ) -> set[str]:
         """Return the linked IDs from a bounded set of candidates, using complete keys."""
         if len(session_ids) > SESSION_PAGE_MAX:
@@ -3415,11 +3413,7 @@ class SqlAlchemyProjectTicketStore:
         if key is None or not session_ids:
             return set()
         ids = {_stored_session(self._session_ids, value, "session") for value in session_ids}
-        with (
-            nullcontext(session)
-            if session is not None
-            else self._session("select_linked_ticket_sessions") as read
-        ):
+        with self._session("select_linked_ticket_sessions") as read:
             return set(
                 map(
                     self._session_ids.to_public,

@@ -2197,6 +2197,7 @@ async def test_strict_answer_lookup_and_claim_cleanup(db_uri: str, outcome: str)
 
 @pytest.mark.asyncio
 async def test_double_ui_submit_delivers_only_the_winner(db_uri: str) -> None:
+    """A waiting UI submission gets 202 without forwarding a second verdict."""
     from tests._helpers.child_questions import question_event, question_family
 
     release = asyncio.Event()
@@ -2208,17 +2209,27 @@ async def test_double_ui_submit_delivers_only_the_winner(db_uri: str) -> None:
         )
         try:
             await asyncio.wait_for(family.answer_started.wait(), 5)
-            loser = await family.client.post(
-                path, json={"action": "accept", "content": {"Color?": "Green"}}
+            from tests._helpers.async_tasks import format_await_chain
+            from tests._helpers.polling import poll_until_async
+
+            loser = asyncio.create_task(
+                family.client.post(path, json={"action": "accept", "content": {"Color?": "Green"}})
             )
-            assert loser.status_code == 409, loser.text
-            assert loser.headers["Retry-After"] == "2"
-            assert loser.json()["error"]["code"] == "parent_answer_in_flight"
+            await poll_until_async(
+                lambda: any(
+                    "tasks.py:" in frame and frame.endswith(":wait_for")
+                    for frame in format_await_chain(loser.get_coro())
+                )
+            )
             assert len(family.answer_deliveries) == 1
         finally:
             release.set()
             response = await winner
         assert response.status_code == 202, response.text
+        losing_response = await loser
+        assert losing_response.status_code == 202, losing_response.text
+        assert losing_response.json() == {"queued": False}
+        assert len(family.answer_deliveries) == 1
         assert family.answer_deliveries[0]["data"]["content"] == {"Color?": "Blue"}
         assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
         assert not pending_elicitations._answer_claims

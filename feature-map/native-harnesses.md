@@ -192,6 +192,8 @@ implements them separately, so a fix for one harness does not reach the others.
   that already claimed its handoff wins against a competing UI holder after a
   release wait capped at one second; an unsent timeout restores the handoff.
   A router holding the claim prevents an SDK parent from sending a second verdict.
+  Human answers wait asynchronously for up to five seconds, then recheck; a still-held
+  claim returns retryable 409, and the REPL restores the prompt.
   The router's `session_prompt_answer` tool does not check consent; projects state
   any owner-approval rule in their router's instructions.
 - `devin-questions`: Devin's native question picker appears in Chat and Inbox;
