@@ -2357,3 +2357,36 @@ def test_harness_cli_unusable_reason_none_without_a_required_cli(
     monkeypatch.setattr(hi, "run_isolated", _explode)
 
     assert hi.harness_cli_unusable_reason(harness) is None
+
+
+def test_harness_cli_unusable_reason_none_for_a_cli_without_a_version_range(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A found CLI with no declared range is never probed, so it can't be blamed."""
+    spec = hi.required_cli_for_harness("devin-native")
+    assert spec is not None
+    assert spec.min_version is None and spec.max_version_exclusive is None
+    monkeypatch.setattr(
+        hi.shutil, "which", lambda name: f"/usr/bin/{name}" if name == spec.binary else None
+    )
+
+    def _explode(*a: object, **k: object) -> None:
+        raise AssertionError("version probe spawned for a CLI without a version range")
+
+    monkeypatch.setattr(hi, "run_isolated", _explode)
+
+    assert hi.harness_cli_unusable_reason("devin-native") is None
+
+
+@pytest.mark.parametrize(
+    ("alias", "canonical"), [("devin", "devin-native"), ("opencode", "opencode-native")]
+)
+def test_harness_cli_unusable_reason_follows_harness_aliases(
+    alias: str, canonical: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An alias is refused with the same reason as its canonical harness id."""
+    spec = hi.required_cli_for_harness(canonical)
+    assert spec is not None
+    monkeypatch.setattr(hi.shutil, "which", lambda name: None)
+
+    assert hi.harness_cli_unusable_reason(alias) == f"{spec.binary} was not found"

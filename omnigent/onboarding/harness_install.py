@@ -837,11 +837,16 @@ def harness_cli_unusable_reason(harness: str) -> str | None:
     at most once: the range check reuses the cached probe, so a hung CLI costs one
     probe timeout, not two.
 
-    :param harness: An executor harness identifier, e.g. ``"claude-native"``.
+    :param harness: An executor harness identifier or alias, e.g.
+        ``"claude-native"`` or ``"devin"``.
     :returns: E.g. ``"claude was not found"`` or ``"claude 1.0.3 is outside the
         supported range >=2.1.0"``; ``None`` when the harness needs no CLI or
         the CLI is usable, so the refusal has another cause.
     """
+    from omnigent.harness_aliases import canonicalize_harness
+
+    # An alias (``devin`` → ``devin-native``) needs the same CLI as its canonical id.
+    harness = canonicalize_harness(harness) or harness
     spec = required_cli_for_harness(harness)
     key = _all_harness_name_to_key().get(harness)
     if spec is None or key is None:
