@@ -31,7 +31,7 @@ import unicodedata
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from omnigent.db.db_models import current_workspace_id
@@ -372,9 +372,20 @@ class FactoryInstructionsProvider:
             )
 
             try:
-                mode = identity_launch_settings(project, identity).get("permission_mode")
+                mode = identity.session_overrides.get("permission_mode")
+                project_mode = identity_launch_settings(
+                    project,
+                    replace(
+                        identity,
+                        session_overrides={
+                            key: value
+                            for key, value in identity.session_overrides.items()
+                            if key != "permission_mode"
+                        },
+                    ),
+                ).get("permission_mode")
                 harness = role_permission_harness(conversation)
-                updates = role_permission_launch_labels(conversation, mode)
+                updates = role_permission_launch_labels(conversation, mode, project_mode)
                 args = None
                 if harness in ROLE_PERMISSION_MODE_LABELS:
                     args = (

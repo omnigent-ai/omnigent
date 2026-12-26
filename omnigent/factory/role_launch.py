@@ -136,6 +136,28 @@ def role_permission_args(harness: str | None, mode: str | None) -> list[str] | N
     return args
 
 
+def role_saved_permission_mode(
+    harness: str, role_mode: str | None, project_mode: str | None
+) -> str:
+    """Resolve safe saved role and project choices before the Factory harness default."""
+    modes = PERMISSION_LAUNCH_ARGS.get(harness, {})
+    for mode in (role_mode, project_mode):
+        if mode is None:
+            continue
+        if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and mode in modes:
+            try:
+                args = role_create_permission_args(harness, mode)
+            except OmnigentError:
+                pass
+            else:
+                return next(name for name, flags in modes.items() if flags == args)
+        logger.info("Ignoring inapplicable saved permission mode %r for %s role", mode, harness)
+    args = factory_default_launch_args(harness)
+    if args is None:
+        args = role_permission_args(harness, None)
+    return next(name for name, flags in modes.items() if flags == args)
+
+
 def role_relaunch_args(
     harness: str, labels: Mapping[str, Any], args: list[str] | None
 ) -> list[str] | None:
@@ -211,7 +233,7 @@ def role_permission_config_labels(
 
 
 def role_permission_launch_labels(
-    conversation: Conversation, configured_mode: str | None
+    conversation: Conversation, configured_mode: str | None, project_mode: str | None = None
 ) -> dict[str, str]:
     """Choose launch labels using settings already read for this role's init."""
     labels = conversation.labels
@@ -220,54 +242,25 @@ def role_permission_launch_labels(
     harness = role_permission_harness(conversation)
     if harness not in ROLE_PERMISSION_MODE_LABELS:
         return {}
-    stored_args = role_relaunch_args(harness, labels, conversation.terminal_launch_args)
-    # Foreign or rejected settings do not apply to an existing safe session.
-    applicable = configured_mode is None or configured_mode in PERMISSION_LAUNCH_ARGS[harness]
-    if applicable and configured_mode is not None:
-        try:
-            role_create_permission_args(harness, configured_mode)
-        except OmnigentError:
-            applicable = False
-            if configured_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
-                logger.info(
-                    "Ignoring approval-skipping configured mode %r "
-                    "for existing %s role session %s",
-                    configured_mode,
-                    harness,
-                    conversation.id,
-                )
-    raw_record = labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY)
-    try:
-        record = json.loads(raw_record) if raw_record is not None else None
-    except (TypeError, ValueError, RecursionError):
-        record = None
-    matching = (
-        isinstance(record, dict)
-        and record.get("harness") == harness
-        and "configured_mode" in record
-        and record["configured_mode"] == configured_mode
-    )
-    if matching:
-        return {}
-    # Provenance detects changes only; its harness, default and mode never grant permissions.
-    args = stored_args
-    if raw_record is not None and applicable:
-        configured_args = role_permission_args(harness, configured_mode)
-        configured_name = next(
-            key
-            for key, flags in PERMISSION_LAUNCH_ARGS[harness].items()
-            if flags == configured_args
-        )
-        args = role_observed_permission_args(harness, labels, stored_args, configured_name)
-    mode = next(key for key, flags in PERMISSION_LAUNCH_ARGS[harness].items() if flags == args)
+    # Still refuses stored flags or labels that skip approval.
+    role_relaunch_args(harness, labels, conversation.terminal_launch_args)
+    # Provenance never selects the mode; every init reapplies the live saved settings.
+    mode = role_saved_permission_mode(harness, configured_mode, project_mode)
+    args = role_permission_args(harness, mode)
     updates = role_permission_config_labels(
-        harness, configured_mode, role_permission_args(harness, None)
+        harness,
+        configured_mode if configured_mode is not None else project_mode,
+        role_permission_args(harness, None),
     )
     updates[ROLE_PERMISSION_MODE_LABELS[harness]] = mode
     updates[ROLE_PERMISSION_MODE_LABEL_KEY] = mode
     if harness == "claude-native":
         # Launch memory follows the validated selection, never an observed escalation.
         updates["omnigent.claude_native.launch_permission_mode"] = mode
+    if conversation.terminal_launch_args == args and all(
+        labels.get(key) == value for key, value in updates.items()
+    ):
+        return {}
     return updates
 
 

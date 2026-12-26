@@ -685,12 +685,13 @@ def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
 
 
 @pytest.mark.parametrize(
-    "harness,configured,running,changed",
+    "harness,configured,running,changed,resolved",
     [
-        ("claude-native", "default", "auto", "plan"),
-        ("codex-native", "approve-for-me", "ask-for-approval", "read-only"),
-        ("claude-native", "read-only", "default", "plan"),
-        ("codex-native", "plan", "ask-for-approval", "read-only"),
+        ("claude-native", "default", "auto", "plan", "default"),
+        ("codex-native", "approve-for-me", "ask-for-approval", "read-only", "approve-for-me"),
+        ("claude-native", "read-only", "default", "plan", "auto"),
+        ("codex-native", "plan", "ask-for-approval", "read-only", "approve-for-me"),
+        ("claude-native", "auto", "default", "plan", "auto"),
     ],
 )
 @pytest.mark.parametrize("legacy", [False, True])
@@ -699,7 +700,7 @@ def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
     "split_database",
     [pytest.param(False, id="shared-store"), pytest.param(True, id="split-store")],
 )
-async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
+async def test_role_init_reapplies_saved_mode(
     db_uri: str,
     runtime: FactoryRuntime,
     tmp_path: Path,
@@ -707,6 +708,7 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
     configured: str,
     running: str,
     changed: str,
+    resolved: str,
     legacy: bool,
     configuration_source: str,
     split_database: bool,
@@ -775,18 +777,36 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
             table: sum(f"FROM {table}" in sql for sql in baseline)
             for table in ("projects", "project_identities")
         }
-        # Legacy baseline writes once; both paths reuse the provider's existing reads.
+        # Permission reconciliation reuses the provider's existing reads.
         with recorded_statements(
             db_uri, path=tmp_path / "permission-init-sql.jsonl"
         ) as statements:
             sent = await initialize()
         snapshot = sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]
-        assert _factory_launch_args(snapshot, harness) == role_permission_args(harness, running)
+        expected_args = role_permission_args(harness, resolved)
+        assert _factory_launch_args(snapshot, harness) == expected_args
+        assert snapshot["terminal_launch_args"] == expected_args
+        assert snapshot["labels"][mode_label] == resolved
+        saved = store.get_conversation(session.id)
+        assert saved is not None
+        assert saved.terminal_launch_args == expected_args
+        assert saved.labels[mode_label] == resolved
+        assert saved.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == resolved
+        if harness == "claude-native":
+            assert saved.labels["omnigent.claude_native.launch_permission_mode"] == resolved
         for table, baseline_count in baseline_reads.items():
             assert baseline_count > 0
             assert sum(f"FROM {table}" in sql for sql in statements) <= baseline_count
         assert ROLE_PERMISSION_CONFIG_LABEL_KEY in store.get_labels(
             session.id, (ROLE_PERMISSION_CONFIG_LABEL_KEY,)
+        )
+
+        with recorded_statements(db_uri) as statements:
+            launch = await session_instructions.session_init_launch_window(saved)
+        assert launch.permission_launch_args == expected_args
+        assert launch.permission_labels is None
+        assert not any(
+            sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
         )
 
         identities.update_identity(
@@ -818,7 +838,7 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
         assert not any(
             sql.lstrip().upper().startswith(("UPDATE", "INSERT", "DELETE")) for sql in statements
         )
-        assert store.get_labels(session.id, (mode_label,))[mode_label] == running
+        assert store.get_labels(session.id, (mode_label,))[mode_label] == resolved
 
         # A newer live selection invalidates an init built from a stale snapshot.
         stale = dataclasses.replace(current, agent_id="agent_instr")
@@ -829,7 +849,7 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
             )
 
         # An older replica's args-only picker also invalidates a stale init.
-        # The preceding label conflict may already have committed the narrowing.
+        # The preceding label conflict leaves the saved configuration authoritative.
         store.update_conversation(
             session.id, terminal_launch_args=role_permission_args(harness, running)
         )
@@ -855,13 +875,13 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
         current = store.get_conversation(session.id)
         assert current is not None
         assert current.terminal_launch_args == role_permission_args(harness, changed)
-        # An old replica's owner picker writes args only; stale labels cannot override it.
+        # A live args-only selection is replaced by the saved mode at the next init.
         store.update_conversation(
             session.id, terminal_launch_args=role_permission_args(harness, running)
         )
         sent = await initialize()
         assert _factory_launch_args(sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness) == (
-            role_permission_args(harness, running)
+            role_permission_args(harness, changed)
         )
         store.update_conversation(
             session.id, terminal_launch_args=role_permission_args(harness, changed)
@@ -887,16 +907,17 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
                     user_id=None,
                     config={**project.config, "permission_mode": rejected_mode},
                 )
-                # Check both changed configuration and its recorded matching baseline.
+                fallback = "auto" if harness == "claude-native" else "approve-for-me"
+                # Refused project settings fall through to the Factory harness default.
                 for _ in range(2):
                     sent = await initialize()
                     assert _factory_launch_args(
                         sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"], harness
-                    ) == role_permission_args(harness, changed)
+                    ) == role_permission_args(harness, fallback)
                     saved = store.get_conversation(session.id)
                     assert saved is not None
-                    assert saved.terminal_launch_args == role_permission_args(harness, changed)
-                    assert saved.labels[mode_label] == changed
+                    assert saved.terminal_launch_args == role_permission_args(harness, fallback)
+                    assert saved.labels[mode_label] == fallback
 
         # The read-back label cannot turn malformed persisted flags into a valid launch.
         store.update_conversation(session.id, terminal_launch_args=["--plugin-dir", "/tmp/plugin"])

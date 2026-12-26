@@ -16,6 +16,7 @@ from omnigent.factory.role_launch import (
     role_permission_config_labels,
     role_permission_launch_labels,
     role_relaunch_args,
+    role_saved_permission_mode,
     role_session_permission_args,
 )
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
@@ -57,6 +58,29 @@ def test_role_defaults_keep_approval_review(
     expected = PERMISSION_LAUNCH_ARGS[harness][expected_mode]
     assert role_permission_args(harness, mode) == expected
     assert role_relaunch_args(harness, ROLE, None) == expected
+
+
+@pytest.mark.parametrize(
+    "harness,role_mode,project_mode,expected",
+    [
+        ("claude-native", "plan", "auto", "plan"),
+        ("claude-native", None, "plan", "plan"),
+        ("claude-native", None, None, "auto"),
+        ("claude-native", "bypassPermissions", "default", "default"),
+        ("claude-native", "dontAsk", "plan", "plan"),
+        ("claude-native", None, "bypassPermissions", "auto"),
+        ("claude-native", "read-only", "default", "default"),
+        ("codex-native", "full-access", "read-only", "read-only"),
+        ("codex-native", None, "bypass", "approve-for-me"),
+        ("codex-native", "plan", None, "approve-for-me"),
+        ("codex-native", "default", "read-only", "approve-for-me"),
+        ("pi-native", None, None, "ask"),
+    ],
+)
+def test_role_saved_permission_mode(
+    harness: str, role_mode: str | None, project_mode: str | None, expected: str
+) -> None:
+    assert role_saved_permission_mode(harness, role_mode, project_mode) == expected
 
 
 @pytest.mark.parametrize("mode", ["ask-for-approval", "approve-for-me", "read-only"])
@@ -301,9 +325,9 @@ def test_clearing_role_mode_ignores_untrusted_recorded_default(
     updates = role_permission_launch_labels(session, None)
     from omnigent.factory.role_launch import ROLE_PERMISSION_MODE_LABELS
 
-    # The old default field cannot grant permissions or widen a stored choice.
+    # The old default field cannot replace the live Factory harness default.
     assert updates[ROLE_PERMISSION_MODE_LABELS[harness]] == (
-        "default" if harness == "claude-native" else "read-only"
+        "auto" if harness == "claude-native" else "approve-for-me"
     )
     assert (
         role_session_permission_args(
@@ -468,7 +492,7 @@ async def test_codex_reports_persist_explicit_role_permissions(
         '"default_mode": "approve-for-me"}',
     ],
 )
-def test_forged_permission_provenance_never_widens_or_breaks_init(
+def test_forged_permission_provenance_never_selects_mode_or_breaks_init(
     harness: str, stored: str, configured: str, forged: str, record: str
 ) -> None:
     from omnigent.entities import Conversation
@@ -489,7 +513,7 @@ def test_forged_permission_provenance_never_widens_or_breaks_init(
         },
     )
     updates = role_permission_launch_labels(session, configured)
-    assert updates[ROLE_PERMISSION_MODE_LABELS[harness]] == stored
+    assert updates[ROLE_PERMISSION_MODE_LABELS[harness]] == configured
     assert role_session_permission_args(harness, session.labels, args) == args
 
 
@@ -501,7 +525,7 @@ def test_forged_permission_provenance_never_widens_or_breaks_init(
     ],
 )
 @pytest.mark.parametrize("stored_args", [True, False])
-def test_foreign_configured_mode_keeps_validated_args_or_safe_default(
+def test_foreign_configured_mode_falls_back_to_factory_default(
     harness: str, configured: str, stored: str, stored_args: bool
 ) -> None:
     from omnigent.entities import Conversation
@@ -520,7 +544,7 @@ def test_foreign_configured_mode_keeps_validated_args_or_safe_default(
 
     updates = role_permission_launch_labels(session, configured)
     assert role_permission_args(harness, updates[ROLE_PERMISSION_MODE_LABELS[harness]]) == (
-        role_permission_args(harness, stored if stored_args else None)
+        role_permission_args(harness, "auto" if harness == "claude-native" else "approve-for-me")
     )
     assert role_session_permission_args(harness, session.labels, args) == (
         role_permission_args(harness, stored if stored_args else None)
