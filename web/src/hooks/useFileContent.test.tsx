@@ -889,24 +889,42 @@ function textFile(content: string, bytes = content.length): FileContentResponse 
 
 describe("fileContentPollInterval", () => {
   it.each([
-    ["a small text file", textFile("hi"), false, FILE_CONTENT_POLL_MS],
+    ["a small text file", textFile("hi"), null, FILE_CONTENT_POLL_MS],
     [
       "a text file at the size limit",
       textFile("", FILE_CONTENT_POLL_MAX_BYTES),
-      false,
+      null,
       FILE_CONTENT_POLL_MS,
     ],
-    ["a small text file whose refresh fails", textFile("hi"), true, FILE_CONTENT_FAILING_POLL_MS],
     [
-      "a larger or truncated text file",
-      textFile("", FILE_CONTENT_POLL_MAX_BYTES + 1),
-      false,
+      "a small text file whose refresh fails",
+      textFile("hi"),
+      new ApiError("503 Service Unavailable", 503, null),
+      FILE_CONTENT_FAILING_POLL_MS,
+    ],
+    [
+      "a small text file whose refresh fails without a status",
+      textFile("hi"),
+      new TypeError("Failed to fetch"),
+      FILE_CONTENT_FAILING_POLL_MS,
+    ],
+    [
+      "a small text file that was deleted",
+      textFile("hi"),
+      new ApiError("404 Not Found", 404, null),
       false,
     ],
-    ["a binary preview", { ...textFile("YWJj"), encoding: "base64" as const }, false, false],
-    ["a file that has not loaded", undefined, false, false],
-  ])("%s", (_name, data, failing, expected) => {
-    expect(fileContentPollInterval(data, failing)).toBe(expected);
+    [
+      "a small text file the caller lost access to",
+      textFile("hi"),
+      new ApiError("403 Forbidden", 403, null),
+      false,
+    ],
+    ["a larger or truncated text file", textFile("", FILE_CONTENT_POLL_MAX_BYTES + 1), null, false],
+    ["a binary preview", { ...textFile("YWJj"), encoding: "base64" as const }, null, false],
+    ["a file that has not loaded", undefined, null, false],
+  ])("%s", (_name, data, failure, expected) => {
+    expect(fileContentPollInterval(data, failure)).toBe(expected);
   });
 });
 
@@ -978,7 +996,7 @@ describe("useFileContent on-screen refresh", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("re-checks less often while refreshes fail, e.g. after the file is deleted", async () => {
+  it("re-checks less often while refreshes fail, e.g. while the host is away", async () => {
     render(
       <Wrap>
         <ScreenProbe visible />
@@ -986,7 +1004,11 @@ describe("useFileContent on-screen refresh", () => {
     );
     await vi.advanceTimersByTimeAsync(0);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    fetchMock.mockResolvedValue({ ok: false, status: 404, statusText: "Not Found" } as Response);
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 503,
+      statusText: "Service Unavailable",
+    } as Response);
     await vi.advanceTimersByTimeAsync(FILE_CONTENT_POLL_MS);
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
@@ -999,6 +1021,35 @@ describe("useFileContent on-screen refresh", () => {
     expect(afterRecovery).toBeGreaterThan(2);
     await vi.advanceTimersByTimeAsync(FILE_CONTENT_POLL_MS);
     expect(fetchMock).toHaveBeenCalledTimes(afterRecovery + 1);
+  });
+
+  it("stops re-reading a deleted file, and re-reads it when shown again", async () => {
+    const StableWrap = stableWrap(
+      new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    );
+    const view = (visible: boolean) => (
+      <StableWrap>
+        <ScreenProbe visible={visible} />
+      </StableWrap>
+    );
+    const { rerender } = render(view(true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    fetchMock.mockResolvedValue({ ok: false, status: 404, statusText: "Not Found" } as Response);
+    await vi.advanceTimersByTimeAsync(FILE_CONTENT_POLL_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(FILE_CONTENT_FAILING_POLL_MS * 4);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Written back: the viewer shown again reads it, then polls as before.
+    fetchMock.mockResolvedValue(jsonResponse(textFile("back")));
+    rerender(view(false));
+    rerender(view(true));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(FILE_CONTENT_POLL_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
   it("pauses in a hidden browser tab and catches up when the tab returns", async () => {

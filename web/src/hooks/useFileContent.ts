@@ -26,6 +26,7 @@ import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import {
   browseLocationBase,
   browseLocationSegment,
@@ -430,25 +431,28 @@ export const FILE_CONTENT_POLL_MS = 2_000;
 /** Larger files refresh only when shown again: every poll downloads the whole file. */
 export const FILE_CONTENT_POLL_MAX_BYTES = 256 * 1024;
 
-/** While refreshes keep failing (e.g. the file was deleted), re-check this often. */
+/** While refreshes keep failing (e.g. the host is away), re-check this often. */
 export const FILE_CONTENT_FAILING_POLL_MS = 30_000;
 
 /**
  * Decide how often to re-read an on-screen file.
  *
  * Polls only UTF-8 files up to :data:`FILE_CONTENT_POLL_MAX_BYTES`. Binary
- * previews and large (including truncated) files are skipped.
+ * previews and large (including truncated) files are skipped. A lasting
+ * refusal, e.g. a 404 for a deleted file, stops polling: the viewer re-reads
+ * when it is shown again or the session goes idle.
  *
  * :param data: The last successful response, or undefined before the first load.
- * :param failing: True when the latest refresh failed after its retries.
+ * :param failure: The latest refresh's error after its retries, or null when it succeeded.
  * :returns: The interval in milliseconds, or ``false`` to not poll.
  */
 export function fileContentPollInterval(
   data: FileContentResponse | undefined,
-  failing: boolean,
+  failure: unknown,
 ): number | false {
   if (data?.encoding !== "utf-8" || data.bytes > FILE_CONTENT_POLL_MAX_BYTES) return false;
-  return failing ? FILE_CONTENT_FAILING_POLL_MS : FILE_CONTENT_POLL_MS;
+  if (failure == null) return FILE_CONTENT_POLL_MS;
+  return isLastingRefusal(failure) ? false : FILE_CONTENT_FAILING_POLL_MS;
 }
 
 /**
@@ -586,7 +590,11 @@ export function useFileContent(
     enabled: !!path && (!!project || (!!serverId && serveable !== false)),
     refetchInterval:
       visible && !project
-        ? (query) => fileContentPollInterval(query.state.data, query.state.status === "error")
+        ? (query) =>
+            fileContentPollInterval(
+              query.state.data,
+              query.state.status === "error" ? query.state.error : null,
+            )
         : false,
     // Catch up as soon as the browser tab returns, even within staleTime.
     refetchOnWindowFocus: visible && !project ? "always" : false,
