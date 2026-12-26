@@ -41,10 +41,15 @@ from omnigent.host.connect import HostProcess
 from omnigent.host.frames import (
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostCreateWorktreeFrame,
+    HostCreateWorktreeResultFrame,
+    HostFrame,
     HostHarnessReadinessFrame,
     HostHelloFrame,
     HostLaunchRunnerFrame,
     HostLaunchRunnerResultFrame,
+    HostRemoveWorktreeFrame,
+    HostRemoveWorktreeResultFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -539,6 +544,8 @@ async def _answer_runner_status_then_wait_for_launch(
         "split-receipt-recheck",
         "inline-archived",
         "host-archived",
+        "host-admission-archived",
+        "inline-admission-archived",
         "inline-flip",
         "host-flip",
         "receipt-write-failed",
@@ -724,6 +731,108 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
                     await comm.wait()
                     return
+            if binding.endswith("-admission-archived"):
+                before: Conversation | None = None
+                frames: list[HostFrame] = []
+                if binding.startswith("host-"):
+                    store.update_conversation(created.id, archived=True)
+                    before = store.get_conversation(created.id)
+
+                def archive_before_admission(_connection, _cursor, _statement, *_args):
+                    nonlocal before
+                    if before is None and (current_query_name() or "").endswith(
+                        "admit_runner_launch"
+                    ):
+                        (session_id,) = store.list_project_conversation_ids_page(project_id)
+                        assert has_cleared_runner_receipt(store.get_conversation(session_id))
+                        store.update_conversation(session_id, archived=True)
+                        before = store.get_conversation(session_id)
+
+                async def answer_admission_frames() -> None:
+                    while True:
+                        output = await comm.receive_output(timeout=budget(10))
+                        if output["type"] != "websocket.send":
+                            continue
+                        frame = decode_host_frame(output["text"])
+                        frames.append(frame)
+                        reply: HostFrame
+                        if isinstance(frame, HostStatFrame):
+                            reply = HostStatResultFrame(
+                                request_id=frame.request_id,
+                                status="ok",
+                                exists=True,
+                                type="directory",
+                                canonical_path=frame.path,
+                            )
+                        elif isinstance(frame, HostCreateWorktreeFrame):
+                            reply = HostCreateWorktreeResultFrame(
+                                request_id=frame.request_id,
+                                status="ok",
+                                worktree_path=_WORKSPACE + "-worktree",
+                                branch=frame.branch_name,
+                            )
+                        elif isinstance(frame, HostRemoveWorktreeFrame):
+                            reply = HostRemoveWorktreeResultFrame(
+                                request_id=frame.request_id, status="ok"
+                            )
+                        elif isinstance(frame, HostLaunchRunnerFrame):
+                            reply = HostLaunchRunnerResultFrame(
+                                request_id=frame.request_id,
+                                status="launched",
+                                runner_id="unexpected",
+                            )
+                        else:
+                            continue
+                        await comm.send_input(
+                            {"type": "websocket.receive", "text": encode_host_frame(reply)}
+                        )
+
+                responder = asyncio.create_task(answer_admission_frames())
+                sa.event.listen(store._engine, "before_cursor_execute", archive_before_admission)
+                try:
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+                        base_url="http://test",
+                    ) as probe:
+                        body: dict[str, Any] = {"workspace": _WORKSPACE}
+                        if binding.startswith("host-"):
+                            body.update(
+                                session_id=created.id, git={"branch_name": "feature/admission"}
+                            )
+                            url = f"/v1/hosts/{_HOST_ID}/runners"
+                        else:
+                            body.update(
+                                agent_id=agent["id"], project_id=project_id, host_id=_HOST_ID
+                            )
+                            url = "/v1/sessions"
+                        refused = await probe.post(url, json=body)
+                    assert refused.status_code == 409, refused.text
+                    assert refused.json()["error"]["code"] == "conflict"
+                    assert before is not None and has_cleared_runner_receipt(before)
+                    assert store.get_conversation(before.id) == before
+                    assert before.archived and before.project_id == project_id
+                    assert before.host_id == _HOST_ID and before.runner_id is None
+                    assert not any(isinstance(frame, HostLaunchRunnerFrame) for frame in frames)
+                    if binding.startswith("host-"):
+                        (removed,) = [
+                            frame for frame in frames if isinstance(frame, HostRemoveWorktreeFrame)
+                        ]
+                        assert (
+                            sum(isinstance(frame, HostCreateWorktreeFrame) for frame in frames)
+                            == 1
+                        )
+                        assert removed.worktree_path == _WORKSPACE + "-worktree"
+                        assert removed.branch == "feature/admission" and removed.delete_branch
+                finally:
+                    sa.event.remove(
+                        store._engine, "before_cursor_execute", archive_before_admission
+                    )
+                    responder.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await responder
+                    await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+                    await comm.wait()
+                return
             loop = asyncio.get_running_loop()
             raced = False
             updates = []

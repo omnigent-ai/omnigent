@@ -4039,7 +4039,10 @@ def create_app(
         if connection is not None:
             conv = conversation_store.get_conversation(session_id)
             if conv is not None:
-                conversation_store.invalidate_cleared_runner_receipt(conv)
+                try:
+                    conversation_store.invalidate_cleared_runner_receipt(conv)
+                except ValueError as exc:
+                    raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
                 require_session_runtime_support(
                     conv,
                     connection.hello.capabilities,
