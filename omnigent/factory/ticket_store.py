@@ -2138,9 +2138,8 @@ class SqlAlchemyProjectTicketStore:
                 actor,
                 notification_state,
                 session_ids=self._session_ids,
+                event_id=event_id,
             )
-            if event_id is not None:
-                event.id = _require_id(event_id, "event")
             flush_envelope_rows(session)
             return _event(event, self._session_ids)
 
@@ -4099,6 +4098,7 @@ def _event_row(
     notification_state: int = NOTIFICATION_PENDING,
     *,
     label_routine: bool = False,
+    event_id: str | None = None,
 ) -> SqlProjectTicketEvent:
     stored_session = (
         _stored_session(session_ids, actor.session_id, "session")
@@ -4119,7 +4119,7 @@ def _event_row(
     return SqlProjectTicketEvent(
         project_id=ticket.project_id,
         ticket_id=ticket.id,
-        id=uuid.uuid4().hex,
+        id=uuid.uuid4().hex if event_id is None else _require_id(event_id, "event"),
         position=position,
         kind=EVENT_KINDS[kind],
         user_id=actor.user_id,
@@ -4147,6 +4147,7 @@ def _append(
     stage_move: bool = False,
     session_ids: SessionIdCodec,
     label_routine: bool = False,
+    event_id: str | None = None,
 ) -> SqlProjectTicketEvent:
     """Add an event at the locked ticket's next position and advance its counters."""
     if not _has_room(ticket, stage_move=stage_move):
@@ -4167,6 +4168,7 @@ def _append(
         session_ids,
         notification_state,
         label_routine=label_routine,
+        event_id=event_id,
     )
     session.add(event)
     ticket.next_event_position += 1
