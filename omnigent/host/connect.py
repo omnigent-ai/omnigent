@@ -945,6 +945,16 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Turn, prompt, shutdown, launch and subprocess timeouts the runner and its
+        # harnesses read. Exact names, not a HARNESS_ prefix: other harness vars stay out.
+        "HARNESS_TURN_TIMEOUT_S",
+        "HARNESS_TURN_ABSOLUTE_TIMEOUT_S",
+        "HARNESS_ACP_PROMPT_TIMEOUT_S",
+        "OMNIGENT_HARNESS_SHUTDOWN_TIMEOUT_S",
+        "OMNIGENT_HARNESS_HARD_EXIT_TIMEOUT_S",
+        "OMNIGENT_SUBAGENT_LAUNCH_TIMEOUT_S",
+        "OMNIGENT_GH_TIMEOUT_SECONDS",
+        "OMNIGENT_GIT_STATUS_TIMEOUT_SECONDS",
         # Preserve the Claude config-edit guard switch in spawned runners.
         "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
         # The runner's tunnel connect reads this non-secret listener-owner kill switch, so it
