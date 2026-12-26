@@ -138,12 +138,12 @@ _gh_call_count: ContextVar[GhCallCount | None] = ContextVar("gh_call_count", def
 _PR_VIEW_FIELDS = (
     "number,title,state,url,isDraft,author,baseRefName,headRefName,statusCheckRollup,body,comments"
     ",reviews,reviewRequests,latestReviews,labels,projectItems,milestone"
-    ",mergeStateStatus,autoMergeRequest,additions,deletions,changedFiles,updatedAt"
+    ",mergeStateStatus,autoMergeRequest,reviewDecision,additions,deletions,changedFiles,updatedAt"
 )
 _PR_REVIEW_FIELDS = frozenset({"reviewRequests", "latestReviews"})
 _PR_COMMENTS_FIELD = "reviews"
 # Older ``gh`` releases lack these; :func:`_gh_pr_view` retries without them.
-_PR_MERGE_FIELDS = frozenset({"mergeStateStatus", "autoMergeRequest"})
+_PR_MERGE_FIELDS = frozenset({"mergeStateStatus", "autoMergeRequest", "reviewDecision"})
 # Older ``gh`` lacks ``projectItems``; without the ``read:project`` scope gh reports none.
 _PR_PLANNING_FIELDS = frozenset({"projectItems", "milestone"})
 # Reading check runs needs the Checks permission, which a fine-grained personal
@@ -1879,7 +1879,7 @@ def _checks_fields(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _merge_fields(data: dict[str, Any]) -> dict[str, Any]:
-    """``merge_state_status`` and ``auto_merge`` for a ``gh pr view`` object.
+    """``merge_state_status``, ``auto_merge`` and ``review_decision`` for a ``gh pr view`` object.
 
     Each is left out when :func:`_gh_pr_view` dropped its field for an older ``gh``.
     """
@@ -1887,6 +1887,12 @@ def _merge_fields(data: dict[str, Any]) -> dict[str, Any]:
     if "mergeStateStatus" in data:
         status = data["mergeStateStatus"]
         fields["merge_state_status"] = status.upper() if isinstance(status, str) else None
+    if "reviewDecision" in data:
+        # gh reports "" where no review rule applies.
+        decision = data["reviewDecision"]
+        fields["review_decision"] = (
+            decision.upper() if isinstance(decision, str) and decision else None
+        )
     if "autoMergeRequest" in data:
         request = data["autoMergeRequest"]
         if isinstance(request, dict):

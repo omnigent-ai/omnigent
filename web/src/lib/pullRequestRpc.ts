@@ -111,9 +111,10 @@ export async function writePullRequestViaWorkspaceApi<T>(
  * else, such as a network failure, as the host not being reached.
  */
 async function unservedError(conversationId: string, method: Method): Promise<Error> {
-  const answers = await servingRoutes(conversationId);
+  const name = workspaceMethodName(method);
+  const answers = await servingRoutes(conversationId, undefined, ({ served }) => served.has(name));
   if (answers.serving.length > 0) {
-    return answers.serving.some(({ served }) => served.has(workspaceMethodName(method)))
+    return answers.serving.some(({ served }) => served.has(name))
       ? new HostUnreachableError()
       : new PullRequestMethodUnservedError(method);
   }

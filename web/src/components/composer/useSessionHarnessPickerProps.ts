@@ -7,6 +7,7 @@ import {
   type SessionPickerInputs,
 } from "@/components/composer/sessionPickerInputs";
 import { useBrainHarnessLabels } from "@/lib/agentLabels";
+import { isEditorLevel } from "@/lib/permissionsApi";
 
 /** The picker props a session's inputs and gates determine; the caller adds its busy state and hotkey. */
 export type SessionHarnessPickerConfig = Omit<
@@ -26,8 +27,9 @@ export interface SessionHarnessPickerGates {
 }
 
 /**
- * Whether the composer refuses input: a read-only grant or a structurally
- * non-interactive session. A temporary send block keeps the level-1 fallback
+ * Whether the composer refuses input: a read-only grant (anything that isn't an
+ * editor level, so a comment-only grant is read-only too) or a structurally
+ * non-interactive session. A temporary send block keeps the read-level fallback
  * of a still-starting client-only conversation editable.
  */
 export function isComposerReadOnly(
@@ -35,7 +37,9 @@ export function isComposerReadOnly(
   readOnlyReason: string | null,
   sendDisabledReason: string | null,
 ): boolean {
-  return readOnlyReason !== null || (permissionLevel === 1 && sendDisabledReason === null);
+  return (
+    readOnlyReason !== null || (!isEditorLevel(permissionLevel) && sendDisabledReason === null)
+  );
 }
 
 /**
