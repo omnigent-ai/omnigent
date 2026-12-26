@@ -8427,6 +8427,16 @@ async def _post_model_change_if_new(
             rate_limit_gate.reset()
     except httpx.HTTPError as exc:
         _note_forwarding_interrupted()
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 404:
+            # The session no longer exists, so no later poll can deliver this model.
+            # Retrying would send the same refused request on every poll.
+            dedupe.posted_model = dedupe.observed_model
+            _logger.warning(
+                "Model change not mirrored: Omnigent session=%s no longer exists",
+                session_id,
+                extra={"session_id": session_id},
+            )
+            return
         _record_rate_limit(rate_limit_gate, exc)
         # Leave posted_model behind observed_model so the next poll retries.
         _logger.warning(
