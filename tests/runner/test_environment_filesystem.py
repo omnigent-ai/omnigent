@@ -2360,6 +2360,109 @@ async def test_intent_to_add_file_is_listed_and_diffed_as_created(tmp_path: Path
     assert "baseline_state" not in diff, diff
 
 
+def _committed_repo(ws: Path, files: dict[str, bytes]) -> None:
+    """Make *ws* a git repository whose one commit holds *files*."""
+    env = _git_env()
+    ws.mkdir()
+    subprocess.run(["git", "init"], cwd=ws, check=True, capture_output=True, env=env)
+    for name, data in {"README.md": b"# repo\n", **files}.items():
+        (ws / name).write_bytes(data)
+    subprocess.run(["git", "add", "-A"], cwd=ws, check=True, capture_output=True, env=env)
+    subprocess.run(
+        ["git", "commit", "-m", "init"], cwd=ws, check=True, capture_output=True, env=env
+    )
+
+
+# PNG-like bytes: a NUL in the first chunk makes git and the Files panel call it binary.
+_BINARY = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(range(256)) * 64
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["untracked", "modified", "deleted"])
+async def test_binary_file_diff_is_a_marker_not_text(tmp_path: Path, change: str) -> None:
+    """A binary file's diff says it is binary instead of shipping its bytes as text."""
+    ws = tmp_path / "repo"
+    _committed_repo(ws, {} if change == "untracked" else {"image.png": _BINARY})
+    if change == "deleted":
+        (ws / "image.png").unlink()
+    else:
+        (ws / "image.png").write_bytes(_BINARY + b"\x00more")
+    base = f"/v1/sessions/conv_bin/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+
+    async with _git_runner_client(ws, "conv_bin") as client:
+        resp = await client.get(f"{base}/diff/image.png")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {
+        "object": "session.environment.filesystem.file_diff",
+        "path": "image.png",
+        "before": None,
+        "after": None,
+        "content_state": "binary",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["untracked", "deleted"])
+async def test_text_file_past_the_read_cap_diffs_as_too_large(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A text file past the Files panel's read cap is too large to diff, not truncated."""
+    monkeypatch.setattr("omnigent.runner.environment_filesystem._MAX_READ_BYTES", 1024)
+    big = "".join(f"line {index}\n" for index in range(400)).encode()
+    ws = tmp_path / "repo"
+    _committed_repo(ws, {} if change == "untracked" else {"big.txt": big})
+    if change == "deleted":
+        (ws / "big.txt").unlink()
+    else:
+        (ws / "big.txt").write_bytes(big)
+    base = f"/v1/sessions/conv_big/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+
+    async with _git_runner_client(ws, "conv_big") as client:
+        resp = await client.get(f"{base}/diff/big.txt")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["content_state"] == "too_large", body
+    assert body["before"] is None and body["after"] is None, body
+
+
+@pytest.mark.asyncio
+async def test_multibyte_baseline_past_the_read_cap_diffs_as_too_large(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deleted baseline is capped in UTF-8 bytes: 600 two-byte characters are 1200 bytes."""
+    monkeypatch.setattr("omnigent.runner.environment_filesystem._MAX_READ_BYTES", 1024)
+    ws = tmp_path / "repo"
+    _committed_repo(ws, {"accents.txt": ("é" * 600).encode()})
+    (ws / "accents.txt").unlink()
+    base = f"/v1/sessions/conv_mb/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+
+    async with _git_runner_client(ws, "conv_mb") as client:
+        resp = await client.get(f"{base}/diff/accents.txt")
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["content_state"] == "too_large", body
+    assert body["before"] is None and body["after"] is None, body
+
+
+@pytest.mark.asyncio
+async def test_text_file_within_the_read_cap_still_diffs_as_text(tmp_path: Path) -> None:
+    """A modified text file keeps its before and after text and gets no marker."""
+    ws = tmp_path / "repo"
+    _committed_repo(ws, {"notes.txt": b"one\ntwo\n"})
+    (ws / "notes.txt").write_text("one\nthree\n")
+    base = f"/v1/sessions/conv_txt/resources/environments/{DEFAULT_ENVIRONMENT_ID}"
+
+    async with _git_runner_client(ws, "conv_txt") as client:
+        body = (await client.get(f"{base}/diff/notes.txt")).json()
+
+    assert body["before"] == "one\ntwo\n", body
+    assert body["after"] == "one\nthree\n", body
+    assert "content_state" not in body, body
+
+
 @pytest.mark.asyncio
 async def test_diff_endpoint_returns_null_after_for_deleted_file(
     client_with_registry: httpx.AsyncClient,
