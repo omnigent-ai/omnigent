@@ -51,6 +51,7 @@ from omnigent.factory.identity_store import (
     ProjectIdentity,
     reviewer_settings,
 )
+from omnigent.factory.notification_outcomes import Decision
 from omnigent.factory.notifications import (
     FactoryNotifications,
     OwnedProjects,
@@ -9337,6 +9338,32 @@ async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
     assert [e.payload["text"] for e in events if e.kind == "execution"] == [
         f"Not delivered to {name}: no available session"
         for name in names[: notifications.AGENT_MENTION_LIMIT]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_routine_miss_leaves_room_for_three_notices(board: _Board) -> None:
+    """A telemetry-only miss must not displace the third eligible role on the ticket."""
+    project = board.project()
+    ticket = board.ticket(project)
+    names = ["Support", "Design", "QA", "Docs", "Build"]
+    roles = [board.role(project, name, running=False) for name in names]
+    text = " ".join(f"@{name}" for name in names)
+    [change] = _written(lambda: board.comment(project, ticket, text))
+    decision = Decision(
+        missed=[("routine" if role.name == "Design" else "no_taker", role.id) for role in roles],
+        role_names={role.id: role.name for role in roles},
+    )
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    assert await worker._settle_all(change.events, NOTIFICATION_SKIPPED, decision, project)
+    events = board.factory.tickets.list_events(project.id, ticket).items
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == [
+        f"Not delivered to {name}: no available session" for name in ("Support", "QA", "Docs")
     ]
 
 

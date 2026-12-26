@@ -1352,10 +1352,11 @@ class FactoryNotifications:
             # The Reviewer and optional roles can report misses out of mention order.
             explicit = {role: notices[role] for role in decision.mention_order if role in notices}
             notices = explicit | notices
+        eligible = (
+            (role, reason) for role, reason in notices.items() if reason in _NOTICE_REASONS
+        )
         # Each notice locks the ticket while other pushes wait for this one to finish.
-        for role_id, reason in islice(notices.items(), AGENT_MENTION_LIMIT):
-            if reason not in _NOTICE_REASONS:
-                continue
+        for role_id, reason in islice(eligible, AGENT_MENTION_LIMIT):
             name = " ".join(decision.role_names.get(role_id, "").split()) or role_id
             event_id = reminder_id(
                 event.workspace_id,
