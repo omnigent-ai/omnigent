@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from sqlalchemy import event
 
+from omnigent.db.query_context import current_query_name
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import Conversation
 from omnigent.host.frames import (
     HostHelloFrame,
@@ -39,6 +44,7 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.routes._sessions.orchestration import ensure_runner_connected
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import FakeRunnerWebSocket, FakeSandboxLauncher, HostStartInvocation
 
 
@@ -50,6 +56,7 @@ class _HostPeer:
     tunnels: TunnelRegistry
     status: str | None = "dead"
     refused: bool = False
+    launch_error: Exception | None = None
     started: list[str] = field(default_factory=list)
     status_entered: asyncio.Event = field(default_factory=asyncio.Event)
     status_release: asyncio.Event | None = None
@@ -80,6 +87,11 @@ class _HostPeer:
                     status = "alive" if frame.runner_id in self.started else self.status
                     future.set_result({"status": status})
             elif isinstance(frame, HostLaunchRunnerFrame):
+                if self.launch_error is not None:
+                    self.connection.pending_launches[frame.request_id].set_exception(
+                        self.launch_error
+                    )
+                    continue
                 if self.refused:
                     result: HostLaunchResult = {
                         "status": "failed",
@@ -279,13 +291,18 @@ async def test_runner_only_rejects_a_host_with_a_lingering_runner_registration(
 
 
 @pytest.mark.parametrize("api", ["direct", "background"])
-async def test_runner_only_launches_on_the_expected_live_host(db_uri: str, api: str) -> None:
+@pytest.mark.parametrize("runner_only", [False, True], ids=["host-checked", "runner-only"])
+async def test_runner_only_launches_on_the_expected_live_host(
+    db_uri: str, api: str, runner_only: bool
+) -> None:
     """The restricted path must still bind a reachable runner on the checked host."""
     async with wake_environment(db_uri) as env:
-        assert (
-            await _start(env, api, runner_only=True, expected_host_id=env.conv.host_id)
-            == "launched"
-        )
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            outcome = await _start(
+                env, api, runner_only=runner_only, expected_host_id=env.conv.host_id
+            )
+        assert outcome == "launched"
+        assert len(statements) == (29 if runner_only else 32)
         current = env.session()
         assert env.peer.started == [current.runner_id]
         assert current.host_id == env.conv.host_id
@@ -328,13 +345,16 @@ async def test_background_wake_reports_a_failed_resume(db_uri: str) -> None:
         assert session_wake.wake_start_failures.get(env.conv.id) is not None
 
 
-async def test_binding_is_checked_again_after_a_runner_status_round_trip(db_uri: str) -> None:
+@pytest.mark.parametrize("api", ["direct", "background"])
+async def test_binding_is_checked_again_after_a_runner_status_round_trip(
+    db_uri: str, api: str
+) -> None:
     """A host change while liveness is in flight must not rotate the runner binding."""
     async with wake_environment(db_uri) as env:
         env.store.set_runner_id(env.conv.id, "old-runner")
         env.conv = env.session()
         env.peer.status_release = asyncio.Event()
-        task = asyncio.create_task(_start(env, "direct", expected_host_id=env.conv.host_id))
+        task = asyncio.create_task(_start(env, api, expected_host_id=env.conv.host_id))
         try:
             await asyncio.wait_for(env.peer.status_entered.wait(), 5)
             env.store.set_host_id(env.conv.id, "b" * 32, workspace="/other")
@@ -347,3 +367,130 @@ async def test_binding_is_checked_again_after_a_runner_status_round_trip(db_uri:
         current = env.session()
         assert (current.host_id, current.runner_id) == ("b" * 32, "old-runner")
         assert env.peer.started == []
+
+
+@pytest.mark.parametrize("api", ["direct", "background"])
+@pytest.mark.parametrize("connected", [False, True], ids=["asleep", "connected"])
+async def test_runner_only_resolves_a_session_without_a_host(
+    db_uri: str, api: str, connected: bool
+) -> None:
+    """A reachable independent runner remains usable without admitting a host launch."""
+    async with wake_environment(db_uri) as env:
+        env.store.clear_host_binding(env.conv.id)
+        env.store.set_runner_id(env.conv.id, "independent-runner")
+        if connected:
+            env.peer.connect_runner("independent-runner")
+        env.conv = env.session()
+        expected = "already_running" if connected else "host_not_ready"
+        if api == "direct":
+            outcomes: list[str] = []
+            client, current = await ensure_runner_connected(
+                session_id=env.conv.id,
+                conv=env.conv,
+                app_state=env.state,
+                conversation_store=env.store,
+                runner_router=env.router,
+                runner_only=True,
+                on_outcome=outcomes.append,
+            )
+            assert outcomes == [expected]
+            assert (client is not None) is connected
+            assert current.host_id is None
+        else:
+            assert await _start(env, api, runner_only=True) == expected
+        current = env.session()
+        assert (current.host_id, current.runner_id) == (None, "independent-runner")
+        assert env.peer.started == []
+        assert env.provider.resumed == []
+        assert len(env.provider.host_starts) == 1
+
+
+async def test_same_host_binding_race_defers_without_failed_start_backoff(db_uri: str) -> None:
+    """Losing runner admission to another binding on the same host is a neutral deferral."""
+    async with wake_environment(db_uri) as env:
+        entered, release = threading.Event(), threading.Event()
+        engine = get_or_create_engine(db_uri)
+
+        def pause_binding_write(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            if (
+                statement == "BEGIN IMMEDIATE"
+                and current_query_name() == "omnigent.conversation_store.replace_runner_id"
+            ):
+                entered.set()
+                assert release.wait(10), "binding writer was not released"
+
+        event.listen(engine, "before_cursor_execute", pause_binding_write)
+        task = session_wake.start_session_wake(
+            env.conv,
+            env.state,
+            env.store,
+            env.router,
+            expected_host_id=env.host_id,
+            failure_message="Could not wake session %s",
+        )
+        assert task is not None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert await asyncio.to_thread(env.store.set_runner_id, env.conv.id, "winner-runner")
+            release.set()
+            assert await asyncio.wait_for(task, 10) == "deferred"
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            event.remove(engine, "before_cursor_execute", pause_binding_write)
+        current = env.session()
+        assert (current.host_id, current.runner_id) == (env.host_id, "winner-runner")
+        assert env.peer.started == []
+        assert env.provider.resumed == []
+        assert session_wake.wake_start_failures.get(env.conv.id) is None
+        assert session_wake.wake_due(env.conv.id)
+
+
+async def test_runner_launch_exception_completes_once_with_failure_backoff(db_uri: str) -> None:
+    """A peer transport exception must produce one failed result and the ordinary retry delay."""
+    async with wake_environment(db_uri) as env:
+        env.peer.launch_error = RuntimeError("runner launch connection failed")
+        completed: list[str] = []
+        began = session_wake.wake_clock()
+        task = session_wake.start_session_wake(
+            env.conv, env.state, env.store, env.router, failure_message="Could not wake session %s"
+        )
+        assert task is not None
+        task.add_done_callback(lambda done: completed.append(done.result()))
+        assert await asyncio.wait_for(task, 10) == "failed"
+        assert completed == ["failed"]
+        failed = session_wake.wake_start_failures.get(env.conv.id)
+        assert failed is not None
+        assert failed[0] == 1 and failed[1] > began
+        assert env.session().runner_id is not None
+        assert env.peer.started == []
+        assert env.provider.resumed == []
+
+
+@pytest.mark.parametrize(
+    ("case", "sql_count", "outcome"),
+    [
+        ("default-live", 32, "launched"),
+        ("default-stopped", 59, "launched"),
+        ("host-changed", 5, "host_changed"),
+        ("runner-only-stopped", 5, "host_not_ready"),
+    ],
+)
+async def test_wake_sql_statement_budget(
+    tmp_path: Path, case: str, sql_count: int, outcome: str
+) -> None:
+    """Unexpected SQL on an ordinary or rejected wake must fail the SQLite load budget."""
+    db_uri = f"sqlite:///{tmp_path / 'wake-budget.db'}"
+    async with wake_environment(db_uri) as env:
+        options: dict[str, Any] = {}
+        if case in {"default-stopped", "runner-only-stopped"}:
+            env.stop_host()
+        if case == "runner-only-stopped":
+            options["runner_only"] = True
+        elif case == "host-changed":
+            options["expected_host_id"] = env.host_id
+            env.store.set_host_id(env.conv.id, "b" * 32, workspace="/other")
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            result = await _start(env, "background", **options)
+        assert result == outcome
+        assert len(statements) == sql_count, statements

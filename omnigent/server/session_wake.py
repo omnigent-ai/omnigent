@@ -66,6 +66,9 @@ def start_session_wake(
     wake on the route a person's request came by, and is ``None`` for server-internal callers.
     *failure_message* is the log line for a failed start, with one ``%s`` for the session id.
     *runner_only* forbids host recovery. *expected_host_id* pins the checked host binding.
+    Without *runner_only*, that host may still be resumed or relaunched; its binding
+    is checked before starting and at runner bind. LAUNCHED also covers riding another
+    flight's runner.
     The task reports its outcome; ``None`` means deduplication or backoff prevented scheduling.
     """
     if not wake_due(conv.id):
@@ -129,6 +132,7 @@ def start_session_wake(
                 runner_only=runner_only,
                 expected_host_id=expected_host_id,
                 on_outcome=report,
+                **({"_checked_host_binding": current} if expected_host_id is not None else {}),
             )
             started = runner_client is not None
             if started and outcome == SessionWakeOutcome.FAILED:
@@ -138,8 +142,10 @@ def start_session_wake(
                 return SessionWakeOutcome.DEFERRED
             outcome = SessionWakeOutcome.FAILED
             _logger.info(failure_message, conv.id, exc_info=True)
-        if outcome == SessionWakeOutcome.HOST_CHANGED or (
-            runner_only and outcome == SessionWakeOutcome.HOST_NOT_READY
+        if (
+            outcome == SessionWakeOutcome.HOST_CHANGED
+            or (expected_host_id is not None and outcome == SessionWakeOutcome.DEFERRED)
+            or (runner_only and outcome == SessionWakeOutcome.HOST_NOT_READY)
         ):
             return outcome
         if started:

@@ -7589,6 +7589,7 @@ async def ensure_runner_connected(
     runner_only: bool = False,
     expected_host_id: str | None = None,
     on_outcome: Callable[[SessionWakeOutcome], None] | None = None,
+    _checked_host_binding: Conversation | None = None,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     """
     Bring a wakeable session's runner online for out-of-band resource access.
@@ -7638,12 +7639,17 @@ async def ensure_runner_connected(
     :param unattended: Whether no user is waiting, e.g. an automation run;
         its managed wakes back off after failures (see
         :func:`_maybe_relaunch_managed_sandbox`).
-    :param runner_only: Require a connected host and skip all host recovery.
-    :param expected_host_id: Refuse a stored binding to a different host.
+    :param runner_only: Launch only on a connected host and skip host recovery;
+        a reachable runner without a host is still returned.
+    :param expected_host_id: Check the host binding up front and at runner bind.
+        Without ``runner_only``, that host may still be resumed or relaunched.
     :param on_outcome: Optional observer for normal returns; exceptions still propagate.
+    :param _checked_host_binding: Just-checked row from a background start; direct
+        callers leave this unset to read the current binding.
     :returns: ``(runner_client, conv)`` — the client is ``None`` when no
         runner is reachable and none is wakeable; ``conv`` is re-read after
         any wake/relaunch so the caller sees the rebound row.
+        ``LAUNCHED`` also covers riding another flight's runner.
     :raises OmnigentError: 503 when a managed relaunch/wake failed, timed
         out, or is backing off (propagated from ``_maybe_relaunch_managed_sandbox``).
     """
@@ -7659,7 +7665,9 @@ async def ensure_runner_connected(
         return refreshed if refreshed is not None else conv
 
     if expected_host_id is not None:
-        current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        current = _checked_host_binding
+        if current is None or current is not conv or current.id != session_id:
+            current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if current is None or current.host_id != expected_host_id:
             report(SessionWakeOutcome.HOST_CHANGED)
             return None, current if current is not None else conv
@@ -7667,13 +7675,9 @@ async def ensure_runner_connected(
 
     attempted_launch = False
     outcome = SessionWakeOutcome.DEFERRED
-    if runner_only:
+    if runner_only and conv.host_id is not None:
         host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
-        if (
-            conv.host_id is None
-            or host_registry is None
-            or host_registry.get(conv.host_id) is None
-        ):
+        if host_registry is None or host_registry.get(conv.host_id) is None:
             report(SessionWakeOutcome.HOST_NOT_READY)
             return None, conv
     # Fast path: a live runner tunnel is already reachable.
@@ -7685,6 +7689,9 @@ async def ensure_runner_connected(
     if runner_client is not None:
         report(SessionWakeOutcome.ALREADY_RUNNING)
         return runner_client, conv
+    if runner_only and conv.host_id is None:
+        report(SessionWakeOutcome.HOST_NOT_READY)
+        return None, conv
 
     tunnel_registry = cast(TunnelRegistry | None, getattr(app_state, "tunnel_registry", None))
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
