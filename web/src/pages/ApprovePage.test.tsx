@@ -1,37 +1,30 @@
-// Tests for the standalone URL-mode ApprovePage
-// (`/approve/:sessionId/:elicitationId`). The page is driven entirely by a
-// single `authenticatedFetch` helper (mocked here) for both the initial GET
-// and the resolve POST, and by route params via react-router (a real
-// MemoryRouter + Route supplies them, since `@/lib/routing` falls back to
-// react-router-dom). Each test pins one of the page's state-machine branches:
-// loading, pending, resolved, submitted (approve/reject), and the error paths
-// (bad status, network throw, missing params).
+// Guards standalone prompt rendering, verdict races and refresh through the real session API.
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ApprovePage } from "./ApprovePage";
-import * as identity from "@/lib/identity";
 import { resetRateLimitWindowForTests, runRateLimitRecoveries } from "@/lib/throttleWindow";
-import * as sessionsApi from "@/lib/sessionsApi";
-import { ApiError } from "@/lib/apiError";
 
-vi.mock("@/lib/identity", () => ({
-  authenticatedFetch: vi.fn(),
-}));
-vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
-  ...(await importOriginal<typeof sessionsApi>()),
-  getSessionSlim: vi.fn(),
-}));
+const promptFetch = vi.fn<typeof fetch>();
+const sessionFetch = vi.fn<typeof fetch>();
 
-/** A Response-like stub: only `ok`, `status`, and `json()` are read. */
 function jsonResponse(body: unknown, { ok = true, status = 200 } = {}): Response {
-  return {
-    ok,
-    status,
-    json: async () => body,
-  } as unknown as Response;
+  return new Response(JSON.stringify(body), {
+    status: ok ? status : status === 200 ? 500 : status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function sessionResponse(labels: Record<string, string> = {}): Response {
+  return jsonResponse({
+    id: "sess_1",
+    status: "idle",
+    labels,
+    items: [],
+    pending_elicitations: [],
+  });
 }
 
 /** Render the page at a concrete `/approve/:sessionId/:elicitationId` route. */
@@ -50,20 +43,51 @@ function renderPage(sessionId = "sess_1", elicitationId = "eli_1") {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.unstubAllGlobals();
   resetRateLimitWindowForTests();
 });
 
 beforeEach(() => {
-  vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
-    labels: {},
-  } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+  sessionFetch.mockReset();
+  sessionFetch.mockImplementation(async () => sessionResponse());
+  promptFetch.mockReset();
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), "http://localhost");
+    return /^\/v1\/sessions\/[^/]+$/.test(url.pathname)
+      ? sessionFetch(input, init)
+      : promptFetch(input, init);
+  });
 });
 
 describe("ApprovePage states", () => {
   beforeEach(() => {
     // Default: a never-resolving fetch so the initial render is observable
     // before any test overrides the resolution.
-    vi.mocked(identity.authenticatedFetch).mockReturnValue(new Promise(() => {}));
+    promptFetch.mockReturnValue(new Promise(() => {}));
+  });
+
+  it("keeps a competing answer pending and reloads the request through the page", async () => {
+    let submitted = false;
+    promptFetch.mockImplementation(async (_input, init) => {
+      if (init?.method === "POST") {
+        submitted = true;
+        return jsonResponse({ queued: false, already_answered: true });
+      }
+      return jsonResponse({
+        status: "pending",
+        message: submitted ? "Still waiting for delivery" : "Approve this action?",
+      });
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    expect(await screen.findByText("Still waiting for delivery")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Approve" })).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Another answer to this prompt is being delivered. Reload if it's still pending.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Approved")).toBeNull();
   });
 
   it("shows a loading state while the elicitation fetch is in flight", () => {
@@ -75,7 +99,7 @@ describe("ApprovePage states", () => {
   it("renders approve/reject controls plus message and preview when pending", async () => {
     // WHY: the `pending` branch shows the prompt body, policy/phase chips,
     // formatted preview, and both action buttons.
-    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+    promptFetch.mockResolvedValue(
       jsonResponse({
         status: "pending",
         message: "Delete the production database?",
@@ -96,7 +120,7 @@ describe("ApprovePage states", () => {
   it("renders a native permission message with its tool name in bold", async () => {
     // WHY: the hook's "… wants to call **Bash**" must not show its asterisks here
     // any more than on the chat card.
-    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+    promptFetch.mockResolvedValue(
       jsonResponse({ status: "pending", message: "Claude wants to call **Bash**" }),
     );
     renderPage();
@@ -105,7 +129,7 @@ describe("ApprovePage states", () => {
   });
 
   it("shows a Bash command's text on a directory-grant approval page", async () => {
-    vi.mocked(identity.authenticatedFetch).mockResolvedValueOnce(
+    promptFetch.mockResolvedValueOnce(
       jsonResponse({
         status: "pending",
         message: "Claude wants to call **Bash**",
@@ -123,16 +147,14 @@ describe("ApprovePage states", () => {
 
   it("reads the session again once a rate limit lets it", async () => {
     // WHY: a rate-limited session read isn't its answer, so the page keeps checking.
-    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+    promptFetch.mockResolvedValue(
       jsonResponse({ status: "pending", message: "Run the migration?" }),
     );
-    vi.mocked(sessionsApi.getSessionSlim)
-      .mockRejectedValueOnce(new ApiError("Too many requests", 429, null))
-      .mockResolvedValueOnce({
-        labels: {},
-      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    sessionFetch
+      .mockResolvedValueOnce(jsonResponse(null, { ok: false, status: 429 }))
+      .mockResolvedValueOnce(sessionResponse());
     renderPage();
-    await waitFor(() => expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(sessionFetch).toHaveBeenCalledTimes(1));
     expect(screen.getByText("Loading elicitation…")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
 
@@ -140,20 +162,18 @@ describe("ApprovePage states", () => {
       await runRateLimitRecoveries();
     });
     expect(await screen.findByRole("button", { name: "Approve" })).toBeInTheDocument();
-    expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(2);
+    expect(sessionFetch).toHaveBeenCalledTimes(2);
   });
 
   it("offers a Retry, not read-only, when the session read fails", async () => {
     // WHY: a failed read says nothing about the session, so it mustn't read as read-only
     // or leave the request unanswerable until a reload.
-    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+    promptFetch.mockResolvedValue(
       jsonResponse({ status: "pending", message: "Run the migration?" }),
     );
-    vi.mocked(sessionsApi.getSessionSlim)
-      .mockRejectedValueOnce(new ApiError("Service unavailable", 503, null))
-      .mockResolvedValueOnce({
-        labels: {},
-      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    sessionFetch
+      .mockResolvedValueOnce(jsonResponse(null, { ok: false, status: 503 }))
+      .mockResolvedValueOnce(sessionResponse());
     renderPage();
     expect(
       await screen.findByText("Couldn't check whether this session can take an answer."),
@@ -163,21 +183,23 @@ describe("ApprovePage states", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("button", { name: "Approve" })).toBeInTheDocument();
-    expect(sessionsApi.getSessionSlim).toHaveBeenCalledTimes(2);
+    expect(sessionFetch).toHaveBeenCalledTimes(2);
   });
 
   it("keeps a structural read-only approval visible without actions", async () => {
-    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+    promptFetch.mockResolvedValue(
       jsonResponse({ status: "pending", message: "Run the migration?" }),
     );
-    vi.mocked(sessionsApi.getSessionSlim).mockResolvedValue({
-      labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSessionSlim>>);
+    sessionFetch.mockImplementation(async () =>
+      sessionResponse({
+        "omnigent.wrapper": "claude-code-native-ui-subagent",
+      }),
+    );
     renderPage();
 
     expect(await screen.findByText("This session is read-only.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Approve/ })).not.toBeInTheDocument();
-    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1);
+    expect(promptFetch).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -189,7 +211,7 @@ describe("ApprovePage states", () => {
     { button: "Reject", verdict: { action: "decline" } },
   ])("offers directory scope while preserving the $button choice", async ({ button, verdict }) => {
     const directories = ["/worktrees/branch", "/mount/real-branch"];
-    vi.mocked(identity.authenticatedFetch)
+    promptFetch
       .mockResolvedValueOnce(
         jsonResponse({
           status: "pending",
@@ -206,9 +228,7 @@ describe("ApprovePage states", () => {
       expect(screen.getByText(directory, { selector: "code" })).toBeInTheDocument();
     }
     fireEvent.click(control);
-    const posts = vi
-      .mocked(identity.authenticatedFetch)
-      .mock.calls.filter(([, init]) => init?.method === "POST");
+    const posts = promptFetch.mock.calls.filter(([, init]) => init?.method === "POST");
     expect(posts).toHaveLength(1);
     expect(posts[0]![0]).toBe("/v1/sessions/sess_1/elicitations/eli_1/resolve");
     expect(JSON.parse(posts[0]![1]!.body as string)).toEqual(verdict);
@@ -223,7 +243,7 @@ describe("ApprovePage states", () => {
       old_string: "TIMEOUT = 30\n",
       new_string: "TIMEOUT = 60\n",
     };
-    vi.mocked(identity.authenticatedFetch)
+    promptFetch
       .mockResolvedValueOnce(
         jsonResponse({
           status: "pending",
@@ -241,9 +261,7 @@ describe("ApprovePage states", () => {
     expect(container.textContent).toContain("+TIMEOUT = 60");
     expect(container.textContent).not.toContain('"old_string"');
     fireEvent.click(approve);
-    const posts = vi
-      .mocked(identity.authenticatedFetch)
-      .mock.calls.filter(([, init]) => init?.method === "POST");
+    const posts = promptFetch.mock.calls.filter(([, init]) => init?.method === "POST");
     expect(JSON.parse(posts[0]![1]!.body as string)).toEqual({ action: "accept" });
     expect(await screen.findByText("Approved")).toBeInTheDocument();
   });
@@ -251,7 +269,7 @@ describe("ApprovePage states", () => {
   it("shows the resolved state when the elicitation is no longer pending", async () => {
     // WHY: a `status: "resolved"` payload means the prompt was already
     // resolved/timed-out/cancelled — no buttons, just an informational alert.
-    vi.mocked(identity.authenticatedFetch).mockResolvedValue(jsonResponse({ status: "resolved" }));
+    promptFetch.mockResolvedValue(jsonResponse({ status: "resolved" }));
     renderPage();
     expect(await screen.findByText("Elicitation resolved")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Approve/ })).not.toBeInTheDocument();
@@ -259,9 +277,7 @@ describe("ApprovePage states", () => {
 
   it("surfaces a server error when the GET returns a non-ok status", async () => {
     // WHY: a non-ok response routes to the `error` branch with the HTTP status.
-    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
-      jsonResponse(null, { ok: false, status: 500 }),
-    );
+    promptFetch.mockResolvedValue(jsonResponse(null, { ok: false, status: 500 }));
     renderPage();
     expect(await screen.findByText("Server error: 500")).toBeInTheDocument();
   });
@@ -269,11 +285,11 @@ describe("ApprovePage states", () => {
   it("waits out a rate-limited load and loads again through the page's recovery", async () => {
     // WHY: a 429 isn't the request's answer. The page keeps showing it's loading,
     // and the page's rate-limit recovery loads it again once the limit lets it.
-    vi.mocked(identity.authenticatedFetch)
+    promptFetch
       .mockResolvedValueOnce(jsonResponse(null, { ok: false, status: 429 }))
       .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }));
     renderPage();
-    await waitFor(() => expect(identity.authenticatedFetch).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(promptFetch).toHaveBeenCalledTimes(1));
     expect(screen.getByText("Loading elicitation…")).toBeInTheDocument();
     expect(screen.queryByText(/Server error/)).not.toBeInTheDocument();
 
@@ -285,15 +301,16 @@ describe("ApprovePage states", () => {
     await act(async () => {
       await runRateLimitRecoveries();
     });
-    expect(identity.authenticatedFetch).toHaveBeenCalledTimes(2);
+    expect(promptFetch).toHaveBeenCalledTimes(2);
   });
 
   it("keeps the page open until the server accepts the verdict, which retries a rate limit", async () => {
     // WHY: a rate-limited verdict is retried from this page. Until the server accepts
     // it, closing the page would drop the retry, so the page mustn't say it's safe to.
     let accept!: (res: Response) => void;
-    vi.mocked(identity.authenticatedFetch)
+    promptFetch
       .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
+      .mockResolvedValueOnce(new Response(null, { status: 429, headers: { "Retry-After": "0" } }))
       .mockReturnValueOnce(
         new Promise<Response>((resolve) => {
           accept = resolve;
@@ -301,10 +318,13 @@ describe("ApprovePage states", () => {
       );
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
-    const post = vi
-      .mocked(identity.authenticatedFetch)
-      .mock.calls.find(([, init]) => init?.method === "POST");
-    expect(post?.[1]).toMatchObject({ retryRateLimited: true });
+    await waitFor(
+      () =>
+        expect(promptFetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(
+          2,
+        ),
+      { timeout: 3000 },
+    );
     expect(screen.getByText(/Keep this page open/)).toBeInTheDocument();
     expect(screen.queryByText("You can close this page.")).not.toBeInTheDocument();
 
@@ -315,9 +335,7 @@ describe("ApprovePage states", () => {
 
   it("tells a viewer without edit access that they can't answer", async () => {
     // WHY: the server shows a request only at edit access, so a viewer lands on its 403.
-    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
-      jsonResponse(null, { ok: false, status: 403 }),
-    );
+    promptFetch.mockResolvedValue(jsonResponse(null, { ok: false, status: 403 }));
     renderPage();
     expect(
       await screen.findByText("Only people with edit access can answer this request."),
@@ -327,7 +345,7 @@ describe("ApprovePage states", () => {
 
   it("surfaces a load error when the GET rejects", async () => {
     // WHY: a thrown fetch (network failure) routes to the `error` branch.
-    vi.mocked(identity.authenticatedFetch).mockRejectedValue(new Error("offline"));
+    promptFetch.mockRejectedValue(new Error("offline"));
     renderPage();
     expect(await screen.findByText(/Failed to load:/)).toBeInTheDocument();
   });
@@ -337,7 +355,7 @@ describe("ApprovePage submission", () => {
   beforeEach(() => {
     // First call (GET) returns a pending prompt; later calls (POST) are set
     // per-test below.
-    vi.mocked(identity.authenticatedFetch).mockResolvedValue(
+    promptFetch.mockResolvedValue(
       jsonResponse({ status: "pending", message: "Run the migration?" }),
     );
   });
@@ -349,9 +367,7 @@ describe("ApprovePage submission", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
 
     await waitFor(() => expect(screen.getByText("Approved")).toBeInTheDocument());
-    const resolveCall = vi
-      .mocked(identity.authenticatedFetch)
-      .mock.calls.find(([url]) => String(url).includes("/resolve"));
+    const resolveCall = promptFetch.mock.calls.find(([url]) => String(url).includes("/resolve"));
     expect(resolveCall).toBeDefined();
     expect(String(resolveCall![0])).toContain("/v1/sessions/sess_a/elicitations/eli_a/resolve");
     expect(JSON.parse(String(resolveCall![1]!.body))).toEqual({ action: "accept" });
@@ -364,15 +380,13 @@ describe("ApprovePage submission", () => {
     fireEvent.click(await screen.findByRole("button", { name: /Reject/ }));
 
     await waitFor(() => expect(screen.getByText("Rejected")).toBeInTheDocument());
-    const resolveCall = vi
-      .mocked(identity.authenticatedFetch)
-      .mock.calls.find(([url]) => String(url).includes("/resolve"));
+    const resolveCall = promptFetch.mock.calls.find(([url]) => String(url).includes("/resolve"));
     expect(JSON.parse(String(resolveCall![1]!.body))).toEqual({ action: "decline" });
   });
 
   it("shows a resolve error when the POST returns a non-ok status", async () => {
     // WHY: a failed resolve POST routes to the `error` branch with the status.
-    vi.mocked(identity.authenticatedFetch)
+    promptFetch
       .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
       .mockResolvedValueOnce(jsonResponse(null, { ok: false, status: 409 }));
     renderPage();
@@ -382,7 +396,7 @@ describe("ApprovePage submission", () => {
 
   it("shows a network error when the resolve POST throws", async () => {
     // WHY: a thrown resolve POST routes to the `error` branch (network error).
-    vi.mocked(identity.authenticatedFetch)
+    promptFetch
       .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
       .mockRejectedValueOnce(new Error("boom"));
     renderPage();
@@ -405,7 +419,7 @@ it.each(["success", "http error", "network error"])(
     let finishSubmit!: (response: Response) => void;
     let failSubmit!: (error: Error) => void;
     let reads = 0;
-    const fetch = vi.mocked(identity.authenticatedFetch);
+    const fetch = promptFetch;
     fetch.mockImplementation(async (_url, init) => {
       if (init?.method === "POST") {
         return new Promise<Response>((resolve, reject) => {
@@ -479,7 +493,7 @@ it.each(
     let delivery = { state: "ready", attempt: "first", action: "accept" };
     const submissions: { resolve: (value: Response) => void; reject: (error: Error) => void }[] =
       [];
-    const fetch = vi.mocked(identity.authenticatedFetch);
+    const fetch = promptFetch;
     fetch.mockImplementation(async (_url, init) => {
       if (init?.method === "POST") {
         return new Promise<Response>((resolve, reject) => {
@@ -541,7 +555,7 @@ it.each([false, true])(
       native_delivery: { state: "unconfirmed", attempt: "recovered", action: "decline" },
     };
     const expired = { status: "resolved", resolution: "unanswered" };
-    const fetch = vi.mocked(identity.authenticatedFetch);
+    const fetch = promptFetch;
     fetch.mockResolvedValue(jsonResponse(cold ? expired : waiting));
     const poll = () =>
       act(async () => {

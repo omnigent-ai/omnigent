@@ -81,9 +81,9 @@ import {
   rememberUnsentSend,
 } from "@/lib/unsentSends";
 import { QueryClientProvider, QueryObserver } from "@tanstack/react-query";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
-import { toast } from "sonner";
+import { Toaster, toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
@@ -5091,6 +5091,57 @@ describe("chatStore — submitApproval", () => {
       .getState()
       .submitApproval("elic_ask", "accept", { "Pick a region": "eu-west" });
     expect(getAskUserQuestionDraft("elic_ask", regionSignature)).toBeUndefined();
+  });
+
+  it("keeps a competing answer pending and refreshes its snapshot without clearing the draft", async () => {
+    const sid = "conv_answer_race";
+    const eid = "elic_answer_race";
+    seedSession(sid, []);
+    seedPendingElicitations(sid, [
+      {
+        type: "response.elicitation_request",
+        elicitation_id: eid,
+        params: {
+          mode: "form",
+          message: "Choose a region",
+          requestedSchema: {},
+          phase: "tool_call",
+        },
+      },
+    ]);
+    await useChatStore.getState().switchTo(sid);
+    saveRegionDraft(eid);
+    const snapshots: string[] = [];
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/elicitations/${eid}/resolve`)) {
+        return mockResponse({ queued: false, already_answered: true });
+      }
+      if (url.includes(`/v1/sessions/${sid}?`) && init?.method !== "POST") snapshots.push(url);
+      return defaultFetchHandler(input, init);
+    });
+    toast.dismiss();
+    const view = render(createElement(Toaster));
+    onTestFinished(() => {
+      view.unmount();
+      toast.dismiss();
+    });
+    await useChatStore.getState().submitApproval(eid, "accept");
+    expect(
+      useChatStore
+        .getState()
+        .blocks.find((b) => b.type === "elicitation" && b.elicitationId === eid),
+    ).toMatchObject({ status: "pending", response: null });
+    expect(getLocalElicitationResolutions().answeredElicitationIds.has(eid)).toBe(false);
+    expect(getAskUserQuestionDraft(eid, regionSignature)?.customInputs).toEqual({
+      "Pick a region": "eu-west",
+    });
+    expect(snapshots.some((url) => url.includes("include_items=false"))).toBe(true);
+    expect(
+      await screen.findByText(
+        "Another answer to this prompt is being delivered. Reload if it's still pending.",
+      ),
+    ).toBeInTheDocument();
   });
 
   it("posts the verdict to the elicitation resolve URL and optimistically marks responded", async () => {

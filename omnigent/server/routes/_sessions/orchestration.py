@@ -19190,8 +19190,8 @@ async def _get_session_snapshot(
             conv,
             include_generation=(
                 factory is not None
-                and factory.may_be_enabled()
                 and (conv.project_id is not None or conv.parent_conversation_id is not None)
+                and factory.may_be_enabled()
             ),
         )
         families = None

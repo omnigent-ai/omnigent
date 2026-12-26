@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -34,7 +35,7 @@ from omnigent.factory.ticket_store import (
     TicketEvent,
     TicketStoreError,
 )
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.planes.api import (
     SessionPromptAnswer,
     SessionPromptAnswerReply,
@@ -65,6 +66,7 @@ _PERSISTENCE_FIELDS = frozenset(
         "updatedPermissions",
     }
 )
+_logger = logging.getLogger(__name__)
 
 
 def _refusal(message: str) -> OmnigentError:
@@ -453,6 +455,7 @@ async def answer_session_prompt(
 @dataclass
 class _DeliveryState:
     started: bool = False
+    accepted: bool = False
 
 
 async def receive_prompt_answer(
@@ -460,6 +463,7 @@ async def receive_prompt_answer(
     body: SessionPromptAnswerRequest,
     *,
     resolve: Callable[..., Awaitable[str | None]],
+    post_accept: Callable[[Conversation, dict[str, Any]], Awaitable[None]],
 ) -> SessionPromptAnswerReply:
     limit = time.time() + 10.0
     deadline = min(body.deadline_epoch if body.deadline_epoch is not None else limit, limit)
@@ -467,7 +471,7 @@ async def receive_prompt_answer(
     try:
         async with asyncio.timeout(max(0, deadline - time.time())):
             return await _receive_prompt_answer(
-                app, body, resolve=resolve, deadline=deadline, state=state
+                app, body, resolve=resolve, post_accept=post_accept, deadline=deadline, state=state
             )
     except CitationRefusal as exc:
         if state.started:
@@ -477,9 +481,15 @@ async def receive_prompt_answer(
         return SessionPromptAnswerReply(outcome="delivery_unknown") if state.started else exc.reply
     except TimeoutError:
         return SessionPromptAnswerReply(
-            outcome="delivery_unknown" if state.started else "not_delivered"
+            outcome="accepted"
+            if state.accepted
+            else "delivery_unknown"
+            if state.started
+            else "not_delivered"
         )
     except Exception:
+        if state.accepted:
+            return SessionPromptAnswerReply(outcome="accepted")
         if state.started:
             return SessionPromptAnswerReply(outcome="delivery_unknown")
         raise
@@ -490,6 +500,7 @@ async def _receive_prompt_answer(
     body: SessionPromptAnswerRequest,
     *,
     resolve: Callable[..., Awaitable[str | None]],
+    post_accept: Callable[[Conversation, dict[str, Any]], Awaitable[None]],
     deadline: float,
     state: _DeliveryState,
 ) -> SessionPromptAnswerReply:
@@ -500,6 +511,7 @@ async def _receive_prompt_answer(
     sessions = factory.conversation_store
     if sessions is None:
         return SessionPromptAnswerReply(outcome="unsupported")
+    append_items = sessions.append
     answer = body.answer
 
     def authorize():
@@ -672,29 +684,7 @@ async def _receive_prompt_answer(
             resolved_by=caller.user_id,
         )
         outcome = outcome or "delivery_unknown"
-        if outcome == "accepted":
-            await to_thread_joined(
-                sessions.append,
-                target.id,
-                [
-                    NewConversationItem(
-                        type="resource_event",
-                        response_id=answer_id,
-                        data=ResourceEventData(
-                            event_type="response.elicitation_resolved",
-                            resource_type="elicitation",
-                            resource_id=answer.elicitation_id,
-                            resource={
-                                "action": answer.action,
-                                "actor": {
-                                    "user_id": caller.user_id,
-                                    "session_id": caller.source_session_id,
-                                },
-                            },
-                        ),
-                    )
-                ],
-            )
+        state.accepted = outcome == "accepted"
     except BaseException as exc:
         outcome = "delivery_unknown" if state.started else "not_delivered"
         if isinstance(exc, TicketStoreError):
@@ -703,7 +693,67 @@ async def _receive_prompt_answer(
     finally:
         if outcome not in ("accepted", "delivery_unknown"):
             state.started = False
-        if written:
+        if state.accepted:
+
+            async def complete() -> None:
+                work: list[tuple[str, Callable[[], Awaitable[Any]]]] = [
+                    ("policy writes", lambda: post_accept(target, resolve_data)),
+                    (
+                        "session attribution",
+                        lambda: to_thread_joined(
+                            append_items,
+                            target.id,
+                            [
+                                NewConversationItem(
+                                    type="resource_event",
+                                    response_id=answer_id,
+                                    data=ResourceEventData(
+                                        event_type="response.elicitation_resolved",
+                                        resource_type="elicitation",
+                                        resource_id=answer.elicitation_id,
+                                        resource={
+                                            "action": answer.action,
+                                            "actor": {
+                                                "user_id": caller.user_id,
+                                                "session_id": caller.source_session_id,
+                                            },
+                                        },
+                                    ),
+                                )
+                            ],
+                        ),
+                    ),
+                ]
+                if written:
+                    work.append(
+                        (
+                            "audit receipt",
+                            lambda: to_thread_joined(
+                                factory.tickets.finish_prompt_answer,
+                                caller.project.id,
+                                destinations,
+                                written[0][1].id,
+                                "accepted",
+                            ),
+                        )
+                    )
+                for step, operation in work:
+                    try:
+                        await operation()
+                    except Exception as exc:
+                        # Policy values and SQL parameters must not enter this warning.
+                        _logger.warning(
+                            "Prompt answer bookkeeping failed: %s "
+                            "(session_id=%s elicitation_id=%s)",
+                            step,
+                            target.id,
+                            answer.elicitation_id,
+                            exc_info=(RuntimeError, RuntimeError(type(exc).__name__), None),
+                        )
+
+            # A confirmed verdict survives cancellation of its request or deadline.
+            await await_joined(complete())
+        elif written:
             await to_thread_joined(
                 factory.tickets.finish_prompt_answer,
                 caller.project.id,

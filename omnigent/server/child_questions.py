@@ -911,7 +911,7 @@ async def answer_child_question(
             conversation=child,
             runner_forwarded=runner_forwarded,
         )
-        if resolution == "stale":
+        if resolution in ("stale", "in_flight"):
             return {"error": "stale"}
         return {"status": "answered"}
     except BaseException as error:

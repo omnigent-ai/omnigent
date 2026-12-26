@@ -431,19 +431,22 @@ class InProcessTurnDelivery:
         from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
         from omnigent.server.session_live_state import settle_pending_count_writes
 
-        async def resolve(
-            session_id: str, data: dict[str, Any], router: Any, store: Any, **kwargs: Any
-        ) -> str | None:
-            outcome = await _resolve_elicitation(session_id, data, router, store, **kwargs)
-            if outcome == "accepted":
+        async def post_accept(target: Conversation, data: dict[str, Any]) -> None:
+            try:
                 await settle_pending_count_writes()
-                # Relay ASKs live beside the local runner tunnel; MCP retries own their stash.
+            finally:
+                # Only a taken verdict applies/drops the stash; an uncertain send leaves it for UI.
                 await _apply_pending_policy_ask_writes(
-                    session_id, kwargs["conversation"], store, self._app.state.agent_store, data
+                    target.id,
+                    target,
+                    self._app.state.factory.conversation_store,
+                    self._app.state.agent_store,
+                    data,
                 )
-            return outcome
 
-        return await receive_prompt_answer(self._app, request, resolve=resolve)
+        return await receive_prompt_answer(
+            self._app, request, resolve=_resolve_elicitation, post_accept=post_accept
+        )
 
     async def interrupt(self, request: SessionInterruptRequest) -> SessionInterruptReply:
         from omnigent.server.feature_flags import factory_may_be_enabled

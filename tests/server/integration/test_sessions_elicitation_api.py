@@ -1,21 +1,4 @@
-"""
-Integration tests for the elicitation REST API endpoints.
-
-Covers the ``GET`` and ``POST`` elicitation endpoints exercised as a
-standalone REST flow (no REPL, no SSE client). The companion file
-``test_sessions_elicitation_resolve_url.py`` covers the round-trip
-resolve path (park a real Future, resolve via URL, assert the hook
-returns the correct decision). This file fills the remaining gaps:
-
-- GET returns the correct pending-request shape (fields, types).
-- POST resolve for an already-resolved elicitation is idempotent (202).
-- GET after resolution returns ``status: "resolved"``.
-- GET/POST against a valid session with a nonexistent elicitation id.
-
-Uses the shared ``client`` fixture (real stores + mock LLM) and the
-``_park_permission_hook`` helper from the resolve-URL module to create
-real parked elicitations without duplicating the hook machinery.
-"""
+"""Guard real elicitation routes, parent answer claims and pending prompt lifecycle."""
 
 from __future__ import annotations
 
@@ -989,3 +972,16 @@ async def test_post_resolve_invalid_action_returns_422(
         json={"action": "yolo"},
     )
     assert resp.status_code == 422, resp.text
+
+
+async def test_router_claim_does_not_acknowledge_parent_answer(db_uri: str) -> None:
+    async with question_family(db_uri, "claude-native") as family:
+        event = question_event("claude-native", "Color?", ["Blue"])
+        await family.offer(event, "claude-native")
+        generation = pending_elicitations.snapshot_for(family.child_id, include_generation=True)[
+            0
+        ]["generation"]
+        with pending_elicitations.claim_answer(family.child_id, "question", generation) as claimed:
+            assert claimed
+            assert await family.answer() == {"error": "stale"}
+        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is not None

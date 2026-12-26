@@ -998,7 +998,7 @@ async def test_mirror_resolves_only_real_child(client_for, db_uri):  # noqa: F81
     assert event.payload["target_session_id"] == child_id
 
 
-@pytest.mark.parametrize("case", ["before", "same-second", "reused", "missing-time"])
+@pytest.mark.parametrize("case", ["before", "same-second", "reused", "republished"])
 async def test_citation_is_bound_to_one_opening(client_for, db_uri, case):  # noqa: F811
     """A genuine owner comment cannot preauthorize future prompts or authorize two openings."""
     board = await _board(client_for, db_uri)
@@ -1026,8 +1026,18 @@ async def test_citation_is_bound_to_one_opening(client_for, db_uri, case):  # no
                     - (case == "before")
                 )
             )
-    elif case == "missing-time":
-        pending_elicitations._published_at.pop((board.target, args["elicitation_id"]))
+    elif case == "republished":
+        session_stream.publish(
+            board.target,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": args["elicitation_id"],
+                "params": {**PERMISSION, "message": "A changed action"},
+            },
+        )
+        replacement = pending_elicitations.snapshot_for(board.target, include_generation=True)[0]
+        assert replacement["generation"] != args["generation"]
+        args["generation"] = replacement["generation"]
     else:
         error, first = await _answer(board, args, "accept", citation=citation)
         assert not error and first["outcome"] == "accepted", first
@@ -1038,7 +1048,7 @@ async def test_citation_is_bound_to_one_opening(client_for, db_uri, case):  # no
         "before": "citation_before_prompt",
         "same-second": "citation_before_prompt",
         "reused": "citation_reused",
-        "missing-time": "citation_publish_time_missing",
+        "republished": "citation_before_prompt",
     }
     assert error and result == {"outcome": "refused", "reason_code": reasons[case]}, result
     assert not future.done()
@@ -1128,8 +1138,8 @@ async def test_receiver_deadline_prevents_a_late_authorization(client_for, db_ur
         sa.event.remove(engine, "before_cursor_execute", slow_read)
 
 
-async def test_failure_after_acceptance_is_unknown(client_for, db_uri):  # noqa: F811
-    """A failed receipt update cannot disguise a delivered approval as an authorization refusal."""
+async def test_receipt_failure_does_not_change_acceptance(client_for, db_uri, caplog):  # noqa: F811
+    """A failed receipt update cannot disguise a confirmed approval as failed delivery."""
     board = await _board(client_for, db_uri)
     args, future = _park(board, "mcp")
 
@@ -1143,7 +1153,7 @@ async def test_failure_after_acceptance_is_unknown(client_for, db_uri):  # noqa:
         error, result = await _answer(board, args, "accept", content={"value": "chosen"})
     finally:
         sa.event.remove(engine, "before_cursor_execute", fail_receipt)
-    assert error and result["outcome"] == "delivery_unknown", result
+    assert not error and result["outcome"] == "accepted", result
     assert (await future).content == {"value": "chosen"}
     audits = [
         e
@@ -1151,6 +1161,7 @@ async def test_failure_after_acceptance_is_unknown(client_for, db_uri):  # noqa:
         if e.payload.get("type") == "prompt_answer"
     ]
     assert len(audits) == 1 and audits[0].payload["outcome"] == "delivery_unknown"
+    assert board.target in caplog.text and args["elicitation_id"] in caplog.text
 
 
 async def test_duplicate_ui_answers_keep_main_status(client_for, db_uri):  # noqa: F811
@@ -1468,8 +1479,21 @@ async def test_session_generations_stay_behind_factory(client_for, db_uri, featu
         assert "generation" not in prompt
 
 
-@pytest.mark.parametrize("action", ["accept", "decline"])
-async def test_router_relay_policy_checkpoint(client_for, db_uri, action):  # noqa: F811
+@pytest.mark.parametrize(
+    "action,fault",
+    [
+        ("accept", None),
+        ("decline", None),
+        ("cancel", None),
+        ("accept", "attribution"),
+        ("accept", "stash"),
+        ("accept", "slow-stash"),
+        ("accept", "cancel-stash"),
+        ("accept", "lost-receipt"),
+        ("accept", "connect-error"),
+    ],
+)
+async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault, caplog):  # noqa: F811
     """The target replica commits approved relay checkpoints and discards declined writes."""
     from omnigent.policies.builtins.cost import _ASK_APPROVED_KEY
     from omnigent.server.routes._sessions.common import _pending_policy_ask_writes
@@ -1498,7 +1522,36 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action):  # no
             "generation"
         ],
     }
+    other = _park(board, target=board.target) if fault in ("attribution", "stash") else None
     citation = await _citation(board) if action == "accept" else None
+    root_id = store.get_conversation(board.target).root_conversation_id
+    engine = get_or_create_engine(db_uri)
+    if fault in ("attribution", "stash"):
+        if fault == "attribution":
+            trigger = f"""CREATE TRIGGER deny_bookkeeping BEFORE INSERT ON conversation_items
+                WHEN NEW.conversation_id = X'{board.target}' AND NEW.type = 8
+                BEGIN SELECT RAISE(ABORT, 'resource insert denied'); END"""
+        else:
+            trigger = f"""CREATE TRIGGER deny_bookkeeping
+                BEFORE UPDATE OF session_state ON omnigent_conversation_metadata
+                WHEN OLD.id = X'{root_id}'
+                BEGIN SELECT RAISE(ABORT, 'checkpoint write denied'); END"""
+        with engine.begin() as conn:
+            conn.exec_driver_sql(trigger)
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_checkpoint(_conn, _cursor, sql, *_args):
+        if sql.startswith("UPDATE omnigent_conversation_metadata SET session_state"):
+            entered.set()
+            assert release.wait(5), "checkpoint write was not released"
+
+    if fault in ("slow-stash", "cancel-stash"):
+        sa.event.listen(engine, "before_cursor_execute", slow_checkpoint)
+
+    def runner_events(session_id, event):
+        if fault != "lost-receipt" or event.get("type") != "response.elicitation_resolved":
+            session_stream.publish(session_id, event)
+
     private = create_session_plane_app(target_client._transport.app, auth=SharedTokenAuth(TOKEN))
     plane = HttpTurnDelivery(
         token=TOKEN, host_routed=True, transport=httpx.ASGITransport(app=private)
@@ -1508,24 +1561,134 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action):  # no
         pending_approvals.wait_for_user_verdict(
             elicitation_id=eid,
             conversation_id=board.target,
-            publish_event=session_stream.publish,
+            publish_event=runner_events,
         )
     )
     await poll_until_async(lambda: pending_approvals.has_pending(board.target))
     try:
-        async with _tunnel(target_client, board.worker):
-            error, result = await _answer(board, args, action, citation=citation)
-            assert not error and result["outcome"] == "accepted", result
+        async with _tunnel(
+            target_client, board.worker, lose_receipt=fault == "lost-receipt", network_fault=fault
+        ):
+            if fault in ("slow-stash", "cancel-stash"):
+                body = _plane_body(board, args, citation=citation).model_copy(
+                    update={"deadline_epoch": time.time() + (1.0 if fault == "slow-stash" else 10)}
+                )
+                if fault == "cancel-stash":
+                    from omnigent.planes.inprocess import InProcessTurnDelivery
+
+                    receiver = InProcessTurnDelivery(target_client._transport.app, None)
+                    task = asyncio.create_task(receiver.answer_prompt(body))
+                else:
+                    task = asyncio.create_task(plane.answer_prompt(body))
+                assert await asyncio.to_thread(entered.wait, 5)
+                if fault == "cancel-stash":
+                    task.cancel()
+                    release.set()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+                    assert task.cancelled()
+                else:
+                    await poll_until_async(lambda: time.time() > body.deadline_epoch + 0.05)
+                    release.set()
+                    result = (await task).model_dump()
+                    error = result["outcome"] != "accepted"
+            else:
+                error, result = await _answer(board, args, action, citation=citation)
+            if fault in ("lost-receipt", "connect-error"):
+                outcome = "delivery_unknown" if fault == "lost-receipt" else "not_delivered"
+                assert error and result["outcome"] == outcome, result
+                assert eid in _pending_policy_ask_writes
+                ui_action = "accept" if fault == "lost-receipt" else "cancel"
+                ui = await target_client.post(
+                    f"/v1/sessions/{board.target}/elicitations/{eid}/resolve",
+                    headers=HEADERS,
+                    json={"action": ui_action},
+                )
+                assert ui.status_code == 202, ui.text
+                action = ui_action
+            elif fault != "cancel-stash":
+                assert not error and result["outcome"] == "accepted", result
             assert (await wait).approved is (action == "accept")
+            assert pending_elicitations.lookup(eid, conversation_id=board.target) is None
+            if fault in ("attribution", "stash"):
+                assert board.target in caplog.text and eid in caplog.text
+                retry_error, retry = await _answer(board, args, action, citation=citation)
+                assert retry_error and retry["outcome"] == "stale", retry
+                audits = [
+                    e
+                    for e in board.app.state.factory.tickets.list_events(
+                        board.project, board.ticket
+                    ).items
+                    if e.payload.get("type") == "prompt_answer"
+                ]
+                assert len(audits) == 1 and audits[0].payload["outcome"] == "accepted"
+                reuse_error, reuse = await _answer(board, other[0], "accept", citation=citation)
+                assert reuse_error and reuse["reason_code"] == "citation_reused", reuse
+                assert not other[1].done()
         assert eid not in _pending_policy_ask_writes
-        root_id = store.get_conversation(board.target).root_conversation_id
+        if fault in ("slow-stash", "cancel-stash"):
+            audits = [
+                e
+                for e in board.app.state.factory.tickets.list_events(
+                    board.project, board.ticket
+                ).items
+                if e.payload.get("type") == "prompt_answer"
+            ]
+            assert len(audits) == 1 and audits[0].payload["outcome"] == "accepted"
+            records = [
+                item.data
+                for item in store.list_items(board.target).data
+                if item.type == "resource_event" and item.data.resource_id == eid
+            ]
+            assert len(records) == 1 and records[0].resource == {
+                "action": "accept",
+                "actor": {
+                    "user_id": HEADERS["X-Forwarded-Email"],
+                    "session_id": board.lead[ORCHESTRATION_SOURCE_HEADER],
+                },
+            }
         state = store.get_conversation(root_id).session_state or {}
-        assert state.get(_ASK_APPROVED_KEY) == (0.05 if action == "accept" else None)
-        assert (await _evaluate_tool(target_client, board.target))["verdict"] == (
-            "allow" if action == "accept" else "pending"
+        assert state.get(_ASK_APPROVED_KEY) == (
+            0.05 if action == "accept" and fault != "stash" else None
         )
+        if fault != "stash":
+            assert (await _evaluate_tool(target_client, board.target))["verdict"] == (
+                "allow" if action == "accept" else "pending"
+            )
     finally:
+        release.set()
+        if fault in ("attribution", "stash"):
+            with engine.begin() as conn:
+                conn.exec_driver_sql("DROP TRIGGER deny_bookkeeping")
+        if fault in ("slow-stash", "cancel-stash"):
+            sa.event.remove(engine, "before_cursor_execute", slow_checkpoint)
         wait.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await wait
         await plane.aclose()
+
+
+async def test_lineage_free_snapshot_does_not_read_factory_availability(client_for, db_uri):  # noqa: F811
+    """Unfiled root snapshots retain main's shape without reading the Factory flag source."""
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    client = client_for("")
+    headers = _agent_in(db_uri, None)
+    board = Board(client, "", headers, headers, "")
+    _park(board, "mcp")
+    reads = []
+
+    class RecordingFlags(FeatureFlags):
+        def may_be_enabled(self, feature):
+            if feature == Feature.FACTORY:
+                reads.append(feature)
+            return super().may_be_enabled(feature)
+
+    client._transport.app.state.feature_flags = RecordingFlags()
+    response = await client.get(f"/v1/sessions/{board.target}", headers=HEADERS)
+    assert response.status_code == 200, response.text
+    assert reads == []
+    assert response.json()["pending_elicitations"] == pending_elicitations.snapshot_for(
+        board.target
+    )
+    assert "generation" not in response.json()["pending_elicitations"][0]
