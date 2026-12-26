@@ -40,6 +40,7 @@ _DEFAULT_MODES = {
     "claude-native": "default",
     "codex-native": "approve-for-me",
     "pi-native": "ask",
+    "antigravity-native": "request-review",
 }
 
 
