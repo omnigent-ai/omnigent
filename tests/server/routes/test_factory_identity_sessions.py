@@ -5510,12 +5510,12 @@ async def test_role_launch_permission_mode(
         pytest.param(None, None, None, "default", "default", id="factory-default"),
         pytest.param(None, "plan", None, "plan", "plan", id="project-mode"),
         pytest.param(None, "plan", "acceptEdits", "acceptEdits", "acceptEdits", id="lead-mode"),
-        # The spec's own mode reaches agy through its spawn env, so no label is needed.
-        pytest.param("acceptEdits", None, None, None, "acceptEdits", id="spec-mode"),
+        pytest.param("acceptEdits", None, None, "acceptEdits", "acceptEdits", id="spec-mode"),
+        pytest.param("acceptEdits", None, "plan", "plan", "plan", id="lead-narrows-spec"),
         pytest.param("bypassPermissions", None, None, None, None, id="spec-skips"),
     ],
 )
-async def test_an_acp_lead_starts_in_an_acp_mode_that_asks(
+async def test_an_acp_lead_starts_and_forks_in_an_acp_mode_that_asks(
     client_for: Any,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -5568,6 +5568,12 @@ async def test_an_acp_lead_starts_in_an_acp_mode_that_asks(
     assert view.json()["effective_harness"] == "antigravity-acp"
     assert view.json()["available_permission_modes"] == ["default", "acceptEdits", "plan"]
     assert view.json()["effective_permission_mode"] == effective
+    # The store drops the source's ACP mode, so a fork runs the role's, not the spec's.
+    forked = await client.post(f"/v1/sessions/{session.id}/fork", json={}, headers=HEADERS)
+    assert forked.status_code == 201, forked.text
+    fork = SqlAlchemyConversationStore(db_uri).get_conversation(forked.json()["id"])
+    assert fork is not None
+    assert fork.labels.get(ACP_PERMISSION_MODE_LABEL_KEY) == label
 
 
 async def _project_without_agents(

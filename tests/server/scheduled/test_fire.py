@@ -1604,6 +1604,43 @@ async def test_fresh_factory_run_permission_mode(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("mode", "preserve", "expected"),
+    [
+        pytest.param("plan", False, "plan", id="task-mode-over-spec"),
+        pytest.param(None, False, "acceptEdits", id="spec-mode"),
+        pytest.param(None, True, "plan", id="source-copy-keeps-source"),
+    ],
+)
+async def test_role_derived_acp_runs_carry_their_acp_mode(
+    mode: str | None, preserve: bool, expected: str
+) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
+    from omnigent.server.scheduled.harness_settings import role_source_launch_options
+    from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+    source = _FakeConversation(
+        id="conv_source",
+        agent_id="ag_1",
+        labels={ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1", ACP_PERMISSION_MODE_LABEL_KEY: "plan"},
+    )
+    agent = _FakeAgent("ag_1", bundle_location="ag_1/hash")
+    # agy reads an ACP mode only from the run's label; the spec's would apply otherwise.
+    cache = FakeAgentCache(harness="antigravity-acp", permission_mode="acceptEdits")
+    options = await role_source_launch_options(
+        source, agent, mode, cache, preserve_source_permissions=preserve
+    )
+    assert options == (
+        None,
+        {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1", ACP_PERMISSION_MODE_LABEL_KEY: expected},
+    )
+    for refused in ("bypassPermissions", "approve-for-me"):
+        with pytest.raises(OmnigentError):
+            await role_source_launch_options(source, agent, refused, cache)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("saved_mode", "error_code", "expected"),
     [
         (

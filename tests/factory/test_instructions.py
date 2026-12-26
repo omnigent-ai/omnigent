@@ -925,6 +925,61 @@ async def test_role_init_preserves_live_mode_until_configuration_narrows_it(
         unregister()
 
 
+@pytest.mark.parametrize("harness_override", ["antigravity-acp", None])
+@pytest.mark.parametrize(
+    ("stored", "configured", "expected"),
+    [
+        pytest.param("acceptEdits", "plan", "plan", id="narrows"),
+        pytest.param("acceptEdits", "default", "default", id="narrows-to-default"),
+        pytest.param("plan", "acceptEdits", "plan", id="keeps-a-narrower-stored-mode"),
+        pytest.param("default", None, "default", id="nothing-configured"),
+    ],
+)
+async def test_acp_role_init_narrows_its_mode_and_keeps_a_wider_one(
+    db_uri: str,
+    runtime: FactoryRuntime,
+    monkeypatch: pytest.MonkeyPatch,
+    harness_override: str | None,
+    stored: str,
+    configured: str | None,
+    expected: str,
+) -> None:
+    from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
+
+    project_id = _project(db_uri)
+    role = SqlAlchemyProjectIdentityStore(db_uri).create_identity(
+        project_id,
+        actor_user_id=None,
+        name="Reviewer",
+        session_overrides={"permission_mode": configured} if configured else {},
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    monkeypatch.setattr(runtime, "_sessions", store)
+    session = store.create_conversation(
+        project_id=project_id,
+        harness_override=harness_override,
+        labels={PROJECT_IDENTITY_LABEL_KEY: role.id, ACP_PERMISSION_MODE_LABEL_KEY: stored},
+    )
+    unregister = session_instructions.register_session_instructions_provider(
+        FactoryInstructionsProvider(runtime)
+    )
+    try:
+        current = store.get_conversation(session.id)
+        assert current is not None
+        current = dataclasses.replace(current, agent_id="agent_instr")
+        payload = build_runner_session_init_payload(current, server_version="1.0")
+        sent = await session_instructions.session_init_payload_with_window(payload, current)
+    finally:
+        unregister()
+    snapshot = sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]
+    # The runner starts agy in the snapshot's mode; the label keeps it for later inits.
+    assert snapshot["acp_permission_mode"] == expected
+    assert snapshot["labels"][ACP_PERMISSION_MODE_LABEL_KEY] == expected
+    assert store.get_labels(session.id, (ACP_PERMISSION_MODE_LABEL_KEY,)) == {
+        ACP_PERMISSION_MODE_LABEL_KEY: expected
+    }
+
+
 HOME_SPACE_HEADING = "## Home space"
 
 

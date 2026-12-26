@@ -16448,16 +16448,12 @@ async def _create_session_from_existing_agent(
                 else _worker_factory_active(request, launch_project, _parent_for_routing)
             ),
         )
-    # A role nothing configured, spec included, starts in Factory's asking ACP mode.
-    if (
-        acp_permission_mode is None
-        and project_identity_id is not None
-        and continuation is None
-        and _spec_leaves_permission_mode_open(approval_spec)
-    ):
-        from omnigent.factory.role_launch import ACP_ROLE_DEFAULT_MODES
+    # A role's session records its ACP mode, so init, forks and runs keep it: its spec's,
+    # or Factory's asking default when the spec names none.
+    if acp_permission_mode is None and project_identity_id is not None and continuation is None:
+        from omnigent.factory.role_launch import role_acp_spec_mode
 
-        acp_permission_mode = ACP_ROLE_DEFAULT_MODES.get(selected_harness or "")
+        acp_permission_mode = role_acp_spec_mode(selected_harness, approval_spec)
     if acp_permission_mode is not None and selected_harness in ACP_PERMISSION_MODES:
         initial_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_permission_mode
     if role_session is not None and role_session.started_by is not None:

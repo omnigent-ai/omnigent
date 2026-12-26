@@ -47,6 +47,7 @@ from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subpr
 from omnigent.inner.agent_env import strip_desktop_session_env
 from omnigent.native.owner_claim import owner_is_gone, read_owner_claim, write_owner_claim
 from omnigent.native.permission_modes import (
+    ACP_PERMISSION_MODES,
     CLAUDE_PREAPPROVED_MODES,
     GENIE_PERMISSION_MODE_ENV,
     claude_sdk_permission_mode,
@@ -536,17 +537,20 @@ def _permission_identity(harness: str, env: Mapping[str, str]) -> tuple[str | No
 
     Genie reads its permission mode, and whether the session is an automation's (which
     decides whether Approve for me without a reviewer asks or refuses), once at spawn.
+    An ACP harness with session modes reads its mode once at spawn too.
 
     :param harness: Canonical harness name, e.g. ``"genie"``.
     :param env: The spawn env, read over this process's own, e.g. a turn's env.
     :returns: ``(mode, unattended)``, e.g. ``("approve-for-me", True)``.
     """
-    if harness != "genie":
-        return None
 
     def read(key: str) -> str | None:
         return env.get(key, os.environ.get(key))
 
+    if harness in ACP_PERMISSION_MODES:
+        return read("HARNESS_ACP_PERMISSION_MODE"), False
+    if harness != "genie":
+        return None
     return read(GENIE_PERMISSION_MODE_ENV), read(EXECUTION_SOURCE_ENV_VAR) == "automation"
 
 
@@ -983,8 +987,8 @@ class HarnessProcessManager:
                 and (identity := _permission_identity(harness, env)) is not None
                 and entry.permission_identity != identity
             ):
-                # Genie reads these once at spawn, so a turn with another mode, or one an
-                # automation now runs, respawns.
+                # Genie and ACP read these once at spawn, so a turn with another mode, or
+                # one an automation now runs, respawns.
                 _logger.info(
                     "permission mode changed for conversation %s; respawning",
                     conversation_id,

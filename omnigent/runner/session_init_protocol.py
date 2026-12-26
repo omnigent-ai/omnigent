@@ -182,8 +182,19 @@ def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) ->
     snapshot = envelope.get("snapshot")
     if not isinstance(snapshot, dict):
         return payload
+    from omnigent.native.permission_modes import (
+        ACP_PERMISSION_MODE_LABEL_KEY,
+        acp_permission_init_mode,
+    )
+
     labels = dict(snapshot.get("labels", {}))
     labels.update(launch.permission_labels or {})
+    acp_mode: dict[str, str | None] = {}
+    if ACP_PERMISSION_MODE_LABEL_KEY in (launch.permission_labels or {}):
+        # The runner reads the ACP mode from this field, not the labels.
+        acp_mode["acp_permission_mode"] = acp_permission_init_mode(
+            labels, snapshot.get("harness_override")
+        )
     if launch.state is LaunchWindowState.DISABLED or launch.auto_compact_window is None:
         labels.pop(AUTO_COMPACT_WINDOW_LABEL_KEY, None)
     else:
@@ -197,6 +208,7 @@ def with_launch_window(payload: dict[str, object], launch: SessionInitLaunch) ->
             "snapshot": {
                 **snapshot,
                 "labels": labels,
+                **acp_mode,
                 **(
                     {"terminal_launch_args": launch.permission_launch_args}
                     if launch.permission_launch_args is not None

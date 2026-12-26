@@ -7009,6 +7009,17 @@ def register_core_routes(
                 # An unreadable pane (``unknown``) keeps the validated stored args.
                 if harness == "claude-native" and mode not in (None, "unknown"):
                     override_launch_args = role_permission_args(harness, mode)
+            from omnigent.factory.role_launch import role_acp_mode
+            from omnigent.native.permission_modes import ACP_PERMISSION_MODE_LABEL_KEY
+
+            # The store drops the source's ACP mode, so the role's is restored here.
+            acp_mode = role_acp_mode(
+                harness,
+                None if switching_agent else source.labels.get(ACP_PERMISSION_MODE_LABEL_KEY),
+                role_target_spec,
+            )
+            if acp_mode is not None:
+                extra_labels[ACP_PERMISSION_MODE_LABEL_KEY] = acp_mode
             launch_args_set = True
             extra_labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
             if continue_source and continuation_identity_id is not None:

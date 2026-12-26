@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.permission_modes import (
+    ACP_PERMISSION_MODE_LABEL_KEY,
     ACP_PERMISSION_MODES,
     APPROVAL_SKIPPING_PERMISSION_MODES,
     AUTOMATIC_REVIEW_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    SPEC_PERMISSION_MODE_KEYS,
     automatic_review_launch_args,
     created_session_launch_args,
     manual_review_launch_args,
@@ -23,6 +25,9 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
+
+if TYPE_CHECKING:
+    from omnigent.spec import AgentSpec
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +51,62 @@ _DEFAULT_MODES = {
 ACP_ROLE_DEFAULT_MODES = dict.fromkeys(ACP_PERMISSION_MODES, "default")
 
 
+# A role's ACP modes from most to least careful; init applies only a narrower saved mode.
+_ACP_ROLE_MODE_ORDER = ("plan", "default", "acceptEdits")
+
+
 def role_acp_permission_modes(harness: str | None) -> list[str]:
     """The ACP modes a role on *harness* may run in: those that keep approval."""
     modes = ACP_PERMISSION_MODES.get(harness or "", ())
     return [mode for mode in modes if mode not in APPROVAL_SKIPPING_PERMISSION_MODES]
+
+
+def role_acp_spec_mode(harness: str | None, spec: AgentSpec | None) -> str | None:
+    """The ACP mode a role's session on *harness* takes from *spec*.
+
+    :returns: The spec's mode when the role may run in it, Factory's default when the
+        spec names no mode, else ``None`` (the spec's own setting governs the run).
+    """
+    if harness not in ACP_ROLE_DEFAULT_MODES or spec is None:
+        return None
+    config = spec.executor.config
+    mode = config.get("permission_mode")
+    if mode in role_acp_permission_modes(harness):
+        return mode
+    if not any(key in config for key in SPEC_PERMISSION_MODE_KEYS):
+        return ACP_ROLE_DEFAULT_MODES[harness]
+    return None
+
+
+def role_acp_mode(harness: str | None, mode: object, spec: AgentSpec | None) -> str | None:
+    """*mode* when a role on *harness* may run in it, else the mode *spec* gives."""
+    if isinstance(mode, str) and mode in role_acp_permission_modes(harness):
+        return mode
+    return role_acp_spec_mode(harness, spec)
+
+
+def role_acp_launch_labels(
+    conversation: Conversation, configured_mode: str | None
+) -> dict[str, str]:
+    """The ACP label a role's session takes at init: its configured mode, when narrower.
+
+    A wider configured mode leaves the session's stored mode, as native roles do.
+    """
+    labels = conversation.labels
+    stored = labels.get(ACP_PERMISSION_MODE_LABEL_KEY)
+    harness = conversation.harness_override
+    offered = role_acp_permission_modes(harness) if harness else _ACP_ROLE_MODE_ORDER
+    if (
+        PROJECT_IDENTITY_LABEL_KEY not in labels
+        or conversation.parent_conversation_id is not None
+        or stored not in _ACP_ROLE_MODE_ORDER
+        or configured_mode not in _ACP_ROLE_MODE_ORDER
+        or configured_mode not in offered
+    ):
+        return {}
+    if _ACP_ROLE_MODE_ORDER.index(configured_mode) >= _ACP_ROLE_MODE_ORDER.index(stored):
+        return {}
+    return {ACP_PERMISSION_MODE_LABEL_KEY: configured_mode}
 
 
 class MissingRolePermissionDefault(OmnigentError):
@@ -228,7 +285,7 @@ def role_permission_launch_labels(
         return {}
     harness = role_permission_harness(conversation)
     if harness not in ROLE_PERMISSION_MODE_LABELS:
-        return {}
+        return role_acp_launch_labels(conversation, configured_mode)
     stored_args = role_relaunch_args(harness, labels, conversation.terminal_launch_args)
     # Foreign or rejected settings do not apply to an existing safe session.
     applicable = configured_mode is None or configured_mode in PERMISSION_LAUNCH_ARGS[harness]
