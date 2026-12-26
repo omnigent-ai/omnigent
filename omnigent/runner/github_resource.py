@@ -1430,6 +1430,50 @@ def _contained_in_base_branch(
     return None if unknown else False
 
 
+def _side_by_side(calls: Sequence[Callable[[], Any]]) -> list[Any]:
+    """Run independent ``gh`` reads at once, each in a copy of the caller's context.
+
+    The copy carries the account, deadline, call count and target host into each
+    thread, and the tally names each call after this thread's callers. A deadline
+    that cut a call short there is reported back here, so ``_gh_timed_out`` reads as
+    if the calls had run one after another. Results come back in the order of
+    ``calls``. Every call is waited for; if any raised, the first error (in the order
+    of ``calls``) is raised once all have finished. With at most one call it runs
+    inline, in this context.
+
+    As in :func:`_run_probes`: each sibling gets the full remaining deadline rather
+    than a share of it, and a ``_gh_call_count`` count is bumped from several threads
+    without a lock (a diagnostic, so a rare lost increment is accepted).
+    """
+    if len(calls) <= 1:
+        return [call() for call in calls]
+    contexts = [contextvars.copy_context() for _ in calls]
+    for ctx in contexts:
+        gh_call_tally.carry_callers(ctx)
+    try:
+        with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+            futures = [
+                pool.submit(ctx.run, call) for ctx, call in zip(contexts, calls, strict=True)
+            ]
+        # Leaving the ``with`` waited for every future, so none is left unretrieved.
+        errors = [future.exception() for future in futures]
+        if first := next((error for error in errors if error is not None), None):
+            raise first
+        return [future.result() for future in futures]
+    finally:
+        if any(ctx.get(_gh_timed_out, False) for ctx in contexts):
+            _gh_timed_out.set(True)
+
+
+def _commit_pulls_lookup(
+    root: str, repo: str, sha: str, token: str | None
+) -> tuple[tuple[int | None, str, str], ReadRateLimit | None]:
+    """``gh api repos/{repo}/commits/{sha}/pulls``, with the rate limit its own answer hit."""
+    with watch_rate_limit() as watch:
+        result = _gh(["api", f"repos/{repo}/commits/{sha}/pulls"], cwd=root, token=token)
+    return result, watch.limit
+
+
 def _resolve_pr_via_commit(root: str, *, token: str | None = None) -> tuple[int, str] | None:
     """Resolve ``(PR number, base owner/repo)`` by pushed-commit identity, or ``None``.
 
@@ -1478,8 +1522,14 @@ def _resolve_pr_via_commit(root: str, *, token: str | None = None) -> tuple[int,
         contained = on_base_branch[key]
         return None if contained is None else not contained
 
-    for sha in shas:
-        rc, out, _ = _gh(["api", f"repos/{repo}/commits/{sha}/pulls"], cwd=root, token=token)
+    # The lookups don't depend on each other, so they run at once (one round trip
+    # instead of one per SHA); their answers are still read in SHA order, so the
+    # PR chosen and the rate limit an enclosing watch hears are as before.
+    answers = _side_by_side(
+        [functools.partial(_commit_pulls_lookup, root, repo, sha, token) for sha in shas]
+    )
+    for sha, ((rc, out, _), limit) in zip(shas, answers, strict=True):
+        _note_read_limit(limit)
         if rc != 0:
             continue
         try:
@@ -1909,7 +1959,14 @@ def _merge_fields(data: dict[str, Any]) -> dict[str, Any]:
     return fields
 
 
-def _pr_view_json(root: str, fields: str, *, token: str | None = None) -> dict[str, Any] | None:
+def _pr_view_json(
+    root: str,
+    fields: str,
+    *,
+    token: str | None = None,
+    branch_lookup: bool = True,
+    commit_lookup: bool = True,
+) -> dict[str, Any] | None:
     """Return the branch's PR as a ``gh``-JSON object for ``fields``, or ``None``.
 
     Two-step, so a decoupled remote branch name never hides the PR:
@@ -1927,11 +1984,13 @@ def _pr_view_json(root: str, fields: str, *, token: str | None = None) -> dict[s
        explicit ``-R``. This subsumes the old ``branch.<name>.merge`` head guess.
 
     :param token: Optional GH_TOKEN to run the calls as the selected account.
+    :param branch_lookup: False skips step 1, for a caller that already ran it.
+    :param commit_lookup: False skips step 2, for a caller that runs it itself.
     """
-    data = _gh_pr_view([], fields, cwd=root, token=token)
-    if data is not None:
-        return data
-
+    if branch_lookup:
+        data = _gh_pr_view([], fields, cwd=root, token=token)
+        if data is not None or not commit_lookup:
+            return data
     resolved = _resolve_pr_via_commit(root, token=token)
     if resolved is None:
         return None
@@ -1981,6 +2040,9 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
     status`` account enumeration) when there's no PR. A resolved PR already tells
     us the repo and that we're authenticated, so those extra network calls are
     skipped whenever a PR exists.
+    When ``gh pr view`` misses, the commit-identity fallback and the ``gh repo
+    view`` probe run side by side, so the no-PR answer waits on two round trips
+    rather than four; the probe's answer is read only when no PR turns up.
     """
     payload: dict[str, Any] = {"object": "session.github.info"}
 
@@ -2014,7 +2076,21 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
     # Resolve the PR first. A hit tells us the repo (from the PR URL) and that
     # we're authenticated, so we skip the separate `gh repo view` and the account
     # enumeration entirely — the common case makes the fewest network calls.
-    data = _pr_view_json(root, _PR_VIEW_FIELDS, token=token)
+    # When ``gh pr view`` misses, the commit-identity fallback and the ``gh repo
+    # view`` probe the no-PR path needs are independent, so they run at once: the
+    # no-PR answer costs two round trips, not four. The probe's answer is used only
+    # when no PR turns up, exactly as if it had run afterwards.
+    repo_view: tuple[tuple[int | None, str, str], ReadRateLimit | None] | None = None
+    data = _pr_view_json(root, _PR_VIEW_FIELDS, token=token, commit_lookup=False)
+    if data is None:
+        data, repo_view = _side_by_side(
+            [
+                functools.partial(
+                    _pr_view_json, root, _PR_VIEW_FIELDS, token=token, branch_lookup=False
+                ),
+                functools.partial(_repo_view_probe, root, token),
+            ]
+        )
     if data is not None:
         author = data.get("author")
         body = data.get("body")
@@ -2047,10 +2123,9 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
         return payload
 
     # No PR. Probe repo reachability to tell "no PR yet" from "can't reach repo".
-    with watch_rate_limit() as watch:
-        rc, out, _ = _gh(["repo", "view", "--json", "nameWithOwner,url"], cwd=root, token=token)
-    if rc != 0 and watch.limit is not None:
-        payload["rate_limited"] = watch.limit.payload()
+    (rc, out, _), limit = repo_view or _repo_view_probe(root, token)
+    if rc != 0 and limit is not None:
+        payload["rate_limited"] = limit.payload()
     if rc == 0:
         try:
             view = json.loads(out)
@@ -2077,6 +2152,15 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
     pref_login = _config.github_account_preference(workspace_key) if workspace_key else None
     payload["accounts"], payload["selected_account"] = _reported_accounts(accounts, pref_login)
     return payload
+
+
+def _repo_view_probe(
+    root: str, token: str | None
+) -> tuple[tuple[int | None, str, str], ReadRateLimit | None]:
+    """``gh repo view`` for the no-PR info, with the rate limit its own answer hit."""
+    with watch_rate_limit() as watch:
+        result = _gh(["repo", "view", "--json", "nameWithOwner,url"], cwd=root, token=token)
+    return result, watch.limit
 
 
 def _has_remote(root: str) -> bool:
