@@ -41,9 +41,11 @@ from __future__ import annotations
 
 import contextvars
 import copy
+import secrets
 import threading
 import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any, Literal
 
 from cachetools import LRUCache
@@ -60,6 +62,10 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 # SSE chokepoint). Empty inner dicts are popped eagerly so
 # :func:`count_for` doesn't see stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScopedCache()
+_answer_generations: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
+_answer_claims: WorkspaceScopedCache[tuple[str, str], bool] = WorkspaceScopedCache()
+_answer_attempts: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
+_published_at: WorkspaceScopedCache[tuple[str, str], int] = WorkspaceScopedCache()
 # Each pending session's root conversation, recorded by the ancestor mirror so a
 # snapshot can skip other trees' sessions unread. Dropped with the session's
 # ``_pending`` entry.
@@ -202,6 +208,12 @@ def record_publish(
             current = _pending.get(conversation_id, {}).get(elicitation_id)
             if condition is not None and not condition(current):
                 return False
+            if current is None or current.get("params") != event.get("params"):
+                # Changed parameters describe a new opening: an old generation cannot
+                # answer it. Citation reservations also survive this in the ticket store.
+                _answer_generations.pop((conversation_id, elicitation_id), None)
+                _answer_attempts.pop((conversation_id, elicitation_id), None)
+                _published_at[(conversation_id, elicitation_id)] = int(time.time())
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
@@ -260,6 +272,9 @@ def _resolve_locked(conversation_id: str, elicitation_id: str) -> tuple[int, int
     """Remove one request while the registry lock is held."""
     ids = _pending.get(conversation_id)
     removed = ids is not None and ids.pop(elicitation_id, None) is not None
+    _answer_generations.pop((conversation_id, elicitation_id), None)
+    _answer_attempts.pop((conversation_id, elicitation_id), None)
+    _published_at.pop((conversation_id, elicitation_id), None)
     count = len(ids) if ids is not None else 0
     if ids is not None and not ids:
         _pending.pop(conversation_id, None)
@@ -451,7 +466,9 @@ def roots_for(conversation_ids: list[str]) -> dict[str, str]:
         return {conv_id: _roots[conv_id] for conv_id in conversation_ids if conv_id in _roots}
 
 
-def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
+def snapshot_for(
+    conversation_id: str, *, include_generation: bool = False
+) -> list[dict[str, Any]]:
     """
     Return outstanding elicitation event payloads for one session.
 
@@ -478,7 +495,70 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         ids = _pending.get(conversation_id)
         if ids is None:
             return []
-        return [copy.deepcopy(event) for event in ids.values()]
+        result = []
+        for elicitation_id, event in ids.items():
+            copied = copy.deepcopy(event)
+            if include_generation:
+                # These are opening identifiers, not capabilities: answering still
+                # requires the live router binding, grants, and generation check.
+                params = event.get("params") or {}
+                target = params.get("target_session_id") or conversation_id
+                if elicitation_id in _pending.get(target, {}):
+                    key = (target, elicitation_id)
+                    if key not in _answer_generations:
+                        _answer_generations[key] = secrets.token_hex(16)
+                    copied["generation"] = _answer_generations[key]
+            result.append(copied)
+        return result
+
+
+@contextmanager
+def claim_answer(session_id: str, elicitation_id: str, generation: str | None = None):
+    """Serialize UI and Factory answers; strict callers can only claim a known opening."""
+    # A lost router receipt fences router retries only. A human can still answer;
+    # the live claim serializes delivery and the runner retains its first verdict.
+    key = (session_id, elicitation_id)
+    with _lock:
+        claimed = key not in _answer_claims and (
+            generation is None
+            or (
+                _answer_generations.get(key) == generation
+                and _answer_attempts.get(key) != generation
+                and elicitation_id in _pending.get(session_id, {})
+            )
+        )
+        if claimed:
+            _answer_claims[key] = True
+    try:
+        yield claimed
+    finally:
+        if claimed:
+            with _lock:
+                _answer_claims.pop(key, None)
+
+
+def begin_answer_attempt(session_id: str, elicitation_id: str, generation: str) -> bool:
+    """Fence an ambiguous send until this opening leaves the pending index."""
+    key = (session_id, elicitation_id)
+    with _lock:
+        if _answer_generations.get(key) != generation or _answer_attempts.get(key) == generation:
+            return False
+        _answer_attempts[key] = generation
+        return True
+
+
+def generation_is_current(session_id: str, elicitation_id: str, generation: str) -> bool:
+    """Recheck an opening without creating a generation or a verdict."""
+    with _lock:
+        return _answer_generations.get(
+            (session_id, elicitation_id)
+        ) == generation and elicitation_id in _pending.get(session_id, {})
+
+
+def published_at_for(session_id: str, elicitation_id: str) -> int | None:
+    """Return only this process's publish time, never caller-supplied evidence."""
+    with _lock:
+        return _published_at.get((session_id, elicitation_id))
 
 
 def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
@@ -590,4 +670,11 @@ def reset_for_tests() -> None:
         _roots.clear()
         _native_resolutions.clear()
         _revisions.clear()
+        _answer_generations.clear()
+        _answer_claims.clear()
+        _answer_attempts.clear()
+        _published_at.clear()
     _observer = None
+    from omnigent.runner import pending_approvals
+
+    pending_approvals.reset_for_tests()

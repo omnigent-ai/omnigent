@@ -6,7 +6,14 @@ from typing import TYPE_CHECKING
 
 from omnigent.errors import OmnigentError
 from omnigent.factory.access import FactoryCaller
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    ROUTER_SETTING,
+    ProjectIdentity,
+    effective_router,
+    retired_identities,
+)
+from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import (
     COORDINATION_LABEL_KEYS,
     LIVE_IDENTITY_LABEL_KEYS,
@@ -35,6 +42,7 @@ def require_router_source(
     lead_only: bool = False,
     project: Project | None = None,
     conversation: Conversation | None = None,
+    identities: dict[str, ProjectIdentity | None] | None = None,
 ) -> tuple[Conversation, Project]:
     """The session *request* verifiably comes from, and its project, when that session is
     the project's live router and not a side chat of it. Raises *refusal* otherwise, or
@@ -78,6 +86,29 @@ def require_router_source(
         project = factory.project(caller.project.id)
         if project is None or not factory.project_active(project):
             raise refusal
+    return require_router_binding(
+        factory,
+        source,
+        project,
+        action=action,
+        refusal=refusal,
+        lead_only=lead_only,
+        identities=identities,
+    )
+
+
+def require_router_binding(
+    factory: FactoryRuntime,
+    source: Conversation,
+    project: Project,
+    *,
+    action: str,
+    refusal: OmnigentError,
+    lead_only: bool = False,
+    identities: dict[str, ProjectIdentity | None] | None = None,
+) -> tuple[Conversation, Project]:
+    """Recheck live role authority after the source's transport identity was verified."""
+    source_id = source.id
     if lead_only:
         lead = factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
         router = (
@@ -88,6 +119,32 @@ def require_router_source(
                 conversation=source if source_id == lead.active_session_id else None,
             )
             if lead is not None
+            else None
+        )
+    elif identities is not None:
+
+        def identity(identity_id: str) -> ProjectIdentity | None:
+            if identity_id not in identities:
+                identities[identity_id] = factory.identities.get_identity(project.id, identity_id)
+            return identities[identity_id]
+
+        lead = identity(LEAD_IDENTITY_UUID)
+        candidates = [LEAD_IDENTITY_UUID] if lead is not None else []
+        settings = factory_settings(project.config)
+        selected = settings.get(ROUTER_SETTING)
+        if (
+            lead is not None
+            and isinstance(selected, str)
+            and selected not in retired_identities(settings)
+            and selected != LEAD_IDENTITY_UUID
+            and identity(selected) is not None
+        ):
+            candidates.append(selected)
+        selected_id = effective_router(settings, candidates)
+        selected_identity = identities.get(selected_id) if selected_id else None
+        router = (
+            factory.read_live_identity_session(project, selected_identity, conversation=source)
+            if selected_identity is not None
             else None
         )
     else:

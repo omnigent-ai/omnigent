@@ -262,6 +262,20 @@ class McpPolicyAdapter:
                     "isError": True,
                 },
             )
+        if context.service is None and params["name"] == "session_prompt_answer":
+            from omnigent.factory.tools import FactoryTools
+
+            tool_error = await FactoryTools(request.app.state.factory).preflight_prompt_answer(
+                context.conversation, params.get("arguments", {}), context.policy_actor, request
+            )
+            if tool_error is not None:
+                return _mcp_ok_response(
+                    rpc_id,
+                    {
+                        "content": [{"type": "text", "text": tool_error}],
+                        "isError": True,
+                    },
+                )
         name = f"{context.config.name}__{params['name']}"
         actor = context.policy_actor
         turn_id = request.headers.get("X-Omnigent-Turn-Id")
