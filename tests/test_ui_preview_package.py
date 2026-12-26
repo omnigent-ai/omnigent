@@ -137,6 +137,26 @@ def test_package_archive_holds_exactly_the_files_the_wheel_installs(tmp_path: Pa
     assert "omnigent-0.28.0.dev0.dist-info/METADATA" in actual
 
 
+def test_package_archive_keeps_each_wheel_member_mode(tmp_path: Path) -> None:
+    wheel = tmp_path / _OMNIGENT_WHEEL_NAME
+    modes = {
+        "omnigent/harnesses/claude_native/shells/bash": 0o755,
+        "omnigent/__init__.py": 0o644,
+    }
+    with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as source:
+        for name, mode in modes.items():
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (0o100000 | mode) << 16
+            source.writestr(info, b"#!/bin/sh\n")
+    archive = tmp_path / bundle.PACKAGE_ARCHIVE_NAME
+    bundle.pack_wheel(wheel, archive)
+
+    unpacked = bundle.unpack_package_archive(archive, tmp_path / "omnigent-package")
+
+    actual = {name: (unpacked / name).stat().st_mode & 0o777 for name in modes}
+    assert actual == modes
+
+
 def _damage(archive: Path, kind: str) -> None:
     if kind == "missing":
         archive.unlink(missing_ok=True)
@@ -278,4 +298,5 @@ def test_preview_build_packs_the_wheel_and_checks_every_upload_before_locking() 
     assert "preview_bundle.py prepare dist /tmp/app-deploy" in run
     assert "preview_bundle.py check-uploads /tmp/app-deploy" in run
     assert run.index("prepare dist") < run.index("check-uploads") < run.index("uv lock")
+    assert run.rindex("check-uploads") > run.index("uv lock")
     assert steps.index(prepare) < steps.index(upload)

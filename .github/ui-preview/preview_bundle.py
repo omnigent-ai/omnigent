@@ -57,7 +57,8 @@ def pack_wheel(wheel: Path, archive: Path) -> None:
             data = source.read(info)
             member = tarfile.TarInfo(info.filename)
             member.size = len(data)
-            member.mode = 0o644
+            # Keep the wheel's mode bits so executable scripts stay executable.
+            member.mode = (info.external_attr >> 16) & 0o777 or 0o644
             target.addfile(member, io.BytesIO(data))
 
 

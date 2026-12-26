@@ -132,6 +132,8 @@ jobs:
           # plain requirements.txt: the pip path uses the platform's Python 3.11,
           # but omnigent requires >=3.12 -- uv provisions 3.12.
           ( cd /tmp/app-deploy && uv lock --python 3.12 --index-url https://pypi.org/simple )
+          # uv.lock is uploaded too, so check again once it exists.
+          python .github/ui-preview/preview_bundle.py check-uploads /tmp/app-deploy
           echo "app-deploy contents:"; ls -1 /tmp/app-deploy
 
       - name: Upload app files
