@@ -816,12 +816,8 @@ export class TerminalSession implements DraftTerminal {
     // keeps the path synchronous and matches xterm.js's preferred input.
     this.ws.binaryType = "arraybuffer";
 
-    // Input typed while the socket is not open is refused: each connection
-    // attempt shows the notice at most once, and every attempt shares one toast
-    // id, so a repeat while it is still on screen replaces it. Input sent just
-    // before a transport drop is flagged once. Neither is queued or resent:
-    // replaying keystrokes into a shell that has moved on is worse than
-    // dropping them.
+    // Never queue or replay input. Refuse it while disconnected (one shared
+    // notice per connection attempt) and warn once when delivery is uncertain.
     let unconfirmedInput = false;
     let inputRefused = false;
     const warnUncertainInput = () => {

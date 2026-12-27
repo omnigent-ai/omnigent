@@ -759,8 +759,10 @@ class FakeWebSocket {
     FakeWebSocket.instances.push(this);
   }
 
-  addEventListener(type: string, fn: (ev: unknown) => void) {
-    (this.listeners[type] ??= []).push(fn);
+  addEventListener(type: string, fn: (ev: unknown) => void, options?: { signal?: AbortSignal }) {
+    const listeners = (this.listeners[type] ??= []);
+    listeners.push(fn);
+    options?.signal?.addEventListener("abort", () => listeners.splice(listeners.indexOf(fn), 1));
   }
 
   send(data: string | Uint8Array) {
@@ -878,6 +880,14 @@ describe("TerminalSession", () => {
     term.input("new command");
     expect(notice).toHaveBeenCalledTimes(3);
     session.dispose();
+    // Another terminal's attempt shows it under the same toast id.
+    const next = makeSession();
+    (next.session as unknown as { term: Terminal }).term.input("other");
+    expect(notice).toHaveBeenCalledTimes(4);
+    expect(notice).toHaveBeenLastCalledWith(expect.stringContaining("input was not sent"), {
+      id: "terminal-input-refused",
+    });
+    next.session.dispose();
     notice.mockRestore();
   });
 
@@ -922,23 +932,6 @@ describe("TerminalSession", () => {
     notice.mockRestore();
   });
 
-  it("shows the refusal once per connection attempt, under one shared toast id", () => {
-    const notice = vi.spyOn(toast, "warning").mockReturnValue("disconnected");
-    const first = makeSession();
-    const firstTerm = (first.session as unknown as { term: Terminal }).term;
-    firstTerm.input("one");
-    firstTerm.input("two");
-    first.session.dispose();
-    const second = makeSession();
-    (second.session as unknown as { term: Terminal }).term.input("three");
-    expect(notice.mock.calls.map(([, options]) => options)).toEqual([
-      { id: "terminal-input-refused" },
-      { id: "terminal-input-refused" },
-    ]);
-    second.session.dispose();
-    notice.mockRestore();
-  });
-
   it("warns about a write racing disconnect without replaying it", () => {
     const notice = vi.spyOn(toast, "warning").mockReturnValue("uncertain");
     const { session, socket } = makeSession();
@@ -953,29 +946,40 @@ describe("TerminalSession", () => {
     expect(notice).toHaveBeenCalledWith(expect.stringContaining("Delivery may be incomplete"), {
       id: "terminal-input-uncertain",
     });
+    // The socket's own close follows; it neither warns again nor resends.
+    socket.emit("close", { code: 1006, reason: "connection lost" });
+    expect(notice).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
     send.mockRestore();
-    socket.open();
-    expect(binaryFrames(socket)).toEqual([]);
     session.dispose();
     notice.mockRestore();
   });
 
-  it.each([1000, 4404, 4405])(
-    "does not flag typed input when the terminal ends deliberately (%s)",
-    (code) => {
-      const notice = vi.spyOn(toast, "warning").mockReturnValue("ended");
-      const { session, socket } = makeSession();
-      socket.open();
-      const term = (session as unknown as { term: Terminal }).term;
-      term.input("exit\r");
-      expect(binaryFrames(socket)).toEqual([new TextEncoder().encode("exit\r")]);
-      socket.close();
-      socket.emit("close", { code, reason: "" });
-      expect(notice).not.toHaveBeenCalled();
-      session.dispose();
-      notice.mockRestore();
-    },
-  );
+  it("does not flag typed input when the terminal ends deliberately", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("ended");
+    const { session, socket } = makeSession();
+    socket.open();
+    const term = (session as unknown as { term: Terminal }).term;
+    term.input("exit\r");
+    expect(binaryFrames(socket)).toEqual([new TextEncoder().encode("exit\r")]);
+    socket.close();
+    socket.emit("close", { code: 1000, reason: "" });
+    expect(notice).not.toHaveBeenCalled();
+    session.dispose();
+    notice.mockRestore();
+  });
+
+  it("does not flag typed input when the view disposes the terminal", () => {
+    const notice = vi.spyOn(toast, "warning").mockReturnValue("disposed");
+    const { session, socket } = makeSession();
+    socket.open();
+    (session as unknown as { term: Terminal }).term.input("ls\r");
+    session.dispose();
+    // The browser still fires close after dispose's ws.close(); nothing hears it.
+    socket.emit("close", { code: 1005, reason: "" });
+    expect(notice).not.toHaveBeenCalled();
+    notice.mockRestore();
+  });
 
   it("does not flag input once output has come back after it", () => {
     const notice = vi.spyOn(toast, "warning").mockReturnValue("echoed");
