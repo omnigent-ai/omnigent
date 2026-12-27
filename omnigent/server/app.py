@@ -301,6 +301,9 @@ _logger = logging.getLogger(__name__)
 
 _DEFAULT_FACTORY_CONNECTION_PROVIDERS = ("slack", "jira", "linear", "github", "pagerduty")
 _FACTORY_CONNECTION_PROVIDERS_TIMEOUT_SECONDS = 2.0
+# Longest resolver answer read, and timed-out resolver calls kept while they cancel.
+_FACTORY_CONNECTION_PROVIDERS_MAX_RESULT = 32
+_FACTORY_CONNECTION_PROVIDERS_MAX_ABANDONED = 8
 
 _RECONNECT_BINDING_BATCH_SIZE = 128
 _HOST_HOLD_SNAPSHOT_BATCH_SIZE = 128
@@ -5510,6 +5513,14 @@ def create_app(
             "server_name": branding_snapshot.server_name,
         }
 
+    # Timed-out provider resolver calls that are still cancelling; info() bounds their count.
+    abandoned_provider_calls: set[asyncio.Future[list[str]]] = set()
+
+    def forget_provider_call(call: asyncio.Future[list[str]]) -> None:
+        abandoned_provider_calls.discard(call)
+        if not call.cancelled():
+            call.exception()  # Discard a late failure along with any late value.
+
     @app.get("/v1/info", response_model=ServerInfoResponse)
     async def info(request: Request) -> ServerInfoResponse:
         """Runtime capabilities probe for the SPA + CLI.
@@ -5683,16 +5694,35 @@ def create_app(
             and workflows.open_store(conversation_store) is not None
         )
         try:
+            if len(abandoned_provider_calls) >= _FACTORY_CONNECTION_PROVIDERS_MAX_ABANDONED:
+                raise TimeoutError("earlier factory_connection_providers calls are still running")
             factory_connection_providers = app.state.factory_connection_providers(request)
             if inspect.isawaitable(factory_connection_providers):
-                factory_connection_providers = await asyncio.wait_for(
-                    factory_connection_providers,
-                    timeout=_FACTORY_CONNECTION_PROVIDERS_TIMEOUT_SECONDS,
+                call = asyncio.ensure_future(factory_connection_providers)
+                try:
+                    await asyncio.wait(
+                        {call}, timeout=_FACTORY_CONNECTION_PROVIDERS_TIMEOUT_SECONDS
+                    )
+                finally:
+                    if not call.done():
+                        # The deadline doesn't wait on cancellation; a late answer is dropped.
+                        call.cancel()
+                        abandoned_provider_calls.add(call)
+                        call.add_done_callback(forget_provider_call)
+                if not call.done():
+                    raise TimeoutError("factory_connection_providers timed out")
+                factory_connection_providers = call.result()
+            # Check the length before reading items, and accept only known names.
+            if (
+                not isinstance(factory_connection_providers, list)
+                or len(factory_connection_providers) > _FACTORY_CONNECTION_PROVIDERS_MAX_RESULT
+                or not all(
+                    isinstance(provider, str) and provider in _DEFAULT_FACTORY_CONNECTION_PROVIDERS
+                    for provider in factory_connection_providers
                 )
-            if not isinstance(factory_connection_providers, list) or not all(
-                isinstance(provider, str) for provider in factory_connection_providers
             ):
-                raise TypeError("factory_connection_providers must return list[str]")
+                raise ValueError("factory_connection_providers must return known provider names")
+            factory_connection_providers = list(dict.fromkeys(factory_connection_providers))
         except Exception as exc:  # noqa: BLE001 — a failing resolver must not fail /v1/info
             log_once(
                 _logger,

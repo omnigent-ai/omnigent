@@ -561,7 +561,8 @@ def _build_branding_app(
         for failure in ("valid", "raises", "none", "string", "mixed", "tuple")
         for async_resolver in (False, True)
     ]
-    + [pytest.param("hang", True, id="hang-async")],
+    + [pytest.param(failure, True, id=f"{failure}-async") for failure in ("hang", "delayed")]
+    + [pytest.param(bad, False, id=f"{bad}-sync") for bad in ("surrogate", "unknown", "overcap")],
 )
 async def test_info_resolves_factory_connection_providers_per_request(
     db_uri: str,
@@ -572,9 +573,11 @@ async def test_info_resolves_factory_connection_providers_per_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     default_providers = ["slack", "jira", "linear", "github", "pagerduty"]
-    visible = {"first": ["slack", "jira"], "second": ["github"]}
-    if resolver_failure == "hang":
+    visible = {"first": ["slack", "jira", "slack"], "second": ["github"]}
+    release = asyncio.Event()
+    if resolver_failure in ("hang", "delayed"):
         monkeypatch.setattr(server_app, "_FACTORY_CONNECTION_PROVIDERS_TIMEOUT_SECONDS", 0.01)
+        monkeypatch.setattr(server_app, "_FACTORY_CONNECTION_PROVIDERS_MAX_ABANDONED", 1)
 
     def providers(request: Request) -> Any:
         if resolver_failure == "raises":
@@ -587,11 +590,20 @@ async def test_info_resolves_factory_connection_providers_per_request(
             return ["slack", None]
         if resolver_failure == "tuple":
             return ("jira",)
+        invalid = {"surrogate": [chr(0xD800)], "unknown": ["example"], "overcap": ["slack"] * 33}
+        if resolver_failure in invalid:
+            return invalid[resolver_failure]
         return visible.get(request.headers.get("x-example-workspace", ""), default_providers)
 
     async def async_providers(request: Request) -> Any:
         if resolver_failure == "hang":
             await asyncio.Event().wait()
+        if resolver_failure == "delayed":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await release.wait()  # Cancellation cleanup that outlasts the deadline.
+                return []
         return providers(request)
 
     default_app = _build_branding_app(db_uri, tmp_path, "connection-defaults")
@@ -610,13 +622,20 @@ async def test_info_resolves_factory_connection_providers_per_request(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        if resolver_failure == "hang":
+        if resolver_failure in ("hang", "delayed"):
             response = await asyncio.wait_for(client.get("/v1/info"), timeout=0.5)
         else:
             response = await client.get("/v1/info")
         assert response.status_code == 200
         assert response.json()["factory_connection_providers"] == default_providers
+        delayed = resolver_failure == "delayed"
         resolver_failure = "valid"
+        if delayed:
+            # The still-cancelling call fills the cap, so this request skips the resolver.
+            response = await client.get("/v1/info", headers={"x-example-workspace": "first"})
+            assert response.json()["factory_connection_providers"] == default_providers
+            release.set()
+            await asyncio.sleep(0.05)
         for workspace, expected in [("first", ["slack", "jira"]), ("second", ["github"])]:
             response = await client.get("/v1/info", headers={"x-example-workspace": workspace})
             assert response.status_code == 200
