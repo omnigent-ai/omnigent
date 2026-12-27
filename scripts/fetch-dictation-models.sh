@@ -41,8 +41,19 @@ fetch() { # fetch <tarball-stem> <base-url> <dest-subdir> <label>
   mv "$TMP/$stem" "$DEST/$sub"
 }
 
-fetch "$ASR_TARBALL" "$ASR_GH" "asr" "streaming ASR model (~650 MB)"
-fetch "$PUNCT_TARBALL" "$PUNCT_GH" "punct" "punctuation model (~38 MB)"
+COHERE_TARBALL="sherpa-onnx-cohere-transcribe-2.0-nano-int8"
+
+ENGINE="${OMNIGENT_DICTATION_ENGINE:-sherpa}"
+if [ "${1:-}" = "--cohere" ]; then
+  ENGINE="cohere"
+fi
+
+if [ "$ENGINE" = "cohere" ]; then
+  fetch "$COHERE_TARBALL" "$ASR_GH" "cohere" "Cohere Transcribe 2 Nano int8 (~492 MB)"
+else
+  fetch "$ASR_TARBALL" "$ASR_GH" "asr" "streaming ASR model (~650 MB)"
+  fetch "$PUNCT_TARBALL" "$PUNCT_GH" "punct" "punctuation model (~38 MB)"
+fi
 
 echo ">> dictation models ready under $DEST"
 ls -d "$DEST"/*/
