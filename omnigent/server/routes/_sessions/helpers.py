@@ -6951,7 +6951,11 @@ async def _archive_cleared_role_session(
         )
         if identity is None or identity.active_session_id != target_session_id:
             return
-        current = await asyncio.to_thread(conversation_store.get_conversation, source.id)
+        current = await asyncio.to_thread(
+            conversation_store.get_conversation,
+            source.id,
+            label_keys=(PROJECT_IDENTITY_LABEL_KEY,),
+        )
         if current is None or current.archived:
             return
         # A failed native unbind can leave the replacement's process on the source.
@@ -6967,7 +6971,13 @@ async def _archive_cleared_role_session(
             != "claude-sdk"
         ):
             return
-        await request.app.state.session_archive(request, user_id, source.id)
+        await request.app.state.session_archive(
+            request,
+            user_id,
+            source.id,
+            expected_runner=current,
+            expected_identity=(source.project_id, identity_id),
+        )
     except Exception:
         logger = logging.getLogger(__name__)
         logger.exception(

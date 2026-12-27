@@ -7488,6 +7488,7 @@ async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff
         "binding-stayed",
         "same-session",
         "native-bound",
+        "runner-rebound",
     ],
 )
 async def test_clear_supersession_archives_only_a_replaced_identity(
@@ -7496,6 +7497,7 @@ async def test_clear_supersession_archives_only_a_replaced_identity(
     from unittest.mock import AsyncMock
 
     from omnigent.server.routes._sessions.helpers import _archive_cleared_role_session
+    from tests._helpers.conversation_store import record_background_tasks
 
     client = client_for("factory")
     app = client._transport.app
@@ -7537,7 +7539,16 @@ async def test_clear_supersession_archives_only_a_replaced_identity(
         assert app.state.factory.enabled_for(BOB)
         assert not app.state.factory.enabled_for(ALICE)
     caller = BOB if session_kind == "caller-on-owner-off" else ALICE
-    archive = AsyncMock(wraps=app.state.session_archive)
+    archive_operation = app.state.session_archive
+    archive = AsyncMock(wraps=archive_operation)
+    if session_kind == "runner-rebound":
+        archive_tasks = record_background_tasks(app.state.factory.conversation_store, monkeypatch)
+
+        async def rebind_before_archive(*args: Any, **kwargs: Any) -> bool:
+            store.replace_runner_id(source_id, f"runner_rebound_{archive.await_count}")
+            return await archive_operation(*args, **kwargs)
+
+        archive.side_effect = rebind_before_archive
     monkeypatch.setattr(app.state, "session_archive", archive)
     request = Request({"type": "http", "app": app, "headers": []})
     with recorded_statements(db_uri) as statements:
@@ -7557,7 +7568,16 @@ async def test_clear_supersession_archives_only_a_replaced_identity(
             assert reads[0].count("FROM ") == 1, call_statements
     should_archive = session_kind in {"role", "lead"}
     assert store.get_conversation(source_id).archived is should_archive
-    assert archive.await_count == int(should_archive)
+    expected_archive_calls = 2 if session_kind == "runner-rebound" else int(should_archive)
+    assert archive.await_count == expected_archive_calls
+    for call in archive.await_args_list:
+        assert call.args == (request, caller, source_id)
+        assert call.kwargs["expected_identity"] == (project_id, identity_id)
+        checked = call.kwargs["expected_runner"]
+        assert checked.id == source_id
+        assert checked.labels == {PROJECT_IDENTITY_LABEL_KEY: identity_id}
+    if session_kind == "runner-rebound":
+        assert archive_tasks == []
     assert identities.get_identity(project_id, identity_id).active_session_id == (
         source_id if session_kind == "binding-stayed" else target_id
     )
