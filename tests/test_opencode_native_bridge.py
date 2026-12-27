@@ -625,21 +625,24 @@ async def test_connect_env_provider_keys_never_posts_aws_chain_vars() -> None:
 
 
 class _IntegrationClient:
+    """Record integration requests and apply errors supplied by each test."""
+
     def __init__(
         self,
         *,
         present: list[str],
         env_only: list[str] | None = None,
-        fail: str | None = None,
         list_error: Exception | None = None,
     ) -> None:
+        """Set the initial provider connections and optional list error."""
         self.present = present
         self.env_only = env_only or []
         self.connected: list[tuple[str, str, str | None, dict[str, object] | None]] = []
-        self._fail = fail
+        self.errors_by_key: dict[str, Exception] = {}
         self._list_error = list_error
 
     async def list_integrations(self) -> list[dict[str, object]]:
+        """Return the configured integrations or raise the supplied list error."""
         if self._list_error is not None:
             raise self._list_error
         rows: list[dict[str, object]] = [
@@ -664,17 +667,19 @@ class _IntegrationClient:
         label: str | None = None,
         answer: Mapping[str, object] | None = None,
     ) -> bool:
+        """Record the attempted connection before reporting any key error."""
         self.connected.append(
             (provider_id, api_key, label, None if answer is None else dict(answer))
         )
-        if provider_id == self._fail:
-            raise OpenCodeClientError(f"rejected key {api_key}", status_code=400)
+        if api_key in self.errors_by_key:
+            raise self.errors_by_key[api_key]
         return True
 
 
 async def test_restore_user_api_keys_connects_only_missing_and_survives_failures() -> None:
     """Only stored credentials block restoration, even with no user keys."""
-    client = _IntegrationClient(present=["anthropic"], env_only=["openai"], fail="groq")
+    client = _IntegrationClient(present=["anthropic"], env_only=["openai"])
+    client.errors_by_key["g"] = RuntimeError("connection failed")
     assert await bridge.restore_user_api_keys(client, api_keys={}) == frozenset({"anthropic"})
     assert client.connected == []
 
@@ -705,20 +710,23 @@ async def test_restore_user_api_keys_failure_log_omits_the_key(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Neither the saved key nor its environment fallback can appear in logs."""
-    client = _IntegrationClient(present=[], fail="openai")
+    client = _IntegrationClient(present=[])
+    saved, fallback = "saved-value", "fallback-value"
+    client.errors_by_key[saved] = OpenCodeClientError(f"rejected {saved}", status_code=400)
+    client.errors_by_key[fallback] = OpenCodeClientError(f"rejected {fallback}", status_code=403)
     with caplog.at_level(logging.DEBUG, logger=bridge.__name__):
         held = await bridge.restore_user_api_keys(
-            client, api_keys={"openai": OpenCodeApiKey("API key", "saved-value")}
+            client, api_keys={"openai": OpenCodeApiKey("API key", saved)}
         )
         assert held == frozenset()
         connected = await bridge.connect_env_provider_keys(
-            client, stored=held, environ={"OPENAI_API_KEY": "fallback-value"}
+            client, stored=held, environ={"OPENAI_API_KEY": fallback}
         )
     assert connected == []
-    assert "saved-value" not in caplog.text
-    assert "fallback-value" not in caplog.text
+    assert saved not in caplog.text
+    assert fallback not in caplog.text
     assert "credential restore failed for openai (status 400)" in caplog.text
-    assert "env key connect failed for openai (status 400)" in caplog.text
+    assert "env key connect failed for openai (status 403)" in caplog.text
     assert all(record.exc_info is None for record in caplog.records)
 
 
