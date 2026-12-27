@@ -6988,7 +6988,11 @@ async def _bind_and_launch_managed_runner(
                         host_conn,
                         # Only a move's launch replaces its own claim.
                         **({"replace_move_claim": True} if held_runner_id is not None else {}),
-                        expected_host_id=expected_host_id,
+                        **(
+                            {"expected_host_id": expected_host_id}
+                            if expected_host_id is not None
+                            else {}
+                        ),
                     )
                     runner_id = launch_attempt.runner_id
                     runner_launch_acknowledged = launch_attempt.acknowledged
@@ -7000,6 +7004,12 @@ async def _bind_and_launch_managed_runner(
                     if launch_attempt.error_code == "session_binding_changed":
                         # Taken after the move's claim was released.
                         reason, superseded = _LAUNCH_SUPERSEDED_REASON, True
+                    elif (
+                        expected_host_id is not None
+                        and launch_attempt.error_code == "session_not_found"
+                    ):
+                        reason = "session was deleted while its sandbox was provisioning"
+                        superseded = host_binding_changed = True
                 except OmnigentError as exc:
                     reason = str(exc)
                 except Exception as exc:  # noqa: BLE001 — admission can fail after provisioning
@@ -7737,8 +7747,13 @@ async def ensure_runner_connected(
         )
         if current is None:
             return None
-        labels = {key: value for key, value in conv.labels.items() if key not in WAKE_LABEL_KEYS}
-        labels.update(current.labels)
+        # Retain caller guidance without copying an unbounded label collection.
+        labels = conv.labels
+        for key in WAKE_LABEL_KEYS:
+            if key in current.labels:
+                labels[key] = current.labels[key]
+            else:
+                labels.pop(key, None)
         return replace(current, labels=labels)
 
     if expected_host_id is not None:

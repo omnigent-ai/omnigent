@@ -548,6 +548,20 @@ async def test_pinned_refresh_bounds_labels_and_preserves_caller_guidance(
     sqlite_db_uri: str,
 ) -> None:
     """Refreshing a host pin must bound stored labels without losing the caller's overlay."""
+
+    class UntraversableLabels(dict[str, str]):
+        def __iter__(self):
+            raise AssertionError("caller labels must not be traversed")
+
+        def items(self):
+            raise AssertionError("caller labels must not be traversed")
+
+        def keys(self):
+            raise AssertionError("caller labels must not be copied")
+
+        def copy(self):
+            raise AssertionError("caller labels must not be copied")
+
     async with wake_environment(sqlite_db_uri) as env:
         env.store.set_runner_id(env.conv.id, "existing-runner")
         env.peer.connect_runner("existing-runner")
@@ -558,7 +572,12 @@ async def test_pinned_refresh_bounds_labels_and_preserves_caller_guidance(
         }
         env.store.set_labels(env.conv.id, stored)
         overlay = {MCP_SELECTION_PREFIX + "example": "1", "example.caller": "keep"}
-        caller = replace(env.session(), labels={**overlay, MANAGED_REPO_LABEL_KEY: "stale"})
+        caller = replace(
+            env.session(),
+            labels=UntraversableLabels(
+                {**overlay, MANAGED_REPO_LABEL_KEY: "stale", MANAGED_REPO_LABEL_KEY + ".1": "gone"}
+            ),
+        )
         with recorded_statements(sqlite_db_uri, own_work_only=True) as statements:
             client, current = await ensure_runner_connected(
                 session_id=caller.id,
@@ -571,6 +590,7 @@ async def test_pinned_refresh_bounds_labels_and_preserves_caller_guidance(
         label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
         assert label_reads and all(" IN (" in sql for sql in label_reads)
         assert client is not None
+        assert current.labels is caller.labels
         assert current.labels == {
             **overlay,
             REQUESTED_HOST_ID_LABEL_KEY: env.host_id,
@@ -822,6 +842,102 @@ async def test_pinned_resume_refusal_preserves_the_winning_binding_without_failu
             release.set()
             await asyncio.gather(task, return_exceptions=True)
             event.remove(engine, "before_cursor_execute", pause_launch_read)
+            await collector.stop()
+            _session_sandbox_status_cache.pop(env.conv.id, None)
+
+
+@pytest.mark.parametrize("boundary", ["launch-lock", "atomic-write"])
+async def test_pinned_recreation_deletion_after_binding_rolls_back_without_failure(
+    sqlite_db_uri: str, tmp_path: Path, boundary: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deletion after recreation binds must release unused compute without failing the session."""
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.05
+    )
+    async with wake_environment(
+        sqlite_db_uri, resumable=False, provider_factory=_ProvisionBarrierProvider
+    ) as env:
+        env.stop_host()
+        provider = env.provider
+        assert isinstance(provider, _ProvisionBarrierProvider)
+        engine = get_or_create_engine(sqlite_db_uri)
+        entered, release = threading.Event(), threading.Event()
+        deleted, release_delete = threading.Event(), threading.Event()
+
+        def pause_admission(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            query = current_query_name()
+            if (
+                statement == "BEGIN IMMEDIATE"
+                and query == "omnigent.conversation_store.delete_conversation_metadata"
+            ):
+                # The session is already unreachable; let launch rollback precede metadata cleanup.
+                deleted.set()
+                assert release_delete.wait(10), "deletion cleanup was not released"
+                return
+            launch = env.state.managed_launches.get(env.conv.id)
+            if entered.is_set() or launch is None or not launch.bound.is_set():
+                return
+            if (
+                boundary == "launch-lock"
+                and statement.startswith("SELECT")
+                and query == "omnigent.conversation_store.select_conversation_by_id"
+            ) or (
+                boundary == "atomic-write"
+                and statement == "BEGIN IMMEDIATE"
+                and query == "omnigent.conversation_store.replace_runner_id"
+            ):
+                entered.set()
+                assert release.wait(10), "post-binding launch admission was not released"
+
+        async def wake() -> str:
+            with recorded_statements(
+                sqlite_db_uri,
+                own_work_only=True,
+                path=tmp_path / f"recreation-refusal-{boundary}.jsonl",
+            ):
+                outcome = await _start(env, "background", expected_host_id=env.host_id)
+                # Drain the paused SQL callback before the recorder removes its listener.
+                release_delete.set()
+                assert deletion is not None and await asyncio.wait_for(deletion, 5)
+                return outcome
+
+        collector = await start_session_stream_collector(env.conv.id)
+        event.listen(engine, "before_cursor_execute", pause_admission)
+        task = asyncio.create_task(wake())
+        deletion: asyncio.Task[bool] | None = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert env.session().host_id == env.host_id
+            assert len(provider.allocations) == len(provider.host_starts) == 2
+            recreated = provider.allocations[-1]
+            host = env.hosts.get_host(env.host_id)
+            assert host is not None and host.sandbox_id == recreated
+            deletion = asyncio.create_task(env.store.delete_conversation(env.conv.id))
+            assert await asyncio.to_thread(deleted.wait, 5)
+            assert env.store.get_conversation(env.conv.id) is None
+            release.set()
+            outcome = await asyncio.wait_for(task, 5)
+            stages = []
+            while not stages or stages[-1] not in {"failed", "ready"}:
+                published = await collector.next_event()
+                if published["type"] == "session.sandbox_status":
+                    stages.append(published["stage"])
+            assert outcome == "host_changed"
+            assert session_wake.wake_start_failures.get(env.conv.id) is None
+            assert "failed" not in stages and stages[-1] == "ready"
+            assert _session_sandbox_status_cache.get(env.conv.id) is None
+            assert env.store.get_conversation(env.conv.id) is None
+            assert all(not peer.started for peer in env.peers)
+            assert provider.terminated.count(recreated) == 1
+            assert env.hosts.get_host(env.host_id) is None
+            assert deletion.done() and deletion.result()
+        finally:
+            release.set()
+            release_delete.set()
+            await asyncio.gather(task, return_exceptions=True)
+            if deletion is not None:
+                await asyncio.gather(deletion, return_exceptions=True)
+            event.remove(engine, "before_cursor_execute", pause_admission)
             await collector.stop()
             _session_sandbox_status_cache.pop(env.conv.id, None)
 
