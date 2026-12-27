@@ -232,17 +232,21 @@ async def test_a_mandate_edit_pushes_the_latest_text_once_to_each_live_session_o
     requests: list[httpx.Request] = []
     _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
     project_id = await _project(client, db_uri)
-    first = _live_session(db_uri, project_id)
-    second = _live_session(db_uri, project_id)
+    # Role sessions also carry the shared memory index, read once for the whole pass.
+    app.state.factory.start_beta_hooks()
+    first = _live_session(db_uri, project_id, identity_id=LEAD_IDENTITY_UUID)
+    second = _live_session(db_uri, project_id, identity_id=LEAD_IDENTITY_UUID)
     elsewhere = _live_session(db_uri, await _project(client, db_uri))
     for session_id in (first, second):
         await _initialize(app, db_uri, session_id)
     requests.clear()
 
-    await _edit_mandate(client, project_id, "Ship weekly.")
+    with recorded_statements(db_uri) as statements:
+        await _edit_mandate(client, project_id, "Ship weekly.")
+    assert sum("ORDER BY beta_factory_docs.doc_key" in sql for sql in statements) == 1
     pushed = _pushed(requests)
     assert sorted(session_id for session_id, _ in pushed) == sorted([first, second])
-    assert all("Ship weekly." in text for _, text in pushed)
+    assert all("Ship weekly." in text and "memory index" in text for _, text in pushed)
 
     await _edit_mandate(client, project_id, "Ship daily.")
     pushed = _pushed(requests)
