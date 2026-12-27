@@ -395,9 +395,17 @@ def muted_labels(user_id: str | None) -> dict[str, str]:
 ARCHIVED_AT_LABEL_KEY = "omnigent.archived_at"
 # A role restart can withdraw a create even when a concurrent attach already failed.
 ROLE_LAUNCH_WITHDRAWN_LABEL_KEY = "omnigent.sandbox.role_launch_withdrawn"
-# Cleanup's archive withdraws launches under the same key; every unarchive deletes it,
-# so an owner's later archive never carries it. Readers of "1" ignore this value.
-PROJECT_CLEANUP_LAUNCH_WITHDRAWN = "project_cleanup"
+
+
+def project_cleanup_launch_withdrawn(conversation_id: str) -> str:
+    """Cleanup's withdrawal under the same key, naming the session it archived.
+
+    Every unarchive deletes the key, and a fork's copy names its source, so neither
+    an owner's later archive nor a continuation reads as cleanup's. Readers of "1"
+    ignore this value.
+    """
+    return f"project_cleanup:{conversation_id}"
+
 
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"

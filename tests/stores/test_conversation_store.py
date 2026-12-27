@@ -48,7 +48,6 @@ from omnigent.stores.conversation_store import (
     FACTORY_STOPPED_BY_LABEL_KEY,
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
-    PROJECT_CLEANUP_LAUNCH_WITHDRAWN,
     PROJECT_IDENTITY_LABEL_KEY,
     RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
@@ -61,6 +60,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_SETTLED_BY_LABEL,
     ConversationUpdateResult,
     LabelChange,
+    project_cleanup_launch_withdrawn,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -14794,7 +14794,8 @@ def test_unarchive_clears_cleanup_withdrawal_with_mains_label_delete(
         session.id, expected_project_id="a" * 32
     )
     archived = conversation_store.get_conversation(session.id)
-    assert archived.labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == PROJECT_CLEANUP_LAUNCH_WITHDRAWN
+    withdrawal = project_cleanup_launch_withdrawn(session.id)
+    assert archived.labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == withdrawal
     deleted_keys: list[list[str]] = []
 
     def capture(_connection, _cursor, statement, parameters, *_args):
@@ -14813,3 +14814,40 @@ def test_unarchive_clears_cleanup_withdrawal_with_mains_label_delete(
     ]
     restored = conversation_store.get_conversation(session.id)
     assert not restored.archived and ROLE_LAUNCH_WITHDRAWN_LABEL_KEY not in restored.labels
+
+
+def test_cleanup_and_role_withdrawals_keep_each_others_value(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Each withdrawal is written only with its own archive, so neither replaces the other."""
+    store = conversation_store
+    SqlAlchemyProjectStore(store.storage_location).create("a" * 32, "Board", None)
+    withdrawn, control, cleaned = (store.create_conversation(project_id="a" * 32) for _ in "abc")
+    for session in (withdrawn, control):
+        assert store.archive_conversation_if_runner(
+            session.id, expected_runner=session, withdraw_startup=True
+        )
+    # Cleanup finds the role's archive already in place and writes nothing over its "1".
+    assert (
+        store.archive_conversation_if_project(
+            withdrawn.id, expected_project_id="a" * 32, return_transition=True
+        )
+        is False
+    )
+    assert store.get_conversation(withdrawn.id).labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == "1"
+    # A role withdrawal never lands on cleanup's archive.
+    assert store.archive_conversation_if_project(cleaned.id, expected_project_id="a" * 32)
+    assert (
+        store.archive_conversation_if_runner(
+            cleaned.id, expected_runner=cleaned, withdraw_startup=True
+        )
+        is None
+    )
+    assert store.get_conversation(cleaned.id).labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == (
+        project_cleanup_launch_withdrawn(cleaned.id)
+    )
+    for session in (withdrawn, control, cleaned):
+        store.update_conversation(session.id, archived=False)
+    # Unarchived, cleanup's pass leaves what the role's archive alone leaves, as on main.
+    assert store.get_conversation(withdrawn.id).labels == store.get_conversation(control.id).labels
+    assert ROLE_LAUNCH_WITHDRAWN_LABEL_KEY not in store.get_conversation(cleaned.id).labels

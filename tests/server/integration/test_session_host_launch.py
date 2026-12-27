@@ -554,6 +554,8 @@ async def _answer_runner_status_then_wait_for_launch(
         "split-receipt-recheck",
         "inline-archived",
         "inline-rearchived",
+        "inline-edited-archived",
+        "host-forked-rearchived",
         "host-archived",
         "host-admission-archived",
         "inline-admission-archived",
@@ -1533,6 +1535,28 @@ async def test_inline_launch_binds_runner_and_returns_host(
                             await tunnel.send_input({"type": "websocket.disconnect", "code": 1000})
                             await tunnel.wait()
                 return
+            if binding == "host-forked-rearchived":
+                from omnigent.stores.conversation_store import ROLE_LAUNCH_WITHDRAWN_LABEL_KEY
+
+                # A replica on main continues a cleanup-archived session, copying its
+                # sandbox labels, cleanup's withdrawal among them, onto the fork.
+                assert store.archive_conversation_if_project(
+                    created.id, expected_project_id=project_id
+                )
+                copied = store.get_conversation(created.id).labels
+                forked = store.fork_conversation(
+                    created.id,
+                    project_id=project_id,
+                    continue_source=True,
+                    fence_project=True,
+                    extra_labels={
+                        ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: copied[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY]
+                    },
+                )
+                assert store.set_conversation_project(created.id, None)
+                assert not forked.archived
+                withdrawal = copied[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY]
+                assert forked.labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == withdrawal
             loop = asyncio.get_running_loop()
             raced = False
             updates = []
@@ -1583,6 +1607,31 @@ async def test_inline_launch_binds_runner_and_returns_host(
                         session_id,
                         expected_project_id=project_id,
                     )
+                    if binding == "inline-edited-archived":
+                        # Writes that leave the session archived keep cleanup's withdrawal.
+                        await asyncio.to_thread(
+                            store.update_conversation, session_id, title="Renamed example"
+                        )
+                        await asyncio.to_thread(
+                            store.update_conversation_with_changes,
+                            session_id,
+                            label_updates={"example.note": "kept"},
+                        )
+                        await asyncio.to_thread(
+                            store.set_labels,
+                            session_id,
+                            {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: "1"},
+                        )
+                        edited = await asyncio.to_thread(store.get_conversation, session_id)
+                        receipted = await asyncio.to_thread(
+                            store.record_cleared_runner_receipt, edited, explicit_clear=True
+                        )
+                        assert edited.title == "Renamed example" and edited.archived
+                        assert has_cleared_runner_receipt(receipted)
+                    return
+                if binding == "host-forked-rearchived":
+                    # The fork's owner archives it; the copied withdrawal is the source's.
+                    await asyncio.to_thread(store.update_conversation, session_id, archived=True)
                     return
                 if binding == "inline-rearchived":
                     from omnigent.stores.conversation_store import sqlalchemy_store
@@ -1677,9 +1726,11 @@ async def test_inline_launch_binds_runner_and_returns_host(
                     await responder
                     assert len(updates) == 1
                     return
-                if binding == "inline-rearchived":
+                if binding.endswith("-rearchived"):
                     # The owner's own archive binds, as on main.
-                    assert refused.status_code == 201, refused.text
+                    assert refused.status_code == (
+                        201 if binding.startswith("inline-") else 200
+                    ), refused.text
                     await responder
                     current = store.get_conversation(session_id)
                     assert current.archived and current.runner_id == refused.json()["runner_id"]

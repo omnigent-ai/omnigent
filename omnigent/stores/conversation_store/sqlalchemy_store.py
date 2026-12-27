@@ -159,7 +159,6 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
-    PROJECT_CLEANUP_LAUNCH_WITHDRAWN,
     PROJECT_CLEANUP_MEMBER_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -213,6 +212,7 @@ from omnigent.stores.conversation_store import (
     is_live_cleared_runner_receipt,
     pending_input_is_waiting,
     pinned_label_key,
+    project_cleanup_launch_withdrawn,
     runner_seen_is_fresh,
     voided_cleared_runner_receipt,
     voided_receipt_claims,
@@ -930,7 +930,7 @@ def _factory_bind_refusal(
     receipt = labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
     # An owner's archive binds as on main; cleanup's archive or certificate refuses it.
     if (resumed and PROJECT_CLEANUP_COMPLETED_LABEL_KEY in labels) or (
-        labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == PROJECT_CLEANUP_LAUNCH_WITHDRAWN
+        labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == project_cleanup_launch_withdrawn(row.id)
     ):
         return _BIND_CLEANUP_ARCHIVED, receipt
     if is_live_cleared_runner_receipt(receipt):
@@ -8824,7 +8824,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         conversation_id,
                         {
                             ARCHIVED_AT_LABEL_KEY: str(now),
-                            ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: PROJECT_CLEANUP_LAUNCH_WITHDRAWN,
+                            ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: project_cleanup_launch_withdrawn(
+                                row.id
+                            ),
                         },
                         now,
                     )
@@ -11988,12 +11990,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             # A continuation can retain placement, but it needs its own teardown proof.
             fork_labels.pop(PROJECT_CLEANUP_MEMBER_LABEL_KEY, None)
             fork_labels.pop(PROJECT_CLEANUP_COMPLETED_LABEL_KEY, None)
-            # A continuation's copied sandbox labels must not carry cleanup's withdrawal.
-            if (
-                fork_labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY)
-                == PROJECT_CLEANUP_LAUNCH_WITHDRAWN
-            ):
-                del fork_labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY]
 
         def insert_ap(session: Session) -> SqlConversation:
             if (
