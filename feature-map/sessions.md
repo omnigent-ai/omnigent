@@ -1128,6 +1128,13 @@ browser.
   (`web/src/components/blocks/MandateProposalCard.test.tsx`). Resolving it in either
   place updates both, and coming back to the chat re-reads it, at most every 30
   seconds, so another viewer's outcome or a newer proposal shows.
+  A Lead's `factory-work-rules-proposal` block (`{"id": …}`, same format module)
+  shows why a work rules change needs the owner and **What it changes**. The owner
+  can **Accept**; the owner and Managers can **Dismiss**. A stale proposal says the
+  rules changed, disables Accept and asks the Lead to propose again. Resolved cards
+  show Accepted, Dismissed or Replaced by a newer proposal; a 404 shows Unavailable
+  (`web/src/components/blocks/WorkRulesProposalCard.test.tsx`). A proposal nobody
+  resolves expires after 90 days and then shows Unavailable.
   When the Lead finishes setting up the project, its reply can carry a `factory-team`
   block (`{"title"?, "roles": [{"id", "summary"}]}`, same module) that its chat draws as
   a team card: a row per role with its current name, avatar, harness badge and the

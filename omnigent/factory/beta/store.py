@@ -30,6 +30,7 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -546,6 +547,13 @@ def _limit(limit: int) -> int:
     return min(limit, PAGE_MAX)
 
 
+def _metadata_changed(current: dict[str, Any], expected: dict[str, Any] | None) -> bool:
+    """Whether a locked document no longer holds the metadata its caller expected."""
+    return expected is not None and any(
+        current.get(name) != value for name, value in expected.items()
+    )
+
+
 def _require_version(payload: dict[str, Any]) -> None:
     if not isinstance(payload, dict) or type(payload.get("v")) is not int:
         raise BetaStoreError('a payload is a dict with an integer "v"')
@@ -739,6 +747,17 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
         select(_RAW_DOC_PAYLOAD, SqlBetaFactoryDoc.kind).where(*pk).with_for_update()
     ).first()
     return None if row is None else _readable(row[0], max_decoded_bytes=DECODED_LIMITS.get(row[1]))
+
+
+def require_decoded_limit(kind: str, payload: dict[str, Any], *, label: str) -> None:
+    """Refuse *payload* when its kind's readers would treat it as damaged.
+
+    :raises BetaStoreError: When its JSON is larger than the kind's decoded limit.
+    """
+    limit = DOC_KINDS[kind].max_decoded_bytes
+    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if limit is not None and len(text.encode("utf-8")) > limit:
+        raise BetaStoreError(f"{label} holds at most {limit} bytes")
 
 
 class SqlAlchemyBetaFactoryStore:
@@ -1375,18 +1394,26 @@ class SqlAlchemyBetaFactoryStore:
         change: Callable[[dict[str, Any]], dict[str, Any] | None],
         *,
         matches: Callable[[dict[str, Any]], bool] | None = None,
+        renew: bool = False,
+        create: dict[str, Any] | None = None,
     ) -> bool:
-        """Change an existing payload under its row lock, keeping its original expiry.
+        """Change an existing payload under its row lock, keeping its original expiry
+        unless ``renew`` restarts its kind's time to live from now.
 
         The callback may run again after a transaction retry and must have no other
         effect. None leaves the document alone. Missing or damaged documents are
-        left untouched. Returns whether it changed a document; False when gated off.
+        left untouched, unless ``create`` is written in their place in the same
+        transaction. Returns whether it wrote a document; False when gated off.
         ``matches`` compares the current payload under the same lock before changing it.
+
+        :raises BetaCapError: When ``create`` would pass a cap. Don't retry it in a loop.
         """
         project = _project(project_id)
         spec = _doc_kind(kind, project)
         raw_key = _key(spec, key)
         _refuse_paired(kind)
+        if create is not None:
+            _require_version(create)
         if not self._gate(project):
             return False
         workspace, now = current_workspace_id(), int(self._clock())
@@ -1396,16 +1423,25 @@ class SqlAlchemyBetaFactoryStore:
         def write(session: Session) -> bool:
             current = _locked_payload(session, pk)
             if not current:
-                return False
+                if create is None:
+                    return False
+                # A concurrent insert of this key replays the transaction, which then
+                # finds that row and runs the change against it.
+                exists = current is not None
+                self._upsert(
+                    session, workspace, project, spec, raw_key, now, create, exists=exists
+                )
+                return True
             if matches is not None and not matches(current):
                 return False
             changed = change(current)
             if changed is None:
                 return False
             _require_version(changed)
-            session.execute(
-                update(SqlBetaFactoryDoc).where(*pk).values(payload=changed, updated_at=now)
-            )
+            values: dict[str, Any] = {"payload": changed, "updated_at": now}
+            if renew and spec.ttl_days is not None:
+                values["expires_day"] = day_of(now) + spec.ttl_days
+            session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
             return True
 
         return self._write("update_doc", write)
@@ -1487,9 +1523,7 @@ class SqlAlchemyBetaFactoryStore:
             current = _locked_payload(session, pk)
             if current is None or current.get("v") != 1:
                 return False
-            if expected_metadata is not None and any(
-                current.get(key) != value for key, value in expected_metadata.items()
-            ):
+            if _metadata_changed(current, expected_metadata):
                 return False
             changed = {**current, **metadata}
             _require_version(changed)
@@ -1619,9 +1653,7 @@ class SqlAlchemyBetaFactoryStore:
             current = _locked_payload(session, pk)
             if current is None:
                 return None
-            if expected_metadata is not None and any(
-                current.get(name) != value for name, value in expected_metadata.items()
-            ):
+            if _metadata_changed(current, expected_metadata):
                 raise BetaRevisionConflictError("The document changed before deletion")
             self._release(
                 session, workspace, (project, key), pair, current.get(pair.key_field), now
@@ -2332,8 +2364,8 @@ class SqlAlchemyBetaFactoryStore:
     def purge_steps(self, after: Any = None) -> list[Callable[[], int | PurgeBatch]]:
         """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
 
-        Expired documents first, then each registered stream's events past its TTL,
-        one stream per step, then all events past the longest retention period, then
+        Expired documents first, then each registered stream's events past a TTL shorter
+        than the longest, one stream per step, then all events past the longest, then
         abandoned worker leases. Runs across workspaces; callers must hold the global
         purge lease, which sits in ``DEFAULT_WORKSPACE_ID`` (0) so that every pod
         contends for the same one.
@@ -2351,6 +2383,8 @@ class SqlAlchemyBetaFactoryStore:
             *(
                 partial(self._purge_events, stream.code, stream.ttl_days)
                 for stream in EVENT_STREAMS.values()
+                # The catch-all step below already purges a stream kept as long as the longest.
+                if stream.ttl_days < longest
             ),
             partial(self._purge_events, None, longest),
             self._purge_worker_leases,
