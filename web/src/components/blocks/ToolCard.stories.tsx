@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { userEvent, within } from "storybook/test";
+import { writeCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { writeTerminalThemeMode } from "@/lib/terminalThemePreferences";
 import { StoryQueryRouter } from "@/storybook/StoryProviders";
 import { ToolCard } from "./ToolCard";
@@ -147,7 +148,7 @@ export const McpJsonResultExpanded: Story = {
   play: async ({ canvasElement }) => expand(canvasElement),
 };
 
-// A failure the tool reported reads in red on the collapsed row.
+// A failure stays out of the collapsed row; expand to inspect its result.
 export const McpFailureCollapsed: Story = {
   args: {
     name: "mcp__github__create_pull_request",
@@ -165,6 +166,82 @@ export const McpFailureCollapsed: Story = {
     startedAt: null,
     duration: 1.2,
   },
+};
+
+// A Claude edit: its line counts after the title, its diff when expanded.
+export const EditExpanded: Story = {
+  args: {
+    name: "Edit",
+    arguments: {
+      file_path: "/repo/src/greet.py",
+      old_string:
+        "def greet(name):\n    print('Hello ' + name)\n    print('Welcome back')\n    return name\n",
+      new_string:
+        "def greet(name):\n    message = f'Hello {name}! Welcome back.'\n    print(message)\n    return name\n",
+    },
+    output: "The file /repo/src/greet.py has been updated successfully.",
+    state: "output-available",
+    startedAt: null,
+    duration: 0.009,
+  },
+  play: async ({ canvasElement }) => expand(canvasElement),
+};
+
+// A Claude write that created its file: counted and diffed like an edit.
+export const WriteNewFileExpanded: Story = {
+  args: {
+    name: "Write",
+    arguments: {
+      file_path: "/repo/src/farewell.py",
+      content: "def farewell(name):\n    print(f'Bye {name}')\n    return name\n",
+    },
+    output: "File created successfully at: /repo/src/farewell.py",
+    state: "output-available",
+    startedAt: null,
+    duration: 0.006,
+  },
+  play: async ({ canvasElement }) => expand(canvasElement),
+};
+
+// A Codex patch over three files: one panel per file, named with its change kind.
+export const PatchExpanded: Story = {
+  args: {
+    name: "apply_patch",
+    arguments: {
+      changes: [
+        {
+          path: "/repo/src/greet.py",
+          kind: { type: "update" },
+          diff: "@@ -1,3 +1,3 @@\n def greet(name):\n-    print('Hello ' + name)\n+    print(f'Hello {name}')\n     return name\n",
+        },
+        {
+          path: "/repo/src/farewell.py",
+          kind: { type: "add" },
+          diff: "def farewell(name):\n    print(f'Bye {name}')\n",
+        },
+        { path: "/repo/src/legacy.py", kind: { type: "delete" }, diff: "LEGACY = True\n" },
+      ],
+    },
+    output:
+      "File change applied.\nupdate /repo/src/greet.py\nadd /repo/src/farewell.py\ndelete /repo/src/legacy.py",
+    state: "output-available",
+    startedAt: null,
+    duration: 0.04,
+  },
+  play: async ({ canvasElement }) => expand(canvasElement),
+};
+
+// A missed edit: the error, then the requested change labeled as not applied.
+export const FailedEditExpanded: Story = {
+  args: {
+    name: "Edit",
+    arguments: { file_path: "/repo/README.md", old_string: "Hi", new_string: "Hello" },
+    output: "<tool_use_error>String to replace not found in file.</tool_use_error>",
+    state: "output-available",
+    startedAt: null,
+    duration: 0.006,
+  },
+  play: async ({ canvasElement }) => expand(canvasElement),
 };
 
 export const ScheduledTaskExpanded: Story = {
@@ -251,6 +328,11 @@ export const ShellLongLinesWrapped: Story = {
 
 export const ShellLongLinesScrolling: Story = {
   args: ShellLongLinesWrapped.args,
+  // The toggle persists for every code block, so start wrapped and restore it.
+  beforeEach: () => {
+    writeCodeBlockWordWrap(true);
+    return () => writeCodeBlockWordWrap(true);
+  },
   play: async ({ canvasElement }) => {
     await expand(canvasElement);
     const wrapToggle = within(canvasElement).getByRole("button", { name: "Disable word wrap" });

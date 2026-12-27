@@ -1,6 +1,7 @@
 import type { NativeModelOption } from "./types";
 import { nativeCodingAgentForHarness } from "./nativeCodingAgents";
-import { codexEffortLevelsForModel, findNativeModelOption } from "./codexNativeModels";
+import { codexEffortLevelsForModel } from "./codexNativeModels";
+import { findModelLabelOption } from "./composerModelLabel";
 import { effortLevelsForFamily, supportsEffortControl } from "./sessionCapabilities";
 
 const EFFORT_LEVELS = ["low", "medium", "high"] as const;
@@ -39,10 +40,12 @@ export function selectedModelForPicker(
 ): string | null {
   if (kind === "claude" || kind === "codex") {
     const model = reportedModel || requestedModel;
-    return model ? (findNativeModelOption(options, model)?.id ?? model) : null;
+    return model ? (findModelLabelOption(options, model)?.id ?? model) : null;
   }
   return requestedModel ?? (kind === "configured" ? reportedModel : null);
 }
+
+const NO_ACP_HARNESS_IDS: ReadonlySet<string> = new Set<string>();
 
 /** Resolve unlabeled native sessions from their harness; children keep their own capabilities. */
 function effectiveWrapperLabel(
@@ -116,6 +119,7 @@ export function modelPickerKindForConv(
     | null
     | undefined,
   modelOptions: readonly NativeModelOption[] = [],
+  acpHarnessIds: ReadonlySet<string> = NO_ACP_HARNESS_IDS,
 ): NativeModelPickerKind | null {
   switch (effectiveWrapperLabel(conv)) {
     case "claude-code-native-ui":
@@ -143,9 +147,15 @@ export function modelPickerKindForConv(
       return "pi";
     default:
       if (conv?.inferenceConfigured) return "configured";
-      // Generic ACP sessions carry no wrapper label; the server canonicalizes
-      // ``acp:<slug>`` ids to "acp" in the snapshot's harness field.
-      if (conv?.harness === "acp" && modelOptions.length > 1) return "acp";
+      // ACP sessions carry no wrapper label; the server canonicalizes
+      // ``acp:<slug>`` ids to "acp", and builtin ACP rows keep their own id.
+      if (
+        conv?.harness &&
+        (conv.harness === "acp" || acpHarnessIds.has(conv.harness)) &&
+        modelOptions.length > 1
+      ) {
+        return "acp";
+      }
       return null;
   }
 }

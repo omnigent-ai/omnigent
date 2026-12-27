@@ -26,6 +26,7 @@ def test_host_janitor_covers_global_runner_cleanup() -> None:
         "opencode_process_registry",
         "terminal_orphans",
         "native_bridge_orphans",
+        "working_copy_snapshot_stores",
     ]
     assert janitor._stage_skip_reasons == {
         "native_bridge_orphans": frozenset({"runner_superseded"})

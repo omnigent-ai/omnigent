@@ -281,32 +281,37 @@ def test_non_markdown_edit_autosaves(page: Page, seeded_python: tuple[str, str, 
 
 
 def test_large_markdown_source_autosaves(page: Page, seeded_session: tuple[str, str]) -> None:
-    """Source fallback preserves the whole file and stays mounted across a smaller save."""
+    """Over-limit Markdown opens in source, and stays there across a smaller save."""
     base_url, session_id = seeded_session
     path = "large-autosave.md"
     line = "A paragraph in a large Markdown document.\n\n"
-    original = "# Large document\n\n" + line * (1024 * 1024 // len(line) + 1)
+    original = "# Large document\n\n" + line * (1024 * 1024 // len(line) + 4096)
     original += "Large document end.\n"
     _seed_file(base_url, session_id, path, original)
     try:
         page.goto(f"{base_url}/c/{session_id}?file={path}")
         viewer = page.locator('[data-testid="file-viewer"]:visible')
+        expect(viewer.locator(".monaco-editor")).to_be_visible(timeout=30_000)
+        expect(viewer.locator(".tiptap")).to_have_count(0)
         expect(
-            viewer.get_by_text("Large Markdown file opened as source", exact=False)
+            viewer.get_by_text("Large Markdown file edited as source", exact=False)
         ).to_be_visible()
         editor = viewer.locator(".monaco-editor")
         expect(editor).to_be_visible(timeout=30_000)
         expect(viewer.locator(".tiptap")).to_have_count(0)
-        expect(viewer.get_by_role("button", name="View mode", exact=False)).to_have_count(0)
         viewer.locator(".view-lines").click()
         page.keyboard.press("ControlOrMeta+End")
         expect(viewer.locator(".view-lines")).to_contain_text("Large document end.")
         page.keyboard.press("ControlOrMeta+Home")
         sentinel = "# Saved large Markdown\n"
-        page.keyboard.type(sentinel)
+        # Typing a document word can open Monaco suggestions, making Enter accept
+        # a suggestion instead of starting a new line. Insert the text literally.
+        page.keyboard.insert_text(sentinel)
         assert _wait_for_persisted(base_url, session_id, path, sentinel) == sentinel + original
         page.reload()
-        expect(viewer.locator(".view-lines")).to_contain_text("Saved large Markdown")
+        expect(viewer.locator(".view-lines")).to_contain_text(
+            "Saved large Markdown", timeout=30_000
+        )
         viewer.locator(".view-lines").click()
         page.keyboard.press("ControlOrMeta+f")
         search = editor.get_by_role("textbox", name="Find", exact=True)
@@ -316,7 +321,7 @@ def test_large_markdown_source_autosaves(page: Page, seeded_session: tuple[str, 
         page.keyboard.press("Escape")
         page.keyboard.press("ControlOrMeta+a")
         small = "# Smaller saved document\n"
-        page.keyboard.type(small)
+        page.keyboard.insert_text(small)
         assert _wait_for_persisted(base_url, session_id, path, small) == small
         expect(editor).to_be_visible()
         page.keyboard.type("Another edit after shrinking.")

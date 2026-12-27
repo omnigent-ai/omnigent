@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+
+from omnigent.policies.builtins.safety import (
+    PI_NATIVE_ASK_ONLY_PATH_TOOLS,
+    PI_NATIVE_NO_ASK_TOOLS,
+)
 
 
 def test_pi_native_extension_js_unit_suite() -> None:
@@ -340,6 +346,22 @@ def test_usage_accumulates_and_dedupes_across_messages(tmp_path: Path) -> None:
   assert.equal(last.cumulative_input_tokens, 350);
   assert.equal(last.cumulative_output_tokens, 100);
   assert.equal(last.cumulative_cache_read_input_tokens, 50);
+  // context_tokens is the latest message's occupancy, not a cumulative sum.
+  assert.equal(usage[0].data.context_tokens, 140);
+  assert.equal(last.context_tokens, 310);
+
+  // Post-compaction: the context fill shrinks but must still POST (gauge, not sum).
+  await handlers.message_end({
+    message: {
+      id: "msg-c",
+      role: "assistant",
+      model: "databricks-claude-sonnet-4-6",
+      usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60 },
+    },
+  }, ctx);
+  const after = usageEvents();
+  assert.equal(after.length, 3, JSON.stringify(postedEvents));
+  assert.equal(after[2].data.context_tokens, 60);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
@@ -1187,13 +1209,89 @@ def test_assistant_delivery_failure_is_reported_and_400_is_not_retried(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("kind", ["tool_call", "tool_result", "reasoning", "user"])
+@pytest.mark.parametrize(
+    "path", ["interactive", "extension", "queued-without-input", "expanded-template"]
+)
+def test_terminal_prompts_appear_in_chat_exactly_once(tmp_path: Path, path: str) -> None:
+    """A prompt appears once whether Pi fired ``input``, skipped it, or expanded the text."""
+    script = (
+        _ASSISTANT_DURABILITY_HARNESS
+        + r"""
+(async () => {
+  const path = process.argv[3];
+  const typed = path === 'expanded-template' ? '/review same prompt' : 'same prompt';
+  const consumed = 'same prompt';
+  const hasInputEvent = path !== 'queued-without-input';
+  const source = path === 'extension' ? 'extension' : 'interactive';
+  for (let timestamp = 1; timestamp <= 2; timestamp++) {
+    if (hasInputEvent) await handlers.input({text: typed, source}, ctx);
+    const message = {role: 'user', timestamp, content: [{type: 'text', text: consumed}]};
+    await handlers.message_start({message}, ctx);
+    await handlers.message_end({message}, ctx);
+  }
+  // Assistant starts never create user bubbles.
+  await handlers.message_start({message: {role: 'assistant',
+    content: [{type: 'text', text: 'answer'}]}}, ctx);
+  await handlers.session_shutdown();
+  const users = posted.filter(event => event.type === 'external_conversation_item' &&
+    event.data.item_data.role === 'user');
+  assert.equal(users.length, 2, 'every prompt must appear exactly once');
+  assert.deepEqual(users.map(event => event.data.item_data.content), [
+    [{type: 'input_text', text: typed}],
+    [{type: 'input_text', text: typed}],
+  ]);
+  assert.notEqual(users[0].data.source_id, users[1].data.source_id);
+})().catch(error => { process.stderr.write(String(error)); process.exit(1); });
+"""
+    )
+    result = _run_node(script, str(_extension_path()), str(tmp_path), path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_unconsumed_prompts_reset_when_pi_goes_idle(tmp_path: Path) -> None:
+    """A prompt Pi accepted but never consumed must not hide a later prompt."""
+    script = (
+        _ASSISTANT_DURABILITY_HARNESS
+        + r"""
+(async () => {
+  // Accepted, then discarded from Pi's queue (or handled as an extension command).
+  await handlers.input({text: 'discarded prompt', source: 'interactive'}, ctx);
+  await handlers.agent_start({}, ctx);
+  await handlers.agent_end({}, ctx);
+  await handlers.message_start({message: {role: 'user',
+    content: [{type: 'text', text: 'later prompt'}]}}, ctx);
+  // A queued follow-up at agent_end is still pending, so it is not forgotten.
+  await handlers.input({text: 'queued follow-up', source: 'interactive'}, ctx);
+  await handlers.agent_start({}, ctx);
+  ctx.hasPendingMessages = () => true;
+  await handlers.agent_end({}, ctx);
+  await handlers.message_start({message: {role: 'user',
+    content: [{type: 'text', text: 'queued follow-up'}]}}, ctx);
+  await handlers.session_shutdown();
+  const users = posted.filter(event => event.type === 'external_conversation_item' &&
+    event.data.item_data.role === 'user').map(event => event.data.item_data.content[0].text);
+  assert.deepEqual(users, ['discarded prompt', 'later prompt', 'queued follow-up']);
+})().catch(error => { process.stderr.write(String(error)); process.exit(1); });
+"""
+    )
+    result = _run_node(script, str(_extension_path()), str(tmp_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("kind", ["tool_call", "tool_result", "reasoning", "user", "compaction"])
 def test_history_items_retry_without_losing_identity(tmp_path: Path, kind: str) -> None:
     script = (
         _ASSISTANT_DURABILITY_HARNESS
         + r"""
 (async () => {
   const kind = process.argv[3];
+  ctx.sessionManager = {
+    getSessionId: () => "native-1",
+    buildSessionProjection: () => ({
+      entries: [{ sourceEntry: { type: "compaction", id: "boundary", summary: "checkpoint" } }],
+      messages: [{ role: "compactionSummary", summary: "checkpoint", tokensBefore: 100 }],
+    }),
+  };
   const events = {
     tool_call: ["message_update", { assistantMessageEvent: {
       type: "toolcall_end", toolCall: { id: "call-1", name: "read", arguments: { path: "a" } },
@@ -1205,6 +1303,7 @@ def test_history_items_retry_without_losing_identity(tmp_path: Path, kind: str) 
       type: "thinking_end", contentIndex: 0, content: "plan",
     } }],
     user: ["input", { text: "terminal prompt", source: "extension" }],
+    compaction: ["session_compact", {}],
   };
   if (kind === "tool_result") {
     await handlers.message_update(events.tool_call[1], ctx);
@@ -1224,6 +1323,9 @@ def test_history_items_retry_without_losing_identity(tmp_path: Path, kind: str) 
   await settleHistory();
   assert.match(diagnostics.join("\n"), /Failed to persist.*HTTP 503/);
   assert.deepEqual(retryDelays, [1000, 2000, 4000, 8000]);
+  assert.deepEqual(
+    notices, kind === "compaction" ? ["Omnigent could not save the compaction checkpoint."] : [],
+  );
   let items = posted.filter((body) => body.type === "external_conversation_item");
   assert.equal(items.length, 5);
   assert.ok(items[0].data.source_id);
@@ -1234,7 +1336,8 @@ def test_history_items_retry_without_losing_identity(tmp_path: Path, kind: str) 
   await settleHistory();
   items = posted.filter((body) => body.type === "external_conversation_item");
   assert.equal(items.length, 6);
-  if (kind !== "user") {
+  if (kind === "compaction") assert.equal(items[5].data.source_id, items[0].data.source_id);
+  if (kind !== "user" && kind !== "compaction") {
     // A rejected delivery remains eligible; accepted callbacks are suppressed.
     assert.deepEqual(items[0], items[5]);
     await invoke();
@@ -1249,6 +1352,214 @@ def test_history_items_retry_without_losing_identity(tmp_path: Path, kind: str) 
 """
     )
     result = _run_node(script, str(_extension_path()), str(tmp_path), kind)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("receipt", ["valid", "unreadable", "absent", "timeout"])
+def test_compaction_snapshot_orders_history_and_tolerates_receipts(
+    tmp_path: Path, receipt: str
+) -> None:
+    script = (
+        _ASSISTANT_DURABILITY_HARNESS
+        + r"""
+(async () => {
+  const receiptMode = process.argv[3];
+  const messages = [
+    { role: "system", content: "", sections: {tools: "read"} },
+    { role: "compactionSummary", summary: "checkpoint", tokensBefore: 9000 },
+    { role: "branchSummary", summary: "branch work", fromId: "branch-1" },
+    { role: "user", content: [
+      {type: "text", text: "look"}, {type: "image", data: "SU1BR0U=", mimeType: "image/png"},
+    ] },
+    { role: "custom", customType: "note", content: "extension note", display: true },
+    { role: "assistant", content: [
+      { type: "thinking", thinking: "hidden reasoning" },
+      { type: "text", text: "reading" },
+      { type: "toolCall", id: "read-1", name: "read", arguments: {path: "a"} },
+    ] },
+    { role: "toolResult", toolCallId: "read-1", toolName: "read",
+      content: [{type: "text", text: "retained result"}] },
+    { role: "bashExecution", command: "ls", output: "in context", exitCode: 0 },
+    { role: "bashExecution", command: "make", output: "", exitCode: 2 },
+    { role: "bashExecution", command: "sleep 9", output: "partial", exitCode: null,
+      cancelled: true },
+    { role: "bashExecution", command: "cat big", output: "head", exitCode: 0, truncated: true,
+      fullOutputPath: "/tmp/full.log" },
+    { role: "bashExecution", command: "cat .env", output: "excluded", excludeFromContext: true },
+  ];
+  const userText = (text) => ({
+    type: "message", role: "user", content: [{type: "input_text", text}],
+  });
+  const expectedSnapshot = [
+    userText(
+      "The conversation history before this point was compacted into the following summary:" +
+      "\n\n<summary>\ncheckpoint\n</summary>",
+    ),
+    userText(
+      "The following is a summary of a branch that this conversation came back from:" +
+      "\n\n<summary>\nbranch work</summary>",
+    ),
+    userText("look"),
+    userText("extension note"),
+    { type: "message", role: "assistant", content: [{type: "output_text", text: "reading"}] },
+    { type: "function_call", call_id: "read-1", name: "read", arguments: '{"path":"a"}' },
+    { type: "function_call_output", call_id: "read-1", output: "retained result" },
+    userText("Ran `ls`\n```\nin context\n```"),
+    userText("Ran `make`\n(no output)\n\nCommand exited with code 2"),
+    userText("Ran `sleep 9`\n```\npartial\n```\n\n(command cancelled)"),
+    userText("Ran `cat big`\n```\nhead\n```\n\n[Output truncated. Full output: /tmp/full.log]"),
+  ];
+  ctx.sessionManager = {
+    getSessionId: () => "native-1",
+    buildSessionProjection: () => ({
+      entries: [{ sourceEntry: { type: "compaction", id: "latest", summary: "checkpoint" } }],
+      messages,
+    }),
+  };
+  let release;
+  global.fetch = async (_url, request) => {
+    const body = JSON.parse(request.body);
+    posted.push(body);
+    if (body.data.item_type === "message") {
+      await new Promise(resolve => { release = resolve; });
+    }
+    const response = { ok: true, status: 200 };
+    if (receiptMode !== "absent") response.json = async () => {
+      if (receiptMode === "unreadable") throw new Error("receipt truncated after commit");
+      if (receiptMode === "timeout") await new Promise((_resolve, reject) => {
+        const fail = () => reject(new Error("receipt timed out"));
+        if (request.signal.aborted) return fail();
+        request.signal.addEventListener("abort", fail);
+      });
+      return { item_id: "persisted-user" };
+    };
+    return response;
+  };
+  await handlers.input({text: "covered input", source: "extension"}, ctx);
+  // Repeated summary text can make Pi's event point at an older checkpoint.
+  const compacting = handlers.session_compact(
+    {compactionEntry: {id: "old", summary: "checkpoint"}}, ctx,
+  );
+  messages[6].content[0].text = "later mutation";
+  assert.equal(posted.length, 1, "checkpoint cannot overtake pending history");
+  release();
+  await compacting;
+  assert.equal(posted.length, 2);
+  const compact = posted[1].data;
+  assert.equal(compact.item_type, "compaction");
+  assert.equal(compact.source_id, "pi:compaction:native-1:latest");
+  assert.equal(compact.item_data.window_id, "latest");
+  assert.equal(compact.item_data.summary, "checkpoint");
+  assert.equal(compact.item_data.last_item_id,
+    receiptMode === "valid" ? "persisted-user" : "compact_boundary_session-1");
+  assert.deepEqual(compact.item_data.compacted_messages, expectedSnapshot);
+  assert.deepEqual(retryDelays, []);
+  assert.deepEqual(diagnostics, []);
+  assert.deepEqual(notices, []);
+  // After compaction Pi flushes the prompts it held back. The accepted prompt
+  // is consumed first and must not be persisted twice. The first flushed
+  // prompt arrives through ``input``; older Pi delivers the rest with
+  // steer()/followUp(), which never fire ``input``. Each must appear once,
+  // after the checkpoint, in consumption order.
+  const consume = (text) => handlers.message_start(
+    {message: {role: "user", content: [{type: "text", text}]}}, ctx,
+  );
+  await consume("covered input");
+  await settleHistory();
+  assert.equal(posted.length, 2, "an accepted prompt is not persisted again when consumed");
+  const items = () => posted.filter((event) => event.type === "external_conversation_item");
+  const releaseOnce = async (count) => {
+    while (items().length < count) await settleHistory();
+    release();
+  };
+  await handlers.input({text: "flushed via prompt", source: "interactive"}, ctx);
+  await releaseOnce(3);
+  await consume("flushed via prompt");
+  await consume("flushed via steer");
+  await releaseOnce(4);
+  await settleHistory();
+  const flushed = items().slice(2);
+  assert.deepEqual(
+    flushed.map((event) => [event.data.item_type, event.data.item_data.content[0].text]),
+    [["message", "flushed via prompt"], ["message", "flushed via steer"]],
+    JSON.stringify(posted.map((event) => [event.type, event.data && event.data.item_type])),
+  );
+  assert.notEqual(flushed[0].data.source_id, flushed[1].data.source_id);
+})().catch((error) => { process.stderr.write(String(error)); process.exit(1); });
+"""
+    )
+    result = _run_node(script, str(_extension_path()), str(tmp_path), receipt)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "unsupported",
+        "projection_error",
+        "unreadable_message",
+        "no_checkpoint",
+        "session_id_error",
+        "stalled",
+    ],
+)
+def test_compaction_snapshot_failures_do_not_block_pi(tmp_path: Path, failure: str) -> None:
+    script = (
+        _ASSISTANT_DURABILITY_HARNESS
+        + r"""
+(async () => {
+  const failure = process.argv[3];
+  const projection = {
+    entries: [{ sourceEntry: { type: "compaction", id: "latest", summary: "checkpoint" } }],
+    messages: [{ role: "compactionSummary", summary: "checkpoint", tokensBefore: 1 }],
+  };
+  ctx.sessionManager = { getSessionId: () => {
+    if (failure === "session_id_error") throw new Error("session id unavailable");
+    return "native-1";
+  } };
+  if (failure === "no_checkpoint") projection.entries = [{ sourceEntry: { type: "message" } }];
+  if (failure !== "unsupported") {
+    ctx.sessionManager.buildSessionProjection = () => {
+      if (failure === "projection_error") throw new Error("projection failed");
+      return projection;
+    };
+  }
+  if (failure === "unreadable_message") {
+    projection.messages.push({ role: "custom", get content() { throw new Error("unreadable"); } });
+  }
+  let budgetWaits = 0;
+  if (failure === "stalled") {
+    global.fetch = async (_url, request) => {
+      posted.push(JSON.parse(request.body));
+      return new Promise(() => {});
+    };
+    await handlers.input({ text: "stuck input", source: "extension" }, ctx);
+    const harnessSetTimeout = global.setTimeout;
+    global.setTimeout = (callback, delay, ...args) => {
+      if (delay !== 30000) return harnessSetTimeout(callback, delay, ...args);
+      budgetWaits += 1;
+      queueMicrotask(() => callback(...args));
+      return {};
+    };
+  }
+  let guard;
+  await Promise.race([
+    handlers.session_compact({}, ctx),
+    new Promise((_resolve, reject) => {
+      guard = originalSetTimeout(() => reject(new Error("session_compact blocked Pi")), 2000);
+    }),
+  ]).finally(() => clearTimeout(guard));
+  const items = posted.filter((body) => body.type === "external_conversation_item");
+  const itemTypes = items.map((body) => body.data.item_type);
+  assert.deepEqual(itemTypes, failure === "stalled" ? ["message"] : []);
+  assert.equal(budgetWaits, failure === "stalled" ? 1 : 0);
+  const failed = failure !== "unsupported" && failure !== "stalled";
+  assert.deepEqual(notices, failed ? ["Omnigent could not save the compaction checkpoint."] : []);
+  if (failed) assert.match(diagnostics.join("\n"), /Compaction snapshot failed/);
+})().catch((error) => { process.stderr.write(String(error)); process.exit(1); });
+"""
+    )
+    result = _run_node(script, str(_extension_path()), str(tmp_path), failure)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -1667,7 +1978,11 @@ def test_registers_omnigent_tools_and_execute_round_trips(tmp_path: Path) -> Non
     flat tool list (as the runner now writes). Asserts each tool is registered
     via ``pi.registerTool`` with its schema, and that calling a registered
     tool's ``execute`` POSTs a JSON-RPC ``tools/call`` to the Omnigent server's
-    ``/v1/sessions/{id}/mcp`` proxy and returns the tool output to Pi.
+    ``/v1/sessions/{id}/mcp`` proxy and returns the tool output to Pi. A Factory
+    tool goes to the runner relay's ``/tool`` route instead, and fails closed
+    without calling ``/mcp`` when the relay is missing. In ask mode, each tool the
+    server asks before goes to the relay's ask-only path, and the relay's error, as
+    from an older server, comes back to Pi as an error.
     """
     node = shutil.which("node")
     if node is None:
@@ -1691,6 +2006,18 @@ const tmpDir = process.argv[2];
 const inboxDir = path.join(tmpDir, "inbox");
 const configPath = path.join(tmpDir, "config.json");
 
+const askTools = [
+  "_omnigent_factory__project_ticket_file",
+  "sys_terminal_launch",
+  "sys_terminal_send",
+  "sys_session_create",
+  "sys_scheduled_task_create",
+  "sys_scheduled_task_update",
+  "sys_reminder_set",
+  "sys_watch_set",
+  "sys_call_async",
+];
+
 fs.mkdirSync(inboxDir, { recursive: true });
 fs.writeFileSync(
   configPath,
@@ -1699,7 +2026,14 @@ fs.writeFileSync(
     sessionId: "conv_abc",
     inboxDir,
     authHeaders: { authorization: "Bearer test" },
+    relayUrl: "http://127.0.0.1:4321",
+    relayToken: "relay-test",
     tools: [
+      {
+        name: "_omnigent_factory__ticket_list",
+        description: "List the project's tickets",
+        parameters: { type: "object", properties: {} },
+      },
       {
         name: "sys_os_read",
         description: "Read a file from the OS environment",
@@ -1714,6 +2048,7 @@ fs.writeFileSync(
         description: "Run a shell command",
         parameters: { type: "object", properties: {} },
       },
+      ...askTools.map((name) => ({ name, parameters: { type: "object", properties: {} } })),
     ],
   }),
 );
@@ -1723,8 +2058,20 @@ process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
 // Capture every fetch so we can assert the execute() round-trip hits /mcp with
 // a JSON-RPC tools/call and the right auth headers.
 const fetchCalls = [];
+let toolResult = { content: [{ type: "text", text: '{"tickets": []}' }] };
+// An older relay doesn't serve /tool/pi-ask, so it answers 404.
+let piAskStatus = 200;
 global.fetch = async (url, request) => {
   fetchCalls.push({ url, request });
+  if (url.endsWith("/tool") || url.endsWith("/tool/pi-ask")) {
+    const status = url.endsWith("/tool/pi-ask") ? piAskStatus : 200;
+    // The relay sends heartbeat newlines, then one MCP tool-result line.
+    return {
+      ok: status === 200,
+      status,
+      async text() { return `\n\n${JSON.stringify(toolResult)}\n`; },
+    };
+  }
   // Mimic the Omnigent /mcp proxy success envelope.
   return {
     ok: true,
@@ -1741,8 +2088,13 @@ global.fetch = async (url, request) => {
 global.setInterval = () => ({ fakeInterval: true });
 
 const registered = {};
+const flagValues = {};
 const pi = {
   registerCommand() {},
+  registerFlag() {},
+  getFlag(name) {
+    return flagValues[name];
+  },
   on() {},
   registerTool(spec) {
     registered[spec.name] = spec;
@@ -1790,6 +2142,70 @@ require(extensionPath)(pi);
   assert.equal(result.content[0].type, "text");
   assert.equal(result.content[0].text, "file contents here");
   assert.equal(result.isError, false);
+
+  // A Factory tool goes to the runner relay with its own token.
+  fetchCalls.length = 0;
+  const factoryTool = registered._omnigent_factory__ticket_list;
+  const factory = await factoryTool.execute("call-2", { stage: "open" });
+  assert.equal(fetchCalls.length, 1, JSON.stringify(fetchCalls));
+  assert.equal(fetchCalls[0].url, "http://127.0.0.1:4321/tool");
+  assert.equal(fetchCalls[0].request.headers.authorization, "Bearer relay-test");
+  assert.deepEqual(JSON.parse(fetchCalls[0].request.body), {
+    name: "_omnigent_factory__ticket_list",
+    arguments: { stage: "open" },
+  });
+  assert.deepEqual(factory, {
+    content: [{ type: "text", text: '{"tickets": []}' }],
+    isError: false,
+  });
+
+  // Outside ask mode a terminal command goes to /mcp as before.
+  fetchCalls.length = 0;
+  await registered.sys_terminal_launch.execute("call-4", { terminal: "bash" });
+  assert.equal(fetchCalls[0].url, "http://omnigent.test/v1/sessions/conv_abc/mcp");
+
+  // In ask mode, a tool the server asks before goes to the relay's ask-only path and
+  // nowhere else. An older relay's 404 blocks it, as does the relay's error from an
+  // older server.
+  flagValues["omnigent-approval"] = "ask";
+  toolResult = { content: [{ type: "text", text: "wasn't run" }], isError: true };
+  for (const name of askTools) {
+    for (const status of [404, 200]) {
+      piAskStatus = status;
+      fetchCalls.length = 0;
+      const blocked = await registered[name].execute("call-ask", { terminal: "bash" });
+      assert.deepEqual(
+        fetchCalls.map((call) => call.url),
+        ["http://127.0.0.1:4321/tool/pi-ask"],
+      );
+      assert.deepEqual(JSON.parse(fetchCalls[0].request.body), {
+        name,
+        arguments: { terminal: "bash" },
+      });
+      assert.equal(blocked.isError, true);
+      assert.match(
+        blocked.content[0].text,
+        status === 404 ? /this Omnigent runner can't ask before it/ : /wasn't run/,
+      );
+    }
+  }
+  piAskStatus = 200;
+  // Other bridged tools keep their route in ask mode.
+  fetchCalls.length = 0;
+  await registered.sys_os_read.execute("call-5", { path: "/etc/hosts" });
+  assert.equal(fetchCalls[0].url, "http://omnigent.test/v1/sessions/conv_abc/mcp");
+  delete flagValues["omnigent-approval"];
+
+  // Without the relay, a Factory tool fails closed and never reaches /mcp.
+  const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  delete config.relayUrl;
+  delete config.relayToken;
+  fs.writeFileSync(configPath, JSON.stringify(config));
+  fetchCalls.length = 0;
+  const noRelay = await factoryTool.execute("call-3", {});
+  assert.equal(fetchCalls.length, 0, JSON.stringify(fetchCalls));
+  assert.equal(noRelay.isError, true);
+  assert.match(noRelay.content[0].text, /tool relay is not available/);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
@@ -3163,6 +3579,7 @@ fs.writeFileSync(
     serverUrl: "http://omnigent.test",
     sessionId: "session-1",
     authHeaders: { authorization: "Bearer test" },
+    ...(fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {}),
   }),
 );
 process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
@@ -3245,8 +3662,17 @@ global.clearTimeout = () => {};
 global.setInterval = () => ({ fakeInterval: true });
 
 const handlers = {};
+// CLI flags the extension registers, and the values a test launches Pi with.
+const registeredFlags = {};
+const flagValues = {};
 const pi = {
   registerCommand() {},
+  registerFlag(name, options) {
+    registeredFlags[name] = options;
+  },
+  getFlag(name) {
+    return name in registeredFlags ? flagValues[name] : undefined;
+  },
   on(eventName, handler) {
     handlers[eventName] = handler;
   },
@@ -3387,6 +3813,77 @@ def test_policy_ask_parks_then_resolves_deny(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
+def test_ask_mode_needs_the_server_to_confirm_it_asked(tmp_path: Path) -> None:
+    """In ask mode an ALLOW runs a change only when the server says it asked.
+
+    A server without Pi's ask mode allows ``edit`` without asking, so that ALLOW
+    blocks; a read still runs on it. Without a server to ask, a change blocks too.
+    """
+    body = r"""
+(async () => {
+  assert.equal(registeredFlags["omnigent-approval"].type, "string");
+  const call = (toolName) =>
+    handlers.tool_call({ toolCallId: toolName, toolName, input: { path: "a.txt" } }, ctx);
+  const confirmed = (_b) =>
+    makeJsonResponse({ result: "POLICY_ACTION_ALLOW", permission_mode: "ask" });
+  const unconfirmed = (_b) => makeJsonResponse({ result: "POLICY_ACTION_ALLOW" });
+  const answer = (...responses) => {
+    responders = responses;
+    evalCallCount = 0;
+  };
+
+  // Launched without the flag: an ordinary ALLOW runs every tool.
+  answer(unconfirmed);
+  assert.equal(await call("edit"), undefined);
+
+  flagValues["omnigent-approval"] = "ask";
+  answer(unconfirmed, unconfirmed, unconfirmed, unconfirmed);
+  const blocked = await call("edit");
+  assert.equal(blocked.block, true);
+  assert.match(blocked.reason, /didn't confirm it asked/);
+  assert.equal(await call("read"), undefined);
+  assert.equal(await call("manage_todo_list"), undefined);
+  assert.equal((await call("bash")).block, true);
+
+  answer(confirmed);
+  assert.equal(await call("edit"), undefined);
+
+  // A value this extension doesn't know asks too.
+  flagValues["omnigent-approval"] = "something-newer";
+  answer(unconfirmed);
+  assert.equal((await call("write")).block, true);
+
+  // No server to ask: the change blocks, a read runs.
+  flagValues["omnigent-approval"] = "ask";
+  global.fetch = undefined;
+  const unlinked = await call("edit");
+  assert.equal(unlinked.block, true);
+  assert.match(unlinked.reason, /isn't linked/);
+  assert.equal(await call("ls"), undefined);
+})().catch((error) => {
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+"""
+    _run_policy_node_script(_extension_path(), tmp_path, body)
+
+
+@pytest.mark.parametrize(
+    ("js_name", "server_tools"),
+    [
+        ("PI_NO_ASK_TOOLS", PI_NATIVE_NO_ASK_TOOLS),
+        ("PI_ASK_ONLY_TOOLS", PI_NATIVE_ASK_ONLY_PATH_TOOLS),
+    ],
+)
+def test_ask_mode_tool_sets_match_the_server(js_name: str, server_tools: frozenset[str]) -> None:
+    """The extension's ask-mode tool sets match the server guards', so both treat a tool alike."""
+    match = re.search(
+        rf"const {js_name} = new Set\(\[([^\]]*)\]\);", _extension_path().read_text()
+    )
+    assert match is not None
+    assert set(re.findall(r'"([^"]+)"', match.group(1))) == server_tools
+
+
 def test_policy_park_abort_reattaches_same_id(tmp_path: Path) -> None:
     """An aborted park (our own headers-timeout guard) re-attaches, not re-mints.
 
@@ -3476,34 +3973,91 @@ def test_policy_transient_budget_refreshes_after_park(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_transport_error_fails_closed(tmp_path: Path) -> None:
-    """A persistent transport error fails CLOSED (finding #1).
+@pytest.mark.parametrize(
+    ("failure", "recovery_ms"),
+    [(fault, recovery) for fault in ["transport", "503"] for recovery in [60_000, 200_000]]
+    + [
+        ("connect-timeout", 200_000),
+        ("relay-connect-timeout", 200_000),
+        ("held-then-outage", 260_000),
+        # Slow gateway errors must exhaust the budget rather than look like healthy holds.
+        ("slow-504", 240_000),
+    ],
+)
+def test_policy_transport_error_fails_closed(
+    tmp_path: Path, failure: str, recovery_ms: int
+) -> None:
+    # The generated config must carry the shared outage budget through the JavaScript helper.
+    from omnigent.harnesses.pi_native.bridge import write_extension_files
 
-    PHASE_TOOL_CALL is the sole enforcement point for a native connector tool,
-    so an unevaluable policy must BLOCK, not proceed. Every evaluate POST
-    throws a non-abort transport error; after the transient retry budget
-    elapses the extension returns a deny verdict (fail closed) rather than
-    null, matching omnigent.policies.types.FAIL_CLOSED_PHASES and the Python
-    native hook's fail_closed_hook_output(PreToolUse) → deny.
-    """
-    body = r"""
+    extension, _ = write_extension_files(
+        tmp_path,
+        session_id="session-1",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/session-1",
+    )
+    body = (
+        "const failure = "
+        + json.dumps(failure)
+        + "; const recoveryMs = "
+        + str(recovery_ms)
+        + r""";
 (async () => {
-  // Always throw a transport error; with fake timers collapsing the backoff
-  // the transient budget elapses quickly and the loop must fail CLOSED.
-  responders = new Array(64).fill("THROW");
+  const started = fakeNow;
+  let held = false;
+  let heldEndedAt = null;
+  const attemptStarts = [];
+  const failUntilRecovery = () => {
+    attemptStarts.push(fakeNow);
+    if (failure === "held-then-outage" && !held) {
+      if (attemptStarts.length === 1) return makeJsonResponse({}, 503);
+      held = true;
+      fakeNow += 200000;
+      heldEndedAt = fakeNow;
+      throw new TypeError("fetch failed", {cause: {code: "UND_ERR_SOCKET"}});
+    }
+    if (fakeNow - started >= recoveryMs) {
+      return makeJsonResponse({result: "POLICY_ACTION_DENY", reason: "server decision"});
+    }
+    if (failure === "slow-504") {
+      fakeNow += 20000;
+      return makeJsonResponse({}, 504);
+    }
+    if (failure.includes("connect-timeout")) {
+      fakeNow += 10000;
+      if (failure === "relay-connect-timeout") return makeJsonResponse({}, 502);
+      throw new TypeError("fetch failed", {cause: {code: "UND_ERR_CONNECT_TIMEOUT"}});
+    }
+    if (failure === "transport") throw new Error("ECONNREFUSED");
+    return makeJsonResponse({}, 503);
+  };
+  responders = new Array(64).fill(failUntilRecovery);
   const verdict = await runToolCall();
-  // Fail closed → a block verdict with the unreachable-server reason.
   assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
-  assert.match(verdict.reason, /unreachable/);
-  assert.match(verdict.reason, /failing closed/);
-  // It must have actually retried a few times before giving up (not one-shot).
-  assert.ok(evalBodies.length >= 2, "expected retries, got " + evalBodies.length);
+  if (recoveryMs < 180000 || failure === "held-then-outage") {
+    assert.equal(verdict.reason, "server decision");
+    assert.ok(fakeNow - started >= recoveryMs);
+  } else {
+    assert.match(verdict.reason, /failing closed/);
+    assert.ok(fakeNow - started >= 170000 && fakeNow - started <= 200000);
+  }
+  if (failure === "slow-504") {
+    assert.ok(fakeNow - started <= 180000, "the first slow failure must spend the budget");
+    assert.deepEqual(attemptStarts.slice(0, 3), [
+      attemptStarts[0], attemptStarts[0] + 21000, attemptStarts[0] + 43000,
+    ]);
+  }
+  if (failure === "held-then-outage") {
+    assert.equal(attemptStarts[2], heldEndedAt, "a genuine held cut reattaches immediately");
+  }
+  assert.equal(new Set(evalBodies.map(body => body._omnigent_elicitation_id)).size, 1);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
 });
 """
-    _run_policy_node_script(_extension_path(), tmp_path, body)
+    )
+    _run_policy_node_script(extension, tmp_path, body)
 
 
 @pytest.mark.parametrize("status", [403, 404, 405, 503])
@@ -3553,16 +4107,22 @@ def test_policy_4xx_fails_closed(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_malformed_body_fails_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("response_body", ["not json", "{}", '{"result":"unknown"}'])
+def test_policy_malformed_body_fails_closed(tmp_path: Path, response_body: str) -> None:
     """A 200 response with an unparseable body fails CLOSED.
 
     A malformed JSON body yields no verdict and is not retryable, so an
     unevaluable PHASE_TOOL_CALL blocks rather than proceeds.
     """
-    body = r"""
+    # Only an explicit allow verdict can release a tool; malformed objects must block.
+    body = (
+        "const responseBody = "
+        + json.dumps(response_body)
+        + ";"
+        + r"""
 (async () => {
   responders = [
-    (_b) => ({ ok: true, status: 200, text: async () => "not json" }),
+    (_b) => ({ ok: true, status: 200, text: async () => responseBody }),
   ];
   const verdict = await runToolCall();
   assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
@@ -3573,6 +4133,7 @@ def test_policy_malformed_body_fails_closed(tmp_path: Path) -> None:
   process.exit(1);
 });
 """
+    )
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
@@ -3908,7 +4469,10 @@ def test_inbox_model_change_unknown_model_posts_error(tmp_path: Path) -> None:
     _run_extension_script(node, _extension_path(), script)
 
 
-def test_input_waits_for_inbox_model_change_to_settle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("next_change", [None, "effort", "model"])
+def test_input_waits_for_inbox_model_change_to_settle(
+    tmp_path: Path, next_change: str | None
+) -> None:
     """A routed web turn runs on the routed model, not the old one.
 
     The executor queues ``model_change`` then ``user_message``; the poller
@@ -3922,25 +4486,46 @@ def test_input_waits_for_inbox_model_change_to_settle(tmp_path: Path) -> None:
 
     script = (
         _MODEL_SWITCH_HARNESS
+        + f"const nextChange = {json.dumps(next_change)};\n"
         + r"""
 (async () => {
   let committed = null;
+  let thinking = "off";
+  pi.setThinkingLevel = async (level) => {
+    await sleep(20);
+    thinking = committed ? level : "off";
+  };
   pi.setModel = async (model) => {
     setModelCalls.push(model);
     await sleep(150); // Pi's checkAuth before agent.state.model is set
     committed = model.id;
+    thinking = "off"; // Pi may restore the target model's own default.
     return true;
   };
   await handlers.session_start({}, ctx);
   const file = path.join(inboxDir, "000-model.json");
   fs.writeFileSync(
     file,
-    JSON.stringify({ id: "m1", type: "model_change", model: "databricks-claude-opus-4-1" }),
+    JSON.stringify({
+      id: "m1", type: "model_change",
+      model: "databricks-claude-opus-4-1", thinkingLevel: "medium",
+    }),
   );
+  if (nextChange) {
+    fs.writeFileSync(path.join(inboxDir, "001-settings.json"), JSON.stringify(
+      nextChange === "effort"
+        ? {id: "e2", type: "thinking_level_change", thinkingLevel: "high"}
+        : {id: "m2", type: "model_change",
+           model: "databricks-claude-sonnet-4-6", thinkingLevel: "low"}
+    ));
+  }
   while (fs.existsSync(file)) await sleep(10);
   assert.equal(committed, null); // still in flight
   await handlers.input({ text: "routed turn", source: "extension" }, ctx);
-  assert.equal(committed, "databricks-claude-opus-4-1");
+  assert.equal(committed, nextChange === "model"
+    ? "databricks-claude-sonnet-4-6" : "databricks-claude-opus-4-1");
+  assert.equal(thinking,
+    nextChange === "model" ? "low" : nextChange === "effort" ? "high" : "medium");
   finish();
 })().catch((error) => {
   finish();
@@ -4045,6 +4630,46 @@ def test_tui_prompt_route_turn_failure_fails_open(tmp_path: Path) -> None:
       (e) => e.type === "external_conversation_item" && e.data.item_data.role === "user",
     ),
   );
+  finish();
+})().catch((error) => {
+  finish();
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+"""
+    )
+    _run_extension_script(node, _extension_path(), script)
+
+
+def test_tui_prompt_is_mirrored_before_route_turn_settles(tmp_path: Path) -> None:
+    """Chat shows the prompt while turn routing is still in flight or hung."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required for the pi-native extension e2e test")
+
+    script = (
+        _MODEL_SWITCH_HARNESS
+        + r"""
+(async () => {
+  let routeCalls = 0;
+  global.fetch = async (url, request) => {
+    if (url.endsWith("/hooks/route-turn")) {
+      routeCalls += 1;
+      return new Promise(() => {});
+    }
+    posted.push(JSON.parse(request.body));
+    return { ok: true };
+  };
+  await handlers.session_start({}, ctx);
+  const pending = handlers.input({ text: "one", source: "interactive" }, ctx);
+  await new Promise(setImmediate);
+  assert.equal(routeCalls, 1);
+  const users = posted.filter(
+    (e) => e.type === "external_conversation_item" && e.data.item_data.role === "user",
+  );
+  assert.equal(users.length, 1, "the prompt must be mirrored before routing settles");
+  assert.deepEqual(users[0].data.item_data.content, [{ type: "input_text", text: "one" }]);
+  void pending;
   finish();
 })().catch((error) => {
   finish();
@@ -4451,7 +5076,9 @@ def test_idle_send_stays_a_follow_up() -> None:
     A user message polled while the agent is IDLE keeps follow-up delivery.
 
     With no active turn there is nothing to steer into; ``followUp`` starts
-    the next turn immediately, preserving initiating-message behavior.
+    the next turn immediately, preserving initiating-message behavior. Only a
+    leading ``/skill:`` command also asks Pi to expand it, multi-line brief
+    included; other text, slash commands included, stays literal.
     """
     node = shutil.which("node")
     if node is None:
@@ -4462,10 +5089,18 @@ def test_idle_send_stays_a_follow_up() -> None:
         + r"""
 (async () => {
   await handlers.session_start({}, { isIdle: () => true, abort() {} });
-  enqueue("start a new turn");
+  const literal = [
+    "start a new turn",
+    "Plain text naming /skill:setup-project",
+    "/compact keep it",
+    "$setup-project",
+  ];
+  const skill = "/skill:setup-project Triage escalations.\nAsk me for the repos.";
+  for (const content of [...literal, skill]) enqueue(content);
   await drain();
   assert.deepEqual(sends, [
-    { content: "start a new turn", options: { deliverAs: "followUp" } },
+    ...literal.map((content) => ({ content, options: { deliverAs: "followUp" } })),
+    { content: skill, options: { deliverAs: "followUp", expandPromptTemplates: true } },
   ]);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
