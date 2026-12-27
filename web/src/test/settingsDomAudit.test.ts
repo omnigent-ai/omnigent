@@ -630,6 +630,35 @@ describe("an overlay of runtime choices", () => {
     ]);
   });
 
+  it("holds a part's native select of runtime choices to the same contract", () => {
+    // A native select is the list its part opens, so its options answer to that part.
+    const nativeRow = (options: string) =>
+      APPS_ROW.replace(
+        '<button role="combobox" aria-label="Default app" data-settings-control="fixture.apps:app"></button>',
+        `<select aria-label="Default app" data-settings-control="fixture.apps:app">${options}</select>`,
+      );
+    const nativeOption = (name: string, marker?: string) =>
+      `<option${marker === undefined ? "" : ` data-settings-runtime-choice="${marker}"`}>${name}</option>`;
+    expect(
+      auditApps(
+        nativeRow(`${nativeOption("None")}${nativeOption("Omnigent Canary", "fixture.apps:app")}`),
+        "",
+      ),
+    ).toEqual([]);
+    expect(
+      auditApps(
+        nativeRow(
+          `${nativeOption("Omnigent")}${nativeOption("Other app", "fixture.apps")}${nativeOption(" ", "fixture.apps:app")}`,
+        ),
+        "",
+      ),
+    ).toEqual([
+      'option "Omnigent": is an option of fixture.apps:app that isn\'t marked as a runtime choice or listed as fixed',
+      'option "Other app": is a runtime choice of fixture.apps, but sits in an overlay of fixture.apps:app',
+      'option "": is a runtime choice with no name',
+    ]);
+  });
+
   it("holds every option and marker to the contract, however else it's owned", () => {
     // An unmarked option owned as the part itself, and a native option marked for another row.
     const ownedOption = `<div role="option" aria-label="Default app" data-settings-control="fixture.apps:app">Default app</div>`;

@@ -281,11 +281,6 @@ interface ScenarioAction {
   origin?: string;
   /** Puts the page where its opener shows, such as starting a selection, before the origin's proof. */
   prepare?: () => Promise<void>;
-  /**
-   * A native select's list, which is the select's own options: they're on the page before `open`
-   * runs, so opening it adds nothing to the page, and its witness is one of them.
-   */
-  nativeList?: boolean;
   open: () => Promise<void>;
   witness: Witness;
   /** The states the opened content puts its entries in, beside the scenario's own. */
@@ -1080,16 +1075,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     states: { "archived-sessions": ["browsing"] },
     actions: [
       {
-        // The select is native, so its choices are on the page already.
-        name: "retention list",
-        nativeList: true,
-        open: () =>
-          userEvent.click(
-            screen.getByRole("combobox", { name: "Mark archived sessions as expired after" }),
-          ),
-        witness: { option: "After 7 days" },
-      },
-      {
         name: "a session's delete dialog",
         open: () => userEvent.click(screen.getByRole("button", { name: "Delete session" })),
         witness: "Delete session?",
@@ -1146,16 +1131,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ],
     states: { "archived-sessions": ["browsing", "has projects", "expired sessions", "more pages"] },
     actions: [
-      {
-        // The select is native, so its choices are on the page already.
-        name: "project list",
-        nativeList: true,
-        open: () =>
-          userEvent.click(
-            screen.getByRole("combobox", { name: "Filter archived sessions by project" }),
-          ),
-        witness: { option: "Docs site" },
-      },
       {
         name: "delete expired dialog",
         origin: "archived-sessions:deleteExpired",
@@ -1341,7 +1316,7 @@ async function openAction(where: string, action: ScenarioAction): Promise<Elemen
   const opened = [...document.body.children].filter(
     (node) => !before.has(node) && !node.matches("[data-radix-focus-guard]"),
   );
-  if (opened.length === 0 && !action.nativeList) throw new Error(`${where} opened nothing`);
+  if (opened.length === 0) throw new Error(`${where} opened nothing`);
   return opened;
 }
 
