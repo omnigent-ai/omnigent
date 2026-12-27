@@ -56,6 +56,7 @@ from omnigent.runner.chrome_browser_profile import (
 )
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.feature_flags import (
+    CHROME_BROWSER_PROFILE_SETUP_GATE,
     DeploymentGate,
     Feature,
     FeatureFlags,
@@ -174,22 +175,26 @@ def create_chrome_browser_setup_router(
     :param deployment_profile_setup: The profile setup setting this server sends
         hosts, which wins over a host's own; ``None`` when it sends none.
     :param chrome_browser_profile_setup_enabled: Static or callable deployment gate,
-        resolved once per profile-setup configuration request. GET/PUT use the current
-        gate, while connected hosts retain their connection's setting until reconnecting;
-        after a flip, the reported deployment setting and save restriction can differ
-        from what a host applies.
+        resolved in a worker thread once per profile-setup configuration request.
+        See :func:`omnigent.server.app.create_app` for the callable contract and
+        the effect of gate changes on connected hosts.
     :returns: An :class:`APIRouter` carrying the routes.
     """
 
-    deployment = (
+    prepared_deployment = (
         deployment_profile_setup.to_json_object() if deployment_profile_setup is not None else None
     )
+    blocks_host_save = (
+        deployment_profile_setup is not None
+        and deployment_profile_setup.guides_sign_in
+        and bool(deployment_profile_setup.copy_sign_in_domains)
+    )
 
-    async def current_deployment_profile_setup() -> dict[str, Any] | None:
+    def current_deployment_profile_setup() -> dict[str, Any] | None:
         return (
-            deployment
+            prepared_deployment
             if deployment_gate_enabled(
-                chrome_browser_profile_setup_enabled, "chrome_browser_profile_setup"
+                chrome_browser_profile_setup_enabled, CHROME_BROWSER_PROFILE_SETUP_GATE
             )
             else None
         )
@@ -559,12 +564,7 @@ def create_chrome_browser_setup_router(
             return conn
         # The host takes guided setup and copy sites from separate settings, so a
         # server setting blocks saving only when it sets both.
-        if (
-            deployment is not None
-            and deployment_profile_setup is not None
-            and deployment_profile_setup.guides_sign_in
-            and deployment_profile_setup.copy_sign_in_domains
-        ):
+        if deployment is not None and blocks_host_save:
             return _response(
                 "set_by_deployment",
                 error="This server sets the profile setup for every host; it can't change here.",

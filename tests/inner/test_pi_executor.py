@@ -6329,15 +6329,24 @@ def test_midsession_effort_change_sets_thinking_level_before_prompt() -> None:
     assert executor._session_states["s1"].applied_thinking == "high"
 
 
-def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
-    """A level the current model doesn't report clamps down instead of failing.
+@pytest.mark.parametrize(
+    ("effort", "supported", "expected"),
+    [
+        ("xhigh", ["off", "low", "high"], "high"),
+        ("none", ["low", "medium", "high", "xhigh", "max"], "low"),
+    ],
+)
+def test_unsupported_thinking_level_clamps_with_warning(
+    caplog, effort, supported, expected
+) -> None:
+    """A level the current model doesn't report clamps instead of failing.
 
     Guards the model-change path too: a model switch respawns pi with
     ``--thinking``, and the same probe re-asserts (or clamps) the level there.
     """
     executor, rpc = _live_session_executor(
         [
-            _levels_response(["off", "low", "high"]),
+            _levels_response(supported),
             json.dumps({"type": "response", "command": "prompt", "success": True}),
             json.dumps({"type": "agent_end", "messages": []}),
         ],
@@ -6351,7 +6360,7 @@ def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
                 [{"role": "user", "content": "hi", "session_id": "s1"}],
                 [],
                 "system",
-                ExecutorConfig(extra={"reasoning_effort": "xhigh"}),
+                ExecutorConfig(extra={"reasoning_effort": effort}),
             )
         ]
 
@@ -6364,7 +6373,7 @@ def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
         "set_thinking_level",
         "prompt",
     ]
-    assert commands[1]["level"] == "high"
+    assert commands[1]["level"] == expected
     assert "does not support thinking level" in caplog.text
 
 
@@ -7640,15 +7649,26 @@ async def test_generic_catalog_discovery_does_not_block_runtime(
         await executor.close()
 
 
-def test_models_json_uncatalogued_gpt_without_none_effort_maps_levels() -> None:
-    """A fallback-registered GPT-6 Astra still declares the levels its endpoint rejects."""
+@pytest.mark.parametrize("catalogued", [False, True], ids=["fallback", "catalog"])
+@pytest.mark.parametrize("model_id", ["databricks-gpt-6-2-astra", "system.ai.gpt-6-1-sol"])
+def test_models_json_gpt_without_none_effort_maps_levels(model_id: str, catalogued: bool) -> None:
+    catalog = (
+        (
+            ModelEntry(
+                id=model_id,
+                family="openai",
+                metadata=ModelMetadata(wire_apis=frozenset({ModelWireAPI.OPENAI_RESPONSES})),
+            ),
+        )
+        if catalogued
+        else ()
+    )
     models = _build_models_json(
-        "https://host.example.com",
-        "tok",
-        model="databricks-gpt-6-2-astra",
+        "https://host.example.com", "tok", model=model_id, catalog_models=catalog
     )
 
     [entry] = models["providers"]["databricks-openai"]["models"]
+    assert entry["id"] == model_id
     assert entry["reasoning"] is True
     assert entry["thinkingLevelMap"] == {
         "off": None,

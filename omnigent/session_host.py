@@ -214,6 +214,9 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
       and cached, and retried once if it differs from the cached host. Whatever
       remains is one keyless attempt, and nothing else is retried.
 
+    A manager alias (``lead``, ``orchestrator``) event is never cached; a refusal's
+    named key is retried once, then a null key from that host means one keyless send.
+
     A create whose JSON body or ``REQUEST_HOST_EXTENSION`` names a host id is keyed
     by it and never retried.
     Timeouts and other failures propagate unchanged, because delivery is uncertain.
@@ -266,17 +269,27 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
                 "/lead/events",
                 "/orchestrator/events",
             ):
-                # The server resolves each manager alias. Retry only an explicit
-                # routing refusal, and never cache an alias across projects.
+                # The server resolves each manager alias. Retry only explicit routing
+                # refusals, and never cache an alias across projects.
                 response = await self._send(request)
                 refusal = await _wrong_replica_refusal(response)
-                if refusal is not None and "slice_key" in refusal:
-                    named = refusal["slice_key"]
-                    if isinstance(named, str) or named is None:
-                        await response.aclose()
-                        _readdress_to_refused_host(request, base_url, named or "")
-                        return await self._send(request)
-                return response
+                if refusal is None or "slice_key" not in refusal:
+                    return response
+                named = refusal["slice_key"]
+                if not (isinstance(named, str) or named is None):
+                    return response
+                await response.aclose()
+                _readdress_to_refused_host(request, base_url, named or "")
+                response = await self._send(request)
+                if not named:
+                    return response
+                # The named host may answer that the alias must go keyless: send that once.
+                refusal = await _wrong_replica_refusal(response)
+                if refusal is None or refusal.get("slice_key", "") is not None:
+                    return response
+                await response.aclose()
+                address_request(request, base_url, "")
+                return await self._send(request)
             return await self._send(request)
 
         caller_headers = request.headers.copy()

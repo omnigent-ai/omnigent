@@ -192,7 +192,8 @@ describe("Sidebar windowed session rows", () => {
     mocks.projectRows = Array.from({ length: 60 }, (_, index) =>
       conversation(`proj_${index}`, {
         updated_at: 2_000 - index,
-        labels: { omni_project: "Example project" },
+        project_id: "p_Example project",
+        labels: {},
       }),
     );
     vi.mocked(useConversations).mockImplementation(() =>
@@ -238,7 +239,8 @@ describe("Sidebar windowed session rows", () => {
     mocks.projectRows = Array.from({ length: 60 }, (_, index) =>
       conversation(`proj_${index}`, {
         updated_at: 2_000 - index,
-        labels: { omni_project: "Example project" },
+        project_id: "p_Example project",
+        labels: {},
       }),
     );
     vi.mocked(useConversations).mockImplementation(() =>
@@ -313,7 +315,8 @@ describe("Sidebar windowed session rows", () => {
       mocks.projects = ["Example project"];
       mocks.projectRows = sessions(SESSION_COUNT).map((session) => ({
         ...session,
-        labels: { omni_project: "Example project" },
+        project_id: "p_Example project",
+        labels: {},
       }));
       vi.mocked(useConversations).mockImplementation(() => conversationPage(mocks.projectRows));
       localStorage.setItem(

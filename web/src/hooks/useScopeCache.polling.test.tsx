@@ -2,12 +2,14 @@
 import { QueryClient, QueryClientProvider, focusManager } from "@tanstack/react-query";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { resolveServerInfo } from "@/lib/capabilities";
 import { resolveIdentity } from "@/lib/identity";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { sessionRowsPage } from "@/lib/sidebarData";
-import { wireListRow } from "@/test/sessionListWire";
+import { WIRE_STREAMED_ROW, wireListRow } from "@/test/sessionListWire";
+import { SessionUpdatesProvider } from "./SessionUpdatesProvider";
 import { useScopeCache } from "./useScopeCache";
 
 // Only the browser transport is replaced; the socket's subscription and watchdog stay real.
@@ -41,12 +43,14 @@ let requests: URL[];
 let listStatus: number;
 let serverReducedPolling: boolean;
 let infoRequests: number;
+// The server-info cache outlives each test's timers; never rewind past its last refresh.
+let now = Date.now();
 const wrapper = ({ children }: { children: ReactNode }) => (
   <QueryClientProvider client={client}>{children}</QueryClientProvider>
 );
 
 beforeEach(async () => {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ now });
   localStorage.clear();
   focusManager.setFocused(true);
   client = new QueryClient({
@@ -80,7 +84,7 @@ beforeEach(async () => {
     }
     throw new Error(`Unexpected request: ${url}`);
   });
-  const info = await resolveServerInfo();
+  const info = await resolveServerInfo(true);
   info.features.reduced_ui_polling = true;
   await resolveIdentity();
 });
@@ -90,6 +94,7 @@ afterEach(() => {
   sessionUpdatesSocket.stop();
   client.clear();
   focusManager.setFocused(undefined);
+  now = Date.now();
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -116,6 +121,64 @@ async function advance(duration: number) {
     });
   }
 }
+
+it("defers periodic full-list reads in a hidden tab but keeps applying session updates", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const socket = await connect();
+  const { result } = renderHook(() => useScopeCache("mine", 60_000), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <SessionUpdatesProvider>{children}</SessionUpdatesProvider>
+        </MemoryRouter>
+      </QueryClientProvider>
+    ),
+  });
+  const update = (title: string) => {
+    const row = { ...WIRE_STREAMED_ROW, id: "session", owner: "alice", permission_level: 4, title };
+    act(() =>
+      socket.onmessage?.(
+        new MessageEvent("message", {
+          data: JSON.stringify({ type: "changed", items: [row] }),
+        }),
+      ),
+    );
+  };
+  await advance(60_000);
+  expect(requests).toHaveLength(1);
+  update("Before hiding");
+  // Hide during the debounce, then keep receiving frames past another full interval.
+  visibility.mockReturnValue("hidden");
+  document.dispatchEvent(new Event("visibilitychange"));
+  await advance(61_000);
+  update("While hidden");
+  await advance(1_000);
+  expect(result.current.data?.pages[0].data[0].title).toBe("While hidden");
+  expect(requests).toHaveLength(1);
+
+  visibility.mockReturnValue("visible");
+  document.dispatchEvent(new Event("visibilitychange"));
+  await advance(1_000);
+  expect(requests).toHaveLength(2);
+  update("After showing");
+  await advance(5_000);
+  expect(requests).toHaveLength(2);
+
+  // A live policy change also releases a deferred read, without reopening the socket.
+  visibility.mockReturnValue("hidden");
+  document.dispatchEvent(new Event("visibilitychange"));
+  await advance(60_000);
+  update("Hidden again");
+  await advance(1_000);
+  expect(requests).toHaveLength(2);
+  serverReducedPolling = false;
+  vi.setSystemTime(Date.now() + 300_001);
+  await act(async () => {
+    await resolveServerInfo(true);
+  });
+  await advance(1_000);
+  expect(requests).toHaveLength(3);
+});
 
 // A cached flag can otherwise strand an already-mounted list on its old cadence.
 it("switches connected polling on, off and on after stale show and reconnect triggers", async () => {

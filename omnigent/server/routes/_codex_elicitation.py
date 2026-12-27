@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -872,18 +872,69 @@ def _codex_command_preview(params: dict[str, Any]) -> str | None:
     return None
 
 
+_JSON_PREVIEW_CHARS = 1024
+
+
 def _json_preview(value: Any) -> str:
     """
     Return a bounded JSON preview for an elicitation payload.
 
-    :param value: JSON-like value to preview.
-    :returns: Preview string capped at 1024 characters.
+    Encodes only what the cut keeps, so a large payload costs no more than a
+    small one. The text is ``json.dumps(value, ensure_ascii=False)``'s.
+
+    :param value: JSON-like value to preview, e.g. ``{"command": "ls"}``.
+    :returns: Preview string capped at 1024 characters, or the value's
+        ``repr`` when it isn't JSON.
     """
+    chunks: list[str] = []
+    length = 0
     try:
-        preview = json.dumps(value, ensure_ascii=False)
-    except (TypeError, ValueError):
-        preview = repr(value)
-    return preview[:1024]
+        for chunk in _iter_json_preview_chunks(value):
+            chunks.append(chunk)
+            length += len(chunk)
+            if length >= _JSON_PREVIEW_CHARS:
+                break
+    except (TypeError, ValueError, RecursionError):
+        return repr(value)[:_JSON_PREVIEW_CHARS]
+    return "".join(chunks)[:_JSON_PREVIEW_CHARS]
+
+
+def _iter_json_preview_chunks(value: Any) -> Iterator[str]:
+    """
+    Yield a value's JSON text in order, with each string cut to the preview's length.
+
+    A cut string still fills the rest of the preview, so the preview's text
+    doesn't change.
+
+    :param value: JSON-like value, e.g. ``{"command": "ls"}``.
+    :returns: The text's chunks, e.g. ``"{"``, then ``'"command"'``.
+    :raises TypeError: For a value or key JSON can't encode.
+    """
+    if isinstance(value, str):
+        yield json.dumps(value[:_JSON_PREVIEW_CHARS], ensure_ascii=False)
+    elif isinstance(value, dict):
+        yield "{"
+        for index, (key, item) in enumerate(value.items()):
+            if index:
+                yield ", "
+            if not isinstance(key, str):
+                if key is not None and not isinstance(key, (int, float)):
+                    raise TypeError(f"keys must be str, int, float, bool or None, not {key!r}")
+                # JSON writes a non-string key as its scalar text, e.g. "true".
+                key = json.dumps(key)
+            yield json.dumps(key[:_JSON_PREVIEW_CHARS], ensure_ascii=False)
+            yield ": "
+            yield from _iter_json_preview_chunks(item)
+        yield "}"
+    elif isinstance(value, (list, tuple)):
+        yield "["
+        for index, item in enumerate(value):
+            if index:
+                yield ", "
+            yield from _iter_json_preview_chunks(item)
+        yield "]"
+    else:
+        yield json.dumps(value, ensure_ascii=False)
 
 
 _CODEX_ELICITATION_ADAPTERS: dict[str, _CodexElicitationAdapter] = {

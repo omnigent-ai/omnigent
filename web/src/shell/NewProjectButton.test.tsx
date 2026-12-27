@@ -7,6 +7,7 @@ import { projectLeadLandingPath } from "@/projectHome/projectHomeNavigation";
 import { factoryKeys } from "@/lib/factoryApi";
 import type * as FactoryApiModule from "@/lib/factoryApi";
 import type { Host } from "@/hooks/useHosts";
+import type * as HostFilesystemModule from "@/hooks/useHostFilesystem";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 
@@ -23,6 +24,11 @@ const mocks = vi.hoisted(() => ({
   projectPending: false,
   projects: [] as { id: string | null; name: string }[],
   serverInfo: "loading" as unknown,
+}));
+
+vi.mock("@/hooks/useAvailableAgents", () => ({
+  useAvailableAgents: () => ({ data: [], isPending: false, isError: false }),
+  prefetchAvailableAgentDetails: vi.fn(),
 }));
 
 vi.mock("@/lib/CapabilitiesContext", async (importOriginal) => ({
@@ -46,7 +52,8 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
   getFactorySettings: mocks.getFactorySettings,
 }));
 
-vi.mock("@/hooks/useHostFilesystem", () => ({
+vi.mock("@/hooks/useHostFilesystem", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostFilesystemModule>()),
   useCreateHostDirectory: () => ({
     mutateAsync: mocks.createDirectory,
     isPending: false,
@@ -121,6 +128,7 @@ afterEach(() => {
 });
 
 beforeEach(() => {
+  localStorage.clear();
   mocks.createProject.mockReset();
   mocks.onCreated.mockReset();
   mocks.setFactoryEnabled.mockReset().mockResolvedValue({ enabled: true });
@@ -603,20 +611,20 @@ describe("NewProjectButton project repositories", () => {
   });
 
   it.each([true, false])(
-    "creates a project from a label-only legacy project (feature enabled: %s)",
+    "rejects an existing project name (feature enabled: %s)",
     async (enabled) => {
       mocks.serverInfo = {
         ...projectServerInfo,
         features: { project_repository_creation: enabled },
       };
-      mocks.projects = [{ id: null, name: "Garden" }];
+      mocks.projects = [{ id: "Garden", name: "Garden" }];
       renderButton([laptop]);
 
       nameProject("Garden");
       fireEvent.click(screen.getByTestId("new-project-confirm"));
 
-      await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
-      expect(mocks.createProject.mock.calls[0][0].name).toBe("Garden");
+      expect(mocks.createProject).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toHaveTextContent("already exists");
     },
   );
 
@@ -963,7 +971,7 @@ describe("NewProjectButton project repositories", () => {
   });
 
   it("offers no repository source when there is no host to run on", () => {
-    mocks.serverInfo = projectServerInfo;
+    mocks.serverInfo = { ...projectServerInfo, managed_sandboxes_enabled: false };
     render(projectButton(null, []));
     fireEvent.click(screen.getByRole("button", { name: "New project" }));
 
@@ -971,6 +979,57 @@ describe("NewProjectButton project repositories", () => {
     expect(screen.queryByRole("radio", { name: "Repository" })).toBeNull();
     expect(screen.queryByLabelText("Repository URL")).toBeNull();
   });
+
+  it.each([
+    {
+      label: "no host is online",
+      opened: { hostId: null, hosts: [] },
+      loaded: { hostId: null, hosts: [] },
+      shown: "Modal Sandbox",
+      config: { host_id: "__sandbox__", sandbox_provider: "modal" },
+    },
+    {
+      label: "a host is online",
+      opened: { hostId: "host_1", hosts: [laptop] },
+      loaded: { hostId: "host_1", hosts: [laptop] },
+      shown: "Laptop",
+      config: undefined,
+    },
+    {
+      label: "a host comes online after the dialog opens",
+      opened: { hostId: null, hosts: [] },
+      loaded: { hostId: "host_1", hosts: [laptop] },
+      shown: "Laptop",
+      config: undefined,
+    },
+    {
+      label: "a host comes online after a sandbox repository is typed",
+      opened: { hostId: null, hosts: [] },
+      typed: repoUrl,
+      loaded: { hostId: "host_1", hosts: [laptop] },
+      shown: "Modal Sandbox",
+      config: { host_id: "__sandbox__", sandbox_provider: "modal", repository: { url: repoUrl } },
+    },
+  ])(
+    "starts Run on on the default target when $label",
+    async ({ opened, typed, loaded, shown, config }) => {
+      mocks.serverInfo = projectServerInfo;
+      const view = render(projectButton(opened.hostId, opened.hosts));
+      fireEvent.click(screen.getByRole("button", { name: "New project" }));
+      if (typed !== undefined) typeRepository(typed);
+      view.rerender(projectButton(loaded.hostId, loaded.hosts));
+
+      expect(screen.getByRole("combobox", { name: "Run on" })).toHaveTextContent(shown);
+      nameProject("Garden");
+      fireEvent.click(screen.getByTestId("new-project-confirm"));
+
+      await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
+      expect(mocks.createProject).toHaveBeenCalledWith(
+        { name: "Garden", config },
+        expect.any(Object),
+      );
+    },
+  );
 
   it.each([
     ["an older server omits the feature", {}],
@@ -1078,6 +1137,35 @@ describe("Factory during project creation", () => {
       screen.getByText("A ticket board where a team of agents collaborate on your tickets."),
     ).toBeVisible();
     expect(mocks.getFactorySettings).not.toHaveBeenCalled();
+    expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
+  });
+
+  it("lets a newly picked host enable Factory before anything is saved", async () => {
+    mocks.serverInfo = {
+      ...projectServerInfo,
+      features: { ...projectServerInfo.features, factory: true },
+    };
+    render(projectButton(null, [laptop, desktop]));
+    fireEvent.click(screen.getByRole("button", { name: "New project" }));
+    const factory = screen.getByRole("switch", { name: "Factory" });
+    fireEvent.click(factory);
+    expect(factory).not.toBeChecked();
+
+    fireEvent.pointerDown(screen.getByRole("combobox", { name: "Run on" }), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
+
+    expect(screen.getByRole("combobox", { name: "Run on" })).toHaveTextContent("Desktop");
+    expect(factory).toBeEnabled();
+    fireEvent.click(factory);
+    expect(factory).toBeChecked();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Working directory (required)" })).toBeVisible(),
+    );
+    expect(mocks.createProject).not.toHaveBeenCalled();
+    expect(mocks.createDirectory).not.toHaveBeenCalled();
     expect(mocks.setFactoryEnabled).not.toHaveBeenCalled();
   });
 

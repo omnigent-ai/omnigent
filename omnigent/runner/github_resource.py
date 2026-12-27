@@ -99,7 +99,7 @@ from omnigent.runner.git_providers import (
 )
 from omnigent.runner.pull_request_errors import RateLimitedError
 from omnigent.runner.session_prs import PullRequestRef
-from omnigent.runtime.filesystem_registry import _git_timeout_seconds
+from omnigent.runtime.filesystem_registry import _git_timeout_seconds, _no_fetch_git_env
 
 _logger = logging.getLogger(__name__)
 
@@ -138,12 +138,12 @@ _gh_call_count: ContextVar[GhCallCount | None] = ContextVar("gh_call_count", def
 _PR_VIEW_FIELDS = (
     "number,title,state,url,isDraft,author,baseRefName,headRefName,statusCheckRollup,body,comments"
     ",reviews,reviewRequests,latestReviews,labels,projectItems,milestone"
-    ",mergeStateStatus,autoMergeRequest,additions,deletions,changedFiles,updatedAt"
+    ",mergeStateStatus,autoMergeRequest,reviewDecision,additions,deletions,changedFiles,updatedAt"
 )
 _PR_REVIEW_FIELDS = frozenset({"reviewRequests", "latestReviews"})
 _PR_COMMENTS_FIELD = "reviews"
 # Older ``gh`` releases lack these; :func:`_gh_pr_view` retries without them.
-_PR_MERGE_FIELDS = frozenset({"mergeStateStatus", "autoMergeRequest"})
+_PR_MERGE_FIELDS = frozenset({"mergeStateStatus", "autoMergeRequest", "reviewDecision"})
 # Older ``gh`` lacks ``projectItems``; without the ``read:project`` scope gh reports none.
 _PR_PLANNING_FIELDS = frozenset({"projectItems", "milestone"})
 # Reading check runs needs the Checks permission, which a fine-grained personal
@@ -210,8 +210,28 @@ def _run(
     )
 
 
+# The workspace is agent-writable, so its Git config can name a hook or fsmonitor command, or a
+# promisor remote whose upload-pack runs on a missing object. These reads are local only: none of
+# those may run in this unsandboxed process. The overrides go in the environment, which Git reads
+# like ``-c``, after any the caller already set.
+_LOCAL_READ_GIT_CONFIG = (("core.fsmonitor", "false"), ("core.hooksPath", "/dev/null"))
+
+
+def _local_read_git_env() -> dict[str, str]:
+    """Return this process's environment with fetching, hooks and fsmonitor turned off for Git."""
+    env = {**os.environ, **_no_fetch_git_env()}
+    inherited = env.get("GIT_CONFIG_COUNT", "")
+    count = int(inherited) if inherited.isdigit() else 0
+    for key, value in _LOCAL_READ_GIT_CONFIG:
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = value
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+    return env
+
+
 def _git(argv: list[str], *, cwd: str) -> tuple[int | None, str, str]:
-    return _run(["git", *argv], cwd=cwd, timeout=_git_timeout_seconds())
+    return _run(["git", *argv], cwd=cwd, timeout=_git_timeout_seconds(), env=_local_read_git_env())
 
 
 def _in_sandbox() -> bool:
@@ -1382,18 +1402,32 @@ def _remotes_by_repo(root: str, lookup_remote: str) -> dict[str, list[str]]:
     return by_repo
 
 
-def _contained_in_base_branch(root: str, sha: str, remotes: Sequence[str], base_ref: str) -> bool:
-    """Whether the local tracking ref of ``base_ref`` on any of ``remotes`` contains ``sha``."""
+def _contained_in_base_branch(
+    root: str, sha: str, remotes: Sequence[str], base_ref: str
+) -> bool | None:
+    """Whether the local tracking ref of ``base_ref`` on any of ``remotes`` contains ``sha``.
+
+    :returns: ``None`` when git failed to answer for a tracking ref that exists, so the
+        caller must not treat the commit as off the base.
+    """
+    unknown = False
     for remote in remotes:
         # An exact ref lookup, so a lookalike branch or tag can't stand in for a missing one.
         tracking_ref = f"refs/remotes/{remote}/{base_ref}"
         rc, tracking_oid, _ = _git(["show-ref", "--verify", "--hash", tracking_ref], cwd=root)
-        if rc != 0:
+        if rc != 0 or not tracking_oid.strip():
+            # Both an absent ref and one whose commit is missing (a partial clone) exit 128
+            # here; only ``--quiet`` tells them apart, with 1 for absent.
+            absent_rc, _, _ = _git(["show-ref", "--verify", "--quiet", tracking_ref], cwd=root)
+            if absent_rc != 1:
+                unknown = True
             continue
         rc, _, _ = _git(["merge-base", "--is-ancestor", sha, tracking_oid.strip()], cwd=root)
         if rc == 0:
             return True
-    return False
+        if rc != 1:
+            unknown = True
+    return None if unknown else False
 
 
 def _resolve_pr_via_commit(root: str, *, token: str | None = None) -> tuple[int, str] | None:
@@ -1422,9 +1456,10 @@ def _resolve_pr_via_commit(root: str, *, token: str | None = None) -> tuple[int,
     if not shas or not repo:
         return None
     base_remotes: dict[str, list[str]] | None = None
-    on_base_branch: dict[tuple[str, str, str], bool] = {}
+    on_base_branch: dict[tuple[str, str, str], bool | None] = {}
 
-    def _is_candidate(row: Any, sha: str) -> bool:
+    def _is_candidate(row: Any, sha: str) -> bool | None:
+        """Whether ``row`` is this branch's own PR; ``None`` when git could not tell."""
         nonlocal base_remotes
         if not isinstance(row, dict) or str(row.get("state", "")).lower() != "open":
             return False
@@ -1440,7 +1475,8 @@ def _resolve_pr_via_commit(root: str, *, token: str | None = None) -> tuple[int,
                 base_remotes = _remotes_by_repo(root, _commit_lookup_remote(root))
             remotes = base_remotes.get(base_full.lower(), [])
             on_base_branch[key] = _contained_in_base_branch(root, sha, remotes, base_ref)
-        return not on_base_branch[key]
+        contained = on_base_branch[key]
+        return None if contained is None else not contained
 
     for sha in shas:
         rc, out, _ = _gh(["api", f"repos/{repo}/commits/{sha}/pulls"], cwd=root, token=token)
@@ -1456,7 +1492,12 @@ def _resolve_pr_via_commit(root: str, *, token: str | None = None) -> tuple[int,
         # Accept only an OPEN PR that adds the commit beyond its base branch. Merged
         # rows, and others' PRs listed because the fork's default branch lags, aren't
         # this branch's own PR; skip them rather than falling back to the first row.
-        chosen = next((r for r in rows if _is_candidate(r, sha)), None)
+        verdicts = [(row, _is_candidate(row, sha)) for row in rows]
+        # An unknown verdict means git failed while checking a row, so which PR owns this
+        # commit is unknown too; select nothing rather than the next row that looked fine.
+        if any(verdict is None for _, verdict in verdicts):
+            continue
+        chosen = next((row for row, verdict in verdicts if verdict), None)
         if chosen is None:
             continue
         number = chosen.get("number")
@@ -1838,7 +1879,7 @@ def _checks_fields(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _merge_fields(data: dict[str, Any]) -> dict[str, Any]:
-    """``merge_state_status`` and ``auto_merge`` for a ``gh pr view`` object.
+    """``merge_state_status``, ``auto_merge`` and ``review_decision`` for a ``gh pr view`` object.
 
     Each is left out when :func:`_gh_pr_view` dropped its field for an older ``gh``.
     """
@@ -1846,6 +1887,12 @@ def _merge_fields(data: dict[str, Any]) -> dict[str, Any]:
     if "mergeStateStatus" in data:
         status = data["mergeStateStatus"]
         fields["merge_state_status"] = status.upper() if isinstance(status, str) else None
+    if "reviewDecision" in data:
+        # gh reports "" where no review rule applies.
+        decision = data["reviewDecision"]
+        fields["review_decision"] = (
+            decision.upper() if isinstance(decision, str) and decision else None
+        )
     if "autoMergeRequest" in data:
         request = data["autoMergeRequest"]
         if isinstance(request, dict):

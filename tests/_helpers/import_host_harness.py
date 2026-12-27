@@ -24,10 +24,12 @@ from typing import Any, cast
 from unittest import mock
 
 import httpx
+import sqlalchemy as sa
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from omnigent.db.utils import clear_engine_cache
+from omnigent.db.db_models import SqlHost
+from omnigent.db.utils import clear_engine_cache, get_or_create_engine
 from omnigent.entities import Conversation, ConversationItem, MessageData, NewConversationItem
 from omnigent.errors import OmnigentError
 from omnigent.host.connect import HostProcess
@@ -47,7 +49,7 @@ from omnigent.server.routes import imports as imports_module
 from omnigent.session_import import MAX_IMPORT_ITEMS
 from omnigent.session_import.models import LocalSessionImport
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.host_store import Host
+from omnigent.stores.host_store import Host, HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
 HOST_ID = "0123456789abcdef0123456789abcdef"
@@ -146,6 +148,18 @@ class ImportStores:
 
     def permission_store(self) -> SqlAlchemyPermissionStore:
         return SqlAlchemyPermissionStore(self.uri)
+
+    def host_store(self, *, name: str = "laptop", age_s: int = 0) -> HostStore:
+        """A real host store holding ``HOST_ID``, last seen ``age_s`` seconds ago."""
+        store = HostStore(self.uri)
+        store.upsert_on_connect(HOST_ID, name, "local")
+        with get_or_create_engine(self.uri).begin() as connection:
+            connection.execute(
+                sa.update(SqlHost)
+                .where(SqlHost.host_id == HOST_ID)
+                .values(updated_at=int(time.time()) - age_s)
+            )
+        return store
 
     def close(self) -> None:
         clear_engine_cache()
@@ -300,8 +314,12 @@ def patch_local_sessions(
     sessions: Mapping[str, LocalSessionImport | Exception],
     *,
     load_delay_s: float = 0.0,
+    before_load: Callable[[str], None] | None = None,
 ) -> contextlib.ExitStack:
-    """Make the host's transcript readers serve ``sessions`` (oldest last)."""
+    """Make the host's transcript readers serve ``sessions`` (oldest last).
+
+    ``before_load`` runs on the host's reader thread before each session is read.
+    """
     order = list(sessions)
 
     def _across(*, limit: int) -> list[tuple[str, str]]:
@@ -311,6 +329,8 @@ def patch_local_sessions(
         return tuple(order[:limit])
 
     def _load(_source: str, session_id: str) -> LocalSessionImport:
+        if before_load is not None:
+            before_load(session_id)
         if load_delay_s:
             time.sleep(load_delay_s)
         value = sessions[session_id]
@@ -360,13 +380,16 @@ def imports_app(
     *,
     host_registry: HostRegistry | None = None,
     host: Host | None = None,
+    host_store: HostStore | None = None,
     ping_interval_s: float | None = None,
     permission_store: SqlAlchemyPermissionStore | None = None,
     user_id: str | None = None,
 ) -> FastAPI:
     """Mount the imports router with the production error-body shape.
 
-    ``user_id`` turns auth on: every request is made as that user.
+    ``user_id`` turns auth on: every request is made as that user. A real
+    ``host_store`` serves the stored host rows; without one, every host lookup
+    returns ``host``.
     """
     auth_provider = (
         types.SimpleNamespace(get_user_id=lambda _request: user_id)
@@ -379,7 +402,11 @@ def imports_app(
         auth_provider=cast(Any, auth_provider),
         permission_store=cast(Any, permission_store),
         host_registry=host_registry,
-        host_store=cast(Any, types.SimpleNamespace(get_host=lambda _host_id: host)),
+        host_store=(
+            host_store
+            if host_store is not None
+            else cast(Any, types.SimpleNamespace(get_host=lambda _host_id: host))
+        ),
     )
     app = FastAPI()
     app.include_router(router, prefix="/v1")

@@ -1142,15 +1142,20 @@ def _purge_finished_deleted_task(
         session.delete(task)
 
 
-def _clear_timer_history(session: Session, task: SqlScheduledTask) -> bool:
+# A hand-back, or an identity deferral of the firing that followed one.
+_HANDED_BACK_ERROR_CODES = frozenset({"timer_host_moved", "owner_identity_unavailable_after_move"})
+
+
+def _clear_timer_history(session: Session, task: SqlScheduledTask) -> bool | None:
     """Delete a timer's finished runs before it claims another firing; the caller holds its lock.
 
     A timer runs one firing at a time, so this finds at most one run; reading through the
-    task-history index with a limit keeps the cleanup bounded regardless. Returns False,
-    deleting nothing, while an earlier firing is unfinished.
+    task-history index with a limit keeps the cleanup bounded regardless. Returns None,
+    deleting nothing, while an earlier firing is unfinished; otherwise whether the newest
+    run was handed back to another route.
     """
     runs = session.execute(
-        select(SqlScheduledTaskRun.id, SqlScheduledTaskRun.status)
+        select(SqlScheduledTaskRun.id, SqlScheduledTaskRun.status, SqlScheduledTaskRun.error_code)
         .where(
             SqlScheduledTaskRun.workspace_id == task.workspace_id,
             SqlScheduledTaskRun.scheduled_task_id == task.id,
@@ -1159,7 +1164,7 @@ def _clear_timer_history(session: Session, task: SqlScheduledTask) -> bool:
         .limit(_TIMER_HISTORY_READ_LIMIT)
     ).all()
     if any(run.status not in _FINISHED_RUN_STATUSES for run in runs):
-        return False
+        return None
     if runs:
         session.execute(
             delete(SqlScheduledTaskRun).where(
@@ -1167,7 +1172,7 @@ def _clear_timer_history(session: Session, task: SqlScheduledTask) -> bool:
                 SqlScheduledTaskRun.id.in_([run.id for run in runs]),
             )
         )
-    return True
+    return bool(runs) and runs[0].error_code in _HANDED_BACK_ERROR_CODES
 
 
 _DEFAULT_TIMEZONE_KEY = "scheduled_task_default_timezone"
@@ -3063,10 +3068,16 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 "Cannot claim a scheduled run: lease_seconds must be greater than zero."
             )
 
+        follows_hand_back = False
+
         def starting(session: Session, row: SqlScheduledTask) -> dict[str, Any] | None:
-            if row.kind == _TIMER_KIND and not _clear_timer_history(session, row):
-                # The previous firing is still on its way; a later poll claims this one.
-                return None
+            nonlocal follows_hand_back
+            if row.kind == _TIMER_KIND:
+                handed_back = _clear_timer_history(session, row)
+                if handed_back is None:
+                    # The previous firing is still on its way; a later poll claims this one.
+                    return None
+                follows_hand_back = handed_back
             if running_since is not None:
                 unfinished = _has_unfinished_run(session, row.workspace_id, row.id, running_since)
                 if unfinished is None:
@@ -3083,7 +3094,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 "prompt_dispatch": _NOT_DISPATCHED,
             }
 
-        return self._record_due_occurrence(
+        run = self._record_due_occurrence(
             task,
             now=now,
             next_run_at=next_run_at,
@@ -3091,6 +3102,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             operation="claim_occurrence",
             run_values=starting,
         )
+        if run is not None and follows_hand_back:
+            run.follows_hand_back = True
+        return run
 
     def skip_scheduled_occurrence(
         self, task: ScheduledTask, *, now: int, next_run_at: int
@@ -3722,7 +3736,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         return run_write_transaction(self._session_immediate, "finish_startup", write)
 
     def hand_back_timer_firing(
-        self, run: ScheduledTaskRun, *, now: Callable[[], float], host_id: str
+        self,
+        run: ScheduledTaskRun,
+        *,
+        now: Callable[[], float],
+        host_id: str | None,
+        due_at: int | None = None,
     ) -> ScheduledTaskRun | None:
         """Lock the task, then the run, as finishing a startup does. See protocol."""
         if run.workspace_id != current_workspace_id():
@@ -3753,14 +3772,73 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 result = _run_to_entity(row)
                 _purge_finished_deleted_task(session, task, row)
                 return result
-            row.error = f"the timer's session moved to host {host_id}"
+            row.error = (
+                f"the timer's session moved to host {host_id}"
+                if host_id is not None
+                else "the timer's session moved to the workspace's default route"
+            )
             row.error_code = "timer_host_moved"
             task.host_id = host_id
             # Later than the claimed occurrence, so the next claim gets its own trigger key.
-            task.next_run_at = timestamp + 1
+            task.next_run_at = max(timestamp + 1, due_at or 0)
             if task.state == encode_scheduled_task_state("completed"):
                 task.state = encode_scheduled_task_state("active")
             task.updated_at = timestamp
             return _run_to_entity(row)
 
         return run_write_transaction(self._session_immediate, "hand_back_timer_firing", write)
+
+    def defer_timer_firing(
+        self,
+        run: ScheduledTaskRun,
+        *,
+        now: Callable[[], float],
+        retry_at: int,
+        deadline: int,
+        error: str,
+        error_code: str,
+    ) -> ScheduledTaskRun | None:
+        """Lock the task, then the run, as handing a firing back does. See protocol."""
+        if run.workspace_id != current_workspace_id():
+            return None
+
+        def write(session: Session) -> ScheduledTaskRun | None:
+            task = session.get(
+                SqlScheduledTask, (run.workspace_id, run.scheduled_task_id), with_for_update=True
+            )
+            row = session.get(
+                SqlScheduledTaskRun, (run.workspace_id, run.id), with_for_update=True
+            )
+            timestamp = int(now())
+            if (
+                row is None
+                or row.status != encode_scheduled_task_run_status("starting")
+                or row.lease_expires_at != run.lease_expires_at
+                or row.lease_expires_at is None
+                or row.lease_expires_at <= timestamp
+            ):
+                return None
+            # Later than the claimed occurrence, so the next claim gets its own trigger key.
+            # The commit can come well after *retry_at* was chosen, so the deadline is
+            # checked against this time.
+            due_at = max(retry_at, timestamp + 1)
+            if due_at > deadline:
+                return _run_to_entity(row)
+            row.status = encode_scheduled_task_run_status("skipped")
+            row.lease_expires_at = None
+            row.finished_at = timestamp
+            if task is None or task.state == encode_scheduled_task_state("deleted"):
+                row.error = "the timer was cancelled before this firing went out"
+                row.error_code = "timer_cancelled"
+                result = _run_to_entity(row)
+                _purge_finished_deleted_task(session, task, row)
+                return result
+            row.error = error
+            row.error_code = error_code
+            task.next_run_at = due_at
+            if task.state == encode_scheduled_task_state("completed"):
+                task.state = encode_scheduled_task_state("active")
+            task.updated_at = timestamp
+            return _run_to_entity(row)
+
+        return run_write_transaction(self._session_immediate, "defer_timer_firing", write)

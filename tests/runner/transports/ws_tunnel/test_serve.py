@@ -35,6 +35,7 @@ from omnigent.runner.identity import (
 from omnigent.runner.transports.ws_tunnel import serve as serve_module
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.frames import (
+    CAP_NATIVE_STREAM_RECOVERY,
     RUNNER_IDLE_SHUTDOWN_CLOSE_REASON,
     PingFrame,
     PongFrame,
@@ -1499,6 +1500,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
 
     hello = decode_frame(captured["sent"])
     assert isinstance(hello, HelloFrame)
+    assert CAP_NATIVE_STREAM_RECOVERY in hello.capabilities
     # The server learns the same startup time the runner's own row reports.
     assert hello.process_age_ms == attributes["process_age_ms"]
     assert CAP_FILESYSTEM_ATTACHMENTS in hello.capabilities

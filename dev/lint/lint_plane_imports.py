@@ -18,10 +18,6 @@ ALLOWLIST: dict[tuple[str, str], str] = {
         "omnigent.server.routes._sessions.helpers",
     ): "Factory file uploads still share session file validation and upload limits.",
     (
-        "omnigent.factory.file_routes",
-        "omnigent.server.routes.sessions.routes_resources",
-    ): "Factory image uploads still use the session image-compression gate.",
-    (
         "omnigent.server.app",
         "omnigent.factory.share_provider",
     ): "Server construction still wires the SQL project share provider for both planes.",

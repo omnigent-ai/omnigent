@@ -19,13 +19,17 @@ export function FactoryProjectSpend({ projectId }: { projectId: string }) {
     refetchOnReconnect: false,
   });
   if (spend.isPending)
-    return <span className="min-w-0 truncate text-xs text-muted-foreground">Loading spend…</span>;
+    return (
+      <span className="min-w-0 truncate text-xs text-muted-foreground @max-sm/project-header:hidden">
+        Loading spend…
+      </span>
+    );
   if (spend.isError) {
     // A denied refresh must also hide any previously cached cost data.
     if (spend.error instanceof ApiError && [401, 403, 404].includes(spend.error.status))
       return null;
     return (
-      <div className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+      <div className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground @max-sm/project-header:hidden">
         <span className="min-w-0 truncate" role="status">
           Spend unavailable
         </span>
@@ -37,7 +41,7 @@ export function FactoryProjectSpend({ projectId }: { projectId: string }) {
   }
   const data = spend.data;
   const unreadable = data.approximation_reasons.includes("unreadable_totals");
-  const label = `${data.approximate ? "Approximate spend" : "Spend"}: ${formatMicroUsd(data.total_micros)} · ${SPEND_DAYS} days · Beta`;
+  const label = `Total spend: ${formatMicroUsd(data.total_micros)} · ${SPEND_DAYS} days`;
   return (
     <Popover>
       <PopoverTrigger asChild>
@@ -46,13 +50,17 @@ export function FactoryProjectSpend({ projectId }: { projectId: string }) {
           size="xs"
           aria-label={label}
           title={label}
-          className="min-w-0 shrink tabular-nums text-muted-foreground"
+          className="min-w-0 shrink tabular-nums text-muted-foreground @max-sm/project-header:hidden"
         >
-          <span className="min-w-0 truncate">{label}</span>
+          <span className="min-w-0 truncate @max-3xl/project-header:hidden">{label}</span>
+          <span className="hidden min-w-0 truncate @max-3xl/project-header:inline">
+            {data.approximate && "≈"}
+            {formatMicroUsd(data.total_micros)}
+          </span>
         </Button>
       </PopoverTrigger>
       <PopoverContent align="end" aria-label="Project spend">
-        <h2 className="font-medium">Project spend · last {SPEND_DAYS} days · Beta</h2>
+        <h2 className="font-medium">Project spend · last {SPEND_DAYS} days</h2>
         <table className="w-full text-xs tabular-nums">
           <thead>
             <tr>

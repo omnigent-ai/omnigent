@@ -157,6 +157,8 @@ export function useSandboxProfileCatalog(
     current,
     stale,
     launchError,
+    /** The provider's default names a profile it no longer lists. */
+    defaultMissing: fallback.missing,
   };
 }
 
@@ -167,6 +169,7 @@ export function SandboxProfilePicker({
   id,
   rememberedProfileId = null,
   disabled = false,
+  emptyLabel = "Choose profile",
 }: {
   provider: string | null;
   value: SandboxProfileSelection | null;
@@ -176,6 +179,8 @@ export function SandboxProfilePicker({
   rememberedProfileId?: string | null;
   /** Shows the current profile without letting it change. */
   disabled?: boolean;
+  /** The label while no profile is picked from a provider that lists some. */
+  emptyLabel?: string;
 }) {
   const {
     enabled,
@@ -216,7 +221,7 @@ export function SandboxProfilePicker({
       ? "Profiles unavailable"
       : (current?.name ??
         selection?.name ??
-        (profiles.length === 0 ? "No profiles available" : "Choose profile"));
+        (profiles.length === 0 ? "No profiles available" : emptyLabel));
   return (
     <Popover
       open={open}

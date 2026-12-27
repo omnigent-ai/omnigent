@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -376,6 +377,42 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
         "host_online": None,
         "host_version": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_health_polls_share_connectivity_reads_until_the_ttl(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import health_liveness_cache
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(
+        health_liveness_cache, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    wired = _build_liveness_app(db_uri, tmp_path)
+    conversation = wired.conversation_store.create_conversation(runner_id="runner_live")
+    transport = httpx.ASGITransport(app=wired.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        with recorded_statements(db_uri) as statements:
+            first = await client.get("/health", params={"session_ids": conversation.id})
+            _register_live_runner(wired.app, "runner_live")
+            clock.now += 1.9
+            second = await client.get("/health", params={"session_ids": conversation.id})
+        connectivity_reads = [
+            sql for sql in statements if "omnigent_conversation_metadata.runner_last_seen" in sql
+        ]
+        assert len(connectivity_reads) == 1
+        assert first.status_code == second.status_code == 200
+        assert first.json()["sessions"][conversation.id]["runner_online"] is False
+        assert second.json()["sessions"][conversation.id]["runner_online"] is True
+        clock.now += 0.1
+        with recorded_statements(db_uri) as statements:
+            third = await client.get("/health", params={"session_ids": conversation.id})
+        assert third.status_code == 200
+        assert (
+            sum("omnigent_conversation_metadata.runner_last_seen" in sql for sql in statements)
+            == 1
+        )
 
 
 @pytest.mark.asyncio
@@ -2781,19 +2818,20 @@ def _terminal_request() -> Request:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("retry_after_s", "header"),
+    ("retry_after_s", "header", "parent_answer"),
     [
-        pytest.param(1.2, "2", id="short-hint-rounded-up"),
-        pytest.param(0.2, "1", id="sub-second-hint"),
-        pytest.param(None, "60", id="no-hint"),
-        pytest.param(900.0, "60", id="long-hint-capped"),
+        pytest.param(1.2, "2", False, id="short-hint-rounded-up"),
+        pytest.param(0.2, "1", False, id="sub-second-hint"),
+        pytest.param(None, "60", False, id="no-hint"),
+        pytest.param(900.0, "60", False, id="long-hint-capped"),
+        pytest.param(None, "2", True, id="parent-answer-in-flight"),
     ],
 )
 async def test_rate_limited_error_says_when_to_retry(
-    app: FastAPI, retry_after_s: float | None, header: str
+    app: FastAPI, retry_after_s: float | None, header: str, parent_answer: bool
 ) -> None:
     """
-    A ``RATE_LIMITED`` 429 carries the limit's own hint as ``Retry-After``; others don't.
+    Rate limits and in-flight parent answers say when to retry; missing resources don't.
 
     :param app: The real application, for its registered handlers.
     :param retry_after_s: The limit's hint on the error.
@@ -2805,19 +2843,24 @@ async def test_rate_limited_error_says_when_to_retry(
     from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError
 
     handler = app.exception_handlers[OmnigentError]
+    error = (
+        OmnigentError("The parent is answering.", code=ErrorCode.PARENT_ANSWER_IN_FLIGHT)
+        if parent_answer
+        else RateLimitedError("Rate limited by the server.", retry_after_s=retry_after_s)
+    )
     limited = await handler(
         _terminal_request(),
-        RateLimitedError("Rate limited by the server.", retry_after_s=retry_after_s),
+        error,
     )
     missing = await handler(
         _terminal_request(), OmnigentError("No such terminal.", code=ErrorCode.NOT_FOUND)
     )
 
-    assert limited.status_code == 429
+    assert limited.status_code == (409 if parent_answer else 429)
     assert limited.headers["retry-after"] == header
     assert json.loads(limited.body)["error"] == {
-        "code": "rate_limited",
-        "message": "Rate limited by the server.",
+        "code": error.code,
+        "message": error.message,
     }
     assert missing.status_code == 404
     assert "retry-after" not in missing.headers

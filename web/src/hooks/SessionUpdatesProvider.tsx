@@ -33,6 +33,7 @@ import {
   useState,
 } from "react";
 import { hashKey, type QueryClient, useQueryClient } from "@tanstack/react-query";
+import { reducedUiPollingEnabled, subscribeServerInfo } from "@/lib/capabilities";
 import { getCurrentUserId } from "@/lib/identity";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
@@ -49,6 +50,8 @@ import {
   withPendingTitle,
 } from "@/hooks/useConversations";
 import { muteReadMarker, onMuteRecheck, reconcileMuteLabel } from "@/lib/sessionMute";
+import { sessionBelongsToProject } from "@/shell/sidebarNav";
+import { compareSessionRows } from "@/lib/sidebarData";
 import {
   type ConversationsInfiniteData,
   type MembershipChange,
@@ -61,7 +64,7 @@ import {
   mergeItemsIntoPages,
   nullsToUndefined,
   parseProjectSessionsQueryKey,
-  PROJECT_LABEL_KEY,
+  refreshRecentlyCreated,
   removeIdsFromPages,
   settleOpenSessionRow,
   unmarkRecentlyCreated,
@@ -75,6 +78,8 @@ import {
 import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { SERVER_MAX_WATCHED } from "@/lib/sharedSessionUpdates";
+import { forgetStreamLiveness, noteStreamLiveness } from "@/lib/livenessLedger";
 import { noteStreamPendingState } from "@/lib/pendingStateLedger";
 import { isTempConvId } from "@/lib/tempConversationId";
 
@@ -101,7 +106,8 @@ function listIds(data: ConversationsInfiniteData | undefined): Set<string> {
 }
 
 /**
- * Overlay wire items onto every cached `["conversations", ...]` variant.
+ * Overlay wire items onto every cached session list: each `["conversations", ...]`
+ * variant and each project folder's own `["project-sessions", ...]` list.
  *
  * @param queryClient - The app QueryClient.
  * @param items - Wire items from a snapshot/changed frame.
@@ -129,6 +135,11 @@ function applyItemsToCache(
   const readMarker = muteReadMarker();
   for (const item of items) {
     if (isSessionDeleting(item.id)) continue;
+    // A kept-alive row's own copy stands in once no cache holds the row, so it
+    // follows the stream too, or a remote move would restore it where it was.
+    // It takes the server's row: reads overlay pending writes, which a failed
+    // archive or move must not leave behind in it.
+    refreshRecentlyCreated(nullsToUndefined(item));
     itemsById.set(
       item.id,
       nullsToUndefined(
@@ -182,7 +193,7 @@ function applyItemsToCache(
     queryKey: ["conversations"],
   });
   for (const [key, data] of entries) {
-    const filters = filtersFromConversationQueryKey(key);
+    const filters = filtersFromConversationQueryKey(key, queryClient.getQueryData(["projects"]));
     const snapshot =
       queryClient.getQueryCache().find({ queryKey: key, exact: true })?.meta?.snapshot === true;
     const {
@@ -208,8 +219,9 @@ function applyItemsToCache(
     // Surface a brand-new watched session (a create here or elsewhere, a share)
     // at the top now, instead of after the debounced refetch (which lags the
     // search index). An unfiled row is fully placed → mark it found so it skips
-    // that refetch; a filed row can't be placed in its folder locally → leave it
-    // missing so the folder still reconciles via the scheduled refetch.
+    // that refetch. A filed row is placed by its folder's own list below; while
+    // no cached folder list takes it, it stays missing so its folder still
+    // reconciles via the scheduled refetch.
     const missingHere = new Map([...itemsById].filter(([id]) => !found.has(id)));
     const { data: next, inserted } = insertNewRowsIntoPages(
       merged,
@@ -219,7 +231,7 @@ function applyItemsToCache(
       viewerId,
     );
     for (const row of inserted) {
-      if (row.project_id == null && !row.labels?.[PROJECT_LABEL_KEY]) foundAnywhere.add(row.id);
+      if (row.project_id == null) foundAnywhere.add(row.id);
       // Keep the new row in the list-fetch until the search index catches up,
       // so the create-path refetch (or any reconcile) can't drop it before it's
       // queryable — otherwise it flashes in and out. Mirrors the delete tombstone.
@@ -236,21 +248,49 @@ function applyItemsToCache(
   const projectEntries = queryClient.getQueriesData<ConversationsInfiniteData>({
     queryKey: ["project-sessions"],
   });
+  const projects = queryClient.getQueryData<ProjectSummary[]>(["projects"]);
   for (const [key, data] of projectEntries) {
     const filters = filtersFromProjectQueryKey(key);
     const {
-      data: next,
+      data: merged,
       found,
       needsRefetch,
       changes: listChanges,
     } = mergeItemsIntoPages(data, itemsById, filters);
     for (const id of found) foundAnywhere.add(id);
     noteChanges(listChanges);
+    // Insert sessions newly filed under this folder (a create, a fork, a remote
+    // move) at their sort positions now instead of on its next refetch; the
+    // archived slice takes none. The keep-alive holds each one while the folder's
+    // fetch lags the write. It covers only the first page, so one sorting below
+    // that page stays missing and the folder refetches.
+    const { project: folderName, sortBy } = parseProjectSessionsQueryKey(key);
+    const folder = {
+      id: projects?.find((p) => p.name === folderName)?.id ?? null,
+      name: folderName,
+    };
+    const missingHere = new Map(
+      [...itemsById].filter(
+        ([id, wire]) => !found.has(id) && sessionBelongsToProject(wire, folder, viewerId ?? null),
+      ),
+    );
+    const { data: next, inserted } = insertNewRowsIntoPages(
+      merged,
+      missingHere,
+      filters,
+      skipInsert,
+      viewerId,
+      (a, b) => compareSessionRows(a, b, sortBy),
+    );
+    for (const row of inserted) {
+      foundAnywhere.add(row.id);
+      markRecentlyCreated(row);
+    }
     if (next !== data) queryClient.setQueryData(key, next);
     lists.push({
       queryHash: hashKey(key),
       filters,
-      folder: parseProjectSessionsQueryKey(key).project,
+      folder: folderName,
       ids: listIds(next),
       needsRefetch,
     });
@@ -506,7 +546,12 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     } else {
       summaryOnlyIdsRef.current.clear();
     }
-    sessionUpdatesSocket.setWatched(ids.filter((id) => !isTempConvId(id)));
+    const prioritized = [
+      ...new Set([...(active ? [active] : []), ...(summarySessionIdsRef.current ?? []), ...ids]),
+    ];
+    sessionUpdatesSocket.setWatched(
+      prioritized.filter((id) => !isTempConvId(id)).slice(0, SERVER_MAX_WATCHED),
+    );
   }, [queryClient]);
 
   // Navigating to an off-sidebar child changes the open session without
@@ -589,6 +634,14 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
             predicate: (query) => scope.has(query.queryHash) && query.meta?.snapshot !== true,
           }),
     );
+    // Unlike query intervals, stream frames keep arriving in background tabs.
+    const syncActivityPause = () =>
+      reconciler.setActivityPaused(
+        reducedUiPollingEnabled() && document.visibilityState === "hidden",
+      );
+    syncActivityPause();
+    document.addEventListener("visibilitychange", syncActivityPause);
+    const unsubscribePolling = subscribeServerInfo(syncActivityPause);
 
     // See commentsFingerprintsRef: invalidate `["comments", id]` (prefix —
     // covers the per-file variants too) when a session's fingerprint moves.
@@ -659,6 +712,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           reconciler.schedule();
           return;
         case "removed":
+          forgetStreamLiveness(frame.ids);
           setStreamedIds(
             (previous) => new Set([...previous].filter((id) => !frame.ids.includes(id))),
           );
@@ -700,6 +754,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
               )
             : frame.items;
           noteStreamPendingState(items);
+          noteStreamLiveness(items);
           syncCommentsFingerprints(items);
           if (frame.type === "snapshot") {
             // A snapshot restates the full watch-set, so fingerprints for
@@ -834,6 +889,8 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
       unsubscribeMutations();
       unsubscribeMuteRecheck();
       unsubscribeCache();
+      unsubscribePolling();
+      document.removeEventListener("visibilitychange", syncActivityPause);
       reconciler.dispose();
       if (watchTimer !== null) clearTimeout(watchTimer);
       sessionUpdatesSocket.stop();

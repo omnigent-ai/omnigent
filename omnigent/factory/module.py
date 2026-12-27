@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import Annotated, Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 from sqlalchemy.orm import Session
 
 from omnigent.entities import Project
@@ -27,14 +27,19 @@ from omnigent.factory.access import (
     require_project,
 )
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
+from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
+    HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
+    HOME_SPACE_SUGGESTION_SETTING,
     FactorySettingsSnapshot,
     factory_turned_on,
+    home_space_id_or_none,
 )
 from omnigent.factory.role_agents import mint_lead_agent
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SHARE_PAGE_MAX
+from omnigent.factory.sharing_policy import SharingPolicyProvider
 from omnigent.factory.stage_edits import StageEdit, set_stages
 from omnigent.factory.stages import (
     project_stages,
@@ -48,6 +53,7 @@ from omnigent.factory.work_rules import (
     KindEdit,
     WorkRules,
     project_work_rules,
+    reject_legacy_work_rules_edit,
     software_template,
     work_rules_fingerprint,
 )
@@ -67,7 +73,8 @@ from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 SHARED_PROJECTS_PAGE = 100
 CONNECTION_TASK_PAGE = 100
 CONNECTION_TASK_SCAN_MAX = 200
-CONNECTION_SOURCES = {"Jira", "Linear", "GitHub", "PagerDuty"}
+#: Each rule provider's display name, as trigger templates write it, and its source.
+CONNECTION_SOURCES = {PROVIDERS[source].name: source for source in RULE_PROVIDERS}
 SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
 SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
 
@@ -97,9 +104,21 @@ class FactorySettingsChange(BaseModel):
     board_readers: list[str] | None = Field(default=None, max_length=MAX_LEVELS_BATCH)
     review_stage: str | None = Field(default=None, max_length=64)
     home_space_id: str | None = Field(default=None, max_length=64)
+    expected_home_space_id: str | None = Field(default=None, max_length=64)
+    # Link only while no Home space is set. Older servers refuse the field, so they never link.
+    require_no_home_space: StrictBool | None = None
+    # Only true is accepted; the settings store refuses false and null.
+    home_space_suggestion_dismissed: StrictBool | None = None
     work_rules: WorkRules | KindEdit | None = None
     # The settings store checks its range.
     max_concurrent_helpers: StrictInt | None = None
+
+    @field_validator("work_rules", mode="before")
+    @classmethod
+    def _current_rules_editor(cls, value: object) -> object:
+        # Deprecated format-2 editor reload response; remove in 0.30.0.
+        reject_legacy_work_rules_edit(value)
+        return value
 
 
 def settings_view(
@@ -127,7 +146,7 @@ def settings_view(
         "stages": stages.view(),
         "stage_settings_fingerprint": stage_settings_fingerprint(stages),
         "review_stage": reviewed.id if reviewed is not None else None,
-        "work_rules": rules.document(),
+        "work_rules": rules.api_document(),
         "permission_level": caller.level,
         # This server filters tickets; ticket_filter_groups names the fields it compares
         # exactly here, which leaves out owner on MySQL until that column is exact.
@@ -138,9 +157,11 @@ def settings_view(
     if caller.is_owner and isinstance(rules, WorkRules):
         view["approval_limits"] = {
             "ordinary": MAX_APPROVALS,
+            "confirmation_id": OWNER_CONFIRMATION_KEY,
+            # Deprecated response alias; remove in 0.30.0.
             "confirmation_key": OWNER_CONFIRMATION_KEY,
         }
-        view["software_template"] = software_template().document()
+        view["software_template"] = software_template(settings).api_document()
     if error := rules.error:
         view["work_rules_error"] = error
     if caller.is_owner or caller.level >= LEVEL_MANAGE:
@@ -151,6 +172,12 @@ def settings_view(
         view["board_readers"] = list(settings.get("board_readers") or [])
         home_space_id = settings.get(HOME_SPACE_SETTING)
         view["home_space_id"] = home_space_id if isinstance(home_space_id, str) else None
+        view[HOME_SPACE_SUGGESTION_SETTING] = home_space_id_or_none(
+            settings.get(HOME_SPACE_SUGGESTION_SETTING)
+        )
+        view[HOME_SPACE_SUGGESTION_DISMISSED_SETTING] = (
+            settings.get(HOME_SPACE_SUGGESTION_DISMISSED_SETTING) is True
+        )
     # Read only for an opted-in project, so a project with Factory off shows no limit.
     if factory_turned_on(snapshot):
         view[MAX_CONCURRENT_HELPERS_SETTING] = max_concurrent_helpers(settings)
@@ -162,13 +189,17 @@ def _settings_response(
 ) -> dict[str, Any]:
     """The settings response for *project*. Opening its seal may call the key service,
     so routes run this in a thread rather than on the event loop."""
-    return settings_view(
+    view = settings_view(
         factory.settings.snapshot(project),
         caller,
         factory.tickets.filter_groups,
         beta_available=factory.beta_ready(),
         owner_handoffs_available=factory.owner_handoffs_enabled(),
     )
+    if caller.is_owner:
+        view["approval_delegation"] = factory.uses_sql_sharing()
+        view["approval_label_filters"] = True
+    return view
 
 
 def gate(
@@ -266,11 +297,11 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             slack_more = slack_page.next_cursor is not None
         sources = [
             {
-                "provider": service.lower(),
+                "provider": provider,
                 "automation_count": counts[service],
                 "states": sorted(states[service]),
             }
-            for service in ("Jira", "Linear", "GitHub", "PagerDuty")
+            for service, provider in CONNECTION_SOURCES.items()
             if service in counts
         ]
         count = sum(counts.values()) + slack_count
@@ -330,10 +361,12 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Managers may edit kinds, the mandate and helper limit. Approval edits are owner-only."""
         changes = body.model_dump(exclude_unset=True)
+        require_no_home_space = changes.pop("require_no_home_space", None) is True
+        expected_home_space_id = changes.pop("expected_home_space_id", None)
         if isinstance(body.work_rules, KindEdit):
             changes["work_rules"] = body.work_rules
         factory = factory_for(request, caller.project.user_id)
-        if not changes:
+        if not changes and expected_home_space_id is None and not require_no_home_space:
             return await asyncio.to_thread(_settings_response, factory, caller.project, caller)
 
         def check_manager(project: Project, session: Session) -> None:
@@ -349,6 +382,8 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             actor_level=caller.level,
             changes=changes,
             expected_config=request.headers.get("if-match"),
+            expected_home_space_id=expected_home_space_id,
+            require_no_home_space=require_no_home_space,
             authorize=check_manager if "work_rules" in changes and not caller.is_owner else None,
         )
         if project is None:
@@ -416,8 +451,16 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 
         def listing() -> dict[str, Any]:
             page = factory.project_grants(caller.project, after=after, limit=limit)
+            provider = request.app.state.project_access_provider
+            # Unwrapped providers retain the existing three-level offering.
+            levels = (
+                provider.grantable_levels(caller.project, actor=caller.user_id)
+                if isinstance(provider, SharingPolicyProvider)
+                else SHARE_LEVEL_NAMES
+            )
             return {
                 "object": "list",
+                "grantable_levels": [SHARE_LEVEL_NAMES[level] for level in levels],
                 "data": [
                     {
                         "user_id": grant.user_id,
@@ -480,8 +523,11 @@ def register(app: FastAPI, access: FactoryAccess) -> None:
     from omnigent.factory.project_agents import create_project_agent_router
     from omnigent.factory.session_defaults import create_session_defaults_router
     from omnigent.factory.ticket_routes import create_ticket_router
-    from omnigent.factory.ticket_updates import create_updates_router
+    from omnigent.factory.ticket_updates import create_updates_router, install_settings_dispatch
 
+    if app.state.factory is not None:
+        # The process's one settings listener, registered once here rather than per socket.
+        install_settings_dispatch(app.state)
     if app.state.factory is not None and app.state.factory.may_be_enabled():
         app.include_router(create_updates_router(access), prefix="/v1", tags=["factory"])
     app.include_router(create_factory_router(access), prefix="/v1", tags=["factory"])
