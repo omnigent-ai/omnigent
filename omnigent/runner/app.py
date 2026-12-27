@@ -284,6 +284,7 @@ from omnigent.server.schemas import (
     BackgroundSessionTitleRequest,
     BackgroundSessionTitleResponse,
     ChildQuestionWake,
+    PendingElicitationAnswer,
 )
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills
@@ -9763,6 +9764,74 @@ def create_runner_app(
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    async def _resolve_runner_approval(
+        conversation_id: str,
+        elicitation_id: str,
+        action: str,
+        content: Any,
+        resolved_by: Any,
+        *,
+        require_session_match: bool = False,
+    ) -> bool:
+        """Keep verdict attribution and turn control consistent across answer transports."""
+        from omnigent.runner.tool_dispatch import deferred_wake_actor_enabled
+
+        # A detached workflow's answer is a message, not a denial of the current turn.
+        answer_by_message = answer_arrives_as_message(str(elicitation_id))
+        actor = (
+            resolved_by
+            if isinstance(resolved_by, str) and resolved_by and deferred_wake_actor_enabled()
+            else None
+        )
+        answer = content if isinstance(content, dict) else None
+        if require_session_match:
+            runner_owned_approval = pending_approvals.resolve_pending(
+                conversation_id, elicitation_id, action == "accept", answer, resolved_by=actor
+            )
+            if not runner_owned_approval:
+                return False
+        else:
+            runner_owned_approval = pending_approvals.resolve(
+                elicitation_id, action == "accept", answer, resolved_by=actor
+            )
+        # Native dialogs consume their own declines unless a runner-owned tool is waiting.
+        native_dialog = str(elicitation_id).startswith(
+            ("elicit_pi_", "elicit_claude_mcp_", "elicit_codex_hooks_")
+        )
+        if (
+            action == "decline"
+            and not answer_by_message
+            and _session_harness_name(conversation_id) != "antigravity-native"
+            and (runner_owned_approval or not native_dialog)
+            and process_manager is not None
+        ):
+            try:
+                client = await process_manager.get_client(conversation_id, "any")
+                await client.post(
+                    f"/v1/sessions/{conversation_id}/events",
+                    json={"type": "interrupt"},
+                    timeout=5.0,
+                )
+            except Exception:  # noqa: BLE001 - best-effort; the verdict is already committed
+                pass
+        return runner_owned_approval
+
+    @app.post("/v1/sessions/{conversation_id}/elicitations/{elicitation_id}/resolve")
+    async def resolve_pending_elicitation(
+        conversation_id: str, elicitation_id: str, body: PendingElicitationAnswer
+    ) -> dict[str, str]:
+        if body.deadline_epoch is not None and time.time() >= body.deadline_epoch:
+            return {"outcome": "not_delivered"}
+        accepted = await _resolve_runner_approval(
+            conversation_id,
+            elicitation_id,
+            body.result.action,
+            body.result.content,
+            body.resolved_by,
+            require_session_match=True,
+        )
+        return {"outcome": "accepted" if accepted else "stale"}
+
     @app.post("/v1/sessions/{conversation_id}/events")
     async def post_session_events(
         conversation_id: str,
@@ -10864,58 +10933,13 @@ def create_runner_app(
 
         if body_type == "approval":
             _data = body.get("data") or body
-            _elicit_action = _data.get("action", "")
-            # ``content`` is the person's answer when the prompt asked for
-            # more than consent (an MCP ``requestedSchema``). Dropping it here
-            # is what used to make the awaiting caller invent one.
-            _elicit_content = _data.get("content")
-            # A workflow question whose tool call already returned: dismissing it
-            # mustn't interrupt whatever the agent is doing by then.
-            answer_by_message = answer_arrives_as_message(str(_data.get("elicitation_id", "")))
-            # the server sends who answered beside the
-            # verdict, outside the client-supplied ``data``.
-            from omnigent.runner.tool_dispatch import deferred_wake_actor_enabled
-
-            _resolved_by = body.get("resolved_by") if "data" in body else None
-            runner_owned_approval = pending_approvals.resolve(
+            await _resolve_runner_approval(
+                conversation_id,
                 _data.get("elicitation_id", ""),
-                _elicit_action == "accept",
-                _elicit_content if isinstance(_elicit_content, dict) else None,
-                resolved_by=(
-                    _resolved_by
-                    if isinstance(_resolved_by, str)
-                    and _resolved_by
-                    and deferred_wake_actor_enabled()
-                    else None
-                ),
+                _data.get("action", ""),
+                _data.get("content"),
+                body.get("resolved_by") if "data" in body else None,
             )
-            # Ordinary Pi dialog rejection is an answer, not a tool denial.
-            pi_dialog = str(_data.get("elicitation_id", "")).startswith("elicit_pi_")
-            # MCP form verdicts belong to the awaiting tool, including stale replies.
-            claude_mcp_form = str(_data.get("elicitation_id", "")).startswith("elicit_claude_mcp_")
-            # Declining hook trust continues the Codex session without the hooks.
-            codex_hook_review = str(_data.get("elicitation_id", "")).startswith(
-                "elicit_codex_hooks_"
-            )
-            if (
-                _elicit_action == "decline"
-                and not answer_by_message
-                # agy consumes the denied tool result and continues its own turn.
-                and _session_harness_name(conversation_id) != "antigravity-native"
-                and (
-                    runner_owned_approval
-                    or not (pi_dialog or claude_mcp_form or codex_hook_review)
-                )
-            ):
-                try:
-                    _int_client = await process_manager.get_client(conversation_id, "any")
-                    await _int_client.post(
-                        f"/v1/sessions/{conversation_id}/events",
-                        json={"type": "interrupt"},
-                        timeout=5.0,
-                    )
-                except Exception:  # noqa: BLE001 — best-effort; deny path continues
-                    pass
             body = {**_data, "type": "approval"}
 
         try:

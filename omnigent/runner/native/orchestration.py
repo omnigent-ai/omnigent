@@ -7882,6 +7882,8 @@ async def _auto_create_antigravity_terminal(
     :raises RuntimeError: If the session snapshot or required runner env is
         unavailable.
     """
+    from omnigent.config import load_effective_config
+    from omnigent.harness_startup_config import resolve_harness_command
     from omnigent.harnesses.antigravity_native.bridge import (
         ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
         AntigravityNativeBridgeState,
@@ -8040,7 +8042,10 @@ async def _auto_create_antigravity_terminal(
         agy_home_dir(bridge_dir),
         launch_env={**os.environ, **env_overrides},
     )
-    argv = [argv[0], f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *argv[1:]]
+    command = resolve_harness_command(
+        "antigravity-native", default=argv[0], cfg=load_effective_config(workspace=workspace)
+    )
+    argv = [command, f"--gemini_dir={agy_gemini_dir(bridge_dir)}", *argv[1:]]
     from omnigent.harnesses.antigravity_native.gateway import wrap_agy_gateway_launch
 
     argv = wrap_agy_gateway_launch(argv, env_overrides)
