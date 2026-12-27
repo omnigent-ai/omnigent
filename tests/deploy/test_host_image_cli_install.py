@@ -86,20 +86,24 @@ def test_extra_cli_rows_match_harness_install_table() -> None:
     assert f"${{1:-{hi._GOOSE_MIN_VERSION}}}" in script
 
 
-_AGY_VERSION = "1.6.2"
-_AGY_SHA256_AMD64 = "5d27b2b25f8a142815bf412d9a0bbde5e0cba4839f04616e6032f142b190736a"
-_AGY_SHA256_ARM64 = "857296f25ea145a2f435690a67bb9b5ffabcf1d6d9841be3d03a3a0cd0b25a69"
 _AGY_RELEASES = "https://github.com/google-antigravity/antigravity-cli/releases"
+
+
+def _parse_dockerfile_agy_pins(text: str) -> tuple[str, str, str]:
+    version = re.search(r"^ARG AGY_VERSION=(\S+)$", text, re.MULTILINE)
+    amd64 = re.search(r"^ARG AGY_SHA256_AMD64=([0-9a-f]{64})$", text, re.MULTILINE)
+    arm64 = re.search(r"^ARG AGY_SHA256_ARM64=([0-9a-f]{64})$", text, re.MULTILINE)
+    assert version and amd64 and arm64
+    return version.group(1), amd64.group(1), arm64.group(1)
 
 
 @pytest.mark.parametrize("name", ["Dockerfile", "Dockerfile.ubi"])
 def test_host_images_pin_agy_and_fail_on_extra_cli_errors(name: str) -> None:
     """Both images pin the same agy build and fail when an extra CLI install fails."""
+    primary_pins = _parse_dockerfile_agy_pins((_ROOT / "deploy/docker/Dockerfile").read_text())
     text = (_ROOT / "deploy/docker" / name).read_text()
 
-    assert f"ARG AGY_VERSION={_AGY_VERSION}\n" in text
-    assert f"ARG AGY_SHA256_AMD64={_AGY_SHA256_AMD64}\n" in text
-    assert f"ARG AGY_SHA256_ARM64={_AGY_SHA256_ARM64}\n" in text
+    assert _parse_dockerfile_agy_pins(text) == primary_pins
     # install-harness-cli.sh reads the pin from the environment.
     assert "ENV AGY_VERSION=${AGY_VERSION} \\\n" in text
     assert "AGY_SHA256_AMD64=${AGY_SHA256_AMD64} \\\n" in text
@@ -119,11 +123,12 @@ def test_agy_installs_verify_pinned_release_sha256(name: str) -> None:
 
 def test_ci_agy_matches_host_image_pin() -> None:
     """CI runs the harness tests against the agy release the host images ship."""
+    version, _, _ = _parse_dockerfile_agy_pins((_ROOT / "deploy/docker/Dockerfile").read_text())
     manifest = json.loads((_ROOT / ".github/actions/setup-harness-cli/manifest.json").read_text())
     agy = manifest["agy"]
 
-    assert agy["version"] == _AGY_VERSION
+    assert agy["version"] == version
     assert (
         agy["platforms"]["Linux-X64"]["url"]
-        == f"{_AGY_RELEASES}/download/{_AGY_VERSION}/agy_cli_linux_x64.tar.gz"
+        == f"{_AGY_RELEASES}/download/{version}/agy_cli_linux_x64.tar.gz"
     )
