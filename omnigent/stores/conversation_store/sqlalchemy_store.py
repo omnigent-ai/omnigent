@@ -4233,11 +4233,16 @@ class SqlAlchemyConversationStore(ConversationStore):
     def add_new_sibling(
         self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
     ) -> None:
-        source = self.get_conversation(source_id)
+        # Admission inspects only the side-chat label; pins are read by fixed key below.
+        source = self.get_conversation(source_id, label_keys=(SIDE_CHAT_LABEL_KEY,))
         if source is None:
             raise ConversationNotFoundError(source_id)
         family_id = source.family_id or self._conversation_storage_id(source.id)
-        target = self.get_conversation(session_id) if move_existing else None
+        target = (
+            self.get_conversation(session_id, label_keys=(SIDE_CHAT_LABEL_KEY,))
+            if move_existing
+            else None
+        )
         if source.family_id is None:
             with self._session("prepare_sibling_membership") as session:
                 members = self._family_member_ids(session, family_id)

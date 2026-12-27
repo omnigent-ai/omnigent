@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
@@ -80,3 +82,27 @@ def test_a_worker_left_heading_an_archived_role_family_is_marked_role_created(
 
     assert families[worker.id].representative_id == worker.id
     assert families[worker.id].role_created is role_created
+
+
+def test_nesting_a_session_reads_only_fixed_label_keys(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    store = SqlAlchemyConversationStore(db_uri)
+    notes = {f"note.{index}": "x" for index in range(30)}
+    source = store.create_conversation(project_id=_PROJECT_ID, labels=notes)
+    joining = store.create_conversation(project_id=_PROJECT_ID, labels=notes)
+    reads: list[tuple[str, ...] | None] = []
+    original = sqlalchemy_store._fetch_labels
+
+    def recording(*args: Any, **kwargs: Any) -> Any:
+        reads.append(kwargs.get("keys"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy_store, "_fetch_labels", recording)
+
+    store.set_session_nest(joining.id, source.id, user_id=None)
+
+    assert reads and None not in reads
+    assert store.get_conversation(joining.id).family_id == source.id
