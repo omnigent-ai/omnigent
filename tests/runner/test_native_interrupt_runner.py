@@ -982,28 +982,20 @@ async def test_codex_interrupt_defers_to_the_runner_turn_while_codex_runs_no_tur
         }
 
 
-def _claude_stop_without_advertised_tmux(
-    monkeypatch: pytest.MonkeyPatch, labels: dict[str, str] | None
-) -> None:
-    """Make Claude's kill find no advertised tmux and the label lookup return *labels*."""
-    import omnigent.harnesses.claude_native.bridge as claude_bridge
+def _labels_client(
+    labels: dict[str, str] | None,
+) -> tuple[httpx.AsyncClient, list[httpx.Request]]:
+    """Serve *labels* from the session labels route, or a 500 for ``None``."""
+    requests: list[httpx.Request] = []
 
-    async def _fake_bridge_id(*, server_client: Any, session_id: str) -> str:
-        del server_client, session_id
-        return "bridge123"
+    def _handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if labels is None:
+            return httpx.Response(500)
+        return httpx.Response(200, json={"labels": labels})
 
-    async def _fake_labels(*, server_client: Any, session_id: str) -> dict[str, str] | None:
-        del server_client, session_id
-        return labels
-
-    def _absent(bridge_dir: Any, *, timeout_s: float) -> None:
-        del bridge_dir, timeout_s
-        raise claude_bridge.TmuxSessionNotAdvertised("not advertised")
-
-    monkeypatch.setattr(interrupt_mod, "_claude_native_bridge_id_for_session", _fake_bridge_id)
-    monkeypatch.setattr(interrupt_mod, "_session_labels_or_none", _fake_labels)
-    monkeypatch.setattr(claude_bridge, "bridge_dir_for_bridge_id", lambda bridge_id: bridge_id)
-    monkeypatch.setattr(claude_bridge, "kill_session", _absent)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler), base_url="http://server")
+    return client, requests
 
 
 @pytest.mark.asyncio
@@ -1013,18 +1005,22 @@ def _claude_stop_without_advertised_tmux(
     ids=["top_level_session", "label_lookup_failed"],
 )
 async def test_claude_stop_is_idempotent_without_advertised_tmux(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     register_parked_forwarder: Callable[[str], asyncio.Task[None]],
     labels: dict[str, str] | None,
 ) -> None:
     """An already-absent Claude pane still completes stop teardown, forwarder included."""
-    _claude_stop_without_advertised_tmux(monkeypatch, labels)
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    client, requests = _labels_client(labels)
 
-    runner, captured = _make_runner()
-    forwarder = register_parked_forwarder("conv_cn")
-    resp = await runner.stop("claude-native", "conv_cn")
+    async with client:
+        runner, captured = _make_runner(server_client=client)
+        forwarder = register_parked_forwarder("conv_cn")
+        resp = await runner.stop("claude-native", "conv_cn")
 
     assert isinstance(resp, Response) and resp.status_code == 204
+    assert [r.url.path for r in requests] == ["/v1/sessions/conv_cn/labels"]
     assert captured["wakes"] == [("conv_cn", "cancelled", None)]
     assert captured["wake_calls"][-1]["confirmed_cancellation"] is True
     assert forwarder.cancelled()
@@ -1033,19 +1029,21 @@ async def test_claude_stop_is_idempotent_without_advertised_tmux(
 
 @pytest.mark.asyncio
 async def test_claude_stop_refuses_subagent_without_its_own_pane(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     register_parked_forwarder: Callable[[str], asyncio.Task[None]],
 ) -> None:
     """A Claude Code sub-agent has no pane, so a missing pane is not proof it stopped."""
-    _claude_stop_without_advertised_tmux(
-        monkeypatch, {"omnigent.wrapper": "claude-code-native-ui-subagent"}
-    )
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    client, requests = _labels_client({"omnigent.wrapper": "claude-code-native-ui-subagent"})
 
-    runner, captured = _make_runner()
-    forwarder = register_parked_forwarder("conv_cn_sub")
-    resp = await runner.stop("claude-native", "conv_cn_sub")
+    async with client:
+        runner, captured = _make_runner(server_client=client)
+        forwarder = register_parked_forwarder("conv_cn_sub")
+        resp = await runner.stop("claude-native", "conv_cn_sub")
 
     assert resp is not None and resp.status_code == 409
+    assert [r.url.path for r in requests] == ["/v1/sessions/conv_cn_sub/labels"]
     assert json.loads(bytes(resp.body))["error"] == "claude_native_subagent_stop_unsupported"
     assert captured["wakes"] == []
     assert [e for _, e in captured["published"] if e.get("status") == "idle"] == []
@@ -1063,23 +1061,19 @@ async def test_claude_stop_kill_failure_returns_503_without_idle(
     import json
 
     import omnigent.harnesses.claude_native.bridge as claude_bridge
-    from omnigent.runner.native import interrupt as interrupt_mod
-
-    async def _fake_bridge_id(*, server_client: Any, session_id: str) -> str:
-        del server_client, session_id
-        return "bridge123"
 
     def _boom(bridge_dir: Any, *, timeout_s: float) -> None:
         del bridge_dir, timeout_s
         raise RuntimeError("tmux kill-session failed: connection refused")
 
-    monkeypatch.setattr(interrupt_mod, "_claude_native_bridge_id_for_session", _fake_bridge_id)
     monkeypatch.setattr(claude_bridge, "bridge_dir_for_bridge_id", lambda bridge_id: bridge_id)
     monkeypatch.setattr(claude_bridge, "kill_session", _boom)
 
-    runner, captured = _make_runner()
-    forwarder = register_parked_forwarder("conv_cn")
-    resp = await runner.stop("claude-native", "conv_cn")
+    client, _ = _labels_client({})
+    async with client:
+        runner, captured = _make_runner(server_client=client)
+        forwarder = register_parked_forwarder("conv_cn")
+        resp = await runner.stop("claude-native", "conv_cn")
 
     assert resp is not None and resp.status_code == 503
     assert json.loads(bytes(resp.body))["error"] == "claude_native_stop_failed"
@@ -1134,11 +1128,6 @@ async def test_stop_cancels_registered_transcript_forwarder(
     if agent_key == "claude":
         import omnigent.harnesses.claude_native.bridge as claude_bridge
 
-        async def _fake_bridge_id(*, server_client: Any, session_id: str) -> str:
-            del server_client
-            return session_id
-
-        monkeypatch.setattr(interrupt_mod, "_claude_native_bridge_id_for_session", _fake_bridge_id)
         monkeypatch.setattr(claude_bridge, "bridge_dir_for_bridge_id", lambda bridge_id: bridge_id)
         monkeypatch.setattr(claude_bridge, "kill_session", lambda bridge_dir, *, timeout_s: None)
     else:
@@ -1147,8 +1136,10 @@ async def test_stop_cancels_registered_transcript_forwarder(
         monkeypatch.setattr(module, "kill_session", lambda bridge_dir, *, timeout_s: None)
 
     task = register_parked_forwarder(session_id)
-    runner, _ = _make_runner()
-    resp = await runner.stop(f"{agent_key}-native", session_id)
+    client, _ = _labels_client({})
+    async with client:
+        runner, _ = _make_runner(server_client=client)
+        resp = await runner.stop(f"{agent_key}-native", session_id)
 
     assert isinstance(resp, Response) and resp.status_code == 204
     assert task.cancelled(), (

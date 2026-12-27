@@ -703,17 +703,18 @@ class NativeInterruptRunner:
             kill_session,
         )
 
+        labels = await _session_labels_or_none(
+            server_client=self._server_client, session_id=conv_id
+        )
         bridge_id = await _claude_native_bridge_id_for_session(
             server_client=self._server_client,
             session_id=conv_id,
+            session_labels={} if labels is None else labels,
         )
         bridge_dir = bridge_dir_for_bridge_id(bridge_id)
         try:
             await asyncio.to_thread(kill_session, bridge_dir, timeout_s=1.0)
         except TmuxSessionNotAdvertised:
-            labels = await _session_labels_or_none(
-                server_client=self._server_client, session_id=conv_id
-            )
             wrapper_label = (labels or {}).get(WRAPPER_LABEL_KEY)
             if native_cancel_capability(wrapper_label) == "parent_owned":
                 # A Claude Code sub-agent never has its own pane, so a missing

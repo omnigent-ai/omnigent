@@ -8307,12 +8307,19 @@ async def test_cancel_evicted_native_subagent_503_is_unconfirmed() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("evicted", [False, True], ids=["active_entry", "evicted_entry"])
-async def test_sys_cancel_task_reports_claude_subagent_not_cancelled(evicted: bool) -> None:
+@pytest.mark.parametrize(
+    ("evicted", "status"),
+    [(False, "running"), (True, "running"), (True, "idle")],
+    ids=["active_entry", "evicted_entry", "evicted_idle_mirror"],
+)
+async def test_sys_cancel_task_reports_claude_subagent_not_cancelled(
+    evicted: bool, status: str
+) -> None:
     """A Claude Code sub-agent runs inside its parent's process, so cancel must not claim it.
 
     Its session has no pane: a ``stop_session`` would find nothing to kill and
-    report the still-running sub-agent as cancelled.
+    report the still-running sub-agent as cancelled. A mirror's ``idle`` only
+    records a transcript lull, so it does not prove the sub-agent finished.
     """
     parent_id = "conv_parent_claude_subagent"
     child_id = "conv_child_claude_subagent"
@@ -8320,7 +8327,7 @@ async def test_sys_cancel_task_reports_claude_subagent_not_cancelled(evicted: bo
         parent_id=parent_id,
         child_id=child_id,
         wrapper_label="claude-code-native-ui-subagent",
-        status="running",
+        status=status,
         http_status=204,
         evicted=evicted,
         requesting_parent=parent_id,
@@ -8331,7 +8338,7 @@ async def test_sys_cancel_task_reports_claude_subagent_not_cancelled(evicted: bo
     assert output["cancel_requested"] is False
     assert output["cancel_confirmed"] is False
     assert output["task_id"] == child_id
-    assert output["status"] == "running"
+    assert output["status"] == status
     assert "may still be running" in output["message"]
 
 
