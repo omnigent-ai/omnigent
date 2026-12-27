@@ -19,7 +19,7 @@ comments, and schema on "scheduled task"; only presentation strings say
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict
@@ -248,6 +248,8 @@ class ScheduledTaskRun:
         prompt is about to leave its executor, then ``"started"``. ``None`` on a
         run that was never claimed, or was claimed by a release that doesn't
         record it.
+    :param follows_hand_back: Set by a timer's claim when its previous firing was handed
+        back to another route (``timer_host_moved``), or deferred after one; never stored.
     """
 
     id: str
@@ -264,3 +266,4 @@ class ScheduledTaskRun:
     host_id: str | None = None
     lease_expires_at: int | None = None
     prompt_dispatch: str | None = None
+    follows_hand_back: bool = field(default=False, compare=False)

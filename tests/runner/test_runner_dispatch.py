@@ -6253,6 +6253,12 @@ async def _dispatch_model_send(
             "us.anthropic.claude-sonnet-4-6",
             id="non-mechanical-passthrough",
         ),
+        pytest.param(
+            "antigravity-native",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4-6",
+            id="agy-cli-owns-its-catalog",
+        ),
     ],
 )
 async def test_sys_session_send_localizes_canonical_model_for_gateway_child(
@@ -6269,7 +6275,9 @@ async def test_sys_session_send_localizes_canonical_model_for_gateway_child(
     (``claude-sonnet-4-6``) would die at the gateway ("model not
     found"); the gate must persist the Unity Catalog ``system.ai.`` spelling
     as ``model_override`` — and ONLY for mechanical ids: legacy-local ids
-    canonicalize and vendor-prefixed shapes pass through.
+    canonicalize and vendor-prefixed shapes pass through. A native agy worker
+    resolves the same Databricks default, but the CLI owns its catalog, so its
+    id is never localized.
 
     :param monkeypatch: Pytest monkeypatch fixture.
     :param tmp_path: Per-test temp dir for the isolated provider config.
