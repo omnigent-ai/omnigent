@@ -574,6 +574,7 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
         PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
         ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
         CleanupArchivedLaunchError,
+        project_cleanup_certificate,
         project_cleanup_launch_withdrawn,
     )
 
@@ -623,9 +624,10 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
         )
         return
 
-    # Cleanup's certificate refuses a resume in its project; filing elsewhere retires it.
+    # Cleanup's certificate refuses a resume only while the session stays in its project.
     store.update_conversation(session_id, archived=True)
-    store.set_labels(session_id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: "certified"})
+    certificate = project_cleanup_certificate(project_id, "fingerprint")
+    store.set_labels(session_id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: certificate})
     with pytest.raises(CleanupArchivedLaunchError):
         store.set_runner_id(
             session_id, "c" * 32, launch_binding=store.get_conversation(session_id)
@@ -634,7 +636,7 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
         session_id, other_id, **project_fence_options(factory, ALICE)
     )
     moved = store.get_conversation(session_id)
-    assert moved.archived and PROJECT_CLEANUP_COMPLETED_LABEL_KEY not in moved.labels
+    assert moved.archived and moved.labels[PROJECT_CLEANUP_COMPLETED_LABEL_KEY] == certificate
     assert store.set_runner_id(session_id, "c" * 32, launch_binding=moved)
 
     def filed() -> Any:

@@ -157,6 +157,22 @@ FORK_SOURCE_LABEL_KEY = "omnigent.fork.source_id"
 PROJECT_CLEANUP_MEMBER_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.member.v1"
 PROJECT_CLEANUP_COMPLETED_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v2"
 
+
+def project_cleanup_certificate(project_id: str, fingerprint: str) -> str:
+    """Cleanup's completion certificate, naming the project whose cleanup wrote it.
+
+    A resume is refused only while the session is still filed in that project, so a
+    later move to another project needs no write to retire it.
+    """
+    return f"{project_id}:{fingerprint}"
+
+
+def project_cleanup_certificate_project(value: str | None) -> str | None:
+    """The project a completion certificate names, or ``None`` for any other value."""
+    project_id, separator, fingerprint = (value or "").partition(":")
+    return project_id if separator and project_id and fingerprint else None
+
+
 # One-shot fork directive: the SOURCE session's runtime-native session id
 # (e.g. the source claude-native Claude Code session uuid), stamped on the
 # clone at fork time when the source had one. A native harness launching

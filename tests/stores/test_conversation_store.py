@@ -14663,35 +14663,102 @@ def test_cleanup_and_role_withdrawals_keep_each_others_value(
     assert ROLE_LAUNCH_WITHDRAWN_LABEL_KEY not in store.get_conversation(cleaned.id).labels
 
 
-@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
 @pytest.mark.parametrize("shape", ["standalone", "family"])
-def test_fenced_filing_retires_certificates_only_where_placement_changes(
-    request, store_name, shape
-):
-    from omnigent.stores.conversation_store import PROJECT_CLEANUP_COMPLETED_LABEL_KEY
+def test_failed_move_on_split_stores_keeps_the_certified_session_guarded(
+    split_db_conversation_store: SqlAlchemyConversationStore, shape: str
+) -> None:
+    from omnigent.db import current_query_name
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.project_session_cleanup import runner_binding_project
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        CleanupArchivedLaunchError,
+        project_cleanup_certificate,
+    )
 
-    store = request.getfixturevalue(store_name)
-    projects = SqlAlchemyProjectStore(store.storage_location)
-    certified, elsewhere = projects.create("a" * 32, "Board", None).id, "b" * 32
-    projects.create(elsewhere, "Other board", None)
+    store = split_db_conversation_store
+    location = store.storage_location
+    projects = SqlAlchemyProjectStore(location)
+    factory = FactoryRuntime(
+        location,
+        enabled_for=lambda _owner: True,
+        may_be_enabled=lambda: True,
+        access_provider=SqlProjectShareProvider(location),
+        conversation_store=store,
+        project_store=projects,
+    )
+    certified, elsewhere = "a" * 32, "b" * 32
+    for project_id in (certified, elsewhere):
+        projects.create(project_id, f"Board {project_id[0]}", None)
+        factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+    store.runner_binding_project = lambda member: runner_binding_project(
+        factory, member, refuse_missing=True
+    )
     members = [store.create_conversation(project_id=certified)]
     if shape == "family":
         members.append(store.create_conversation(project_id=certified))
         store.add_new_sibling(members[0].id, members[1].id, user_id="owner")
     for member in members:
         store.update_conversation(member.id, archived=True)
-        store.set_labels(member.id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: "certified"})
+        store.set_labels(
+            member.id,
+            {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: project_cleanup_certificate(certified, "f")},
+        )
 
-    def certificates() -> list[bool]:
-        return [
-            PROJECT_CLEANUP_COMPLETED_LABEL_KEY in store.get_conversation(member.id).labels
-            for member in members
-        ]
+    def fail_move_commit(_connection) -> None:
+        if (current_query_name() or "").endswith(("move_session", "move_session_family")):
+            raise RuntimeError("metadata commit failed")
 
-    # Refiling in place and an unfenced move keep main's labels.
-    assert store.set_conversation_project(members[0].id, certified, fence_project=True)
-    assert store.set_conversation_project(members[0].id, elsewhere)
-    assert all(certificates())
-    assert store.set_conversation_project(members[0].id, certified)
+    # The history store commits apart from metadata, so a failed move must change nothing.
+    event.listen(store._engine, "commit", fail_move_commit)
+    try:
+        with pytest.raises(RuntimeError, match="metadata commit failed"):
+            store.set_conversation_project(members[0].id, elsewhere, fence_project=True)
+    finally:
+        event.remove(store._engine, "commit", fail_move_commit)
+    for member in members:
+        current = store.get_conversation(member.id)
+        assert current is not None and current.project_id == certified
+        with pytest.raises(CleanupArchivedLaunchError):
+            store.set_runner_id(member.id, "c" * 32, launch_binding=current)
+    # Once the move commits, the certificate names another project and the resume binds.
     assert store.set_conversation_project(members[0].id, elsewhere, fence_project=True)
-    assert not any(certificates())
+    moved = store.get_conversation(members[0].id)
+    assert moved is not None and store.set_runner_id(moved.id, "c" * 32, launch_binding=moved)
+    factory.close()
+
+
+def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        PROJECT_CLEANUP_MEMBER_LABEL_KEY,
+        project_cleanup_certificate,
+    )
+
+    store = conversation_store
+    project_id = "a" * 32
+    SqlAlchemyProjectStore(store.storage_location).create(project_id, "Board", None)
+    source = store.create_conversation(project_id=project_id)
+    store.set_labels(
+        source.id,
+        {
+            PROJECT_CLEANUP_MEMBER_LABEL_KEY: "teardown",
+            PROJECT_CLEANUP_COMPLETED_LABEL_KEY: project_cleanup_certificate(project_id, "f"),
+        },
+    )
+    assert store.archive_conversation_if_project(source.id, expected_project_id=project_id)
+    proofs = {
+        PROJECT_CLEANUP_MEMBER_LABEL_KEY,
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+    }
+    assert proofs <= store.get_conversation(source.id).labels.keys()
+    for continue_source in (False, True):
+        fork = store.fork_conversation(
+            source.id, project_id=project_id, continue_source=continue_source
+        )
+        assert not proofs & fork.labels.keys()
+        assert not proofs & store.get_conversation(fork.id).labels.keys()

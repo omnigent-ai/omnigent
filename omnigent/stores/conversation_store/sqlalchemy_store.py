@@ -207,6 +207,7 @@ from omnigent.stores.conversation_store import (
     family_pinned_label_key,
     pending_input_is_waiting,
     pinned_label_key,
+    project_cleanup_certificate_project,
     project_cleanup_launch_withdrawn,
     runner_seen_is_fresh,
 )
@@ -884,40 +885,15 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
     return {key: value[:LABEL_VALUE_MAX_LEN] for key, value in updates.items()}
 
 
-def _moved_member_ids(metadata: Session, ids: list[str], project_id: str | None) -> list[str]:
-    """Members whose placement a filing to *project_id* changes, read before it writes."""
-    return list(
-        metadata.scalars(
-            select(SqlConversationMetadata.id).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
-                SqlConversationMetadata.id.in_(ids),
-                SqlConversationMetadata.project_id.is_distinct_from(project_id),
-            )
-        )
-    )
-
-
-def _retire_completion_certificates(labels: Session, moved: list[str]) -> None:
-    """A certificate covers its project only; a moved member no longer refuses a resume."""
-    if moved:
-        labels.execute(
-            delete(SqlConversationLabel).where(
-                SqlConversationLabel.workspace_id == current_workspace_id(),
-                SqlConversationLabel.conversation_id.in_(moved),
-                SqlConversationLabel.key == PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
-            )
-        )
-
-
 # Why a Factory bind is refused: cleanup archived the session, or its binding changed.
 _BIND_CLEANUP_ARCHIVED = "cleanup_archived"
 _BIND_CHANGED = "changed"
 
 
 def _factory_bind_refusal(
-    session: Session, conversation_id: str, *, launch_archived: bool
+    session: Session, conversation_id: str, *, launch_archived: bool, project_id: str
 ) -> str | None:
-    """Why a Factory launch may not bind under the history lock, if it may not."""
+    """Why a Factory launch into *project_id* may not bind under the history lock, if so."""
     row = session.get(
         SqlConversation, (current_workspace_id(), conversation_id), with_for_update=True
     )
@@ -930,12 +906,15 @@ def _factory_bind_refusal(
         PROJECT_CLEANUP_COMPLETED_LABEL_KEY if launch_archived else ROLE_LAUNCH_WITHDRAWN_LABEL_KEY
     )
     labels = _fetch_labels(session, conversation_id, keys=(key,))
-    # An owner's archive binds as on main; cleanup's archive or certificate refuses it.
-    if (launch_archived and key in labels) or (
-        labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == project_cleanup_launch_withdrawn(row.id)
-    ):
-        return _BIND_CLEANUP_ARCHIVED
-    return None
+    # An owner's archive binds as on main. A resume is refused by a certificate from this
+    # project's cleanup; any other launch by cleanup's withdrawal for this session.
+    if launch_archived:
+        refused = project_cleanup_certificate_project(labels.get(key)) == project_id
+    else:
+        refused = labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == project_cleanup_launch_withdrawn(
+            row.id
+        )
+    return _BIND_CLEANUP_ARCHIVED if refused else None
 
 
 def _upsert_labels(
@@ -4632,10 +4611,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         if source.family_id is None:
 
             def move_standalone(session: Session) -> bool:
-                moved: list[str] = []
                 if fence_project:
                     require_project_for_filing(session, project_id, fence_project=fence_project)
-                    moved = _moved_member_ids(session, [conversation_id], project_id)
                 result = session.execute(
                     update(SqlConversationMetadata)
                     .where(
@@ -4654,11 +4631,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ):
                         return False
                     raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
-                if moved:
-                    with self._profile_label_session(
-                        session, operation="retire_cleanup_certificate"
-                    ) as labels:
-                        _retire_completion_certificates(labels, moved)
                 return True
 
             return run_write_transaction(self._session_immediate, "move_session", move_standalone)
@@ -4696,10 +4668,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         clear_legacy_labels(labels_session, ids)
                 else:
                     ids = [conversation_id]
-                if fence_project:
-                    _retire_completion_certificates(
-                        labels_session, _moved_member_ids(session, ids, project_id)
-                    )
             result = session.execute(
                 update(SqlConversationMetadata)
                 .where(
@@ -8902,6 +8870,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 labels,
                 conversation_id,
                 launch_archived=launch is not None and launch.archived,
+                project_id=project_id,
             )
             yield refusal
             if refusal is None and metadata is not labels:
@@ -9954,6 +9923,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         labels,
                         conversation_id,
                         launch_archived=launch_binding is not None and launch_binding.archived,
+                        project_id=expected_project_id,
                     )
                     if meta.project_id != expected_project_id or refusal is not None:
                         raise ValueError("The session binding or archive state changed; retry")
