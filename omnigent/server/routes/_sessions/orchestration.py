@@ -3514,10 +3514,8 @@ async def _resolve_elicitation(
                     pending_elicitations.answer_claim_release, session_id, elicitation_id
                 )
                 remaining = wait_deadline - asyncio.get_running_loop().time()
-                if release is None:
-                    break
-                already_released = release.done()
-                if not already_released:
+                already_released = release is None or release.done()
+                if release is not None and not already_released:
                     if remaining <= 0:
                         break
                     try:
@@ -3531,7 +3529,7 @@ async def _resolve_elicitation(
                 entered = False
                 claim = new_claim()
                 claimed = await to_thread_joined(enter)
-                # A completed signal allows one final attempt, without another loop.
+                # A missing or completed signal allows one final attempt, without another loop.
                 if already_released or asyncio.get_running_loop().time() >= wait_deadline:
                     break
         if not claimed:

@@ -319,16 +319,17 @@ def prepare_prompt_answer(
     request: Request,
     factory: FactoryRuntime,
     source: Conversation,
-    project_id: str | None,
+    project: Project | None,
     user_id: str | None,
     level_cap: int | None,
     credential_owner: str | None,
     answer: SessionPromptAnswer,
 ) -> PreparedPromptAnswer:
     sessions = factory.conversation_store
-    if project_id is None or sessions is None:
+    if project is None or sessions is None:
         raise _refusal("The router's source session is unavailable")
-    project = _require_project(factory, factory.project(project_id, refresh_gate=False))
+    project = _require_project(factory, project)
+    project_id = project.id
     identities: dict[str, ProjectIdentity | None] = {}
     if source.project_id != project.id:
         raise _refusal("The router's source session is unavailable")

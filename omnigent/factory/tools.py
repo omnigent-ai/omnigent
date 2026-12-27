@@ -34,7 +34,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import FactoryCaller, agent_caller, not_found
@@ -1227,6 +1227,8 @@ class FactoryTools:
         arguments: dict[str, Any],
         actor: dict[str, str] | None,
         request: Request,
+        *,
+        project: Project | None,
     ) -> str | None:
         """Refuse unauthorized answers before policy approval or policy writes."""
         parsed = None
@@ -1239,7 +1241,7 @@ class FactoryTools:
                 request,
                 self._factory,
                 conversation,
-                conversation.project_id,
+                project,
                 turn.user_id,
                 turn.level_cap,
                 getattr(request.state, "factory_credential_owner", None),

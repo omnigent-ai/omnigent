@@ -654,6 +654,7 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
         "generation": snapshot["generation"],
     }
     plane = None
+    source_statements = None
     stack = contextlib.AsyncExitStack()
     if not local:
         private = create_session_plane_app(
@@ -664,6 +665,9 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
         source_private = create_session_plane_app(source, auth=SharedTokenAuth(TOKEN))
 
         async def ingress(scope, receive, send):
+            nonlocal source_statements
+            if source_statements is None:
+                source_statements = list(statements)
             if replicas in ("unavailable", "unavailable-unmarked"):
                 await JSONResponse(
                     {"error": "unavailable", "delivery_refused": replicas == "unavailable"},
@@ -747,6 +751,13 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
                 for sql in statements
             )
             assert host_reads == (0 if local else 1), statements
+            if source_statements is not None:
+                source_project_reads = sum(
+                    sql.lstrip().upper().startswith("SELECT") and "FROM projects" in sql
+                    for sql in source_statements
+                )
+                request.node.user_properties.append(("source_project_reads", source_project_reads))
+                assert source_project_reads == 1, source_statements
             request.node.user_properties.extend(
                 [
                     ("sql_select", selects),
@@ -756,17 +767,17 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
                 ]
             )
             budgets = {
-                "same": (51, 5, 66),
-                "remote": (52, 5, 68),
-                "old-receiver": (37, 0, 46),
-                "lost-receipt": (51, 0, 62),
-                "connect-error": (51, 0, 62),
-                "runner-old": (51, 0, 62),
-                "unavailable": (37, 0, 46),
-                "unavailable-unmarked": (37, 0, 46),
-                "uds": (36, 0, 44),
-                "uds-host-routed": (52, 5, 68),
-                "worst": (231, 35, 276),
+                "same": (50, 5, 64),
+                "remote": (51, 5, 66),
+                "old-receiver": (36, 0, 44),
+                "lost-receipt": (50, 0, 60),
+                "connect-error": (50, 0, 60),
+                "runner-old": (50, 0, 60),
+                "unavailable": (36, 0, 44),
+                "unavailable-unmarked": (36, 0, 44),
+                "uds": (35, 0, 42),
+                "uds-host-routed": (51, 5, 66),
+                "worst": (230, 35, 274),
             }
             if db_uri.startswith("sqlite:") and replicas in budgets:
                 assert all(
@@ -899,7 +910,7 @@ async def test_ui_and_router_have_one_winner(client_for, db_uri, entry):  # noqa
         stack.close()
 
 
-@pytest.mark.parametrize("signal", ["missing", "completed", "completed-free"])
+@pytest.mark.parametrize("signal", ["missing", "missing-free", "completed", "completed-free"])
 async def test_human_claim_without_a_pending_release_fails_promptly(
     client_for,  # noqa: F811
     db_uri,
@@ -931,15 +942,15 @@ async def test_human_claim_without_a_pending_release_fails_promptly(
                 if operation is not pending_elicitations.answer_claim_release:
                     return fn(*args, **kwargs)
                 # Move the real holder across the signal read, exposing either handoff gap.
-                if signal == "missing":
+                if signal in ("missing", "missing-free"):
                     holder.__exit__(None, None, None)
                 try:
                     return fn(*args, **kwargs)
                 finally:
-                    if signal != "missing":
+                    if signal not in ("missing", "missing-free"):
                         holder.__exit__(None, None, None)
                     holder = None
-                    if signal != "completed-free":
+                    if signal not in ("missing-free", "completed-free"):
                         holder = pending_elicitations.claim_answer(sid, eid)
                         assert holder.__enter__()
 
@@ -963,7 +974,7 @@ async def test_human_claim_without_a_pending_release_fails_promptly(
             holder.__exit__(None, None, None)
     record_property("thread_hops", hops)
     record_property("response_seconds", elapsed)
-    if signal == "completed-free":
+    if signal in ("missing-free", "completed-free"):
         assert response.status_code == 202, response.text
         assert (await future).action == "accept"
         assert not pending_elicitations._answer_claims
