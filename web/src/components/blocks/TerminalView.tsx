@@ -406,11 +406,8 @@ export function TerminalView({
   // 4400 wrong-replica close. If keyless still fails with 4400, the host is
   // genuinely unreachable — stop retrying.
   const keylessRef = useRef(false);
-  // Clear that keyless mark when the view is retargeted to a different session
-  // or terminal without remounting: the new target's host may sit on the keyed
-  // replica, and a dead end reached on the old target must not force it keyless.
-  // A layout effect, so the reset runs in the commit, before the attach's
-  // deferred dial reads the mark.
+  // Reset this view's keyless fallback on a retarget, before the deferred attach
+  // reads it. The shared host-level keyless mark is kept.
   useLayoutEffect(() => {
     keylessRef.current = false;
   }, [sessionId, terminalId]);
