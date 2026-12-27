@@ -2757,8 +2757,9 @@ its discoverability.
   is also absent where the app header is hidden, including the desktop terminal
   push panel.
 - Family membership is owner-only navigation context, not a sharing grant.
-  Siblings start private even if the source has readers. Edit-shared sources
-  cannot create siblings. Shared viewers see flat rows.
+  Siblings start private even if the source has readers. Sharing the source,
+  even with edit access, does not block creating siblings. Shared viewers see
+  flat rows.
 - Families are bounded to 100 retained members, including archived members.
   Use the row chevron to **Collapse session family** or **Expand session family**.
   Desktop title placement removes that chevron across sidebar lists; use the

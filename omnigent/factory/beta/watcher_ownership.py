@@ -26,7 +26,7 @@ from omnigent.factory.managed_tasks import (
     WatcherTarget,
     managed_run_problem,
     managed_task_message,
-    unverified_rule_watchers,
+    unverified_watchers,
     watcher_target,
 )
 from omnigent.factory.project_settings import factory_enabled
@@ -109,17 +109,17 @@ def managed_tasks(
     marked = [(task_id, target) for task_id, prompt in tasks if (target := watcher_target(prompt))]
     result: dict[str, dict[str, Any]] = {}
     for task_id, target in marked:
-        payload = documents.get(target)
-        if target.kind == "connection_rule" and target in documents:
-            try:
-                if not isinstance(payload, dict):
-                    raise ValueError("The connection rule is unreadable")
+        if target not in documents:
+            continue
+        payload = documents[target]
+        try:
+            if not isinstance(payload, dict) or payload.get("v") != 1:
+                raise ValueError("The watcher document is unreadable")
+            if target.kind == "connection_rule":
                 ConnectionRule.from_payload(payload)
-            except (KeyError, TypeError, ValueError):
-                # A present rule that can't be read may still name this task.
-                result[task_id] = {"kind": UNVERIFIED}
-                continue
-        if payload is None or payload.get("v") != 1:
+        except (KeyError, TypeError, ValueError):
+            # A present document that can't be read may still name this task.
+            result[task_id] = {"kind": UNVERIFIED}
             continue
         pending = payload.get("manager_pending_retirement")
         retiring = payload.get("retiring_manager_task_id")
@@ -163,7 +163,7 @@ def resolve_managed_tasks(factory: Any, tasks: list[Any]) -> dict[str, dict[str,
             projects.update(factory.projects(project_ids[offset : offset + 500]))
     except OWNERSHIP_READ_ERRORS:
         _logger.warning("Could not resolve Factory-managed automation metadata")
-        return unverified_rule_watchers(tasks)
+        return unverified_watchers(tasks)
     from omnigent.server.routes.scheduled_task_permissions import (
         owns_scheduled_task,
         scheduled_task_owner_id,
