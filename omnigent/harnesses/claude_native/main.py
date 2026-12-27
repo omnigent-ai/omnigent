@@ -1983,8 +1983,9 @@ def build_native_claude_terminal_env(
     base_url = configured_base_url or os.environ.get(_ANTHROPIC_BASE_URL_ENV, "")
     if is_databricks_ai_gateway_url(base_url):
         terminal_env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
-            terminal_env.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV)
-            or os.environ.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV),
+            terminal_env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV]
+            if _CLAUDE_CODE_CUSTOM_HEADERS_ENV in terminal_env
+            else os.environ.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV),
             CLAUDE_CODE_AGENT,
             via_ug=is_ug_route(base_url),
             client_surface=client_surface,
@@ -4007,6 +4008,9 @@ def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcod
             CLAUDE_CODE_AGENT,
             via_ug=is_ug_route(family.base_url),
         )
+    else:
+        # Inherited custom headers authenticate the ambient endpoint, not this provider.
+        gateway_env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = ""
     return ClaudeNativeUcodeConfig(
         env={
             _ANTHROPIC_BASE_URL_ENV: family.base_url,
@@ -4126,6 +4130,8 @@ def _bedrock_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcode
             _ANTHROPIC_BEDROCK_BASE_URL_ENV: family.base_url,
             _AWS_BEARER_TOKEN_BEDROCK_ENV: token,
             _CLAUDE_CODE_USE_BEDROCK_ENV: "1",
+            # Inherited custom headers authenticate the ambient endpoint, not Bedrock.
+            _CLAUDE_CODE_CUSTOM_HEADERS_ENV: "",
             # Disable beta flags gateways reject (400 "invalid beta flag");
             # skip when CLAUDE_CODE_USE_GATEWAY=1 to keep tool search enabled.
             **(

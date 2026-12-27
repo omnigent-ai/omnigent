@@ -10862,6 +10862,7 @@ def test_provider_config_for_native_claude_key_injects_base_url_and_helper(
     # the harness probe resolve ``sonnet`` to the entry's model.
     assert cfg.env == {
         "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
         "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     }
@@ -10909,6 +10910,7 @@ def test_provider_config_for_native_claude_pins_declared_tier_models(
     assert cfg is not None
     assert cfg.env == {
         "ANTHROPIC_BASE_URL": "https://gw.example/anthropic",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
         "ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-5",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "system.ai.claude-haiku-4-5",
         # The default's own family (opus) had no explicit key, so the
@@ -10982,6 +10984,7 @@ def test_provider_config_for_native_claude_uses_auth_command_verbatim(
     assert cfg.api_key_helper == "my-cli print-token"
     assert cfg.env == {
         "ANTHROPIC_BASE_URL": "https://gw.example/v1",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     }
 
@@ -11015,7 +11018,10 @@ def test_provider_config_for_native_claude_keeps_betas_under_use_gateway(
 
     cfg = claude_native._provider_config_for_native_claude(entry)
     assert cfg is not None
-    assert cfg.env == {"ANTHROPIC_BASE_URL": "https://gw.example/v1"}
+    assert cfg.env == {
+        "ANTHROPIC_BASE_URL": "https://gw.example/v1",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
+    }
     assert "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS" not in cfg.env
 
 
@@ -11069,6 +11075,40 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
         "Databricks-Custom-Coding-Agent: claude-code",
         "Databricks-Custom-Client-Surfaces: omnigent-desktop",
     ]
+
+
+@pytest.mark.parametrize(
+    "provider",
+    [
+        {"kind": "key", "anthropic": {"base_url": "https://gw.example/v1", "api_key": "sk-test"}},
+        {
+            "kind": "bedrock",
+            "anthropic": {
+                "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com",
+                "api_key": "absk-test",
+            },
+        },
+    ],
+    ids=["gateway", "bedrock"],
+)
+def test_a_configured_provider_never_receives_the_ambient_custom_headers(
+    provider: dict[str, object],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Headers that authenticate the shell's own gateway stay off a configured endpoint."""
+    from omnigent.inner.terminal import terminal_pane_environment
+    from omnigent.onboarding.provider_config import load_providers
+
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ambient.gateway.example")
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "x-ambient-key: secret")
+    entry = load_providers({"providers": {"configured": provider}})["configured"]
+
+    cfg = claude_native._native_claude_config_from_entry(entry, refresh_models=False)
+    terminal_env = claude_native.build_native_claude_terminal_env(cfg)
+    pane_env = terminal_pane_environment(inherit_env=True, env=terminal_env, env_unset=())
+
+    # Claude Code sends no custom headers for an empty value.
+    assert pane_env["ANTHROPIC_CUSTOM_HEADERS"] == ""
 
 
 @pytest.mark.parametrize(
@@ -11154,6 +11194,7 @@ def test_bedrock_config_for_native_claude_static_key(monkeypatch: pytest.MonkeyP
         "ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock-runtime.us-east-1.amazonaws.com",
         "AWS_BEARER_TOKEN_BEDROCK": "absk-test",
         "CLAUDE_CODE_USE_BEDROCK": "1",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     }
     # Bedrock ignores apiKeyHelper; the credential rides the env, not a helper.
@@ -11226,6 +11267,7 @@ def test_bedrock_config_for_native_claude_keeps_betas_under_use_gateway(
         "ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock-runtime.us-east-1.amazonaws.com",
         "AWS_BEARER_TOKEN_BEDROCK": "absk-test",
         "CLAUDE_CODE_USE_BEDROCK": "1",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
     }
     assert "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS" not in cfg.env
 
