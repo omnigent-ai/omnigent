@@ -7002,8 +7002,11 @@ async def _bind_and_launch_managed_runner(
                         else None
                     )
                     if launch_attempt.error_code == "session_binding_changed":
-                        # Taken after the move's claim was released.
+                        # A runner conflict must keep the recreated generation.
                         reason, superseded = _LAUNCH_SUPERSEDED_REASON, True
+                        host_binding_changed = (
+                            expected_host_id is not None and launch_attempt.host_binding_changed
+                        )
                     elif (
                         expected_host_id is not None
                         and launch_attempt.error_code == "session_not_found"
@@ -7697,7 +7700,7 @@ async def ensure_runner_connected(
     unavailable handling (the CLI reconnect path owns those).
 
     :param session_id: Session/conversation identifier.
-    :param conv: Current session row.
+    :param conv: Current session row; the caller must own its mutable labels map.
     :param app_state: ``request.app.state`` — supplies the registries,
         managed-launch tracker, host store, and sandbox config.
     :param conversation_store: Store holding the session row.
@@ -7718,7 +7721,8 @@ async def ensure_runner_connected(
         a reachable runner without a host is still returned.
     :param expected_host_id: Check the host binding up front, before host recovery,
         and at runner bind.
-        A deleted session reports ``HOST_CHANGED`` because its binding is gone.
+        Deletion reports ``HOST_CHANGED`` when seen during the pinned binding
+        checks or runner admission.
         Without ``runner_only``, that host may still be resumed or relaunched.
     :param on_outcome: Optional observer for normal returns; exceptions still propagate.
     :param _checked_host_binding: Row checked without an intervening status query; direct

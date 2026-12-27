@@ -7456,12 +7456,14 @@ class _HostLaunchAttempt:
         `omnigent setup` ..."``; ``None`` when there was no error.
     :param acknowledged: Whether the host confirmed ``status="launched"``;
         timeout and lost-connection attempts remain unconfirmed.
+    :param host_binding_changed: Whether pinned admission observed a different host.
     """
 
     runner_id: str
     error_code: str | None = None
     error: str | None = None
     acknowledged: bool = False
+    host_binding_changed: bool = False
 
 
 async def _launch_runner_on_host(*args: Any, **kwargs: Any) -> _HostLaunchAttempt:
@@ -7742,6 +7744,7 @@ async def _launch_runner_on_host_impl(
                 runner_id=fresh.runner_id or "",
                 error_code="session_binding_changed",
                 error="the session's host changed before runner launch",
+                host_binding_changed=True,
             )
         from omnigent.server.managed_hosts import is_move_claim
 
@@ -7910,11 +7913,14 @@ async def _launch_runner_on_host_locked(
             error_code="session_not_found",
             error="session was deleted before its runner could start",
         )
-    except ValueError:
+    except ValueError as exc:
         return _HostLaunchAttempt(
             runner_id=conv.runner_id or "",
             error_code="session_binding_changed",
             error="the session's host or runner changed before the runner could start",
+            host_binding_changed=(
+                expected_host_id is not None and isinstance(exc, ConversationHostChangedError)
+            ),
         )
     _notify_runner_rebound(conv.id)
     if recovery:

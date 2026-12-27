@@ -9077,6 +9077,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             exists for ``conversation_id``.
+        :raises ConversationHostChangedError: If *expected_binding* names a different host.
         :raises ValueError: If *expected_binding* or *expected_runner* no longer matches.
         """
 
@@ -9090,10 +9091,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationNotFoundError(
                     f"conversation {conversation_id!r} does not exist",
                 )
-            if expected_binding is not None and (
-                meta.runner_id != expected_binding.runner_id
-                or meta.host_id != expected_binding.host_id
-            ):
+            if expected_binding is not None and meta.host_id != expected_binding.host_id:
+                raise ConversationHostChangedError(
+                    "The session binding changed; retry the request"
+                )
+            if expected_binding is not None and meta.runner_id != expected_binding.runner_id:
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")

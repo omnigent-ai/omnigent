@@ -846,14 +846,28 @@ async def test_pinned_resume_refusal_preserves_the_winning_binding_without_failu
             _session_sandbox_status_cache.pop(env.conv.id, None)
 
 
-@pytest.mark.parametrize("boundary", ["launch-lock", "atomic-write"])
-async def test_pinned_recreation_deletion_after_binding_rolls_back_without_failure(
-    sqlite_db_uri: str, tmp_path: Path, boundary: str, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("boundary", "mutation"),
+    [
+        (boundary, mutation)
+        for boundary in ("post-binding-read", "atomic-write")
+        for mutation in ("delete", "move", "shared-move")
+    ]
+    + [("atomic-write", mutation) for mutation in ("runner-conflict", "unpinned-runner-conflict")],
+)
+async def test_pinned_recreation_refusal_after_binding_preserves_the_winner(
+    sqlite_db_uri: str,
+    tmp_path: Path,
+    boundary: str,
+    mutation: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Deletion after recreation binds must release unused compute without failing the session."""
+    """A refused recreation must retain the winner and release only unused compute."""
     monkeypatch.setattr(
         "omnigent.server.routes.sessions._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.05
     )
+    # Keep timestamp-only writes stable when comparing refusal SQL across revisions.
+    monkeypatch.setattr("time.time", lambda: 1_800_000_000.0)
     async with wake_environment(
         sqlite_db_uri, resumable=False, provider_factory=_ProvisionBarrierProvider
     ) as env:
@@ -878,7 +892,7 @@ async def test_pinned_recreation_deletion_after_binding_rolls_back_without_failu
             if entered.is_set() or launch is None or not launch.bound.is_set():
                 return
             if (
-                boundary == "launch-lock"
+                boundary == "post-binding-read"
                 and statement.startswith("SELECT")
                 and query == "omnigent.conversation_store.select_conversation_by_id"
             ) or (
@@ -893,18 +907,28 @@ async def test_pinned_recreation_deletion_after_binding_rolls_back_without_failu
             with recorded_statements(
                 sqlite_db_uri,
                 own_work_only=True,
-                path=tmp_path / f"recreation-refusal-{boundary}.jsonl",
+                path=tmp_path / f"recreation-refusal-{mutation}-{boundary}.jsonl",
             ):
-                outcome = await _start(env, "background", expected_host_id=env.host_id)
+                outcome = await _start(
+                    env,
+                    "background",
+                    **(
+                        {}
+                        if mutation == "unpinned-runner-conflict"
+                        else {"expected_host_id": env.host_id}
+                    ),
+                )
                 # Drain the paused SQL callback before the recorder removes its listener.
                 release_delete.set()
-                assert deletion is not None and await asyncio.wait_for(deletion, 5)
+                if deletion is not None:
+                    assert await asyncio.wait_for(deletion, 5)
                 return outcome
 
         collector = await start_session_stream_collector(env.conv.id)
         event.listen(engine, "before_cursor_execute", pause_admission)
         task = asyncio.create_task(wake())
         deletion: asyncio.Task[bool] | None = None
+        sibling = None
         try:
             assert await asyncio.to_thread(entered.wait, 5)
             assert env.session().host_id == env.host_id
@@ -912,9 +936,24 @@ async def test_pinned_recreation_deletion_after_binding_rolls_back_without_failu
             recreated = provider.allocations[-1]
             host = env.hosts.get_host(env.host_id)
             assert host is not None and host.sandbox_id == recreated
-            deletion = asyncio.create_task(env.store.delete_conversation(env.conv.id))
-            assert await asyncio.to_thread(deleted.wait, 5)
-            assert env.store.get_conversation(env.conv.id) is None
+            terminations_before = len(provider.terminated)
+            assert provider.terminated.count(recreated) == 0
+            if mutation == "delete":
+                deletion = asyncio.create_task(env.store.delete_conversation(env.conv.id))
+                assert await asyncio.to_thread(deleted.wait, 5)
+                winner = None
+                assert env.store.get_conversation(env.conv.id) is None
+            else:
+                if mutation in {"shared-move", "runner-conflict", "unpinned-runner-conflict"}:
+                    sibling = env.store.create_conversation(
+                        host_id=env.host_id, workspace=env.conv.workspace
+                    )
+                if mutation in {"move", "shared-move"}:
+                    env.store.set_host_id(env.conv.id, "b" * 32, workspace="/other")
+                assert env.store.set_runner_id(env.conv.id, "winner-runner")
+                if mutation in {"runner-conflict", "unpinned-runner-conflict"}:
+                    env.peer.connect_runner("winner-runner")
+                winner = env.session()
             release.set()
             outcome = await asyncio.wait_for(task, 5)
             stages = []
@@ -922,15 +961,37 @@ async def test_pinned_recreation_deletion_after_binding_rolls_back_without_failu
                 published = await collector.next_event()
                 if published["type"] == "session.sandbox_status":
                     stages.append(published["stage"])
-            assert outcome == "host_changed"
-            assert session_wake.wake_start_failures.get(env.conv.id) is None
+            assert outcome == (
+                "runner_changed"
+                if mutation == "runner-conflict"
+                else "launched"
+                if mutation == "unpinned-runner-conflict"
+                else "host_changed"
+            )
+            failed = session_wake.wake_start_failures.get(env.conv.id)
+            if mutation == "runner-conflict":
+                assert failed is not None and failed[0] == 1
+                assert failed[1] > session_wake.wake_clock()
+            else:
+                assert failed is None
             assert "failed" not in stages and stages[-1] == "ready"
             assert _session_sandbox_status_cache.get(env.conv.id) is None
-            assert env.store.get_conversation(env.conv.id) is None
+            assert env.store.get_conversation(env.conv.id) == winner
             assert all(not peer.started for peer in env.peers)
-            assert provider.terminated.count(recreated) == 1
-            assert env.hosts.get_host(env.host_id) is None
-            assert deletion.done() and deletion.result()
+            assert provider.terminated.count(recreated) == (0 if sibling is not None else 1)
+            assert provider.terminated[terminations_before:] == (
+                [] if sibling is not None else [recreated]
+            )
+            assert len(provider.allocations) == len(provider.host_starts) == 2
+            assert provider.resumed == []
+            current_host = env.hosts.get_host(env.host_id)
+            if sibling is not None:
+                assert current_host is not None and current_host.sandbox_id == recreated
+                assert env.store.get_conversation(sibling.id) == sibling
+            else:
+                assert current_host is None
+            if deletion is not None:
+                assert deletion.done() and deletion.result()
         finally:
             release.set()
             release_delete.set()
