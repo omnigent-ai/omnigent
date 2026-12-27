@@ -22,7 +22,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, fa
 from omnigent.planes.home_spaces import HOME_SPACE_BUILD_PATH
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.space_tools import execute_space_tool
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.orchestration import _forward_event_to_runner
 from omnigent.server.schemas import SessionEventInput
@@ -1024,15 +1024,24 @@ async def test_a_session_with_more_grants_than_the_check_reads_is_refused(
     assert sum("FROM session_permissions" in sql for sql in statements) <= 6, statements
 
 
+@pytest.mark.parametrize(
+    ("level", "refused"),
+    [
+        (LEVEL_READ, False),
+        (LEVEL_COMMENT, True),
+        (LEVEL_EDIT, True),
+        (LEVEL_MANAGE, True),
+    ],
+    ids=["read", "comment", "edit", "manage"],
+)
 async def test_a_commenter_refuses_the_home_link(
     client_for: Any,  # noqa: F811
     db_uri: str,
     tmp_path: Path,
+    level: int,
+    refused: bool,
 ) -> None:
-    """A commenter's comments reach the Lead's agent, so a Comment grant refuses the Home
-    link, as an editor's grant does."""
-    from omnigent.server.auth import LEVEL_COMMENT
-
+    """Only session grants that allow agent input block the Home link."""
     client, project, lead, store = await _lead_with_spaces(client_for, db_uri, tmp_path)
     lead = await _with_turn(db_uri, lead)
     session_id, _ = _session_of(lead)
@@ -1042,10 +1051,13 @@ async def test_a_commenter_refuses_the_home_link(
     assert _linked(client, project) == space
 
     permissions = SqlAlchemyPermissionStore(db_uri)
-    permissions.ensure_user("commenter@example.test")
-    permissions.grant("commenter@example.test", session_id, LEVEL_COMMENT)
-    failed, message = await _call(
-        client, lead, "home_space_set", parse_json=False, space_id=_space(store, "other")
+    permissions.ensure_user("grantee@example.test")
+    permissions.grant("grantee@example.test", session_id, level)
+    other_space = _space(store, "other")
+    failed, result = await _call(
+        client, lead, "home_space_set", parse_json=False, space_id=other_space
     )
-    assert failed and "owner's alone" in message, message
-    assert _linked(client, project) == space
+    assert failed is refused, result
+    if refused:
+        assert "owner's alone" in result, result
+    assert _linked(client, project) == (space if refused else other_space)

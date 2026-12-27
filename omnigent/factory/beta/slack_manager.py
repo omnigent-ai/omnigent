@@ -38,11 +38,11 @@ from omnigent.factory.beta.slack_recovery import (
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.managed_tasks import (
     managed_run_problem,
+    managed_task_message,
     management_documents,
     watcher_target,
 )
 from omnigent.factory.project_settings import factory_enabled
-from omnigent.factory.slack_manager_edits import WATCHER_SETTINGS_MESSAGE
 from omnigent.factory.slack_trigger import (
     ManagerPlacement,
     PreparedManagerSession,
@@ -85,28 +85,30 @@ def manager_mutation_problem(
         return None
     try:
         if not factory.beta_ready():
-            return WATCHER_SETTINGS_MESSAGE
+            return managed_task_message("slack")
         with factory.beta._session("resolve_managed_automation") as session:
             documents = management_documents(session, [(task.id, task.prompt)])
         marker = watcher_target(task.prompt)
         if marker is None:
             return None
         if marker in documents and documents[marker] is None:
-            return WATCHER_SETTINGS_MESSAGE
+            return managed_task_message("slack")
         payload = documents.get(marker)
     except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError):
-        return WATCHER_SETTINGS_MESSAGE
+        return managed_task_message("slack")
     if payload is None:
-        return WATCHER_SETTINGS_MESSAGE if action == "run" else None
+        return managed_task_message("slack") if action == "run" else None
     if payload.get("v") != 1:
-        return WATCHER_SETTINGS_MESSAGE
+        return managed_task_message("slack")
     current = payload.get("manager_task_id") == task.id
     if action == "run":
-        return managed_run_problem({"kind": "slack_binding"}, payload, task.id, True)
+        return managed_run_problem(
+            {"kind": "slack_binding", "provider": "slack"}, payload, task.id, True
+        )
     # A displaced watcher stays managed until Repair or Unlink retires it.
     pending = payload.get(PENDING_MANAGER_RETIREMENT)
     retiring = isinstance(pending, dict) and pending.get("task_id") == task.id
-    return WATCHER_SETTINGS_MESSAGE if current or retiring else None
+    return managed_task_message("slack") if current or retiring else None
 
 
 def _trigger_fingerprint(config: dict[str, Any], body: str) -> str:

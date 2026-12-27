@@ -120,6 +120,10 @@ from omnigent.server import (
     spaces,
     workflows,
 )
+from omnigent.server.activity_logging import (
+    ServerActivityObserver,
+    install_server_activity_observer,
+)
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -2729,6 +2733,7 @@ def create_app(
     proactive_agent: DeploymentGate | None = None,
     main_session: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
+    runner_inputs_recovery: bool = True,
     host_liveness_ttl_s: float | Callable[[], float] | None = None,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
@@ -2751,6 +2756,7 @@ def create_app(
     chrome_browser_profile_setup_enabled: DeploymentGate = True,
     mount_factory_gateway: bool = False,
     import_save_concurrency: int | Callable[[], int] | None = None,
+    activity_observer: ServerActivityObserver | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2871,6 +2877,9 @@ def create_app(
         ``inbox_items_available`` false.
     :param host_session_recovery: Live permission for explicitly opted-in hosts
         to continue interrupted tasks. Embedded deployments default to disabled.
+    :param runner_inputs_recovery: Whether a runner that connects starts a paged
+        scan of its sessions for saved inputs to deliver. ``False`` skips the scan,
+        and its store reads, on every runner connection. Defaults to on.
     :param proactive_agent: Whether the deployment offers the proactive agent to
         this request's caller. A static bool or a zero-arg callable resolved per
         request; ``None`` follows the ``proactive_agent`` release feature (off by
@@ -3039,6 +3048,8 @@ def create_app(
         ``wrong_replica``; otherwise it returns 409 "host is offline". The
         400 names the slice key to resend with, or says to resend without it
         when the request was already keyed to the host.
+    :param activity_observer: Receives a log of each operation
+        :mod:`omnigent.server.activity_logging` lists. ``None`` logs nothing.
     :returns: A fully configured :class:`FastAPI` application.
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
@@ -3232,6 +3243,7 @@ def create_app(
     _mcp_pool = ServerMcpPool()
     server_metrics = ServerPerformanceMetrics()
     server_metrics_otel = ServerMetricsOtelPublisher()
+    install_server_activity_observer(activity_observer)
 
     def factory_background_open() -> bool:
         """Read live at each pass; the Factory loops of every plane do no work while it is off."""
@@ -3323,6 +3335,10 @@ def create_app(
             batch_writes_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
+            ),
+            agent_role_mentions_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
+                "factory_agent_role_mentions",
             ),
             # Merge checks read GitHub as the project owner's connected account.
             github_credential=lambda user_id: github_pr_status.viewer_credential(
@@ -3930,7 +3946,9 @@ def create_app(
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
     startup_inputs = (
-        ManagedStartupInputs(conversation_store, host_registry)
+        ManagedStartupInputs(
+            conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
+        )
         if sandbox_config is not None and sandbox_config.managed_launch_supported
         else None
     )
@@ -3940,7 +3958,9 @@ def create_app(
     factory_inputs = (
         startup_inputs
         if startup_inputs is not None or project_store is None
-        else ManagedStartupInputs(conversation_store, host_registry)
+        else ManagedStartupInputs(
+            conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
+        )
     )
 
     app.state.session_inputs = factory_inputs
@@ -4238,6 +4258,10 @@ def create_app(
             batch_writes_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
+            ),
+            agent_role_mentions_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
+                "factory_agent_role_mentions",
             ),
             background_enabled=lambda: deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"
