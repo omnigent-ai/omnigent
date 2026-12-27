@@ -1093,14 +1093,16 @@ def test_a_resumable_session_skips_the_transcript_replay() -> None:
         {"role": "assistant", "content": "answer", "session_id": "s1"},
         {"role": "user", "content": "second", "session_id": "s1"},
     ]
-    peer = _ScriptedPeer(events=[_assistant(text="ok"), _TURN_END], resume_ok=True)
+    peer = _ScriptedPeer(events=[_assistant(text="warm ok"), _TURN_END], resume_ok=True)
     executor = _executor(peer)
     # A stored vendor session id is what makes the next turn warm.
     executor._session_states["s1"] = _DeepSeekSessionState(dsh_session_id="stored-session")
-    _run(_collect(executor, messages=history))
+    events = _run(_collect(executor, messages=history))
     prompt = next(r for r in peer.requests if r["method"] == "session/prompt")
     blocks = prompt["params"]["contentBlocks"]
     assert blocks[0]["text"] == "second"
+    assert "".join(e.text for e in events if isinstance(e, TextChunk)) == "warm ok"
+    assert isinstance(events[-1], TurnComplete)
 
 
 def test_a_declined_resume_rebuilds_the_conversation_cold() -> None:
@@ -1109,26 +1111,50 @@ def test_a_declined_resume_rebuilds_the_conversation_cold() -> None:
         {"role": "assistant", "content": "answer", "session_id": "s1"},
         {"role": "user", "content": "second", "session_id": "s1"},
     ]
-    peer = _ScriptedPeer(events=[_assistant(text="ok"), _TURN_END], resume_ok=False)
+    peer = _ScriptedPeer(events=[_assistant(text="cold ok"), _TURN_END], resume_ok=False)
     executor = _executor(peer)
     executor._session_states["s1"] = _DeepSeekSessionState(dsh_session_id="gone")
-    _run(_collect(executor, messages=history))
+    events = _run(_collect(executor, messages=history))
     prompt = next(r for r in peer.requests if r["method"] == "session/prompt")
     text = prompt["params"]["contentBlocks"][0]["text"]
-    assert "Conversation so far" in text and "second" in text
+    assert "Conversation so far" in text and "first" in text and "second" in text
+    assert "".join(e.text for e in events if isinstance(e, TextChunk)) == "cold ok"
+    assert isinstance(events[-1], TurnComplete)
 
 
 def test_a_followup_reaches_the_live_session() -> None:
-    peer = _ScriptedPeer(events=[_assistant(text="ok"), _TURN_END])
+    peer = _ScriptedPeer(events=[_assistant(text="working")], go_idle=False)
     executor = _executor(peer)
 
-    async def scenario() -> bool:
-        await _collect(executor)
-        return await executor.enqueue_session_message("s1", "also check the lint")
+    async def scenario() -> tuple[bool, list[Any]]:
+        collected: list[Any] = []
+        turn_active = asyncio.Event()
 
-    assert _run(scenario()) is True
+        async def consume() -> None:
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "start", "session_id": "s1"}], [], "prompt", None
+            ):
+                collected.append(event)
+                if isinstance(event, TextChunk) and event.text == "working":
+                    turn_active.set()
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(turn_active.wait(), timeout=2.0)
+        peer._events = [_assistant(text="steered ok"), _TURN_END]
+        peer._go_idle = True
+        enqueued = await executor.enqueue_session_message("s1", "also check the lint")
+        await asyncio.wait_for(task, timeout=2.0)
+        return enqueued, collected
+
+    enqueued, events = _run(scenario())
+    assert enqueued is True
     prompts = [r for r in peer.requests if r["method"] == "session/prompt"]
-    assert prompts[-1]["params"]["contentBlocks"][0]["text"] == "also check the lint"
+    assert [p["params"]["contentBlocks"][0]["text"] for p in prompts] == [
+        "start",
+        "also check the lint",
+    ]
+    assert [e.text for e in events if isinstance(e, TextChunk)] == ["working", "steered ok"]
+    assert isinstance(events[-1], TurnComplete)
 
 
 def test_followup_translates_inline_images_and_rejects_remote_urls() -> None:

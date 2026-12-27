@@ -103,7 +103,7 @@ class _Handler(BaseHTTPRequestHandler):
                                             "type": "function",
                                             "function": {
                                                 "name": state["tool_name"],
-                                                "arguments": "{}",
+                                                "arguments": state["tool_arguments"],
                                             },
                                         }
                                     ]
@@ -166,13 +166,19 @@ class MockOpenAIServer:
     """
 
     def __init__(
-        self, *, model: str, answer: str = "live round trip", tool_name: str = ""
+        self,
+        *,
+        model: str,
+        answer: str = "live round trip",
+        tool_name: str | None = "",
+        tool_arguments: str = "{}",
     ) -> None:
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self._server.state = {  # type: ignore[attr-defined]
             "model": model,
             "answer": answer,
             "tool_name": tool_name,
+            "tool_arguments": tool_arguments,
             "requests": [],
         }
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)

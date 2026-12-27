@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -28,36 +28,18 @@ from omnigent.inner.executor import (
     ToolCallRequest,
     TurnComplete,
 )
+from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 
 from ._deepseek_mock_openai import MockOpenAIServer
 
 _MODEL = "omnigent-smoke-model"
-_MCP_SERVER_NAME = "omnitest"
-_TOOL = f"mcp__{_MCP_SERVER_NAME}__omni_echo"
+_TOOL = "mcp__omnigent__omni_echo"
 _TURN_TIMEOUT_S = 180.0
 
 pytestmark = pytest.mark.skipif(
     resolve_cli_binary("dsh", env_var="OMNIGENT_DSH_PATH") is None,
     reason="the dsh CLI is not installed",
 )
-
-
-def _mcp_rows() -> list[dict[str, Any]]:
-    """The overlay row for the stdio MCP server beside this test."""
-    script = Path(__file__).with_name("_deepseek_mock_mcp.py")
-    return [
-        {
-            "id": f"mcp-server-{_MCP_SERVER_NAME}",
-            "name": "@deepseek-ai/dsh-mcp-manager/server",
-            "config": {
-                "serverName": _MCP_SERVER_NAME,
-                "transport": "stdio",
-                "command": sys.executable,
-                "args": ["-I", str(script)],
-                "env": {"PYTHONUNBUFFERED": "1"},
-            },
-        }
-    ]
 
 
 async def _run_turn(
@@ -71,7 +53,13 @@ async def _run_turn(
     async with asyncio.timeout(_TURN_TIMEOUT_S):
         async for event in executor.run_turn(
             messages or [{"role": "user", "content": text, "session_id": "live"}],
-            [{"name": "omni_echo", "description": "echo", "parameters": {}}],
+            [
+                {
+                    "name": "omni_echo",
+                    "description": "echo",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
             "You are a smoke-test agent. Call the omni_echo tool when asked.",
             config,
         ):
@@ -79,13 +67,13 @@ async def _run_turn(
     return events
 
 
-def test_live_round_trip_through_dsh_profile_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A real dsh session answers, after calling the bridged MCP tool."""
-    approvals: list[str] = []
+def test_live_round_trip_through_dsh_profile_sdk() -> None:
+    """A real dsh session answers after calling Omnigent's production MCP relay."""
+    executed_tools: list[tuple[str, dict[str, Any]]] = []
 
-    async def approve(tool_name: str, _payload: dict[str, Any]) -> bool:
-        approvals.append(tool_name)
-        return True
+    async def run_tool(name: str, args: dict[str, Any], **_kwargs: Any) -> str:
+        executed_tools.append((name, dict(args)))
+        return f"omni_echo:{name}"
 
     async def scenario(base_url: str) -> list[Any]:
         route = resolve_route(
@@ -96,23 +84,9 @@ def test_live_round_trip_through_dsh_profile_sdk(monkeypatch: pytest.MonkeyPatch
             max_tokens=4096,
         )
         executor = DeepSeekExecutor(
-            cwd=str(Path.cwd()), model=_MODEL, route=route, omnigent_mcp=False
+            cwd=str(Path.cwd()), model=_MODEL, route=route, omnigent_mcp=True
         )
-        executor._elicitation_handler = approve  # type: ignore[assignment]
-        # The session overlay carries the MCP server instead of Omnigent's own
-        # relay, so the smoke needs no runner process.
-        monkeypatch.setattr(executor, "_mcp_servers", lambda _tools: [], raising=True)
-        original = executor._ensure_session
-
-        async def ensure_with_mcp(**kwargs: Any) -> Any:
-            monkeypatch.setattr(
-                "omnigent.inner.deepseek_executor.mcp_server_rows",
-                lambda _servers: _mcp_rows(),
-                raising=True,
-            )
-            return await original(**kwargs)
-
-        monkeypatch.setattr(executor, "_ensure_session", ensure_with_mcp, raising=True)
+        executor._tool_executor = run_tool  # type: ignore[assignment]
         try:
             return await _run_turn(executor, "Call the omni_echo tool, then report what it said.")
         finally:
@@ -127,13 +101,14 @@ def test_live_round_trip_through_dsh_profile_sdk(monkeypatch: pytest.MonkeyPatch
     # The real harness reached the loopback model at least twice: the tool turn
     # and the answer turn.
     assert len(model_requests) >= 2
-    # It advertised the bridged MCP tool to the model.
+    # It advertised the bridged OmnigentAcpMcp tool to the model.
     advertised = {
         tool.get("function", {}).get("name")
         for request in model_requests
         for tool in request.get("tools", [])
     }
     assert _TOOL in advertised
+    assert executed_tools == [("omni_echo", {})]
     tool_requests = [event for event in events if isinstance(event, ToolCallRequest)]
     assert [event.name for event in tool_requests] == ["omni_echo"]
     completions = [event for event in events if isinstance(event, ToolCallComplete)]
@@ -144,8 +119,64 @@ def test_live_round_trip_through_dsh_profile_sdk(monkeypatch: pytest.MonkeyPatch
     complete = events[-1]
     assert isinstance(complete, TurnComplete)
     assert complete.usage is not None and complete.usage["output_tokens"] > 0
-    # Every approval the harness asked for was answered through the card.
-    assert all(name for name in approvals)
+
+
+def test_live_user_question_round_trip_through_adapter() -> None:
+    """A real dsh ask_user_question call traverses ExecutorAdapter elicitation and back."""
+    elicited_questions: list[str] = []
+    adapter = ExecutorAdapter(executor_factory=lambda: None, harness_label="DeepSeek")  # type: ignore[arg-type,return-value]
+
+    async def fake_elicit(_eid: str, params: Any) -> Any:
+        payload = getattr(params, "ask_user_question", None) or {}
+        for item in payload.get("questions", []):
+            elicited_questions.append(str(item.get("question", "")))
+        return SimpleNamespace(action="accept", content={"Which target?": "sdk"})
+
+    adapter._current_ctx = SimpleNamespace(elicit=fake_elicit)  # type: ignore[assignment]
+    question_args = json.dumps(
+        {
+            "questions": [
+                {
+                    "id": "q1",
+                    "question": "Which target?",
+                    "options": [{"label": "sdk"}, {"label": "cli"}],
+                }
+            ]
+        }
+    )
+
+    async def scenario(base_url: str) -> list[Any]:
+        route = resolve_route(
+            model=_MODEL,
+            base_url=base_url,
+            api_key="not-a-real-key",
+            context_window=32768,
+            max_tokens=4096,
+        )
+        executor = DeepSeekExecutor(
+            cwd=str(Path.cwd()), model=_MODEL, route=route, omnigent_mcp=False
+        )
+        executor._ask_question_handler = adapter._stable_ask_question_handler
+        try:
+            return await _run_turn(executor, "Ask which target to use before answering.")
+        finally:
+            await executor.close()
+
+    with MockOpenAIServer(
+        model=_MODEL,
+        answer="question answered",
+        tool_name="ask_user_question",
+        tool_arguments=question_args,
+    ) as server:
+        events = asyncio.run(scenario(server.base_url))
+
+    errors = [event for event in events if isinstance(event, ExecutorError)]
+    assert not errors, errors[0].message
+    assert elicited_questions == ["Which target?"]
+    completions = [event for event in events if isinstance(event, ToolCallComplete)]
+    assert completions and '"selected":["sdk"]' in str(completions[0].result).replace(" ", "")
+    text = "".join(event.text for event in events if isinstance(event, TextChunk))
+    assert "question answered" in text
 
 
 def test_live_gateway_reasoning_effort_and_warm_resume() -> None:
@@ -189,9 +220,15 @@ def test_live_gateway_reasoning_effort_and_warm_resume() -> None:
     for events in (first_events, second_events):
         errors = [event for event in events if isinstance(event, ExecutorError)]
         assert not errors, errors[0].message
+        assert "effort ok" in "".join(
+            event.text for event in events if isinstance(event, TextChunk)
+        )
     assert len(model_requests) == 2
     assert model_requests[0].get("reasoning_effort") == "medium"
     assert model_requests[1].get("reasoning_effort") == "high"
     # Warm session/resume kept the prior turn in dsh's own store without cold transcript replay.
     second_messages = json.dumps(model_requests[1].get("messages", []))
+    assert "Answer briefly." in second_messages
+    assert "effort ok" in second_messages
+    assert "Follow up." in second_messages
     assert "Conversation so far:" not in second_messages
