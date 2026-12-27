@@ -424,10 +424,8 @@ const DEFAULT_KEEPALIVE_MS = 60_000;
 const MAX_KEEPALIVE_MS = 3_600_000;
 
 /**
- * The keep-alive window (ms): the host's `sidebarCacheTtlSeconds` capped at an
- * hour, or the default when it's absent, negative or non-finite. `0` turns the
- * keep-alive off. Read each time a row is marked, so a new host value applies
- * without a reload.
+ * The keep-alive window (ms), read on each mark: a new host value applies
+ * without a reload, and rows already kept keep the expiry they were marked with.
  */
 function keepAliveMs(): number {
   const secs = getOmnigentSidebarCacheTtlSeconds();

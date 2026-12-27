@@ -975,9 +975,17 @@ describe("markRecentlyCreated keep-alive window", () => {
     expect(recentlyCreatedSessions.has("new")).toBe(false);
   });
 
-  it("keeps nothing when the host sets the window to 0", () => {
+  it("keeps no new row at a window of 0; rows already kept keep their expiry", () => {
+    vi.useFakeTimers();
+    markRecentlyCreated(conv("before"));
+    vi.advanceTimersByTime(30 * SECOND);
     setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
-    expect(keptAfter(0)).toBe(false);
+    markRecentlyCreated(conv("after"));
+    expect(recentlyCreatedSessions.has("after")).toBe(false);
+    vi.advanceTimersByTime(30 * SECOND - 1);
+    expect(recentlyCreatedSessions.has("before")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(recentlyCreatedSessions.has("before")).toBe(false);
   });
 
   it("reads the window on each create, so a new host value applies without a reload", () => {
