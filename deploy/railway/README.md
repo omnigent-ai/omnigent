@@ -10,6 +10,9 @@ Omnigent and PostgreSQL, configures the database connection and environment
 variables, attaches persistent volumes, and sets up public HTTPS access.
 No manual infrastructure configuration is required.
 
+Once both services are online, open the Omnigent service's public URL
+and log in as `root` using the password you set before deployment.
+
 ### What the template provisions
 
 - **Omnigent** — web service running the official Docker image
