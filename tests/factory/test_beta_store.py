@@ -105,6 +105,16 @@ def test_documents_replace_by_key_and_list_in_key_order(
     assert created.expires_day == day_of(clock.now) + 30
     assert not store.update_doc(project, "seen", "y", lambda _current: None, create={"v": 1})
     assert store.get_doc(project, "seen", "y").payload == {"v": 1, "n": 0}
+    # A claim holder is created only together with its claim.
+    with pytest.raises(BetaStoreError, match="create can't"):
+        store.update_doc(
+            project,
+            "slack_binding",
+            "a" * 32,
+            lambda current: current,
+            create={"v": 1},
+            claim_kind="slack_channel",
+        )
     assert store.delete_doc(project, "note", "b") is True
     assert store.delete_doc(project, "note", "b") is False
     with pytest.raises(BetaStoreError):

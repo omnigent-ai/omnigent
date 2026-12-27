@@ -9,6 +9,19 @@ the header menu), and each place is a separate entry point.
 
 ## Sub-features
 
+- `competing-answers`: human submissions wait up to five seconds for another
+  answer to finish, then deliver if it failed or return the existing 202 response
+  if it succeeded. A claim still held at the cap returns retryable 409. The REPL
+  reopens human prompts for up to three attempts, with a short delay, and stops
+  automatic answers after one conflict with a neutral note. Chat, Inbox and the
+  approval page keep the card pending when another answer is being delivered,
+  refresh the pending list, and show an in-flight delivery notice:
+  “Another answer to this prompt is being delivered. Reload if it's still pending.”
+  A losing UI submission cannot apply deferred policy writes. The winning
+  verdict alone settles the prompt, including when Factory is off. The router's
+  `session_prompt_answer` tool does not check consent; projects state any
+  owner-approval rule in their router's instructions.
+
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
   same sidebar family. Its composer follows the server's Add Agent destination
   policy and offers only the clicked member's ephemeral host among existing
@@ -401,10 +414,11 @@ the header menu), and each place is a separate entry point.
   for now: `GET /v1/projects/{project_id}/connections/rules` (optional `provider`,
   `after` and `limit` up to 50, filtered by provider before paging) and
   `GET /v1/projects/{project_id}/connections/rules/{rule_id}`. Every member sees each
-  rule's source label, events, destination kind, desired state, whether **Post a link to
-  the Factory ticket** is on (off unless saved on), and its watcher health state. Only the
+  rule's source label, events, desired state and watcher health state, plus the deprecated
+  fixed `destination` (`lead`) and `post_ticket_link` (false) until 0.29.0. Only the
   project owner, not Managers, also gets the provider instance, scope, filters,
-  destination stage, revision, the connecting account and health's action and reason
+  revision, the connecting account, health's action and reason, and the deprecated fixed
+  `destination_project_id` (the rule's project) and destination stage (null)
   (`can_manage: true`). Non-members, opted-out projects and Factory off get 404, and
   rules that can't be read are left out of the list. The reads never change a rule or
   its watcher (`tests/server/test_factory_connection_rule_reads.py`).

@@ -31,6 +31,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.notification_outcomes import no_host_retry
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -625,6 +626,8 @@ async def deliver_turn_result(
             ):
                 return "saved"
             if conv.host_id is None:
+                if no_host_retry.get() is not None:
+                    no_host_retry.set(True)
                 return None
             held = True
     event = SessionEventInput(

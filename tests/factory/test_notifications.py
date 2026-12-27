@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -1995,16 +1995,19 @@ async def test_a_persons_comment_goes_to_the_first_responder_that_takes_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("retry_case", [None, "retirement", "last_reply"])
+@pytest.mark.parametrize("retry_case", [None, "retirement", "last_reply", "router"])
 async def test_mentions_go_to_each_named_role_or_else_the_router(
-    board: _Board, retry_case: str | None
+    board: _Board,
+    retry_case: str | None,
+    notification_outcomes: Callable[..., dict[str, int]],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Mentioned recipients stay frozen while an ambiguous delivery waits for a retry."""
     project = board.project()
     lead = board.lead(project)
     builder = board.role(project, "Builder")
     tester = board.role(project, "Tester")
-    if retry_case is None:
+    if retry_case in (None, "router"):
         board.role(project, "Designer", running=False)
     worker = board.session(project)
     ticket = board.ticket(project, worker)
@@ -2016,9 +2019,9 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
         else "@builder and @Tester, see `@Lead` above."
     )
     board.comment(project, ticket, mention)
-    if retry_case is None:
+    if retry_case in (None, "router"):
         board.comment(project, ticket, "@Designer can you look?")
-    if retry_case is not None:
+    if retry_case in ("retirement", "last_reply"):
 
         async def partial(session: Any, text: str, **options: Any) -> bool | None:
             if session.id in (tester.active_session_id, lead) and MENTIONED in text:
@@ -2063,10 +2066,21 @@ async def test_mentions_go_to_each_named_role_or_else_the_router(
         assert handoff["answered"] == [builder.active_session_id]
         assert board.factory.tickets.awaiting_worker(project.id, ticket) is bool(remaining)
         return
+    if retry_case == "router":
+        board.sent.deferred.add(lead)
+        await board.worker.run_pass()
+        assert board.states(project, ticket)[1] == NOTIFICATION_ROUTER_PENDING
+        assert notification_outcomes(by_reason=True)["missed:no_taker"] == 1
+        board.sent.deferred.clear()
+        board.worker = FactoryNotifications(
+            board.factory, board.sent, batch_writes_enabled=lambda: True
+        )
     await board.worker.run_pass()
     assert board.sent.to() == [builder.active_session_id, tester.active_session_id, lead]
     assert all(MENTIONED in turn.text for turn in board.sent.turns[:2])
     assert MENTIONED_AWAY in board.sent.turns[2].text
+    assert notification_outcomes(by_reason=True) == {"delivered": 3, "missed:no_taker": 1}
+    assert caplog.text.count("reason=no_taker") == 1
     assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER, NOTIFICATION_QUEUED]
     for role, still_waiting in ((builder, True), (tester, False)):
         reply = board.comment(project, ticket, "My part is done.", by=role.active_session_id)
@@ -3159,7 +3173,7 @@ async def test_transient_specialist_read_only_retries_standalone(
         _assert_mention_budget(board, first, 11 if primary == "held" else 10, 3)
         assert saved.payload[ticket_store.BATCH_PAYLOAD_KEY][ticket_store.AGENT_MENTIONS_KEY] == {}
         [record] = [r for r in caplog.records if r.name == notifications.__name__]
-        assert set(record.args or ()) == {specialist.id, project.id, ticket, event.id}
+        assert record.args == (project.id, ticket, event.position, specialist.id)
         assert specialist.name not in repr(vars(record)) and record.exc_info is None
         assert key not in worker._mention_relays
         if primary == "held":
@@ -3510,16 +3524,21 @@ async def test_mention_excludes_saved_primary_after_reassignment(
 
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
-async def test_competing_notifiers_claim_one_specialist_turn(board: _Board) -> None:
+async def test_competing_notifiers_claim_one_specialist_turn(
+    board: _Board, notification_outcomes: Callable[..., dict[str, int]]
+) -> None:
     """A competing owner cannot reuse a committed claim or discharge the refused review."""
     project, ticket, author, reviewer = _legacy_review(board)
     qa = board.role(project, "QA").active_session_id
     assert qa
+    board.role(project, "Docs", running=False)
     await board.worker.run_pass()
     board.sent.attempts.clear()
     board.sent.turns.clear()
     board.sent.refused.add(reviewer)
-    [change] = _written(lambda: board.comment(project, ticket, "@QA pushed 4f9c2ab.", by=author))
+    [change] = _written(
+        lambda: board.comment(project, ticket, "@QA @Docs pushed 4f9c2ab.", by=author)
+    )
     event = change.events[0]
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -3548,6 +3567,7 @@ async def test_competing_notifiers_claim_one_specialist_turn(board: _Board) -> N
         assert payload and payload[ticket_store.BATCH_PAYLOAD_KEY][
             ticket_store.AGENT_MENTIONS_KEY
         ] == {mention_delivery_id(event, qa): "spent"}
+        assert notification_outcomes(by_reason=True)["missed:no_taker"] == 1
         assert await board.worker._event(project, event) is None
     finally:
         release.set()
@@ -3563,6 +3583,7 @@ async def test_competing_notifiers_claim_one_specialist_turn(board: _Board) -> N
     await board.worker.run_pass()
     assert board.sent.attempts == [reviewer, qa, replacement]
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    assert notification_outcomes(by_reason=True)["missed:no_taker"] == 1
 
 
 @pytest.mark.parametrize(
@@ -4222,7 +4243,12 @@ async def test_agent_mentions_leave_review_budget_available(
 @pytest.mark.usefixtures("enable_agent_mentions")
 @pytest.mark.asyncio
 async def test_full_review_window_leaves_mention_budget_available(
-    board: _Board, monkeypatch: pytest.MonkeyPatch, text: str, fallback: int
+    board: _Board,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    fallback: int,
+    notification_outcomes: Callable[..., dict[str, int]],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A specialist can still receive a new head without changing the exhausted relay's state."""
     monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
@@ -4238,9 +4264,20 @@ async def test_full_review_window_leaves_mention_budget_available(
     key = (0, project.id, ticket)
     assert len(board.worker._relays[key]) == 1
     assert key not in board.worker._mention_relays
-    board.comment(project, ticket, text, by=author)
+    [change] = _written(lambda: board.comment(project, ticket, text, by=author))
     await board.worker.run_pass()
     await board.worker.run_pass()
+    outcome = "skipped" if fallback == NOTIFICATION_SKIPPED else "missed"
+    assert notification_outcomes(by_reason=True)[f"{outcome}:relay_limit"] == 1
+    [line] = [r for r in caplog.records if "reason=relay_limit" in r.getMessage()]
+    identity = board.conversations.get_labels(reviewer, (PROJECT_IDENTITY_LABEL_KEY,))
+    assert line.args == (
+        project.id,
+        ticket,
+        change.events[0].position,
+        identity[PROJECT_IDENTITY_LABEL_KEY],
+    )
+    assert text not in repr(vars(line))
     assert board.sent.attempts == board.sent.to() == [reviewer, qa]
     assert len(board.worker._relays[key]) == len(board.worker._mention_relays[key]) == 1
     assert board.states(project, ticket) == [NOTIFICATION_QUEUED, fallback]
@@ -6741,7 +6778,7 @@ async def test_receipt_capacity_retries_admission_past_the_delivery_deadline(
     monkeypatch: pytest.MonkeyPatch,
     transport: str,
     caplog: pytest.LogCaptureFixture,
-    notification_outcomes: Callable[[], dict[str, int]],
+    notification_outcomes: Callable[..., dict[str, int]],
 ) -> None:
     from omnigent.db.db_models import SqlConversationLabel
     from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
@@ -7137,25 +7174,52 @@ async def test_receipt_capacity_retries_admission_past_the_delivery_deadline(
         retry_at = event.created_at - 60 + RECEIPT_MAX_AGE
         until = retry_at + notifications.PENDING_MAX_AGE_SECONDS
         if peer and transport == "offline-peer":
+            assert notification_outcomes(by_reason=True) == {"deferred:no_host": 1}
             peer_id = delivery_id(event, peer)
             assert board.conversations.list_pending_inputs(peer) == []
             assert board.conversations.list_pending_inputs(recipient) == []
             assert not board.conversations.factory_delivery_saved(peer, peer_id)
             assert await run_at(event.created_at + 30) == []
+            assert notification_outcomes(by_reason=True)["deferred:no_host"] == 2
+            assert "reason=no_host" not in caplog.text
+
+            # The same hostless session gets only one chance at an optional turn.
+            optional = FactoryNotifications(
+                board.factory,
+                deliver,
+                clock=lambda: clock[0],
+                batch_writes_enabled=lambda: True,
+                agent_role_mentions_enabled=lambda: True,
+            )
+            other = board.ticket(project)
+            changes = _written(
+                lambda: board.comment(project, other, "@Helper check this", by=recipient)
+            )
+            await optional.after_write(changes)
+            assert board.states(project, other) == [NOTIFICATION_SKIPPED]
+            assert notification_outcomes(by_reason=True)["failed:no_host"] == 1
+            [warning] = [r for r in caplog.records if "reason=no_host" in r.getMessage()]
+            assert warning.levelno == logging.WARNING and warning.args == (
+                project.id,
+                other,
+                changes[0].events[0].position,
+                role.id,
+            )
+
             board.conversations.touch_runner_liveness(["offline-runner"], event.created_at + 3600)
             await run_at(event.created_at + 3600)
             [saved] = board.conversations.list_pending_inputs(peer)
             assert saved.id == peer_id
             assert board.conversations.list_pending_inputs(recipient) == []
-            assert sink_calls == [peer, recipient, peer, peer]
+            assert sink_calls == [peer, recipient, peer, peer, peer]
             assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
             assert await run_at(event.created_at + 7200) == []
-            assert sink_calls == [peer, recipient, peer, peer]
+            assert sink_calls == [peer, recipient, peer, peer, peer]
             await run_at(retry_at + 1)
             assert board.conversations.list_pending_inputs(peer) == [saved]
             [saved_recipient] = board.conversations.list_pending_inputs(recipient)
             assert saved_recipient.id == stable_id
-            assert sink_calls == [peer, recipient, peer, peer, recipient]
+            assert sink_calls == [peer, recipient, peer, peer, peer, recipient]
             assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
             return
         if peer:
@@ -7543,7 +7607,7 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
     pending = board.factory.tickets.pending_notifications([NOTIFICATION_PENDING]).items
     delivered = []
 
-    async def deliver(_project, event):
+    async def deliver(_project, event, _decision):
         if delivery_error is not None:
             raise delivery_error("private failure details")
         delivered.append(event.id)
@@ -8022,6 +8086,33 @@ async def test_digest_backs_off_a_stopped_router_without_a_resolve_hook(
     assert role_reads(resumed) > 0
     assert board.sent.to() == [lead]
     assert "Owner's edit" in board.sent.turns[0].text
+
+
+@pytest.mark.asyncio
+async def test_router_self_mention_is_a_routine_digest_skip(
+    board: _Board,
+    notification_outcomes: Callable[..., dict[str, int]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Suppressing a router's own escalation is normal even after it enters the digest."""
+    project = board.project()
+    router = board.lead(project)
+    ticket = board.ticket(project)
+    [change] = _written(lambda: board.comment(project, ticket, "@Lead check this", by=router))
+    now = change.events[0].created_at
+    worker = FactoryNotifications(
+        board.factory, board.sent, clock=lambda: now, batch_writes_enabled=lambda: True
+    )
+    caplog.set_level(logging.INFO, logger=notifications.__name__)
+    await worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_DIGEST_PENDING]
+    now += notifications.BACKGROUND_DIGEST_SECONDS
+    await worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+    assert not board.sent.turns
+    assert notification_outcomes(by_reason=True) == {"skipped:routine": 1}
+    [line] = [r for r in caplog.records if r.name == notifications.__name__]
+    assert line.levelno == logging.INFO and "reason=routine" in line.getMessage()
 
 
 @pytest.mark.asyncio
@@ -9023,18 +9114,26 @@ def notification_outcomes(
     monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
     monkeypatch.setattr(metrics, "get_meter", provider.get_meter)
 
-    def outcomes() -> dict[str, int]:
+    def outcomes(*, by_reason: bool = False) -> dict[str, int]:
         data = reader.get_metrics_data()
         if data is None:
             return {}
-        return {
-            point.attributes["outcome"]: point.value
+        totals: Counter[str] = Counter()
+        points = (
+            point
             for resource in data.resource_metrics
             for scope in resource.scope_metrics
             for metric in scope.metrics
             if metric.name == "omnigent.factory.notification.outcomes"
             for point in metric.data.data_points
-        }
+        )
+        for point in points:
+            assert set(point.attributes) <= {"outcome", "reason"}
+            key = point.attributes["outcome"]
+            if by_reason and "reason" in point.attributes:
+                key += ":" + point.attributes["reason"]
+            totals[key] += point.value
+        return dict(totals)
 
     try:
         yield outcomes
@@ -9042,9 +9141,63 @@ def notification_outcomes(
         provider.shutdown()
 
 
+@pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.asyncio
+async def test_notification_skips_distinguish_routine_from_unstaffed_role(
+    board: _Board,
+    notification_outcomes: Callable[..., dict[str, int]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Private comments with the same settlement can have different routing failures."""
+    project = board.project()
+    ticket = board.ticket(project)
+    author = board.session(project)
+    target = board.role(project, "Specialist", running=False)
+    caplog.set_level(logging.INFO, logger=notifications.__name__)
+    [plain] = _written(lambda: board.comment(project, ticket, "Private details", by=author))
+    [named] = _written(
+        lambda: board.comment(project, ticket, "@Specialist private question", by=author)
+    )
+    await board.worker.run_pass()
+    await board.worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_SKIPPED, NOTIFICATION_SKIPPED]
+    assert notification_outcomes(by_reason=True) == {"skipped:routine": 1, "skipped:no_taker": 1}
+    records = [r for r in caplog.records if r.name == notifications.__name__]
+    assert len(records) == 2
+    assert {(r.levelno, r.getMessage()) for r in records} == {
+        (
+            logging.INFO,
+            f"Ticket notification skipped reason=routine project={project.id} "
+            f"ticket={ticket} position={plain.events[0].position} role_id=-",
+        ),
+        (
+            logging.WARNING,
+            f"Ticket notification skipped reason=no_taker project={project.id} "
+            f"ticket={ticket} position={named.events[0].position} role_id={target.id}",
+        ),
+    }
+    for record in records:
+        assert "private" not in repr(vars(record)).lower()
+        assert target.name not in repr(vars(record))
+
+    # A person's mention can still reach a session on the next pass.
+    board.comment(project, ticket, "@Specialist can you take this?")
+    await board.worker.run_pass()
+    assert board.states(project, ticket)[-1] == NOTIFICATION_PENDING
+    replacement = board.session(project, target)
+    await board.worker.run_pass()
+    assert board.sent.to() == [replacement]
+    assert notification_outcomes(by_reason=True) == {
+        "skipped:routine": 1,
+        "skipped:no_taker": 1,
+        "deferred:no_taker": 1,
+        "delivered": 1,
+    }
+
+
 @pytest.mark.asyncio
 async def test_notification_outcomes_count_real_delivery_skip_and_failure(
-    board: _Board, notification_outcomes: Callable[[], dict[str, int]]
+    board: _Board, notification_outcomes: Callable[..., dict[str, int]]
 ) -> None:
     # Real outbox outcomes catch omitted increments and metrics leaking through the off gate.
     from tests._helpers.statements import recorded_statements
@@ -9079,7 +9232,11 @@ async def test_notification_outcomes_count_real_delivery_skip_and_failure(
     states = board.states(project, ticket)
     assert states[:2] == [NOTIFICATION_QUEUED, NOTIFICATION_SKIPPED]
     assert states[2] in (NOTIFICATION_PENDING, NOTIFICATION_ROUTER_PENDING)
-    assert notification_outcomes() == {"delivered": 1, "skipped": 1, "failed": 1}
+    assert notification_outcomes(by_reason=True) == {
+        "delivered": 1,
+        "skipped:lost_access": 1,
+        "failed": 1,
+    }
 
 
 @pytest.mark.asyncio
@@ -9130,7 +9287,7 @@ async def test_digest_outcomes_count_attempts_once_and_ignore_deferral(
 @pytest.mark.parametrize("fault", ["rollback", "replay", "replay-changed-choice"])
 async def test_recovered_skip_counts_only_the_committed_callback_choice(
     board: _Board,
-    notification_outcomes: Callable[[], dict[str, int]],
+    notification_outcomes: Callable[..., dict[str, int]],
     monkeypatch: pytest.MonkeyPatch,
     fault: str,
 ) -> None:
@@ -9198,7 +9355,9 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
         NOTIFICATION_HANDOFF_PENDING if fault == "replay-changed-choice" else NOTIFICATION_SKIPPED
     )
     assert board.states(project, ticket) == [expected]
-    assert notification_outcomes() == ({} if fault == "replay-changed-choice" else {"skipped": 1})
+    assert notification_outcomes(by_reason=True) == (
+        {} if fault == "replay-changed-choice" else {"skipped:expired": 1}
+    )
     assert commits == (2 if fault == "replay" else 1)
 
 
