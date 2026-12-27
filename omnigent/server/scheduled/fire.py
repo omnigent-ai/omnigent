@@ -87,7 +87,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
     START_RETRY_ADVICE,
@@ -4744,7 +4744,8 @@ async def _fire_timer(
     new route to claim at its next poll; one handed back already waits for its next
     occurrence instead. The session's input policies check the wake as
     they would a message. A cancel stops later firings; one already on its way may still
-    arrive.
+    arrive. A wake that finds its host's tunnel on another replica's route, before its
+    prompt is sent, gets the firing back the same way.
     """
     session_id = task.session_id
     assert session_id is not None  # a timer always names its session
@@ -4812,7 +4813,28 @@ async def _fire_timer(
             error_code="timer_policy_denied",
         )
         return
-    except Exception:
+    except Exception as exc:
+        progress = _PROMPT_SEND_PROGRESS.get()
+        if (
+            isinstance(exc, WrongReplicaError)
+            and exc.host_id != task.host_id
+            and progress is not None
+            and not progress.started
+        ):
+            # Unsent, so the replica that holds the host's tunnel claims it; a firing
+            # already on that route fails instead of handing back to itself.
+            if recorder.follows_hand_back:
+                _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
+                await recorder.finish(
+                    "skipped",
+                    conversation_id=conv.id,
+                    error="the timer's session is on neither of its routes",
+                    error_code="timer_route_bounced",
+                )
+                return
+            _logger.info("scheduled fire: timer %s handed back to host %s", task.id, exc.host_id)
+            await recorder.hand_back_timer_firing(exc.host_id, due_at=None)
+            return
         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
         await recorder.finish(
             "failed",
