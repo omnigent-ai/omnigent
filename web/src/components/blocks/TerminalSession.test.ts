@@ -857,10 +857,12 @@ describe("TerminalSession", () => {
     return socket.sent.filter((frame) => typeof frame !== "string");
   }
 
-  it("visibly refuses disconnected typing and never replays it on open", () => {
+  it("visibly refuses disconnected typing and pasting, and never replays them on open", () => {
     const notice = vi.spyOn(toast, "warning").mockReturnValue("disconnected");
     const { session, socket } = makeSession();
     const term = (session as unknown as { term: Terminal }).term;
+    term.paste("pasted text");
+    expect(notice).toHaveBeenCalledOnce();
     term.input("dangerous command");
     term.input("\r");
     expect(notice).toHaveBeenCalledOnce();
