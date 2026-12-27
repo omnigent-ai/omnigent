@@ -1091,6 +1091,15 @@ Cross-harness journeys:
   connected-host picker catalog and bound (`inference_models`) targets are
   unchanged. Databricks codex launch discovery skips models whose
   `supported_api_types` list omits `codex/v1/responses`.
+- **`model-and-effort`, Kiro effort (own environment, fake Kiro):**
+  `tests/e2e_ui/messages/test_kiro_native_effort.py::test_kiro_effort_pick_reaches_the_live_tui`
+  drives the real browser, server, runner and tmux against the fake Kiro TUI:
+  the composer offers Kiro's `low`..`max` ladder, a `max` pick persists on the
+  session and types `/effort max` into the running TUI, and the pick survives a
+  reload. Launch-time `--effort` and the precedence of an explicit
+  `omnigent kiro --effort` are unit-tested in `tests/test_kiro_native.py`.
+  How the real `kiro-cli` reports a level the active model doesn't support is
+  not covered.
 - **`model-and-effort`, Codex runtime settings:**
   A model/effort update before message delivery has a 30-second RPC budget.
   If its reply is rejected or lost, the message remains unsent even if the
