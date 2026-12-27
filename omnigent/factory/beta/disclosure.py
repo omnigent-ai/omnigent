@@ -1,4 +1,4 @@
-"""Read-only decisions before a pending event is disclosed or its ticket is linked back."""
+"""Read-only decisions before a pending event is disclosed or answered on its source."""
 
 from __future__ import annotations
 
@@ -23,42 +23,43 @@ ItemFetch = Item | NotVisible | Revoked | Unknown
 FetchItem = Callable[..., Awaitable[ItemFetch]]
 #: :func:`~omnigent.factory.beta.source_access.check_source_grant` for posting, bound.
 CheckPermission = Callable[..., Awaitable[SourceGrant]]
-TicketLinkReason = Literal[
-    "post_ticket_link_off",
+SourceReplyReason = Literal[
+    "replies_off",
     "not_delivered",
     "delivery_invalidated",
     "rule_paused",
     "ticket_not_linked",
-    "ticket_unavailable",
+    "link_mismatch",
     "factory_disabled",
-    "post_permission_revoked",
-    "post_permission_unknown",
+    "reply_permission_revoked",
+    "reply_permission_unknown",
 ]
 
 
 @dataclass(frozen=True)
 class DisclosureDecision:
-    action: Literal["disclose", "hold", "invalidate", "defer", "skip"]
+    action: Literal["disclose", "invalidate", "defer", "skip"]
     reason: DeliveryReason | None = None
     item: Item | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, repr=False)
 class TicketLink:
-    """A Factory-confirmed link from a source item to its ticket's current project.
+    """A Factory-confirmed link from a source item to a ticket, in the ticket's current project.
 
     :param ticket_project_id: The project the ticket is in now, or ``None`` once it's gone.
     """
 
     provider_instance: str
     item_id: str
+    ticket_id: str
     ticket_project_id: str | None
 
 
 @dataclass(frozen=True)
-class TicketLinkPostDecision:
+class SourceReplyDecision:
     action: Literal["wait", "block", "cancel", "post"]
-    reason: DeliveryReason | TicketLinkReason | None = None
+    reason: DeliveryReason | SourceReplyReason | None = None
 
 
 def _rule_authority(
@@ -85,18 +86,6 @@ def _rule_authority(
     return rule if lost is None else lost
 
 
-def _audience_grew(
-    readers_at_accept: frozenset[str] | None,
-    approved_audience: frozenset[str],
-    current_readers: frozenset[str],
-) -> bool:
-    """Whether someone now reads the destination who neither did at acceptance nor was
-    approved since; without the readers at acceptance, there's no evidence it didn't."""
-    if readers_at_accept is None:
-        return True
-    return not current_readers <= readers_at_accept | approved_audience
-
-
 def _source_ask(rule: ConnectionRule) -> dict[str, Any]:
     """The keywords both source reads take, from the rule that authorizes them."""
     return {
@@ -116,13 +105,11 @@ async def decide_disclosure(
     current_rule: ConnectionRule | None,
     projects: Mapping[str, Project],
     fetch_item: FetchItem,
-    readers_at_accept: frozenset[str] | None,
-    approved_audience: frozenset[str],
-    current_readers: frozenset[str],
 ) -> DisclosureDecision:
     """Skip terminal receipts and check disclosure authority without writing state.
 
-    :param current_readers: Everyone with read access or higher on the destination now.
+    A paused rule or an unknown answer from the source defers, which leaves the receipt
+    as it is until a later pass.
     """
     if record.state not in OPEN_DELIVERY_STATES:
         return DisclosureDecision("skip")
@@ -131,8 +118,6 @@ async def decide_disclosure(
         return DisclosureDecision("invalidate", authority)
     if authority == "paused":
         return DisclosureDecision("defer")
-    if _audience_grew(readers_at_accept, approved_audience, current_readers):
-        return DisclosureDecision("hold", DeliveryReason.AUDIENCE_CHANGED)
     result = await fetch_item(item_id=record.item_id, **_source_ask(authority))
     if isinstance(result, Item):
         return DisclosureDecision("disclose", item=result)
@@ -140,58 +125,66 @@ async def decide_disclosure(
         return DisclosureDecision("invalidate", DeliveryReason.ACCESS_UNAVAILABLE)
     if isinstance(result, NotVisible):
         return DisclosureDecision("invalidate", DeliveryReason.SOURCE_ITEM_UNAVAILABLE)
-    return DisclosureDecision("hold", DeliveryReason.ACCESS_UNAVAILABLE)
+    return DisclosureDecision("defer", DeliveryReason.ACCESS_UNAVAILABLE)
 
 
-async def decide_ticket_link_post(
+async def decide_source_reply(
     record: PendingDelivery,
     *,
+    allow_reply: bool,
+    ticket_id: str | None,
     current_rule: ConnectionRule | None,
     ticket_link: TicketLink | None,
     projects: Mapping[str, Project],
     fetch_item: FetchItem,
     post_permission: CheckPermission,
-    readers_at_accept: frozenset[str] | None,
-    approved_audience: frozenset[str],
-    current_readers: frozenset[str],
-) -> TicketLinkPostDecision:
-    """Whether a delivered item's ticket link may be posted on it now; read-only, and
-    checked again on every attempt."""
-    if current_rule is None or not current_rule.post_ticket_link:
-        return TicketLinkPostDecision("cancel", "post_ticket_link_off")
+) -> SourceReplyDecision:
+    """Whether the Lead may reply on *record*'s source item now; read-only, and checked
+    again on every attempt. Callers post only on ``post``, and only to the record's own item.
+
+    :param allow_reply: The connection's current "Allow Lead to reply" setting, read by the
+        caller fresh for each attempt, right before the send.
+    :param ticket_id: The ticket the reply links to, or ``None`` for an answer without one.
+        A linked ticket must be linked to this item in the record's project, which is its
+        connection's project.
+    """
+    if not allow_reply:
+        return SourceReplyDecision("cancel", "replies_off")
     if record.state in OPEN_DELIVERY_STATES:
-        return TicketLinkPostDecision("wait", "not_delivered")
+        return SourceReplyDecision("wait", "not_delivered")
     if record.state != "delivered":
-        return TicketLinkPostDecision("cancel", "delivery_invalidated")
+        return SourceReplyDecision("cancel", "delivery_invalidated")
     authority = _rule_authority(record, current_rule, projects)
     if isinstance(authority, DeliveryReason):
-        return TicketLinkPostDecision("cancel", authority)
+        return SourceReplyDecision("cancel", authority)
     if authority == "paused":
-        return TicketLinkPostDecision("wait", "rule_paused")
-    if ticket_link is None:
-        return TicketLinkPostDecision("wait", "ticket_not_linked")
-    if (ticket_link.provider_instance, ticket_link.item_id, ticket_link.ticket_project_id) != (
-        record.provider_instance,
-        record.item_id,
-        record.destination_project_id,
-    ):
-        return TicketLinkPostDecision("cancel", "ticket_unavailable")
+        return SourceReplyDecision("wait", "rule_paused")
+    if ticket_id is not None:
+        # The Lead can resend without the ticket, so a missing link cancels.
+        if ticket_link is None:
+            return SourceReplyDecision("cancel", "ticket_not_linked")
+        linked = (
+            ticket_link.provider_instance,
+            ticket_link.item_id,
+            ticket_link.ticket_project_id,
+            ticket_link.ticket_id,
+        )
+        if linked != (record.provider_instance, record.item_id, authority.project_id, ticket_id):
+            return SourceReplyDecision("cancel", "link_mismatch")
     ask = _source_ask(authority)
     item = await fetch_item(item_id=record.item_id, **ask)
     if isinstance(item, Revoked):
-        return TicketLinkPostDecision("cancel", DeliveryReason.ACCESS_UNAVAILABLE)
+        return SourceReplyDecision("cancel", DeliveryReason.ACCESS_UNAVAILABLE)
     if isinstance(item, NotVisible):
-        return TicketLinkPostDecision("cancel", DeliveryReason.SOURCE_ITEM_UNAVAILABLE)
+        return SourceReplyDecision("cancel", DeliveryReason.SOURCE_ITEM_UNAVAILABLE)
     if isinstance(item, Unknown):
-        return TicketLinkPostDecision("block", DeliveryReason.ACCESS_UNAVAILABLE)
+        return SourceReplyDecision("block", DeliveryReason.ACCESS_UNAVAILABLE)
     permission = await post_permission(**ask)
     if isinstance(permission, Revoked):
-        return TicketLinkPostDecision("cancel", "post_permission_revoked")
+        return SourceReplyDecision("cancel", "reply_permission_revoked")
     if isinstance(permission, Unknown):
         # Factory being off for now is the one unknown that isn't worth blocking on.
         if permission.reason == "factory_disabled":
-            return TicketLinkPostDecision("wait", "factory_disabled")
-        return TicketLinkPostDecision("block", "post_permission_unknown")
-    if _audience_grew(readers_at_accept, approved_audience, current_readers):
-        return TicketLinkPostDecision("block", DeliveryReason.AUDIENCE_CHANGED)
-    return TicketLinkPostDecision("post")
+            return SourceReplyDecision("wait", "factory_disabled")
+        return SourceReplyDecision("block", "reply_permission_unknown")
+    return SourceReplyDecision("post")

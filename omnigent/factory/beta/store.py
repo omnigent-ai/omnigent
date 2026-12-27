@@ -1281,10 +1281,8 @@ class SqlAlchemyBetaFactoryStore:
         raw_key = _key(spec, dedup_key)
         if not self._gate(destination):
             return TransitionDeliveryResult(gated=True)
-        if (
-            (from_state, to_state) not in ALLOWED_DELIVERY_TRANSITIONS
-            or (to_state == "held" and reason is DeliveryReason.CONNECTION_CHANGED)
-            or (to_state == "invalidated" and reason is DeliveryReason.AUDIENCE_CHANGED)
+        if (from_state, to_state) not in ALLOWED_DELIVERY_TRANSITIONS or (
+            to_state == "held" and reason is DeliveryReason.CONNECTION_CHANGED
         ):
             return TransitionDeliveryResult(invalid_transition=True)
         workspace, now = current_workspace_id(), int(self._clock())
