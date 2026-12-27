@@ -620,7 +620,9 @@ class HostStopRunnerResultFrame:
     :param status: ``"stopped"`` or ``"failed"``.
     :param error: Error message when ``status`` is ``"failed"``.
         ``None`` on success.
-    :param exit_confirmed: Process exit was observed; omitted for legacy stop callers.
+    :param exit_confirmed: The runner process for this launch generation has exited;
+        omitted for legacy stop callers. Harness servers and their tool children run in
+        their own sessions and are stopped by their own teardown, so this doesn't cover them.
     """
 
     request_id: str
@@ -712,7 +714,11 @@ class HostSessionStopStatusFrame:
 
 @dataclass
 class HostSessionStopStatusResultFrame:
-    """Host → server: stopped, teardown_in_progress, running, or unknown."""
+    """Host → server: stopped, teardown_in_progress, running, or unknown.
+
+    "stopped" means the runner process for this launch generation has exited. Harness servers
+    and their tool children run in their own sessions and are stopped by their own teardown.
+    """
 
     request_id: str
     session_id: str

@@ -1,4 +1,9 @@
-"""In-memory teardown evidence for exact session and runner generations."""
+"""In-memory teardown evidence for exact session and runner generations.
+
+"stopped" means the runner process for that launch generation has exited. Harness servers
+and their tool children run in their own sessions and are stopped by their own teardown, so
+"stopped" doesn't cover them.
+"""
 
 from __future__ import annotations
 

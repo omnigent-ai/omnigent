@@ -12,7 +12,52 @@ from unittest.mock import Mock
 
 import pytest
 
+from omnigent.host.frames import (
+    CAP_SESSION_STOP_STATUS,
+    HOST_CAPABILITIES,
+    HostHelloFrame,
+    HostLaunchRunnerFrame,
+    HostStopRunnerFrame,
+    HostStopRunnerResultFrame,
+    decode_host_frame,
+    encode_host_frame,
+)
 from omnigent.host.session_stop_tracking import SessionStopTracking
+
+
+@pytest.mark.parametrize(
+    ("frame", "main_encoding"),
+    [
+        (
+            HostLaunchRunnerFrame(request_id="launch", binding_token="token", workspace="/tmp/x"),
+            '{"kind": "host.launch_runner", "request_id": "launch", "binding_token": "token", '
+            '"workspace": "/tmp/x", "session_id": null, "harness": null, '
+            '"inference_config": null, "session_env_handoff_id": null}',
+        ),
+        (
+            HostStopRunnerFrame(request_id="stop", runner_id="runner"),
+            '{"kind": "host.stop_runner", "request_id": "stop", "runner_id": "runner"}',
+        ),
+        (
+            HostStopRunnerResultFrame(request_id="stop", status="stopped"),
+            '{"kind": "host.stop_runner_result", "request_id": "stop", "status": "stopped", '
+            '"error": null}',
+        ),
+    ],
+    ids=["launch", "stop", "stop_result"],
+)
+def test_frames_without_evidence_keep_mains_encoding(frame: Any, main_encoding: str) -> None:
+    assert encode_host_frame(frame) == main_encoding
+    assert decode_host_frame(main_encoding) == frame
+
+
+def test_host_hello_advertises_session_stop_status() -> None:
+    hello = HostHelloFrame(
+        version="test", frame_protocol_version=1, name="example", capabilities=HOST_CAPABILITIES
+    )
+    decoded = decode_host_frame(encode_host_frame(hello))
+    assert isinstance(decoded, HostHelloFrame)
+    assert CAP_SESSION_STOP_STATUS in decoded.capabilities
 
 
 @pytest.mark.parametrize("intentional", [False, True])
