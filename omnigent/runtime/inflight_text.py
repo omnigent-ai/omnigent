@@ -196,7 +196,10 @@ _native_inflight: WorkspaceScopedCache[str, dict[str, _NativeMessage]] = Workspa
 # Only the latest few committed messages can race their deltas. A count
 # window avoids clocks, expiry, hashing, and unbounded stale state.
 _RECENT_NATIVE_MESSAGES = 3
-_native_recent_committed: WorkspaceScopedCache[str, deque[str]] = WorkspaceScopedCache()
+# Each entry pairs the committed text with its stream id, or ``None`` for an unnamed item.
+_native_recent_committed: WorkspaceScopedCache[str, deque[tuple[str | None, str]]] = (
+    WorkspaceScopedCache()
+)
 
 
 def _committed_message_text(item: dict[str, Any]) -> str | None:
@@ -238,12 +241,21 @@ def _drop_native_message(conversation_id: str, message_id: str) -> None:
             _native_inflight.pop(conversation_id, None)
 
 
-def _consume_recent_native_text(conversation_id: str, text: str) -> None:
+def _recent_native_commits(conversation_id: str, message_id: str) -> list[tuple[str | None, str]]:
+    """Recent commits a delta of *message_id* may trail: its own and unnamed ones. Holds lock."""
+    return [
+        commit
+        for commit in _native_recent_committed.get(conversation_id, ())
+        if commit[0] in (None, message_id)
+    ]
+
+
+def _consume_recent_native_text(conversation_id: str, commit: tuple[str | None, str]) -> None:
     """Consume one recent committed-text occurrence. Caller holds the lock."""
     recent = _native_recent_committed.get(conversation_id)
     if recent is None:
         return
-    recent.remove(text)
+    recent.remove(commit)
     if not recent:
         _native_recent_committed.pop(conversation_id, None)
 
@@ -334,14 +346,14 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
     * ``response.output_text.delta`` WITH a ``message_id`` (native
       message-scoped streaming) — append to that message's own buffer in
       :data:`_native_inflight`, ordered/de-duped by ``index``. Suppress the
-      running aggregate while it is a prefix of a recent committed message.
-      On divergence, forward the whole aggregate once, then resume sending
-      incremental deltas.
+      running aggregate while it is a prefix of a recent commit of that
+      stream or of an item naming no stream. On divergence, forward the
+      whole aggregate once, then resume sending incremental deltas.
     * ``response.output_item.done`` for a ``message`` item — it just
       committed to the conversation store. Without a ``message_id``, drop an
       equal aggregate or claim a matching prefix so it no longer appears in
       reconnect snapshots; with one, the publisher already retired that stream.
-      Then remember the committed text for late deltas.
+      Then remember the committed text and stream id for late deltas.
     * a terminal turn event (see :data:`_TERMINAL_EVENT_TYPES`) — drop
       both the response-scoped and native entries; the turn's text is now
       either persisted (``completed``) or discarded.
@@ -423,21 +435,31 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
                 if not delta:
                     if message.claimed and final:
                         aggregate = message.text
-                        recent = _native_recent_committed.get(conversation_id)
-                        if aggregate in (recent or ()):
+                        commit = next(
+                            (
+                                commit
+                                for commit in _recent_native_commits(conversation_id, message_id)
+                                if commit[1] == aggregate
+                            ),
+                            None,
+                        )
+                        if commit is not None:
                             _drop_native_message(conversation_id, message_id)
-                            _consume_recent_native_text(conversation_id, aggregate)
+                            _consume_recent_native_text(conversation_id, commit)
                     return None
 
                 aggregate = message.text
-                recent = _native_recent_committed.get(conversation_id)
                 matched = next(
-                    (text for text in reversed(recent or ()) if text.startswith(aggregate)),
+                    (
+                        commit
+                        for commit in reversed(_recent_native_commits(conversation_id, message_id))
+                        if commit[1].startswith(aggregate)
+                    ),
                     None,
                 )
                 if matched is not None:
                     message.claimed = True
-                    if matched == aggregate and message.final_seen:
+                    if matched[1] == aggregate and message.final_seen:
                         _drop_native_message(conversation_id, message_id)
                         _consume_recent_native_text(conversation_id, matched)
                     return None
@@ -471,16 +493,18 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
         if isinstance(item, dict) and item.get("type") == "message":
             text = _committed_message_text(item)
             committed_id = event.get("message_id")
+            if not isinstance(committed_id, str) or not committed_id:
+                committed_id = None
             if text is not None:
                 with _lock:
                     # An item naming its stream was retired by id before publishing; text or
                     # order matching could drop a concurrent stream that is still being written.
-                    if not isinstance(committed_id, str) or not committed_id:
+                    if committed_id is None:
                         _reconcile_unnamed_native_commit(conversation_id, text)
                     recent = _native_recent_committed.setdefault(
                         conversation_id, deque(maxlen=_RECENT_NATIVE_MESSAGES)
                     )
-                    recent.append(text)
+                    recent.append((committed_id, text))
         return event
 
     if event_type in _TERMINAL_EVENT_TYPES:

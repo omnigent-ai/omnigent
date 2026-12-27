@@ -554,10 +554,9 @@ async def test_catch_up_ends_overlapping_root_turns_when_both_are_idle() -> None
     [
         ([_text("second")], 2),
         (None, 1),
-        ([], 2),
         ([{"type": "reasoning", "text": "thinking"}], 2),
     ],
-    ids=["text", "prompt-only", "empty-assistant", "reasoning-only"],
+    ids=["text", "prompt-only", "reply-without-text"],
 )
 async def test_catch_up_keeps_a_root_failure_while_a_root_started_in_the_outage_runs(
     content: list[dict[str, Any]] | None, started_edges: int

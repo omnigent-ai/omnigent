@@ -401,24 +401,41 @@ async def test_opencode_grace_cancel_waits_for_every_root(
 
 
 @pytest.mark.asyncio
-async def test_opencode_stop_failing_late_keeps_a_newer_stops_cancellation(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize(
+    ("tui_root_stops", "status_code", "outcome"),
+    [(True, 204, "cancelled"), (False, 503, "completed")],
+    ids=["tui-root-stops", "tui-root-unreachable"],
+)
+async def test_overlapping_opencode_stops_share_one_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tui_root_stops: bool,
+    status_code: int,
+    outcome: str,
 ) -> None:
-    """Only the newest OpenCode Stop decides the outcome when two overlap.
+    """A Stop sent while another is still stopping OpenCode roots waits for that pass.
 
-    The first Stop's TUI-root abort fails after a second Stop stopped every root, so the
-    later idle still settles the dispatch as cancelled.
+    The first Stop stops the launch root, and the TUI root answers only after a second Stop
+    arrives. Both report that one pass, and the later idle is cancelled only if it stopped.
     """
-    tui_attempts = 0
-    release_first_stop = asyncio.Event()
+    import omnigent.harnesses.opencode_native.bridge as opencode_bridge
 
-    class _FirstTuiAbortFailsLate(_InterruptingClient):
+    interrupted: list[str] = []
+    bridge_reads = 0
+    release_tui_root = asyncio.Event()
+    read_bridge_state = opencode_bridge.read_bridge_state
+
+    def _count_bridge_reads(bridge_dir: Path) -> Any:
+        nonlocal bridge_reads
+        bridge_reads += 1
+        return read_bridge_state(bridge_dir)
+
+    class _TuiRootAnswersLate(_InterruptingClient):
         async def interrupt(self, session_id: str) -> bool:
-            nonlocal tui_attempts
+            interrupted.append(session_id)
             if session_id == "ses_tui":
-                tui_attempts += 1
-                if tui_attempts == 1:
-                    await release_first_stop.wait()
+                await release_tui_root.wait()
+                if not tui_root_stops:
                     raise httpx.ReadTimeout("stalled")
             return True
 
@@ -428,28 +445,32 @@ async def test_opencode_stop_failing_late_keeps_a_newer_stops_cancellation(
             monkeypatch,
             tmp_path,
             rig.child_id,
-            client=_FirstTuiAbortFailsLate(),
+            client=_TuiRootAnswersLate(),
             root_session_ids=("ses_oc", "ses_tui"),
         )
+        monkeypatch.setattr(opencode_bridge, "read_bridge_state", _count_bridge_reads)
         async with _runner_client(rig.app) as client:
             await rig.create_child_session(client)
             stop = {"type": "interrupt"}
-            first_stop = asyncio.create_task(
-                client.post(f"/v1/sessions/{rig.child_id}/events", json=stop)
+            stops = [
+                asyncio.create_task(client.post(f"/v1/sessions/{rig.child_id}/events", json=stop))
+            ]
+            await poll_until_async(lambda: "ses_tui" in interrupted, timeout_s=5)
+            stops.append(
+                asyncio.create_task(client.post(f"/v1/sessions/{rig.child_id}/events", json=stop))
             )
-            await poll_until_async(lambda: tui_attempts == 1, timeout_s=5)
-            resp = await client.post(f"/v1/sessions/{rig.child_id}/events", json=stop)
-            assert resp.status_code == 204, resp.text
+            await poll_until_async(lambda: bridge_reads == 2, timeout_s=5)
 
-            release_first_stop.set()
-            resp = await first_stop
-            assert resp.status_code == 503, resp.text
+            release_tui_root.set()
+            responses = await asyncio.gather(*stops)
+            assert [resp.status_code for resp in responses] == [status_code, status_code]
+            assert interrupted == ["ses_oc", "ses_tui"]
             assert rig.drained() == []
 
             resp = await rig.post_status(client, {"status": "idle", "output": "the verdict"})
             assert resp.status_code == 204, resp.text
         assert [(item["status"], item["output"]) for item in rig.drained()] == [
-            ("cancelled", "the verdict")
+            (outcome, "the verdict")
         ]
     finally:
         rig.close()

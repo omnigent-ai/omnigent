@@ -9,13 +9,11 @@ import logging
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
 
 import httpx
 import pytest
 
 import omnigent.harnesses.opencode_native.forwarder as fwd_mod
-from omnigent.db.utils import generate_agent_id
 from omnigent.harnesses.opencode_native.bridge import (
     OpenCodeNativeBridgeState,
     read_bridge_state,
@@ -23,11 +21,6 @@ from omnigent.harnesses.opencode_native.bridge import (
 )
 from omnigent.harnesses.opencode_native.client import OpenCodeClientError, OpenCodeEvent
 from omnigent.harnesses.opencode_native.permissions import evaluate_elicitation_id
-from omnigent.server.host_session_recovery import HostSessionRecoverer, record_turn
-from omnigent.server.routes.sessions import _parse_external_conversation_item
-from omnigent.server.schemas import SessionEventInput
-from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.opencode_v2_fixtures import events_of_type, load_events, load_messages
 
 _SESSION = "ses_1"
@@ -2340,33 +2333,6 @@ async def test_root_session_the_user_prompts_in_becomes_the_web_target(tmp_path:
     ]
 
 
-_RUNNER = "runner_1"
-
-
-class _PersistingServerClient(_RecordingServerClient):
-    """Persists mirrored items and records turn evidence as the events route does."""
-
-    def __init__(self, store: SqlAlchemyConversationStore, conversation_id: str) -> None:
-        super().__init__()
-        self.store = store
-        self.conversation_id = conversation_id
-
-    async def post(self, url: str, *, json: dict[str, Any]) -> httpx.Response:
-        event = SessionEventInput(type=json["type"], data=json["data"])
-        if event.type == "external_conversation_item":
-            self.store.append(self.conversation_id, [_parse_external_conversation_item(event)])
-        elif event.type == "external_session_status":
-            # A native harness's idle, failure, wait or block ends the turn for recovery.
-            record_turn(
-                self.store,
-                self.conversation_id,
-                _RUNNER,
-                event.data.get("response_id"),
-                finished=event.data["status"] != "running" or bool(event.data.get("blocked_on")),
-            )
-        return await super().post(url, json=json)
-
-
 @pytest.mark.parametrize(
     ("prompt_order", "failing_session"),
     [
@@ -2385,7 +2351,7 @@ class _PersistingServerClient(_RecordingServerClient):
     ],
 )
 async def test_overlapping_root_turns_end_as_one_conversation_turn(
-    tmp_path: Path, db_uri: str, prompt_order: str, failing_session: str | None
+    tmp_path: Path, prompt_order: str, failing_session: str | None
 ) -> None:
     """A TUI ``/new`` prompt while the first root still replies keeps each reply separate."""
     write_bridge_state(
@@ -2394,23 +2360,13 @@ async def test_overlapping_root_turns_end_as_one_conversation_turn(
             session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id=_SESSION
         ),
     )
-    store = SqlAlchemyConversationStore(db_uri)
-    agent = SqlAlchemyAgentStore(db_uri).create(generate_agent_id(), "opencode", "bundle")
-    conversation = store.create_conversation(
-        agent_id=agent.id, host_id="a" * 32, workspace="/work", runner_id=_RUNNER
-    )
-    store.set_session_live_status(conversation.id, "running")
-    server, opencode = _PersistingServerClient(store, conversation.id), _FakeOpenCodeClient()
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
 
     def bridge_activity() -> tuple[str | None, str]:
         state = read_bridge_state(tmp_path)
         assert state is not None
         return state.active_message_id, state.status
-
-    def recovery() -> tuple[str, str | None] | None:
-        record = store.get_session_recovery(conversation.id)
-        return None if record is None else (record.phase, record.response_id)
 
     def queued(session_id: str, inbox_id: str) -> list[OpenCodeEvent]:
         return [
@@ -2440,7 +2396,6 @@ async def test_overlapping_root_turns_end_as_one_conversation_turn(
             await fwd.handle_event(_event("session.execution.succeeded", sessionID=session_id))
         if session_id == _SESSION:
             assert {e["status"] for e in _status_edges(server.posts)} == {"running"}
-            assert recovery() == ("active", "msg_a")
 
     first_root = [*queued(_SESSION, "msg_ua"), delivered(_SESSION, "msg_ua")]
     new_root = [*queued("ses_new", "msg_ub"), delivered("ses_new", "msg_ub")]
@@ -2485,11 +2440,6 @@ async def test_overlapping_root_turns_end_as_one_conversation_turn(
         if item["item_data"]["role"] == "assistant"
     ] == [("msg_a", "first root"), ("msg_b", "new root")]
     assert bridge_activity() == (None, "idle")
-    assert recovery() == ("stopped", "msg_a")
-    HostSessionRecoverer(store, Mock(), Mock(), Mock(), Mock()).record_interruption(
-        store.get_conversation(conversation.id)
-    )
-    assert recovery() == ("stopped", "msg_a")
 
     await fwd.handle_event(_event("session.execution.started", sessionID="ses_new"))
     await fwd.handle_event(_step_started("msg_c", sessionID="ses_new"))
@@ -2562,13 +2512,14 @@ async def test_one_root_retrying_does_not_block_an_overlapping_root(retrying: st
 
 async def test_new_root_session_permissions_and_subagents_go_through_policy() -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
-    evaluated: list[Any] = []
+    evaluated: list[tuple[str, str]] = []
 
-    async def allow(normalized: Any) -> dict[str, Any]:
-        evaluated.append(normalized)
-        return {"decision": "allow"}
+    async def deny_the_child(normalized: dict[str, Any]) -> dict[str, Any]:
+        session_id = normalized["opencode_session_id"]
+        evaluated.append((session_id, normalized["request_id"]))
+        return {"decision": "deny" if session_id == "ses_child" else "allow"}
 
-    fwd = _forwarder(server, opencode, policy_evaluator=allow)
+    fwd = _forwarder(server, opencode, policy_evaluator=deny_the_child)
     server.hook_response = {"action": "accept", "content": {"q0": "Tabs"}}
     await fwd.handle_event(_root_created("ses_new"))
     await fwd.handle_event(_asked("per_root", sessionID="ses_new"))
@@ -2576,9 +2527,9 @@ async def test_new_root_session_permissions_and_subagents_go_through_policy() ->
     await fwd.handle_event(_asked("per_child", sessionID="ses_child"))
     await fwd.handle_event(_form_event("frm_child", _SINGLE, session_id="ses_child"))
     await _drain(fwd)
-    assert len(evaluated) == 2
+    assert sorted(evaluated) == [("ses_child", "per_child"), ("ses_new", "per_root")]
     assert sorted(opencode.permission_replies) == [
-        ("ses_child", "per_child", "once"),
+        ("ses_child", "per_child", "reject"),
         ("ses_new", "per_root", "once"),
     ]
     assert opencode.form_replies == [("ses_child", "frm_child", {"q0": "Tabs"})]

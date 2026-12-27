@@ -59,6 +59,7 @@ if TYPE_CHECKING:
 
     from omnigent.harness_plugins import NativeCodingAgent
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
+    from omnigent.harnesses.opencode_native.bridge import OpenCodeNativeBridgeState
 
 
 class SubagentDeliveryAck(Protocol):
@@ -385,8 +386,8 @@ class NativeInterruptRunner:
         # send that reused the same child session.
         self._pending_interrupts: dict[str, str | None] = {}
         self._pending_interrupt_timers: dict[str, asyncio.TimerHandle] = {}
-        # The newest in-flight OpenCode Stop per session; only it may change the pending record.
-        self._opencode_stops: dict[str, object] = {}
+        # The in-flight OpenCode Stop per session, which a Stop sent meanwhile waits for.
+        self._opencode_stops: dict[str, asyncio.Future[Response]] = {}
 
     async def interrupt(self, harness_name: str | None, conv_id: str) -> Response | None:
         """Dispatch an interrupt to the harness's bridge.
@@ -1108,26 +1109,11 @@ class NativeInterruptRunner:
         self._logger.info("antigravity native stop: RPC confirmed IDLE")
         return Response(status_code=204)
 
-    def _finish_opencode_stop(
-        self, conv_id: str, stop: object, *, interrupted: bool, stopped_every_root: bool
-    ) -> None:
-        """Arm or withdraw *stop*'s pending interrupt unless a newer Stop owns the outcome."""
-        if self._opencode_stops.get(conv_id) is not stop:
-            return
-        del self._opencode_stops[conv_id]
-        if stopped_every_root:
-            self._start_interrupt_grace_timer(conv_id)
-        elif interrupted:
-            # A root that could not be stopped keeps the shared turn running; its end settles it.
-            self.clear_pending_interrupt(conv_id)
-
     async def _opencode_interrupt(self, conv_id: str) -> Response | None:
-        from omnigent.harnesses.opencode_native.app_server import client_for_state
         from omnigent.harnesses.opencode_native.bridge import (
             bridge_dir_for_bridge_id,
             read_bridge_state,
         )
-        from omnigent.harnesses.opencode_native.client import OpenCodeClientError
 
         state = read_bridge_state(bridge_dir_for_bridge_id(conv_id))
         if state is None:
@@ -1137,6 +1123,19 @@ class NativeInterruptRunner:
                 "OpenCode-native interrupt: no bridge state for %s; falling through.", conv_id
             )
             return None
+        stop = self._opencode_stops.get(conv_id)
+        if stop is None or stop.done():
+            # Overlapping Stops share one pass over the roots, so one outcome settles the record.
+            stop = asyncio.ensure_future(self._stop_opencode_roots(conv_id, state))
+            self._opencode_stops[conv_id] = stop
+        return await asyncio.shield(stop)
+
+    async def _stop_opencode_roots(
+        self, conv_id: str, state: OpenCodeNativeBridgeState
+    ) -> Response:
+        from omnigent.harnesses.opencode_native.app_server import client_for_state
+        from omnigent.harnesses.opencode_native.client import OpenCodeClientError
+
         server_pid = getattr(state, "server_pid", None)
         client = (
             client_for_state(
@@ -1157,8 +1156,6 @@ class NativeInterruptRunner:
         missing: OpenCodeClientError | None = None
         interrupted = False
         stopped_every_root = False
-        stop = object()
-        self._opencode_stops[conv_id] = stop
         try:
             # Every mirrored root's turn shares the web turn, so Stop tries each of them.
             for root_session_id in dict.fromkeys(
@@ -1183,17 +1180,19 @@ class NativeInterruptRunner:
                     interrupted = True
                     # Record before trying the other roots: the forwarder publishes the idle
                     # edge from session.execution.interrupted, usually within milliseconds.
-                    if self._opencode_stops.get(conv_id) is stop:
-                        self._defer_parent_wake_after_native_interrupt(
-                            conv_id, start_grace_timer=False
-                        )
+                    self._defer_parent_wake_after_native_interrupt(
+                        conv_id, start_grace_timer=False
+                    )
             if failure is None and not interrupted:
                 failure = missing
             stopped_every_root = failure is None
         finally:
-            self._finish_opencode_stop(
-                conv_id, stop, interrupted=interrupted, stopped_every_root=stopped_every_root
-            )
+            self._opencode_stops.pop(conv_id, None)
+            if stopped_every_root:
+                self._start_interrupt_grace_timer(conv_id)
+            elif interrupted:
+                # A root that could not be stopped keeps the shared turn running until it ends.
+                self.clear_pending_interrupt(conv_id)
             with contextlib.suppress(Exception):
                 await client.aclose()
         if stopped_every_root:

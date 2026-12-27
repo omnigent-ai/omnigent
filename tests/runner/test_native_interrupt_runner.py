@@ -636,6 +636,26 @@ async def test_opencode_interrupt_raising_after_one_root_leaves_nothing_pending(
 
 
 @pytest.mark.asyncio
+async def test_opencode_stop_reaching_no_root_keeps_an_earlier_full_stops_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A repeated Stop that reaches no root leaves the cancellation an earlier Stop armed."""
+    _write_opencode_bridge(tmp_path, monkeypatch, root_session_ids=("ses_new",))
+    client = _FakeOpenCodeClient()
+    _patch_opencode_client(monkeypatch, client)
+    runner, captured = _make_runner()
+    captured["current_work_id"] = "work_oc"
+
+    first = await runner.interrupt("opencode-native", "conv_oc")
+    client.error = httpx.ConnectError("refused")
+    second = await runner.interrupt("opencode-native", "conv_oc")
+
+    assert isinstance(first, Response) and first.status_code == 204
+    assert isinstance(second, Response) and second.status_code == 503
+    assert runner.take_pending_interrupt("conv_oc") == (True, "work_oc")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("bridged", "error", "expected_status"),
     [

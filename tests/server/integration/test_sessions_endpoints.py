@@ -6283,7 +6283,9 @@ async def test_malformed_native_failure_context_does_not_reject_status(
 
 
 @pytest.mark.parametrize("recovery_configured", [False, True])
-@pytest.mark.parametrize("wrapper", [None, "claude-code-native-ui", "codex-native-ui"])
+@pytest.mark.parametrize(
+    "wrapper", [None, "claude-code-native-ui", "codex-native-ui", "opencode-native-ui"]
+)
 async def test_post_external_session_status_carries_response_id(
     client: httpx.AsyncClient,
     app: FastAPI,
@@ -6312,7 +6314,11 @@ async def test_post_external_session_status_carries_response_id(
         store.set_labels(session["id"], {"omnigent.wrapper": wrapper})
         store.update_conversation_with_changes(
             session["id"],
-            harness_override="codex-native" if wrapper == "codex-native-ui" else "claude-native",
+            harness_override={
+                "claude-code-native-ui": "claude-native",
+                "codex-native-ui": "codex-native",
+                "opencode-native-ui": "opencode-native",
+            }[wrapper],
         )
     assert app.state.host_session_recoverer is None
     if recovery_configured:
@@ -6354,7 +6360,11 @@ async def test_post_external_session_status_carries_response_id(
         assert resp.status_code == 202, resp.text
         state = store.get_session_recovery(session["id"])
         expected = (
-            ("stopped" if completed or wrapper == "codex-native-ui" else "active")
+            (
+                "stopped"
+                if completed or wrapper in {"codex-native-ui", "opencode-native-ui"}
+                else "active"
+            )
             if recovery_configured
             else None
         )

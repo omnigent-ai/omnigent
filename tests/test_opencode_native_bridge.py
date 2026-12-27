@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -154,8 +156,10 @@ def test_concurrent_target_and_model_updates_both_persist(
         "target": lambda: update_opencode_session_id(bridge_dir, "ses_new"),
     }
     first_read_done = threading.Event()
+    second_update_locking = threading.Event()
     release_first_update = threading.Event()
     real_read_text = Path.read_text
+    real_lock = bridge.native_bridge_common.bridge_dir_preparation_lock
     errors: list[BaseException] = []
 
     def _pause_first_update_after_read(path: Path, *args: Any, **kwargs: Any) -> str:
@@ -169,6 +173,13 @@ def test_concurrent_target_and_model_updates_both_persist(
                 raise TimeoutError("test did not release the first update")
         return text
 
+    @contextlib.contextmanager
+    def _note_second_update_locking(path: Path) -> Iterator[None]:
+        if threading.current_thread().name == second_update:
+            second_update_locking.set()
+        with real_lock(path):
+            yield
+
     def _run_update(name: str) -> None:
         try:
             updates[name]()
@@ -176,6 +187,9 @@ def test_concurrent_target_and_model_updates_both_persist(
             errors.append(exc)
 
     monkeypatch.setattr(Path, "read_text", _pause_first_update_after_read)
+    monkeypatch.setattr(
+        bridge.native_bridge_common, "bridge_dir_preparation_lock", _note_second_update_locking
+    )
     second_update = "target" if first_update == "model" else "model"
     first_thread = threading.Thread(target=_run_update, args=(first_update,), name=first_update)
     second_thread = threading.Thread(target=_run_update, args=(second_update,), name=second_update)
@@ -183,7 +197,7 @@ def test_concurrent_target_and_model_updates_both_persist(
     try:
         assert first_read_done.wait(timeout=5.0)
         second_thread.start()
-        second_thread.join(timeout=0.2)
+        assert second_update_locking.wait(timeout=5.0)
     finally:
         release_first_update.set()
         first_thread.join(timeout=5.0)

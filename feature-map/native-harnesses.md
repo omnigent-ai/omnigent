@@ -466,6 +466,13 @@ visible while the runner idles. Also invoke an installed skill configured with
 `context: fork`, such as `/code-review`, from Chat or the native terminal.
 The skill's agent and any helpers it delegates should appear in the same tree.
 
+**OpenCode TUI sessions:** in an `omnigent opencode` session's Terminal view,
+run `/new`, or use the session picker to return to a session opened earlier in
+this conversation, then prompt there. The prompt and reply appear in Chat, and
+later Chat prompts and compaction go to the root session last prompted in.
+Opening a session without prompting it leaves Chat where it was. Stop
+interrupts every mirrored root session.
+
 **Native Gemini setup:** run `omni setup` → Antigravity → Configure native agy
 API key / gateway. If existing providers conflict, choose the Gemini default
 before entering the harness menu. Then start a new CLI or web session.
@@ -1535,8 +1542,10 @@ Cross-harness journeys:
   roots.
   Live: with an OpenAI-compatible loopback provider, run
   `/new` in the Terminal view and prompt there; the prompt and reply appear in
-  Chat. Send from Chat next and confirm it lands in the new TUI session. A
-  `/new` with no prompt yet leaves Chat and Stop on the earlier session.
+  Chat. Send from Chat next and confirm it lands in the new TUI session. Then
+  use the session picker to switch back to the launch session, prompt there,
+  and confirm the next Chat prompt lands in it. A `/new` with no prompt yet
+  leaves Chat on the earlier session.
 - **`working-status`, opencode-native interrupt (plain `uv run pytest`, no
   vendor model):**
   `tests/runner/test_native_subagent_turn_outcome_delivery.py::test_interrupt_then_quiescence_idle_delivers_cancelled_with_output`
