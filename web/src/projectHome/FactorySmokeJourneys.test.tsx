@@ -4359,7 +4359,6 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
   ];
   const view = mount(<ConnectionsView />, undefined, CONNECTIONS_INFO, {
     retry: 3,
-    retryDelay: 0,
   });
   fireEvent.click(screen.getByRole("button", { name: "Connections" }));
   const jira = await screen.findByRole("region", { name: "Jira" });
@@ -4426,7 +4425,7 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
     "jira",
     "linear",
   ]);
-});
+}, 30_000);
 
 it("hides unknown rule codes and uses the shared repair sentence for Slack", async () => {
   const server = serve({

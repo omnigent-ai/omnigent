@@ -34,7 +34,7 @@ import {
   type ConnectionRuleProvider,
   type ProjectConnections,
 } from "@/lib/factoryApi";
-import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
+import { APP_QUERY_DEFAULTS, isRetryableRequestError } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { humanizeKey } from "@/lib/toolValue";
 
@@ -493,7 +493,7 @@ function RuleReadView({
     queryFn: ({ pageParam, signal }) => listConnectionRules(projectId, provider, pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
-    retry: false,
+    retry: (failures, error) => isRetryableRequestError(error) && failures < 3,
     refetchInterval: false,
     refetchOnReconnect: false,
   });
