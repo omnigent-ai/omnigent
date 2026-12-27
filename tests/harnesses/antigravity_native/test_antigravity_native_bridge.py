@@ -3528,6 +3528,7 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
     (fake_home / ".gemini" / "oauth_creds.json").write_text(
         '{"access_token":"mac-token"}', encoding="utf-8"
     )
+    (fake_home / ".gemini" / "antigravity-unified-session").touch()
     (fake_home / ".gemini" / "installation_id").write_text("root-install-id", encoding="utf-8")
     (fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
         "linux-token", encoding="utf-8"
@@ -3554,6 +3555,7 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
         '{"token":{"access_token":"unified-token"},"unified":true}'
     )
     assert (iso_gemini / unified_session).is_file()
+    assert (iso_gemini / "antigravity-unified-session").read_bytes() == b""
     # OAuth credentials are COPIED (never moved) into the isolated tree.
     macos_token = iso_gemini / "oauth_creds.json"
     linux_token = iso_gemini / "antigravity-cli" / "antigravity-oauth-token"
@@ -5629,6 +5631,20 @@ def test_mode_placeholder_in_a_framed_composer_is_an_empty_draft(placeholder: st
     assert _mod._agy_draft_candidate_lines(_mod._agy_input_region(pane)) == []
 
 
+@pytest.mark.parametrize(
+    "placeholder",
+    [
+        "Accept-edits mode: file edits auto-approved (shift+tab...",
+        "Plan mode: research & plan only (shift...",
+        "Accept-edits mode: file ...",
+    ],
+    ids=["60-columns", "44-columns", "30-columns"],
+)
+def test_mode_placeholder_cut_by_a_narrow_pane_is_an_empty_draft(placeholder: str) -> None:
+    """agy cuts the hint with ``...`` when the pane is too narrow for it."""
+    assert _mod._agy_draft_candidate_lines(f"> {placeholder}") == []
+
+
 @pytest.mark.parametrize("placeholder", _AGY_MODE_PLACEHOLDER_ROWS)
 def test_mode_placeholder_does_not_count_as_a_rendered_paste(placeholder: str) -> None:
     """A paste check never mistakes the composer's hint for the message it typed."""
@@ -5639,7 +5655,9 @@ def test_mode_placeholder_does_not_count_as_a_rendered_paste(placeholder: str) -
     assert not _mod._draft_in_input_region(pane, "", baseline)
 
 
-@pytest.mark.parametrize("placeholder", _AGY_MODE_PLACEHOLDER_ROWS)
+@pytest.mark.parametrize(
+    "placeholder", [*_AGY_MODE_PLACEHOLDER_ROWS, "Accept-edits mode: file edits auto-app..."]
+)
 def test_fresh_agy_composer_with_mode_placeholder_accepts_delivery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -5678,16 +5696,18 @@ def test_fresh_agy_composer_with_mode_placeholder_accepts_delivery(
     [
         # A real draft typed after the hint's prompt glyph is still a draft.
         f"> {_AGY_MODE_PLACEHOLDER_ROWS[2]} typed by hand\n? for shortcuts",
-        # Only the exact hint with its suffix is the placeholder; a lookalike is a draft.
+        # Only the hint, whole or cut with ``...``, is the placeholder; a lookalike is a draft.
         "> Auto mode: edits & safe commands auto-approved\n? for shortcuts",
         "> Auto mode: edits & safe commands auto-approved (shift+tab)\n? for shortcuts",
         "> Auto mode: my own note about the plan (shift+tab to cycle)\n? for shortcuts",
+        "> Plan mode: research the bug...\n? for shortcuts",
+        "> Auto mode...\n? for shortcuts",
     ],
 )
 def test_real_or_lookalike_draft_still_blocks_delivery(
     tmp_path: Path, agy_pane: _FakeAgyPane, _fast_tmux_timeouts: None, leftover: str
 ) -> None:
-    """Only agy's exact mode hint is treated as an empty composer."""
+    """Only agy's own mode hint, whole or cut, is treated as an empty composer."""
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(bridge_dir, socket_path=Path(_AGY_SOCKET), tmux_target="main")
     agy_pane.screen = leftover
