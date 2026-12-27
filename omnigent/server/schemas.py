@@ -4145,7 +4145,7 @@ class SessionListItem(BaseModel):
         which mirrors every ``response.elicitation_request`` event
         passing through ``session_stream`` and decrements when a
         verdict is dispatched. ``0`` when the session has no
-        outstanding elicitations.
+        outstanding elicitations or its runner is offline.
     :param pending_elicitations_revision: Changes on every park and resolve
         of this session's prompts, so a client sees a re-asked prompt even when
         the count reads the same. Clients fall back to the count and
