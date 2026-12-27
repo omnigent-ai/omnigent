@@ -693,9 +693,7 @@ async def test_install_succeeds_when_the_cache_warm_fails(
     assert "Could not warm cache for installed user agent" in caplog.text
 
 
-async def test_install_publishes_to_the_cache_under_the_install_lock(
-    client, monkeypatch
-) -> None:
+async def test_install_publishes_to_the_cache_under_the_install_lock(client, monkeypatch) -> None:
     """Installs serialize their row write and cache publication in one process."""
     from omnigent.server.routes import builtin_agents
 

@@ -337,7 +337,7 @@ def _install_user_agent_locked(
                 bundle_bytes,
                 expand_env=False,
             )
-        except Exception:  # noqa: BLE001 — the durable install already committed
+        except Exception:  # the durable install already committed
             _logger.warning(
                 "Could not warm cache for installed user agent %s",
                 agent.id,
