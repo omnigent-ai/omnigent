@@ -3416,7 +3416,7 @@ async def _resolve_native_delivery(
             "native_delivery": {**delivery, "state": "sending", "action": result.action},
         },
     }
-    if pending_event is None and on_accepted is None:
+    if pending_event is None and on_accepted is None and pending_condition is None:
         session_stream.publish(session_id, waiting)
     else:
         from omnigent.server.child_questions import question_publication_condition
@@ -3604,17 +3604,23 @@ async def _resolve_elicitation(
                 # A claim release does not authorize the next opening that reuses this id.
                 kwargs["expected_hook_future"] = human_future
                 kwargs["expected_hook_event"] = waiting_event
+                kwargs["pending_condition"] = lambda current: (
+                    waiting_event is not None and current is waiting_event
+                )
             if question_claim is None and (
                 contended or elicitation_id in _pending_policy_ask_writes
             ):
-                if (
-                    await to_thread_joined(
-                        pending_elicitations.identity_for, session_id, elicitation_id
-                    )
-                    is None
-                ):
+                current_event = await to_thread_joined(
+                    pending_elicitations.identity_for, session_id, elicitation_id
+                )
+                if current_event is None:
                     # Deferred writes belong to the verdict that cleared this prompt.
                     return "stale"
+                if contended and current_event is not waiting_event:
+                    raise OmnigentError(
+                        "This prompt changed. Refresh it before answering.",
+                        code=ErrorCode.CONFLICT,
+                    )
             return await _resolve_elicitation_impl(
                 session_id,
                 data,

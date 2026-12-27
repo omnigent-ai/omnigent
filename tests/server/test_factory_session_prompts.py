@@ -1640,6 +1640,149 @@ async def test_non_router_cannot_probe_a_remote_target(client_for, db_uri, reque
             await wait
 
 
+@pytest.mark.parametrize("phase", ["release-wait", "post-commit"])
+@pytest.mark.parametrize("change", ["replaced", "resolved"])
+async def test_contended_human_native_publish_keeps_the_current_opening(
+    client_for,  # noqa: F811
+    db_uri,
+    phase,
+    change,
+    record_property,
+):
+    """A waiting human verdict cannot replace or restore a newer native child card."""
+    from omnigent.server.routes._sessions.helpers import (
+        _publish_elicitation_request_to_ancestors,
+        _publish_elicitation_resolved_to_ancestors,
+    )
+
+    board = await _board(client_for, db_uri)
+    client = client_for("")
+    store = board.app.state.factory.conversation_store
+    child = _agent_in(db_uri, None, parent_session_id=board.target, sub_agent_name="worker")
+    sid, eid = child[ORCHESTRATION_SOURCE_HEADER], "elicit_" + uuid.uuid4().hex
+    committed, receipt_done, stop = (threading.Event() for _ in range(3))
+    expected = {}
+    copies = 0
+    armed = False
+
+    class CountedText(str):
+        def __deepcopy__(self, memo):
+            nonlocal copies
+            if armed:
+                copies += 1
+            return self
+
+    class Delivery(dict):
+        def __iter__(self):
+            return super().__iter__()
+
+        def keys(self):
+            if phase == "post-commit" and eid in _harness_pre_resolved_elicitations:
+                # Data expansion follows the tombstone commit; a real publisher can win here.
+                committed.set()
+                assert receipt_done.wait(10), "The independent receipt publisher must finish"
+            return super().keys()
+
+    event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": eid,
+        "params": {
+            **PERMISSION,
+            "message": CountedText("Original human request"),
+            "native_delivery": Delivery(state="pending", attempt="original"),
+        },
+    }
+    session_stream.publish(sid, event)
+    _publish_elicitation_request_to_ancestors(store, sid, event, ancestor_ids=(board.target,))
+
+    def publish_change():
+        if change == "replaced":
+            later = {
+                **event,
+                "params": {
+                    **event["params"],
+                    "message": "Newer human request",
+                    "native_delivery": {"state": "pending", "attempt": "replacement"},
+                },
+            }
+            session_stream.publish(sid, later)
+            _publish_elicitation_request_to_ancestors(
+                store, sid, later, ancestor_ids=(board.target,)
+            )
+        else:
+            session_stream.publish(
+                sid, {"type": "response.elicitation_resolved", "elicitation_id": eid}
+            )
+            _publish_elicitation_resolved_to_ancestors(
+                store, sid, eid, ancestor_ids=(board.target,)
+            )
+        expected.update(
+            {target: pending_elicitations.snapshot_for(target) for target in (sid, board.target)}
+        )
+
+    def receipt_publisher():
+        try:
+            assert committed.wait(10), "The human must reach its real native commit"
+            if not stop.is_set():
+                publish_change()
+        finally:
+            receipt_done.set()
+
+    holder = pending_elicitations.claim_answer(sid, eid)
+    assert holder.__enter__()
+    executor = ThreadPoolExecutor(max_workers=1)
+    receipt = (
+        executor.submit(copy_context().run, receipt_publisher) if phase == "post-commit" else None
+    )
+    task = None
+    try:
+        armed = True
+        task = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{sid}/elicitations/{eid}/resolve",
+                headers=HEADERS,
+                json={"action": "accept"},
+            )
+        )
+        await _wait_for_human_claim(task)
+        if phase == "release-wait":
+            await asyncio.to_thread(publish_change)
+        holder.__exit__(None, None, None)
+        holder = None
+        response = await task
+        armed = False
+        if receipt is not None:
+            await asyncio.wrap_future(receipt)
+        record_property("human_copies", copies)
+        assert copies == 0
+        if phase == "release-wait" and change == "replaced":
+            assert response.status_code == 409, response.text
+            assert response.json()["error"]["code"] == "conflict"
+            assert "changed" in response.json()["error"]["message"]
+        else:
+            assert response.status_code == 202 and response.json() == {"queued": False}, (
+                response.text
+            )
+        for target in (sid, board.target):
+            assert pending_elicitations.snapshot_for(target) == expected[target]
+        tombstone = _harness_pre_resolved_elicitations.get(eid)
+        if phase == "post-commit":
+            assert committed.is_set() and tombstone is not None
+            assert tombstone.result.action == "accept"
+        else:
+            assert tombstone is None
+        assert not pending_elicitations._answer_claims
+    finally:
+        armed = False
+        stop.set()
+        committed.set()
+        if holder is not None:
+            holder.__exit__(None, None, None)
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+        executor.shutdown(wait=True)
+
+
 @pytest.mark.parametrize("delivery", ["runner", "hook"])
 @pytest.mark.parametrize("change", ["replaced", "resolved"])
 async def test_native_sending_cannot_restore_an_old_opening(
