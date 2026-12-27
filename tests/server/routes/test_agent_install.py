@@ -8,6 +8,7 @@ deployed server.
 
 from __future__ import annotations
 
+import errno
 import gzip
 import io
 import json
@@ -677,24 +678,40 @@ async def test_install_answers_without_reading_its_bundle_back(
     assert [row["description"] for row in (await _mine(client, ALICE))["data"]] == ["fresh"]
 
 
+def _fail_cache_publication(monkeypatch: pytest.MonkeyPatch, cache_dir: Path) -> list[Path]:
+    """Fail the cache's publish step, its rename out of staging, as a full disk would.
+
+    :returns: The targets of the publications that failed.
+    """
+    staging_root = cache_dir.resolve() / ".staging"
+    real_rename = Path.rename
+    failed: list[Path] = []
+
+    def rename(source: Path, target: Path) -> Path:
+        if Path(source).resolve().parent == staging_root:
+            failed.append(Path(target))
+            raise OSError(errno.ENOSPC, "disk full")
+        return real_rename(source, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    return failed
+
+
 async def test_install_succeeds_when_the_cache_warm_fails(
-    client, agent_store, monkeypatch, caplog
+    client, agent_store, monkeypatch, caplog, tmp_path
 ) -> None:
     """The durable install has committed by then, so a cache failure is only logged."""
-
-    def broken_replace(self: AgentCache, *a: Any, **k: Any) -> None:
-        raise OSError("disk full")
-
-    monkeypatch.setattr(AgentCache, "replace", broken_replace)
+    failed = _fail_cache_publication(monkeypatch, tmp_path / "cache")
     resp = await _install(client, ALICE, "orion", "v1")
     assert resp.status_code == 200, resp.text
+    assert failed
     assert agent_store.get(resp.json()["id"]) is not None
     assert resp.json()["description"] == "v1"
     assert "Could not warm cache for installed user agent" in caplog.text
 
 
 async def test_install_answers_from_its_upload_when_warm_and_read_back_both_fail(
-    client, artifact_store, monkeypatch
+    client, artifact_store, monkeypatch, tmp_path
 ) -> None:
     """With no cache warm and a lagging store, the response comes from the uploaded spec."""
     written: set[str] = set()
@@ -709,15 +726,13 @@ async def test_install_answers_from_its_upload_when_warm_and_read_back_both_fail
             raise KeyError(location)
         return real_get(location)
 
-    def broken_replace(self: AgentCache, *a: Any, **k: Any) -> None:
-        raise OSError("disk full")
-
     monkeypatch.setattr(artifact_store, "put", put)
     monkeypatch.setattr(artifact_store, "get", lagging_get)
-    monkeypatch.setattr(AgentCache, "replace", broken_replace)
+    failed = _fail_cache_publication(monkeypatch, tmp_path / "cache")
 
     resp = await _install(client, ALICE, "orion", "fresh")
     assert resp.status_code == 200, resp.text
+    assert failed
     assert resp.json()["description"] == "fresh"
     assert resp.json()["harness"] is not None
 

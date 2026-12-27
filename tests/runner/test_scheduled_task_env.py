@@ -56,55 +56,6 @@ async def _initialize(registry: SessionResourceRegistry, labels: dict[str, str])
             assert response.is_success, response.text
 
 
-@pytest.mark.parametrize(
-    "label", [SCHEDULED_TASK_ORIGIN_LABEL_KEY, SCHEDULED_TASK_LAUNCH_LABEL_KEY]
-)
-async def test_an_automation_session_launches_with_its_task_id(label: str) -> None:
-    registry = SessionResourceRegistry()
-
-    await asyncio.wait_for(_initialize(registry, {label: "st_1"}), timeout=60)
-
-    assert registry.client_surface_env("conv")[SCHEDULED_TASK_ID_ENV_VAR] == "st_1"
-    assert SCHEDULED_TASK_ID_ENV_VAR not in registry.client_surface_env("other")
-
-
-async def test_the_automation_a_session_runs_for_wins_over_the_one_that_launched_it() -> None:
-    registry = SessionResourceRegistry()
-    labels = {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "st_own", SCHEDULED_TASK_LAUNCH_LABEL_KEY: "st_up"}
-
-    await asyncio.wait_for(_initialize(registry, labels), timeout=60)
-
-    assert registry.client_surface_env("conv")[SCHEDULED_TASK_ID_ENV_VAR] == "st_own"
-
-
-async def test_a_session_without_the_labels_launches_without_a_task_id() -> None:
-    registry = SessionResourceRegistry()
-
-    await asyncio.wait_for(_initialize(registry, {}), timeout=60)
-
-    assert SCHEDULED_TASK_ID_ENV_VAR not in registry.client_surface_env("conv")
-
-
-async def test_a_reinit_without_the_labels_drops_the_task_id() -> None:
-    registry = SessionResourceRegistry()
-    await asyncio.wait_for(
-        _initialize(registry, {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "st_1"}), timeout=60
-    )
-
-    await asyncio.wait_for(_initialize(registry, {}), timeout=60)
-
-    assert SCHEDULED_TASK_ID_ENV_VAR not in registry.client_surface_env("conv")
-
-
-async def test_session_cleanup_drops_the_task_id() -> None:
-    registry = SessionResourceRegistry()
-    registry.set_scheduled_task_id("conv", "st_1")
-
-    await registry.cleanup_session("conv")
-
-    assert SCHEDULED_TASK_ID_ENV_VAR not in registry.client_surface_env("conv")
-
-
 @pytest.fixture
 def _runner_started_with_an_inherited_task_id(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -136,9 +87,9 @@ def _runner_started_with_an_inherited_task_id(
     entry_mod.create_app(auth_resolved=True)
 
 
-def _launch_env(registry: SessionResourceRegistry) -> dict[str, str]:
+def _launch_env(registry: SessionResourceRegistry, session_id: str = "conv") -> dict[str, str]:
     """The environment a harness launched for the session gets."""
-    return _build_harness_spawn_env(registry.client_surface_env("conv"))
+    return _build_harness_spawn_env(registry.client_surface_env(session_id))
 
 
 @pytest.mark.usefixtures("_runner_started_with_an_inherited_task_id")
@@ -163,11 +114,29 @@ async def test_an_unlabeled_reinit_does_not_fall_back_to_an_inherited_task_id() 
 
 
 @pytest.mark.usefixtures("_runner_started_with_an_inherited_task_id")
-async def test_a_labeled_session_launches_with_its_own_task_id_over_an_inherited_one() -> None:
+@pytest.mark.parametrize(
+    ("labels", "task_id"),
+    [
+        ({SCHEDULED_TASK_ORIGIN_LABEL_KEY: "st_1"}, "st_1"),
+        ({SCHEDULED_TASK_LAUNCH_LABEL_KEY: "st_1"}, "st_1"),
+        (
+            {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "st_own", SCHEDULED_TASK_LAUNCH_LABEL_KEY: "st_up"},
+            "st_own",
+        ),
+    ],
+    ids=["runs-for", "launched-by", "runs-for-wins"],
+)
+async def test_a_labeled_session_launches_with_its_own_task_id_over_an_inherited_one(
+    labels: dict[str, str], task_id: str
+) -> None:
+    """The automation a session runs for wins over the one that launched it, until cleanup."""
     registry = SessionResourceRegistry()
 
-    await asyncio.wait_for(
-        _initialize(registry, {SCHEDULED_TASK_ORIGIN_LABEL_KEY: "st_1"}), timeout=60
-    )
+    await asyncio.wait_for(_initialize(registry, labels), timeout=60)
 
-    assert _launch_env(registry)[SCHEDULED_TASK_ID_ENV_VAR] == "st_1"
+    assert _launch_env(registry)[SCHEDULED_TASK_ID_ENV_VAR] == task_id
+    assert SCHEDULED_TASK_ID_ENV_VAR not in _launch_env(registry, "other")
+
+    await registry.cleanup_session("conv")
+
+    assert SCHEDULED_TASK_ID_ENV_VAR not in _launch_env(registry)
