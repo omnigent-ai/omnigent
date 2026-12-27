@@ -44,11 +44,14 @@ from omnigent.session_import import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, record_expired_automatic
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     PROJECT_IDENTITY_LABEL_KEY,
     RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_FAILURE_LABEL_PREFIX,
@@ -57,6 +60,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_SETTLED_BY_LABEL,
     ConversationUpdateResult,
     LabelChange,
+    project_cleanup_launch_withdrawn,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -14540,3 +14544,154 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+@pytest.mark.parametrize("split_database", [False, True])
+def test_sqlite_cleanup_archive_holds_metadata_lock_until_archive_commits(
+    tmp_path, split_database
+):
+    from sqlalchemy import create_engine, update
+
+    from omnigent.db.db_models import SqlConversationMetadata, current_workspace_id
+
+    store = SqlAlchemyConversationStore(
+        f"sqlite:///{tmp_path / 'metadata.db'}",
+        f"sqlite:///{tmp_path / 'conversations.db'}" if split_database else None,
+    )
+    SqlAlchemyProjectStore(store.storage_location).create("a" * 32, "Board", None)
+    session = store.create_conversation(project_id="a" * 32)
+    probe_engine = create_engine(store._engine.url, connect_args={"timeout": 0})
+    move_attempt: list[OperationalError | None] = []
+
+    def attempt_move_before_archive_commit(_connection):
+        try:
+            with probe_engine.begin() as probe:
+                probe.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id == session.id,
+                    )
+                    .values(project_id=None)
+                )
+        except OperationalError as error:
+            move_attempt.append(error)
+        else:
+            move_attempt.append(None)
+
+    event.listen(store._conv_engine, "commit", attempt_move_before_archive_commit)
+    try:
+        assert store.archive_conversation_if_project(session.id, expected_project_id="a" * 32)
+    finally:
+        event.remove(store._conv_engine, "commit", attempt_move_before_archive_commit)
+        probe_engine.dispose()
+
+    # A move can't land between the project check and the archive's commit.
+    assert len(move_attempt) == 1 and isinstance(move_attempt[0], OperationalError), move_attempt
+    assert "locked" in str(move_attempt[0]).lower()
+    archived = store.get_conversation(session.id)
+    assert archived.archived and archived.project_id == "a" * 32
+    assert store.set_conversation_project(session.id, None)
+
+
+def test_unarchive_clears_cleanup_withdrawal_with_mains_label_delete(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Every unarchive runs main's label delete, which also drops cleanup's withdrawal."""
+    SqlAlchemyProjectStore(conversation_store.storage_location).create("a" * 32, "Board", None)
+    session = conversation_store.create_conversation(project_id="a" * 32)
+    assert conversation_store.archive_conversation_if_project(
+        session.id, expected_project_id="a" * 32
+    )
+    archived = conversation_store.get_conversation(session.id)
+    withdrawal = project_cleanup_launch_withdrawn(session.id)
+    assert archived.labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == withdrawal
+    deleted_keys: list[list[str]] = []
+
+    def capture(_connection, _cursor, statement, parameters, *_args):
+        if statement.startswith("DELETE FROM conversation_labels"):
+            values = parameters.values() if isinstance(parameters, dict) else parameters
+            deleted_keys.append([value for value in values if str(value).startswith("omnigent.")])
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        conversation_store.update_conversation(session.id, archived=False)
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    # Main's keys exactly: a cleanup key here would change every Factory-off unarchive.
+    assert deleted_keys == [
+        [ARCHIVED_AT_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, ROLE_LAUNCH_WITHDRAWN_LABEL_KEY]
+    ]
+    restored = conversation_store.get_conversation(session.id)
+    assert not restored.archived and ROLE_LAUNCH_WITHDRAWN_LABEL_KEY not in restored.labels
+
+
+def test_cleanup_and_role_withdrawals_keep_each_others_value(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Each withdrawal is written only with its own archive, so neither replaces the other."""
+    store = conversation_store
+    SqlAlchemyProjectStore(store.storage_location).create("a" * 32, "Board", None)
+    withdrawn, control, cleaned = (store.create_conversation(project_id="a" * 32) for _ in "abc")
+    for session in (withdrawn, control):
+        assert store.archive_conversation_if_runner(
+            session.id, expected_runner=session, withdraw_startup=True
+        )
+    # Cleanup finds the role's archive already in place and writes nothing over its "1".
+    assert (
+        store.archive_conversation_if_project(
+            withdrawn.id, expected_project_id="a" * 32, return_transition=True
+        )
+        is False
+    )
+    assert store.get_conversation(withdrawn.id).labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == "1"
+    # A role withdrawal never lands on cleanup's archive.
+    assert store.archive_conversation_if_project(cleaned.id, expected_project_id="a" * 32)
+    assert (
+        store.archive_conversation_if_runner(
+            cleaned.id, expected_runner=cleaned, withdraw_startup=True
+        )
+        is None
+    )
+    assert store.get_conversation(cleaned.id).labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == (
+        project_cleanup_launch_withdrawn(cleaned.id)
+    )
+    for session in (withdrawn, control, cleaned):
+        store.update_conversation(session.id, archived=False)
+    # Unarchived, cleanup's pass leaves what the role's archive alone leaves, as on main.
+    assert store.get_conversation(withdrawn.id).labels == store.get_conversation(control.id).labels
+    assert ROLE_LAUNCH_WITHDRAWN_LABEL_KEY not in store.get_conversation(cleaned.id).labels
+
+
+@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
+@pytest.mark.parametrize("shape", ["standalone", "family"])
+def test_fenced_filing_retires_certificates_only_where_placement_changes(
+    request, store_name, shape
+):
+    from omnigent.stores.conversation_store import PROJECT_CLEANUP_COMPLETED_LABEL_KEY
+
+    store = request.getfixturevalue(store_name)
+    projects = SqlAlchemyProjectStore(store.storage_location)
+    certified, elsewhere = projects.create("a" * 32, "Board", None).id, "b" * 32
+    projects.create(elsewhere, "Other board", None)
+    members = [store.create_conversation(project_id=certified)]
+    if shape == "family":
+        members.append(store.create_conversation(project_id=certified))
+        store.add_new_sibling(members[0].id, members[1].id, user_id="owner")
+    for member in members:
+        store.update_conversation(member.id, archived=True)
+        store.set_labels(member.id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: "certified"})
+
+    def certificates() -> list[bool]:
+        return [
+            PROJECT_CLEANUP_COMPLETED_LABEL_KEY in store.get_conversation(member.id).labels
+            for member in members
+        ]
+
+    # Refiling in place and an unfenced move keep main's labels.
+    assert store.set_conversation_project(members[0].id, certified, fence_project=True)
+    assert store.set_conversation_project(members[0].id, elsewhere)
+    assert all(certificates())
+    assert store.set_conversation_project(members[0].id, certified)
+    assert store.set_conversation_project(members[0].id, elsewhere, fence_project=True)
+    assert not any(certificates())
