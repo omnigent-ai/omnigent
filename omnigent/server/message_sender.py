@@ -62,23 +62,40 @@ def claude_native_content_with_sender(
     return runner_message_content(content, sender, "claude-native")
 
 
-def runner_message_content(
-    content: list[dict[str, Any]], sender: str | None, harness: str | None
+def _with_notice(
+    content: list[dict[str, Any]], notice: str | None, harness: str | None
 ) -> list[dict[str, Any]]:
-    """Name the sender beside the message for the harness that runs it.
+    """Add *notice* beside the message as a framework block, which clients can never author.
 
-    The sender travels as a framework notice block, which clients can never author.
     Only harnesses that read notices get it; every other harness, an unresolved one
     and harness commands get the message exactly as typed.
     """
     harness = _notice_harness(harness)
-    if (
-        harness not in _NOTICE_HARNESSES
-        or not names_sender(content, sender)
-        or _is_harness_command(content, harness)
-    ):
+    if notice is None or harness not in _NOTICE_HARNESSES or _is_harness_command(content, harness):
         return content
-    return [*content, framework_text_notice_block(sender_notice(sender))]
+    return [*content, framework_text_notice_block(notice)]
+
+
+def runner_message_content(
+    content: list[dict[str, Any]], sender: str | None, harness: str | None
+) -> list[dict[str, Any]]:
+    """Name the sender beside the message for the harness that runs it."""
+    named = sender_notice(sender) if names_sender(content, sender) else None
+    return _with_notice(content, named, harness)
+
+
+def runner_delivery_content(
+    content: list[dict[str, Any]], delivery: object, harness: str | None
+) -> list[dict[str, Any]]:
+    """Add a validated connection delivery's notice beside its message.
+
+    *delivery* is the server-saved :class:`ConnectionDelivery`. Without one, the
+    message goes as sent and carries no authority.
+    """
+    from omnigent.factory.connection_deliveries import ConnectionDelivery
+
+    found = ConnectionDelivery.from_saved(delivery)
+    return _with_notice(content, found.notice() if found else None, harness)
 
 
 async def session_sender_context(app: Any, conversation: Any) -> bool:

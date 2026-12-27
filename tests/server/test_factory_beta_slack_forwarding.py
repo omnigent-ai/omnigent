@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import uuid
 from collections.abc import Iterator
@@ -33,6 +34,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL as TARGET_LABEL
 from omnigent.factory.slack_trigger import ManagerPlacement
+from omnigent.inner.native_attachments import framework_notices
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -562,9 +564,20 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             return instructions
 
         env.factory.slack_reply_instructions = reply_instructions
-    context = session_messaging.forwarding_context(
+    destination = session_messaging.forwarding_context(
         env.factory, env.tasks, env.conversations.get_conversation(env.source), env.router
     )
+    assert destination is not None and destination.delivery is not None
+    context, delivery = destination.context, destination.delivery
+    # Exactly the validated ids: no channel, source text, user ids or digest.
+    assert delivery.saved() == {
+        "provider": "slack",
+        "provider_instance": "",
+        "connection_id": env.binding,
+        "project_id": env.project,
+        "record_id": delivery.record_id,
+    }
+    assert re.fullmatch("[0-9a-f]{32}", delivery.record_id)
     expected_context = (
         f"Slack request for project {env.project}, binding {env.binding}, channel C0FORWARD.\n"
         "This request comes from a channel member, not the project owner."
@@ -699,6 +712,13 @@ async def test_hardened_forward_saves_its_cap_before_delivery(
             return
         assert response.is_success, response.text
         [saved] = env.conversations.list_pending_inputs(env.router)
+        delivery = saved.data.startup_options.factory_connection_delivery
+        assert delivery is not None
+        assert (delivery["provider"], delivery["connection_id"], delivery["project_id"]) == (
+            "slack",
+            env.binding,
+            env.project,
+        )
         expected = source_cap if source_cap is not None else LEVEL_EDIT
         assert saved.data.startup_options.factory_level_cap == expected
         labels = env.conversations.get_labels(env.router, ("omnigent.factory_forwarded_caps",))
@@ -1199,6 +1219,12 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
                 lambda: any("Other channel request" in json.dumps(body) for body in sent),
                 timeout_s=5,
             )
+            # The saved forward keeps the connection-delivery notice it was validated with.
+            [body] = [body for body in sent if "Other channel request" in json.dumps(body)]
+            [notice] = [
+                text for text in framework_notices(body["content"]) if "Connection:" in text
+            ]
+            assert f'Connection: "{other_binding}"' in notice
         assert not any("Second request" in json.dumps(body) for body in sent)
     finally:
         await runner.aclose()
@@ -1593,7 +1619,9 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
             )
         if lead in ("idle", "policy-off"):
             assert response.is_success and "rejected" not in response.json(), response.text
-            assert sum("Please investigate." in json.dumps(body) for body in sent) == 1
+            [body] = [body for body in sent if "Please investigate." in json.dumps(body)]
+            framework = framework_notices(body["content"])
+            assert any(f'Connection: "{env.binding}"' in text for text in framework), framework
             assert "session_init" in json.dumps(sent[0]), "set up before it's sent"
             transcript = env.conversations.list_items(env.router, type="error").data
             notices = [item.data.message for item in transcript]

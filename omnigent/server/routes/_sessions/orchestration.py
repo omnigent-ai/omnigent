@@ -9960,6 +9960,7 @@ async def _forward_native_terminal_message(
     sender: str | None = None,
     user_authored: bool = False,
     native_stream_recovery_supported: bool = False,
+    connection_delivery: dict[str, str] | None = None,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -9990,6 +9991,7 @@ async def _forward_native_terminal_message(
     :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
     :param user_authored: Trusted dispatch provenance, independent of the stored sender.
     :param native_stream_recovery_supported: Native streams with context receipts can recover.
+    :param connection_delivery: The server-saved delivery a validated forward's notice names.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -10011,6 +10013,10 @@ async def _forward_native_terminal_message(
 
         # Claude Code types the content as sent; the sender rides beside it for one turn.
         event["content"] = claude_native_content_with_sender(event["content"], sender)
+    if connection_delivery is not None and isinstance(event.get("content"), list):
+        from omnigent.server.message_sender import runner_delivery_content
+
+        event["content"] = runner_delivery_content(event["content"], connection_delivery, harness)
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -10746,6 +10752,7 @@ async def _forward_event_to_runner(
     factory_live: bool | None = None,
     actor_factory_live: bool | None = None,
     runs_genie: bool = False,
+    connection_delivery: dict[str, str] | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11263,13 +11270,19 @@ async def _forward_event_to_runner(
             if factory_live and factory is not None and conv.labels.get(PROJECT_IDENTITY_LABEL_KEY)
             else None
         )
-        if sender_context or role_backlog is not None:
+        if sender_context or role_backlog is not None or connection_delivery is not None:
             context_harness = _effective_harness or await asyncio.to_thread(_resolve_harness, conv)
             if sender_context:
                 from omnigent.server.message_sender import runner_message_content
 
                 runner_body["content"] = runner_message_content(
                     runner_body["content"], created_by, context_harness
+                )
+            if connection_delivery is not None:
+                from omnigent.server.message_sender import runner_delivery_content
+
+                runner_body["content"] = runner_delivery_content(
+                    runner_body["content"], connection_delivery, context_harness
                 )
             if role_backlog is not None:
                 runner_body["content"] = await role_backlog.content(
@@ -11749,6 +11762,7 @@ async def _dispatch_session_event_to_runner_impl(
     factory_live: bool | None = None,
     factory_project: Project | None = None,
     runs_genie: bool = False,
+    connection_delivery: dict[str, str] | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -12193,6 +12207,7 @@ async def _dispatch_session_event_to_runner_impl(
                 waiting_inputs=startup_input.waiting_inputs if startup_input else (),
                 name_sender=sender_context and native_harness == "claude-native",
                 sender=created_by,
+                connection_delivery=connection_delivery,
                 user_authored=user_authored,
                 native_shell_authorized=native_shell_authorized,
                 native_stream_recovery_supported=bool(
@@ -12305,6 +12320,7 @@ async def _dispatch_session_event_to_runner_impl(
         factory=factory,
         factory_live=factory_live,
         actor_factory_live=actor_factory_live,
+        connection_delivery=connection_delivery,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 

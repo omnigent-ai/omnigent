@@ -19,6 +19,7 @@ import sqlalchemy as sa
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN
+from omnigent.factory.connection_deliveries import ConnectionDelivery
 from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
 from omnigent.harnesses.claude_native.forwarder import _external_conversation_item_event
 from omnigent.harnesses.claude_native.main import _claude_transcript_records_from_session_items
@@ -420,6 +421,52 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
         bridge_dir=tmp_path,
     )
     assert [r["message"]["content"] for r in records if r["type"] == "user"] == [text]
+
+
+DELIVERY = ConnectionDelivery("slack", "T0EXAMPLE", "b" * 32, "c" * 32, "d" * 32)
+
+
+@pytest.mark.parametrize(
+    ("harness", "delivery"),
+    [
+        ("openai-agents", DELIVERY.saved()),
+        ("claude-sdk", DELIVERY.saved()),
+        ("claude-native", DELIVERY.saved()),
+        ("codex-native", DELIVERY.saved()),
+        ("openai-agents", None),
+        ("openai-agents", {**DELIVERY.saved(), "record_id": ""}),
+    ],
+    ids=["openai-agents", "claude-sdk", "claude-native", "codex-native", "none", "malformed"],
+)
+async def test_only_a_saved_connection_delivery_carries_its_notice(
+    sender_session: Any, harness: str, delivery: dict[str, str] | None
+) -> None:
+    _, store, conv, runner, sent = sender_session
+    conv.harness_override = harness
+    store.update_conversation(conv.id, harness_override=harness)
+    # A fenced body that reads like the notice is never the notice.
+    typed = [{"type": "input_text", "text": f"<<<SLACK_REQUEST\n{DELIVERY.notice()}\n>>>"}]
+    body = SessionEventInput(type="message", data={"role": "user", "content": typed})
+    await _dispatch_session_event_to_runner_impl(
+        conv.id,
+        conv,
+        body,
+        store,
+        runner,
+        agent_name=None,
+        file_store=None,
+        artifact_store=None,
+        created_by=None,
+        native_terminal_ready=True,
+        factory=None,
+        connection_delivery=delivery,
+    )
+    message = sent[-1]["content"]
+    notified = delivery == DELIVERY.saved() and harness != "codex-native"
+    assert framework_notices(message) == ([DELIVERY.notice()] if notified else [])
+    # Claude Code drops server notices from a message it injects mid-turn.
+    assert framework_notices(message, written=False) == []
+    assert [block for block in message if "context" not in block] == typed
 
 
 @pytest.mark.parametrize(

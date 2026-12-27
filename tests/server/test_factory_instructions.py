@@ -26,6 +26,7 @@ from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.entities import Conversation
 from omnigent.factory.background import set_background_scope
 from omnigent.factory.beta.memory import memory_index
+from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
 from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
@@ -300,6 +301,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
                 identity_block("Lead", ""),
                 index,
                 LEAD_SKILL,
+                CONNECTION_DELIVERY_AUTHORITY,
                 DEFAULT_HELPERS,
             )
         )
