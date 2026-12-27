@@ -93,9 +93,6 @@ def _isolate_ambient_anthropic_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "ANTHROPIC_CUSTOM_HEADERS",
     ):
         monkeypatch.delenv(name, raising=False)
-    # Patch the shared chain rather than the harness override, so a test that
-    # installs its own managed settings through ambient still reaches the harness.
-    monkeypatch.setattr("omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
 
 
 def _test_bridge_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -14663,7 +14660,6 @@ def test_ambient_passthrough_catalog_serves_canonical_families(
     gate folds an uncataloged canonical id onto a listed family the same way
     it does for Claude's own login; a family the catalog lacks still refuses.
     """
-    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://litellm.litellm.svc.cluster.local")
     rows = [
         {"id": "opus[1m]", "model": "claude-opus-5-5[1m]"},
@@ -14839,9 +14835,6 @@ def test_catalog_fingerprint_tracks_the_ambient_credential(
     """A changed ambient credential re-probes the same gateway; its value never enters the key."""
     _point_claude_at(monkeypatch, tmp_path / "claude")
     (tmp_path / "claude").write_text("binary")
-    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
-    for name in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS"):
-        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://litellm.litellm.svc.cluster.local")
     without_credential = claude_native.claude_catalog_fingerprint(None)
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-ant-first")
@@ -14920,9 +14913,6 @@ async def test_claude_model_catalog_filters_canonical_ids_for_ambient_gateway(
         )
 
     monkeypatch.setattr(claude_native, "probe_claude_model_options", _fake_probe)
-    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
-    for name in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS"):
-        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(
         "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
     )

@@ -325,9 +325,6 @@ def _isolate_ambient_anthropic_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """A developer shell's own gateway env must not reach the no-config probes."""
     for name in _AMBIENT_ANTHROPIC_ENV:
         monkeypatch.delenv(name, raising=False)
-    # Patch the shared chain rather than the harness override, so a test that
-    # installs its own managed settings through ambient still reaches the harness.
-    monkeypatch.setattr("omnigent.onboarding.ambient.CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
 
 
 def _stub_picker(

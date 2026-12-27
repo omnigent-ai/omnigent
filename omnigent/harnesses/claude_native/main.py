@@ -569,7 +569,9 @@ def _ambient_claude_env() -> dict[str, str]:
     """The endpoint and credential values Claude Code applies with no resolved config.
 
     Managed settings win at Claude Code's actual launch, so a managed ``env``
-    value takes precedence over the process env for each variable.
+    value takes precedence over the process env for each variable. User settings
+    are not read, so a gateway named only there is never asked for its listing
+    and the CLI's own rows stay.
     """
     from omnigent.onboarding.ambient import claude_managed_env
 
