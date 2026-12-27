@@ -151,6 +151,13 @@ export interface ServerInfo {
   single_user: boolean;
   login_url: string | null;
   /**
+   * Whether the server mounts its built-in user directory (``GET /auth/users``),
+   * which Members reads. False in header mode and for an embedder's own auth
+   * provider, which get no ``/auth`` routes. Fails open — a missing field means
+   * an older server, where Members showed in every multi-user mode.
+   */
+  user_directory_available?: boolean;
+  /**
    * True when accounts mode is on but no admin has been claimed yet —
    * the SPA shows the first-run "Create admin" form instead of login.
    * Flips to false the moment /auth/setup (or any login) creates the
@@ -940,6 +947,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         accounts_enabled: data.accounts_enabled === true,
         single_user: data.single_user === true,
         login_url: typeof data.login_url === "string" ? data.login_url : null,
+        user_directory_available: data.user_directory_available !== false,
         needs_setup: data.needs_setup === true,
         databricks_features: data.databricks_features === true,
         managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
@@ -1132,6 +1140,15 @@ export function getCachedServerInfo(): ServerInfo | null {
  */
 export function isSingleUserMode(info: ServerInfo | "loading"): boolean {
   return info !== "loading" && info.single_user;
+}
+
+/**
+ * Whether Members can load here, because the server mounts its user directory.
+ * True while the probe loads and on an older server that omits the field, so
+ * Members never drops out on a server that serves it.
+ */
+export function userDirectoryAvailable(info: ServerInfo | "loading"): boolean {
+  return info === "loading" || info.user_directory_available !== false;
 }
 
 /** Why Share controls are disabled while the server turns sharing off. */

@@ -21,6 +21,9 @@ const mocks = vi.hoisted(() => ({
   // header-auth deploy reports false even though it has no accounts / login,
   // so this is the ONLY signal that hides account/sharing chrome.
   singleUser: false,
+  // user_directory_available: whether the server mounts GET /auth/users, which
+  // Members reads. False in header mode and for a custom auth provider.
+  userDirectory: true as boolean | undefined,
   isAdmin: false,
   agentInstall: false,
   enabledConnections: [] as string[],
@@ -38,6 +41,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
           accounts_enabled: mocks.accountsEnabled,
           login_url: mocks.loginUrl,
           single_user: mocks.singleUser,
+          user_directory_available: mocks.userDirectory,
           agent_install: mocks.agentInstall,
           enabled_connections: mocks.enabledConnections,
           sibling_sessions: mocks.nestedAgents,
@@ -76,6 +80,7 @@ beforeEach(() => {
   mocks.accountsEnabled = false;
   mocks.loginUrl = null;
   mocks.singleUser = false;
+  mocks.userDirectory = true;
   mocks.isAdmin = false;
   mocks.agentInstall = false;
   mocks.enabledConnections = [];
@@ -205,6 +210,25 @@ describe("settingsNavGroups", () => {
       (g) => g.title === "Admin",
     );
     expect(singleUserAdmin?.items.map((i) => i.id)).toEqual(["policies"]);
+  });
+
+  it("drops Members from the Admin group where the server has no user directory", () => {
+    // 12th arg is userDirectory. Sharing and Policies don't read the directory.
+    const admin = settingsNavGroups(
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+    ).find((g) => g.title === "Admin");
+    expect(admin?.items.map((i) => i.id)).toEqual(["policies", "sharing"]);
   });
 
   it("includes the Sandbox Integrations item only when a connection is enabled", () => {
@@ -470,6 +494,22 @@ describe("SettingsSidebarBody", () => {
     );
   });
 
+  it("hides Members but keeps Policies and Sharing for an admin on a server with no user directory", () => {
+    // A multi-user header-auth deploy: no login_url, not single-user, and no
+    // GET /auth/users, so the Members page would have nothing to list.
+    mocks.loginUrl = null;
+    mocks.singleUser = false;
+    mocks.userDirectory = false;
+    mocks.isAdmin = true;
+    renderBody();
+    expect(screen.queryByTestId("settings-nav-members")).toBeNull();
+    expect(screen.getByTestId("settings-nav-policies")).toHaveAttribute(
+      "href",
+      "/settings/policies",
+    );
+    expect(screen.getByTestId("settings-nav-sharing")).toHaveAttribute("href", "/settings/sharing");
+  });
+
   it("hides the admin sub-categories for a non-admin", () => {
     mocks.accountsEnabled = true;
     mocks.isAdmin = false;
@@ -541,15 +581,34 @@ describe("useSettingsRoute", () => {
     expect(routeHook("/settings/policies")).toEqual({ inSettings: true, section: "policies" });
   });
 
-  it("keeps Members / Sharing valid on a multi-user header-auth deploy (not single_user)", () => {
+  it("keeps Sharing valid on a multi-user header-auth deploy (not single_user), but not Members", () => {
     // Header-auth multi-user (SSO proxy): accounts off AND no login_url, same
     // shape as single-user, but single_user is false so the admin sections
     // stay valid. This is the regression the single_user signal fixes.
+    // Members is the exception: header mode mounts no GET /auth/users, so the
+    // server reports no user directory and a direct hit falls back to General.
     mocks.accountsEnabled = false;
     mocks.loginUrl = null;
     mocks.singleUser = false;
-    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "members" });
+    mocks.userDirectory = false;
+    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "general" });
     expect(routeHook("/settings/sharing")).toEqual({ inSettings: true, section: "sharing" });
+  });
+
+  it("sends /settings/members to General wherever the server reports no user directory", () => {
+    // A custom auth provider can advertise a login_url and still get no /auth routes.
+    mocks.loginUrl = "/custom/login";
+    mocks.userDirectory = false;
+    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "general" });
+    expect(routeHook("/settings/policies")).toEqual({ inSettings: true, section: "policies" });
+  });
+
+  it("keeps /settings/members while /v1/info loads and on an older server that omits the field", () => {
+    mocks.loading = true;
+    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "members" });
+    mocks.loading = false;
+    mocks.userDirectory = undefined;
+    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "members" });
   });
 
   it("redirects a direct /settings/members or /settings/sharing to the default section in single-user mode", () => {

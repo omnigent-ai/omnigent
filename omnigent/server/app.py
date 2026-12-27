@@ -375,6 +375,9 @@ class ServerInfoResponse(BaseModel):
     accounts_enabled: bool
     single_user: bool
     login_url: str | None
+    # Whether this server mounts its built-in user directory (``GET /auth/users``
+    # and the routes beside it), which the web app's Members page reads.
+    user_directory_available: bool
     needs_setup: bool
     databricks_features: bool
     managed_sandboxes_enabled: bool
@@ -5635,6 +5638,7 @@ def create_app(
                 "accounts_enabled": accounts_enabled,
                 "single_user": single_user,
                 "login_url": login_url,
+                "user_directory_available": app.state.user_directory_available,
                 "needs_setup": needs_setup,
                 "databricks_features": databricks_features,
                 "managed_sandboxes_enabled": managed_sandboxes_enabled,
@@ -7681,6 +7685,11 @@ def create_app(
             tags=["integrations"],
         )
 
+    # Whether the built-in user directory is mounted below. ``GET /v1/info``
+    # reports it, so the web app offers Members only where the page can load:
+    # not in header mode, and not for a custom provider, which gets no /auth routes.
+    app.state.user_directory_available = False
+
     # Mount the auth router that matches the active provider. OIDC and
     # accounts share the /auth prefix but expose different endpoints
     # under it (OIDC: /login, /callback, /logout, /cli-login, /cli-poll;
@@ -7739,6 +7748,7 @@ def create_app(
                 prefix="/auth",
                 tags=["auth"],
             )
+            app.state.user_directory_available = True
         elif isinstance(auth_provider, UnifiedAuthProvider):
             from omnigent.server.routes.auth import create_auth_router
 
@@ -7772,6 +7782,7 @@ def create_app(
                 prefix="/auth",
                 tags=["auth"],
             )
+            app.state.user_directory_available = True
         else:
             _logger.debug(
                 "Skipping built-in auth routes for custom provider %s",
