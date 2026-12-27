@@ -2451,6 +2451,7 @@ def test_remote_daemon_run_attaches_without_cli_forwarder(
     spec_path.write_text("name: claude-native-ui\nprompt: hi\n", encoding="utf-8")
     captured_attach: dict[str, Any] = {}
     recorded_launches: list[str] = []
+    host_identity_loads: list[str] = []
 
     async def fake_prepare(**kwargs: object) -> claude_native.PreparedClaudeTerminal:
         """
@@ -2489,9 +2490,14 @@ def test_remote_daemon_run_attaches_without_cli_forwarder(
     )
     monkeypatch.setattr("omnigent.chat._server_auth", lambda server_url=None, **_kw: None)
     monkeypatch.setattr("omnigent.cli._ensure_host_daemon", lambda base_url: None)
+
+    def fake_host_identity() -> SimpleNamespace:
+        host_identity_loads.append("host_test")
+        return SimpleNamespace(host_id="host_test")
+
     monkeypatch.setattr(
         "omnigent.host.identity.load_or_create_host_identity",
-        lambda: SimpleNamespace(host_id="host_test"),
+        fake_host_identity,
     )
     monkeypatch.setattr(claude_native, "_prepare_claude_terminal_via_daemon", fake_prepare)
     monkeypatch.setattr(
@@ -2525,6 +2531,8 @@ def test_remote_daemon_run_attaches_without_cli_forwarder(
         "forwarder; the runner already owns the forwarder and a second "
         "tailer duplicates every web chat message"
     )
+    # The launch reads the host identity once and reuses it for the daemon prepare and reconnects.
+    assert host_identity_loads == ["host_test"]
 
 
 @pytest.mark.asyncio
