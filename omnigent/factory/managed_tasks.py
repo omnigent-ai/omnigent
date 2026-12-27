@@ -5,11 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
-
-from sqlalchemy.orm import Session
 
 from omnigent.factory.ticket_store import parse_id
 
@@ -155,25 +153,20 @@ def document_provider(kind: str, payload: Mapping[str, Any]) -> ConnectionProvid
     return next((p for p in candidates if p.source == payload.get("provider")), None)
 
 
-def management_documents(
-    session: Session, tasks: Iterable[tuple[str, str]]
-) -> dict[WatcherTarget, dict[str, Any] | None]:
-    """Read watcher documents only when a caller has passed the Factory gate."""
-    from omnigent.factory.beta.watcher_ownership import management_documents as read_documents
+def manager_mutation_guard(request: Any, task: Any, action: str) -> Callable[[Any], None] | None:
+    """Lock a watcher's Automations changes to its connection; None when nothing is locked."""
+    target = watcher_target(task.prompt)
+    factory = getattr(request.app.state, "factory", None)
+    if (
+        target is None
+        or factory is None
+        or not factory.may_be_enabled()
+        or not factory.enabled_for(task.user_id)
+    ):
+        return None
+    from omnigent.factory.beta.watcher_ownership import watcher_lock
 
-    return read_documents(session, tasks)
-
-
-def managed_tasks(
-    session: Session,
-    tasks: Iterable[tuple[str, str]],
-    *,
-    documents: dict[WatcherTarget, dict[str, Any] | None] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Resolve document-backed ownership after the caller's Factory gate."""
-    from omnigent.factory.beta.watcher_ownership import managed_tasks as read_ownership
-
-    return read_ownership(session, tasks, documents=documents)
+    return watcher_lock(factory, task, target, action)
 
 
 def managed_task_run_allowed(

@@ -39,12 +39,12 @@ from omnigent.factory.beta.workers import run_sweep
 from omnigent.factory.managed_tasks import (
     MAX_MANAGED_LOOKUPS,
     managed_task_message,
+    manager_mutation_guard,
     manager_ownership_policy,
     request_managed_tasks,
 )
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.slack_manager_edits import manager_mutation_guard
-from omnigent.server.auth import LEVEL_READ
+from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes.scheduled_tasks import (
     CreateScheduledTaskRequest,
     UpdateScheduledTaskRequest,
@@ -124,7 +124,9 @@ def _owned(
         )
         target = {"projectId": project, "bindingId": connection_id}
     else:
-        rule = _rule(project, task, provider, watcher)
+        # The watcher runs as the rule's account; its creator may be someone else.
+        account = ConnectionAccountRef("example", task.user_id or RESERVED_USER_LOCAL)
+        rule = replace(_rule(project, task, provider, watcher), account_ref=account)
         assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
         connection_id = rule.id
         target = {"projectId": project, "ruleId": rule.id}
@@ -318,24 +320,33 @@ def test_owned_watcher_refuses_mutations(
         for provider in ("slack", "jira")
         for state in ("active", "paused", "repair", "retiring", "opted-out")
     ]
-    + [("slack", state) for state in ("orphan", "stale", "copied", "mixed-target")],
+    + [
+        (provider, state)
+        for provider in ("slack", "jira")
+        for state in ("orphan", "stale", "copied", "other-owner")
+    ]
+    + [("slack", "mixed-target")],
 )
 def test_watcher_run_requires_active_current_ownership(
     connections: Any, provider: str, run_state: str
 ) -> None:
-    """Run eligibility must agree across providers and retain Slack's legacy stale-task holds."""
+    """Run eligibility must agree across providers: only a current, active watcher runs."""
     request, project, beta, tasks, _ = connections
     task, ownership = _owned(
         connections, provider, "retiring" if run_state == "retiring" else "current"
     )
     kind, connection_id = ownership["kind"], ownership["connection_id"]
-    if run_state in ("paused", "repair", "stale"):
+    if run_state in ("paused", "repair", "stale", "other-owner"):
         changes: dict[str, Any] = (
             {"desired_state": "paused"}
             if run_state == "paused"
             else {"manager_operation": {"token": "repair"}}
             if run_state == "repair"
             else {"manager_task_id": None}
+            if run_state == "stale"
+            else {"linked_by": "other@example.test"}
+            if provider == "slack"
+            else {"account_ref": ConnectionAccountRef("example", "other@example.test")}
         )
         if provider == "slack":
             assert beta.update_claim_metadata(
@@ -353,8 +364,10 @@ def test_watcher_run_requires_active_current_ownership(
         request.app.state.factory.settings.update(
             project, actor_user_id=None, changes={"enabled": False}
         )
-    elif run_state == "orphan":
+    elif run_state == "orphan" and provider == "slack":
         assert unlink(beta, project, connection_id, actor=None)
+    elif run_state == "orphan":
+        assert beta.delete_doc(project, kind, connection_id)
     elif run_state == "copied":
         task = _task(tasks, task.prompt)
     elif run_state == "mixed-target":
@@ -378,17 +391,15 @@ def test_watcher_run_requires_active_current_ownership(
     else:
         with pytest.raises(OmnigentError) as refused:
             manager_mutation_guard(request, task, "run")
-        expected_problem = refused.value.message
+        expected_problem = managed_task_message(provider)
         assert refused.value.code == "conflict"
-        if provider == "slack":
-            assert refused.value.message == managed_task_message("slack")
-        else:
-            assert "connection. Use Connections" in refused.value.message
+        named = provider == "slack" or run_state in ("paused", "repair", "retiring", "opted-out")
+        assert refused.value.message == managed_task_message(provider if named else None)
     assert tasks.get(task.id) == task
     assert tasks.list_running_runs_for_tasks([task.id]) == []
     assert beta.get_doc_after_gate(project, kind, connection_id) == before
     managed = request_managed_tasks(request, [task]).get(task.id)
-    if run_state in ("orphan", "stale", "copied"):
+    if run_state in ("orphan", "stale", "copied", "other-owner"):
         assert managed is None
     else:
         assert managed is not None
@@ -416,8 +427,10 @@ def test_personal_headers_do_not_claim_ownership(
         guard = manager_mutation_guard(request, personal, "edit")
         personal = tasks.update(personal.id, state=state, guard=guard)
         assert personal.state == state
-    if provider == "slack" and copied:
-        with pytest.raises(OmnigentError, match="Slack link"):
+    if copied:
+        with pytest.raises(
+            OmnigentError, match="Slack link" if provider == "slack" else "managed by a connection"
+        ):
             manager_mutation_guard(request, personal, "run")
     else:
         manager_mutation_guard(request, personal, "run")

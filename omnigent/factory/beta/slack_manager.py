@@ -12,10 +12,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
-from sqlalchemy.exc import SQLAlchemyError
-
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
-from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import MessageData
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.connection_rules import RULE_CAP
@@ -36,16 +33,11 @@ from omnigent.factory.beta.slack_recovery import (
     recovery_residual,
     validated_checkpoint,
 )
-from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.managed_tasks import (
     SLACK,
     ConnectionProvider,
     document_provider,
     is_connection_watcher,
-    managed_run_problem,
-    managed_task_message,
-    management_documents,
-    watcher_target,
 )
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.slack_trigger import (
@@ -73,47 +65,6 @@ _logger = logging.getLogger(__name__)
 
 SLACK_MANAGER_INTERVAL_MINUTES = 60
 MANAGER_BINDING_PAGE_SIZE = 100
-
-
-def manager_mutation_problem(
-    factory: FactoryRuntime,
-    task: ScheduledTask,
-    target: tuple[str, str],
-    action: str,
-) -> str | None:
-    """Apply the binding's ownership policy to a stored automation."""
-    if (
-        factory_target(task.prompt) != target
-        or not factory.may_be_enabled()
-        or not factory.enabled_for(task.user_id)
-    ):
-        return None
-    try:
-        if not factory.beta_ready():
-            return managed_task_message("slack")
-        with factory.beta._session("resolve_managed_automation") as session:
-            documents = management_documents(session, [(task.id, task.prompt)])
-        marker = watcher_target(task.prompt)
-        if marker is None:
-            return None
-        if marker in documents and documents[marker] is None:
-            return managed_task_message("slack")
-        payload = documents.get(marker)
-    except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError):
-        return managed_task_message("slack")
-    if payload is None:
-        return managed_task_message("slack") if action == "run" else None
-    if payload.get("v") != 1:
-        return managed_task_message("slack")
-    current = payload.get("manager_task_id") == task.id
-    if action == "run":
-        return managed_run_problem(
-            {"kind": "slack_binding", "provider": "slack"}, payload, task.id, True
-        )
-    # A displaced watcher stays managed until Repair or Unlink retires it.
-    pending = payload.get(PENDING_MANAGER_RETIREMENT)
-    retiring = isinstance(pending, dict) and pending.get("task_id") == task.id
-    return managed_task_message("slack") if current or retiring else None
 
 
 def _trigger_fingerprint(config: dict[str, Any], body: str) -> str:
