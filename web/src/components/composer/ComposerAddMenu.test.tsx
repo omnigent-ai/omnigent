@@ -280,6 +280,20 @@ describe("ComposerAddMenu's Files and images", () => {
     input.remove();
   });
 
+  it("returns focus to + after a touch pick when nothing else takes it", async () => {
+    renderMenu();
+    pickFiles("touch");
+    const input = document.createElement("input");
+    input.type = "file";
+    document.body.append(input);
+    fireEvent.change(input);
+    await waitFor(() => expect(screen.queryByTestId("composer-add-menu")).toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add" })),
+    );
+    input.remove();
+  });
+
   it("closes the menu at once for a mouse, as before", async () => {
     const { onAttach } = renderMenu();
     pickFiles("mouse");
