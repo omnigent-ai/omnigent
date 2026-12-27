@@ -11,6 +11,7 @@ import {
   clearProjectTickets,
   deleteProject,
   cleanupProjectSessions,
+  ProjectCleanupPaused,
   ProjectDeletionAttempt,
   getProject,
   listProjects,
@@ -492,22 +493,37 @@ describe("session cleanup", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("surfaces partial failures without an endless retry", async () => {
-    fetchMock.mockImplementation(
-      () =>
-        new Response(
-          JSON.stringify({
-            error: {
-              code: "conflict",
-              cleanup_code: "partly_completed",
-              retryable: true,
-              message: "Retry cleanup",
-            },
-          }),
-          { status: 409 },
-        ),
-    );
-    await expect(cleanupProjectSessions("p_1", attempt)).rejects.toThrow("Cleanup paused");
-    expect(fetchMock).toHaveBeenCalledTimes(3);
-  });
+  it.each([
+    ["partly_completed", true],
+    ["host_upgrade_required", true],
+    ["descendant_stop_required", true],
+    ["host_upgrade_required", false],
+  ] as const)(
+    "pauses on a %s refusal only when the server marks it retryable (%s)",
+    async (cleanupCode, retryable) => {
+      fetchMock.mockImplementation(
+        () =>
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "conflict",
+                cleanup_code: cleanupCode,
+                retryable,
+                message: "Retry cleanup",
+              },
+            }),
+            { status: 409 },
+          ),
+      );
+      const cleanup = cleanupProjectSessions("p_1", attempt);
+      if (retryable) {
+        // Bounded retries, then the resumable pause rather than the server's error.
+        await expect(cleanup).rejects.toBeInstanceOf(ProjectCleanupPaused);
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+      } else {
+        await expect(cleanup).rejects.toMatchObject({ errorFields: { cleanup_code: cleanupCode } });
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
 });

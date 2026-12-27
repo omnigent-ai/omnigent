@@ -215,6 +215,13 @@ export async function deleteProject(id: string, attempt?: ProjectDeletionAttempt
   if (!res.ok) throw await apiErrorFromResponse(res);
 }
 
+// Cleanup refusals the server marks retryable pause the attempt instead of failing it.
+const RETRYABLE_CLEANUP_CODES = new Set([
+  "partly_completed",
+  "host_upgrade_required",
+  "descendant_stop_required",
+]);
+
 export class ProjectCleanupPaused extends Error {
   readonly attempt: ProjectDeletionAttempt;
 
@@ -305,7 +312,7 @@ export class ProjectDeletionAttempt {
       error.status !== 429 &&
       !(
         error.status === 409 &&
-        error.errorFields.cleanup_code === "partly_completed" &&
+        RETRYABLE_CLEANUP_CODES.has(String(error.errorFields.cleanup_code)) &&
         error.retryable
       )
     )

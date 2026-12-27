@@ -57,10 +57,11 @@ async def _recover(
     user_id: str | None = None,
     permission_store: SqlAlchemyPermissionStore | None = None,
     runner_router: Mock | None = None,
+    app_state: Any = None,
 ) -> tuple[httpx.AsyncClient | None, Conversation]:
     return await orchestration._recover_side_chat_runner_via_source(
         side,
-        app_state=SimpleNamespace(),
+        app_state=app_state or SimpleNamespace(),
         conversation_store=store,
         runner_router=runner_router,
         user_id=user_id,
@@ -129,6 +130,55 @@ async def test_side_chat_binding_unchanged_when_source_runner_unavailable(
     ensure.assert_awaited_once()
     saved = store.get_conversation(side.id)
     assert saved is not None and saved.runner_id == "runner-exited"
+
+
+async def test_side_chat_rejoin_after_cleanup_archive_stays_unbound(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cleanup archiving an unbound side chat refuses its rejoin onto the source's runner."""
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.project_session_cleanup import runner_binding_project
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    projects = SqlAlchemyProjectStore(db_uri)
+    factory = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda _owner: True,
+        may_be_enabled=lambda: True,
+        access_provider=SqlProjectShareProvider(db_uri),
+        conversation_store=store,
+        project_store=projects,
+    )
+    project_id = "a" * 32
+    projects.create(project_id, "Board", None)
+    factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+    # Wired as the app wires it.
+    store.runner_binding_project = lambda conversation: runner_binding_project(
+        factory, conversation, refuse_missing=True
+    )
+    source, side = _source_and_side_chat(store, db_uri)
+    store.clear_runner_id(side.id)
+    assert store.set_conversation_project(side.id, project_id)
+    rejoining = store.get_conversation(side.id)
+    assert rejoining is not None and runner_binding_project(factory, rejoining) == project_id
+    # Cleanup archives the side chat after the rejoin read it.
+    assert store.archive_conversation_if_project(side.id, expected_project_id=project_id)
+    runner_client = httpx.AsyncClient(base_url="http://runner")
+    monkeypatch.setattr(
+        orchestration, "ensure_runner_connected", AsyncMock(return_value=(runner_client, source))
+    )
+    monkeypatch.setattr(sessions, "_get_runner_client", AsyncMock(return_value=runner_client))
+
+    try:
+        client, _ = await _recover(store, rejoining, app_state=SimpleNamespace(factory=factory))
+    finally:
+        await runner_client.aclose()
+
+    assert client is None
+    saved = store.get_conversation(side.id)
+    assert saved is not None and saved.archived and saved.runner_id is None
 
 
 @pytest.mark.parametrize(
