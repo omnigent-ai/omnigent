@@ -31,6 +31,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.notification_outcomes import no_host_retry
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -625,6 +626,8 @@ async def deliver_turn_result(
             ):
                 return "saved"
             if conv.host_id is None:
+                if no_host_retry.get() is not None:
+                    no_host_retry.set(True)
                 return None
             held = True
     event = SessionEventInput(
@@ -684,9 +687,17 @@ async def deliver_turn_result(
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
-    def __init__(self, conversations: ConversationStore, hosts: HostRegistry) -> None:
+    def __init__(
+        self,
+        conversations: ConversationStore,
+        hosts: HostRegistry,
+        *,
+        runner_recovery_enabled: bool = True,
+    ) -> None:
         self.conversations = conversations
         self.hosts = hosts
+        #: Whether :meth:`runner_changed` scans a connecting runner's sessions.
+        self.runner_recovery_enabled = runner_recovery_enabled
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
         self._workers: dict[
@@ -1306,6 +1317,8 @@ class ManagedStartupInputs:
 
     def runner_changed(self, app: Any, runner_id: str) -> None:
         """Recover saved turns in one paged pass for this runner connection."""
+        if not self.runner_recovery_enabled:
+            return
         key = (current_workspace_id(), runner_id)
         tunnels = app.state.tunnel_registry
         connection = tunnels.get(runner_id)
