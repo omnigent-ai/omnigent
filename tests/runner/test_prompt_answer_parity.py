@@ -26,7 +26,6 @@ async def test_strict_decline_stops_a_running_mcp_turn(monkeypatch):
         "tests.runtime.harnesses._test_scaffold_harnesses",
     )
     monkeypatch.setenv("HARNESS_TEST_FIXTURE", "cancellable")
-    monkeypatch.setenv("PYTHONPATH", str(Path.cwd()))
     sid, eid = "strict-running-turn", "elicit_claude_mcp_strict_decline"
     with tempfile.TemporaryDirectory(prefix="prompt-answer-") as temporary:
         manager = HarnessProcessManager(tmp_parent=Path(temporary))

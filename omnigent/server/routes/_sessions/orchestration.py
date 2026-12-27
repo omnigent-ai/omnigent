@@ -3337,14 +3337,18 @@ async def _resolve_native_delivery(
         entry = (session_id, expected_hook_event)
     elif pending_event is None and on_accepted is not None:
         entry = await to_thread_joined(
-            pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+            pending_elicitations.lookup,
+            elicitation_id,
+            conversation_id=session_id,
+            condition=pending_elicitations.require_bounded_answer_event,
         )
     else:
-        entry = (
-            (session_id, pending_event)
+        event = (
+            pending_event
             if pending_event is not None
-            else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            else pending_elicitations.identity_for(session_id, elicitation_id)
         )
+        entry = (session_id, event) if event is not None else None
     if entry is None:
         return False
     # The lookup may finish after this ID has been reattached to a different opening.
@@ -3447,6 +3451,7 @@ async def _resolve_elicitation(
     conversation_store: ConversationStore | None = None,
     *,
     generation: str | None = None,
+    pending_event: dict[str, Any] | None = None,
     before_send: Callable[[], Awaitable[str | None]] | None = None,
     deadline_epoch: float | None = None,
     runner_client: httpx.AsyncClient | None = None,
@@ -3503,10 +3508,9 @@ async def _resolve_elicitation(
         contended = not claimed
         if not claimed and generation is None and question_claim is None:
             require_no_parent_answer_in_flight(session_id, elicitation_id)
-            entry = await to_thread_joined(
-                pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+            waiting_event = await to_thread_joined(
+                pending_elicitations.identity_for, session_id, elicitation_id
             )
-            waiting_event = entry[1] if entry is not None else None
             wait_deadline = asyncio.get_running_loop().time() + 5.0
             while not claimed:
                 require_no_parent_answer_in_flight(session_id, elicitation_id)
@@ -3539,11 +3543,11 @@ async def _resolve_elicitation(
                 # Only a UI caller competes with the parent's own handoff reservation.
                 require_no_parent_answer_in_flight(session_id, elicitation_id)
                 native = await to_thread_joined(
-                    pending_elicitations.lookup,
+                    pending_elicitations.identity_for,
+                    session_id,
                     elicitation_id,
-                    conversation_id=session_id,
                 )
-                params = native[1].get("params") if native is not None else None
+                params = native.get("params") if native is not None else None
                 delivery = params.get("native_delivery") if isinstance(params, dict) else None
                 previous = _harness_pre_resolved_elicitations.get(elicitation_id)
                 if (
@@ -3588,7 +3592,7 @@ async def _resolve_elicitation(
             ):
                 if (
                     await to_thread_joined(
-                        pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+                        pending_elicitations.identity_for, session_id, elicitation_id
                     )
                     is None
                 ):
@@ -3618,6 +3622,17 @@ async def _resolve_elicitation(
             future.done() or _harness_elicitation_owners.get(elicitation_id) != session_id
         ):
             return "stale"
+        if pending_event is None:
+            entry = await to_thread_joined(
+                pending_elicitations.lookup,
+                elicitation_id,
+                conversation_id=session_id,
+                condition=pending_elicitations.require_bounded_answer_event,
+            )
+            if entry is None:
+                return "stale"
+            pending_event = entry[1]
+        kwargs["expected_hook_event"] = pending_event
         accepted = False
 
         def committed() -> None:
@@ -3632,9 +3647,7 @@ async def _resolve_elicitation(
             )
 
             sending = False
-            pending_before_send = await to_thread_joined(
-                pending_elicitations.lookup, elicitation_id, conversation_id=session_id
-            )
+            pending_before_send = (session_id, pending_event)
 
             if runner_client is None and runner_router is not None:
                 runner_client = await _get_runner_client(
@@ -3711,13 +3724,7 @@ async def _resolve_elicitation(
                 retry.resolved_elsewhere.set()
                 _signal_harness_elicitation_resolved_by_id(session_id, elicitation_id)
         else:
-            entry = await to_thread_joined(
-                pending_elicitations.lookup, elicitation_id, conversation_id=session_id
-            )
-            if entry is None:
-                return "stale"
-            kwargs["expected_hook_event"] = entry[1]
-            # Complete the last index read before the final generation admission check.
+            # The bounded snapshot precedes the final generation admission check.
             if before_send is not None and (refusal := await before_send()) is not None:
                 return refusal
         # The runner acknowledged its waiter, or the hook has its own HTTP waiter.
@@ -3850,12 +3857,12 @@ async def _resolve_elicitation_impl(
             and isinstance(content, dict)
             and content.get("remember") is True
         ):
-            pending_entry = (
-                (session_id, question_event)
+            pending_event = (
+                question_event
                 if question_event is not None
-                else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+                else pending_elicitations.identity_for(session_id, elicitation_id)
             )
-            request_params = pending_entry[1].get("params") if pending_entry is not None else None
+            request_params = pending_event.get("params") if pending_event is not None else None
             if not isinstance(request_params, dict):
                 if "request_fingerprint" in content:
                     raise OmnigentError(
@@ -3987,15 +3994,15 @@ async def _resolve_elicitation_impl(
                 # tombstone with the question's params: a later, different
                 # question that reuses this id must not inherit the verdict.
                 gap_fingerprint: str | None = None
-                pending_entry = (
-                    (session_id, question_event)
+                pending_event = (
+                    question_event
                     if question_event is not None
-                    else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+                    else pending_elicitations.identity_for(session_id, elicitation_id)
                 )
-                if pending_entry is not None:
+                if pending_event is not None:
                     try:
                         gap_fingerprint = _harness_elicitation_request_fingerprint(
-                            ElicitationRequestParams.model_validate(pending_entry[1].get("params"))
+                            ElicitationRequestParams.model_validate(pending_event.get("params"))
                         )
                     except ValidationError:
                         gap_fingerprint = None

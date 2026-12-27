@@ -265,8 +265,8 @@ def _role_ancestry(
 def _answer_target(
     factory: FactoryRuntime, project_id: str, answer: SessionPromptAnswer, source_id: str
 ):
-    found = pending_elicitations.lookup(answer.elicitation_id, conversation_id=answer.session_id)
-    mirrored = (found[1].get("params") or {}).get("target_session_id") if found else None
+    event = pending_elicitations.identity_for(answer.session_id, answer.elicitation_id)
+    mirrored = (event.get("params") or {}).get("target_session_id") if event else None
     target, ancestry = _target(factory, project_id, mirrored or answer.session_id)
     if target.id == source_id:
         raise _refusal("The router cannot answer its own session prompts")
@@ -374,7 +374,11 @@ def prepare_prompt_answer(
         return PreparedPromptAnswer(answer, None, target, ancestry, project.id, exc.reply)
     _role_ancestry(factory, project, target, ancestry, identities)
     _require_edit(caller)
-    found = pending_elicitations.lookup(canonical.elicitation_id, conversation_id=target.id)
+    found = pending_elicitations.lookup(
+        canonical.elicitation_id,
+        conversation_id=target.id,
+        condition=pending_elicitations.require_bounded_answer_event,
+    )
     if found is not None:
         _verdict(canonical, found[1].get("params") or {})
     host = routing_host_session(target, sessions, ancestry=ancestry, label_keys=ROUTING_LABEL_KEYS)
@@ -573,7 +577,10 @@ async def _receive_prompt_answer(
         caller, answer, target, client, parents, ancestry = await asyncio.to_thread(authorize)
 
     found = await to_thread_joined(
-        pending_elicitations.lookup, answer.elicitation_id, conversation_id=target.id
+        pending_elicitations.lookup,
+        answer.elicitation_id,
+        conversation_id=target.id,
+        condition=pending_elicitations.require_bounded_answer_event,
     )
     router = app.state.runner_router
     if found is None:
@@ -622,6 +629,7 @@ async def _receive_prompt_answer(
             router,
             factory.conversation_store,
             generation=answer.generation,
+            pending_event=found[1],
             before_send=before_send,
             deadline_epoch=deadline,
             runner_client=client,

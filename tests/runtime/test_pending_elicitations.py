@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 
+from omnigent.errors import OmnigentError
 from omnigent.runtime import pending_elicitations
 
 
@@ -670,6 +671,45 @@ def test_lookup_returns_none_for_unknown_id() -> None:
     of the standalone approval page.
     """
     assert pending_elicitations.lookup("elicit_never") is None
+
+
+@pytest.mark.parametrize("limit", ["nodes", "depth", "text", "envelope"])
+def test_answer_lookup_refuses_before_copying_unbounded_events(limit: str) -> None:
+    """The pre-copy guard bounds nesting and width as well as text outside params."""
+    copied = []
+
+    class MarkedText(str):
+        def __deepcopy__(self, memo):
+            copied.append(self)
+            return self
+
+    event = _elicit_event("bounded-read")
+    params: Any = MarkedText("value")
+    if limit == "nodes":
+        params = [params] * 2049
+    elif limit == "depth":
+        for _ in range(17):
+            params = [params]
+    else:
+        params = MarkedText("x" * 65537)
+    event["extra" if limit == "envelope" else "params"] = params
+    # Index-only validation has no server-side pending-count persistence.
+    previous_sink = pending_elicitations._count_persist_hook
+    pending_elicitations.set_count_persist_hook(None)
+    try:
+        pending_elicitations.record_publish("conv_a", event)
+        with pytest.raises(
+            OmnigentError, match="exceeds the router validation budget; answer it in person"
+        ):
+            pending_elicitations.lookup(
+                "bounded-read",
+                conversation_id="conv_a",
+                condition=pending_elicitations.require_bounded_answer_event,
+            )
+    finally:
+        pending_elicitations.set_count_persist_hook(previous_sink)
+    assert copied == []
+    assert pending_elicitations.count_for("conv_a") == 1
 
 
 def test_lookup_returns_none_after_resolve() -> None:

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import contextvars
 import copy
+import math
 import secrets
 import threading
 import time
@@ -53,6 +54,7 @@ from typing import Any, Literal
 from cachetools import LRUCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.errors import ErrorCode, OmnigentError
 
 # Per-conversation mapping of outstanding elicitation_id → original
 # event payload. Storing the full event (not just the id) lets
@@ -694,6 +696,51 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
         if isinstance(properties, dict) and properties:
             item["fields"] = list(properties.keys())
     return item
+
+
+def identity_for(conversation_id: str, elicitation_id: str) -> dict[str, Any] | None:
+    """Retain an opening's identity without copying; callers must never mutate the event."""
+    with _lock:
+        return _pending.get(conversation_id, {}).get(elicitation_id)
+
+
+def require_bounded_answer_event(event: dict[str, Any]) -> bool:
+    """Bound the entire copy before a router reads it, including fields outside params."""
+    refusal = OmnigentError(
+        "Pending prompt exceeds the router validation budget; answer it in person",
+        code=ErrorCode.FORBIDDEN,
+    )
+    nodes, text = 2048, 65536
+    pending: list[tuple[Any, int]] = [(event, 0)]
+    while pending:
+        value, depth = pending.pop()
+        nodes -= 1
+        if nodes < 0 or depth > 16:
+            raise refusal
+        if isinstance(value, dict):
+            if 2 * len(value) + len(pending) > nodes:
+                raise refusal
+            for key, child in value.items():
+                if not isinstance(key, str):
+                    raise refusal
+                pending.extend(((key, depth + 1), (child, depth + 1)))
+        elif isinstance(value, list):
+            if len(value) + len(pending) > nodes:
+                raise refusal
+            pending.extend((child, depth + 1) for child in value)
+        elif isinstance(value, str):
+            text -= len(value)
+            if text < 0:
+                raise refusal
+        elif isinstance(value, int):
+            if value.bit_length() > 1024:
+                raise refusal
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise refusal
+        elif value is not None:
+            raise refusal
+    return True
 
 
 def lookup(

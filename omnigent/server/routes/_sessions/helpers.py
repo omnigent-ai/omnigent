@@ -2313,10 +2313,10 @@ def _publish_elicitation_request_to_ancestors(
         if isinstance(elicitation_id, str) and elicitation_id:
             # Mirror the child's current entry: a newer delivery state or a
             # resolution may have landed while this mirror waited for a thread.
-            current = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            current = pending_elicitations.identity_for(session_id, elicitation_id)
             if current is None:
                 return []
-            event = current[1]
+            event = current
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
         for ancestor_id in ancestors:
             session_stream.publish(ancestor_id, mirrored)
@@ -2351,7 +2351,7 @@ def _publish_elicitation_resolved_to_ancestors(
         _ancestor_session_ids(conv_store, session_id) if ancestor_ids is None else ancestor_ids
     )
     with _ancestor_elicitation_mirror_lock:
-        if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None:
+        if pending_elicitations.identity_for(session_id, elicitation_id) is not None:
             return  # The child re-asked under this id; its request mirror owns the card.
         for ancestor_id in ancestors:
             _publish_elicitation_resolved(

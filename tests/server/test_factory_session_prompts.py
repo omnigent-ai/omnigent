@@ -1679,10 +1679,10 @@ async def test_reused_hook_during_delivery_lookup_cannot_take_an_old_answer(
                 if name == "generation_is_current":
                     generation_checked.set()
                 if (
-                    checked
-                    and name == ("lookup" if pause == "lookup" else "generation_is_current")
-                    and not entered.is_set()
-                ):
+                    name == "lookup"
+                    if pause == "lookup"
+                    else checked and name == "generation_is_current"
+                ) and not entered.is_set():
                     entered.set()
                     assert release.wait(10), "delivery lookup was not released"
                 return result
@@ -2270,6 +2270,192 @@ async def test_router_relay_policy_checkpoint(client_for, db_uri, action, fault,
 
 
 @pytest.mark.parametrize("entry", ["tool", "receiver"])
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+async def test_oversized_pending_params_never_copy_or_deliver(
+    client_for,  # noqa: F811
+    db_uri,
+    entry,
+    action,
+    record_property,
+):
+    """Router verdicts refuse oversized stored input before copying it under the index lock."""
+    board = await _board(client_for, db_uri)
+    args, future = _park(board, "mcp")
+    armed = False
+    copied = []
+
+    class UncopyableText(str):
+        def __deepcopy__(self, memo):
+            if armed:
+                copied.append(pending_elicitations._lock.locked())
+                raise AssertionError("Oversized router input must never be deep-copied")
+            return self
+
+    prompt = {
+        "type": "response.elicitation_request",
+        "elicitation_id": args["elicitation_id"],
+        "params": {
+            **QUESTION,
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "value": {"type": "string", "description": UncopyableText("x" * 65537)}
+                },
+            },
+        },
+    }
+    session_stream.publish(board.target, prompt)
+    args["generation"] = pending_elicitations.snapshot_for(board.target, include_generation=True)[
+        0
+    ]["generation"]
+    armed = True
+    other_id = "concurrent-publication"
+    if entry == "tool":
+        answering = _answer(board, args, action, content={"value": "yes"})
+    else:
+        body = _plane_body(board, args)
+        body = body.model_copy(
+            update={"answer": body.answer.model_copy(update={"action": action})}
+        )
+        private = create_session_plane_app(board.app, auth=SharedTokenAuth(TOKEN))
+        plane = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=private), base_url="http://plane"
+        )
+        answering = plane.post(
+            SESSION_PROMPT_ANSWER_PATH,
+            headers={PLANE_TOKEN_HEADER: TOKEN},
+            json=body.model_dump(),
+        )
+    try:
+        reply, _ = await asyncio.gather(
+            answering,
+            asyncio.to_thread(
+                session_stream.publish,
+                board.target,
+                {
+                    "type": "response.elicitation_request",
+                    "elicitation_id": other_id,
+                    "params": PERMISSION,
+                },
+            ),
+            return_exceptions=True,
+        )
+        record_property("oversized_copies", len(copied))
+        assert copied == [], "A copy under the index lock would delay concurrent publication"
+        assert pending_elicitations.count_for(board.target) == 2
+        if entry == "tool":
+            assert not isinstance(reply, BaseException), repr(reply)
+            error, result = reply
+            assert error and "exceeds the router validation budget; answer it in person" in result
+        else:
+            assert isinstance(reply, httpx.Response), repr(reply)
+            assert reply.status_code == 403 and "answer it in person" in reply.text, reply.text
+        assert not future.done()
+        assert pending_elicitations.generation_is_current(
+            board.target, args["elicitation_id"], args["generation"]
+        )
+    finally:
+        armed = False
+        pending_elicitations.resolve(board.target, other_id)
+        if entry == "receiver":
+            await plane.aclose()
+    human = await board.client.post(
+        f"/v1/sessions/{board.target}/elicitations/{args['elicitation_id']}/resolve",
+        headers=HEADERS,
+        json={"action": "decline"},
+    )
+    assert human.status_code == 202, human.text
+    assert (await future).action == "decline"
+
+
+@pytest.mark.parametrize(
+    "entry,action,expected_copies",
+    [
+        ("tool", "accept", 2),
+        ("tool", "decline", 2),
+        ("receiver", "accept", 1),
+        ("receiver-native-ancestor", "accept", 1),
+        ("human-contended", "decline", 0),
+        ("human", "decline", 0),
+    ],
+)
+async def test_answer_reuses_its_pending_snapshot(
+    client_for,  # noqa: F811
+    db_uri,
+    entry,
+    action,
+    expected_copies,
+    record_property,
+):
+    """Router hops copy bounded data once; contention checks need only opening identity."""
+    board = await _board(client_for, db_uri)
+    target = board.target
+    if entry == "receiver-native-ancestor":
+        child = _agent_in(db_uri, None, parent_session_id=board.target, sub_agent_name="worker")
+        target = child[ORCHESTRATION_SOURCE_HEADER]
+    args, future = _park(board, target=target)
+    copies = 0
+
+    class CountedText(str):
+        def __deepcopy__(self, memo):
+            nonlocal copies
+            copies += 1
+            return self
+
+    session_stream.publish(
+        target,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": args["elicitation_id"],
+            "params": {
+                **PERMISSION,
+                "message": CountedText("Question"),
+                **({"native_delivery": {"state": "pending"}} if target != board.target else {}),
+            },
+        },
+    )
+    args["generation"] = pending_elicitations.snapshot_for(target, include_generation=True)[0][
+        "generation"
+    ]
+    copies = 0
+    if entry == "tool":
+        error, result = await _answer(board, args, action)
+        assert not error and result == {"outcome": "accepted"}, result
+    elif entry.startswith("receiver"):
+        private = create_session_plane_app(board.app, auth=SharedTokenAuth(TOKEN))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=private), base_url="http://plane"
+        ) as plane:
+            response = await plane.post(
+                SESSION_PROMPT_ANSWER_PATH,
+                headers={PLANE_TOKEN_HEADER: TOKEN},
+                json=_plane_body(board, args).model_dump(),
+            )
+        assert response.status_code == 200 and response.json() == {"outcome": "accepted"}
+    else:
+        holder = pending_elicitations.claim_answer(board.target, args["elicitation_id"])
+        if entry == "human-contended":
+            assert holder.__enter__()
+        task = asyncio.create_task(
+            board.client.post(
+                f"/v1/sessions/{board.target}/elicitations/{args['elicitation_id']}/resolve",
+                headers=HEADERS,
+                json={"action": action},
+            )
+        )
+        if entry == "human-contended":
+            try:
+                await _wait_for_human_claim(task)
+            finally:
+                holder.__exit__(None, None, None)
+        response = await task
+        assert response.status_code == 202, response.text
+    assert (await future).action == action
+    record_property("pending_event_copies", copies)
+    assert copies == expected_copies
+
+
+@pytest.mark.parametrize("entry", ["tool", "receiver"])
 async def test_router_schema_budget_preserves_human_recovery(client_for, db_uri, entry):  # noqa: F811
     """Schema work is bounded on both router boundaries while human recovery stays usable."""
     board = await _board(client_for, db_uri)
@@ -2288,7 +2474,7 @@ async def test_router_schema_budget_preserves_human_recovery(client_for, db_uri,
     content = {"value": ["9999"] * 1024}
     if entry == "tool":
         error, result = await _answer(board, args, "accept", content=content)
-        assert error and "schema exceeds the router validation budget" in str(result)
+        assert error and "Pending prompt exceeds the router validation budget" in str(result)
     else:
         body = _plane_body(board, args)
         body = body.model_copy(
