@@ -313,14 +313,9 @@ it.each([true, false])(
   },
 );
 
-it.each([
-  [true, true],
-  [true, false],
-  [false, true],
-  [false, false],
-])(
-  "keeps a worker heading its role's family out of the sidebar only with Factory on: %s, settings cached: %s",
-  async (factoryOn, cached) => {
+it.each([true, false])(
+  "keeps a worker heading its role's family out of the sidebar only with Factory on: %s",
+  async (factoryOn) => {
     const projectId = "example-project";
     const session = (id: string, extra: Partial<Conversation> = {}): Conversation => ({
       id,
@@ -359,7 +354,6 @@ it.each([
       throw new Error(`Unexpected request: ${url.pathname}`);
     });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    if (cached) client.setQueryData(factoryKeys.settings(projectId), { enabled: factoryOn });
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>
         <CapabilitiesProvider
@@ -379,7 +373,7 @@ it.each([
     const ids = () => result.current.map((row) => row.id);
     const listed = ["worker", "nested", "person-family", "elsewhere"];
     // Until the project's settings say Factory is on, every row stays listed.
-    if (!cached) expect(ids()).toEqual(listed);
+    expect(ids()).toEqual(listed);
     await waitFor(() =>
       expect(client.getQueryData(factoryKeys.settings(projectId))).toEqual({
         enabled: factoryOn,

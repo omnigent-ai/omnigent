@@ -25,9 +25,9 @@ _PROJECT_ID = "a" * 32
     ],
 )
 def test_agent_created_sessions_head_a_family_only_without_a_person_made_member(
-    tmp_path, head: str, joined: list[str], expected: str
+    db_uri: str, head: str, joined: list[str], expected: str
 ) -> None:
-    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'families.db'}")
+    store = SqlAlchemyConversationStore(db_uri)
     lead = store.create_conversation(project_id=_PROJECT_ID).id
     labels = {
         "person": {},
@@ -65,9 +65,9 @@ def test_agent_created_sessions_head_a_family_only_without_a_person_made_member(
 
 @pytest.mark.parametrize(("creator_is_role", "role_created"), [(True, True), (False, False)])
 def test_a_worker_left_heading_an_archived_role_family_is_marked_role_created(
-    tmp_path, creator_is_role: bool, role_created: bool
+    db_uri: str, creator_is_role: bool, role_created: bool
 ) -> None:
-    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'families.db'}")
+    store = SqlAlchemyConversationStore(db_uri)
     creator_labels = {PROJECT_IDENTITY_LABEL_KEY: "role"} if creator_is_role else {}
     creator = store.create_conversation(project_id=_PROJECT_ID, labels=creator_labels)
     worker = store.create_conversation(
