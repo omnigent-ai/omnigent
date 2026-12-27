@@ -10,7 +10,15 @@ import {
   QueryClient,
   QueryClientProvider,
 } from "@tanstack/react-query";
-import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
+import {
+  Link,
+  MemoryRouter,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useParams,
+} from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
@@ -58,6 +66,8 @@ import {
   emptyTriggerFields,
   stripTriggerHeader,
 } from "@/components/scheduled/triggerTemplates";
+import { projectByIdKey } from "@/lib/projectsApi";
+import { projectConnectionPath } from "./projectHomeNavigation";
 import { listScheduledTasks } from "@/lib/scheduledTasksApi";
 import { FactoryProjectAutomations } from "./FactoryProjectAutomations";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
@@ -678,21 +688,25 @@ function TicketView() {
   );
 }
 
+function CurrentRoute() {
+  return <output aria-label="Current route">{useLocation().search}</output>;
+}
+
 function BoardView() {
+  const { projectName = "Payments" } = useParams();
   const query = useProjectBoardSearchStore((state) => state.query);
-  const location = useLocation();
   return (
     <SidebarDataProvider>
       <header aria-label="Project header" className="flex items-center justify-between">
-        <ProjectHomeTitle projectName="Payments" />
-        <ProjectHomeHeaderActions projectName="Payments" />
+        <ProjectHomeTitle projectName={projectName} />
+        <ProjectHomeHeaderActions projectName={projectName} />
       </header>
       <FactoryProjectGate
-        projectName="Payments"
+        projectName={projectName}
         searchQuery={query}
         sessionsBoard={<p>Sessions</p>}
       />
-      <output aria-label="Current route">{location.search}</output>
+      <CurrentRoute />
     </SidebarDataProvider>
   );
 }
@@ -1211,7 +1225,9 @@ it.each([
       owner={owner}
       slackAvailable={slackAvailable}
     />,
-    undefined,
+    ["factory-off", "automations-off"].includes(mode)
+      ? projectConnectionPath("Payments", PROJECT_ID, "jira", "connection-1")
+      : undefined,
     {
       ...CONNECTIONS_INFO,
       features: {
@@ -1227,6 +1243,12 @@ it.each([
   const reads = () => server.requests.filter((request) => request === `GET ${CONNECTIONS}`);
   expect(reads()).toHaveLength(0);
   expect(server.requests.filter((request) => request.includes("scheduled-tasks"))).toEqual([]);
+  if (["factory-off", "automations-off"].includes(mode)) {
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(server.ruleQueries).toHaveLength(0);
+    expect(server.requests.filter((request) => request.includes("/slack/links"))).toEqual([]);
+  }
   if (mode === "factory-off") {
     expect(screen.queryByRole("button", { name: "Connections" })).toBeNull();
     return;
@@ -1354,6 +1376,25 @@ it.each([
       ),
     );
     await waitFor(() => expect(document.activeElement).toBe(trigger));
+  }
+  if (mode === "shared") {
+    view.unmount();
+    server.ownedProjects = [];
+    server.permissionLevel = LEVEL_READ;
+    mount(
+      watcherPage(),
+      projectConnectionPath(PROJECT_ID, PROJECT_ID, "slack", "channel-link"),
+      CONNECTIONS_INFO,
+    );
+    const direct = await screen.findByRole("dialog", { name: "Connections · Slack" });
+    const channel = await within(direct).findByText("#project-updates");
+    expect(channel.closest("li")).toHaveAttribute("data-selected", "true");
+    expect(
+      within(direct).getByText("Connection settings are read-only for your project role."),
+    ).toBeVisible();
+    expect(
+      within(direct).queryByRole("button", { name: /Pause|Resume|Repair|Disconnect|Link channel/ }),
+    ).toBeNull();
   }
   expect(server.requests.filter((request) => request.includes("scheduled-tasks"))).toEqual([]);
 });
@@ -3903,6 +3944,7 @@ function watcherPage() {
       <Routes>
         <Route path="/tasks" element={<TasksPage />} />
         <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
+        <Route path="/projects/:projectName" element={<BoardView />} />
       </Routes>
     </SidebarDataProvider>
   );
@@ -3961,6 +4003,8 @@ it.each([
       },
     ];
     const detail = surface === "detail";
+    server.links = [slackLink("connection-1", "C0DEMO", "demo")];
+    if (provider !== "slack") server.ruleRows = [connectionRule(provider, viewerRole === "owner")];
     await resolveIdentity();
     const view = mount(watcherPage(), detail ? "/tasks/managed-watcher" : "/tasks", {
       ...CONNECTIONS_INFO,
@@ -3972,6 +4016,8 @@ it.each([
     });
     await screen.findByTestId(detail ? "task-detail-page" : "scheduled-task-row");
     await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    if (viewerRole === "owner")
+      view.client.setQueryData(projectByIdKey(PROJECT_ID), { id: PROJECT_ID, name: "Payments" });
     screen
       .queryAllByText(/This automation is (run|managed) by/)
       .forEach((node) => expect(node).not.toBeVisible());
@@ -3982,6 +4028,7 @@ it.each([
     screen
       .queryAllByText(/This automation is (run|managed) by/)
       .forEach((node) => expect(node).not.toBeVisible());
+    if (ownership === "unverified") expect(screen.queryByText("Manage in Connections")).toBeNull();
     const actions = [
       "edit",
       "delete",
@@ -4048,6 +4095,23 @@ it.each([
     expect(server.requests.slice(before)).toEqual([]);
     expect(server.requests.filter((request) => request.includes("/slack/links"))).toEqual([]);
     expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
+    if (
+      viewerRole === "owner" &&
+      ownership === "verified" &&
+      state === "active" &&
+      ["menu", "detail"].includes(surface)
+    ) {
+      if (!detail) fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+      const link = await screen.findByText("Manage in Connections");
+      await user.click(link);
+      const connectionDialog = await screen.findByRole("dialog", {
+        name: `Connections · ${triggerServiceName(provider)}`,
+      });
+      const title = await within(connectionDialog).findByText(
+        provider === "slack" ? "#demo" : `Demo ${provider} connection-1`,
+      );
+      expect(title.closest("li")).toHaveAttribute("data-selected", "true");
+    }
   },
 );
 
@@ -4242,26 +4306,36 @@ it.each(
     connectionRule(provider, owner, "delivery", "delivery_recovery"),
   ];
   const view = mount(
-    <FactoryConnectionsMenu
-      projectId={PROJECT_ID}
-      projectName="Payments"
-      initialStage={STAGES[0]}
-      owner={owner}
-    />,
-    undefined,
+    <>
+      <CurrentRoute />
+      <Link to={projectConnectionPath("Payments", PROJECT_ID, provider, "missing")}>
+        Open missing connection
+      </Link>
+      <FactoryConnectionsMenu
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        initialStage={STAGES[0]}
+        owner={owner}
+      />
+    </>,
+    owner
+      ? undefined
+      : `${projectConnectionPath("Payments", PROJECT_ID, provider, rule.id)}&session=keep`,
     CONNECTIONS_INFO,
   );
-  expect(server.ruleQueries).toHaveLength(0);
-  const trigger = screen.getByRole("button", { name: "Connections" });
-  fireEvent.click(trigger);
-  const region = await screen.findByRole("region", {
-    name: triggerServiceName(provider),
-  });
-  await waitFor(() => expect(view.client.isFetching()).toBe(0));
-  expect(server.requests).toEqual([`GET ${CONNECTIONS}`]);
-  expect(screen.getAllByRole("button", { name: "Open" })).toHaveLength(4);
-  expect(server.ruleQueries).toHaveLength(0);
-  fireEvent.click(within(region).getByRole("button", { name: "Open" }));
+  const trigger = screen.getByLabelText("Connections", { selector: "button" });
+  if (owner) {
+    expect(server.ruleQueries).toHaveLength(0);
+    fireEvent.click(trigger);
+    const region = await screen.findByRole("region", {
+      name: triggerServiceName(provider),
+    });
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(server.requests).toEqual([`GET ${CONNECTIONS}`]);
+    expect(screen.getAllByRole("button", { name: "Open" })).toHaveLength(4);
+    expect(server.ruleQueries).toHaveLength(0);
+    fireEvent.click(within(region).getByRole("button", { name: "Open" }));
+  }
   const name = `Connections · ${triggerServiceName(provider)}`;
   const connectionPage = await screen.findByRole("dialog", { name });
   expect(within(connectionPage).getByText(name, { exact: true })).toBeVisible();
@@ -4271,6 +4345,7 @@ it.each(
   const title = await within(connectionPage).findByText(rule.source_label);
   await waitFor(() => expect(view.client.isFetching()).toBe(0));
   const row = within(title.closest("li")!);
+  if (!owner) expect(title.closest("li")).toHaveAttribute("data-selected", "true");
   expect(!!within(connectionPage).queryByRole("button", { name: "Set up automation" })).toBe(owner);
   expect(within(connectionPage).queryByText(/Connect a host/)).toBeNull();
   expect(row.getByText("Paused · Needs repair")).toBeVisible();
@@ -4311,6 +4386,13 @@ it.each(
   }
   fireEvent.keyDown(connectionPage, { key: "Escape" });
   await waitFor(() => expect(document.activeElement).toBe(trigger));
+  if (!owner) {
+    expect(
+      Object.fromEntries(
+        new URLSearchParams(screen.getByLabelText("Current route").textContent ?? ""),
+      ),
+    ).toEqual({ projectId: PROJECT_ID, session: "keep" });
+  }
   expect(screen.queryByLabelText(`${triggerServiceName(provider)} connection rules`)).toBeNull();
   fireEvent.click(trigger);
   fireEvent.click(
@@ -4325,6 +4407,9 @@ it.each(
   fireEvent.click(within(reopened).getByRole("button", { name: "Close" }));
   await waitFor(() => expect(document.activeElement).toBe(trigger));
   expect(screen.queryByLabelText(`${triggerServiceName(provider)} connection rules`)).toBeNull();
+  fireEvent.click(screen.getByRole("link", { name: "Open missing connection" }));
+  expect(await screen.findByText("This connection isn’t in the loaded list.")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("shows a rule the summary doesn't list, and keeps its first page while retrying the cursor", async () => {
@@ -4336,17 +4421,23 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
     connectionRule("linear"),
     connectionRule("jira", true, "connection-2"),
   ];
-  const view = mount(<ConnectionsView />, undefined, CONNECTIONS_INFO, {
-    retry: 3,
-  });
-  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
-  const jira = await screen.findByRole("region", { name: "Jira" });
-  fireEvent.click(await within(jira).findByRole("button", { name: "Open" }));
+  const view = mount(
+    <ConnectionsView />,
+    projectConnectionPath("Payments", PROJECT_ID, "jira", "connection-2"),
+    CONNECTIONS_INFO,
+    {
+      retry: 3,
+    },
+  );
   const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
   await within(connectionPage).findByText("Demo jira connection-1");
   expect(within(connectionPage).queryByText(/Connect a host, then repair/)).toBeNull();
   expect(within(connectionPage).getByText("Paused · Needs repair")).toBeVisible();
   expect(within(connectionPage).queryByText("Demo jira connection-2")).toBeNull();
+  expect(
+    within(connectionPage).getByText("This connection isn’t in the loaded list."),
+  ).toBeVisible();
+  expect(server.ruleQueries).toHaveLength(1);
   server.ruleFailureAfter = "cursor:connection-1";
   fireEvent.click(within(connectionPage).getByRole("button", { name: "Show more" }));
   expect(
@@ -4357,7 +4448,12 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
   expect(within(connectionPage).getByRole("button", { name: "Retry" })).toBeVisible();
   server.ruleFailureAfter = undefined;
   fireEvent.click(within(connectionPage).getByRole("button", { name: "Retry" }));
-  expect(await within(connectionPage).findByText("Demo jira connection-2")).toBeVisible();
+  const selected = await within(connectionPage).findByText("Demo jira connection-2");
+  expect(selected).toBeVisible();
+  expect(selected.closest("li")).toHaveAttribute("data-selected", "true");
+  expect(
+    within(connectionPage).queryByText("This connection isn’t in the loaded list."),
+  ).toBeNull();
   expect(within(connectionPage).getAllByRole("listitem")).toHaveLength(2);
   expect(server.ruleQueries.map((query) => query.get("after"))).toEqual([
     null,
@@ -4419,18 +4515,18 @@ it.each(["slack", "jira"] as const)(
       server.ruleGate = gate;
       server.ruleGateProvider = provider;
     }
-    const view = mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
-    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
-    fireEvent.click(
-      within(await screen.findByRole("region", { name: triggerServiceName(provider) })).getByRole(
-        "button",
-        { name: "Open" },
-      ),
+    const view = mount(
+      <ConnectionsView />,
+      projectConnectionPath("Payments", PROJECT_ID, provider, "missing"),
+      CONNECTIONS_INFO,
     );
     const connectionPage = await screen.findByRole("dialog", {
       name: `Connections · ${triggerServiceName(provider)}`,
     });
     expect(within(connectionPage).getByRole("status")).toHaveTextContent("Loading connections…");
+    expect(
+      within(connectionPage).queryByText("This connection isn’t in the loaded list."),
+    ).toBeNull();
     await act(async () => {
       release();
       await gate;
