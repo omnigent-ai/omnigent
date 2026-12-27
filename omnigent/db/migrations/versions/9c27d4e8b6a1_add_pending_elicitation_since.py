@@ -6,6 +6,7 @@ Revises: 3fd1939f09ed
 Ship before the application writer. Existing rows remain NULL until observed;
 older writers can ignore the column. Roll back application readers and writers
 before downgrading the schema, which discards the observed period starts.
+Each direction inspects the column so committed, unstamped DDL can be retried.
 """
 
 from __future__ import annotations
@@ -20,12 +21,31 @@ down_revision: str | None = "3fd1939f09ed"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
+_TABLE = "omnigent_conversation_metadata"
+_COLUMN = "pending_elicitation_since"
+
+
+def _has_column() -> bool:
+    return any(
+        column["name"] == _COLUMN for column in sa.inspect(op.get_bind()).get_columns(_TABLE)
+    )
+
 
 def upgrade() -> None:
-    with op.batch_alter_table("omnigent_conversation_metadata") as batch_op:
-        batch_op.add_column(sa.Column("pending_elicitation_since", sa.Integer(), nullable=True))
+    if _has_column():
+        return
+    with op.batch_alter_table(_TABLE) as batch_op:
+        batch_op.add_column(sa.Column(_COLUMN, sa.Integer(), nullable=True))
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("omnigent_conversation_metadata") as batch_op:
-        batch_op.drop_column("pending_elicitation_since")
+    if not _has_column():
+        return
+    bind = op.get_bind()
+    if bind.dialect.name == "sqlite" and not getattr(
+        bind.connection.driver_connection, "in_transaction", False
+    ):
+        # Keep the batch table rebuild and the version stamp in one transaction.
+        bind.exec_driver_sql("BEGIN")
+    with op.batch_alter_table(_TABLE) as batch_op:
+        batch_op.drop_column(_COLUMN)
