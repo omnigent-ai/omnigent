@@ -799,3 +799,26 @@ async def test_rate_limit_past_the_wait_is_named(
     assert len(client.urls) == reads
     assert retry_sleeps == delays
     assert sum(delays) <= _orchestration._LAUNCH_CONFIG_RATE_LIMIT_BUDGET_S
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("persisted", "expected"),
+    [("xhigh", "xhigh"), ("minimal", None), (None, None)],
+)
+async def test_kiro_launch_config_keeps_only_kiro_efforts(
+    persisted: str | None, expected: str | None
+) -> None:
+    """A saved effort reaches kiro's launch only when kiro-cli accepts the level."""
+
+    def _handle(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"workspace": "/tmp/repo", "reasoning_effort": persisted})
+
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(_handle)
+    ) as client:
+        cfg = await _orchestration._kiro_native_launch_config(
+            session_id="conv_1", server_client=client
+        )
+
+    assert cfg.reasoning_effort == expected

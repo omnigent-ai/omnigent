@@ -3483,6 +3483,56 @@ async def test_events_model_change_on_kiro_session_types_slash_command(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("effort", "expected_calls"),
+    # kiro has no slash form for "launch default", so a clear skips typing,
+    # as does a level outside kiro's ladder.
+    [("high", ["high"]), (None, []), ("minimal", [])],
+)
+async def test_events_effort_change_on_kiro_session_types_slash_command(
+    monkeypatch: pytest.MonkeyPatch,
+    effort: str | None,
+    expected_calls: list[str],
+) -> None:
+    """
+    POST ``/events`` ``{"type":"effort_change"}`` on a kiro-native session drives
+    ``inject_effort_command`` (which types ``/effort <level>`` into the live TUI).
+    """
+    from omnigent.runner.app import _session_event_queues_ref
+
+    captured: list[Any] = []
+
+    def _fake_inject(bridge_dir: Any, *, effort: str, timeout_s: float) -> None:
+        """Record the call and return without touching tmux."""
+        captured.append(effort)
+
+    monkeypatch.setattr(kiro_native_bridge, "inject_effort_command", _fake_inject)
+
+    app, _ = await _build_app_for_spec(_harness_spec("kiro-native"))
+
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": "b07013b8f257ae8e087e343a0d7008a3",
+                "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
+            },
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        _drain_session_event_queue(
+            _session_event_queues_ref.get("b07013b8f257ae8e087e343a0d7008a3")
+        )
+
+        resp = await client.post(
+            "/v1/sessions/b07013b8f257ae8e087e343a0d7008a3/events",
+            json={"type": "effort_change", "effort": effort},
+        )
+
+    assert resp.status_code == 204, resp.text
+    assert captured == expected_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "model_value",
     # Claude Code has no slash form for "use spawn default", so
     # ``None`` (clear) must skip injection. Empty / whitespace-only

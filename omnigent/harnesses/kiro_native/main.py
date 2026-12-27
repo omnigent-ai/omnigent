@@ -189,18 +189,27 @@ def build_kiro_launch(
     kiro_args: Sequence[str],
     *,
     model: str | None = None,
+    effort: str | None = None,
     prompt: str | None = None,
     resume_id: str | None = None,
     env: Mapping[str, str] | None = None,
     which: Callable[[str], str | None] | None = None,
 ) -> NativeKiroLaunch:
-    """Build the argv for a native Kiro TUI process."""
+    """Build the argv for a native Kiro TUI process.
+
+    :param effort: The session's persisted reasoning effort, e.g. ``"high"``.
+        An explicit ``--effort`` in *kiro_args* (``omnigent kiro --effort``)
+        wins, so the flag is never passed twice.
+    """
     executable = resolve_kiro_executable(env=env, which=which)
     argv = [executable, "chat", "--tui"]
     if resume_id:
         argv.extend(["--resume-id", resume_id])
     if model:
         argv.extend(["--model", model])
+    passed_effort = any(arg == "--effort" or arg.startswith("--effort=") for arg in kiro_args)
+    if effort and not passed_effort:
+        argv.extend(["--effort", effort])
     argv.extend(kiro_args)
     if prompt:
         argv.append(prompt)

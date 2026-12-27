@@ -907,6 +907,61 @@ def inject_model_command(
     raise RuntimeError(f"kiro-native did not confirm the model switch to {model!r}")
 
 
+def inject_effort_command(
+    bridge_dir: Path,
+    *,
+    effort: str,
+    timeout_s: float = _TMUX_READY_TIMEOUT_S,
+) -> None:
+    """Switch the live kiro reasoning effort by typing ``/effort <level>``.
+
+    Like ``--model``, kiro-cli's ``--effort`` is read only at spawn, so a
+    mid-session web pick has to be typed into the running pane. Success is
+    confirmed by kiro consuming the command and returning to its input prompt;
+    an ``error:`` line that appears meanwhile fails the switch.
+
+    :param bridge_dir: The kiro-native bridge dir holding ``tmux.json``.
+    :param effort: A level from :data:`omnigent.util.reasoning_effort.KIRO_EFFORTS`,
+        e.g. ``"high"``.
+    :param timeout_s: Per-readiness-gate timeout.
+    :raises ValueError: If *effort* is not a kiro effort level.
+    :raises RuntimeError: If the tmux target is never advertised, the TUI has
+        exited, a tmux command fails, kiro reports an error, or the command is
+        never consumed.
+    """
+    from omnigent.util.reasoning_effort import KIRO_EFFORTS
+
+    if effort not in KIRO_EFFORTS:
+        raise ValueError(f"unsupported kiro effort {effort!r}")
+    info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    socket_path = info["socket_path"]
+    tmux_target = info["tmux_target"]
+    if not _session_alive(socket_path, tmux_target):
+        raise RuntimeError(
+            "kiro terminal is no longer running (the TUI exited); restart the session"
+        )
+    _wait_for_kiro_input_ready(socket_path, tmux_target, timeout_s=timeout_s)
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
+    baseline = _capture_pane(socket_path, tmux_target)
+    baseline_region = _kiro_input_region(baseline)
+    baseline_error = _kiro_pane_error(baseline)
+    command = f"/effort {effort}"
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "-l", command)
+    time.sleep(_TYPE_SETTLE_S)
+    _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+    deadline = time.monotonic() + _MODEL_CONFIRM_TIMEOUT_S
+    while time.monotonic() < deadline:
+        pane = _capture_pane(socket_path, tmux_target)
+        error = _kiro_pane_error(pane)
+        if error and error != baseline_error:
+            raise RuntimeError(f"kiro-native rejected the effort switch to {effort!r}: {error}")
+        if _kiro_input_ready(pane) and not _draft_in_input_region(pane, command, baseline_region):
+            return
+        time.sleep(_POLL_INTERVAL_S)
+    raise RuntimeError(f"kiro-native did not confirm the effort switch to {effort!r}")
+
+
 def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
     """Provider ``input_ready_probe``: Kiro's input region shows a prompt marker.
 

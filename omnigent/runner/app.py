@@ -10701,6 +10701,8 @@ def create_runner_app(
                 _session_reasoning_effort[conversation_id] = effort
             else:
                 _session_reasoning_effort.pop(conversation_id, None)
+            if harness == "kiro-native":
+                return await _handle_kiro_native_effort_change(conversation_id, effort)
             if harness in ("claude-native", "pi-native", "devin-native"):
                 if harness == "pi-native":
                     return await _handle_pi_native_effort_change(
@@ -11283,6 +11285,7 @@ def create_runner_app(
         _native_controls.handle_devin_native_permission_mode_change
     )
     _handle_hermes_native_compact = _native_controls.handle_hermes_native_compact
+    _handle_kiro_native_effort_change = _native_controls.handle_kiro_native_effort_change
     _handle_kiro_native_model_change = _native_controls.handle_kiro_native_model_change
     _handle_opencode_native_blocked_notice = _native_controls.handle_opencode_native_blocked_notice
     _handle_opencode_native_clear = _native_controls.handle_opencode_native_clear

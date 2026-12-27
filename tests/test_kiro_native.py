@@ -217,6 +217,41 @@ def test_build_kiro_launch_appends_model_then_prompt() -> None:
     ]
 
 
+def test_build_kiro_launch_passes_persisted_effort_after_model() -> None:
+    """A session's saved effort reaches kiro-cli as ``--effort`` at launch."""
+    launch = build_kiro_launch(
+        ["--foo"],
+        model="claude",
+        effort="xhigh",
+        env={},
+        which=lambda _cmd: "/usr/bin/kiro-cli",
+    )
+
+    assert launch.argv == [
+        "/usr/bin/kiro-cli",
+        "chat",
+        "--tui",
+        "--model",
+        "claude",
+        "--effort",
+        "xhigh",
+        "--foo",
+    ]
+
+
+@pytest.mark.parametrize("explicit", [["--effort", "low"], ["--effort=low"]])
+def test_build_kiro_launch_keeps_an_explicit_effort_flag(explicit: list[str]) -> None:
+    """``omnigent kiro --effort`` wins over the saved effort; the flag is not doubled."""
+    launch = build_kiro_launch(
+        explicit,
+        effort="high",
+        env={},
+        which=lambda _cmd: "/usr/bin/kiro-cli",
+    )
+
+    assert launch.argv == ["/usr/bin/kiro-cli", "chat", "--tui", *explicit]
+
+
 def test_launched_kiro_terminal_rejects_non_object_payload() -> None:
     """A non-dict runner payload is reported as malformed."""
     with pytest.raises(ClickException, match="non-object JSON"):

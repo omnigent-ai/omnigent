@@ -331,6 +331,7 @@ class NativeControls:
         [str, str | None], Coroutine[Any, Any, Response]
     ]
     handle_hermes_native_compact: Callable[[str], Coroutine[Any, Any, Response]]
+    handle_kiro_native_effort_change: Callable[[str, str | None], Coroutine[Any, Any, Response]]
     handle_kiro_native_model_change: Callable[[str, str | None], Coroutine[Any, Any, Response]]
     handle_opencode_native_blocked_notice: _HandleOpencodeNativeBlockedNoticeFn
     handle_opencode_native_clear: Callable[[str], Coroutine[Any, Any, Response]]
@@ -1787,6 +1788,38 @@ def build_native_controls(
             )
         return Response(status_code=204)
 
+    async def _handle_kiro_native_effort_change(
+        conv_id: str,
+        effort: str | None,
+    ) -> Response:
+        from omnigent.harnesses.kiro_native.bridge import (
+            bridge_dir_for_session_id,
+            inject_effort_command,
+        )
+        from omnigent.util.reasoning_effort import KIRO_EFFORTS
+
+        # kiro has no slash form for "back to the launch default", so a clear
+        # (or another harness's level) leaves the live effort as it is.
+        if effort is None or effort not in KIRO_EFFORTS:
+            return Response(status_code=204)
+        bridge_dir = bridge_dir_for_session_id(conv_id)
+        try:
+            await asyncio.to_thread(
+                inject_effort_command,
+                bridge_dir,
+                effort=effort,
+                timeout_s=1.0,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "error": "kiro_native_effort_failed",
+                    "detail": _client_safe_error_detail(exc, context="kiro-native effort change"),
+                },
+            )
+        return Response(status_code=204)
+
     async def _handle_kiro_native_model_change(
         conv_id: str,
         model: str | None,
@@ -2709,6 +2742,7 @@ def build_native_controls(
         handle_devin_native_model_change=_handle_devin_native_model_change,
         handle_devin_native_permission_mode_change=_handle_devin_native_permission_mode_change,
         handle_hermes_native_compact=_handle_hermes_native_compact,
+        handle_kiro_native_effort_change=_handle_kiro_native_effort_change,
         handle_kiro_native_model_change=_handle_kiro_native_model_change,
         handle_opencode_native_blocked_notice=_handle_opencode_native_blocked_notice,
         handle_opencode_native_clear=_handle_opencode_native_clear,

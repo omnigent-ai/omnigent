@@ -35,6 +35,9 @@ ANTIGRAVITY_EFFORTS = GEMINI_EFFORTS
 # exactly these levels (``copilot.session.ReasoningEffort`` literal); per-model
 # support is gated by the Copilot backend (``list_models()``).
 COPILOT_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+# kiro-cli's ``chat --effort`` and in-session ``/effort`` levels; the active
+# model may support only some of them.
+KIRO_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 # pi's ``--thinking`` ladder is ``off|minimal|low|medium|high|xhigh|max``. Its
 # ``off`` is omnigent's ``none`` — ``off`` is reserved here as a
 # clear-to-default sentinel — so :func:`to_pi_thinking_level` translates.

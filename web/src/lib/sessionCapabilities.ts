@@ -31,6 +31,7 @@ const CLAUDE_NATIVE_WRAPPER = "claude-code-native-ui";
 const CODEX_NATIVE_WRAPPER = "codex-native-ui";
 const PI_NATIVE_WRAPPER = "pi-native-ui";
 const DEVIN_NATIVE_WRAPPER = "devin-native-ui";
+const KIRO_NATIVE_WRAPPER = "kiro-native-ui";
 
 // Reasoning-effort ladder per server ``EffortFamily`` (``/v1/harnesses`` →
 // ``capabilities.effort``). Mirrors ``omnigent/util/reasoning_effort.py``;
@@ -92,6 +93,7 @@ export function supportsEffortControl(
     // Devin has no --effort flag: effort is a model-variant suffix the executor
     // recombines and re-applies via /model, so the in-chat effort dial is live.
     wrapper === DEVIN_NATIVE_WRAPPER ||
+    wrapper === KIRO_NATIVE_WRAPPER ||
     (wrapper == null && session?.harness === "codex-native")
   ) {
     return true;

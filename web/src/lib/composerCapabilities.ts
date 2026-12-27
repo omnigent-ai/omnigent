@@ -9,6 +9,9 @@ const EFFORT_LEVELS = ["low", "medium", "high"] as const;
 /** Anthropic-side efforts for claude-native sessions (matches ANTHROPIC_EFFORTS in reasoning_effort.py). */
 const CLAUDE_NATIVE_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 
+/** kiro-cli effort levels (matches KIRO_EFFORTS in reasoning_effort.py). */
+const KIRO_NATIVE_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+
 /** Pi thinking ladder (matches PI_EFFORTS in reasoning_effort.py; ``ultra`` aliases to ``max`` on Pi so omitted). */
 const PI_NATIVE_EFFORT_LEVELS = [
   "none",
@@ -94,6 +97,8 @@ export function effortLevelsForConv(
       return codexEffortLevelsForModel(codexModelOptions, currentModel);
     case "pi-native-ui":
       return PI_NATIVE_EFFORT_LEVELS;
+    case "kiro-native-ui":
+      return KIRO_NATIVE_EFFORT_LEVELS;
     default:
       // A non-native harness offers its declared family's ladder (claude-sdk →
       // anthropic, codex → openai); with no family the shared default holds.

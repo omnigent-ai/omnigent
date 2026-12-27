@@ -916,6 +916,7 @@ class _KiroNativeLaunchConfig:
     terminal_launch_args: list[str] | None
     external_session_id: str | None
     model_override: str | None = None
+    reasoning_effort: str | None = None
 
 
 class _NativeRouterLaunch(NamedTuple):
@@ -1537,6 +1538,19 @@ async def _kiro_native_launch_config(
             raise RuntimeError(
                 f"Invalid model_override for Kiro session {session_id!r}: {exc}"
             ) from exc
+    from omnigent.util.reasoning_effort import KIRO_EFFORTS
+
+    reasoning_effort = snapshot.get("reasoning_effort")
+    if reasoning_effort is not None and reasoning_effort not in KIRO_EFFORTS:
+        # kiro-cli rejects levels outside its ladder (e.g. ``minimal``), so
+        # launch on its default instead.
+        _logger.warning(
+            "Ignoring unsupported reasoning_effort %r for Kiro session %s",
+            reasoning_effort,
+            session_id,
+            extra={"session_id": session_id},
+        )
+        reasoning_effort = None
     return _KiroNativeLaunchConfig(
         workspace=_kiro_session_workspace(session_workspace),
         terminal_launch_args=terminal_launch_args,
@@ -1544,6 +1558,7 @@ async def _kiro_native_launch_config(
         if isinstance(external_session_id, str)
         else None,
         model_override=model_override if isinstance(model_override, str) else None,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -4534,6 +4549,7 @@ async def _auto_create_kiro_terminal(
         launch_config.terminal_launch_args or [],
         resume_id=launch_config.external_session_id,
         model=launch_config.model_override,
+        effort=launch_config.reasoning_effort,
     )
     launch_epoch_ms = int(time.time() * 1000)
     # Inherit the agent's os_env so its declared sandbox (e.g. ``type: none``),

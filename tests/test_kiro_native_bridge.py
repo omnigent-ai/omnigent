@@ -623,6 +623,45 @@ def test_inject_model_command_raises_when_switch_not_confirmed(
         bridge.inject_model_command(bridge_dir, model="bogus-model", timeout_s=0.1)
 
 
+def test_inject_effort_command_types_slash_command_and_waits_for_prompt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/effort <level>`` is typed literally; kiro returning to its prompt confirms it."""
+    monkeypatch.setattr(bridge, "_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr(bridge, "_TYPE_SETTLE_S", 0.0)
+    bridge_dir = tmp_path / "bridge"
+    calls = _install_fake_tmux(monkeypatch, pane_outputs=[_READY_PANE])
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+
+    bridge.inject_effort_command(bridge_dir, effort="high", timeout_s=0.1)
+
+    sent = [call[-1] for call in calls if "send-keys" in call]
+    assert sent == ["C-a", "C-k", "/effort high", "Enter"]
+
+
+def test_inject_effort_command_raises_on_a_new_kiro_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ``error:`` line that appears after the command fails the switch."""
+    monkeypatch.setattr(bridge, "_POLL_INTERVAL_S", 0.0)
+    monkeypatch.setattr(bridge, "_TYPE_SETTLE_S", 0.0)
+    bridge_dir = tmp_path / "bridge"
+    error_pane = "error: max is not supported by this model\n" + _READY_PANE
+    _install_fake_tmux(monkeypatch, pane_outputs=[_READY_PANE, _READY_PANE, error_pane])
+    write_tmux_target(bridge_dir, socket_path=Path("/tmp/tmux.sock"), tmux_target="main")
+
+    with pytest.raises(RuntimeError, match="rejected the effort switch"):
+        bridge.inject_effort_command(bridge_dir, effort="max", timeout_s=0.1)
+
+
+def test_inject_effort_command_rejects_a_level_kiro_lacks(tmp_path: Path) -> None:
+    """A level outside kiro's ladder never reaches the pane."""
+    with pytest.raises(ValueError, match="unsupported kiro effort"):
+        bridge.inject_effort_command(tmp_path / "bridge", effort="minimal", timeout_s=0.1)
+
+
 _BOOTING_PANE = "old output\n────────────────\n\n Initializing · type to queue a message"
 
 

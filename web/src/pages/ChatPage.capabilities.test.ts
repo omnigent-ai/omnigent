@@ -237,12 +237,11 @@ describe("shouldShowEffortPicker", () => {
     );
   });
 
-  it("hides effort controls for kiro-native (model selection only)", () => {
-    // WHY: kiro exposes only launch-time --model selection; its --effort knob is
-    // not surfaced in the Web UI (deferred), so no effort dial.
-    expect(shouldShowEffortPicker({ labels: { "omnigent.wrapper": "kiro-native-ui" } })).toBe(
-      false,
-    );
+  it("shows kiro-native's effort ladder", () => {
+    // kiro takes --effort at launch and /effort in the live TUI.
+    const kiro = { labels: { "omnigent.wrapper": "kiro-native-ui" } };
+    expect(shouldShowEffortPicker(kiro)).toBe(true);
+    expect(effortLevelsForConv(kiro)).toEqual(["low", "medium", "high", "xhigh", "max"]);
   });
 });
 
