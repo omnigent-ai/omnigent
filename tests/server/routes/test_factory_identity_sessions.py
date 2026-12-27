@@ -7528,7 +7528,7 @@ async def test_clear_supersession_archives_only_a_replaced_identity(
             app.state, "feature_flags", resolve_feature_flags({"OMNIGENT_FEATURES": ""})
         )
     elif session_kind == "owner-flag-off":
-        monkeypatch.setattr(app.state.factory, "_enabled_for", lambda owner: owner != ALICE)
+        monkeypatch.setattr(app.state.factory, "_enabled_for", lambda _user_id: False)
         assert app.state.factory.may_be_enabled()
         assert not app.state.factory.enabled_for(ALICE)
     archive = AsyncMock(wraps=app.state.session_archive)
@@ -7548,7 +7548,7 @@ async def test_clear_supersession_archives_only_a_replaced_identity(
     assert identities.get_identity(project_id, identity_id).active_session_id == (
         source_id if session_kind == "binding-stayed" else target_id
     )
-    if session_kind in {"plain", "factory-off", "same-session"}:
+    if session_kind in {"plain", "factory-off", "owner-flag-off", "same-session"}:
         assert statements == []
 
 
