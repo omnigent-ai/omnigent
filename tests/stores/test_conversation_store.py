@@ -822,6 +822,19 @@ def test_create_and_get(conversation_store: SqlAlchemyConversationStore) -> None
     assert fetched.id == conv.id
 
 
+async def test_background_work_starts_as_a_named_task(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """By default a store starts background work as a plain task under the given name."""
+
+    async def work() -> str:
+        return "finished"
+
+    task = conversation_store.create_background_task(work(), name="continue-conv_1")
+    assert task.get_name() == "continue-conv_1"
+    assert await task == "finished"
+
+
 def test_create_persists_initial_labels_and_overrides(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

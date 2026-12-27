@@ -27,9 +27,10 @@ DELETE /v1/projects/{project_id}/memory/entry [omnigent.factory.beta.routes:memo
 DELETE /v1/projects/{project_id}/memory/entry [omnigent.factory.beta.routes:memory_routes.memory_delete] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 DELETE /v1/projects/{project_id}/slack/links/{binding_id} [omnigent.factory.beta.slack_link:add_routes.unlink_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 DELETE /v1/projects/{project_id}/slack/links/{binding_id} [omnigent.factory.beta.slack_link:add_routes.unlink_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._release | beta_factory_docs
-DELETE /v1/projects/{project_id}/slack/links/{binding_id} [omnigent.factory.beta.slack_link:add_routes.unlink_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._update_claim_metadata.write | beta_factory_docs
+DELETE /v1/projects/{project_id}/slack/links/{binding_id} [omnigent.factory.beta.slack_link:add_routes.unlink_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 DELETE /v1/projects/{project_id}/slack/links/{binding_id} [omnigent.factory.beta.slack_link:add_routes.unlink_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
 DELETE /v1/projects/{project_id}/slack/links/{binding_id} [omnigent.factory.beta.slack_link:add_routes.unlink_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.delete_with_claim.write | beta_factory_docs
+DELETE /v1/projects/{project_id}/slack/links/{binding_id} [omnigent.factory.beta.slack_link:add_routes.unlink_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 DELETE /v1/projects/{project_id}/slack/links/{binding_id} [omnigent.factory.beta.slack_link:add_routes.unlink_slack_channel] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.update_conversation_with_changes.update_metadata | omnigent_conversation_metadata[project_id]
 DELETE /v1/projects/{project_id}/slack/links/{binding_id} [omnigent.factory.beta.slack_link:add_routes.unlink_slack_channel] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._purge_deleted_task_page.write | scheduled_tasks
 DELETE /v1/projects/{project_id}/slack/links/{binding_id} [omnigent.factory.beta.slack_link:add_routes.unlink_slack_channel] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.delete.write | scheduled_tasks
@@ -310,6 +311,18 @@ POST /v1/projects/{project_id}/factory/mandate-proposals/{proposal_id}/accept-ed
 POST /v1/projects/{project_id}/factory/mandate-proposals/{proposal_id}/dismiss [omnigent.factory.beta.mandates:add_routes.dismiss] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._delete_doc.write | beta_factory_docs
 POST /v1/projects/{project_id}/factory/mandate-proposals/{proposal_id}/dismiss [omnigent.factory.beta.mandates:add_routes.dismiss] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 POST /v1/projects/{project_id}/factory/mandate-proposals/{proposal_id}/dismiss [omnigent.factory.beta.mandates:add_routes.dismiss] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/accept [omnigent.factory.beta.work_rules_tools:add_routes.accept] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._delete_doc.write | beta_factory_docs
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/accept [omnigent.factory.beta.work_rules_tools:add_routes.accept] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/accept [omnigent.factory.beta.work_rules_tools:add_routes.accept] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/accept [omnigent.factory.beta.work_rules_tools:add_routes.accept] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/accept [omnigent.factory.beta.work_rules_tools:add_routes.accept] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/accept [omnigent.factory.beta.work_rules_tools:add_routes.accept] | omnigent.factory.identity_store:insert_lead_if_missing | project_identities
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/accept [omnigent.factory.beta.work_rules_tools:add_routes.accept] | omnigent.factory.project_settings:SqlAlchemyFactorySettingsStore.update.write | projects
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/dismiss [omnigent.factory.beta.work_rules_tools:add_routes.dismiss] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._delete_doc.write | beta_factory_docs
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/dismiss [omnigent.factory.beta.work_rules_tools:add_routes.dismiss] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/dismiss [omnigent.factory.beta.work_rules_tools:add_routes.dismiss] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/dismiss [omnigent.factory.beta.work_rules_tools:add_routes.dismiss] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
+POST /v1/projects/{project_id}/factory/work-rules-proposals/{proposal_id}/dismiss [omnigent.factory.beta.work_rules_tools:add_routes.dismiss] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 POST /v1/projects/{project_id}/files [omnigent.factory.file_routes:create_file_router.save_file] | omnigent.factory.file_folders:register_folder.write | files
 POST /v1/projects/{project_id}/files [omnigent.factory.file_routes:create_file_router.save_file] | omnigent.factory.file_lifecycle:FactoryFileLifecycle.finish_delete | files
 POST /v1/projects/{project_id}/files [omnigent.factory.file_routes:create_file_router.save_file] | omnigent.factory.file_lifecycle:FactoryFileLifecycle.publish | files
@@ -359,23 +372,29 @@ POST /v1/projects/{project_id}/identities/{identity_id}/session [omnigent.factor
 POST /v1/projects/{project_id}/identities/{identity_id}/session/stop [omnigent.factory.identity_sessions:create_identity_session_router.stop_session] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
 POST /v1/projects/{project_id}/slack/links [omnigent.factory.beta.slack_link:add_routes.link_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 POST /v1/projects/{project_id}/slack/links [omnigent.factory.beta.slack_link:add_routes.link_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._release | beta_factory_docs
-POST /v1/projects/{project_id}/slack/links [omnigent.factory.beta.slack_link:add_routes.link_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._update_claim_metadata.write | beta_factory_docs
 POST /v1/projects/{project_id}/slack/links [omnigent.factory.beta.slack_link:add_routes.link_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 POST /v1/projects/{project_id}/slack/links [omnigent.factory.beta.slack_link:add_routes.link_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
+POST /v1/projects/{project_id}/slack/links [omnigent.factory.beta.slack_link:add_routes.link_slack_channel] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 POST /v1/projects/{project_id}/slack/links [omnigent.factory.beta.slack_link:add_routes.link_slack_channel] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._purge_deleted_task_page.write | scheduled_tasks
 POST /v1/projects/{project_id}/slack/links [omnigent.factory.beta.slack_link:add_routes.link_slack_channel] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._refresh_schedule | scheduled_tasks
 POST /v1/projects/{project_id}/slack/links [omnigent.factory.beta.slack_link:add_routes.link_slack_channel] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.delete.write | scheduled_tasks
 POST /v1/projects/{project_id}/slack/links [omnigent.factory.beta.slack_link:add_routes.link_slack_channel] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.update.write | scheduled_tasks
-POST /v1/projects/{project_id}/slack/links/{binding_id}/pause [omnigent.factory.beta.slack_link:add_routes.pause_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._update_claim_metadata.write | beta_factory_docs
+POST /v1/projects/{project_id}/slack/links/{binding_id}/pause [omnigent.factory.beta.slack_link:add_routes.pause_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+POST /v1/projects/{project_id}/slack/links/{binding_id}/pause [omnigent.factory.beta.slack_link:add_routes.pause_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 POST /v1/projects/{project_id}/slack/links/{binding_id}/pause [omnigent.factory.beta.slack_link:add_routes.pause_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
-POST /v1/projects/{project_id}/slack/links/{binding_id}/repair [omnigent.factory.beta.slack_link:add_routes.repair_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._update_claim_metadata.write | beta_factory_docs
+POST /v1/projects/{project_id}/slack/links/{binding_id}/pause [omnigent.factory.beta.slack_link:add_routes.pause_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
+POST /v1/projects/{project_id}/slack/links/{binding_id}/repair [omnigent.factory.beta.slack_link:add_routes.repair_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+POST /v1/projects/{project_id}/slack/links/{binding_id}/repair [omnigent.factory.beta.slack_link:add_routes.repair_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 POST /v1/projects/{project_id}/slack/links/{binding_id}/repair [omnigent.factory.beta.slack_link:add_routes.repair_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
+POST /v1/projects/{project_id}/slack/links/{binding_id}/repair [omnigent.factory.beta.slack_link:add_routes.repair_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 POST /v1/projects/{project_id}/slack/links/{binding_id}/repair [omnigent.factory.beta.slack_link:add_routes.repair_slack_manager] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._purge_deleted_task_page.write | scheduled_tasks
 POST /v1/projects/{project_id}/slack/links/{binding_id}/repair [omnigent.factory.beta.slack_link:add_routes.repair_slack_manager] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._refresh_schedule | scheduled_tasks
 POST /v1/projects/{project_id}/slack/links/{binding_id}/repair [omnigent.factory.beta.slack_link:add_routes.repair_slack_manager] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.delete.write | scheduled_tasks
 POST /v1/projects/{project_id}/slack/links/{binding_id}/repair [omnigent.factory.beta.slack_link:add_routes.repair_slack_manager] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.update.write | scheduled_tasks
-POST /v1/projects/{project_id}/slack/links/{binding_id}/resume [omnigent.factory.beta.slack_link:add_routes.resume_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._update_claim_metadata.write | beta_factory_docs
+POST /v1/projects/{project_id}/slack/links/{binding_id}/resume [omnigent.factory.beta.slack_link:add_routes.resume_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
+POST /v1/projects/{project_id}/slack/links/{binding_id}/resume [omnigent.factory.beta.slack_link:add_routes.resume_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 POST /v1/projects/{project_id}/slack/links/{binding_id}/resume [omnigent.factory.beta.slack_link:add_routes.resume_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
+POST /v1/projects/{project_id}/slack/links/{binding_id}/resume [omnigent.factory.beta.slack_link:add_routes.resume_slack_manager] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 POST /v1/projects/{project_id}/tickets/intake [omnigent.factory.intake_routes:create_intake_router.file] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 POST /v1/projects/{project_id}/tickets/intake [omnigent.factory.intake_routes:create_intake_router.file] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 POST /v1/projects/{project_id}/tickets/intake [omnigent.factory.intake_routes:create_intake_router.file] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.record_ticket_intake.write | beta_factory_events
@@ -566,16 +585,17 @@ worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnige
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:_update_notifications | project_ticket_events
 worker/hook [omnigent.factory.runtime:FactoryRuntime._sessions_deleted] | omnigent.factory.identity_store:SqlAlchemyProjectIdentityStore.release_active_session.write | project_identities
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
-worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._update_claim_metadata.write | beta_factory_docs
+worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.add_to_totals.write | beta_factory_docs
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
+worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._refresh_schedule | scheduled_tasks
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_hooks] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.update.write | scheduled_tasks
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._purge_documents.write | beta_factory_docs
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._purge_events.write | beta_factory_events
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._purge_worker_leases.write | beta_factory_queue
-worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._update_claim_metadata.write | beta_factory_docs
+worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.acquire_lease.write | beta_factory_queue
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.checkpoint_lease.write | beta_factory_queue
@@ -584,13 +604,14 @@ worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omn
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.release_lease.write | beta_factory_queue
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.retire_queue_rows.write | beta_factory_queue
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.sweep_claims.write | beta_factory_docs
+worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore._purge_deleted_task_page.write | scheduled_tasks
 worker/hook [omnigent.factory.runtime:FactoryRuntime.start_beta_retention] | omnigent.stores.scheduled_task_store.sqlalchemy_store:SqlAlchemyScheduledTaskStore.delete.write | scheduled_tasks
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._move_counter | beta_factory_docs
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._purge_documents.write | beta_factory_docs
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._purge_events.write | beta_factory_events
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._purge_worker_leases.write | beta_factory_queue
-worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._update_claim_metadata.write | beta_factory_docs
+worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore._upsert | beta_factory_docs
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.acquire_lease.write | beta_factory_queue
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.add_to_totals.write | beta_factory_docs
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.append_events.write | beta_factory_events
@@ -600,6 +621,7 @@ worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.s
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.release_lease.write | beta_factory_queue
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.retire_queue_rows.write | beta_factory_queue
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.sweep_claims.write | beta_factory_docs
+worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.identity_store:SqlAlchemyProjectIdentityStore.release_active_session.write | project_identities
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_ticket_events
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_tickets

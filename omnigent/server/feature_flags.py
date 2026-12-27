@@ -995,8 +995,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.MANAGED_RESUME_SINGLE_FLIGHT,
         description=(
             "Resume a dormant managed host once across server replicas: each resume claims "
-            "a shared lease, and a wake no request started skips a running sandbox whose "
-            "host is live on another replica"
+            "a shared lease and compatible same-session wakes share a task. Automatic "
+            "wakes with provider status for that sandbox leave running sandboxes alone and defer "
+            "when status is unknown or lookup fails; only confirmed stopped status "
+            "permits restart. Sandboxes without a status hook resume as before. Automatic "
+            "wakes do not repair a dead host process in a running sandbox; explicit "
+            "repair and host-preserving resumes keep their existing behavior"
         ),
         owner="server",
         review_by_release="0.34.0",

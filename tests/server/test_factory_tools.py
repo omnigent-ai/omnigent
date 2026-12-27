@@ -220,6 +220,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             ("file_view", {"file_id": "0" * 32}),
             ("file_comments", {"action": "list", "file_id": "0" * 32}),
             ("home_space_set", {"space_id": "overview_1"}),
+            ("home_space_suggest", {"space_id": "overview_1"}),
         ):
             called = await _rpc(
                 client, agent, "tools/call", {"name": name, "arguments": arguments}
@@ -322,6 +323,8 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "slack_thread_reply_slot",
         "slack_thread_reply_record",
         "line_stats_record",
+        "work_rules_get",
+        "work_rules_set",
         "kpis_get",
         "kpi_values_get",
         "spend_attribution_get",
