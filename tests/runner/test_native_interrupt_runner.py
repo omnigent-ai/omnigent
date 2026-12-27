@@ -999,20 +999,14 @@ def _labels_client(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "labels",
-    [{"omnigent.wrapper": "claude-code-native-ui"}, None],
-    ids=["top_level_session", "label_lookup_failed"],
-)
 async def test_claude_stop_is_idempotent_without_advertised_tmux(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     register_parked_forwarder: Callable[[str], asyncio.Task[None]],
-    labels: dict[str, str] | None,
 ) -> None:
     """An already-absent Claude pane still completes stop teardown, forwarder included."""
     isolate_native_bridge_roots(tmp_path, monkeypatch)
-    client, requests = _labels_client(labels)
+    client, requests = _labels_client({"omnigent.wrapper": "claude-code-native-ui"})
 
     async with client:
         runner, captured = _make_runner(server_client=client)
@@ -1028,23 +1022,38 @@ async def test_claude_stop_is_idempotent_without_advertised_tmux(
 
 
 @pytest.mark.asyncio
-async def test_claude_stop_refuses_subagent_without_its_own_pane(
+@pytest.mark.parametrize(
+    ("labels", "status_code", "error"),
+    [
+        (
+            {"omnigent.wrapper": "claude-code-native-ui-subagent"},
+            409,
+            "claude_native_subagent_stop_unsupported",
+        ),
+        (None, 503, "claude_native_stop_labels_unavailable"),
+    ],
+    ids=["subagent_mirror", "label_lookup_failed"],
+)
+async def test_claude_stop_without_its_own_pane_is_not_confirmed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     register_parked_forwarder: Callable[[str], asyncio.Task[None]],
+    labels: dict[str, str] | None,
+    status_code: int,
+    error: str,
 ) -> None:
-    """A Claude Code sub-agent has no pane, so a missing pane is not proof it stopped."""
+    """A missing pane is not proof of a stop for a sub-agent, or when labels are unreadable."""
     isolate_native_bridge_roots(tmp_path, monkeypatch)
-    client, requests = _labels_client({"omnigent.wrapper": "claude-code-native-ui-subagent"})
+    client, requests = _labels_client(labels)
 
     async with client:
         runner, captured = _make_runner(server_client=client)
         forwarder = register_parked_forwarder("conv_cn_sub")
         resp = await runner.stop("claude-native", "conv_cn_sub")
 
-    assert resp is not None and resp.status_code == 409
+    assert resp is not None and resp.status_code == status_code
     assert [r.url.path for r in requests] == ["/v1/sessions/conv_cn_sub/labels"]
-    assert json.loads(bytes(resp.body))["error"] == "claude_native_subagent_stop_unsupported"
+    assert json.loads(bytes(resp.body))["error"] == error
     assert captured["wakes"] == []
     assert [e for _, e in captured["published"] if e.get("status") == "idle"] == []
     assert not forwarder.done()

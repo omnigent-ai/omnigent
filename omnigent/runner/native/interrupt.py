@@ -715,8 +715,17 @@ class NativeInterruptRunner:
         try:
             await asyncio.to_thread(kill_session, bridge_dir, timeout_s=1.0)
         except TmuxSessionNotAdvertised:
-            wrapper_label = (labels or {}).get(WRAPPER_LABEL_KEY)
-            if native_cancel_capability(wrapper_label) == "parent_owned":
+            if labels is None:
+                # The bridge id fell back to the session id, so a missing pane
+                # does not prove the session stopped.
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "error": "claude_native_stop_labels_unavailable",
+                        "detail": "Could not read the session labels to confirm the stop.",
+                    },
+                )
+            if native_cancel_capability(labels.get(WRAPPER_LABEL_KEY)) == "parent_owned":
                 # A Claude Code sub-agent never has its own pane, so a missing
                 # pane does not mean it stopped.
                 return JSONResponse(
