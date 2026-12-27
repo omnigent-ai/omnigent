@@ -212,3 +212,38 @@ describe("ComposerAddMenu's placement", () => {
     expect(await placement(menu)).toBe("translate(32px, 394px)");
   });
 });
+
+describe("ComposerAddMenu's Files and images", () => {
+  afterEach(cleanup);
+
+  const pickFiles = (pointerType: string) => {
+    const item = screen.getByRole("menuitem", { name: "Files and images" });
+    fireEvent.pointerDown(item, { pointerType, button: 0 });
+    fireEvent.click(item);
+  };
+
+  it("keeps the menu up while a touch opens the picker, so iOS anchors it at the row", () => {
+    const { onAttach } = renderMenu();
+    pickFiles("touch");
+    expect(onAttach).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("composer-add-menu")).toBeInTheDocument();
+  });
+
+  it.each(["change", "cancel"])("closes the menu once the picker reports %s", async (type) => {
+    renderMenu();
+    pickFiles("touch");
+    const input = document.createElement("input");
+    input.type = "file";
+    document.body.append(input);
+    fireEvent(input, new Event(type, { bubbles: true }));
+    await waitFor(() => expect(screen.queryByTestId("composer-add-menu")).toBeNull());
+    input.remove();
+  });
+
+  it("closes the menu at once for a mouse, as before", async () => {
+    const { onAttach } = renderMenu();
+    pickFiles("mouse");
+    expect(onAttach).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByTestId("composer-add-menu")).toBeNull());
+  });
+});

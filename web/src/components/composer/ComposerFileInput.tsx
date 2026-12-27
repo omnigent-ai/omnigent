@@ -1,8 +1,8 @@
 import { type ComponentPropsWithoutRef, forwardRef } from "react";
 
 /**
- * The attach menu's file picker. Keep it laid out over the + trigger, not display:none:
- * iOS anchors the picker menu to this box, and an empty box falls back to the tapped row.
+ * The attach menu's file picker, laid out over the + trigger rather than display:none.
+ * Newer iOS anchors the picker to this box; older iOS uses the tap, which the menu keeps up.
  */
 export const ComposerFileInput = forwardRef<
   HTMLInputElement,

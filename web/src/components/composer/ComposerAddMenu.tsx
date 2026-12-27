@@ -162,6 +162,23 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
       window.removeEventListener("resize", measure);
     };
   }, [open, measure]);
+  // iOS places the file picker at the tap, so a touch keeps the tapped row up until it closes.
+  const attachPointerTypeRef = useRef<string | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const closeWithPicker = (event: Event) => {
+      if (!(event.target instanceof HTMLInputElement) || event.target.type !== "file") return;
+      setPickerOpen(false);
+      setOpen(false);
+    };
+    document.addEventListener("change", closeWithPicker, true);
+    document.addEventListener("cancel", closeWithPicker, true);
+    return () => {
+      document.removeEventListener("change", closeWithPicker, true);
+      document.removeEventListener("cancel", closeWithPicker, true);
+    };
+  }, [pickerOpen]);
 
   return (
     <DropdownMenu
@@ -171,6 +188,7 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
           measure();
           onOpen?.();
         } else {
+          setPickerOpen(false);
           setShowProjects(false);
           setShowWorkflows(false);
         }
@@ -256,7 +274,17 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
               <div className="px-2 py-1 text-xs leading-4 text-muted-foreground">Add</div>
               <DropdownMenuItem
                 className="mobile-touch-target"
-                onSelect={onAttach}
+                onPointerDown={(event) => {
+                  attachPointerTypeRef.current = event.pointerType;
+                }}
+                onSelect={(event) => {
+                  if (attachPointerTypeRef.current === "touch") {
+                    event.preventDefault();
+                    setPickerOpen(true);
+                  }
+                  attachPointerTypeRef.current = null;
+                  onAttach();
+                }}
                 disabled={unavailable("attach")}
               >
                 <span className="flex size-4 shrink-0 items-center justify-center">
