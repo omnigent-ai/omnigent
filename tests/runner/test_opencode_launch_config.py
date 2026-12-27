@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 import omnigent.harnesses.opencode_native.app_server as app_server
 import omnigent.harnesses.opencode_native.bridge as bridge
 import omnigent.harnesses.opencode_native.provider as provider
+import omnigent.onboarding.opencode_auth as opencode_auth
 import omnigent.runner._entry as runner_entry
 import omnigent.runner.native.orchestration as orchestration
+from omnigent.entities.session_resources import SessionResourceView
+from omnigent.harnesses.opencode_native.client import OpenCodeClientError, OpenCodeSession
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec import AgentSpec, MCPServerConfig
 
@@ -29,25 +34,62 @@ class _FakeServer:
         raise _StopBeforeBoot
 
 
-class _StopAtSessionResolve(Exception):
-    pass
-
-
 class _FakeOpenCodeClient:
+    """Model the credential state of a fresh OpenCode server."""
+
     def __init__(self) -> None:
+        """Start with no connections or injected failures."""
+        self.events: list[str] = []
+        self.credentials: dict[str, str] = {}
+        self.list_fails = False
+        self.rejected_keys: set[str] = set()
         self.aclosed = False
 
+    async def list_integrations(self) -> list[dict[str, object]]:
+        """Load the integrations before the first connection attempt."""
+        self.events.append("list")
+        if self.list_fails:
+            raise OpenCodeClientError("list failed", status_code=503)
+        return [
+            {"id": provider_id, "connections": [{"type": "credential"}]}
+            for provider_id in self.credentials
+        ]
+
+    async def connect_provider_key(self, provider_id: str, api_key: str, **kwargs: Any) -> bool:
+        """Save a key only when OpenCode accepts it."""
+        self.events.append(provider_id)
+        if api_key in self.rejected_keys:
+            raise OpenCodeClientError("connection failed", status_code=400)
+        self.credentials[provider_id] = api_key
+        return True
+
+    async def create_session(self, **kwargs: Any) -> OpenCodeSession:
+        """Return a session that the runner can persist."""
+        self.events.append("create")
+        return OpenCodeSession(id="ses_launch")
+
     async def aclose(self) -> None:
+        """Record the end of the client session."""
         self.aclosed = True
 
 
 class _FakeStartedServer:
     """A fake server whose ``start()`` succeeds so the launch reaches ``client()``."""
 
-    def __init__(self, **kwargs: Any) -> None:
-        self.kwargs = kwargs
+    base_url = "http://127.0.0.1:4096"
+    auth_secret = "secret"
+    opencode_path = "opencode"
+    process = None
+
+    def __init__(
+        self, *, bridge_dir: Path, client: _FakeOpenCodeClient | None = None, **kwargs: Any
+    ) -> None:
+        """Use the same isolated directories as the runner."""
+        self.xdg_data_home = bridge.xdg_data_home_for_bridge_dir(bridge_dir)
+        self.xdg_config_home = bridge.xdg_config_home_for_bridge_dir(bridge_dir)
+        self.xdg_state_home = bridge.xdg_state_home_for_bridge_dir(bridge_dir)
         self.closed = False
-        self._client = _FakeOpenCodeClient()
+        self._client = client or _FakeOpenCodeClient()
 
     async def start(self) -> None:
         return None
@@ -59,19 +101,17 @@ class _FakeStartedServer:
         self.closed = True
 
 
-async def _integration_list_unavailable(client: Any) -> frozenset[str] | None:
-    # The env-key fallback then keeps the seeded provider ids.
-    return None
-
-
 @pytest.fixture
-def launch_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
+def launch_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Isolate user credentials and return the test user's auth.json path."""
     monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "bridges")
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "no-user-config"))
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://omnigent.test")
-    seeded: list[Path] = []
-    monkeypatch.setattr(bridge, "seed_opencode_auth", lambda d: seeded.append(d))
-    monkeypatch.setattr(bridge, "restore_user_api_keys", _integration_list_unavailable)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "user-data"))
+    monkeypatch.delenv("OPENCODE_DB", raising=False)
+    for _provider_id, _label, var in opencode_auth._ENV_PROVIDER_VARS:
+        monkeypatch.delenv(var, raising=False)
+    opencode_auth.opencode_data_dir().mkdir(parents=True)
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
     monkeypatch.setattr(provider, "resolve_bound_opencode_gateway", lambda **k: None)
     monkeypatch.setattr(provider, "resolve_databricks_gateway", lambda *a, **k: None)
@@ -79,18 +119,18 @@ def launch_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any
     monkeypatch.setattr(runner_entry, "_make_auth_token_factory", lambda *a, **k: None)
     monkeypatch.setattr(app_server, "OpenCodeNativeServer", _FakeServer)
 
-    async def _launch_config(**kwargs: Any) -> Any:
-        return orchestration._OpenCodeNativeLaunchConfig(
-            workspace=tmp_path,
-            policy_server_url="http://omnigent.test",
-            terminal_launch_args=[],
-            model_override="anthropic/claude-sonnet-4-5",
-            external_session_id=None,
-            fork_carry_history=False,
-        )
-
-    monkeypatch.setattr(orchestration, "_opencode_native_launch_config", _launch_config)
-    return {"seeded": seeded}
+    config = orchestration._OpenCodeNativeLaunchConfig(
+        workspace=tmp_path,
+        policy_server_url="http://omnigent.test",
+        terminal_launch_args=[],
+        model_override="anthropic/claude-sonnet-4-5",
+        external_session_id=None,
+        fork_carry_history=False,
+    )
+    monkeypatch.setattr(
+        orchestration, "_opencode_native_launch_config", AsyncMock(return_value=config)
+    )
+    return opencode_auth.opencode_auth_path()
 
 
 async def _launch_until_boot(*, client_surface: str | None = None, **kwargs: Any) -> Path:
@@ -104,14 +144,12 @@ async def _launch_until_boot(*, client_surface: str | None = None, **kwargs: Any
 
 
 async def test_launch_writes_v2_config_with_ask_all_permissions(
-    launch_env: dict[str, Any],
+    launch_env: Path,
 ) -> None:
-    async def _ensure_relay(*args: Any, **kwargs: Any) -> None:
-        return None
-
+    launch_env.write_text('{"anthropic": {"type": "api", "key": "saved"}}', encoding="utf-8")
     bridge_dir = await _launch_until_boot(
         server_client=object(),
-        ensure_comment_relay=_ensure_relay,
+        ensure_comment_relay=AsyncMock(),
         agent_spec=AgentSpec(spec_version=1, name="rules", instructions="Agent rules."),
     )
     xdg = bridge_dir / "xdg-config"
@@ -126,12 +164,12 @@ async def test_launch_writes_v2_config_with_ask_all_permissions(
     assert "Embedded browser: the browser_navigate" in agents_md
     assert written["model"] == "anthropic/claude-sonnet-4-5"
     assert not {"provider", "permission", "plugin"} & set(written)
-    assert launch_env["seeded"] == [bridge_dir]
+    assert bridge.seeded_provider_ids(bridge_dir) == {"anthropic"}
 
 
 @pytest.mark.parametrize("declared_server", [False, True], ids=["minimal", "declared-tool"])
 async def test_launch_scopes_mcp_to_agent_and_omnigent_relay(
-    launch_env: dict[str, Any],
+    launch_env: Path,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     declared_server: bool,
@@ -197,7 +235,7 @@ async def test_launch_scopes_mcp_to_agent_and_omnigent_relay(
 
 
 async def test_launch_without_server_still_writes_ask_all_config(
-    launch_env: dict[str, Any],
+    launch_env: Path,
 ) -> None:
     bridge_dir = await _launch_until_boot()
     written = json.loads(
@@ -209,7 +247,7 @@ async def test_launch_without_server_still_writes_ask_all_config(
 
 
 async def test_launch_adopts_managed_connect_providers_plugins_and_model(
-    launch_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    launch_env: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     import omnigent.host.databricks_credential as databricks_credential
 
@@ -247,115 +285,97 @@ async def test_launch_adopts_managed_connect_providers_plugins_and_model(
     assert written["permissions"] == [{"action": "*", "resource": "*", "effect": "ask"}]
 
 
-async def test_launch_connects_env_provider_keys_before_resolving_session(
-    launch_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+async def _launch_with_client(
+    monkeypatch: pytest.MonkeyPatch, client: _FakeOpenCodeClient
 ) -> None:
-    monkeypatch.setattr(app_server, "OpenCodeNativeServer", _FakeStartedServer)
-    monkeypatch.setattr(bridge, "seeded_provider_ids", lambda bridge_dir: frozenset({"anthropic"}))
-
-    calls: list[tuple[Any, frozenset[str]]] = []
-    resolve_calls: list[str] = []
-
-    async def _fake_connect_env_provider_keys(client: Any, *, stored: Any = ()) -> list[str]:
-        calls.append((client, frozenset(stored)))
-        return []
-
-    async def _fake_resolve(**kwargs: Any) -> str:
-        resolve_calls.append("reached")
-        raise _StopAtSessionResolve
-
-    monkeypatch.setattr(bridge, "connect_env_provider_keys", _fake_connect_env_provider_keys)
-    monkeypatch.setattr(orchestration, "_resolve_opencode_session", _fake_resolve)
-
-    with pytest.raises(_StopAtSessionResolve):
-        await orchestration._auto_create_opencode_terminal(
-            "conv_launch", SessionResourceRegistry(), lambda *a: None
-        )
-
-    assert len(calls) == 1
-    assert calls[0][1] == frozenset({"anthropic"})
-    assert resolve_calls == ["reached"]
-
-
-class _LaunchStepRecorder:
-    """Records the order of the launch steps that follow ``server.start()``."""
-
-    def __init__(self) -> None:
-        self.order: list[str] = []
-        self.env_stored: frozenset[str] | None = None
-
-    async def restore_user_api_keys(self, client: Any) -> frozenset[str] | None:
-        self.order.append("restore")
-        return frozenset({"openai"})
-
-    async def connect_env_provider_keys(self, client: Any, *, stored: Any = ()) -> list[str]:
-        self.order.append("env")
-        self.env_stored = frozenset(stored)
-        return []
-
-    async def resolve_opencode_session(self, **kwargs: Any) -> str:
-        self.order.append("resolve")
-        raise _StopAtSessionResolve
-
-
-async def _failing_restore_user_api_keys(client: Any) -> list[str]:
-    raise RuntimeError("restore boom")
-
-
-async def test_launch_restores_user_api_keys_before_env_keys(
-    launch_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(app_server, "OpenCodeNativeServer", _FakeStartedServer)
-    recorder = _LaunchStepRecorder()
-    monkeypatch.setattr(bridge, "restore_user_api_keys", recorder.restore_user_api_keys)
-    monkeypatch.setattr(bridge, "connect_env_provider_keys", recorder.connect_env_provider_keys)
+    """Run the launch through session creation without opening a terminal."""
     monkeypatch.setattr(
-        orchestration, "_resolve_opencode_session", recorder.resolve_opencode_session
+        app_server, "OpenCodeNativeServer", partial(_FakeStartedServer, client=client)
     )
+    monkeypatch.setattr(orchestration, "_AUTO_OPENCODE_SERVERS", {})
+    registry = SessionResourceRegistry()
+    view = SessionResourceView(
+        id="term", type="terminal", session_id="conv_launch", name="opencode"
+    )
+    monkeypatch.setattr(registry, "launch_auxiliary_terminal", AsyncMock(return_value=view))
 
-    with pytest.raises(_StopAtSessionResolve):
-        await orchestration._auto_create_opencode_terminal(
-            "conv_launch", SessionResourceRegistry(), lambda *a: None
-        )
+    await orchestration._auto_create_opencode_terminal("conv_launch", registry, Mock())
 
-    assert recorder.order == ["restore", "env", "resolve"]
-    # Env keys skip what the session holds, not every seeded provider.
-    assert recorder.env_stored == frozenset({"openai"})
+    state = bridge.read_bridge_state(bridge.bridge_dir_for_bridge_id("conv_launch"))
+    assert state is not None and state.opencode_session_id == "ses_launch"
+    assert client.aclosed
+
+
+async def test_launch_connects_env_provider_keys_before_resolving_session(
+    launch_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cold server needs the integration list even without saved keys."""
+    client = _FakeOpenCodeClient()
+    client.credentials["anthropic"] = "existing"
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "shadowed")
+    monkeypatch.setenv("OPENAI_API_KEY", "env")
+
+    await _launch_with_client(monkeypatch, client)
+
+    assert client.events == ["list", "openai", "create"]
+    assert client.credentials == {"anthropic": "existing", "openai": "env"}
+
+
+@pytest.mark.parametrize("list_fails", [False, True], ids=["cold-start", "list-failed"])
+async def test_launch_restores_user_api_keys_before_env_keys(
+    launch_env: Path, monkeypatch: pytest.MonkeyPatch, list_fails: bool
+) -> None:
+    """Only a failed list makes the environment fallback trust all seeded IDs."""
+    launch_env.write_text(
+        json.dumps(
+            {
+                "anthropic": {"type": "api", "key": "saved"},
+                "openai": {"type": "oauth", "access": "a", "refresh": "r", "expires": 99},
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = _FakeOpenCodeClient()
+    client.list_fails = list_fails
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "shadowed")
+    monkeypatch.setenv("OPENAI_API_KEY", "oauth-fallback")
+    monkeypatch.setenv("GROQ_API_KEY", "env")
+
+    await _launch_with_client(monkeypatch, client)
+
+    if list_fails:
+        assert client.events == ["list", "groq", "create"]
+        assert client.credentials == {"groq": "env"}
+    else:
+        assert client.events == ["list", "anthropic", "openai", "groq", "create"]
+        assert client.credentials == {
+            "anthropic": "saved",
+            "openai": "oauth-fallback",
+            "groq": "env",
+        }
 
 
 async def test_launch_survives_credential_hand_off_failures(
-    launch_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    launch_env: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(app_server, "OpenCodeNativeServer", _FakeStartedServer)
-    monkeypatch.setattr(bridge, "seeded_provider_ids", lambda bridge_dir: frozenset())
+    """A failed restore allows an env key, and a failed env key does not block launch."""
+    launch_env.write_text('{"anthropic": {"type": "api", "key": "saved"}}', encoding="utf-8")
+    client = _FakeOpenCodeClient()
+    client.rejected_keys = {"saved", "rejected"}
+    monkeypatch.setenv("OPENAI_API_KEY", "rejected")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fallback")
 
-    resolve_calls: list[str] = []
+    await _launch_with_client(monkeypatch, client)
 
-    async def _fake_connect_env_provider_keys(client: Any, *, stored: Any = ()) -> list[str]:
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(bridge, "restore_user_api_keys", _failing_restore_user_api_keys)
-
-    async def _fake_resolve(**kwargs: Any) -> str:
-        resolve_calls.append("reached")
-        raise _StopAtSessionResolve
-
-    monkeypatch.setattr(bridge, "connect_env_provider_keys", _fake_connect_env_provider_keys)
-    monkeypatch.setattr(orchestration, "_resolve_opencode_session", _fake_resolve)
-
-    with pytest.raises(_StopAtSessionResolve):
-        await orchestration._auto_create_opencode_terminal(
-            "conv_launch", SessionResourceRegistry(), lambda *a: None
-        )
-
-    assert resolve_calls == ["reached"]
+    assert client.events == ["list", "anthropic", "openai", "anthropic", "create"]
+    assert client.credentials == {"anthropic": "fallback"}
 
 
 @pytest.mark.parametrize(
     "instructions", [None, "Project guidance."], ids=["no-provider", "provider"]
 )
 async def test_cold_boot_agents_md_ends_with_the_session_instructions(
-    launch_env: dict[str, Any],
+    launch_env: Path,
     latest_instructions: dict[str, str],
     tmp_path: Path,
     instructions: str | None,
@@ -395,7 +415,7 @@ async def test_cold_boot_agents_md_ends_with_the_session_instructions(
 
 
 async def test_cancelled_launch_publishes_its_bridge_state_before_closing_the_server(
-    launch_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    launch_env: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Cancelling during the state write waits for it, so nothing lands after teardown."""
     import asyncio
@@ -405,10 +425,6 @@ async def test_cancelled_launch_publishes_its_bridge_state_before_closing_the_se
     from omnigent.native import native_bridge_common
 
     class _PublishingServer(_FakeStartedServer):
-        base_url = "http://127.0.0.1:4096"
-        auth_secret = "secret"
-        xdg_data_home = tmp_path / "data"
-        xdg_config_home = tmp_path / "config"
         process = SimpleNamespace(pid=4242)
         process_start_id = "linux:boot:1"
 
@@ -417,9 +433,6 @@ async def test_cancelled_launch_publishes_its_bridge_state_before_closing_the_se
     def _server(**kwargs: Any) -> _PublishingServer:
         servers.append(_PublishingServer(**kwargs))
         return servers[-1]
-
-    async def _no_keys(client: Any, *, stored: Any = ()) -> list[str]:
-        return []
 
     bridge_dir = bridge.bridge_dir_for_bridge_id("conv_launch")
     lock_held, release = threading.Event(), threading.Event()
@@ -438,8 +451,6 @@ async def test_cancelled_launch_publishes_its_bridge_state_before_closing_the_se
         return "ses_launch"
 
     monkeypatch.setattr(app_server, "OpenCodeNativeServer", _server)
-    monkeypatch.setattr(bridge, "seeded_provider_ids", lambda bridge_dir: frozenset())
-    monkeypatch.setattr(bridge, "connect_env_provider_keys", _no_keys)
     monkeypatch.setattr(orchestration, "_resolve_opencode_session", _resolve)
     monkeypatch.setattr(orchestration, "_AUTO_OPENCODE_SERVERS", {})
     launch = asyncio.create_task(

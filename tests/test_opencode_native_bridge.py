@@ -708,40 +708,27 @@ class _IntegrationClient:
 
 
 async def test_restore_user_api_keys_connects_only_missing_and_survives_failures() -> None:
-    client = _IntegrationClient(present=["anthropic"], fail="groq")
+    """Only stored credentials block restoration, even with no user keys."""
+    client = _IntegrationClient(present=["anthropic"], env_only=["openai"], fail="groq")
+    assert await bridge.restore_user_api_keys(client, api_keys={}) == frozenset({"anthropic"})
+    assert client.connected == []
+
     held = await bridge.restore_user_api_keys(
         client,
         api_keys={
             "anthropic": OpenCodeApiKey("API key", "a"),
             "groq": OpenCodeApiKey("API key", "g"),
             "openai": OpenCodeApiKey("API key", "o"),
+            "azure": OpenCodeApiKey("Work", "k", {"resourceName": "res"}),
         },
     )
     # anthropic already had a credential; groq failed, so the session lacks it.
-    assert held == frozenset({"anthropic", "openai"})
+    assert held == frozenset({"anthropic", "openai", "azure"})
     assert client.connected == [
         ("groq", "g", "API key", None),
         ("openai", "o", "API key", None),
+        ("azure", "k", "Work", {"resourceName": "res"}),
     ]
-
-
-async def test_restore_user_api_keys_sends_the_key_form_answers() -> None:
-    client = _IntegrationClient(present=[])
-    held = await bridge.restore_user_api_keys(
-        client, api_keys={"azure": OpenCodeApiKey("Work", "k", {"resourceName": "res"})}
-    )
-    assert held == frozenset({"azure"})
-    assert client.connected == [("azure", "k", "Work", {"resourceName": "res"})]
-
-
-async def test_restore_user_api_keys_restores_over_an_env_connection() -> None:
-    """An env connection is not a stored credential, so the user's key is still stored."""
-    client = _IntegrationClient(present=[], env_only=["openai"])
-    held = await bridge.restore_user_api_keys(
-        client, api_keys={"openai": OpenCodeApiKey("API key", "o")}
-    )
-    assert held == frozenset({"openai"})
-    assert client.connected == [("openai", "o", "API key", None)]
 
 
 async def test_restore_user_api_keys_failure_log_omits_the_key(
@@ -788,12 +775,6 @@ async def test_restore_user_api_keys_never_posts_oauth_logins(
     client = _IntegrationClient(present=[])
     assert await bridge.restore_user_api_keys(client) == frozenset({"groq"})
     assert client.connected == [("groq", "g", "API key", None)]
-
-
-async def test_restore_user_api_keys_reports_present_without_user_keys() -> None:
-    client = _IntegrationClient(present=["anthropic"])
-    assert await bridge.restore_user_api_keys(client, api_keys={}) == frozenset({"anthropic"})
-    assert client.connected == []
 
 
 def _make_opencode_db(path: Path, *, claimed: bool) -> None:
