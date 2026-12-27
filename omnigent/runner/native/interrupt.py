@@ -440,7 +440,9 @@ class NativeInterruptRunner:
             return None
         return await self._uniform_stop(spec, conv_id)
 
-    def _defer_parent_wake_after_native_interrupt(self, conv_id: str) -> None:
+    def _defer_parent_wake_after_native_interrupt(
+        self, conv_id: str, *, start_grace_timer: bool = True
+    ) -> None:
         """Record the interrupt instead of guessing a terminal status.
 
         Injecting an Escape does not confirm the agent stopped: it may abort
@@ -448,6 +450,9 @@ class NativeInterruptRunner:
         dispatch and discarded a genuine result that landed afterwards. The
         outcome is decided by whichever arrives first: the harness's terminal
         edge (``external_session_status``) or the grace timer.
+
+        :param start_grace_timer: ``False`` leaves the timer to
+            :meth:`_start_interrupt_grace_timer`, for a stop with more turns to interrupt.
         """
         # Capture the dispatch this interrupt is for so a delayed cancel can be
         # bound to it and never lands on a newer send that reused this session.
@@ -467,6 +472,13 @@ class NativeInterruptRunner:
         if stale_timer is not None:
             stale_timer.cancel()
         self._pending_interrupts[conv_id] = work_id
+        if start_grace_timer:
+            self._start_interrupt_grace_timer(conv_id)
+
+    def _start_interrupt_grace_timer(self, conv_id: str) -> None:
+        """Arm the grace-timer cancel for *conv_id*'s still-pending interrupt."""
+        if conv_id not in self._pending_interrupts or conv_id in self._pending_interrupt_timers:
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -1151,16 +1163,22 @@ class NativeInterruptRunner:
                     continue
                 if not interrupted:
                     interrupted = True
-                    # Record before closing the client: the forwarder publishes the idle edge
-                    # from session.execution.interrupted, usually within milliseconds.
-                    self._defer_parent_wake_after_native_interrupt(conv_id)
+                    # Record before trying the other roots: the forwarder publishes the idle
+                    # edge from session.execution.interrupted, usually within milliseconds.
+                    self._defer_parent_wake_after_native_interrupt(
+                        conv_id, start_grace_timer=False
+                    )
         finally:
             with contextlib.suppress(Exception):
                 await client.aclose()
         if failure is None and not interrupted:
             failure = missing
         if failure is None:
+            self._start_interrupt_grace_timer(conv_id)
             return Response(status_code=204)
+        if interrupted:
+            # A root that could not be stopped keeps the shared turn running; its end settles it.
+            self.clear_pending_interrupt(conv_id)
         return JSONResponse(
             status_code=503,
             content={

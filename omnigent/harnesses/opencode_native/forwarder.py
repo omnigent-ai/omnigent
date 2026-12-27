@@ -604,10 +604,12 @@ class OpenCodeNativeForwarder:
             )
         }
         # Root sessions mirrored into this conversation, the one web prompts target,
-        # and a target whose bridge write failed and is retried on the next event.
+        # a target whose bridge write failed and is retried on the next event, and
+        # the prompt that picked the target.
         self._root_session_ids: set[str] = {opencode_session_id}
         self._web_target_id = opencode_session_id
         self._pending_web_target: str | None = None
+        self._web_target_prompt_id: str | None = None
         # Overlapping root turns share one conversation turn: the id all their status
         # edges carry, the first failure among them, whether any was cut short, and
         # the retry notice its running edge shows.
@@ -1737,6 +1739,7 @@ class OpenCodeNativeForwarder:
             self._inbox_items[inbox_id] = dict(payload)
         session_id = _event_session_id(event)
         if session_id is not None and session_id in self._root_session_ids:
+            self._web_target_prompt_id = inbox_id
             await self._follow_session(session_id)
 
     async def _on_inbox_delivered(self, event: OpenCodeEvent) -> None:
@@ -2222,8 +2225,8 @@ class OpenCodeNativeForwarder:
         forwarder re-reads ``GET /api/session/{id}/message`` past each cursor
         and feeds unseen content through the normal post paths; dedupe keys
         suppress anything already posted. Roots replay together in message id
-        (creation) order, so overlapping turns end as they did live, and the
-        newest prompt sent during the gap moves the web target. A root's turn
+        (creation) order, so overlapping turns end as they did live, and a gap
+        prompt newer than the one that picked the web target moves it. A root's turn
         opens at a prompt newer than any the forwarder saw in it, or at the start of
         its newest execution when that has no ``idle`` yet, even before any reply
         content.
@@ -2246,7 +2249,10 @@ class OpenCodeNativeForwarder:
                 )
                 if missed_prompt:
                     turn.newest_prompt_id = message_id
-                    newest_prompt_root = turn.session_id
+                    # A prompt queued before the one that picked the target can be delivered later.
+                    if _sorts_after(message_id, self._web_target_prompt_id):
+                        self._web_target_prompt_id = message_id
+                        newest_prompt_root = turn.session_id
                 in_flight = message_id == replay.in_flight_id
                 if in_flight:
                     # Keep the cursor before the running execution so its ``idle`` ends it later.

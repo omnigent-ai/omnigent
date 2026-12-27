@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from omnigent.runner import create_runner_app, subagent_work
@@ -261,20 +262,31 @@ def _accept_claude_interrupt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
     monkeypatch.setattr(claude_bridge, "inject_interrupt", lambda bridge_dir, *, timeout_s: None)
 
 
-def _accept_opencode_interrupt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Make OpenCode's native abort report that it stopped active work."""
+class _InterruptingClient:
+    async def interrupt(self, session_id: str) -> bool:
+        return True
+
+    async def aclose(self) -> None:
+        pass
+
+
+def _accept_opencode_interrupt(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    client: Any = None,
+    root_session_ids: tuple[str, ...] = (),
+) -> None:
+    """Make OpenCode's native abort report that it stopped active work, or use *client*."""
     import omnigent.harnesses.opencode_native.app_server as opencode_app_server
     import omnigent.harnesses.opencode_native.bridge as opencode_bridge
 
-    class _InterruptingClient:
-        async def interrupt(self, session_id: str) -> bool:
-            return True
-
-        async def aclose(self) -> None:
-            pass
-
+    client = client or _InterruptingClient()
     state = opencode_bridge.OpenCodeNativeBridgeState(
-        session_id="unused", server_base_url="http://127.0.0.1:1", opencode_session_id="ses_oc"
+        session_id="unused",
+        server_base_url="http://127.0.0.1:1",
+        opencode_session_id="ses_oc",
+        root_session_ids=root_session_ids,
     )
 
     def _no_cli(opencode_path: str | None = None) -> str:
@@ -284,7 +296,7 @@ def _accept_opencode_interrupt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) 
     monkeypatch.setattr(opencode_bridge, "_BRIDGE_ROOT", tmp_path / "opencode-native")
     monkeypatch.setattr(opencode_app_server, "find_opencode_cli", _no_cli)
     monkeypatch.setattr(opencode_bridge, "read_bridge_state", lambda bridge_dir: state)
-    monkeypatch.setattr(opencode_app_server, "client_for_state", lambda **_: _InterruptingClient())
+    monkeypatch.setattr(opencode_app_server, "client_for_state", lambda **_: client)
 
 
 @pytest.mark.asyncio
@@ -320,6 +332,62 @@ async def test_interrupt_then_quiescence_idle_delivers_cancelled_with_output(
         assert [(item["status"], item["output"]) for item in delivered] == [
             ("cancelled", "the verdict")
         ]
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tui_root_stops", "status_code", "after_grace", "after_idle"),
+    [
+        pytest.param(True, 204, [("cancelled", "")], [], id="every-root-stopped"),
+        pytest.param(False, 503, [], [("completed", "the verdict")], id="tui-root-unreachable"),
+    ],
+)
+async def test_opencode_grace_cancel_waits_for_every_root(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tui_root_stops: bool,
+    status_code: int,
+    after_grace: list[tuple[str, str]],
+    after_idle: list[tuple[str, str]],
+) -> None:
+    """The grace timer cancels an OpenCode dispatch only when Stop reached every root.
+
+    The TUI root's abort answers after the grace period. When it then fails, that root
+    keeps the shared turn running, and its later idle reports the real result.
+    """
+    from omnigent.runner.native import interrupt as interrupt_mod
+
+    class _StallingClient(_InterruptingClient):
+        async def interrupt(self, session_id: str) -> bool:
+            if session_id == "ses_tui":
+                await asyncio.sleep(0.2)
+                if not tui_root_stops:
+                    raise httpx.ReadTimeout("stalled")
+            return True
+
+    _accept_opencode_interrupt(
+        monkeypatch, tmp_path, client=_StallingClient(), root_session_ids=("ses_oc", "ses_tui")
+    )
+    monkeypatch.setattr(interrupt_mod, "_NATIVE_INTERRUPT_CANCEL_GRACE_S", 0.05)
+
+    rig = _Rig("opencode-native")
+    try:
+        async with _runner_client(rig.app) as client:
+            await rig.create_child_session(client)
+            resp = await client.post(
+                f"/v1/sessions/{rig.child_id}/events", json={"type": "interrupt"}
+            )
+            assert resp.status_code == status_code, resp.text
+            # The stall outlasts the grace period; a Stop that reached every root arms it after.
+            if after_grace:
+                await poll_until_async(lambda: not rig.inbox.empty(), timeout_s=5)
+            assert [(item["status"], item["output"]) for item in rig.drained()] == after_grace
+
+            resp = await rig.post_status(client, {"status": "idle", "output": "the verdict"})
+            assert resp.status_code == 204, resp.text
+        assert [(item["status"], item["output"]) for item in rig.drained()] == after_idle
     finally:
         rig.close()
 

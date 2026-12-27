@@ -643,6 +643,13 @@ async def test_newest_prompt_sent_during_an_outage_moves_the_web_target(tmp_path
         assert state is not None
         return state.opencode_session_id
 
+    def prompts() -> list[str]:
+        return [
+            body["data"]["item_data"]["content"][0]["text"]
+            for _u, body in server.posts
+            if body["type"] == "external_conversation_item"
+        ]
+
     assert web_target() == "ses_new"
     opencode.messages_by_session = {
         "ses_new": [_user("msg_u1", "live prompt"), _user("msg_u2", "older gap prompt")],
@@ -651,11 +658,21 @@ async def test_newest_prompt_sent_during_an_outage_moves_the_web_target(tmp_path
 
     await fwd.catch_up_from_history()
     assert web_target() == _SESSION
-    assert [
-        body["data"]["item_data"]["content"][0]["text"]
-        for _u, body in server.posts
-        if body["type"] == "external_conversation_item"
-    ] == ["live prompt", "older gap prompt", "newest gap prompt"]
+    assert prompts() == ["live prompt", "older gap prompt", "newest gap prompt"]
+
+    # A prompt queued in the busy new root before a newer one, then delivered during an outage.
+    queued = {"type": "user", "payload": {"text": "queued prompt"}, "delivery": "queue"}
+    await fwd.handle_event(
+        _ev("session.inbox.enqueued", sessionID="ses_new", inboxID="msg_u4", item=queued)
+    )
+    for event in _prompt(_SESSION, "msg_u5", "newer prompt"):
+        await fwd.handle_event(event)
+    opencode.messages_by_session["ses_new"].append(_user("msg_u4", "queued prompt"))
+    opencode.messages_by_session[_SESSION].append(_user("msg_u5", "newer prompt"))
+
+    await fwd.catch_up_from_history()
+    assert web_target() == _SESSION
+    assert prompts()[3:] == ["newer prompt", "queued prompt"]
 
 
 def _prompt(session_id: str, message_id: str, text: str) -> list[OpenCodeEvent]:

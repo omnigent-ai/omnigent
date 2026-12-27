@@ -586,9 +586,9 @@ async def test_opencode_interrupt_stops_native_turn(
 ) -> None:
     """Interrupt and stop try every mirrored root's turn and record it for the dispatch.
 
-    A deleted root has nothing to stop; any other failed root makes the stop a 503.
-    The pending record lets a bare idle or the grace timer settle the dispatch as
-    cancelled; the handler itself wakes nothing.
+    A deleted root has nothing to stop; any other failed root makes the stop a 503
+    and leaves nothing pending, since that root's turn still runs. Otherwise the pending
+    record lets a bare idle or the grace timer settle the dispatch as cancelled.
     """
     _write_opencode_bridge(tmp_path, monkeypatch, root_session_ids=root_session_ids)
     client = _FakeOpenCodeClient(errors=errors)
@@ -606,7 +606,8 @@ async def test_opencode_interrupt_stops_native_turn(
         "directory": "/ws",
     }
     assert captured["wakes"] == []
-    assert runner.take_pending_interrupt("conv_oc") == (True, "work_oc")
+    pending = (True, "work_oc") if status_code == 204 else (False, None)
+    assert runner.take_pending_interrupt("conv_oc") == pending
 
 
 @pytest.mark.asyncio
