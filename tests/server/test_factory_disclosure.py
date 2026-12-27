@@ -30,7 +30,7 @@ from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import LEVEL_COMMENT, LEVEL_MANAGE, LEVEL_READ, level_satisfies
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_accept_page import (
     RESTRICTED,
     connections,  # noqa: F401
@@ -237,9 +237,7 @@ def source_ask(rule: ConnectionRule) -> dict[str, Any]:
 
 
 def assert_read_only(world: World, record: PendingDelivery, backlog: Any, statements: Any) -> None:
-    assert not any(
-        sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements
-    )
+    assert not any(is_write_statement(sql) for sql in statements)
     assert world.stored_record() == record
     assert world.backlog() == backlog
 

@@ -12,7 +12,7 @@ from omnigent.factory.beta.acceptance import (
     OPEN_DELIVERY_STATES,
     DeliveryReason,
     PendingDelivery,
-    rule_authority_digest,
+    authority_lost,
 )
 from omnigent.factory.beta.connection_rules import ConnectionRule
 from omnigent.factory.beta.source_access import NotVisible, Revoked, SourceGrant, Unknown
@@ -81,11 +81,8 @@ def _rule_authority(
         return DeliveryReason.ACCESS_UNAVAILABLE
     if not is_project_owner(projects.get(record.destination_project_id), principal):
         return DeliveryReason.ACCESS_UNAVAILABLE
-    if rule_authority_digest(rule) != record.authority_digest:
-        return DeliveryReason.CONNECTION_CHANGED
-    if (record.provider, record.provider_instance) != (rule.provider, rule.provider_instance):
-        return DeliveryReason.ACCESS_UNAVAILABLE
-    return rule
+    lost = authority_lost(rule, record)
+    return rule if lost is None else lost
 
 
 def _audience_grew(

@@ -121,7 +121,7 @@ class BetaGate:
                 project = factory.project(project_id)
                 if project is None or not factory.project_active(project):
                     raise _not_found()
-                if project.user_id == user_id:
+                if is_project_owner(project, user_id):
                     level: int | None = LEVEL_MANAGE
                 elif owner_only:
                     level = None

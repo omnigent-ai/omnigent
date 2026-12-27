@@ -75,6 +75,15 @@ class DeliveryReason(str, Enum):
     AUDIENCE_CHANGED = "audience_changed"
 
 
+def authority_lost(rule: ConnectionRule, record: PendingDelivery) -> DeliveryReason | None:
+    """Why *rule* no longer authorizes *record*, or ``None``."""
+    if rule_authority_digest(rule) != record.authority_digest:
+        return DeliveryReason.CONNECTION_CHANGED
+    if (rule.provider, rule.provider_instance) != (record.provider, record.provider_instance):
+        return DeliveryReason.ACCESS_UNAVAILABLE
+    return None
+
+
 @dataclass(frozen=True, repr=False)
 class PendingDelivery:
     # This is the complete pre-disclosure allowlist; source identifiers stay restricted.
