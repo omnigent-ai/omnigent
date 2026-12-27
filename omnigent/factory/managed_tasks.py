@@ -41,6 +41,8 @@ class ConnectionProvider:
     owner_path: tuple[str, ...]
     #: The audit stream for its watcher's lifecycle, if it has one.
     audit_stream: str | None
+    #: Has a Repair route in Connections.
+    repairable: bool = False
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:
         """The account a document's watcher runs as, or None when it isn't a string."""
@@ -76,6 +78,7 @@ PROVIDERS = {
             "created_manager_task_id",
             ("linked_by",),
             "slack_audit",
+            repairable=True,
         ),
         _rule("jira", "Jira"),
         _rule("linear", "Linear"),

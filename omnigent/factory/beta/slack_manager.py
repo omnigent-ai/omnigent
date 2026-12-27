@@ -36,6 +36,7 @@ from omnigent.factory.beta.slack_recovery import (
 from omnigent.factory.managed_tasks import (
     SLACK,
     ConnectionProvider,
+    WatcherTarget,
     document_provider,
     is_connection_watcher,
 )
@@ -49,10 +50,6 @@ from omnigent.server.routes.scheduled_task_permissions import (
     has_scheduled_task_grants,
     owns_scheduled_task,
     scheduled_task_owner_id,
-)
-from omnigent.stores.conversation_store import (
-    failed_managed_launch_reason,
-    failed_unbound_startup,
 )
 
 if TYPE_CHECKING:
@@ -151,19 +148,6 @@ def manager_configuration(project_id: str, binding_id: str, channel_id: str) -> 
     }
 
 
-def matches(task: ScheduledTask, project_id: str, binding: dict[str, Any]) -> bool:
-    """A link's watcher must name its exact channel and keep a private continuation."""
-    canonical = manager_configuration(project_id, binding["id"], binding["channel_id"])
-    return (
-        task.prompt == canonical["prompt"]
-        and task.rrule == canonical["rrule"]
-        and task.kind == "automation"
-        and task.session_mode == "continue"
-        and task.project_id is None
-        and task.state not in ("deleted", "completed")
-    )
-
-
 def manager_lead_started(factory: FactoryRuntime, project: Project) -> bool:
     source = factory.live_router_session(project)
     return source is not None and source.host_id is not None
@@ -177,6 +161,9 @@ def manager_state(
     lead_started: bool | None = None,
 ) -> str:
     """Report the watcher's state; one that differs from its canonical form needs Repair."""
+    from omnigent.factory.beta.watcher_health import watcher_health
+    from omnigent.factory.beta.watcher_ownership import watcher_owned
+
     if binding.get("manager_state") == "needs_repair":
         return "needs_repair"
     tasks = factory.slack_manager_tasks()
@@ -185,69 +172,48 @@ def manager_state(
         if tasks and binding.get("manager_task_id")
         else None
     )
-    if task is None or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id)):
-        if lead_started is None:
-            lead_started = manager_lead_started(factory, project)
-        return "needs_repair" if lead_started else "lead_not_started"
-    saved = factory.beta.get_doc_after_gate(project.id, BINDING_KIND, binding["id"])
-    if saved is not None:
-        binding["desired_state"] = saved.payload.get(
+    payload: dict[str, Any] = binding
+    source = None
+    shared = usable = False
+    # The binding in hand names the owner, so another account's task costs no document read.
+    if task is not None and watcher_owned(SLACK, binding, task):
+        saved = factory.beta.get_doc_after_gate(project.id, BINDING_KIND, binding["id"])
+        if saved is None:
+            return "needs_repair"
+        payload = saved.payload
+        binding["desired_state"] = payload.get(
             "desired_state", "paused" if task.state == "paused" else "active"
         )
-    if saved is None or saved.payload.get("created_manager_task_id") != task.id:
-        return "needs_repair"
-    failure = _start_failure(saved.payload, task)
-    if task.state == "paused" and failure is not None:
-        binding["manager_reason"] = start_failed_reason(failure)
-        return "needs_repair"
-    if not matches(task, project.id, binding) or has_scheduled_task_grants(
-        factory.slack_manager_permissions, task.id
-    ):
-        return "needs_repair"
-    conversations = factory.conversation_store
-    source = (
-        conversations.get_conversation(task.session_id)
-        if conversations and task.session_id
-        else None
+        shared = has_scheduled_task_grants(factory.slack_manager_permissions, task.id)
+        conversations = factory.conversation_store
+        if conversations and task.session_id:
+            source = conversations.get_conversation(task.session_id)
+        usable = bool(source and _usable_manager_session(factory, task, source=source))
+    health = watcher_health(
+        SLACK,
+        payload,
+        task,
+        source,
+        target=WatcherTarget(project.id, binding["id"], "slack_binding"),
+        lead_started=lambda: (
+            manager_lead_started(factory, project) if lead_started is None else lead_started
+        ),
+        task_has_grants=shared,
+        session_usable=usable,
+        canonical=manager_configuration(project.id, binding["id"], binding["channel_id"]),
     )
-    if (
-        task.execution_target == "managed_sandbox"
-        and source is not None
-        and failed_unbound_startup(source)
-    ):
-        binding["manager_reason"] = start_failed_reason(
-            failed_managed_launch_reason(source) or "the sandbox did not start"
-        )
-        return "needs_repair"
-    if task.session_id is None or (
-        saved.payload.get(INITIALIZING_FIELD) == task.id
-        and source is not None
-        and source.host_id is None
-    ):
-        return _sessionless_state(task, saved.payload, binding)
-    if source is None or _usable_manager_session(factory, task, source=source) is None:
-        return "needs_repair"
-    if task.state != binding.get("desired_state", task.state):
-        return "needs_repair"
-    if task.state == "paused":
-        return "paused"
-    if lead_started is None:
-        lead_started = manager_lead_started(factory, project)
-    if not lead_started:
-        return "lead_not_started"
-    return "active"
+    if health.reason is not None:
+        binding["manager_reason"] = health.reason
+    return "active" if health.state == "healthy" else health.state
 
 
-STARTING_REASON = (
-    "Starting the Slack manager… If a start fails, it retries in a few minutes, up to 3 times."
-)
 START_FAILURE_FIELD = "manager_start_failure"
 
 
-def start_failed_reason(reason: str) -> str:
+def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
     from omnigent.factory.slack_manager_fire import START_RETRY_ADVICE
 
-    return f"The Slack manager's sandbox didn't start: {reason}. {START_RETRY_ADVICE}"
+    return f"The {provider.name} manager's sandbox didn't start: {reason}. {START_RETRY_ADVICE}"
 
 
 def _start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
@@ -257,27 +223,6 @@ def _start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
         reason = failure.get("reason")
         return reason if isinstance(reason, str) else None
     return None
-
-
-def _sessionless_state(
-    task: ScheduledTask, payload: dict[str, Any], binding: dict[str, Any]
-) -> str:
-    """A watcher with no session is starting while its marked first start can still run."""
-    failure = _start_failure(payload, task)
-    if failure is not None:
-        binding["manager_reason"] = start_failed_reason(failure)
-        return "needs_repair"
-    if payload.get(INITIALIZING_FIELD) != task.id:
-        return "needs_repair"
-    if task.state == "paused" and binding.get("desired_state") == "paused":
-        return "paused"
-    if task.state == "active":
-        if time.time() - task.created_at >= STARTING_TIMEOUT_SECONDS:
-            binding["manager_reason"] = "The watcher didn't finish starting."
-            return "needs_repair"
-        binding["manager_reason"] = STARTING_REASON
-        return "starting"
-    return "needs_repair"
 
 
 def _manager_sharing_problem(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
@@ -293,10 +238,16 @@ def _binding_problem(
         return "This watcher is no longer current; polling is stopped."
     if payload.get("desired_state", "active") != "active":
         return "This Slack link is paused in Connections."
+    from omnigent.factory.beta.watcher_health import watcher_matches
+
     if (
         payload.get("created_manager_task_id") != task.id
         or not isinstance(payload.get("channel_id"), str)
-        or not matches(task, target[0], {**payload, "id": target[1]})
+        or not watcher_matches(
+            task,
+            WatcherTarget(*target, "slack_binding"),
+            canonical=manager_configuration(*target, payload["channel_id"]),
+        )
     ):
         return "Use Connections to repair this Slack watcher."
     problem = _manager_sharing_problem(factory, task)
@@ -342,7 +293,7 @@ def _first_start_refusal(factory: FactoryRuntime, task: ScheduledTask) -> str | 
     if len(failed) < MAX_FIRST_START_ATTEMPTS:
         return None
     reason = failed[0].error or "the sandbox did not start"
-    return start_failed_reason(reason)
+    return start_failed_reason(SLACK, reason)
 
 
 def _initializing_first_start(task: ScheduledTask, payload: dict[str, Any]) -> bool:
