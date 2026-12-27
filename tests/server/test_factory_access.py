@@ -421,7 +421,6 @@ async def test_session_list_private_cursor_crosses_revoked_page(
     order: str,
     sort_by: str,
     caller_on: bool,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A row the project ACL hides never names itself at a page boundary, whatever Bob's flag."""
     app, _ = _app(db_uri, tmp_path, "factory" if caller_on else _factory_for({ALICE}))
@@ -452,25 +451,14 @@ async def test_session_list_private_cursor_crosses_revoked_page(
         assert denied["page_boundary"] is None
         assert len(denied["last_id"]) == 32
         params["after"] = denied["last_id"]
-        with monkeypatch.context() as legacy:
-            legacy.setattr(
-                app.state.user_settings_store, "resolve_session_list_cursor", lambda *a, **kw: None
-            )
-            old_response = await client.get("/v1/sessions", params=params, headers=AS_BOB)
-            assert old_response.status_code == 400
-            assert old_response.json()["error"]["code"] == "stale_cursor"
         next_page = await client.get("/v1/sessions", params=params, headers=AS_BOB)
         assert [row["id"] for row in next_page.json()["data"]] == [last]
-        assert (
-            await client.get("/v1/sessions", params=params, headers=AS_ALICE)
-        ).status_code == 400
-        assert (
-            await client.get(
-                "/v1/sessions",
-                params={**params, "order": "desc" if order == "asc" else "asc"},
-                headers=AS_BOB,
-            )
-        ).status_code == 400
+        flipped = "desc" if order == "asc" else "asc"
+        # The resolver refuses the cursor to another user, or for another query.
+        for headers, query in ((AS_ALICE, params), (AS_BOB, {**params, "order": flipped})):
+            refused = await client.get("/v1/sessions", params=query, headers=headers)
+            assert refused.status_code == 400
+            assert refused.json()["error"]["code"] == "stale_cursor"
         # Only a private cursor pages backward; a plain id keeps prefix semantics.
         assert len(denied["first_id"]) == 32
         backward = {
@@ -480,13 +468,11 @@ async def test_session_list_private_cursor_crosses_revoked_page(
             "limit": 1,
             "before": denied["first_id"],
         }
-        with monkeypatch.context() as legacy:
-            legacy.setattr(
-                app.state.user_settings_store, "resolve_session_list_cursor", lambda *a, **kw: None
-            )
-            old_response = await client.get("/v1/sessions", params=backward, headers=AS_BOB)
-            assert old_response.status_code == 400
-            assert old_response.json()["error"]["code"] == "stale_cursor"
+        refused = await client.get(
+            "/v1/sessions", params={**backward, "order": flipped}, headers=AS_BOB
+        )
+        assert refused.status_code == 400
+        assert refused.json()["error"]["code"] == "stale_cursor"
         previous = await client.get("/v1/sessions", params=backward, headers=AS_BOB)
         assert [row["id"] for row in previous.json()["data"]] == [first]
         permissions.revoke(BOB, hidden)
@@ -742,6 +728,42 @@ async def test_a_page_reads_a_deleted_root_once(
     # The live project hides its child from Bob; the orphan keeps its own grant, as on main.
     assert [row["id"] for row in page.json()["data"]] == [children[1]]
     assert reads == [1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
+async def test_a_child_bob_owns_follows_its_live_root_everywhere(
+    runtime_init: None, db_uri: str, tmp_path: Path, caller_on: bool
+) -> None:
+    """Bob's own child of a shared root is hidden everywhere until Bob joins the project."""
+    app, _ = _app(db_uri, tmp_path, "factory" if caller_on else _factory_for({ALICE}))
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    async with _client(app) as client:
+        root, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        child = SqlAlchemyConversationStore(db_uri).create_conversation(
+            agent_id=AGENT_ID, parent_conversation_id=root, kind="sub_agent"
+        )
+        permissions.grant(BOB, root, LEVEL_READ)
+        permissions.grant(BOB, child.id, LEVEL_OWNER)
+
+        async def shown() -> list[bool]:
+            got = await client.get(f"/v1/sessions/{child.id}", headers=AS_BOB)
+            listed = [
+                {row["id"] for row in (await client.get(path, headers=AS_BOB)).json()["data"]}
+                for path in ("/v1/sessions?kind=any", "/v1/sessions?kind=sub_agent")
+            ]
+            with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
+                ws.send_json({"type": "watch", "session_ids": [child.id]})
+                frame = ws.receive_json()
+            assert frame["type"] == "snapshot", frame
+            listed_child = [child.id in ids for ids in listed]
+            return [got.status_code == 200, *listed_child, bool(frame["items"])]
+
+        # GET, both lists and the watch give one answer, before and after Bob joins.
+        assert await shown() == [False] * 4
+        _shares(db_uri, project_id, LEVEL_READ)
+        assert await shown() == [True] * 4
+    app.state.factory.close()
 
 
 @pytest.mark.asyncio

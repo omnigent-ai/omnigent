@@ -505,21 +505,28 @@ def _shared_rows_in_factory_projects(
     conversation_store: ConversationStore,
     loaded: dict[str, Conversation | None],
 ) -> bool:
-    """Whether a shared grant gives *user_id* a row whose root is in a live Factory project.
+    """Whether a grant short of root ownership gives *user_id* a row in a live Factory project.
 
     Reads only for such rows: their missing roots, then their projects, in bounded batches.
     :param loaded: Rows already read, by id; the roots read here are added for reuse.
     """
-    shared = [
-        conv
-        for conv in conversations
-        if (conv.project_id or conv.parent_conversation_id is not None)
-        and (
-            level := _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), False)
+
+    def reached(conv: Conversation) -> bool:
+        if _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), False) is None:
+            return False
+        # The root governs a child's access, so a child's own grant never owns it.
+        root = (
+            conv
+            if conv.parent_conversation_id is None
+            else loaded.get(conv.root_conversation_id or conv.parent_conversation_id)
         )
-        is not None
-        and not level_satisfies(level, LEVEL_OWNER)
-    ]
+        # A root off the page is read; one on it answers from the page's grants.
+        return root is None or not level_satisfies(
+            _permission_level_from_grants(user_id, perms_by_conv.get(root.id, []), False),
+            LEVEL_OWNER,
+        )
+
+    shared = [conv for conv in conversations if reached(conv)]
     if not shared:
         return False
     roots = session_access_roots(conversation_store, shared, loaded)
