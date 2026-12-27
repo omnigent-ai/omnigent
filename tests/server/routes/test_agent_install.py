@@ -693,6 +693,35 @@ async def test_install_succeeds_when_the_cache_warm_fails(
     assert "Could not warm cache for installed user agent" in caplog.text
 
 
+async def test_install_answers_from_its_upload_when_warm_and_read_back_both_fail(
+    client, artifact_store, monkeypatch
+) -> None:
+    """With no cache warm and a lagging store, the response comes from the uploaded spec."""
+    written: set[str] = set()
+    real_put, real_get = artifact_store.put, artifact_store.get
+
+    def put(location: str, data: bytes) -> None:
+        written.add(location)
+        real_put(location, data)
+
+    def lagging_get(location: str) -> bytes:
+        if location in written:
+            raise KeyError(location)
+        return real_get(location)
+
+    def broken_replace(self: AgentCache, *a: Any, **k: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(artifact_store, "put", put)
+    monkeypatch.setattr(artifact_store, "get", lagging_get)
+    monkeypatch.setattr(AgentCache, "replace", broken_replace)
+
+    resp = await _install(client, ALICE, "orion", "fresh")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["description"] == "fresh"
+    assert resp.json()["harness"] is not None
+
+
 async def test_install_publishes_to_the_cache_under_the_install_lock(client, monkeypatch) -> None:
     """Installs serialize their row write and cache publication in one process."""
     from omnigent.server.routes import builtin_agents
