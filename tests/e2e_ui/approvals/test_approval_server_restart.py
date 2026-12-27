@@ -494,6 +494,8 @@ def test_inbox_badge_clears_when_runner_dies_before_server_restart(
     finally:
         # End any recording on the observed state rather than on cleanup.
         page.close()
-        _recover_shared_runner()
-        httpx.delete(f"{live_server}/v1/sessions/{session_id}", timeout=10.0)
-        httpx.delete(f"{live_server}/v1/sessions/{other_session_id}", timeout=10.0)
+        try:
+            httpx.delete(f"{live_server}/v1/sessions/{session_id}", timeout=10.0)
+            httpx.delete(f"{live_server}/v1/sessions/{other_session_id}", timeout=10.0)
+        finally:
+            _recover_shared_runner()
