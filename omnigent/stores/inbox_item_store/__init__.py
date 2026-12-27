@@ -68,6 +68,17 @@ class NewInboxItem:
 
 
 @dataclasses.dataclass(frozen=True)
+class MarkReadBatch:
+    """One bounded batch's outcome: the ids it changed, the cursor for the
+    next batch, and — on a walk that starts at the newest — the newest
+    scanned row's key, which the caller bounds its top-up walk with."""
+
+    ids: list[str]
+    next_cursor: tuple[int, str] | None
+    first_cursor: tuple[int, str] | None
+
+
+@dataclasses.dataclass(frozen=True)
 class InboxItemCreateResult:
     """Created item and whether its transaction retired an existing key holder."""
 
@@ -186,21 +197,39 @@ class InboxItemStore(ABC):
         agent_id: str | None = None,
         after: tuple[int, str] | None = None,
         limit: int,
-    ) -> tuple[list[str], tuple[int, str] | None]:
-        """Mark read one bounded batch of the owner's unread items, newest first.
+        dismiss: bool = False,
+        newer_than: tuple[int, str] | None = None,
+        now: int | None = None,
+    ) -> MarkReadBatch:
+        """Mark read — or, with *dismiss*, close — one bounded batch of the
+        owner's items, newest first.
 
-        Reads at most *limit* unread items after *after*, over the owner's
-        status index, and marks read those *agent_id* posted (all of them when
-        ``None``). Only unread items change, so a resolved item stays closed.
-        Call again with the returned cursor until it is ``None``.
+        Mark-read mode reads at most *limit* unread items after *after* over
+        the owner's status index and marks read those *agent_id* posted (all
+        of them when ``None``); only unread items change, so a resolved item
+        stays closed. Dismiss mode walks one bounded page over the owner's
+        creation index — immutable ordering keys, so no status flip can be
+        missed — and closes every still-open item in that page with the
+        ``not_now`` resolution, advancing the cursor over closed rows too.
+        A write re-checks each item's status, so an item resolved
+        concurrently keeps its resolution, action index, and feedback. Call
+        again with the returned cursor until it is ``None``.
 
         :param user_id: The owner.
         :param agent_id: Hex UUID of the posting agent to limit it to, or
             ``None`` for every agent.
         :param after: Cursor ``(created_at, id)`` from the previous batch.
-        :param limit: Most unread items to read in this batch.
-        :returns: The ids it marked read, and the cursor for the next batch or
-            ``None`` once no unread item is left past this one.
+        :param limit: Most items to read in this batch.
+        :param dismiss: Close open items with the ``not_now`` resolution
+            instead of marking them read.
+        :param newer_than: Exclusive lower bound on ``created_at``/``id``:
+            the walk covers only rows strictly newer than this key. Set when
+            a pass's newer items are being caught up after its older range.
+        :param now: Current epoch seconds, stamped on dismissed items'
+            ``resolved_at``; defaults to the store's clock.
+        :returns: The ids it changed, the cursor for the next batch (``None``
+            once no item is left past this one), and the newest scanned row's
+            key as ``first_cursor`` on a walk that starts at the newest.
         """
 
     @abstractmethod

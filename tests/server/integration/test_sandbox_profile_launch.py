@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json
 import threading
 import uuid
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+import yaml
 from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient, Response
 
@@ -43,8 +45,10 @@ from omnigent.server.scheduled.schedule import (
 from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.session import bundle_files
 from tests.server.helpers import (
     HostStartInvocation,
+    observe_activity,
     register_test_runner,
 )
 from tests.server.integration._sandbox_profile_support import (
@@ -232,6 +236,84 @@ async def test_create_without_a_selection_takes_the_default_profile(env, transpo
     # Saved like an explicit pick: a wake reauthorizes that exact revision.
     await env.wake(session_id)
     assert env.recording.resumes == [("profile-sandbox-1", _PROVIDER_CONFIG)]
+
+
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+async def test_create_refuses_a_harness_the_profile_does_not_ship(env, transport):
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(
+        update={"harnesses": ("claude-native", "pi-native")}
+    )
+    selection = {
+        "sandbox_profile_id": "build",
+        "sandbox_profile_revision": _PROVIDER_PROFILE.revision,
+    }
+    before = env.persisted()
+    response = await env.create(transport, **selection)
+    assert response.status_code == 412, response.text
+    assert response.json()["error"]["code"] == "harness_not_configured"
+    assert "Provider build sandbox" in response.json()["error"]["message"]
+    assert env.persisted() == before
+    assert env.recording.allocations == []
+
+    # A shipped harness passes the check; the launch itself is covered elsewhere.
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": ("codex",)})
+    response = await env.create(transport, **selection)
+    assert response.status_code == 201, response.text
+
+
+def _executor_type_bundle(executor_type: str) -> bytes:
+    # build_agent_bundle always writes config.harness; this agent names its
+    # harness only through executor.type, as SDK agent bundles do.
+    config = {
+        "spec_version": 1,
+        "name": f"{executor_type}-agent",
+        "executor": {"type": executor_type},
+    }
+    return bundle_files({"config.yaml": yaml.dump(config).encode()})
+
+
+@pytest.mark.parametrize(
+    ("executor_type", "shipped", "other"),
+    [("claude_sdk", "claude-sdk", "openai-agents"), ("agents_sdk", "openai-agents", "claude-sdk")],
+)
+async def test_profile_check_matches_executor_type_spellings(env, executor_type, shipped, other):
+    selection = {
+        "host_type": "managed",
+        "sandbox_provider": env.provider,
+        "sandbox_profile_id": "build",
+        "sandbox_profile_revision": _PROVIDER_PROFILE.revision,
+    }
+
+    def upload() -> Any:
+        return env.client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps(selection)},
+            files={
+                "bundle": (
+                    "agent.tar.gz",
+                    _executor_type_bundle(executor_type),
+                    "application/gzip",
+                )
+            },
+        )
+
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": (other,)})
+    refused = await upload()
+    assert refused.status_code == 412, refused.text
+    assert refused.json()["error"]["code"] == "harness_not_configured"
+
+    env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(update={"harnesses": (shipped,)})
+    accepted = await upload()
+    assert accepted.status_code == 201, accepted.text
+    agent_id = accepted.json()["agent_id"]
+
+    # The saved agent goes through the existing-agent create path.
+    for harnesses, status in (((other,), 412), ((shipped,), 201)):
+        env.recording.provider_profile = _PROVIDER_PROFILE.model_copy(
+            update={"harnesses": harnesses}
+        )
+        response = await env.client.post("/v1/sessions", json={"agent_id": agent_id, **selection})
+        assert response.status_code == status, response.text
 
 
 async def _hostless_session(env: _Env) -> str:
@@ -1589,12 +1671,14 @@ async def test_scheduler_profile_database_failure_preserves_owned_session(
     monkeypatch.setattr(
         "omnigent.server.routes.sessions.routes_core._announce_session_added", announce
     )
+    fault = RuntimeError("Profile storage is unavailable")
 
     def unavailable_database(session_id):
         attempted_sessions.append(session_id)
-        raise RuntimeError("Profile storage is unavailable")
+        raise fault
 
     monkeypatch.setattr(env.catalog, "get_session_snapshot", unavailable_database)
+    observer = observe_activity()
     before = env.persisted()
     async with AsyncClient(
         transport=ASGITransport(app=env.app, raise_app_exceptions=False),
@@ -1619,6 +1703,13 @@ async def test_scheduler_profile_database_failure_preserves_owned_session(
     visible = await env.client.get(f"/v1/sessions/{session_id}")
     assert visible.status_code == 200, visible.text
     assert env.recording.allocations == []
+    # The request failed, but the create stands, so it's logged with its session.
+    (created,) = observer.logs
+    assert created.name == "session.created"
+    assert created.attributes.get("bundled", False) is (transport != "json")
+    assert (created.session_id, created.http_status, created.error) == (session_id, None, fault)
+    assert created.result is not None
+    assert (created.result.id if transport == "json" else created.result.session_id) == session_id
 
 
 async def test_saved_profile_database_failure_settles_initial_launch(
