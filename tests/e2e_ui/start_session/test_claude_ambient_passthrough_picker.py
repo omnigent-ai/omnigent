@@ -205,7 +205,7 @@ def _cli_picker(env: dict[str, str], home: Path) -> tuple[list[dict[str, str]], 
         except ValueError:
             continue
         if event.get("type") == "control_response":
-            models = (event.get("response") or {}).get("response", {}).get("models") or []
+            models = ((event.get("response") or {}).get("response") or {}).get("models") or []
             # Like the harness, an enabled alias resolving to a disabled model is withheld.
             disabled = {
                 value
@@ -279,8 +279,8 @@ def _ambient_gateway_rig(
     gateway_requests: list[dict[str, object]],
 ) -> Iterator[AmbientGatewayRig]:
     """Enumerate the real CLI, attach a real host to the server and yield the rig."""
-    # The reported shell: a gateway URL plus Claude Code credentials, nothing in
-    # omnigent's config. The control drops only ANTHROPIC_BASE_URL.
+    # A gateway URL plus Claude Code credentials, nothing in omnigent's config.
+    # The control drops only ANTHROPIC_BASE_URL.
     ambient = {
         "ANTHROPIC_AUTH_TOKEN": "sk-ant-oat01-fake-subscription-token",
         "ANTHROPIC_CUSTOM_HEADERS": "x-litellm-api-key: fake-litellm-virtual-key",
