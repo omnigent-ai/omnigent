@@ -19,7 +19,7 @@ from weakref import WeakValueDictionary
 import httpx
 from cachetools import LRUCache
 
-from omnigent.db.utils import now_epoch
+from omnigent.connections import usable_token
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.factory.connectors.types import classify_response
 from omnigent.server import provider_reads
@@ -36,7 +36,9 @@ PUBLIC_SCOPE = "public"
 #: Longest a whole batch reads; the PRs read in time keep their status.
 STATUS_DEADLINE_S = 15.0
 _CONCURRENT_READS = 4
-_API_BASE = "https://api.github.com/"
+API_BASE = "https://api.github.com/"
+#: The media type GitHub's REST API answers in.
+ACCEPT = "application/vnd.github+json"
 # GitHub's owner and repository names; a dot-only name would leave the repository's path.
 _PR_URL = re.compile(
     r"^https://github\.com/(?P<owner>[A-Za-z0-9][A-Za-z0-9-]*)/(?P<repo>(?!\.+/)[A-Za-z0-9_.-]+)"
@@ -95,13 +97,12 @@ async def viewer_credential(app_state: Any, user_id: str | None) -> tuple[str, s
         return PUBLIC_SCOPE, None
     user = user_id if user_id is not None else RESERVED_USER_LOCAL
     connection = await asyncio.to_thread(store.get, user, with_tokens=True)
-    if connection is None or not connection.access_token:
+    if connection is None:
         return PUBLIC_SCOPE, None
-    expires_at = connection.token_expires_at
-    if expires_at is not None and expires_at <= now_epoch():
-        return PUBLIC_SCOPE, None
-    # Reconnecting another GitHub account starts a new scope, never reading the last one's.
-    return f"user:{user}:github:{connection.github_user_id}", connection.access_token
+    usable = usable_token(
+        connection, user_id=user, provider="github", account_id=connection.github_user_id
+    )
+    return usable if isinstance(usable, tuple) else (PUBLIC_SCOPE, None)
 
 
 def _pause_public(response: httpx.Response) -> None:
@@ -147,7 +148,7 @@ def _client_fetch(
     With *public_fallback* off, it never reads without credentials. With *paused_scope*,
     a 403 or 429 on the token pauses that account's reads for :data:`ACCOUNT_PAUSE_S`.
     """
-    accept = {"Accept": "application/vnd.github+json"}
+    accept = {"Accept": ACCEPT}
     reads = asyncio.Semaphore(_CONCURRENT_READS)
 
     async def get(path: str, headers: dict[str, str], *, public: bool) -> httpx.Response | None:
@@ -368,7 +369,7 @@ async def pull_request_statuses(
     if not urls:
         return []
     if fetch is None:
-        async with provider_reads.client(_API_BASE, transport=transport) as client:
+        async with provider_reads.client(API_BASE, transport=transport) as client:
             return await pull_request_statuses(
                 urls,
                 scope=scope,

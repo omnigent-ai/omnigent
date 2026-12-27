@@ -6,6 +6,10 @@ from typing import Any
 from .types import Item, PageResult, SourceOccurrence, check_response, timestamp
 
 
+def incident_source_id(incident: dict[str, Any]) -> str:
+    return incident["service"]["id"]
+
+
 def incident_item(incident: dict[str, Any]) -> Item:
     return Item(
         title=incident["title"],
@@ -28,7 +32,7 @@ def parse_page(
         SourceOccurrence(
             provider="pagerduty",
             provider_instance=provider_instance,
-            source_id=incident["service"]["id"],
+            source_id=incident_source_id(incident),
             item_id=incident["id"],
             occurrence_id="created",
             event="incident_created",

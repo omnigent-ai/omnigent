@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
+from typing import Any
 
 import httpx
 from cachetools import LRUCache
@@ -64,9 +65,10 @@ async def send(
     *,
     headers: dict[str, str],
     scope: str | None,
+    query: dict[str, Any] | None = None,
     now: Callable[[], float] = time.monotonic,
 ) -> httpx.Response | None:
-    """GET *path* as *scope*'s account.
+    """GET *path*, or POST the GraphQL *query* to it, as *scope*'s account.
 
     :param scope: The account whose rate limit pauses this request; ``None`` for
         requests without credentials, which no account's pause covers.
@@ -77,7 +79,10 @@ async def send(
     if scope is not None and now() < _rate_limited_until.get(scope, float("-inf")):
         raise ProviderReadError(path, reason="rate_limited")
     try:
-        response = await http.get(path, headers=headers)
+        if query is None:
+            response = await http.get(path, headers=headers)
+        else:
+            response = await http.post(path, headers=headers, json=query)
     except httpx.TimeoutException as exc:
         raise ProviderReadError(path, reason="timeout") from exc
     except httpx.HTTPError:
