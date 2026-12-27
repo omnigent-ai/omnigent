@@ -104,8 +104,10 @@ from omnigent.factory.background import ProjectFilter
 from omnigent.factory.beta.acceptance import (
     ALLOWED_DELIVERY_TRANSITIONS,
     CONNECTION_BACKLOG_LIMIT,
+    DELIVERY_RETENTION_DAYS,
     OPEN_DELIVERY_STATES,
     OVERLAP_SECONDS,
+    PAGE_OCCURRENCE_LIMIT,
     PROJECT_BACKLOG_LIMIT,
     AcceptPageResult,
     DeliveryBacklog,
@@ -136,6 +138,7 @@ from omnigent.factory.beta.kinds import (
 )
 from omnigent.factory.beta.kpi_models import parse_revision
 from omnigent.factory.connectors.types import CheckpointState, PageResult, unseen_occurrences
+from omnigent.factory.managed_tasks import managed_task_run_allowed
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -176,8 +179,8 @@ SWEEP_PAGE_MAX = 100
 SWEEP_SEEK_MAX_EXECUTION_MS = 1000
 
 _HINT = "/*+ MAX_EXECUTION_TIME(1000) */"
-#: Most keys one ``IN`` list looks up.
-_KEY_LOOKUP_BATCH = 500
+#: Most keys one ``IN`` list looks up: one accepted page's worth.
+_KEY_LOOKUP_BATCH = PAGE_OCCURRENCE_LIMIT
 _TOTAL_KEY = b"total"
 _USER_SCOPE_KEY = "factory_user_scope"
 _RESERVED_SCOPE_TTL_DAYS = 30
@@ -794,15 +797,20 @@ class _DeliveryRepairIncomplete(Exception):
     """A bounded repair cannot establish an exact count."""
 
 
+def decoded_size_fits(kind: str, payload: dict[str, Any]) -> bool:
+    """Whether *payload*'s JSON fits its kind's decoded limit, counted in UTF-8 bytes."""
+    limit = DOC_KINDS[kind].max_decoded_bytes
+    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return limit is None or len(text.encode("utf-8")) <= limit
+
+
 def require_decoded_limit(kind: str, payload: dict[str, Any], *, label: str) -> None:
     """Refuse *payload* when its kind's readers would treat it as damaged.
 
     :raises BetaStoreError: When its JSON is larger than the kind's decoded limit.
     """
-    limit = DOC_KINDS[kind].max_decoded_bytes
-    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    if limit is not None and len(text.encode("utf-8")) > limit:
-        raise BetaStoreError(f"{label} holds at most {limit} bytes")
+    if not decoded_size_fits(kind, payload):
+        raise BetaStoreError(f"{label} holds at most {DOC_KINDS[kind].max_decoded_bytes} bytes")
 
 
 def _compare_locked(
@@ -1049,14 +1057,15 @@ class SqlAlchemyBetaFactoryStore:
     def accept_page(
         self, rule: ConnectionRule, task_id: str, page: PageResult
     ) -> AcceptPageResult:
-        """Fence a watcher by its task and fetched authority; retain receipts atomically
-        before confirming its page. A page holds at most ``CONNECTION_BACKLOG_LIMIT``
-        occurrences; a larger one raises ``ValueError`` before any database work."""
+        """Fence a watcher by its task, run state and fetched authority; retain receipts
+        atomically before confirming its page. A page holds at most
+        ``PAGE_OCCURRENCE_LIMIT`` occurrences; a larger one raises ``ValueError`` before
+        any database work."""
         # The rules module imports the store, so its reader is imported on use.
         from omnigent.factory.beta.connection_rules import read_connection_rule
 
-        if len(page.occurrences) > CONNECTION_BACKLOG_LIMIT:
-            raise ValueError(f"A page holds at most {CONNECTION_BACKLOG_LIMIT} occurrences")
+        if len(page.occurrences) > PAGE_OCCURRENCE_LIMIT:
+            raise ValueError(f"A page holds at most {PAGE_OCCURRENCE_LIMIT} occurrences")
         project = _project(rule.project_id)
         if not self._gate(project):
             return AcceptPageResult(gated=True)
@@ -1070,10 +1079,9 @@ class SqlAlchemyBetaFactoryStore:
         self._take_write(workspace, project, "pending_delivery", receipt_spec)
 
         def fences(stored: dict[str, Any]) -> bool:
-            stored_rule = read_connection_rule(stored)
             return (
-                stored_rule.manager_task_id == task_id
-                and rule_authority_digest(stored_rule) == authority
+                managed_task_run_allowed(stored, task_id)
+                and rule_authority_digest(read_connection_rule(stored)) == authority
             )
 
         def write(session: Session) -> AcceptPageResult:
@@ -1142,75 +1150,106 @@ class SqlAlchemyBetaFactoryStore:
                         created_at=now,
                     )
                 )
+            # An occurrence too large for its receipt is dropped for good, as a coverage gap.
+            fitting = [
+                item
+                for item in pending
+                if decoded_size_fits("pending_delivery", item.to_payload())
+            ]
+            oversized, pending = len(pending) - len(fitting), fitting
             connection_count = backlog.by_connection.get(current.id, 0)
             try:
-                with session.begin_nested():
-                    if (
-                        connection_count + len(pending) > CONNECTION_BACKLOG_LIMIT
-                        or backlog.open + len(pending) > PROJECT_BACKLOG_LIMIT
-                    ):
-                        raise _DeliveryBacklogFull(previous)
-                    for receipt in pending:
-                        self._put_delivery_doc(
-                            session,
-                            workspace,
-                            destination,
-                            "pending_delivery",
-                            receipt.dedup_key.encode(),
-                            now,
-                            receipt,
-                            insert_only=True,
+                if (
+                    connection_count + len(pending) > CONNECTION_BACKLOG_LIMIT
+                    or backlog.open + len(pending) > PROJECT_BACKLOG_LIMIT
+                    # Until a destination is fed only by its own rules, they bound it.
+                    or (
+                        current.id not in backlog.project_by_connection
+                        and len(backlog.project_by_connection) >= rule_spec.cap
+                    )
+                ):
+                    raise _DeliveryBacklogFull(previous)
+                if pending:
+                    # One counter move and one insert per page, not per receipt.
+                    self._count(session, workspace, destination, receipt_spec, len(pending), now)
+                    session.add_all(
+                        SqlBetaFactoryDoc(
+                            workspace_id=workspace,
+                            project_id=destination,
+                            kind=receipt_spec.code,
+                            doc_key=receipt.dedup_key.encode(),
+                            payload=receipt.to_payload(),
+                            updated_at=now,
                         )
-                    cursor = page.confirmed_cursor(previous, durably_accepted=True)
-                    gap = checkpoint_reason(page.coverage_gap, gap=True)
-                    retry = checkpoint_reason(page.retry_reason)
-                    if cursor is CheckpointState.COMPLETE and not gap and not retry:
-                        low_water = high_water
-                    if gap is None and len(window) < len(page.occurrences):
-                        # Occurrences older than the re-read window were dropped unseen.
-                        gap = "late_occurrence"
-                    self._put_delivery_doc(
-                        session,
-                        workspace,
-                        destination,
-                        "delivery_backlog",
-                        b"backlog",
-                        now,
-                        replace(
-                            backlog.with_open_change(current.id, len(pending)),
-                            # The connection registers only with an accepted page.
-                            project_by_connection={
-                                **backlog.project_by_connection,
-                                current.id: project,
-                            },
-                        ),
+                        for receipt in pending
                     )
-                    self._put_delivery_doc(
-                        session,
-                        workspace,
-                        project,
-                        "watcher_checkpoint",
-                        rule_key,
-                        now,
-                        replace(
-                            checkpoint,
-                            cursor=None if isinstance(cursor, CheckpointState) else cursor,
-                            complete=cursor is CheckpointState.COMPLETE,
-                            low_water=low_water,
-                            high_water=high_water,
-                            coverage_gap=gap,
-                            retry_reason=retry,
-                            authority_digest=authority,
-                        ),
+                if stored_keys:
+                    # A terminal receipt re-read in the window stays as dedupe history.
+                    kept = day_of(now) + DELIVERY_RETENTION_DAYS
+                    session.execute(
+                        update(SqlBetaFactoryDoc)
+                        .with_hint("FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlBetaFactoryDoc.workspace_id == workspace,
+                            SqlBetaFactoryDoc.project_id == destination,
+                            SqlBetaFactoryDoc.kind == receipt_spec.code,
+                            SqlBetaFactoryDoc.doc_key.in_([key.encode() for key in stored_keys]),
+                            SqlBetaFactoryDoc.expires_day < kept,
+                        )
+                        .values(expires_day=kept)
                     )
-                    return AcceptPageResult(
-                        len(pending),
-                        len(window) - len(fresh),
-                        len(page.occurrences) - len(window),
-                        new_cursor=cursor,
+                cursor = page.confirmed_cursor(previous, durably_accepted=True)
+                gap = checkpoint_reason(page.coverage_gap, gap=True)
+                retry = checkpoint_reason(page.retry_reason)
+                if cursor is CheckpointState.COMPLETE and not gap and not retry:
+                    low_water = high_water
+                if gap is None and len(window) < len(page.occurrences):
+                    # Occurrences older than the re-read window were dropped unseen.
+                    gap = "late_occurrence"
+                if gap is None and oversized:
+                    gap = "oversized_occurrence"
+                self._put_delivery_doc(
+                    session,
+                    workspace,
+                    destination,
+                    "delivery_backlog",
+                    b"backlog",
+                    now,
+                    replace(
+                        backlog.with_open_change(current.id, len(pending)),
+                        # The connection registers only with an accepted page.
+                        project_by_connection={
+                            **backlog.project_by_connection,
+                            current.id: project,
+                        },
+                    ),
+                )
+                self._put_delivery_doc(
+                    session,
+                    workspace,
+                    project,
+                    "watcher_checkpoint",
+                    rule_key,
+                    now,
+                    replace(
+                        checkpoint,
+                        cursor=None if isinstance(cursor, CheckpointState) else cursor,
+                        complete=cursor is CheckpointState.COMPLETE,
+                        low_water=low_water,
+                        high_water=high_water,
                         coverage_gap=gap,
                         retry_reason=retry,
-                    )
+                        authority_digest=authority,
+                    ),
+                )
+                return AcceptPageResult(
+                    len(pending),
+                    len(window) - len(fresh),
+                    len(page.occurrences) - len(window) + oversized,
+                    new_cursor=cursor,
+                    coverage_gap=gap,
+                    retry_reason=retry,
+                )
 
             except BetaCapError as error:
                 if error.limit == "pending_delivery":
@@ -1472,6 +1511,8 @@ class SqlAlchemyBetaFactoryStore:
             now,
             changed,
             exists=True,
+            # A terminal receipt stays as dedupe history until the purge deletes it.
+            ttl_days=None if to_state in OPEN_DELIVERY_STATES else DELIVERY_RETENTION_DAYS,
         )
         return changed
 
@@ -1485,10 +1526,11 @@ class SqlAlchemyBetaFactoryStore:
         now: int,
         record: PendingDelivery | DeliveryBacklog | WatcherCheckpoint,
         *,
-        insert_only: bool = False,
         exists: bool | None = None,
+        ttl_days: int | None = None,
     ) -> None:
-        """Write a delivery record no larger than its kind's readers accept."""
+        """Write a delivery record no larger than its kind's readers accept, expiring
+        *ttl_days* from now; ``None`` uses its kind's time to live."""
         payload = record.to_payload()
         require_decoded_limit(kind, payload, label=f"A {kind} document")
         self._upsert(
@@ -1499,8 +1541,8 @@ class SqlAlchemyBetaFactoryStore:
             key,
             now,
             payload,
-            insert_only=insert_only,
             exists=exists,
+            ttl_days=ttl_days,
         )
 
     def _write_delivery(self, operation: str, callback: Callable[[Session], _T]) -> _T:
@@ -3568,12 +3610,14 @@ class SqlAlchemyBetaFactoryStore:
         *,
         insert_only: bool = False,
         exists: bool | None = None,
+        ttl_days: int | None = None,
     ) -> None:
         """Write a document, counting new keys.
 
         :param insert_only: Insert without looking up or replacing an existing row.
         :param exists: Whether the caller found the row when it locked it; ``None``
             looks the row up here unless *insert_only* is set.
+        :param ttl_days: Days until it expires; ``None`` uses its kind's time to live.
         """
         pk = _doc_pk(workspace, project, spec.code, key)
         if insert_only:
@@ -3584,7 +3628,8 @@ class SqlAlchemyBetaFactoryStore:
             ).first()
             exists = found is not None
         _require_version(payload)
-        expires = None if spec.ttl_days is None else day_of(now) + spec.ttl_days
+        ttl_days = spec.ttl_days if ttl_days is None else ttl_days
+        expires = None if ttl_days is None else day_of(now) + ttl_days
         values = {"payload": payload, "updated_at": now, "expires_day": expires}
         if exists:
             if is_reserved_scope(project):
