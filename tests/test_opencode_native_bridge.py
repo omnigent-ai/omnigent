@@ -678,15 +678,13 @@ async def test_restore_user_api_keys_connects_only_missing_and_survives_failures
     assert await bridge.restore_user_api_keys(client, api_keys={}) == frozenset({"anthropic"})
     assert client.connected == []
 
-    held = await bridge.restore_user_api_keys(
-        client,
-        api_keys={
-            "anthropic": OpenCodeApiKey("API key", "a"),
-            "groq": OpenCodeApiKey("API key", "g"),
-            "openai": OpenCodeApiKey("API key", "o"),
-            "azure": OpenCodeApiKey("Work", "k", {"resourceName": "res"}),
-        },
-    )
+    api_keys = {
+        "anthropic": OpenCodeApiKey("API key", "a"),
+        "groq": OpenCodeApiKey("API key", "g"),
+        "openai": OpenCodeApiKey("API key", "o"),
+        "azure": OpenCodeApiKey("Work", "k", {"resourceName": "res"}),
+    }
+    held = await bridge.restore_user_api_keys(client, api_keys=api_keys)
     # anthropic already had a credential; groq failed, so the session lacks it.
     assert held == frozenset({"anthropic", "openai", "azure"})
     assert client.connected == [
@@ -694,6 +692,13 @@ async def test_restore_user_api_keys_connects_only_missing_and_survives_failures
         ("openai", "o", "API key", None),
         ("azure", "k", "Work", {"resourceName": "res"}),
     ]
+
+    # Without the list, posting a key could duplicate an existing credential.
+    unavailable = _IntegrationClient(
+        present=[], list_error=OpenCodeClientError("not found", status_code=404)
+    )
+    assert await bridge.restore_user_api_keys(unavailable, api_keys=api_keys) is None
+    assert unavailable.connected == []
 
 
 async def test_restore_user_api_keys_failure_log_omits_the_key(
@@ -715,18 +720,6 @@ async def test_restore_user_api_keys_failure_log_omits_the_key(
     assert "credential restore failed for openai (status 400)" in caplog.text
     assert "env key connect failed for openai (status 400)" in caplog.text
     assert all(record.exc_info is None for record in caplog.records)
-
-
-async def test_restore_user_api_keys_without_integration_list_returns_none() -> None:
-    """Without the integration list, no key is posted: a held key would get a duplicate."""
-    client = _IntegrationClient(
-        present=[], list_error=OpenCodeClientError("not found", status_code=404)
-    )
-    held = await bridge.restore_user_api_keys(
-        client, api_keys={"openai": OpenCodeApiKey("API key", "k")}
-    )
-    assert held is None
-    assert client.connected == []
 
 
 async def test_restore_user_api_keys_never_posts_oauth_logins(
