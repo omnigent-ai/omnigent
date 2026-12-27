@@ -266,8 +266,8 @@ export interface OmnigentHostConfig {
    * such a row in its list fetches for this long, so a deployment whose session
    * list lags the write (e.g. behind a search index) doesn't drop the row before
    * the list catches up. When omitted (or negative/non-finite), the window is 60
-   * seconds; `0` turns the keep-alive off, and values above an hour are capped
-   * there.
+   * seconds, and values above an hour are capped there. It's read as each row is
+   * added: `0` turns the keep-alive off for new rows, not for rows already kept.
    */
   sidebarCacheTtlSeconds?: number;
   /**
