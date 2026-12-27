@@ -39,16 +39,9 @@ def parse_page(
         raise ValueError("A numeric repository id is required")
     if outstanding_only and review_events is not None:
         raise ValueError("Choose review history or outstanding snapshot")
-    # Issue and pull representations have different database ids for the same number.
-    pull_numbers = {item["number"] for item in pulls}
+    # A pull in the issues feed has a different id from its pull; the pulls feed carries it.
     gap = None
-    items = []
-    for item in issues:
-        if "pull_request" in item:
-            if item["number"] not in pull_numbers:
-                gap = "missing_pull_representation"
-            continue
-        items.append((item, False))
+    items = [(item, False) for item in issues if "pull_request" not in item]
     items.extend((item, True) for item in pulls)
     occurrences = []
     for item, is_pull in items:
