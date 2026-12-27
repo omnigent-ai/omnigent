@@ -68,6 +68,96 @@ def _factory_project(store: SqlAlchemyProjectStore, seed: str = "factory-delete"
     return project_id
 
 
+def test_session_filing_serializes_with_project_deletion(store: SqlAlchemyProjectStore) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    project_id = _factory_project(store)
+    conversations = SqlAlchemyConversationStore(store.storage_location)
+    member = conversations.create_conversation()
+    missing_project = _uid("missing-project")
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert conversations.set_conversation_project(member.id, missing_project)
+    filed = conversations.get_conversation(member.id)
+    assert filed is not None and filed.project_id == missing_project
+    assert not any("FROM projects" in sql for sql in statements), statements
+    checked_owners: list[str | None] = []
+    enabled_owners = {"owner@example.test"}
+
+    def owner_enabled(owner_id: str | None) -> bool:
+        checked_owners.append(owner_id)
+        return owner_id in enabled_owners
+
+    lifecycle = FactoryFileLifecycle(
+        SqlAlchemyFileStore(store.storage_location), store.storage_location
+    )
+    assert conversations.set_conversation_project(
+        member.id, project_id, fence_project=owner_enabled
+    )
+    assert checked_owners == ["owner@example.test"]
+    with pytest.raises(OmnigentError, match="sessions remain"):
+        lifecycle.mark_project_deleting(project_id, require_empty=True)
+    retained = store.get(project_id, user_id="owner@example.test")
+    assert retained is not None and not retained.config["factory"].get("files_deleting")
+    assert conversations.set_conversation_project(member.id, None)
+    lifecycle.mark_project_deleting(project_id, require_empty=True)
+    enabled_owners.clear()
+    assert conversations.set_conversation_project(
+        member.id, project_id, fence_project=owner_enabled
+    )
+    assert conversations.set_conversation_project(member.id, None)
+    enabled_owners.add("owner@example.test")
+    with pytest.raises(OmnigentError, match="deletion is in progress"):
+        conversations.set_conversation_project(member.id, project_id, fence_project=owner_enabled)
+    assert checked_owners == ["owner@example.test"] * 3
+    probed, release, admitted, finished = (Event() for _ in range(4))
+
+    def hold_after_probe(_conn, _cursor, statement, _params, _ctx, _many):
+        if (
+            (current_query_name() or "").endswith("delete_project")
+            and statement.lstrip().upper().startswith("SELECT")
+            and "conversation_metadata" in statement
+        ):
+            probed.set()
+            assert release.wait(10)
+
+    def file_member() -> bool:
+        admitted.set()
+        try:
+            return conversations.set_conversation_project(
+                member.id, project_id, fence_project=owner_enabled
+            )
+        finally:
+            finished.set()
+
+    sa.event.listen(store._engine, "after_cursor_execute", hold_after_probe)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            deleting = pool.submit(
+                store.delete, project_id, user_id="owner@example.test", require_empty=True
+            )
+            try:
+                assert probed.wait(10)
+                filing = pool.submit(file_member)
+                assert admitted.wait(10)
+                assert not finished.wait(0.1)
+            finally:
+                release.set()
+            assert deleting.result(timeout=10)
+            with pytest.raises(OmnigentError, match="Project not found"):
+                filing.result(timeout=10)
+    finally:
+        release.set()
+        sa.event.remove(store._engine, "after_cursor_execute", hold_after_probe)
+    current = conversations.get_conversation(member.id)
+    assert current is not None and not current.archived and current.project_id is None
+    assert store.get(project_id, user_id="owner@example.test") is None
+
+
 def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore) -> None:
     project_id = _factory_project(store)
     assert store.ticket_numbers_ready()

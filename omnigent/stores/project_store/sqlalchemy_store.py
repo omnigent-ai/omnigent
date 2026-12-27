@@ -19,6 +19,7 @@ from sqlalchemy import (
     Select,
     asc,
     delete,
+    func,
     select,
     text,
     type_coerce,
@@ -32,6 +33,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode, encode
 from omnigent.db.db_models import (
+    SqlConversationMetadata,
     SqlPreference,
     SqlProject,
     SqlProjectTicketCounter,
@@ -51,11 +53,14 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.stores.conversation_store import PROJECT_MEMBER_COUNT_CAP
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
+    ProjectAdmissionError,
     ProjectOrderPreference,
     ProjectStore,
+    require_project_admission,
 )
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 from omnigent.stores.project_store.factory_seal import (
@@ -418,6 +423,76 @@ def decode_config(raw: str | None) -> dict[str, Any]:
         return {}
     decoded = json.loads(raw)
     return decoded if isinstance(decoded, dict) else {}
+
+
+def lock_project(session: Session, project_id: str) -> SqlProject | None:
+    """Serialize membership admission and deletion on the same parent row."""
+    return session.get(
+        SqlProject,
+        (current_workspace_id(), project_id),
+        with_for_update=True,
+        populate_existing=True,
+    )
+
+
+def require_project_for_filing(
+    session: Session,
+    project_id: str | None,
+    *,
+    fence_project: bool | Callable[[str | None], bool] = True,
+    inherited: bool = False,
+) -> None:
+    """Refuse new membership after deletion starts, holding its fence until commit."""
+    if project_id is None:
+        return
+    row = lock_project(session, project_id)
+    if row is None:
+        # Inherited placement permits missing projects; existing rows still take the fence.
+        if inherited:
+            return
+        raise ProjectAdmissionError("Project not found", code=ErrorCode.NOT_FOUND)
+    if callable(fence_project) and not fence_project(row.user_id):
+        return
+    require_project_admission(decode_config(row.config))
+
+
+def require_project_empty(session: Session, project_id: str) -> None:
+    """Check membership while the caller holds the project's admission fence."""
+    if (
+        session.scalar(
+            select(SqlConversationMetadata.id)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.project_id == project_id,
+            )
+            .limit(1)
+        )
+        is not None
+    ):
+        remaining = (
+            session.scalar(
+                select(func.count()).select_from(
+                    select(SqlConversationMetadata.id)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.project_id == project_id,
+                    )
+                    .limit(PROJECT_MEMBER_COUNT_CAP + 1)
+                    .subquery()
+                )
+            )
+            or 0
+        )
+        raise OmnigentError(
+            "Factory project sessions remain. Upgrade your client and run "
+            "session cleanup before deleting the project.",
+            code=ErrorCode.CONFLICT,
+            fields={
+                "cleanup_code": "members_remaining",
+                "remaining_members": remaining,
+                "remaining_members_truncated": remaining > PROJECT_MEMBER_COUNT_CAP,
+            },
+        )
 
 
 _FACTORY_KEYS = (FACTORY_CONFIG_KEY, APPROVAL_MEMBERSHIP)
@@ -911,15 +986,15 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         return run_write_transaction(self._session_immediate, "update_project", write)
 
-    def delete(self, project_id: str, *, user_id: str | None) -> bool:
+    def delete(self, project_id: str, *, user_id: str | None, require_empty: bool = False) -> bool:
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
         def write(session: Session) -> bool | None:
-            row = session.get(
-                SqlProject, (current_workspace_id(), project_id), with_for_update=True
-            )
+            row = lock_project(session, project_id)
             if row is None or row.user_id != user_id:
                 return False
+            if require_empty:
+                require_project_empty(session, project_id)
             factory_enabled = FACTORY_CONFIG_KEY in decode_config(row.config)
             factory_tables_ready = self.factory_tables_ready()
             ticket_counter_ready = (

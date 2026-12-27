@@ -22,12 +22,29 @@ if TYPE_CHECKING:
     from omnigent.stores.project_store.access import ProjectAccessProvider
 
 from omnigent.entities import Project
+from omnigent.errors import ErrorCode, OmnigentError
 
 #: ``projects.config`` key reserved for the Factory module's per-project settings.
 #: Generic config writes ignore a client-supplied value and keep the stored one.
 FACTORY_CONFIG_KEY = "factory"
+PROJECT_FILES_DELETING = "files_deleting"
+PROJECT_SESSION_CLEANUP_STARTED = "session_cleanup_started"
 # Kept outside the seal so membership changes need no encryption key.
 APPROVAL_MEMBERSHIP = "factory_approval_membership"
+
+
+class ProjectAdmissionError(OmnigentError):
+    """A destination disappeared or stopped accepting new members."""
+
+
+def require_project_admission(config: Mapping[str, Any]) -> None:
+    """Reject a destination whose file deletion has started."""
+    settings = config.get(FACTORY_CONFIG_KEY)
+    if isinstance(settings, dict) and settings.get(PROJECT_FILES_DELETING):
+        raise ProjectAdmissionError(
+            "Project deletion is in progress; choose another project.",
+            code=ErrorCode.CONFLICT,
+        )
 
 
 def factory_config_enabled(config: Mapping[str, Any]) -> bool:
@@ -186,7 +203,7 @@ class ProjectStore(ABC):
         ...
 
     @abstractmethod
-    def delete(self, project_id: str, *, user_id: str | None) -> bool:
+    def delete(self, project_id: str, *, user_id: str | None, require_empty: bool = False) -> bool:
         """
         Delete an owned project. Idempotent.
 
@@ -195,6 +212,7 @@ class ProjectStore(ABC):
 
         :param project_id: Opaque project identifier.
         :param user_id: The requesting owner.
+        :param require_empty: Refuse if session metadata remains in the locked transaction.
         :returns: ``True`` if removed; ``False`` if not found / not owned.
         """
         ...

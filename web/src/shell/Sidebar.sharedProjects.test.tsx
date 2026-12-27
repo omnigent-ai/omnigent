@@ -1163,6 +1163,7 @@ it("drops a session on its owned folder when a shared folder has the same name",
     fireEvent.mouseMove(document, { clientX: 100, clientY: 75 });
     fireEvent.mouseUp(document);
     await waitFor(() => expect(sharing.moves).toEqual([{ id: mine.id, project_id: namesake.id }]));
+    await waitFor(() => expect(client.isMutating()).toBe(0));
     const sharedFolder = screen.getByTitle(`Shared project: ${other.name}`).closest("section")!;
     fireEvent.click(screen.getByRole("button", { name: `Expand shared project ${other.name}` }));
     await within(sharedFolder).findByText(/No sessions/);
@@ -1501,16 +1502,20 @@ it("opens shared boards by ID or name and removes revoked access", async () => {
 });
 
 // A stale name plus an owned ID must keep mutations and session defaults away from a namesake.
-it.each(["rename", "delete", "create"] as const)(
+it.each(["rename", "delete", "delete-active", "create"] as const)(
   "keeps %s scoped to the owned ID in a stale project URL",
   async (action) => {
     const current = {
       id: "a".repeat(32),
       name: "Current",
+      ...(action === "delete-active"
+        ? { factory_enabled: true, project_sessions_cleanup: true }
+        : {}),
       config: {
         host_id: "host_current",
         workspace: "/workspaces/current",
         agent_id: "agent_current",
+        ...(action === "delete-active" ? { factory: { enabled: true } } : {}),
       },
     };
     const namesake = {
@@ -1524,18 +1529,31 @@ it.each(["rename", "delete", "create"] as const)(
       features: { factory: true, quick_pick_palette: true },
     };
     let created: Record<string, unknown> | undefined;
+    const previewIds: string[] = [];
+    const writes: string[] = [];
+    let tickets = action === "delete-active" ? 3 : 0;
+    let pausedBatches = 3;
     const projects = [current, namesake];
     const sessions = projects.map((project, index) => ({
       id: `session_${index}`,
       title: `${project.name} notes`,
       project_id: project.id,
       archived: false,
-      owner: "member@example.test",
+      owner: "member@example.com",
+      status: "idle",
       permission_level: 4,
       created_at: 1,
       updated_at: 1,
       labels: {},
     }));
+    if (action === "delete-active") {
+      sessions.push({
+        ...sessions[0],
+        id: "collaborator_session",
+        owner: "collaborator@example.com",
+        status: "running",
+      });
+    }
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1546,13 +1564,14 @@ it.each(["rename", "delete", "create"] as const)(
         const project = projects.find((p) => url.pathname === `/v1/projects/${p.id}`);
         const session = sessions.find((s) => url.pathname === `/v1/sessions/${s.id}`);
         let body: unknown = { data: [], has_more: false };
+        let status = 200;
         if (url.pathname === "/v1/info") body = info;
         else if (url.pathname === "/v1/hosts")
           body = {
             hosts: projects.map((p) => ({
               host_id: p.config.host_id,
               name: p.name + " machine",
-              owner: "member@example.test",
+              owner: "member@example.com",
               status: "online",
             })),
           };
@@ -1568,12 +1587,50 @@ it.each(["rename", "delete", "create"] as const)(
           };
         else if (url.pathname.endsWith("/skills")) body = { skills: [] };
         else if (url.pathname === "/v1/sessions/projects") body = projects;
-        else if (url.pathname === "/v1/me") body = { user_id: "member@example.test" };
-        else if (project) {
+        else if (url.pathname === "/v1/me") body = { user_id: "member@example.com" };
+        else if (url.pathname.endsWith("/sessions:cleanup-preview")) {
+          previewIds.push(url.pathname.split("/")[3]);
+          throw new Error("Unexpected cleanup preview");
+        } else if (url.pathname.endsWith("/sessions:cleanup") && init?.method === "POST") {
+          const projectId = url.pathname.split("/")[3];
+          writes.push(`CLEANUP ${projectId}`);
+          if (pausedBatches-- > 0) {
+            return new Response(
+              JSON.stringify({
+                remaining: true,
+                remaining_members: sessions.filter((s) => s.project_id === projectId).length,
+                progressed: false,
+              }),
+            );
+          }
+          for (const item of sessions) {
+            if (item.project_id === projectId)
+              Object.assign(item, { archived: true, project_id: "" });
+          }
+          body = { remaining: false, remaining_members: 0, progressed: true };
+        } else if (project) {
           if (init?.method === "PATCH") Object.assign(project, JSON.parse(String(init.body)));
-          if (init?.method === "DELETE") projects.splice(projects.indexOf(project), 1);
-          body = project;
+          if (init?.method === "DELETE") {
+            writes.push(`DELETE ${project.id}`);
+            if (action === "delete-active" && sessions.some((s) => s.project_id === project.id)) {
+              status = 409;
+              body = {
+                error: {
+                  code: "conflict",
+                  cleanup_code: tickets > 0 ? "tickets_remaining" : "members_remaining",
+                  remaining_members: sessions.filter((s) => s.project_id === project.id).length,
+                  cleanup_batch_size: 256,
+                  tickets_remaining: tickets > 0,
+                  message: "Sessions remain",
+                },
+              };
+            } else {
+              projects.splice(projects.indexOf(project), 1);
+            }
+          }
+          if (status === 200) body = project;
         } else if (session && init?.method === "PATCH") {
+          writes.push(`PATCH ${session.id}`);
           const patch = JSON.parse(String(init.body));
           const labels = { ...session.labels, ...patch.labels };
           Object.assign(session, patch, { labels });
@@ -1586,7 +1643,9 @@ it.each(["rename", "delete", "create"] as const)(
             const name = url.searchParams.get("project");
             body = {
               data: sessions.filter(
-                (s) => s.project_id === projects.find((p) => p.name === name)?.id,
+                (s) =>
+                  s.owner === "member@example.com" &&
+                  s.project_id === projects.find((p) => p.name === name)?.id,
               ),
               has_more: false,
             };
@@ -1594,11 +1653,20 @@ it.each(["rename", "delete", "create"] as const)(
         } else if (url.pathname.endsWith("/factory"))
           body = { enabled: true, permission_level: 4, stages: { stages: [] } };
         else if (url.pathname.endsWith("/tickets/summary")) body = { stages: [] };
-        else if (url.pathname.endsWith("/tickets:delete-all"))
-          body = { deleted: 0, removed_rows: 0, remaining: 0 };
-        else if (url.pathname === "/v1/user/settings") body = {};
+        else if (url.pathname.endsWith("/tickets:delete-all")) {
+          const dryRun = url.searchParams.get("dry_run") === "true";
+          body = {
+            deleted: dryRun ? 0 : tickets,
+            removed_rows: dryRun ? 0 : tickets,
+            remaining: dryRun ? tickets : 0,
+          };
+          if (!dryRun) {
+            writes.push(`TICKETS ${url.pathname.split("/")[3]}`);
+            tickets = 0;
+          }
+        } else if (url.pathname === "/v1/user/settings") body = {};
         return new Response(JSON.stringify(body), {
-          status: 200,
+          status,
           headers: { "Content-Type": "application/json" },
         });
       }),
@@ -1701,9 +1769,47 @@ it.each(["rename", "delete", "create"] as const)(
     } else {
       const dialog = await screen.findByRole("dialog", { name: "Delete project?" });
       fireEvent.click(within(dialog).getByRole("button", { name: "Delete project" }));
+      if (action === "delete-active") {
+        expect(
+          await within(dialog).findByTestId("delete-project-running-warning"),
+        ).toHaveTextContent("archives all of its sessions and stops collaborators’ work");
+        expect(within(dialog).getByTestId("delete-project-running-warning")).toHaveTextContent(
+          "Ticket deletion cannot be undone",
+        );
+        expect(writes).toEqual([`DELETE ${current.id}`]);
+        fireEvent.click(within(dialog).getByRole("button", { name: "Delete tickets and project" }));
+        await waitFor(
+          () =>
+            expect(within(dialog).getByText(/sessions remaining/)).toHaveTextContent(
+              "2 sessions remaining. Cleanup paused. Click Delete again to continue.",
+            ),
+          { timeout: 5000 },
+        );
+        expect(projects).toContain(current);
+        expect(sessions[0].archived).toBe(false);
+        fireEvent.click(within(dialog).getByRole("button", { name: "Delete tickets and project" }));
+      }
       await waitFor(() => expect(projects).not.toContain(current));
+      expect(previewIds).toEqual([]);
+      expect(writes).toEqual([
+        ...(action === "delete-active"
+          ? [
+              `DELETE ${current.id}`,
+              `CLEANUP ${current.id}`,
+              `CLEANUP ${current.id}`,
+              `CLEANUP ${current.id}`,
+            ]
+          : []),
+        action === "delete-active" ? `CLEANUP ${current.id}` : `PATCH ${sessions[0].id}`,
+        ...(action === "delete-active" ? [`TICKETS ${current.id}`] : []),
+        `DELETE ${current.id}`,
+      ]);
       expect(sessions[0].archived).toBe(true);
       expect(sessions[0].project_id).toBe("");
+      if (action === "delete-active") {
+        expect(sessions[2]).toMatchObject({ archived: true, project_id: "" });
+        expect(tickets).toBe(0);
+      }
     }
     expect(projects).toContain(namesake);
     expect(namesake.name).toBe("Old");
