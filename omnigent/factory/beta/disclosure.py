@@ -16,12 +16,14 @@ from omnigent.factory.beta.acceptance import (
 )
 from omnigent.factory.beta.connection_rules import ConnectionRule
 from omnigent.factory.beta.source_access import NotVisible, Revoked, SourceGrant, Unknown
+from omnigent.factory.beta.source_access import Reason as SourceReason
 from omnigent.factory.connectors.types import Item
 
 ItemFetch = Item | NotVisible | Revoked | Unknown
 #: :func:`~omnigent.factory.beta.source_access.fetch_source_item`, bound to its runtime.
 FetchItem = Callable[..., Awaitable[ItemFetch]]
-#: :func:`~omnigent.factory.beta.source_access.check_source_grant` for posting, bound.
+#: :func:`~omnigent.factory.beta.source_access.check_source_grant`, bound: it re-reads the
+#: source scope and grants no posting rights.
 CheckPermission = Callable[..., Awaitable[SourceGrant]]
 SourceReplyReason = Literal[
     "replies_off",
@@ -30,9 +32,8 @@ SourceReplyReason = Literal[
     "rule_paused",
     "ticket_not_linked",
     "link_mismatch",
-    "factory_disabled",
-    "reply_permission_revoked",
-    "reply_permission_unknown",
+    "source_access_revoked",
+    "source_access_unknown",
 ]
 
 
@@ -59,7 +60,7 @@ class TicketLink:
 @dataclass(frozen=True)
 class SourceReplyDecision:
     action: Literal["wait", "block", "cancel", "post"]
-    reason: DeliveryReason | SourceReplyReason | None = None
+    reason: DeliveryReason | SourceReplyReason | SourceReason | None = None
 
 
 def _rule_authority(
@@ -73,17 +74,15 @@ def _rule_authority(
         return DeliveryReason.ACCESS_UNAVAILABLE
     if rule.desired_state == "paused":
         return "paused"
+    lost = authority_lost(rule, record)
+    if lost is not None:
+        return lost
     principal = rule.account_ref.principal_user_id
-    if (rule.id, principal) != (record.connection_id, record.principal_user_id):
-        return DeliveryReason.ACCESS_UNAVAILABLE
     if not is_project_owner(projects.get(rule.project_id), principal):
-        return DeliveryReason.ACCESS_UNAVAILABLE
-    if record.destination_project_id != rule.destination_project_id:
         return DeliveryReason.ACCESS_UNAVAILABLE
     if not is_project_owner(projects.get(record.destination_project_id), principal):
         return DeliveryReason.ACCESS_UNAVAILABLE
-    lost = authority_lost(rule, record)
-    return rule if lost is None else lost
+    return rule
 
 
 def _source_ask(rule: ConnectionRule) -> dict[str, Any]:
@@ -125,7 +124,7 @@ async def decide_disclosure(
         return DisclosureDecision("invalidate", DeliveryReason.ACCESS_UNAVAILABLE)
     if isinstance(result, NotVisible):
         return DisclosureDecision("invalidate", DeliveryReason.SOURCE_ITEM_UNAVAILABLE)
-    return DisclosureDecision("defer", DeliveryReason.ACCESS_UNAVAILABLE)
+    return DisclosureDecision("defer")
 
 
 async def decide_source_reply(
@@ -139,11 +138,13 @@ async def decide_source_reply(
     fetch_item: FetchItem,
     post_permission: CheckPermission,
 ) -> SourceReplyDecision:
-    """Whether the Lead may reply on *record*'s source item now; read-only, and checked
-    again on every attempt. Callers post only on ``post``, and only to the record's own item.
+    """Whether the Lead's reply on *record*'s source item may go ahead now; read-only, and
+    checked again on every attempt. Callers post only on ``post``, and only to the record's
+    own item. ``post`` doesn't mean the Owner may post there: *post_permission* only re-reads
+    the source scope.
 
-    :param allow_reply: The connection's current "Allow Lead to reply" setting, read by the
-        caller fresh for each attempt, right before the send.
+    :param allow_reply: The connection's current Allow setting, read by the caller for each
+        attempt and passed in.
     :param ticket_id: The ticket the reply links to, or ``None`` for an answer without one.
         A linked ticket must be linked to this item in the record's project, which is its
         connection's project.
@@ -178,13 +179,19 @@ async def decide_source_reply(
     if isinstance(item, NotVisible):
         return SourceReplyDecision("cancel", DeliveryReason.SOURCE_ITEM_UNAVAILABLE)
     if isinstance(item, Unknown):
-        return SourceReplyDecision("block", DeliveryReason.ACCESS_UNAVAILABLE)
+        return _unknown_reply(item, DeliveryReason.ACCESS_UNAVAILABLE)
     permission = await post_permission(**ask)
     if isinstance(permission, Revoked):
-        return SourceReplyDecision("cancel", "reply_permission_revoked")
+        return SourceReplyDecision("cancel", "source_access_revoked")
     if isinstance(permission, Unknown):
-        # Factory being off for now is the one unknown that isn't worth blocking on.
-        if permission.reason == "factory_disabled":
-            return SourceReplyDecision("wait", "factory_disabled")
-        return SourceReplyDecision("block", "reply_permission_unknown")
+        return _unknown_reply(permission, "source_access_unknown")
     return SourceReplyDecision("post")
+
+
+def _unknown_reply(
+    answer: Unknown, reason: DeliveryReason | SourceReplyReason
+) -> SourceReplyDecision:
+    """Factory being off for now is the one unknown answer that isn't worth blocking on."""
+    if answer.reason == "factory_disabled":
+        return SourceReplyDecision("wait", answer.reason)
+    return SourceReplyDecision("block", reason)

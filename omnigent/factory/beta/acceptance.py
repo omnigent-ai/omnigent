@@ -77,7 +77,12 @@ def authority_lost(rule: ConnectionRule, record: PendingDelivery) -> DeliveryRea
     """Why *rule* no longer authorizes *record*, or ``None``."""
     if rule_authority_digest(rule) != record.authority_digest:
         return DeliveryReason.CONNECTION_CHANGED
-    if (rule.provider, rule.provider_instance) != (record.provider, record.provider_instance):
+    # The digest covers neither the rule's id nor the provider and instance of the event.
+    if (rule.id, rule.provider, rule.provider_instance) != (
+        record.connection_id,
+        record.provider,
+        record.provider_instance,
+    ):
         return DeliveryReason.ACCESS_UNAVAILABLE
     return None
 
