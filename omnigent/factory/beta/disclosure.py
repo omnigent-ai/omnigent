@@ -68,7 +68,7 @@ def _rule_authority(
 ) -> ConnectionRule | Literal["paused"] | DeliveryReason:
     """The rule while it still authorizes *record*, ``"paused"``, or why authority was lost.
 
-    :param projects: The rule's source and the record's destination, whoever owns them.
+    :param projects: Projects by id, the rule's among them, whoever owns them.
     """
     if rule is None:
         return DeliveryReason.ACCESS_UNAVAILABLE
@@ -77,10 +77,7 @@ def _rule_authority(
     lost = authority_lost(rule, record)
     if lost is not None:
         return lost
-    principal = rule.account_ref.principal_user_id
-    if not is_project_owner(projects.get(rule.project_id), principal):
-        return DeliveryReason.ACCESS_UNAVAILABLE
-    if not is_project_owner(projects.get(record.destination_project_id), principal):
+    if not is_project_owner(projects.get(rule.project_id), rule.account_ref.principal_user_id):
         return DeliveryReason.ACCESS_UNAVAILABLE
     return rule
 

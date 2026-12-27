@@ -39,20 +39,20 @@ TICKET = "ticket"
 ITEM = Item(RESTRICTED, RESTRICTED, {"private": (RESTRICTED,)})
 BLANK = Item("", "")
 STATES = {"pending", "held", "delivered", "invalidated"}
-# After acceptance, the project goes to someone else and the rule's principal keeps this.
+# After acceptance, the rule's project goes to someone else and its principal keeps this.
 NOT_OWNER = {
-    "source_manager": ("source", LEVEL_MANAGE),
-    "source_commenter": ("source", LEVEL_COMMENT),
-    "source_owner_changed": ("source", None),
-    "destination_manager": ("destination", LEVEL_MANAGE),
-    "destination_commenter": ("destination", LEVEL_COMMENT),
-    "destination_owner_changed": ("destination", None),
+    "source_manager": LEVEL_MANAGE,
+    "source_commenter": LEVEL_COMMENT,
+    "source_owner_changed": None,
 }
 
 
 @dataclass
 class World:
-    """A rule and its accepted receipt, with every project owned by the rule's principal."""
+    """A rule and its accepted receipt, with every project owned by the rule's principal.
+
+    :param spare: Another project the principal owns, which the rule doesn't name.
+    """
 
     beta: Any
     rules: ConnectionRuleStore
@@ -60,50 +60,45 @@ class World:
     record: PendingDelivery
     projects: SqlAlchemyProjectStore
     tasks: Any
+    spare: str
 
     @property
     def principal(self) -> str:
         return self.rule.account_ref.principal_user_id
 
     def projects_by_id(self) -> dict[str, Project]:
-        return self.projects.get_for_access(
-            [self.rule.project_id, self.rule.destination_project_id]
-        )
+        return self.projects.get_for_access([self.rule.project_id, self.spare])
 
     def stored_record(self) -> PendingDelivery:
         return PendingDelivery.from_payload(receipts(self.beta, self.rule)[0].payload)
 
     def backlog(self) -> Any:
-        return self.beta.get_doc(self.rule.destination_project_id, "delivery_backlog", "backlog")
+        return self.beta.get_doc(self.rule.project_id, "delivery_backlog", "backlog")
 
 
-def make_world(
-    request: pytest.FixtureRequest, db_uri: str, *, same_project: bool = False, **changes: Any
-) -> World:
-    """A rule that delivers to its own project, or by default to a second one."""
+def make_world(request: pytest.FixtureRequest, db_uri: str, **changes: Any) -> World:
     beta, rules, original = request.getfixturevalue("ready")
     projects = SqlAlchemyProjectStore(db_uri)
     settings = SqlAlchemyFactorySettingsStore(db_uri)
     principal = original.account_ref.principal_user_id
-    source = uuid.uuid4().hex
-    destination = source if same_project else uuid.uuid4().hex
-    for project_id in {source, destination}:
+    project, spare = uuid.uuid4().hex, uuid.uuid4().hex
+    for project_id in (project, spare):
         projects.create(project_id, project_id, principal)
         settings.update(project_id, actor_user_id=principal, changes={"enabled": True})
-    rule = replace(original, project_id=source, destination_project_id=destination, **changes)
+    rule = replace(original, project_id=project, **changes)
     assert rules.put(rule, expected_revision=None)
     page = PageResult((occurrence(RESTRICTED),))
     assert beta.accept_page(rule, rule.manager_task_id, page).accepted == 1
     record = PendingDelivery.from_payload(receipts(beta, rule)[0].payload)
     tasks = request.getfixturevalue("connections")[3]
-    return World(beta, rules, rule, record, projects, tasks)
+    return World(beta, rules, rule, record, projects, tasks, spare)
 
 
 def change_state(world: World, state: str) -> PendingDelivery:
     if state != world.record.state:
         reason = None if state == "delivered" else DeliveryReason.ACCESS_UNAVAILABLE
         assert world.beta.transition_delivery(
-            world.rule.destination_project_id, world.record.dedup_key, "pending", state, reason
+            world.rule.project_id, world.record.dedup_key, "pending", state, reason
         ).changed
     return world.stored_record()
 
@@ -114,11 +109,11 @@ def make_change(
     """Make *change*, or each of its ``+``-joined parts, after acceptance; the record and
     rule as they are now."""
     if "+" in change:
-        for part in change.split("+"):
-            record, current = make_change(world, record, part)
-        return record, current
+        *first, last = change.split("+")
+        for part in first:
+            record, _ = make_change(world, record, part)
+        return make_change(world, record, last)
     beta, rule, principal = world.beta, world.rule, world.principal
-    destination = rule.destination_project_id
     if change in {"provider_mismatch", "instance_mismatch", "missing_digest"}:
         if change == "provider_mismatch":
             record = replace(record, provider="linear")
@@ -128,10 +123,10 @@ def make_change(
         if change == "missing_digest":
             record = replace(record, authority_digest="")
             payload.pop("authority_digest")
-        assert beta.put_doc(destination, "pending_delivery", record.dedup_key, payload)
+        assert beta.put_doc(rule.project_id, "pending_delivery", record.dedup_key, payload)
     if change in NOT_OWNER:
-        role, level = NOT_OWNER[change]
-        project_id = rule.project_id if role == "source" else destination
+        level = NOT_OWNER[change]
+        project_id = rule.project_id
         with world.projects._engine.begin() as connection:
             connection.execute(
                 sa.update(SqlProject).where(SqlProject.id == project_id).values(user_id=OTHER)
@@ -148,13 +143,11 @@ def make_change(
                     )
                 )
     edits: dict[str, Any] = {
-        "destination": {"destination_project_id": rule.project_id},
         "principal": {"account_ref": replace(rule.account_ref, principal_user_id=OTHER)},
         "scope_edit": {"source_scope": {"project": "OTHER"}, "scope_key": "other"},
         "events_edit": {"events": ["created"]},
         "filters_edit": {"filters": {"status": "open"}},
         "paused": {"desired_state": "paused"},
-        "link_toggled": {"post_ticket_link": not rule.post_ticket_link},
         "revision": {},
     }
     if change in {"repair", "repair_other_account"}:
@@ -175,7 +168,7 @@ def make_change(
     if change == "project_moved":
         # The rule now names another project its principal also owns; only the digest sees it.
         assert current is not None
-        current = replace(current, project_id=rule.destination_project_id)
+        current = replace(current, project_id=world.spare)
     return record, current
 
 
@@ -252,11 +245,7 @@ FETCHED = {"none", "held", "scope_key", "revision", "repair"}
         ("source_manager", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("source_commenter", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("source_owner_changed", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("destination", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("project_moved", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
-        ("destination_manager", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("destination_commenter", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("destination_owner_changed", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("events_edit", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("filters_edit", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("scope_edit", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
@@ -303,7 +292,7 @@ LINKS: dict[str, dict[str, Any]] = {
     "link_ticket_gone": {"ticket_project_id": None},
     "link_other_ticket": {"ticket_id": "other-ticket"},
 }
-REPLY_REACHES_SOURCE = {"none", "link_toggled", "repair", "no_ticket", "link_toggled+no_ticket"}
+REPLY_REACHES_SOURCE = {"none", "repair", "no_ticket"}
 
 
 @pytest.mark.parametrize(
@@ -315,9 +304,6 @@ REPLY_REACHES_SOURCE = {"none", "link_toggled", "repair", "no_ticket", "link_tog
         ("replies_off+pending", ITEM, Granted(), "cancel", "replies_off"),
         # A voluntary answer needs no ticket.
         ("no_ticket", ITEM, Granted(), "post", None),
-        # Ask only shapes the Lead's prompt, so with Allow on it never changes a reply.
-        ("link_toggled", ITEM, Granted(), "post", None),
-        ("link_toggled+no_ticket", ITEM, Granted(), "post", None),
         ("repair", ITEM, Granted(), "post", None),
         ("missing", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
         ("pending", ITEM, Granted(), "wait", "not_delivered"),
@@ -328,22 +314,13 @@ REPLY_REACHES_SOURCE = {"none", "link_toggled", "repair", "no_ticket", "link_tog
         ("events_edit", ITEM, Granted(), "cancel", DeliveryReason.CONNECTION_CHANGED),
         ("repair_other_account", ITEM, Granted(), "cancel", DeliveryReason.CONNECTION_CHANGED),
         ("principal", ITEM, Granted(), "cancel", DeliveryReason.CONNECTION_CHANGED),
-        ("destination", ITEM, Granted(), "cancel", DeliveryReason.CONNECTION_CHANGED),
         ("project_moved", ITEM, Granted(), "cancel", DeliveryReason.CONNECTION_CHANGED),
         ("other_connection", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
         ("source_manager", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
         ("source_commenter", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
-        (
-            "destination_owner_changed",
-            ITEM,
-            Granted(),
-            "cancel",
-            DeliveryReason.ACCESS_UNAVAILABLE,
-        ),
+        ("source_owner_changed", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
         ("unlinked", ITEM, Granted(), "cancel", "ticket_not_linked"),
         *((change, ITEM, Granted(), "cancel", "link_mismatch") for change in LINKS),
-        # The Lead's ticket is in the destination, not the project the event belongs to.
-        ("destination_elsewhere", ITEM, Granted(), "cancel", "link_mismatch"),
         (
             "none",
             Revoked("provider_denied"),
@@ -376,16 +353,13 @@ async def test_source_reply_rechecks_every_attempt(
     reason: Any,
 ) -> None:
     parts = set(change.split("+"))
-    same_project = parts.isdisjoint({"destination_elsewhere", "destination", "project_moved"})
-    world = make_world(request, db_uri, same_project=same_project)
+    world = make_world(request, db_uri)
     record = change_state(world, next(iter(parts & STATES), "delivered"))
     record, current = make_change(world, record, change)
     ticket_id = None if "no_ticket" in parts else TICKET
     link = None
     if parts.isdisjoint({"unlinked", "no_ticket"}):
         link = TicketLink(record.provider_instance, record.item_id, TICKET, world.rule.project_id)
-        if change == "destination_elsewhere":
-            link = replace(link, ticket_project_id=world.rule.destination_project_id)
         link = replace(link, **LINKS.get(change, {}))
     projects, backlog = world.projects_by_id(), world.backlog()
     source = Source(item, permission)
@@ -423,7 +397,6 @@ def authority_change(rule: ConnectionRule, field_name: str) -> Any:
         "account_ref": replace(rule.account_ref, connection_ref="other-account"),
         "events": ["created"],
         "filters": {"status": "open"},
-        "destination_project_id": uuid.uuid4().hex,
     }[field_name]
 
 
@@ -432,7 +405,7 @@ def authority_change(rule: ConnectionRule, field_name: str) -> Any:
 async def test_each_authority_field_ends_authority(
     request: pytest.FixtureRequest, db_uri: str, decide: str, field_name: str
 ) -> None:
-    world = make_world(request, db_uri, same_project=True)
+    world = make_world(request, db_uri)
     record = change_state(world, "pending" if decide == "disclosure" else "delivered")
     stored = world.rules.get(world.rule.project_id, world.rule.id)
     assert stored is not None
@@ -489,6 +462,6 @@ async def test_pause_then_resume_discloses(request: pytest.FixtureRequest, db_ur
         assert_restricted_hidden(decision)
         assert_read_only(world, record, backlog, statements)
     assert world.beta.transition_delivery(
-        rule.destination_project_id, record.dedup_key, "pending", "delivered", None
+        rule.project_id, record.dedup_key, "pending", "delivered", None
     ).changed
     assert world.backlog().payload["open"] == backlog.payload["open"] - 1
