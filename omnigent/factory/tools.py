@@ -485,7 +485,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     }
 
     rules = project_work_rules(settings)
-    result["work_rules"] = rules.document()
+    result["work_rules"] = rules.api_document()
     if rules.error:
         result["work_rules_error"] = rules.error
     return result
@@ -582,7 +582,7 @@ def _require_owner_private_session(call: _Call, source: Conversation, project: P
     """Refuse unless nobody but the owner can add input to the Lead's session. Reads a
     bounded number of grant pages and refuses when they don't settle it, when the cursor
     stalls, or when the check can't be answered."""
-    from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL
+    from omnigent.server.auth import LEVEL_COMMENT, RESERVED_USER_LOCAL, level_satisfies
 
     refusal = OmnigentError(
         "The Home space is linked only from a Lead session that is the owner's alone",
@@ -600,7 +600,10 @@ def _require_owner_private_session(call: _Call, source: Conversation, project: P
             grants, next_cursor = permission_store.list_for_session(
                 source.id, after_user_id=cursor
             )
-            if any(grant.user_id != owner and grant.level >= LEVEL_EDIT for grant in grants):
+            if any(
+                grant.user_id != owner and level_satisfies(grant.level, LEVEL_COMMENT)
+                for grant in grants
+            ):
                 raise refusal
             if next_cursor is None:
                 return

@@ -147,15 +147,17 @@ class UpdateInboxItemRequest(BaseModel):
 class MarkAllReadRequest(BaseModel):
     """Body for ``POST /v1/inbox/items/mark-read``.
 
-    ``agent_id`` limits the mark to one posting agent's items, as the web
-    Inbox does on that agent's tab. Each call marks one bounded batch; pass the
-    reply's ``next_cursor`` as ``after`` until it is ``null``.
+    One bounded batch of the owner's items; ``agent_id`` scopes it to one
+    posting agent, ``dismiss`` closes open items with ``not_now`` instead of
+    marking them read, and ``after``/``newer_than`` bound the walk's range.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     agent_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     after: str | None = Field(default=None, max_length=64)
+    dismiss: bool = False
+    newer_than: str | None = Field(default=None, max_length=64)
 
 
 def _item_json(item: InboxItem) -> dict[str, Any]:
@@ -362,14 +364,24 @@ def create_inbox_items_router(
 
     @router.post("/inbox/items/mark-read")
     async def mark_inbox_items_read(request: Request, body: MarkAllReadRequest) -> dict[str, Any]:
-        """Mark one batch of the caller's unread items read, and report the unread total after."""
+        """Mark one batch of the caller's unread items read — or, with
+        ``dismiss``, close its open items with the ``not_now`` resolution — and
+        report the unread total after."""
         owner = _owner(request)
         cursor = _parse_cursor(body.after)
-        marked, next_cursor = await asyncio.to_thread(
+        newer_than_cursor = _parse_cursor(body.newer_than)
+        batch = await asyncio.to_thread(
             lambda: store.mark_read_batch(
-                owner, agent_id=body.agent_id, after=cursor, limit=MARK_READ_BATCH_LIMIT
+                owner,
+                agent_id=body.agent_id,
+                after=cursor,
+                limit=MARK_READ_BATCH_LIMIT,
+                dismiss=body.dismiss,
+                newer_than=newer_than_cursor,
+                now=int(time.time()),
             )
         )
+        marked, next_cursor = batch.ids, batch.next_cursor
         if marked:
             with contextlib.suppress(Exception):
                 _logger.info(
@@ -378,9 +390,9 @@ def create_inbox_items_router(
                         "inbox_item_updated",
                         user_id=owner,
                         operation="mark_read_batch",
-                        resolution="mark_read",
+                        resolution="not_now" if body.dismiss else "mark_read",
                         action_index="none",
-                        status="read",
+                        status="dismissed" if body.dismiss else "read",
                         item_count=len(marked),
                     ),
                 )
@@ -390,6 +402,9 @@ def create_inbox_items_router(
         return {
             "marked_ids": marked,
             "next_cursor": f"{next_cursor[0]}:{next_cursor[1]}" if next_cursor else None,
+            "first_cursor": (
+                f"{batch.first_cursor[0]}:{batch.first_cursor[1]}" if batch.first_cursor else None
+            ),
             "unread_count": unread,
             "unread_count_capped": unread >= UNREAD_COUNT_LIMIT,
         }
