@@ -1,3 +1,4 @@
+import { FactoryTicketLinksProvider } from "@/components/blocks/FactoryTicketLink";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { SelectionPopup } from "./SelectionPopup";
@@ -136,6 +137,7 @@ import { FactoryQuestionTray } from "@/components/composer/ComposerTray";
 import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { isPermissionModeCycleKey } from "@/lib/permissionModeCycle";
 import {
+  isCodexSideChatChild,
   isSideChatCommand,
   sideChatHasAnswer,
   sideChatSendToMainPrompt,
@@ -186,6 +188,8 @@ interface CopiedBlock {
 
 /** Leading side-chat id characters on items it copied; the server's `SIDE_CHAT_COPY_ID_PREFIX_LEN`. */
 const SIDE_CHAT_COPY_ID_PREFIX_LEN = 12;
+
+const CODEX_TEXT_ONLY_NOTICE = "Codex side chats take text only. Attachments can't be sent.";
 
 /** A `pending:` tab has no child session yet; its first send creates the fork. */
 function isPendingSideChat(id: string): boolean {
@@ -400,10 +404,11 @@ export function SideChatPane({
     error: sessionError,
   } = useSession(pending ? null : childId);
   const { session: draftSource } = useSession(pending ? (selectionParentId ?? null) : null);
-  const readOnly =
-    restoredReadOnly ||
-    (session?.labels?.["omnigent.closed"] === "true" &&
-      readOnlyReasonForSessionLabels(session, null) !== null);
+  // Closed by the server, the chat has ended; read-only otherwise means this viewer can't send.
+  const ended =
+    session?.labels?.["omnigent.closed"] === "true" &&
+    readOnlyReasonForSessionLabels(session, null) !== null;
+  const readOnly = restoredReadOnly || ended;
   useLayoutEffect(() => {
     if (!selectionParentId || readOnly || starting) return;
     const target = { childId, parentId: selectionParentId };
@@ -702,7 +707,9 @@ export function SideChatPane({
     <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
       {readOnly ? (
         <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
-          This side chat has ended and can’t be continued.
+          {ended
+            ? "This side chat has ended and can’t be continued."
+            : "This session is read-only."}
         </p>
       ) : (
         <SideChatComposer
@@ -824,19 +831,21 @@ export function SideChatPane({
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
-                <FactoryCardPinsProvider pins={factoryPins}>
-                  {bubbles.map((bubble, index) => (
-                    <BubbleView
-                      key={bubbleKey(bubble)}
-                      bubble={bubble}
-                      isLastAssistant={index === lastAssistantIndex}
-                      showsWorking={showsWorking}
-                      recoveryDisabled={readOnly}
-                    />
-                  ))}
-                  {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
-                  <PinnedFactoryCards pins={factoryPins} />
-                </FactoryCardPinsProvider>
+                <FactoryTicketLinksProvider sessionId={childId}>
+                  <FactoryCardPinsProvider pins={factoryPins}>
+                    {bubbles.map((bubble, index) => (
+                      <BubbleView
+                        key={bubbleKey(bubble)}
+                        bubble={bubble}
+                        isLastAssistant={index === lastAssistantIndex}
+                        showsWorking={showsWorking}
+                        recoveryDisabled={readOnly}
+                      />
+                    ))}
+                    {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
+                    <PinnedFactoryCards pins={factoryPins} />
+                  </FactoryCardPinsProvider>
+                </FactoryTicketLinksProvider>
               </EditSentMessageContext.Provider>
               <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
               {!showsWorkingRow && launch !== null && (
@@ -1125,6 +1134,12 @@ function SideChatComposer({
   useEffect(() => {
     if (queues && queuedMessages.length > 0 && !settingsSaving) maybeFlushQueuedHead(childId);
   }, [queues, queuedMessages, busy, agentId, childId, maybeFlushQueuedHead, settingsSaving]);
+  // Codex side chats reach the model as text only, so attachments are never sent.
+  const textOnly = isCodexSideChatChild(session);
+  useEffect(() => {
+    if (textOnly && files.length > 0)
+      updateComposer(composerKey, (draft) => ({ ...draft, files: [] }));
+  }, [textOnly, files.length, composerKey, updateComposer]);
   const info = useServerInfo();
   const attachmentPolicy = info === "loading" ? null : (info.filesystem_attachments ?? null);
   useEffect(() => {
@@ -1378,7 +1393,7 @@ function SideChatComposer({
   }, [autoFocus, ready, dropFocusRequest]);
   const canSend =
     serializeReplyDraft({ quotes, text }).trim().length > 0 ||
-    (!pending && files.length > 0) ||
+    (!pending && !textOnly && files.length > 0) ||
     reviewComments.length > 0;
   // The tags and review comments a send carries. A grid cell's come from its session draft.
   const sharedTags = presentTaggedMentions(sessionMentions, [
@@ -1390,6 +1405,10 @@ function SideChatComposer({
     reviewComments,
   };
   const addFiles = (incoming: File[]) => {
+    if (textOnly) {
+      toast.error(CODEX_TEXT_ONLY_NOTICE);
+      return;
+    }
     const { accepted, errors } = validateAttachments(incoming, attachmentPolicy);
     errors.forEach((message) => toast.error(message));
     if (accepted.length) setFiles((current) => [...current, ...accepted]);
@@ -1622,7 +1641,7 @@ function SideChatComposer({
       runSkill(skill);
       return;
     }
-    const outgoing = files.length > 0 ? files : undefined;
+    const outgoing = files.length > 0 && !textOnly ? files : undefined;
     // A grid cell sends what the full-screen composer sends: tags expanded, review comments kept.
     const composed = gridCell
       ? buildOutgoingMessage({ quotes, text }, trimmed, sendContext)
@@ -1762,7 +1781,7 @@ function SideChatComposer({
 
   return (
     <>
-      {!pending && (
+      {!pending && !textOnly && (
         <input
           ref={fileInputRef}
           type="file"
@@ -1942,14 +1961,16 @@ function SideChatComposer({
         actions={{
           leading: pending ? null : (
             <>
-              <ComposerAddMenu
-                disabled={agentId === null}
-                onAttach={() => fileInputRef.current?.click()}
-                showGoal={false}
-                showPlan={false}
-                planActive={false}
-                testIdPrefix="side-chat"
-              />
+              {!textOnly && (
+                <ComposerAddMenu
+                  disabled={agentId === null}
+                  onAttach={() => fileInputRef.current?.click()}
+                  showGoal={false}
+                  showPlan={false}
+                  planActive={false}
+                  testIdPrefix="side-chat"
+                />
+              )}
               {gridComposer?.leading}
             </>
           ),

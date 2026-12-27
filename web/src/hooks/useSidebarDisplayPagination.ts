@@ -1,5 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+/** Count listed rows, keeping a run's first two rows on the same page. */
+function listedRowsShown<T>(
+  rows: T[],
+  listedIndexes: number[],
+  limit: number,
+  continuesPrevious?: (row: T, previous: T) => boolean,
+): number {
+  const shown = Math.min(limit, listedIndexes.length);
+  const end = shown < listedIndexes.length ? listedIndexes[shown] : rows.length;
+  if (
+    end < rows.length &&
+    continuesPrevious?.(rows[end], rows[end - 1]) &&
+    (end < 2 || !continuesPrevious(rows[end - 1], rows[end - 2]))
+  ) {
+    return shown + 1;
+  }
+  return shown;
+}
+
 /** Most backend pages one Show more click fetches while looking for a listed row. */
 export const SIDEBAR_PAGES_PER_CLICK = 20;
 
@@ -7,6 +26,7 @@ export const SIDEBAR_PAGES_PER_CLICK = 20;
  * Page the display independently of the retained cache and backend page size.
  * The window grows by whole pages to keep the row at `revealIndex` visible.
  * Pages count only rows `isListed` accepts; the others stay with the listed row before them.
+ * With `continuesPrevious`, a run's first two rows stay on the same page.
  * With `pageVersion` (a count of fetched backend pages), a click keeps fetching past pages
  * that add no listed row; without it, a click fetches one page.
  */
@@ -19,6 +39,7 @@ export function useSidebarDisplayPagination<T>(
   revealIndex = -1,
   isListed?: (row: T) => boolean,
   pageVersion?: number,
+  continuesPrevious?: (row: T, previous: T) => boolean,
 ) {
   const pageSize =
     typeof configuredSize === "number" && Number.isSafeInteger(configuredSize) && configuredSize > 0
@@ -33,16 +54,20 @@ export function useSidebarDisplayPagination<T>(
   const revealPosition = (listedAfterReveal === -1 ? listedIndexes.length : listedAfterReveal) - 1;
   const [window, setWindow] = useState({ key, limit: pageSize ?? Infinity });
   let limit = window.key === key ? window.limit : (pageSize ?? Infinity);
-  if (pageSize !== undefined && revealPosition >= limit) {
+  if (
+    pageSize !== undefined &&
+    revealPosition >= listedRowsShown(rows, listedIndexes, limit, continuesPrevious)
+  ) {
     limit += Math.ceil((revealPosition + 1 - limit) / pageSize) * pageSize;
   }
   if (window.key !== key || window.limit !== limit) setWindow({ key, limit });
-  const end = limit < listedIndexes.length ? listedIndexes[limit] : rows.length;
+  const shown = listedRowsShown(rows, listedIndexes, limit, continuesPrevious);
+  const end = shown < listedIndexes.length ? listedIndexes[shown] : rows.length;
   const visibleRows = useMemo(
     () => (pageSize === undefined ? rows : rows.slice(0, end)),
     [rows, end, pageSize],
   );
-  const hasCachedRows = listedIndexes.length > limit;
+  const hasCachedRows = shown < listedIndexes.length;
   const pageVersionRef = useRef(pageVersion);
   pageVersionRef.current = pageVersion;
   const fetchIdRef = useRef(0);
@@ -111,7 +136,7 @@ export function useSidebarDisplayPagination<T>(
     if (pending?.key === key) return;
 
     if (pageSize !== undefined) {
-      setWindow({ key, limit: Math.max(limit, Math.min(listedIndexes.length, limit) + pageSize) });
+      setWindow({ key, limit: Math.max(limit, shown + pageSize) });
     }
     // Reveal retained rows before requesting another backend page.
     if (hasCachedRows || !hasNextPage) return;
@@ -126,6 +151,7 @@ export function useSidebarDisplayPagination<T>(
     pageSize,
     key,
     limit,
+    shown,
     listedIndexes.length,
     hasCachedRows,
     hasNextPage,
