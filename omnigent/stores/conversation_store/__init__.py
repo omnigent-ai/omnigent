@@ -763,6 +763,10 @@ class ConversationNotFoundError(Exception):
     """
 
 
+class ConversationHostChangedError(ValueError):
+    """A host pin lost admission to a newer binding."""
+
+
 class ConversationAlreadyExistsError(Exception):
     """Raised when a caller-supplied conversation id is already in use."""
 
@@ -2996,12 +3000,14 @@ class ConversationStore(ABC):
         expected_binding: ProfileHostBinding | None = None,
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
     ) -> ProfileHostBinding:
         """
         Bind host/profile; stale replacement requires the expected binding on the same host.
 
         :param expected_runner_id: Bind only while the session's runner is still this
             one (a sandbox launch's claim) and it has no other host, even a deleted one.
+        :param expected_host_id: Preserve a concurrent move by checking the locked host binding.
         :raises ValueError: If the binding no longer matches what the caller expected.
         """
         raise NotImplementedError
@@ -3211,13 +3217,14 @@ class ConversationStore(ABC):
         git_branch: str | None = None,
         *,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
     ) -> Conversation:
         """
         Set the host that launched (or should launch) the runner.
 
         Used when the server asks a host to spawn a runner for
         an existing session. Last-write-wins semantics (like
-        :meth:`replace_runner_id`) unless *expected_runner_id* is set.
+        :meth:`replace_runner_id`) unless an expected runner or host is set.
 
         Runner/host binding is live state, not conversation activity, so
         this must NOT bump ``updated_at`` (it drives sidebar ordering
@@ -3242,11 +3249,11 @@ class ConversationStore(ABC):
         :param expected_runner_id: Bind only while the session's runner is
             still this one and it has no other host, checked atomically with
             the write, e.g. the claim a move holds on the session.
+        :param expected_host_id: Preserve a concurrent move by checking the locked host binding.
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             with ``conversation_id`` exists.
-        :raises ValueError: If *expected_runner_id* is set and the session
-            has another runner or another host.
+        :raises ValueError: If an expected runner or host no longer matches the binding.
         """
         ...
 

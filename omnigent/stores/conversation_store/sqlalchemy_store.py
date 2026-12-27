@@ -179,6 +179,7 @@ from omnigent.stores.conversation_store import (
     BoundedSessionOwner,
     ConcurrentLabelInsert,
     ConversationAlreadyExistsError,
+    ConversationHostChangedError,
     ConversationNotFoundError,
     ConversationPlacement,
     ConversationStore,
@@ -9076,6 +9077,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             exists for ``conversation_id``.
+        :raises ConversationHostChangedError: If *expected_binding* names a different host.
         :raises ValueError: If *expected_binding* or *expected_runner* no longer matches.
         """
 
@@ -9089,10 +9091,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationNotFoundError(
                     f"conversation {conversation_id!r} does not exist",
                 )
-            if expected_binding is not None and (
-                meta.runner_id != expected_binding.runner_id
-                or meta.host_id != expected_binding.host_id
-            ):
+            if expected_binding is not None and meta.host_id != expected_binding.host_id:
+                raise ConversationHostChangedError(
+                    "The session binding changed; retry the request"
+                )
+            if expected_binding is not None and meta.runner_id != expected_binding.runner_id:
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")
@@ -9663,7 +9666,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         expected_binding: ProfileHostBinding | None = None,
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
     ) -> ProfileHostBinding:
+        """Check a host pin under the metadata lock before accepting any profile labels."""
         host_id = uuid_to_bytes(host_id).hex()
 
         def write(session: Session) -> ProfileHostBinding:
@@ -9675,6 +9680,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if meta is None:
                 raise ConversationNotFoundError(f"conversation {conversation_id!r} does not exist")
+            if expected_host_id is not None and meta.host_id != expected_host_id:
+                raise ConversationHostChangedError(
+                    "The session binding changed; retry the request"
+                )
             if not self._can_bind_profile_host(session, meta.host_id, host_id):
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner_id is not None and (
@@ -9981,12 +9990,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         git_branch: str | None = None,
         *,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
     ) -> Conversation:
         """
         Set the host that launched (or should launch) the runner.
 
         Last-write-wins — mirrors :meth:`replace_runner_id` — unless
-        *expected_runner_id* is set.
+        an expected runner or host is set.
 
         ``workspace`` is updated together with ``host_id`` when
         provided so the row never violates
@@ -10012,11 +10022,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             supplied workspace changes.
         :param expected_runner_id: Bind only while the session's runner is
             still this one and it has no other host, checked under the row lock.
+        :param expected_host_id: Preserve a concurrent move by checking the locked host binding.
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             exists for ``conversation_id``.
-        :raises ValueError: If *expected_runner_id* is set and the session
-            has another runner or another host.
+        :raises ValueError: If an expected runner or host no longer matches the binding.
         :raises IntegrityError: If the resulting row violates
             ``ck_conversations_workspace_required_for_host`` (i.e.
             ``host_id`` is being set on a row with no ``workspace``
@@ -10033,6 +10043,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             if meta is None:
                 raise ConversationNotFoundError(
                     f"conversation {conversation_id!r} does not exist",
+                )
+            if expected_host_id is not None and meta.host_id != expected_host_id:
+                raise ConversationHostChangedError(
+                    "The session binding changed; retry the request"
                 )
             if expected_runner_id is not None and (
                 meta.runner_id != expected_runner_id
