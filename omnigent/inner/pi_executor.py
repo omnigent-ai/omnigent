@@ -978,12 +978,17 @@ def _build_models_json(
         codex_gateway_url = openai_base_url
         mlflow_gateway_url = openai_base_url
     raw_claude_base_url = (base_urls or {}).get("claude")
-    claude_base_url = raw_claude_base_url or f"{h}/serving-endpoints/anthropic"
-    # Only Databricks Claude surfaces need the gateway compat below; generic
-    # Anthropic-compatible vendors (e.g. LiteLLM, Moonshot) keep Pi's defaults.
-    is_databricks_claude = not raw_claude_base_url or _is_databricks_gateway_base_url(
-        raw_claude_base_url
-    )
+    workspace_claude_base_url = f"{h}/serving-endpoints/anthropic"
+    claude_base_url = raw_claude_base_url or workspace_claude_base_url
+    # Only live Databricks Claude surfaces need the gateway compat below: a gateway
+    # URL, or the workspace endpoint whether set or defaulted. Generic vendors keep
+    # Pi's defaults, as does the unused default entry of an openai-only provider.
+    if raw_claude_base_url:
+        is_databricks_claude = _is_databricks_gateway_base_url(raw_claude_base_url) or (
+            raw_claude_base_url.rstrip("/") == workspace_claude_base_url
+        )
+    else:
+        is_databricks_claude = not is_generic_provider
     _openai_responses_compat: _JsonObject = {
         "supportsDeveloperRole": False,
         "supportsStore": False,

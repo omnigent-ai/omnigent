@@ -74,6 +74,11 @@ def test_resolves_databricks_default_to_anthropic_gateway(monkeypatch: pytest.Mo
     # apiKey is a "!command" so Pi refreshes the gateway token per request.
     assert provider.api_key.startswith("!")
     assert "demo-staging" in provider.api_key
+    # The gateway rejects Pi's per-tool eager input streaming, so it is turned off.
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
 
 
 def test_databricks_unresolvable_host_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -214,6 +219,9 @@ def test_key_provider_resolves_to_inline_family() -> None:
     assert provider.api_key == "sk-test-literal"
     assert provider.auth_header is False
     assert provider.model == "claude-sonnet-4-6"
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == {
+        "forceAdaptiveThinking": True
+    }
 
 
 def test_inline_databricks_gateway_enumerates_all_families(
@@ -355,6 +363,8 @@ def test_inline_databricks_gateway_respects_curated_tiers(
     assert provider.api == "openai-responses"
     assert provider.curated_models is True
     assert [m["id"] for m in provider.extra_models] == ["system.ai.gpt-5", "system.ai.gpt-5-mini"]
+    # The Anthropic-only gateway compat stays off OpenAI-wire providers.
+    assert "compat" not in provider.to_models_config()["providers"][provider.provider_id]
 
 
 def test_inline_databricks_gateway_enumerates_only_the_selected_family(
@@ -736,6 +746,68 @@ def test_inline_dedicated_gateway_host_stays_single_family(
     assert provider.base_url == "https://123.ai-gateway.cloud.databricks.com/anthropic"
     assert provider.model == "system.ai.claude-opus-5"
     assert not provider.additional_providers
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
+
+
+def _databricks_anthropic_gateway_config(**family_extra: object) -> dict[str, object]:
+    return {
+        "providers": {
+            "workspace-gateway": {
+                "kind": "gateway",
+                "default": "pi",
+                "anthropic": {
+                    "base_url": "https://wkspc.example.test/ai-gateway/anthropic",
+                    "api_key": "gw-token",
+                    "models": {"default": "system.ai.claude-opus-5", **family_extra},
+                },
+            }
+        }
+    }
+
+
+@pytest.mark.parametrize("path", ["empty-listing", "curated-tiers", "inference-binding"])
+def test_inline_databricks_gateway_single_family_disables_eager_tool_input_streaming(
+    monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """A workspace gateway kept on the single-family config still gets the gateway compat."""
+
+    def _unexpected(host: str, token: str):
+        raise AssertionError("this path must not trigger enumeration")
+
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    if path == "empty-listing":
+        monkeypatch.setattr(creds, "_fetch_pi_model_lists", lambda host, token: ([], [], [], []))
+    else:
+        monkeypatch.setattr(creds, "_fetch_pi_model_lists", _unexpected)
+    config = _databricks_anthropic_gateway_config(
+        **({"mini": "system.ai.claude-sonnet-5"} if path == "curated-tiers" else {})
+    )
+    if path == "inference-binding":
+        config["inference"] = {
+            "harnesses": {
+                "pi-native": {
+                    "provider": "workspace-gateway",
+                    "default_model": "system.ai.claude-opus-5",
+                }
+            }
+        }
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+
+    assert provider is not None
+    assert provider.inference_bound is (path == "inference-binding")
+    assert provider.curated_models is (path == "curated-tiers")
+    assert provider.base_url == "https://wkspc.example.test/ai-gateway/anthropic"
+    assert not provider.additional_providers
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
 
 
 def test_databricks_gateway_builder_derives_codex_surface_from_anthropic_url(
@@ -1049,33 +1121,29 @@ def test_to_models_config_shape() -> None:
     ]
 
 
-def test_to_models_config_provider_compat_defaults() -> None:
-    """Without a ``compat`` override only the Anthropic default is rendered."""
-    anthropic = creds.PiProviderConfig(
-        provider_id="omnigent",
-        base_url="https://anthropic.example.com",
-        api="anthropic-messages",
-        model="claude-sonnet-4-6",
-        api_key="sk-test",
-        auth_header=False,
-    )
-    openai = creds.PiProviderConfig(
-        provider_id="omnigent",
-        base_url="https://openrouter.ai/api/v1",
-        api="openai-completions",
-        model="qwen/qwen3",
-        api_key="sk-test",
-        auth_header=True,
-    )
-
-    anthropic_entry = anthropic.to_models_config()["providers"]["omnigent"]
-    assert anthropic_entry["compat"] == {"forceAdaptiveThinking": True}
-    assert "compat" not in openai.to_models_config()["providers"]["omnigent"]
+_COMPAT_OVERRIDE: creds._PiProviderCompat = {
+    "forceAdaptiveThinking": False,
+    "supportsEagerToolInputStreaming": False,
+}
 
 
-@pytest.mark.parametrize("api", ["anthropic-messages", "openai-completions"])
-def test_to_models_config_provider_compat_overrides_defaults(api: str) -> None:
-    """A configured ``compat`` map is rendered, and its keys win over the defaults."""
+@pytest.mark.parametrize(
+    ("api", "compat", "expected"),
+    [
+        pytest.param(
+            "anthropic-messages", None, {"forceAdaptiveThinking": True}, id="anthropic-default"
+        ),
+        pytest.param("openai-completions", None, None, id="openai-default"),
+        pytest.param("anthropic-messages", _COMPAT_OVERRIDE, _COMPAT_OVERRIDE, id="anthropic"),
+        pytest.param("openai-completions", _COMPAT_OVERRIDE, _COMPAT_OVERRIDE, id="openai"),
+    ],
+)
+def test_to_models_config_provider_compat(
+    api: str,
+    compat: creds._PiProviderCompat | None,
+    expected: creds._PiProviderCompat | None,
+) -> None:
+    """Defaults render without an override; a configured ``compat`` map's keys win."""
     provider = creds.PiProviderConfig(
         provider_id="omnigent",
         base_url="https://gateway.example.com",
@@ -1083,37 +1151,12 @@ def test_to_models_config_provider_compat_overrides_defaults(api: str) -> None:
         model="claude-sonnet-4-6",
         api_key="sk-test",
         auth_header=True,
-        compat={"forceAdaptiveThinking": False, "supportsEagerToolInputStreaming": False},
+        compat=compat,
     )
 
-    assert provider.to_models_config()["providers"]["omnigent"]["compat"] == {
-        "forceAdaptiveThinking": False,
-        "supportsEagerToolInputStreaming": False,
-    }
-
-
-def test_databricks_profile_provider_disables_eager_tool_input_streaming(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The Databricks profile provider turns off Pi's per-tool eager input streaming."""
-    from omnigent.inner import databricks_executor
-
-    monkeypatch.setattr(
-        databricks_executor,
-        "_read_databrickscfg_host",
-        lambda profile: "https://wkspc.example.com/",
-    )
-    monkeypatch.setattr(creds, "_run_auth_command", lambda command: None)
-
-    provider = creds.resolve_pi_native_provider(config_loader=_databricks_config)
-
-    assert provider is not None
-    assert provider.base_url == "https://wkspc.example.com/ai-gateway/anthropic"
-    entry = provider.to_models_config()["providers"][provider.provider_id]
-    assert entry["compat"] == {
-        "forceAdaptiveThinking": True,
-        "supportsEagerToolInputStreaming": False,
-    }
+    assert provider.to_models_config()["providers"]["omnigent"].get("compat") == expected
+    # Like the other mutable fields, compat is left out of the hash.
+    assert isinstance(hash(provider), int)
 
 
 def test_databricks_gateway_provider_disables_eager_tool_input_streaming(

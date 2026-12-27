@@ -277,7 +277,8 @@ class PiProviderConfig:
     model: str
     api_key: str
     auth_header: bool
-    compat: _PiProviderCompat | None = None
+    # Excluded from __hash__ like the other mutable fields below.
+    compat: _PiProviderCompat | None = field(default=None, hash=False)
     credential_warning: str | None = None
     model_notice: str | None = None
     # Full model list for providers that expose multiple models (e.g. the
@@ -1743,6 +1744,12 @@ def _inline_family_pi_provider(
             model=resolved_model,
             api_key=api_key,
             auth_header=auth_header,
+            # A Databricks gateway family rejects the eager tool-input field too.
+            compat=(
+                _DATABRICKS_ANTHROPIC_GATEWAY_COMPAT
+                if api == "anthropic-messages" and _is_databricks_ai_gateway_url(family.base_url)
+                else None
+            ),
             # Advisory when the model landed on the other family's wire; a raw
             # passthrough endpoint rejects it, and silence reads as a hang.
             credential_warning=_cross_family_routing_warning(entry, family_name, resolved_model),

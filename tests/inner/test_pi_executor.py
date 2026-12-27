@@ -769,15 +769,25 @@ def test_anthropic_only_family_routes_non_claude_model_to_anthropic_surface():
             True,
             id="unity-gateway-host",
         ),
+        pytest.param(
+            {"claude": "https://workspace.example.test/serving-endpoints/anthropic/"},
+            True,
+            id="explicit-workspace-serving-endpoints",
+        ),
+        pytest.param(
+            {"openai": "https://workspace.example.test/ai-gateway/codex/v1"},
+            True,
+            id="databricks-openai-only",
+        ),
         pytest.param({"claude": "https://api.moonshot.ai/anthropic"}, False, id="moonshot"),
-        pytest.param({"claude": "http://litellm.example/anthropic"}, False, id="litellm"),
+        pytest.param({"openai": "https://api.openai.example/v1"}, False, id="generic-openai-only"),
     ],
 )
 def test_anthropic_provider_disables_eager_tool_input_streaming_on_databricks(
     monkeypatch: pytest.MonkeyPatch, base_urls: dict[str, str] | None, databricks: bool
 ) -> None:
     # Databricks rejects Pi's per-tool eager_input_streaming field; generic
-    # Anthropic-compatible vendors keep Pi's default.
+    # vendors keep Pi's default, including an openai-only provider's unused entry.
     monkeypatch.setattr(
         "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
     )
