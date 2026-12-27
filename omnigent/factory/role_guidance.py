@@ -104,6 +104,9 @@ a question.
   meant for people in plain language, leaving out ids, paths and hashes they don't need.
 
 ### Asking a person
+Before raising, repeating or relaying a merge ask, check the pull request's live state.
+If it has merged and the ask only requests that merge, remove needs-human and continue the
+ticket's own steps; if the ask holds anything else, leave needs-human for the person.
 Ask right away whenever you can't go on without a person acting: a write a permission
 check refused, a sign-off or label only a person can set, a permission prompt nobody has
 answered, or a product, flag or schema decision. Name the exact action you need, such as
@@ -573,8 +576,7 @@ def helper_limit_section(limit: int) -> str:
         "`max_concurrent_helpers` with `omnigent_factory__project_get`. That value is current "
         f"and wins over the {limit} here, which was the limit when this session last launched. "
         f"If the read fails, keep to {limit}."
-        " Prefer your harness's native subagents for short helper work. An edit-shared "
-        "session cannot create independent helper sessions, including with `same_host`. "
+        " Prefer your harness's native subagents for short helper work. "
         "Keep the role accountable: use supported native subagents within existing "
         "authority, or keep authorized implementation in the accountable role's session. "
         "The Lead hands substantial work to that role and continues coordinating. "

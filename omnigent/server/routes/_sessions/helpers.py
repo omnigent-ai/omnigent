@@ -1660,10 +1660,10 @@ def _owner_from_grants(grants: list[SessionPermission]) -> str | None:
 
     :param grants: All grants for the session, as returned by
         ``permission_store.list_for_sessions()[conv_id]``.
-    :returns: The ``user_id`` of the first grant whose level is at least
+    :returns: The ``user_id`` of the first grant whose level is
         :data:`LEVEL_OWNER`, or ``None`` if no such grant exists.
     """
-    return next((g.user_id for g in grants if g.level >= LEVEL_OWNER), None)
+    return next((g.user_id for g in grants if g.level == LEVEL_OWNER), None)
 
 
 def _session_status_from_cache(
@@ -8428,7 +8428,7 @@ def _start_managed_launch_task(
         if failed is not None and failed.error is not None:
             await settle(await hold_to_settle(), record_failure(failed.error))
 
-    launch_task = asyncio.create_task(launch_and_record_failure())
+    launch_task = conversation_store.create_background_task(launch_and_record_failure())
     if entry is not None and startup is not None:
         entry.settlement_pending = True
 

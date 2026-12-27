@@ -6,7 +6,7 @@ import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath, withBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
-import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
+import { grantCovers, LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
 import { observeFactoryRoleResource } from "./factoryRoleAccess";
@@ -17,7 +17,8 @@ import { partitionProposals } from "./mandateProposals";
  * Editors and Managers, including the project owner, may edit the board.
  */
 export function canEditBoard(level: number): boolean {
-  return level >= LEVEL_EDIT;
+  // Ranked, so a Comment grant (raw value 5) does not count as edit.
+  return grantCovers(level, LEVEL_EDIT);
 }
 
 /** An end stage's outcome: done counts as delivered, cancelled is finished without delivering. */
@@ -290,6 +291,8 @@ export interface TicketAsk {
   options?: string[];
   /** The people the server routed it to. */
   responders?: string[];
+  /** People who can settle a Technical review ask; older servers omit it. */
+  deciders?: string[];
   /** Where its `ask` event sits in the ticket's activity. */
   position?: number | null;
   raised_at?: number | null;
@@ -1360,7 +1363,8 @@ export interface FactorySharesPage extends Page<FactoryShare> {
 
 /** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
 export function canManageShares(level: number): boolean {
-  return level >= LEVEL_MANAGE;
+  // Ranked, so a Comment grant (raw value 5) does not count as Manager.
+  return grantCovers(level, LEVEL_MANAGE);
 }
 
 /** A project's shares, apart from `factoryKeys` so a share change refreshes only them. */
@@ -1420,6 +1424,10 @@ export interface ProjectIdentity {
     pending_elicitations_count: number;
     blocked_on: string | null;
     updated_at: number;
+    host_id?: string | null;
+    harness?: string | null;
+    sandbox_status?: "starting" | "failed" | null;
+    is_sandbox?: boolean;
   } | null;
   session_started_by?: string;
   session_stopped_by?: string;

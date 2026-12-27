@@ -194,61 +194,73 @@ def isolated_local_server(
     ``executable`` lets a compatibility run use its pinned server interpreter.
     HOME and data belong to this server. Existing profile/compatibility tests should use
     :func:`start_live_server` instead.
+    Retry a claimed port up to twice before yielding; other startup failures propagate.
     """
     tmp_path.mkdir(parents=True, exist_ok=True)
     home = tmp_path / "server-home"
     home.mkdir(exist_ok=True)
-    port = find_free_port()
-    base_url = f"http://127.0.0.1:{port}"
     log_path = tmp_path / "server.log"
-    with log_path.open("w") as log:
-        proc = subprocess.Popen(
-            [
-                executable,
-                "-c",
-                bootstrap,
-                "server",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-                "--database-uri",
-                f"sqlite:///{tmp_path / 'chat.db'}",
-                "--artifact-location",
-                str(tmp_path / "artifacts"),
-                *extra_args,
-            ],
-            env=isolated_process_env(home, env or {}, base_env),
-            cwd=cwd,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
-        try:
-            deadline = time.monotonic() + health_timeout
-            last = "not polled"
-            with httpx.Client(trust_env=False) as client:
-                while time.monotonic() < deadline:
-                    assert proc.poll() is None, (
-                        f"Server exited with code {proc.returncode} before becoming healthy.\n"
-                        f"Server log tail:\n{log_path.read_text(errors='replace')[-4000:]}"
+    for attempt in range(3):
+        port = find_free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        with log_path.open("w") as log:
+            proc = subprocess.Popen(
+                [
+                    executable,
+                    "-c",
+                    bootstrap,
+                    "server",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--database-uri",
+                    f"sqlite:///{tmp_path / 'chat.db'}",
+                    "--artifact-location",
+                    str(tmp_path / "artifacts"),
+                    *extra_args,
+                ],
+                env=isolated_process_env(home, env or {}, base_env),
+                cwd=cwd,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                try:
+                    deadline = time.monotonic() + health_timeout
+                    last = "not polled"
+                    with httpx.Client(trust_env=False) as client:
+                        while time.monotonic() < deadline:
+                            assert proc.poll() is None, (
+                                f"Server exited with code {proc.returncode} "
+                                "before becoming healthy.\n"
+                                f"Server log tail:\n{log_path.read_text(errors='replace')[-4000:]}"
+                            )
+                            try:
+                                resp = client.get(f"{base_url}/health", timeout=2.0)
+                                if resp.status_code == 200:
+                                    break
+                                last = f"HTTP {resp.status_code}"
+                            except httpx.HTTPError as exc:
+                                last = f"{type(exc).__name__}: {exc}"
+                            time.sleep(poll_interval)
+                        else:
+                            raise AssertionError(
+                                f"{base_url}/health never became healthy: {last} "
+                                f"(process exit code: {proc.poll()})\n"
+                                f"Server log tail:\n{log_path.read_text(errors='replace')[-4000:]}"
+                            )
+                except AssertionError as exc:
+                    port_error = (
+                        f"Error: Cannot start server on 127.0.0.1:{port}: port is unavailable ("
                     )
-                    try:
-                        resp = client.get(f"{base_url}/health", timeout=2.0)
-                        if resp.status_code == 200:
-                            break
-                        last = f"HTTP {resp.status_code}"
-                    except httpx.HTTPError as exc:
-                        last = f"{type(exc).__name__}: {exc}"
-                    time.sleep(poll_interval)
-                else:
-                    raise AssertionError(
-                        f"{base_url}/health never became healthy: {last} "
-                        f"(process exit code: {proc.poll()})\n"
-                        f"Server log tail:\n{log_path.read_text(errors='replace')[-4000:]}"
-                    )
-            yield base_url
-        finally:
-            terminate_process(proc)
+                    if attempt == 2 or proc.poll() is None or port_error not in str(exc):
+                        raise
+                    continue
+                yield base_url
+                return
+            finally:
+                terminate_process(proc)
 
 
 @dataclass(frozen=True)

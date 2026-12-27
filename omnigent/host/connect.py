@@ -855,6 +855,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # runner on the default launch. Safe to propagate: not a secret, just a
         # plugin name.
         "OMNIGENT_CLAUDE_LAUNCHER",
+        # Claude native project .mcp.json consent switch (decline); not a secret.
+        "OMNIGENT_CLAUDE_PROJECT_MCP_SERVERS",
         # claude-sdk executor reads this and forwards it as CLAUDE_CODE_ENTRYPOINT;
         # the daemon→runner strip would otherwise drop it. Not a secret.
         "OMNIGENT_CLAUDE_CODE_ENTRYPOINT",
@@ -1903,7 +1905,7 @@ class HostProcess:
     def _orphan_child_pids() -> list[int]:
         """Snapshot direct children without consuming any exit status."""
         try:
-            return [child.pid for child in psutil.Process().children()]
+            return _proc.direct_child_pids()
         except psutil.Error:
             _logger.debug("Could not enumerate host children", exc_info=True)
             return []

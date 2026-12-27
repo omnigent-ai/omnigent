@@ -11,6 +11,7 @@ import { type OpenSessionFacts, useOpenSessionPaletteCommands } from "./openSess
 const FACTS: OpenSessionFacts = {
   canAddAgent: true,
   pinnable: true,
+  factoryRoleCurrent: false,
   pinned: false,
   pinSaving: false,
   canShare: true,

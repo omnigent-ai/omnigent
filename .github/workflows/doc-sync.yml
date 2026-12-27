@@ -833,6 +833,23 @@ jobs:
             fi
           fi
 
+          # A redraft is built on $DOCS_BRANCH. If the open PR for this branch now
+          # has another base (docs-leftovers.yml moves PRs off published X.Y-docs
+          # branches to main), pushing would add that branch's unpublished commits
+          # to the PR. Fails closed: if the PR's base can't be read, skip.
+          if ! OPEN_BASE="$(gh pr list --repo "$SITE_REPO_SLUG" --head "$BRANCH" --state open \
+              --json baseRefName --jq '.[0].baseRefName // empty')"; then
+            echo "::warning::Could not read the open site PR for $BRANCH — skipping (fail-closed)."
+            exit 0
+          fi
+          if [ -n "$OPEN_BASE" ] && [ "$OPEN_BASE" != "$DOCS_BRANCH" ]; then
+            echo "::warning::The open site PR for $BRANCH targets '$OPEN_BASE', not $DOCS_BRANCH — skipping the redraft."
+            SITE_PR="$(gh pr list --repo "$SITE_REPO_SLUG" --head "$BRANCH" --state open --json number --jq '.[0].number // empty' 2>/dev/null || true)"
+            [ -n "$SITE_PR" ] && gh pr comment "$SITE_PR" --repo "$SITE_REPO_SLUG" \
+              --body "doc-sync skipped the redraft for ${CODE_REPO}#${PR_NUMBER}: this PR targets \`${OPEN_BASE}\`, not \`${DOCS_BRANCH}\`. Close this PR to let doc-sync open a new one against \`${DOCS_BRANCH}\`." || true
+            exit 0
+          fi
+
           git checkout -B "$BRANCH"
           git add -A
           git commit -m "$PR_TITLE"
