@@ -18,7 +18,9 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { readFileViewPreferences, writeStickyScroll } from "@/lib/fileViewPreferences";
+import { LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import type { FileViewer } from "@/shell/FileViewer";
+import { useChatStore } from "@/store/chatStore";
 import { useFileFinderStore } from "@/store/fileFinder";
 
 import { type FilesPageLeaveGuard, FilesPageViewer } from "./FilesPageViewer";
@@ -796,6 +798,82 @@ describe("FilesPageViewer", () => {
     );
     expect(captured.editor!.commentOptions!.activeSelection).toBeNull();
     expect(screen.queryByTestId("comments-panel")).toBeNull();
+  });
+
+  it("starts a handed comment for a commenter, who can't edit", () => {
+    renderViewer(
+      "src/app.ts",
+      { data: file("src/app.ts", "const a = 1;\n") },
+      {
+        permissionLevel: LEVEL_COMMENT,
+        commentSelection: {
+          id: "commenter",
+          path: "src/app.ts",
+          start_index: 0,
+          end_index: 5,
+          anchor_content: "const",
+          text: "const a = 1;\n",
+        },
+      },
+    );
+    expect(captured.editor!.commentOptions!.canComment).toBe(true);
+    expect(captured.editor!.commentOptions!.activeSelection?.anchor_content).toBe("const");
+    expect(screen.getByPlaceholderText("Add a comment…")).toBeInTheDocument();
+  });
+
+  it("lets a commenter comment beside the editor, but leaves Address All to editors", async () => {
+    useChatStore.setState({ boundAgentId: "agent_1" });
+    sessionComments.data = [
+      {
+        id: "draft",
+        conversation_id: "conv_1",
+        path: "src/app.ts",
+        start_index: 6,
+        end_index: 7,
+        body: "Rename",
+        status: "draft",
+        created_at: 1,
+        updated_at: 1,
+        anchor_content: "a",
+        created_by: null,
+      },
+    ];
+    const showComments = async (permissionLevel: number) => {
+      renderViewer(
+        "src/app.ts",
+        { data: file("src/app.ts", "const a = 1;\n") },
+        { permissionLevel },
+      );
+      await userEvent.click(screen.getByRole("button", { name: "Show comments" }));
+      return screen.getByTestId("comments-panel");
+    };
+    try {
+      const commenter = await showComments(LEVEL_COMMENT);
+      expect(captured.editor!.commentOptions!.canComment).toBe(true);
+      // Nor may a commenter attach a selection to the agent.
+      expect(captured.editor!.commentOptions!.canMessageAgent).toBe(false);
+      expect(within(commenter).getByRole("button", { name: /Address All/ })).toBeDisabled();
+      act(() =>
+        captured.editor!.commentOptions!.onSetActiveSelection({
+          start_index: 0,
+          end_index: 5,
+          anchor_content: "const",
+        }),
+      );
+      expect(within(commenter).getByPlaceholderText("Add a comment…")).toBeInTheDocument();
+      cleanup();
+
+      const editor = await showComments(LEVEL_EDIT);
+      expect(within(editor).getByRole("button", { name: /Address All/ })).toBeEnabled();
+      expect(captured.editor!.commentOptions!.canMessageAgent).toBe(true);
+      cleanup();
+
+      await showComments(LEVEL_READ);
+      expect(captured.editor!.commentOptions!.canComment).toBe(false);
+      expect(captured.editor!.commentOptions!.canMessageAgent).toBe(false);
+    } finally {
+      useChatStore.setState({ boundAgentId: null });
+    }
   });
 
   it("keeps the editor as it is and reports a handed selection whose text has moved", () => {
