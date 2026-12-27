@@ -5,20 +5,18 @@ or extra Python package dependencies beyond ``numpy``. Supports all
 GGUF ASR model families handled by ``transcribe.cpp`` (Cohere Transcribe
 2 / 2 Nano, Whisper, Parakeet, Moonshine, SenseVoice, Canary, Voxtral,
 GigaAM, etc.) with mmap loading (~0.1s), automatic GPU/Metal/CUDA/Vulkan
-acceleration with CPU fallback, and T3Code-style core budgeting.
+acceleration with CPU fallback.
 """
 
 from __future__ import annotations
 
-import concurrent.futures
 import ctypes
 import ctypes.util
 import importlib.util
 import logging
 import os
-import queue
 import sys
-from collections.abc import Sequence
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -26,11 +24,6 @@ from omnigent.server.dictation import (
     MODEL_DIR_ENV,
     REASON_EXTRA_NOT_INSTALLED,
     REASON_MODELS_MISSING,
-)
-from omnigent.server.dictation_cohere import (
-    COHERE_LANGUAGE_ENV,
-    COHERE_TRANSCRIPT_MODE_ENV,
-    resolve_worker_topology,
 )
 from omnigent.server.dictation_segmenter import SpeechSegmenterStream
 
@@ -138,19 +131,18 @@ def find_gguf_model(model_path: Path) -> Path | None:
     return candidates[0]
 
 
-def gguf_available(model_path: Path | None = None) -> tuple[bool, str | None]:
+def gguf_model_path() -> Path:
+    override = os.environ.get(MODEL_DIR_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".omnigent" / "models" / "dictation" / "cohere"
+
+
+def gguf_available() -> tuple[bool, str | None]:
     """Availability probe for the ``transcribe.cpp`` GGUF backend (loads nothing)."""
     if importlib.util.find_spec("numpy") is None or find_transcribe_library() is None:
         return False, REASON_EXTRA_NOT_INSTALLED
-    target = model_path
-    if target is None:
-        override = os.environ.get(MODEL_DIR_ENV, "").strip()
-        target = (
-            Path(override).expanduser()
-            if override
-            else (Path.home() / ".omnigent" / "models" / "dictation" / "cohere").expanduser()
-        )
-    if find_gguf_model(target) is None:
+    if find_gguf_model(gguf_model_path()) is None:
         return False, REASON_MODELS_MISSING
     return True, None
 
@@ -209,10 +201,11 @@ def _check_status(lib: ctypes.CDLL, status: int, op: str) -> None:
 
 def _resolve_gguf_threads() -> int:
     """Resolve GGUF thread count (defaults to ``min(cores, 8)``, overridable via env)."""
-    cores = max(1, os.cpu_count() or 1)
-    if os.environ.get("OMNIGENT_DICTATION_THREADS", "").strip():
-        return resolve_worker_topology(cpu_count=cores, has_accelerator=True).intra_op_threads
-    return min(cores, 8)
+    try:
+        threads = int(os.environ.get("OMNIGENT_DICTATION_THREADS", "0"))
+    except ValueError:
+        threads = 0
+    return threads if threads > 0 else min(os.cpu_count() or 1, 8)
 
 
 class GgufDictationEngine:
@@ -226,23 +219,12 @@ class GgufDictationEngine:
         language: str | None = None,
         transcript_mode: str | None = None,
         backend: str | None = None,
-        workers: Sequence[Any] | None = None,
     ) -> None:
-        """Load the GGUF model via mmap and open a reusable session pool."""
+        """Load the GGUF model via mmap and open a reusable session."""
         self._lib: ctypes.CDLL | None = None
         self._model: ctypes.c_void_p | None = None
-        self._sessions: list[ctypes.c_void_p] = []
-        self._pool: queue.Queue[Any] = queue.Queue()
-
-        if workers is not None:
-            worker_list = list(workers)
-            if not worker_list:
-                raise ValueError("workers must not be empty")
-            for worker in worker_list:
-                self._pool.put(worker)
-            self.worker_count = len(worker_list)
-            self.backend = "custom"
-            return
+        self._session: ctypes.c_void_p | None = None
+        self._lock = threading.Lock()
 
         gguf_file = find_gguf_model(model_path)
         if gguf_file is None:
@@ -284,12 +266,14 @@ class GgufDictationEngine:
         self.backend = backend_bytes.decode("utf-8", errors="replace") if backend_bytes else "cpu"
 
         self._language = (
-            language if language is not None else os.environ.get(COHERE_LANGUAGE_ENV, "auto")
+            language
+            if language is not None
+            else os.environ.get("OMNIGENT_DICTATION_LANGUAGE", "auto")
         ).strip() or "auto"
         mode = (
             transcript_mode
             if transcript_mode is not None
-            else os.environ.get(COHERE_TRANSCRIPT_MODE_ENV, "verbatim")
+            else os.environ.get("OMNIGENT_DICTATION_TRANSCRIPT_MODE", "verbatim")
         ).strip().lower() or "verbatim"
         self._style = (
             _TRANSCRIBE_STYLE_CLEAN
@@ -311,9 +295,7 @@ class GgufDictationEngine:
             ),
             "session_init",
         )
-        self._sessions.append(sess_handle)
-        self._pool.put(sess_handle)
-        self.worker_count = 1
+        self._session = sess_handle
         _logger.info(
             "Loaded GGUF dictation model %s via transcribe.cpp (backend=%s, threads=%d, lang=%s)",
             gguf_file.name,
@@ -326,11 +308,9 @@ class GgufDictationEngine:
         """Transcribe a 16 kHz mono float32 waveform via ``transcribe_run``."""
         import numpy as np
 
-        slot = self._pool.get()
-        try:
-            if hasattr(slot, "transcribe_samples"):
-                return slot.transcribe_samples(samples)
-            assert self._lib is not None
+        with self._lock:
+            if self._lib is None or self._session is None:
+                raise RuntimeError("GGUF session is closed")
             audio = np.ascontiguousarray(samples, dtype=np.float32)
             if audio.ndim > 1:
                 audio = np.ascontiguousarray(audio.mean(axis=1), dtype=np.float32)
@@ -344,23 +324,12 @@ class GgufDictationEngine:
             _check_status(
                 self._lib,
                 self._lib.transcribe_run(
-                    slot, float_ptr, int(audio.size), ctypes.byref(run_params)
+                    self._session, float_ptr, int(audio.size), ctypes.byref(run_params)
                 ),
                 "run",
             )
-            raw = self._lib.transcribe_full_text(slot)
+            raw = self._lib.transcribe_full_text(self._session)
             return raw.decode("utf-8", errors="replace").strip() if raw else ""
-        finally:
-            self._pool.put(slot)
-
-    def transcribe_batch(self, clips: Sequence[Any]) -> list[str]:
-        """Transcribe multiple audio clips across available worker slots."""
-        if not clips:
-            return []
-        if self.worker_count <= 1 or len(clips) == 1:
-            return [self.transcribe_samples(clip) for clip in clips]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=self.worker_count) as executor:
-            return list(executor.map(self.transcribe_samples, clips))
 
     def create_stream(self) -> SpeechSegmenterStream:
         """Open a per-connection dictation stream backed by ``transcribe.cpp``."""
@@ -368,14 +337,15 @@ class GgufDictationEngine:
 
     def close(self) -> None:
         """Free native sessions and model handles idempotently."""
-        if self._lib is None:
-            return
-        for sess in self._sessions:
-            self._lib.transcribe_session_free(sess)
-        self._sessions.clear()
-        if self._model is not None:
-            self._lib.transcribe_model_free(self._model)
-            self._model = None
+        with self._lock:
+            if self._lib is None:
+                return
+            if self._session is not None:
+                self._lib.transcribe_session_free(self._session)
+                self._session = None
+            if self._model is not None:
+                self._lib.transcribe_model_free(self._model)
+                self._model = None
 
     def __del__(self) -> None:
         self.close()

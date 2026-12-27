@@ -17,6 +17,8 @@ Engines are looked up by name in a small registry
   model on disk; both are checked lazily so the base install carries no
   new dependencies.
 - ``sherpa`` — the same engine, named explicitly.
+- ``gguf`` — native transcribe.cpp inference. Set ``OMNIGENT_TRANSCRIBE_LIBRARY``
+  to the shared library and ``OMNIGENT_DICTATION_MODEL_DIR`` to a GGUF file or directory.
 - ``remote`` — relays takes to a dictation worker on another machine
   (``OMNIGENT_DICTATION_REMOTE_URL``), so a small main server can borrow
   a beefier LAN box's CPU. Falls back to the local sherpa engine (when
@@ -96,12 +98,10 @@ REMOTE_URL_ENV = "OMNIGENT_DICTATION_REMOTE_URL"
 #: Built-in engine names. The default (empty ``OMNIGENT_DICTATION_ENGINE``)
 #: resolves to the sherpa engine.
 ENGINE_SHERPA = "sherpa"
-ENGINE_COHERE = "cohere"
 ENGINE_GGUF = "gguf"
-ENGINE_LOCAL = "local"
 ENGINE_FAKE = "fake"
 ENGINE_REMOTE = "remote"
-_DEFAULT_ENGINE = ENGINE_LOCAL
+_DEFAULT_ENGINE = ENGINE_SHERPA
 
 #: Worker handshake budget: covers a cold model load on the worker side.
 _REMOTE_READY_TIMEOUT_S = 30.0
@@ -716,18 +716,6 @@ class _FakeStream:
         self.closed = True
 
 
-def _cohere_available() -> tuple[bool, str | None]:
-    from omnigent.server.dictation_cohere import cohere_available
-
-    return cohere_available()
-
-
-def _build_cohere_engine() -> DictationEngine:
-    from omnigent.server.dictation_cohere import CohereDictationEngine, cohere_model_dir
-
-    return CohereDictationEngine(cohere_model_dir())
-
-
 def _gguf_available() -> tuple[bool, str | None]:
     from omnigent.server.dictation_gguf import gguf_available
 
@@ -735,39 +723,18 @@ def _gguf_available() -> tuple[bool, str | None]:
 
 
 def _build_gguf_engine() -> DictationEngine:
-    from omnigent.server.dictation_gguf import GgufDictationEngine
+    from omnigent.server.dictation_gguf import GgufDictationEngine, gguf_model_path
 
-    override = os.environ.get(MODEL_DIR_ENV, "").strip()
-    target = (
-        Path(override).expanduser()
-        if override
-        else (Path.home() / ".omnigent" / "models" / "dictation" / "cohere").expanduser()
-    )
-    return GgufDictationEngine(target)
+    return GgufDictationEngine(gguf_model_path())
 
 
-def _local_available() -> tuple[bool, str | None]:
-    from omnigent.server.dictation_local import local_available
-
-    return local_available()
-
-
-def _build_local_engine() -> DictationEngine:
-    from omnigent.server.dictation_local import build_local_engine
-
-    return build_local_engine()
-
-
-# Built-in engines register themselves at import. The sherpa, cohere, gguf,
-# and local factories are lazy (weights load on first take), so importing
-# this module costs no model RAM.
+# Built-in engines register themselves at import. The sherpa and GGUF
+# factories load weights lazily on the first take.
 register_engine(
     ENGINE_SHERPA,
     lambda: SherpaDictationEngine(_asr_dir(), _punct_dir()),
     available=_sherpa_available,
 )
-register_engine(ENGINE_COHERE, _build_cohere_engine, available=_cohere_available)
 register_engine(ENGINE_GGUF, _build_gguf_engine, available=_gguf_available)
-register_engine(ENGINE_LOCAL, _build_local_engine, available=_local_available)
 register_engine(ENGINE_REMOTE, _build_remote_engine, available=_remote_available)
 register_engine(ENGINE_FAKE, FakeDictationEngine)
