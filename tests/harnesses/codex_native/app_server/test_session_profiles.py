@@ -187,7 +187,11 @@ async def test_a_smart_routing_codex_native_session_gains_the_spawn_apparatus(
     assert "model_catalog_json" in (codex_home / "config.toml").read_text(encoding="utf-8")
     assert _mcp_tool_approvals(codex_home) == _ROUTED_TOOL_APPROVALS
     # Omnigent's policy hook stays first, then the spawn gate, then user hooks.
-    assert _hook_matchers(codex_home, "PreToolUse") == [None, _SPAWN_MATCHER, None]
+    assert _hook_matchers(codex_home, "PreToolUse") == [
+        None,
+        _SPAWN_MATCHER,
+        None,
+    ]
 
 
 async def test_an_old_codex_degrades_a_routed_session_to_catalog_only(
