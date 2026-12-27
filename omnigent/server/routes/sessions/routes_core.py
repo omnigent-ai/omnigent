@@ -505,14 +505,16 @@ def _shared_rows_in_factory_projects(
     conversation_store: ConversationStore,
     loaded: dict[str, Conversation | None],
 ) -> bool:
-    """Whether a grant short of root ownership gives *user_id* a row in a live Factory project.
+    """Whether a live Factory project could change a row *user_id*'s grant gives them.
 
+    That is any row short of root ownership, or a child whose own level is below its root's.
     Reads only for such rows: their missing roots, then their projects, in bounded batches.
     :param loaded: Rows already read, by id; the roots read here are added for reuse.
     """
 
     def reached(conv: Conversation) -> bool:
-        if _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), False) is None:
+        own = _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), False)
+        if own is None:
             return False
         # The root governs a child's access, so a child's own grant never owns it.
         root = (
@@ -520,10 +522,14 @@ def _shared_rows_in_factory_projects(
             if conv.parent_conversation_id is None
             else loaded.get(conv.root_conversation_id or conv.parent_conversation_id)
         )
-        # A root off the page is read; one on it answers from the page's grants.
-        return root is None or not level_satisfies(
-            _permission_level_from_grants(user_id, perms_by_conv.get(root.id, []), False),
-            LEVEL_OWNER,
+        # A root off the page is read; one on it answers from the page's grants. Only owning
+        # both the root and the row leaves a live project nothing to change.
+        return root is None or not (
+            level_satisfies(
+                _permission_level_from_grants(user_id, perms_by_conv.get(root.id, []), False),
+                LEVEL_OWNER,
+            )
+            and level_satisfies(own, LEVEL_OWNER)
         )
 
     shared = [conv for conv in conversations if reached(conv)]
@@ -643,11 +649,19 @@ def _filter_project_session_grants(
     levels = {}
     for conv in conversations:
         root = governed.get(conv.id)
-        if root is not None:
+        own = None
+        if root is not None and root.id != conv.id:
+            own = _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), False)
             perms_by_conv[conv.id] = list(perms_by_conv.get(root.id, []))
-        governing_id = root.id if root is not None else conv.id
-        if governing_id in root_levels:
-            levels[conv.id] = root_levels[governing_id]
+        level = root_levels.get(root.id if root is not None else conv.id)
+        # A child its root shows also keeps its own grant's level, as GET does.
+        if own is not None and (
+            level is not None
+            or _permission_level_from_grants(user_id, perms_by_conv[conv.id], False) is not None
+        ):
+            level = own if level is None else max(level, own, key=level_rank)
+        if level is not None:
+            levels[conv.id] = level
     return set(governed), levels
 
 

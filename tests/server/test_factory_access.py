@@ -730,12 +730,31 @@ async def test_a_page_reads_a_deleted_root_once(
     assert reads == [1]
 
 
+async def _child_levels(app: FastAPI, client: httpx.AsyncClient, child_id: str) -> list[Any]:
+    """Bob's level on *child_id* in GET, both lists and the watch; ``None`` where it's hidden."""
+    got = await client.get(f"/v1/sessions/{child_id}", headers=AS_BOB)
+    levels = [got.json()["permission_level"] if got.status_code == 200 else None]
+    for path in ("/v1/sessions?kind=any", "/v1/sessions?kind=sub_agent"):
+        rows = (await client.get(path, headers=AS_BOB)).json()["data"]
+        levels.append(
+            next((row["permission_level"] for row in rows if row["id"] == child_id), None)
+        )
+    with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
+        ws.send_json({"type": "watch", "session_ids": [child_id]})
+        frame = ws.receive_json()
+    assert frame["type"] == "snapshot", frame
+    return [*levels, next((item["permission_level"] for item in frame["items"]), None)]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
 async def test_a_child_bob_owns_follows_its_live_root_everywhere(
     runtime_init: None, db_uri: str, tmp_path: Path, caller_on: bool
 ) -> None:
-    """Bob's own child of a shared root is hidden everywhere until Bob joins the project."""
+    """Bob's own child of a shared root is hidden everywhere until Bob joins the project.
+
+    Then it shows his own Owner grant everywhere, as on main, though the root gives Read.
+    """
     app, _ = _app(db_uri, tmp_path, "factory" if caller_on else _factory_for({ALICE}))
     permissions = SqlAlchemyPermissionStore(db_uri)
     async with _client(app) as client:
@@ -745,24 +764,37 @@ async def test_a_child_bob_owns_follows_its_live_root_everywhere(
         )
         permissions.grant(BOB, root, LEVEL_READ)
         permissions.grant(BOB, child.id, LEVEL_OWNER)
-
-        async def shown() -> list[bool]:
-            got = await client.get(f"/v1/sessions/{child.id}", headers=AS_BOB)
-            listed = [
-                {row["id"] for row in (await client.get(path, headers=AS_BOB)).json()["data"]}
-                for path in ("/v1/sessions?kind=any", "/v1/sessions?kind=sub_agent")
-            ]
-            with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
-                ws.send_json({"type": "watch", "session_ids": [child.id]})
-                frame = ws.receive_json()
-            assert frame["type"] == "snapshot", frame
-            listed_child = [child.id in ids for ids in listed]
-            return [got.status_code == 200, *listed_child, bool(frame["items"])]
-
         # GET, both lists and the watch give one answer, before and after Bob joins.
-        assert await shown() == [False] * 4
+        assert await _child_levels(app, client, child.id) == [None] * 4
         _shares(db_uri, project_id, LEVEL_READ)
-        assert await shown() == [True] * 4
+        assert await _child_levels(app, client, child.id) == [LEVEL_OWNER] * 4
+    app.state.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
+async def test_a_child_shows_the_level_its_live_root_gives_everywhere(
+    runtime_init: None, db_uri: str, tmp_path: Path, caller_on: bool
+) -> None:
+    """Bob's Read child of his own live root shows Owner everywhere, the root on the page too.
+
+    With every flag off it shows its own Read grant everywhere, as on main.
+    """
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE}))
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    async with _client(app) as client:
+        _, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        root = conversations.create_conversation(agent_id=AGENT_ID, project_id=project_id)
+        child = conversations.create_conversation(
+            agent_id=AGENT_ID, parent_conversation_id=root.id, kind="sub_agent"
+        )
+        permissions.grant(BOB, root.id, LEVEL_OWNER)
+        permissions.grant(BOB, child.id, LEVEL_READ)
+        app.state.feature_flags = _factory_for(set())
+        assert await _child_levels(app, client, child.id) == [LEVEL_READ] * 4
+        app.state.feature_flags = _factory_for({ALICE, BOB} if caller_on else {ALICE})
+        assert await _child_levels(app, client, child.id) == [LEVEL_OWNER] * 4
     app.state.factory.close()
 
 
