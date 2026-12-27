@@ -162,18 +162,16 @@ describe("usePendingApprovalItems — a session deleted after the list call", ()
   const rows = ["sess_gone", "sess_live"].map((id) => ({ ...conversation(), id }) as Conversation);
 
   it("skips the 404 row and still loads the others", async () => {
-    vi.mocked(sessionsApi.getSession).mockImplementation(async (id) => {
-      if (id === "sess_gone") throw new sessionsApi.ApiError("Not found", 404, null);
-      return {
-        id,
-        pendingElicitations: [
-          {
-            elicitation_id: "eli_1",
-            params: { message: "Run it", mode: "form", requested_schema: {} },
-          },
-        ],
-      } as never;
-    });
+    network.mockImplementation(async (input) =>
+      String(input).includes("sess_gone")
+        ? new Response(JSON.stringify({ error: { message: "Not found" } }), { status: 404 })
+        : sessionResponse([
+            {
+              elicitation_id: "eli_1",
+              params: { message: "Run it", mode: "form", requested_schema: {} },
+            },
+          ]),
+    );
     const { result } = renderHook(() => usePendingApprovalItems(rows), { wrapper });
     await waitFor(() =>
       expect(result.current.snapshotQueries.every((query) => query.isSuccess)).toBe(true),
@@ -182,9 +180,7 @@ describe("usePendingApprovalItems — a session deleted after the list call", ()
   });
 
   it("still surfaces other errors", async () => {
-    vi.mocked(sessionsApi.getSession).mockRejectedValue(
-      new sessionsApi.ApiError("Boom", 500, null),
-    );
+    network.mockImplementation(async () => new Response("{}", { status: 403 }));
     const { result } = renderHook(() => usePendingApprovalItems(rows.slice(0, 1)), {
       wrapper: ({ children }: { children: ReactNode }) => (
         <QueryClientProvider
