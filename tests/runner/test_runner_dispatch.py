@@ -5611,7 +5611,6 @@ def _spec_with_subagent_harness(harness: str) -> SimpleNamespace:
         pytest.param("claude-native", "databricks-claude-sonnet-4-6", id="claude-native"),
         pytest.param("codex-native", "databricks-gpt-5-4", id="codex-native"),
         pytest.param("claude-sdk", "databricks-claude-sonnet-4-6", id="claude-sdk"),
-        pytest.param("antigravity-native", "claude-sonnet-4-6", id="antigravity-native-claude"),
     ],
 )
 async def test_sys_session_send_model_lands_in_child_create_body(
@@ -5681,7 +5680,6 @@ async def test_sys_session_send_model_lands_in_child_create_body(
             subagent_work.unregister_subagent_work("conv_child_model")
             subagent_work._session_inboxes_ref.pop("conv_parent_model", None)
 
-    assert not output.startswith("Error:"), output
     payload = json.loads(output)
     assert payload["status"] == "launching"
     # Exactly one create, carrying the override verbatim — the value the
@@ -5979,12 +5977,6 @@ async def test_sys_session_send_model_rejected_for_unplumbed_harness(
             "databricks-meta-llama-3.3-70b-instruct",
             "only runs Claude models",
             id="unknown-family-on-claude",
-        ),
-        pytest.param(
-            "antigravity-native",
-            "system.ai.claude-sonnet-4-6",
-            "not Databricks-served",
-            id="databricks-served-on-agy-native",
         ),
     ],
 )

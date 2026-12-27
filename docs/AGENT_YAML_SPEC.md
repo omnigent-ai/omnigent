@@ -156,8 +156,10 @@ session or dispatch `model` straight to `agy --model`, so it accepts any id the
 CLI's `agy models` catalog lists — Gemini as well as the Claude / GPT ids the
 account's separate quota offers. For `sys_session_send` dispatch overrides,
 Omnigent rejects only Databricks-served ids (`system.ai.`, `databricks-` or
-`databricks/` prefixes) for it: agy takes its own model names, including behind
-a Databricks profile.
+`databricks/` prefixes) for it, and never rewrites an agy id to a Databricks
+spelling, even when a Databricks provider is the default. A Databricks profile
+configured for native agy (`native_gemini: true`) serves only Gemini models,
+under agy's names, not Claude / GPT ids.
 
 ### Codex tool switches
 
