@@ -8168,22 +8168,22 @@ function NewChatLandingContent({
               })}
             />
           )}
-          <SandboxProfilePicker
-            provider={effectiveSandboxProvider}
-            // A project shows the default its sandboxes use; ✕ brings back the composer's pick.
-            value={homeProjectDraft !== null ? null : sandboxProfile}
-            onChange={(profile) => {
-              setSandboxProfile(profile);
-              // Saved on pick, like the agent, harness and sandbox provider.
-              if (profile) {
-                writeLastSandboxProfile(profile.provider, profile.id);
-                setSandboxProfilePicks((picks) => picks + 1);
-              }
-            }}
-            rememberedProfileId={homeProjectDraft !== null ? null : rememberedSandboxProfileId}
-            disabled={homeProjectDraft !== null}
-            emptyLabel={projectProfileIssue !== null ? "No default profile" : undefined}
-          />
+          {/* Project mode hides the picker: a project's sandboxes use the provider's default profile. */}
+          {homeProjectDraft === null && (
+            <SandboxProfilePicker
+              provider={effectiveSandboxProvider}
+              value={sandboxProfile}
+              onChange={(profile) => {
+                setSandboxProfile(profile);
+                // Saved on pick, like the agent, harness and sandbox provider.
+                if (profile) {
+                  writeLastSandboxProfile(profile.provider, profile.id);
+                  setSandboxProfilePicks((picks) => picks + 1);
+                }
+              }}
+              rememberedProfileId={rememberedSandboxProfileId}
+            />
+          )}
         </ComposerWorkspaceBar>
       )}
       {!sandboxSelected && homeProjectDraft !== null && (
