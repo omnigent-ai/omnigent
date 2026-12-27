@@ -23,6 +23,7 @@ import pytest
 from omnigent._platform import stable_user_id
 from omnigent.harnesses.claude_native import hook as claude_native_hook
 from omnigent.harnesses.claude_native.bridge import (
+    _CLAUDE_POLICY_HOOK_TIMEOUT_S,
     OBSERVER_HOOK_STDERR_FILE,
     ClaudeNativeHookInterpreterMismatchError,
     approval_wait_is_fresh,
@@ -2935,7 +2936,13 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
             clock_dir = tmp_path / "clock"
             clock_dir.mkdir()
             date = clock_dir / "date"
-            date.write_text(f"#!/bin/sh\necho {int(time.time()) - 539}\n")
+            # Leave only a second of the hook's deadline for the fallback's retries.
+            elapsed_s = int(
+                _CLAUDE_POLICY_HOOK_TIMEOUT_S
+                - native_policy_hook.POLICY_HOOK_DEADLINE_MARGIN_S
+                - 1
+            )
+            date.write_text(f"#!/bin/sh\necho {int(time.time()) - elapsed_s}\n")
             date.chmod(0o755)
             env["PATH"] = str(clock_dir) + os.pathsep + env["PATH"]
         process = subprocess.Popen(
