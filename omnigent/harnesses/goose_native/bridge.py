@@ -27,6 +27,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from typing import NamedTuple
 
@@ -73,6 +74,8 @@ _INTERRUPT_FILE = "goose_interrupt.json"
 # Scrollback read with the screen when checking a typed draft, so a draft taller than
 # the pane keeps its prompt row in view. tmux's default history-limit.
 _DRAFT_HISTORY_LINES = 2000
+# The narrowest pane a draft is assumed to wrap in, to size its scrollback read.
+_DRAFT_MIN_WRAP_COLUMNS = 20
 # Goose runs the command in GOOSE_STATUS_HOOK as ``sh -c "<hook> <status>"`` on a
 # background thread: ``thinking`` when a turn starts and ``waiting`` just before it
 # reads input. The harness points it at a fixed script it writes into the bridge dir,
@@ -81,8 +84,12 @@ STATUS_HOOK_ENV_VAR = "GOOSE_STATUS_HOOK"
 _STATUS_HOOK_SCRIPT = "goose_status_hook.sh"
 _STATUS_FILE = "goose_status"
 _STATUS_WAITING = "waiting"
-# A delivery held this long with no status report from Goose logs that once: the hold
-# then lasts until the session store's stall backstop.
+_STATUS_THINKING = "thinking"
+# Goose stores a row's created_timestamp in whole seconds, so a status report counts as
+# newer than a row only once it is this much newer than the row's stamp.
+_STORE_STAMP_RESOLUTION_S = 1.0
+# A delivery held this long with no status report from Goose logs that once; the hold
+# then lasts until the session store shows the turn ended, or the delivery's bound.
 _NO_STATUS_REPORT_LOG_AFTER_S = 10.0
 # The store-unreadable warning is logged once per process, not per message.
 _store_warning_logged = False
@@ -271,6 +278,44 @@ def _reported_status(bridge_dir: Path) -> str | None:
         return None
 
 
+def _status_report_age_s(bridge_dir: Path) -> float | None:
+    """Seconds since Goose last reported its status; ``None`` if it hasn't."""
+    try:
+        return time.time() - (bridge_dir / _STATUS_FILE).stat().st_mtime
+    except OSError:
+        return None
+
+
+def _reported_after_latest_row(bridge_dir: Path, turn: _GooseTurn) -> bool:
+    """Whether Goose's last status report is newer than the turn's latest stored row.
+
+    The report is cleared before each delivery submits, so a ``waiting`` report newer
+    than the latest row means Goose went idle after writing it: the turn died part-way
+    (a Ctrl-C or a provider error keeps Goose's closing message in memory only).
+    """
+    report_age_s = _status_report_age_s(bridge_dir)
+    if turn.row_age_s is None or report_age_s is None:
+        return False
+    return report_age_s < turn.row_age_s - _STORE_STAMP_RESOLUTION_S
+
+
+def _reported_in_latest_row_second(bridge_dir: Path, turn: _GooseTurn) -> bool:
+    """Whether Goose's last report falls in the same whole second as the turn's latest row.
+
+    Rows are stamped to the second, so such a report may be older or newer than the row;
+    the stamps alone can't order them.
+    """
+    report_age_s = _status_report_age_s(bridge_dir)
+    if turn.row_age_s is None or report_age_s is None:
+        return False
+    return turn.row_age_s - _STORE_STAMP_RESOLUTION_S <= report_age_s <= turn.row_age_s
+
+
+def _draft_history_lines(typed: str) -> int:
+    """Scrollback lines a capture needs to keep the prompt row of *typed* in view."""
+    return _DRAFT_HISTORY_LINES + typed.count("\n") + len(typed) // _DRAFT_MIN_WRAP_COLUMNS
+
+
 def _forget_reported_status(bridge_dir: Path) -> None:
     """Drop Goose's last report before a delivery submits, so only a later one counts."""
     with contextlib.suppress(OSError):
@@ -341,6 +386,16 @@ def _input_prompt_visible(pane: str) -> bool:
     return any(_INPUT_PROMPT_RE.match(line) for line in pane.splitlines())
 
 
+def _input_prompt_at_bottom(pane: str) -> bool:
+    """Whether the newest prompt line is the last thing on screen, as Goose's idle input is.
+
+    A prompt line with output under it belongs to an earlier message, so it shows
+    nothing about Goose reading input now.
+    """
+    split = _split_at_input_prompt(pane)
+    return split is not None and all(not line.strip() for line in split[1][1:])
+
+
 def _split_at_input_prompt(pane: str) -> tuple[list[str], list[str]] | None:
     """Split *pane* into the lines above its last input prompt and the prompt onwards."""
     lines = pane.rstrip("\n").splitlines()
@@ -348,6 +403,17 @@ def _split_at_input_prompt(pane: str) -> tuple[list[str], list[str]] | None:
         (i for i in reversed(range(len(lines))) if _INPUT_PROMPT_RE.match(lines[i])), None
     )
     return None if prompt is None else (lines[:prompt], lines[prompt:])
+
+
+def _without_whitespace(text: str) -> str:
+    # Wrapping and line-break rendering only move whitespace.
+    return "".join(text.split())
+
+
+def _draft_from_row_is(lines: list[str], row: int, wanted: str) -> bool:
+    """Whether the prompt row *row* of *lines* and everything under it hold exactly *wanted*."""
+    draft = _INPUT_PROMPT_RE.sub("", "\n".join(lines[row:]), count=1)
+    return _without_whitespace(draft) == wanted
 
 
 def _only_typed_text_changed(idle_pane: str, pane: str, typed: str) -> bool:
@@ -364,8 +430,7 @@ def _only_typed_text_changed(idle_pane: str, pane: str, typed: str) -> bool:
         return False
     above, _ = idle
     lines = pane.rstrip("\n").splitlines()
-    # Wrapping and line-break rendering only move whitespace.
-    wanted = "".join(typed.split())
+    wanted = _without_whitespace(typed)
     for row in range(len(lines)):
         if not _INPUT_PROMPT_RE.match(lines[row]):
             continue
@@ -373,10 +438,24 @@ def _only_typed_text_changed(idle_pane: str, pane: str, typed: str) -> bool:
         kept = min(row, len(above))
         if lines[row - kept : row] != above[len(above) - kept :]:
             continue
-        draft_text = _INPUT_PROMPT_RE.sub("", "\n".join(lines[row:]), count=1)
-        if "".join(draft_text.split()) == wanted:
+        if _draft_from_row_is(lines, row, wanted):
             return True
     return False
+
+
+def _prompt_holds_only_typed_text(pane: str, typed: str) -> bool:
+    """Whether a prompt row in *pane* holds exactly *typed*, with nothing under it.
+
+    Rows are tried from the bottom up, so a line of the message that starts like a
+    prompt doesn't hide the draft's own prompt row. Output drawn under the typed text
+    never matches.
+    """
+    lines = pane.rstrip("\n").splitlines()
+    wanted = _without_whitespace(typed)
+    return any(
+        _INPUT_PROMPT_RE.match(lines[row]) and _draft_from_row_is(lines, row, wanted)
+        for row in reversed(range(len(lines)))
+    )
 
 
 def _pane_state(pane: str | None) -> str:
@@ -401,18 +480,21 @@ async def _wait_for_input_prompt(
     deadline: float,
     unreadable_timeout_s: float,
     pasted: bool = False,
+    history_lines: int = 0,
 ) -> str:
     """Return the idle capture once Goose's turn has ended and its input prompt is settled.
 
-    Goose's session store is the primary signal: a turn ends on the forwarder's
-    turn-end rule, when the user's row is its only row and Goose last reported
-    ``waiting``, or after the forwarder's stalled-turn backstop, counted from the
-    latest row's write time. A static screen can't tell an idle prompt from tool
-    output under an earlier prompt line. The settled prompt with no live selector is
-    still required; when the store can't say, Goose's last report decides if it has
-    made one, else the screen alone. Waits in cancellable async code until
-    *deadline* (event-loop time); a pane unreadable for *unreadable_timeout_s* in a
-    row also refuses. Never pastes into a busy pane.
+    The session store decides first: a turn ends on the forwarder's turn-end rule,
+    when the user's row is its only row and Goose reported ``waiting``, when Goose
+    reported ``waiting`` after the turn's latest row, or when it reported ``waiting``
+    in that row's second with a settled prompt at the bottom. A turn the store shows
+    open is held however quiet it is, and a ``thinking`` report always holds. When the
+    store can't say, Goose's last report decides, else only a prompt line at the
+    bottom of the screen counts. A settled prompt with no live selector is always
+    required. With *history_lines*, a screen showing no prompt is also read with that
+    much scrollback, where a draft taller than the screen keeps its prompt row.
+    Refuses at *deadline* (event-loop time), or once the pane is unreadable for
+    *unreadable_timeout_s* in a row.
     """
     # Lazy import: keeps the forwarder's HTTP client out of the bridge's import path.
     from omnigent.harnesses.goose_native.forwarder import (
@@ -426,10 +508,17 @@ async def _wait_for_input_prompt(
     stable = 0
     warned = False
     no_report_logged = False
+    stall_logged = False
     store_row: int | None = None
     store_row_since = loop.time()
     while True:
         pane, state = await _capture_state(socket_path, tmux_target)
+        if state == "busy" and history_lines > 0:
+            history = await asyncio.to_thread(
+                _capture_pane_or_none, socket_path, tmux_target, history_lines
+            )
+            if history is not None and _pane_state(history) == "prompt":
+                state = "prompt"
         now = loop.time()
         if state == "unreadable":
             if not await asyncio.to_thread(_session_alive, socket_path, tmux_target):
@@ -451,9 +540,14 @@ async def _wait_for_input_prompt(
         if state == "prompt" and stable >= _SETTLE_STABLE_POLLS and pane is not None:
             turn = await asyncio.to_thread(_goose_turn_open, bridge_dir)
             status = await asyncio.to_thread(_reported_status, bridge_dir)
-            if turn is None:
+            if status == _STATUS_THINKING:
+                # Goose says a turn is running, whatever the store or the screen shows.
+                pass
+            elif turn is None:
                 # The store can't say: Goose's own report decides once it has made one.
-                if status in (None, _STATUS_WAITING):
+                # With none, only a prompt line at the bottom counts: one with output
+                # under it belongs to an earlier message.
+                if status == _STATUS_WAITING or (status is None and _input_prompt_at_bottom(pane)):
                     return pane
             elif not turn.open:
                 return pane
@@ -465,6 +559,27 @@ async def _wait_for_input_prompt(
                 _logger.info(
                     "goose-native: goose's turn has no reply and goose is waiting for input; "
                     "treating it as ended"
+                )
+                return pane
+            elif status == _STATUS_WAITING and await asyncio.to_thread(
+                _reported_after_latest_row, bridge_dir, turn
+            ):
+                _logger.info(
+                    "goose-native: goose reported waiting for input after its latest stored "
+                    "row; treating its turn as ended"
+                )
+                return pane
+            elif (
+                status == _STATUS_WAITING
+                and _input_prompt_at_bottom(pane)
+                and await asyncio.to_thread(_reported_in_latest_row_second, bridge_dir, turn)
+            ):
+                # A turn that died within a second of its last row gives a report the stamps
+                # can't order, so the settled screen decides: a prompt with nothing under it
+                # is Goose reading input now.
+                _logger.info(
+                    "goose-native: goose reported waiting in the second of its latest stored row "
+                    "and its prompt is settled at the bottom; treating its turn as ended"
                 )
                 return pane
             else:
@@ -483,13 +598,14 @@ async def _wait_for_input_prompt(
                     # Count from the row's own write time when the store records it.
                     store_row, store_row_since = turn.row, now - (turn.row_age_s or 0.0)
                 store_idle_s = now - store_row_since
-                if store_idle_s >= _STALLED_TURN_IDLE_S:
+                if store_idle_s >= _STALLED_TURN_IDLE_S and not stall_logged:
+                    # A tool can run this long without a new row, so the turn stays open.
                     _logger.warning(
                         "goose-native: goose's session store has had no new row for %.0f s; "
-                        "treating its turn as ended",
+                        "the web message stays held until the turn ends",
                         store_idle_s,
                     )
-                    return pane
+                    stall_logged = True
         if state == "busy" and stable >= _SETTLE_STABLE_POLLS and not warned:
             # Settled with neither a prompt nor a selector: an unrecognised screen.
             _logger.warning(
@@ -523,7 +639,7 @@ async def _clear_typed_text(socket_path: str, tmux_target: str, length: int) -> 
         )
 
 
-async def _hold_enter_while_selector_live(
+async def _hold_enter_until_input_ready(
     bridge_dir: Path,
     socket_path: str,
     tmux_target: str,
@@ -534,7 +650,17 @@ async def _hold_enter_while_selector_live(
     timeout_s: float,
     deadline: float,
 ) -> None:
-    """Wait for an input prompt before submitting the pasted message."""
+    """Return when Enter is safe to send; raise, with Enter unsent, otherwise.
+
+    Enter is safe only while the screen is *idle_pane* with the typed text in its
+    input prompt and nothing else new; a selector made only of the typed text is the
+    message itself. Anything else means Goose started working while the text was
+    typed: a live selector would take the Enter as Allow, and a busy pane buffers it
+    for whatever reads input next. The Enter is then held until Goose is back at its
+    idle input prompt and that prompt holds the typed text with nothing under it,
+    within the delivery's *deadline*. A failed capture is retried for *timeout_s*;
+    if the pane stays unreadable the typed text is deleted before refusing.
+    """
     loop = asyncio.get_running_loop()
     unreadable_deadline = loop.time() + timeout_s
     while True:
@@ -554,31 +680,46 @@ async def _hold_enter_while_selector_live(
                 pasted=True,
             )
         await asyncio.sleep(_POLL_INTERVAL_S)
-    if state != "selector":
-        return
     # With scrollback, a draft taller than the screen keeps its prompt row in view.
     history = await asyncio.to_thread(
-        _capture_pane_or_none, socket_path, tmux_target, _DRAFT_HISTORY_LINES
+        _capture_pane_or_none, socket_path, tmux_target, _draft_history_lines(typed)
     )
     if _only_typed_text_changed(idle_pane, history or pane, typed):
         return
     _logger.warning(
-        "goose-native: a tool approval appeared while a web message was typed; holding Enter"
+        "goose-native: %s while a web message was typed; holding Enter",
+        "a tool approval appeared" if state == "selector" else "the goose screen changed",
     )
-    try:
-        await _wait_for_input_prompt(
-            bridge_dir,
-            socket_path,
-            tmux_target,
-            deadline=deadline,
-            unreadable_timeout_s=timeout_s,
-            pasted=True,
+    while True:
+        try:
+            await _wait_for_input_prompt(
+                bridge_dir,
+                socket_path,
+                tmux_target,
+                deadline=deadline,
+                unreadable_timeout_s=timeout_s,
+                pasted=True,
+                history_lines=_draft_history_lines(typed),
+            )
+        except GooseApprovalPendingError as exc:
+            # Keys are never sent while a selector may be live, so the text stays typed.
+            raise GooseApprovalPendingError(
+                f"{exc} (it is still typed in the goose input box)", pasted=True
+            ) from exc
+        # The store or a report can say a turn ended before the screen does; Enter goes
+        # only once the newest prompt holds the typed text and nothing is drawn under it.
+        history = await asyncio.to_thread(
+            _capture_pane_or_none, socket_path, tmux_target, _draft_history_lines(typed)
         )
-    except GooseApprovalPendingError as exc:
-        # Keys are never sent while a selector may be live, so the text stays typed.
-        raise GooseApprovalPendingError(
-            f"{exc} (it is still typed in the goose input box)", pasted=True
-        ) from exc
+        if history is not None and _prompt_holds_only_typed_text(history, typed):
+            return
+        if loop.time() >= deadline:
+            raise GooseApprovalPendingError(
+                "goose's input prompt does not show the typed message alone; it was not sent "
+                "(it is still typed in the goose input box)",
+                pasted=True,
+            )
+        await asyncio.sleep(_POLL_INTERVAL_S)
 
 
 def bridge_dir_for_session_id(session_id: str) -> Path:
@@ -826,22 +967,16 @@ def _capture_pane(socket_path: str, tmux_target: str) -> str:
     return _capture_pane_or_none(socket_path, tmux_target) or ""
 
 
+def _typed_text(text: str) -> str:
+    """*text* as its paste types it: line breaks as LF, tabs kept, other controls dropped."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    return "".join(ch for ch in normalized if ch in "\n\t" or unicodedata.category(ch) != "Cc")
+
+
 def _paste_payload_bytes(text: str) -> bytes:
     r"""Encode text for ``tmux load-buffer``: line breaks → CR, tabs kept, other
     control bytes dropped (a stray ESC would close the bracketed-paste early)."""
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    body = bytearray()
-    for ch in normalized:
-        if ch == "\n":
-            body.append(0x0D)
-            continue
-        if ch == "\t":
-            body.append(0x09)
-            continue
-        if ord(ch) < 0x20:
-            continue
-        body.extend(ch.encode("utf-8"))
-    return bytes(body)
+    return _typed_text(text).replace("\n", "\r").encode("utf-8")
 
 
 def _session_alive(socket_path: str, tmux_target: str) -> bool:
@@ -990,7 +1125,7 @@ async def inject_user_message(
     :raises GooseApprovalPendingError: If the message was not submitted because
         Goose did not reach its input prompt in time (still working, or waiting
         for a tool approval), exited, or its pane stayed unreadable, or because
-        a selector appeared before the Enter.
+        Goose started working (a selector or other output) before the Enter.
     :raises RuntimeError: If the tmux target is never advertised or a tmux
         command fails.
     """
@@ -998,8 +1133,10 @@ async def inject_user_message(
         raise RuntimeError("goose-native injection requires non-empty content")
     guarded = approval_guard_enabled()
     text = _guarded_paste_text(content) if guarded else content + "\n"
-    if not text:
-        # Only line breaks: nothing would be left to type.
+    # The screen shows the message as pasted, without the control characters the paste drops.
+    typed = _typed_text(text)
+    if not typed:
+        # Only line breaks and control characters: nothing would be left to type.
         raise RuntimeError("goose-native injection requires non-empty content")
     info = await asyncio.to_thread(_wait_for_tmux_info, bridge_dir, timeout_s=timeout_s)
     socket_path = info["socket_path"]
@@ -1023,14 +1160,14 @@ async def inject_user_message(
     # The trailing newline (unguarded) absorbs any trailing backslash so it can't escape Enter.
     payload = _paste_payload_bytes(text)
     await asyncio.to_thread(_type_message, bridge_dir, socket_path, tmux_target, payload)
-    await asyncio.to_thread(_wait_for_paste_commit, socket_path, tmux_target, content)
+    await asyncio.to_thread(_wait_for_paste_commit, socket_path, tmux_target, typed)
     if guarded:
-        await _hold_enter_while_selector_live(
+        await _hold_enter_until_input_ready(
             bridge_dir,
             socket_path,
             tmux_target,
             idle_pane=idle_pane,
-            typed=text,
+            typed=typed,
             typed_length=_typed_length(payload),
             timeout_s=timeout_s,
             deadline=deadline,

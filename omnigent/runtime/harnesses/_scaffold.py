@@ -483,8 +483,10 @@ class TurnContext:
         event_queue: asyncio.Queue[HarnessStreamEvent | None],
         cancelled: asyncio.Event,
         session_id: str | None = None,
+        factory_role_automation: bool = False,
     ) -> None:
         self.session_id = session_id
+        self.factory_role_automation = factory_role_automation
         self.response_id = response_id
         self._event_queue = event_queue
         self.cancelled = cancelled
@@ -1413,8 +1415,14 @@ class HarnessApp:
             return denied
         self._check_conversation_id(request, conversation_id)
         if isinstance(body, MessageEvent):
+            from omnigent.automation_permissions import FACTORY_ROLE_AUTOMATION_HEADER
+
             return await self._start_or_inject_turn(
-                body.to_create_request(), session_id=conversation_id
+                body.to_create_request(),
+                session_id=conversation_id,
+                factory_role_automation=(
+                    request.headers.get(FACTORY_ROLE_AUTOMATION_HEADER) == "true"
+                ),
             )
         if isinstance(body, InterruptEvent):
             return await self._handle_interrupt_event()
@@ -1511,7 +1519,11 @@ class HarnessApp:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     async def _start_or_inject_turn(
-        self, request: CreateResponseRequest, *, session_id: str | None = None
+        self,
+        request: CreateResponseRequest,
+        *,
+        session_id: str | None = None,
+        factory_role_automation: bool = False,
     ) -> StreamingResponse | Response:
         """
         Start a new turn or inject into the in-flight one.
@@ -1591,6 +1603,7 @@ class HarnessApp:
                 event_queue=event_queue,
                 cancelled=cancelled,
                 session_id=session_id,
+                factory_role_automation=factory_role_automation,
             )
             self._in_flight[response_id] = ctx
             self._active_turn_ctx = ctx
