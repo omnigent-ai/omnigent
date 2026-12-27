@@ -2156,7 +2156,6 @@ def create_app(
         RUNNER_TUNNEL_TOKEN_HEADER,
         get_stable_runner_id,
     )
-    from omnigent.runner.resource_registry import SCHEDULED_TASK_ID_ENV_VAR
     from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 
     server_url = _server_url_from_env()
@@ -2174,6 +2173,8 @@ def create_app(
     # claude-sdk SDK merges os.environ. The deny-by-default env scrubbers
     # (os_env, codex, pi) allowlist it so it survives their scrub.
     os.environ[OMNIGENT_SESSION_ENV_VAR] = OMNIGENT_SESSION_ENV_VALUE
+    from omnigent.runner.resource_registry import SCHEDULED_TASK_ID_ENV_VAR
+
     # Only the server's per-session values may reach a harness, never ones this
     # runner inherited (for example from a session that launched it).
     os.environ.pop(EXECUTION_SOURCE_ENV_VAR, None)
