@@ -30,6 +30,7 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -746,6 +747,17 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
         select(_RAW_DOC_PAYLOAD, SqlBetaFactoryDoc.kind).where(*pk).with_for_update()
     ).first()
     return None if row is None else _readable(row[0], max_decoded_bytes=DECODED_LIMITS.get(row[1]))
+
+
+def require_decoded_limit(kind: str, payload: dict[str, Any], *, label: str) -> None:
+    """Refuse *payload* when its kind's readers would treat it as damaged.
+
+    :raises BetaStoreError: When its JSON is larger than the kind's decoded limit.
+    """
+    limit = DOC_KINDS[kind].max_decoded_bytes
+    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if limit is not None and len(text.encode("utf-8")) > limit:
+        raise BetaStoreError(f"{label} holds at most {limit} bytes")
 
 
 class SqlAlchemyBetaFactoryStore:
