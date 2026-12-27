@@ -62,6 +62,7 @@ from omnigent.entities.scheduled_task import (
     DEFAULT_AUTOMATION_PROJECT_NAME,
     create_uses_default_automation_project,
 )
+from omnigent.errors import ErrorCode
 from omnigent.harness_aliases import (
     canonicalize_harness,
     is_native_harness,
@@ -178,6 +179,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.session_list_cursor import is_private_session_list_cursor
 
 _logger = logging.getLogger(__name__)
 
@@ -955,6 +957,7 @@ class _DiscoveryPage:
     row_cursors: bool = False
     # Per-row positions to resume after, used instead of the row id when set.
     row_positions: tuple[str, ...] | None = None
+    cursor_expired: bool = False
 
 
 def _parse_discovery_page(body: object) -> _DiscoveryPage:
@@ -983,6 +986,27 @@ def _parse_discovery_page(body: object) -> _DiscoveryPage:
     return _DiscoveryPage(rows, has_more, cast(str | None, last_id))
 
 
+def _discovery_response_page(
+    response: httpx.Response, *, sent_cursor: str | None
+) -> _DiscoveryPage:
+    """Distinguish expired positions from retryable discovery read failures."""
+    try:
+        body = response.json()
+    except ValueError:
+        return _DiscoveryPage([], False, failed=True)
+    if response.status_code == 400 and isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict) and error.get("code") == ErrorCode.STALE_CURSOR:
+            details = error.get("details")
+            if (isinstance(details, dict) and details.get("private_cursor") is True) or (
+                sent_cursor is not None and is_private_session_list_cursor(sent_cursor)
+            ):
+                return _DiscoveryPage([], False, cursor_expired=True)
+    if response.status_code != 200:
+        return _DiscoveryPage([], False, failed=True)
+    return _parse_discovery_page(body)
+
+
 def _bounded_discovery_result(
     sections: dict[str, list[_JsonObject]],
     *,
@@ -999,6 +1023,15 @@ def _bounded_discovery_result(
 
     ``default_limit`` caps paged rows when the caller passes no ``limit``.
     """
+    if any(page.cursor_expired for page in source_pages.values()):
+        return json.dumps(
+            {
+                "error": (
+                    f"{tool_name}: this listing's position expired; list again without a cursor."
+                ),
+                "code": ErrorCode.STALE_CURSOR,
+            }
+        )
     paged = page_sections or tuple(sections)
     complete = json.dumps(sections)
     if (
@@ -7800,13 +7833,7 @@ async def _agent_list_fetch(
         resp = await server_client.get(path, params=params, timeout=30.0)
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    if resp.status_code != 200:
-        return _DiscoveryPage([], False, failed=True)
-    try:
-        body = resp.json()
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return _DiscoveryPage([], False, failed=True)
-    return _parse_discovery_page(body)
+    return _discovery_response_page(resp, sent_cursor=after)
 
 
 def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
@@ -8359,6 +8386,8 @@ async def _collect_created_sessions(
             after=server_after,
             limit=_AGENT_LIST_PAGE_LIMIT,
         )
+        if page.cursor_expired:
+            return page
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
             return _DiscoveryPage(
@@ -8747,14 +8776,8 @@ async def _collect_global_sessions(
         )
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    if resp.status_code != 200:
-        return _DiscoveryPage([], False, failed=True)
-    try:
-        body = resp.json()
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return _DiscoveryPage([], False, failed=True)
-    page = _parse_discovery_page(body)
-    if page.failed:
+    page = _discovery_response_page(resp, sent_cursor=after)
+    if page.failed or page.cursor_expired:
         return page
     rows = page.rows
     if scope_locally:
