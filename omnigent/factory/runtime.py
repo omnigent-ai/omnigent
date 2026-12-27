@@ -2097,8 +2097,16 @@ class FactoryRuntime:
         )
         for key in known:
             wanted.pop(key)
-        for chunk in batched(wanted, MAX_LEVELS_BATCH):
-            projects.update(self._project_store.get_for_access(chunk))
+        from omnigent.server.session_sharing import session_policy_projects
+
+        # Within one access check, reuse the policy's row only while its owner has Factory on.
+        projects.update(
+            session_policy_projects(
+                self._project_store,
+                list(wanted),
+                reuse=lambda project: self.enabled_for(project.user_id),
+            )
+        )
         return {
             **known,
             **{key: project for key, project in projects.items() if self.project_active(project)},
