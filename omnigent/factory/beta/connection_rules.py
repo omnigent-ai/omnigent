@@ -35,6 +35,14 @@ class ConnectionRuleUnreadableError(BetaUnreadableDocumentError):
     """A present rule cannot be safely read or replaced by this reader."""
 
 
+def read_connection_rule(payload: dict[str, Any]) -> ConnectionRule:
+    """A stored rule, or :class:`ConnectionRuleUnreadableError` when it can't be read safely."""
+    try:
+        return ConnectionRule.from_payload(payload)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ConnectionRuleUnreadableError("The connection rule cannot be read safely") from error
+
+
 @dataclass(frozen=True)
 class ConnectionAccountRef:
     connection_ref: str
@@ -167,11 +175,11 @@ class ConnectionRuleStore:
             doc = self._store.get_doc(
                 project_id, "connection_rule", rule_id, require_readable=True
             )
-            return ConnectionRule.from_payload(doc.payload) if doc is not None else None
         except (BetaUnreadableDocumentError, KeyError, TypeError, ValueError) as error:
             raise ConnectionRuleUnreadableError(
                 "The connection rule cannot be read safely"
             ) from error
+        return read_connection_rule(doc.payload) if doc is not None else None
 
     def put(self, rule: ConnectionRule, *, expected_revision: int | None) -> bool:
         """Insert with no expected revision, or replace exactly the revision read.

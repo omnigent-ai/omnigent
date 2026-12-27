@@ -217,6 +217,11 @@ FEATURE_CODE_MIN = 100
 #: Largest JSON one connection rule may hold, enforced on read and write. It keeps a
 #: 50-rule page to about 200 KiB of JSON for the server to encode.
 CONNECTION_RULE_MAX_BYTES = 4 * 1024
+#: Largest JSON one delivery receipt or watcher checkpoint may hold, enforced on read
+#: and write. Provider ids and cursors are far smaller.
+DELIVERY_RECORD_MAX_BYTES = 16 * 1024
+#: Largest JSON a destination's delivery backlog may hold: room for about 1,500 rules.
+DELIVERY_BACKLOG_MAX_BYTES = 256 * 1024
 
 
 def fields_with_extensions(
@@ -226,14 +231,12 @@ def fields_with_extensions(
     doesn't know, so a reader keeps what a newer writer added.
 
     :param version: The payload's required ``"v"``, which ``extra`` then leaves out.
-    :raises ValueError: When *payload* has another version or isn't an object.
-    :raises AttributeError: When *version* is given and *payload* isn't an object, as
-        connection rules have always raised.
+    :raises ValueError: When *payload* isn't an object or has another version.
     """
-    if version is not None and (type(payload.get("v")) is not int or payload["v"] != version):
-        raise ValueError("Unsupported connection rule version")
     if not isinstance(payload, dict):
-        raise ValueError("Connection rule fields must be objects")
+        raise ValueError("Stored document fields must be objects")
+    if version is not None and (type(payload.get("v")) is not int or payload["v"] != version):
+        raise ValueError("Unsupported stored document version")
     known = {definition.name for definition in fields(model)} - {"extra"}
     values = {key: value for key, value in payload.items() if key in known}
     values["extra"] = {
@@ -282,6 +285,30 @@ DOC_KINDS: dict[str, DocKind] = {
     # A rule stays small, so a page of them stays small to decode and to return.
     "connection_rule": DocKind(
         code=122, cap=100, key=key_format(ID), max_decoded_bytes=CONNECTION_RULE_MAX_BYTES
+    ),
+    # One per rule. Every accepted page writes its rule's checkpoint and its destination's
+    # receipts, so their write tokens leave room for a full set of rules polling together.
+    "watcher_checkpoint": DocKind(
+        code=126,
+        cap=100,
+        key=key_format(ID),
+        writes_per_second=10,
+        burst=100,
+        max_decoded_bytes=DELIVERY_RECORD_MAX_BYTES,
+    ),
+    "pending_delivery": DocKind(
+        code=127,
+        cap=10_000,
+        key=key_format(external_id("digest", "[0-9a-f]{64}", "0" * 64)),
+        writes_per_second=10,
+        burst=100,
+        max_decoded_bytes=DELIVERY_RECORD_MAX_BYTES,
+    ),
+    "delivery_backlog": DocKind(
+        code=128,
+        cap=1,
+        key=key_format(literal("backlog")),
+        max_decoded_bytes=DELIVERY_BACKLOG_MAX_BYTES,
     ),
     # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
