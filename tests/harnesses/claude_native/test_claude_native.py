@@ -14923,9 +14923,10 @@ async def test_claude_model_catalog_filters_canonical_ids_for_ambient_gateway(
     monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", ())
     for name in ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv(
-        "ANTHROPIC_BASE_URL", "https://wkspc.cloud.databricks.com/ai-gateway/anthropic"
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
     )
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://workspace.example.test/ai-gateway/anthropic")
 
     rows = await claude_native.claude_model_catalog(None)
 

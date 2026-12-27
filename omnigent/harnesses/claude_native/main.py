@@ -233,6 +233,7 @@ _TERMINAL_NAME = "claude"
 _TERMINAL_SESSION_KEY = "main"
 _UCODE_CLAUDE_AGENT_NAME = "claude"
 _UCODE_CLAUDE_BASE_URL_ENV = "ANTHROPIC_BASE_URL"
+_ANTHROPIC_BASE_URL_ENV = "ANTHROPIC_BASE_URL"
 _ANTHROPIC_MODEL_ENV = "ANTHROPIC_MODEL"
 _ANTHROPIC_API_KEY_ENV = "ANTHROPIC_API_KEY"
 _ANTHROPIC_AUTH_TOKEN_ENV = "ANTHROPIC_AUTH_TOKEN"
@@ -575,13 +576,13 @@ def _ambient_claude_env() -> dict[str, str]:
     managed = claude_managed_env(_managed_settings_paths())
     return {
         name: managed.get(name) or os.environ.get(name, "")
-        for name in (_UCODE_CLAUDE_BASE_URL_ENV, *_AMBIENT_CREDENTIAL_ENV)
+        for name in (_ANTHROPIC_BASE_URL_ENV, *_AMBIENT_CREDENTIAL_ENV)
     }
 
 
 def _ambient_claude_base_url() -> str:
     """The ``ANTHROPIC_BASE_URL`` Claude Code applies when no config is resolved."""
-    return _ambient_claude_env()[_UCODE_CLAUDE_BASE_URL_ENV]
+    return _ambient_claude_env()[_ANTHROPIC_BASE_URL_ENV]
 
 
 def _is_non_anthropic_host(base_url: str) -> bool:
@@ -650,7 +651,7 @@ def _ambient_gateway_serves_canonical_ids(
     """
     if env is None:
         env = _ambient_claude_env()
-    base_url = env[_UCODE_CLAUDE_BASE_URL_ENV]
+    base_url = env[_ANTHROPIC_BASE_URL_ENV]
     if not base_url:
         return None
     try:
@@ -708,7 +709,7 @@ async def _ambient_gateway_rejects_canonical_ids() -> bool:
     """
     # One read of the ambient env serves the gate, the listing and the fallback.
     env = _ambient_claude_env()
-    base_url = env[_UCODE_CLAUDE_BASE_URL_ENV]
+    base_url = env[_ANTHROPIC_BASE_URL_ENV]
     if not _is_non_anthropic_host(base_url):
         return False
     serves = await asyncio.to_thread(_ambient_gateway_serves_canonical_ids, env)
@@ -1679,7 +1680,7 @@ def claude_catalog_fingerprint(claude_config: ClaudeNativeUcodeConfig | None) ->
     uses_cli_settings = claude_config is None or claude_config.subscription_auth
     ambient_transport = claude_ambient_transport() if uses_cli_settings else None
     ambient_env = _ambient_claude_env() if claude_config is None else None
-    ambient_gateway = (ambient_env[_UCODE_CLAUDE_BASE_URL_ENV] or None) if ambient_env else None
+    ambient_gateway = (ambient_env[_ANTHROPIC_BASE_URL_ENV] or None) if ambient_env else None
     # The ambient gateway's listing decides which rows survive, so its URL and a
     # digest of its credential (never the values) re-probe when they change.
     ambient_credentials = (
