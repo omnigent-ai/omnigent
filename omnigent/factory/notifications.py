@@ -100,6 +100,7 @@ from omnigent.factory.responder import (
     RelayAuthor,
     comment_turn,
     relay_ask,
+    relay_notice_turn,
     relay_turn,
     responder_order,
     review_turn,
@@ -346,6 +347,12 @@ def mention_delivery_id(event: TicketEvent, session_id: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
+def notice_delivery_id(event: TicketEvent, session_id: str) -> str:
+    """A notice about *event* is optional too, so it can't stand in for its delivery."""
+    key = f"factory-ticket-notice:{event.workspace_id}:{event.id}:{session_id}"
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
 def delivery_id(event: TicketEvent, session_id: str) -> str:
     """The 32 hex characters a delivery of *event* to *session_id* is saved under."""
     key = f"factory-ticket:{event.workspace_id}:{event.id}:{session_id}"
@@ -371,6 +378,12 @@ class _Plan:
     # A listed recipient has no session yet, so the event stays pending after its tier.
     hold: bool = False
     router_id: str | None = None
+    # Sent once when every tier is offered and none takes the event, which stays pending.
+    notice: _Delivery | None = None
+
+
+#: What a plan's tiers yield once they run out, unlike the None that defers to the next pass.
+_NO_TAKER: list[_Delivery] = []
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -1962,7 +1975,9 @@ class FactoryNotifications:
             )
             return event, NOTIFICATION_SKIPPED
         tiers = iter(plan.tiers)
-        while (tier := await asyncio.to_thread(lambda: next(tiers, None))) is not None:
+        while (tier := await asyncio.to_thread(lambda: next(tiers, _NO_TAKER))) is not None:
+            if tier is _NO_TAKER:
+                break
             if not tier and not current:
                 continue
             proposed: dict[str, Any] = {
@@ -2120,9 +2135,7 @@ class FactoryNotifications:
                         if current["relay"]:
                             self._record_relay(event)
                         if current["hold"]:
-                            self._held_deliveries[stable_id] = None
-                            while len(self._held_deliveries) > CANDIDATE_CURSORS_MAX:
-                                self._held_deliveries.popitem(last=False)
+                            self._remember_held(stable_id)
             if capacity_deferrals and await asyncio.to_thread(self._batch_writes_enabled):
                 retained = await to_thread_joined(
                     self._runtime.tickets.defer_notification_capacity, event, capacity_deferrals
@@ -2176,7 +2189,27 @@ class FactoryNotifications:
         )
         if any(done.values()) and not plan.hold:
             return event, NOTIFICATION_QUEUED
+        if tier is _NO_TAKER and plan.notice is not None:
+            await self._send_notice(event, plan.notice)
         return None
+
+    def _remember_held(self, stable_id: str) -> None:
+        self._held_deliveries[stable_id] = None
+        while len(self._held_deliveries) > CANDIDATE_CURSORS_MAX:
+            self._held_deliveries.popitem(last=False)
+
+    async def _send_notice(self, event: TicketEvent, notice: _Delivery) -> None:
+        """Try *notice* about a pending *event* once, as an optional mention is tried."""
+        stable_id = notice_delivery_id(event, notice.session.id)
+        if stable_id in self._held_deliveries:
+            return
+        taken = await self._send_mention(event, notice, stable_id)
+        if taken == "cancelled":
+            return
+        self._remember_held(stable_id)
+        if taken:
+            # Charged like a relay, so a ticket's notices share its relay budget.
+            self._record_relay(event)
 
     def _route_deliveries(
         self,
@@ -2961,7 +2994,13 @@ class FactoryNotifications:
             excluded,
             lambda session: _Delivery(session, turn),
         )
-        return _Plan(tiers, relay=True)
+        # The router hears about a comment no linked session takes, unless it wrote it.
+        notice = (
+            _Delivery(router, relay_notice_turn(ticket, event, author=kind), worker=False)
+            if router is not None and router.id != author
+            else None
+        )
+        return _Plan(tiers, relay=True, notice=notice)
 
     def _reviewer_sessions(
         self, project: Project, identity_ids: Sequence[str], load_roles: _HopRoles

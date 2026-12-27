@@ -369,11 +369,8 @@ def _agy_orphan_retention_expired(bridge_dir: Path) -> bool:
 # every turn at the interactive OAuth prompt. The alternative of dropping HOME
 # isolation entirely on macOS (#1493) restored auth but reintroduced the
 # HOME-global ``mcp_config.json`` footgun (#1194) there — concurrent sessions
-# would clobber one another's relay config. ``--gemini_dir`` resolves both at
-# once: real HOME ⇒ keyring auth works on every platform; isolated gemini dir ⇒
-# per-session MCP config. Verified live (agy 1.0.12): ``agy --gemini_dir=<dir>``
-# materializes its ``antigravity-cli`` + ``config`` state under ``<dir>`` while
-# authenticating from the real-HOME keyring.
+# would clobber one another's relay config. Keep HOME for Keychain access and
+# probe the macOS keyring login under a seeded ``--gemini_dir`` at readiness.
 _MCP_CONFIG_DIR = "config"
 _MCP_CONFIG_FILE = "mcp_config.json"
 _BRIDGE_CONFIG_FILE = "bridge.json"
@@ -397,6 +394,8 @@ _AGY_STATUS_LINE_SETTING = "statusLine"
 # of the real tree).
 _AGY_SEED_FILES = (
     Path("oauth_creds.json"),
+    # macOS agy can store this empty session marker beside its Keychain-backed login.
+    Path("antigravity-unified-session"),
     # Account identity agy writes beside the credential. Without it agy can hold a
     # valid token yet still prompt for account selection in a fresh Gemini dir,
     # which reads as "not signed in" on a headless launch (#1477).
@@ -651,6 +650,19 @@ def _load_user_mcp_servers(real_home: Path) -> dict[str, object]:
     return servers
 
 
+def seed_agy_login(real_home: Path, iso_gemini: Path) -> None:
+    """Copy the same login and installation files for readiness and session launches."""
+    for rel in _AGY_SEED_FILES:
+        src = real_home / ".gemini" / rel
+        if not src.is_file():
+            continue
+        dst = iso_gemini / rel
+        dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            dst.write_bytes(src.read_bytes())
+            os.chmod(dst, 0o600)
+
+
 def seed_isolated_agy_home(
     bridge_dir: Path,
 ) -> dict[str, str]:
@@ -679,18 +691,7 @@ def seed_isolated_agy_home(
     (iso_gemini / "antigravity-cli" / "cache").mkdir(mode=0o700, parents=True, exist_ok=True)
     (iso_gemini / _MCP_CONFIG_DIR).mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    # Copy the auth token + installation id (best-effort: a missing token only
-    # means agy re-auths this session; the real files are never touched).
-    for rel in _AGY_SEED_FILES:
-        src = real_home / ".gemini" / rel
-        if not src.is_file():
-            continue
-        dst = iso_gemini / rel
-        dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            dst.write_bytes(src.read_bytes())
-            os.chmod(dst, 0o600)
-
+    seed_agy_login(real_home, iso_gemini)
     _seed_isolated_agy_settings(real_home, iso_gemini)
     _strip_isolated_agy_status_line(bridge_dir)
     _seed_isolated_agy_mcp_permissions(bridge_dir)

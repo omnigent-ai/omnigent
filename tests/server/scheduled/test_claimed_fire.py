@@ -25,6 +25,7 @@ import pytest
 
 from omnigent.db.account_authority import account_checks_scope
 from omnigent.entities import ErrorData, ScheduledTask, ScheduledTaskRun
+from omnigent.errors import WrongReplicaError
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -3847,6 +3848,118 @@ async def test_a_timer_wake_reads_the_sandboxs_host_row_after_its_policy_check(
     else:
         # The dropped sandbox's replacement starts with its recovery claim.
         assert hosts.recovery_claims == [_SANDBOX_HOST_ID]
+
+
+@pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
+@pytest.mark.parametrize(
+    ("claimed_route", "prompt_begun"),
+    [("workspace", False), ("workspace", True), ("host", False), ("handed_back", False)],
+    ids=["prompt_unsent", "prompt_begun", "already_on_the_host_route", "after_a_hand_back"],
+)
+async def test_a_wake_whose_host_tunnel_moved_hands_the_firing_back_while_unsent(
+    store, monkeypatch, caplog, repeat, claimed_route, prompt_begun
+) -> None:
+    """The host's tunnel came up on another replica mid-wake, so that replica claims the firing.
+
+    Once the prompt may be on its way, or the firing already is on the host's route, it
+    fails as any other would rather than handing back to itself. A firing handed back
+    once already waits for its next occurrence.
+    """
+    import omnigent.server.routes._host_launch as host_launch
+    from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    if claimed_route in ("workspace", "handed_back"):
+        # The host is offline here, so the workspace route runs the firing itself.
+        claimed = _claim_timer(store, repeat=repeat, host_id=None)
+        labels: dict[str, str] = {}
+        if claimed_route == "handed_back":
+            # As the claim marks a firing that follows a hand-back.
+            claimed.lease.run = replace(claimed.lease.run, follows_hand_back=True)
+    else:
+        claimed = _claim_timer(store, repeat=repeat, host_id=_SANDBOX_HOST_ID)
+        labels = {REQUESTED_HOST_ID_LABEL_KEY: _SANDBOX_HOST_ID}
+    sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID, labels=labels))
+    hosts = FakeHostStore(
+        {_SANDBOX_HOST_ID: _FakeHost(_SANDBOX_HOST_ID, "local", sandbox_provider="agent_sandbox")}
+    )
+    woken: list[str] = []
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        woken.append(conv.id)
+        if prompt_begun:
+            await fire_mod._PROMPT_SEND_PROGRESS.get().begin()
+        raise WrongReplicaError(
+            f"host {_SANDBOX_HOST_ID} is live on another replica", host_id=_SANDBOX_HOST_ID
+        )
+
+    await ClaimedRunExecutor(
+        _timer_deps(store, conversation_store=sessions, host_store=hosts), launch_dispatch=dispatch
+    ).fire(claimed.task, claimed.lease)
+    assert woken == [_CONV_ID]
+    saved = store.get(claimed.task.id)
+    if prompt_begun or claimed_route == "host":
+        assert _startup_outcomes(caplog) == [("failed", "launch_failed")]
+        # A one-shot timer is spent; a repeating one moves to its next slot on its route.
+        if not repeat:
+            assert saved is None
+            return
+        assert (saved.state, saved.host_id) == ("active", claimed.task.host_id)
+        assert saved.next_run_at == claimed.task.next_run_at + 30
+        return
+    if claimed_route == "handed_back":
+        assert _startup_outcomes(caplog) == [("skipped", "timer_route_bounced")]
+        if not repeat:
+            assert saved is None
+            return
+        assert (saved.state, saved.host_id) == ("active", None)
+        assert saved.next_run_at == claimed.task.next_run_at + 30
+        return
+    assert _startup_outcomes(caplog) == [("skipped", "timer_host_moved")]
+    assert (saved.state, saved.host_id) == ("active", _SANDBOX_HOST_ID)
+    assert saved.next_run_at == claimed.task.next_run_at + 1
+
+
+async def test_a_reuse_wake_refused_before_its_prompt_is_handed_back_by_the_real_dispatch(
+    store, monkeypatch, caplog
+) -> None:
+    """The real reuse dispatch refuses the wake before the prompt begins, so the firing goes back.
+
+    Patches only the policy check and the runner wake; the begin of the prompt send must
+    come after the wake, or the refusal would count as sent and fail the run instead.
+    """
+    import omnigent.server.routes._host_launch as host_launch
+    import omnigent.server.routes.sessions as sessions_routes
+
+    caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
+    monkeypatch.setattr(host_launch, "_host_sharded", True)
+    monkeypatch.setattr(sessions_routes, "_evaluate_input_policy", AsyncMock(return_value=None))
+    wake = AsyncMock(
+        side_effect=WrongReplicaError(
+            f"host {_SANDBOX_HOST_ID} is live on another replica", host_id=_SANDBOX_HOST_ID
+        )
+    )
+    monkeypatch.setattr(sessions_routes, "ensure_runner_connected", wake)
+    send = AsyncMock()
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
+    # The workspace route claims the firing; the session's host is a sandbox on another replica.
+    claimed = _claim_timer(store, repeat=False, host_id=None)
+    sessions = _ExistingConversationStore(_timer_session(host_id=_SANDBOX_HOST_ID))
+    hosts = FakeHostStore(
+        {_SANDBOX_HOST_ID: _FakeHost(_SANDBOX_HOST_ID, "local", sandbox_provider="agent_sandbox")}
+    )
+
+    await ClaimedRunExecutor(
+        _timer_deps(store, conversation_store=sessions, host_store=hosts)
+    ).fire(claimed.task, claimed.lease)
+
+    wake.assert_awaited_once()
+    send.assert_not_awaited()
+    assert _startup_outcomes(caplog) == [("skipped", "timer_host_moved")]
+    saved = store.get(claimed.task.id)
+    assert (saved.state, saved.host_id) == ("active", _SANDBOX_HOST_ID)
+    assert saved.next_run_at == claimed.task.next_run_at + 1
 
 
 @pytest.mark.parametrize("cancelled", ["before_the_hand_back", "after_it"])

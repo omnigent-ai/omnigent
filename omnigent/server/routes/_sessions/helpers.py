@@ -14339,6 +14339,12 @@ async def _load_model_options(
                 extra={"session_id": session_id},
             )
             break
+        _logger.debug(
+            "Runner model-options answer for %s: HTTP %d",
+            session_id,
+            resp.status_code,
+            extra={"session_id": session_id},
+        )
         if resp.status_code != 200:
             # An older runner has no unified route; drop to the harness-named
             # one without consuming a retry.

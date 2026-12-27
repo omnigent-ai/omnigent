@@ -11,24 +11,32 @@ from typing import Any, Literal, cast
 import pytest
 from fastapi import FastAPI, Request
 from pydantic import ValidationError
-from sqlalchemy import Engine, event
+from sqlalchemy import Engine, event, insert, select
 
+from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.envelope import (
     FACTORY_ENVELOPE_DOMAIN,
     get_envelope_cipher,
     set_envelope_cipher,
 )
+from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta.connection_rules import (
+    RULE_CAP,
     ConnectionAccountRef,
     ConnectionDestination,
     ConnectionRule,
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
 )
-from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.slack_link import unlink
+from omnigent.factory.beta.slack_manager import (
+    pending_manager_retirement,
+    stop_deleted_project_managers,
+)
 from omnigent.factory.beta.store import BetaRevisionConflictError, SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.workers import run_sweep
 from omnigent.factory.managed_tasks import (
     MAX_MANAGED_LOOKUPS,
     managed_task_message,
@@ -92,9 +100,10 @@ def _rule(project: str, task: Any, provider: str, watcher: str) -> ConnectionRul
         destination_project_id=project,
         desired_state="active",
         revision=1,
-        watcher_generation=1,
         manager_task_id=task.id if watcher == "current" else None,
-        retiring_manager_task_id=task.id if watcher == "retiring" else None,
+        extra={"manager_pending_retirement": pending_manager_retirement(task.id)}
+        if watcher == "retiring"
+        else {},
         created_by="owner@example.test",
         created_at=1,
         request_key=uuid.uuid4().hex,
@@ -121,7 +130,7 @@ def _owned(
         rule = _rule(project, task, provider, watcher)
         assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
         connection_id = rule.id
-        target = {"projectId": project, "ruleId": rule.id, "generation": 1}
+        target = {"projectId": project, "ruleId": rule.id}
     config = {"source": provider, "factoryTarget": target}
     task = tasks.update(
         task.id, prompt=f"<!-- omnigent-trigger v1 {json.dumps(config)} -->\nWatch"
@@ -144,10 +153,10 @@ def _owned(
     }
 
 
-def test_rule_revisions_do_not_change_watcher_generation(
+def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     connections: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Rule saves must reject stale revisions, preserve newer fields and retain generations."""
+    """Rule saves must reject stale revisions and preserve newer fields."""
     _, project, beta, tasks, _ = connections
     task = _task(tasks)
     store = ConnectionRuleStore(beta)
@@ -476,7 +485,6 @@ def test_managed_list_batches_distinct_documents(
             "factoryTarget": {
                 "projectId": uuid.uuid4().hex,
                 "ruleId": uuid.uuid4().hex,
-                "generation": 1,
             },
         }
         capped.append(
@@ -684,3 +692,53 @@ def test_managed_watcher_lock_with_hidden_connections(
         request.app.state.factory = original
         if disabled is not None:
             disabled.close()
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_deleting_a_project_stops_its_rule_watchers(
+    connections: Any, db_uri: str, overflow: bool
+) -> None:
+    """Deletion stops a rule's watcher as its account's user, not as the rule's creator."""
+    request, project, beta, tasks, permissions = connections
+    factory = request.app.state.factory
+    factory.slack_manager_tasks, factory.slack_manager_permissions = lambda: tasks, permissions
+    task, expected = _owned(connections, "jira", "current", owner="owner@example.test")
+    rule = beta.get_doc_after_gate(project, "connection_rule", expected["connection_id"])
+    created = {**rule.payload, "created_by": "creator@example.test"}
+    assert beta.put_doc(project, "connection_rule", rule.key, created)
+    if overflow:
+        # Writes cap a project's rules, so only a direct insert can store one more page.
+        docs = SqlBetaFactoryDoc
+        kind = DOC_KINDS["connection_rule"].code
+        with get_or_create_engine(db_uri).begin() as connection:
+            stored = (
+                connection.execute(
+                    select(*docs.__table__.columns).where(
+                        docs.project_id == project, docs.kind == kind
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            row = cast(dict[str, Any], stored)
+            copies = [{**row, "doc_key": uuid.uuid4().hex.encode()} for _ in range(RULE_CAP)]
+            connection.execute(insert(docs), copies)
+    assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=None)
+    passes: dict[str, list[str]] = {}
+
+    def stop(deleted: str) -> None:
+        with recorded_statements(engines=[Engine]) as statements:
+            stop_deleted_project_managers(factory, deleted)
+        passes[deleted] = statements
+
+    run_sweep(beta, holder="rule-cleanup", before_delete=stop, sleep=lambda _seconds: None)
+    if overflow:
+        # The pass stops no watcher and isn't marked complete, so the next one refuses too.
+        assert tasks.get(task.id) is not None
+        with pytest.raises(OmnigentError, match="more connection rules than its cap"):
+            stop_deleted_project_managers(factory, project)
+        return
+    assert tasks.get(task.id) is None
+    documents = [sql for sql in passes[project] if "beta_factory_docs" in sql]
+    # One read beside the Slack page finds the rules, and stopping their watchers writes none.
+    assert len(documents) == 2 and not any(is_write_statement(sql) for sql in documents)

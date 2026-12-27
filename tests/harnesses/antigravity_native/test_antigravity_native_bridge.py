@@ -3528,6 +3528,7 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
     (fake_home / ".gemini" / "oauth_creds.json").write_text(
         '{"access_token":"mac-token"}', encoding="utf-8"
     )
+    (fake_home / ".gemini" / "antigravity-unified-session").touch()
     (fake_home / ".gemini" / "installation_id").write_text("root-install-id", encoding="utf-8")
     (fake_home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token").write_text(
         "linux-token", encoding="utf-8"
@@ -3554,6 +3555,7 @@ def test_seed_isolated_agy_home_seeds_platform_credentials_and_state(
         '{"token":{"access_token":"unified-token"},"unified":true}'
     )
     assert (iso_gemini / unified_session).is_file()
+    assert (iso_gemini / "antigravity-unified-session").read_bytes() == b""
     # OAuth credentials are COPIED (never moved) into the isolated tree.
     macos_token = iso_gemini / "oauth_creds.json"
     linux_token = iso_gemini / "antigravity-cli" / "antigravity-oauth-token"

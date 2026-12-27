@@ -58,6 +58,7 @@ from omnigent.factory.notifications import (
     TurnActor,
     delivery_id,
     mention_delivery_id,
+    notice_delivery_id,
     turn_level,
 )
 from omnigent.factory.responder import (
@@ -2783,10 +2784,15 @@ async def test_review_relays_ask_for_action_only_when_there_is_some(
 
 
 @pytest.mark.usefixtures("enable_agent_mentions")
+@pytest.mark.parametrize("running_lead", [False, True], ids=["no-router", "lead-router"])
 @pytest.mark.asyncio
-async def test_reviewer_mention_does_no_optional_work_while_worker_refuses(board: _Board) -> None:
-    """A held Reviewer comment retries only its worker route until a replacement accepts."""
+async def test_reviewer_mention_does_no_optional_work_while_worker_refuses(
+    board: _Board, running_lead: bool
+) -> None:
+    """A held Reviewer comment retries only its worker route until a replacement accepts.
+    A running router hears once that no linked session took it."""
     project, ticket, worker, reviewer = _legacy_review(board)
+    lead = [board.lead(project)] if running_lead else []
     board.role(project, "QA")
     board.comment(project, ticket, "The log is attached.", by=worker)
     await board.worker.run_pass()
@@ -2794,22 +2800,33 @@ async def test_reviewer_mention_does_no_optional_work_while_worker_refuses(board
     board.sent.turns.clear()
     board.sent.refused.add(worker)
     [change] = _written(lambda: board.comment(project, ticket, "@QA check the logs.", by=reviewer))
+    # Routing reads a running router either way; its notice adds no statements.
+    router_reads = 3 if lead else 0
     for reads, writes in [(26, 2), (24, 0)]:
         with recorded_statements(board.db_uri, own_work_only=True) as statements:
             await board.worker.run_pass()
-        _assert_mention_budget(board, statements, reads, writes)
+        _assert_mention_budget(board, statements, reads + router_reads, writes)
         saved = board.factory.tickets.notification_event(change.events[0])
         assert saved and saved.notification_state == NOTIFICATION_PENDING
         metadata = saved.payload[ticket_store.BATCH_PAYLOAD_KEY]
         assert ticket_store.AGENT_MENTIONS_KEY not in metadata
         assert metadata["immediate_route"] == {"current": None, "done": {worker: False}}
-    assert board.sent.attempts == [worker]
+    assert board.sent.attempts == [worker, *lead]
+    if lead:
+        [notice] = board.sent.turns
+        event = change.events[0]
+        ticket_row = board.factory.tickets.get_ticket(project.id, ticket)
+        assert ticket_row and ticket_row.number is not None
+        assert notice.stable_id == notice_delivery_id(event, lead[0])
+        assert f"commented on T-{ticket_row.number} `{ticket}`" in notice.text
+        assert f"position {event.position}." in notice.text
+        assert "Ticket title: Fix the login\n\n@QA check the logs." in notice.text
     replacement = board.session(project)
     tickets.link_session(board.factory, board.person(project), ticket, replacement)
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
         await board.worker.run_pass()
-    _assert_mention_budget(board, statements, 30, 3)
-    assert board.sent.to() == [replacement]
+    _assert_mention_budget(board, statements, 30 + router_reads, 3)
+    assert board.sent.to() == [*lead, replacement]
     saved = board.factory.tickets.notification_event(change.events[0])
     assert saved and saved.notification_state == NOTIFICATION_QUEUED
 
