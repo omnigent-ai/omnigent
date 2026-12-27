@@ -650,6 +650,7 @@ export interface ProjectConnections {
 
 const WATCHER_STATE_LABELS: ReadonlyMap<string, string> = new Map([
   ["active", "Active"],
+  ["completed", "Completed"],
   ["healthy", "Healthy"],
   ["paused", "Paused"],
   ["starting", "Starting"],

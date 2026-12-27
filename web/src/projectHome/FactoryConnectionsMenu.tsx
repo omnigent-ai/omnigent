@@ -263,22 +263,24 @@ function ConnectionsList({
   pageAvailable: (page: ConnectionPage) => boolean | undefined;
   onOpenPage: (page: ConnectionPage) => void;
 }) {
-  if (pending || error || connections === undefined)
-    return <ConnectionListState pending={pending} error={error} retry={retry} />;
   if (connections === null) return <p role="status">{CONNECTIONS_UNAVAILABLE}</p>;
   return (
     <div className="space-y-1 pt-2 text-sm">
+      <ConnectionListState pending={pending} error={error} retry={retry} />
       {CONNECTION_PAGES.filter(pageAvailable).map((provider) => {
-        const configured = connections.sources.find((source) => source.provider === provider);
+        const configured = connections?.sources.find((source) => source.provider === provider);
         const states = configured?.states.map(connectionStateLabel).join(", ");
-        const count = provider === "slack" ? connections.slack_count : configured?.automation_count;
+        const count =
+          provider === "slack" ? connections?.slack_count : configured?.automation_count;
         const more =
-          provider === "slack" ? connections.slack_count_more : !connections.source_scan_complete;
-        const summary = count
-          ? `${connectionCount(count, more).summary}${states ? ` · ${states}` : ""}`
-          : more
-            ? "Unknown"
-            : "Not configured";
+          provider === "slack" ? connections?.slack_count_more : !connections?.source_scan_complete;
+        const summary = !connections
+          ? undefined
+          : count
+            ? `${connectionCount(count, more).summary}${states ? ` · ${states}` : ""}`
+            : more
+              ? "Unknown"
+              : "Not configured";
         return (
           <ConnectionMenuRow
             key={provider}
@@ -288,7 +290,7 @@ function ConnectionsList({
           />
         );
       })}
-      {!connections.source_scan_complete && (
+      {connections && !connections.source_scan_complete && (
         <p className="text-xs text-muted-foreground">More source connections may exist.</p>
       )}
       {!owner && (
@@ -304,13 +306,13 @@ function ConnectionMenuRow({
   onOpen,
 }: {
   provider: ConnectionPage;
-  summary: string;
+  summary?: string;
   onOpen: () => void;
 }) {
   return (
     <section aria-label={triggerServiceName(provider)} className="space-y-2 border-t py-2">
       <p className="font-medium">{triggerServiceName(provider)}</p>
-      <p className="text-muted-foreground">{summary}</p>
+      {summary && <p className="text-muted-foreground">{summary}</p>}
       <Button size="sm" variant="outline" onClick={onOpen}>
         Open
       </Button>

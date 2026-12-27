@@ -1191,7 +1191,7 @@ it.each([
     configured_count: 2,
     configured_count_more: false,
     source_scan_complete: true,
-    sources: [{ provider: "jira", automation_count: 1, states: ["active"] }],
+    sources: [{ provider: "jira", automation_count: 1, states: ["active", "completed"] }],
     slack_count: 1,
     slack_count_more: false,
   };
@@ -1201,7 +1201,8 @@ it.each([
   if (["shared-resource-missing", "unavailable"].includes(mode))
     server.connectionsError = "resource";
   const slackAvailable =
-    (mode.endsWith("off") || !owner) && mode !== "shared-capabilities-off-no-slack";
+    (mode.endsWith("off") || !owner || mode === "unavailable") &&
+    mode !== "shared-capabilities-off-no-slack";
   const view = mount(
     <FactoryConnectionsMenu
       projectId={PROJECT_ID}
@@ -1236,12 +1237,31 @@ it.each([
     expect(
       await screen.findByText(/Connection details aren’t available from this server yet/),
     ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Open" })).toBeNull();
     return;
   }
   if (["shared-resource-missing", "unavailable"].includes(mode)) {
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Couldn't load connection details. Please retry.",
     );
+    if (mode === "unavailable") {
+      for (const provider of ["GitHub", "Jira", "Linear", "PagerDuty", "Slack"]) {
+        const row = screen.getByRole("region", { name: provider });
+        expect(row).toBeVisible();
+        expect(within(row).getByRole("button", { name: "Open" })).toBeVisible();
+      }
+      server.connectionsError = null;
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(await screen.findByText("1 configured · Active, Completed")).toBeVisible();
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(reads()).toHaveLength(2);
+      fireEvent.click(
+        within(screen.getByRole("region", { name: "Slack" })).getByRole("button", {
+          name: "Open",
+        }),
+      );
+      expect(await screen.findByRole("dialog", { name: "Connections · Slack" })).toBeVisible();
+    }
     return;
   }
   const visibleProviders = ["GitHub", "Jira", "Linear", "PagerDuty", "Slack"].filter((provider) =>
@@ -1263,7 +1283,14 @@ it.each([
     ),
   ).toBeNull();
   expect(!!screen.queryByText(/read-only for your project role/)).toBe(!owner);
-  expect(trigger).toHaveTextContent("2");
+  await waitFor(() => expect(trigger).toHaveTextContent("2"));
+  if (mode === "owner") {
+    expect(
+      within(screen.getByRole("region", { name: "Jira" })).getByText(
+        "1 configured · Active, Completed",
+      ),
+    ).toBeVisible();
+  }
   fireEvent.click(trigger);
   fireEvent.click(trigger);
   await screen.findByRole("region", { name: visibleProviders[0] });
@@ -1274,7 +1301,7 @@ it.each([
     await act(() =>
       view.client.invalidateQueries({ queryKey: factoryKeys.connections(PROJECT_ID) }),
     );
-    expect(await screen.findByText("1+ configured · Active")).toBeVisible();
+    expect(await screen.findByText("1+ configured · Active, Completed")).toBeVisible();
     expect(screen.getAllByText("Unknown")).toHaveLength(3);
     expect(screen.getByText("More source connections may exist.")).toBeVisible();
   }
