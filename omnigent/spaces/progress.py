@@ -364,8 +364,8 @@ class SessionStateReader:
         """
         :param can_take_actions: Whether a readable session may also do the caller's space
             actions: its agent's space calls must be allowed, so on a server with sharing
-            it is one the caller owns and hasn't shared with edit access. ``None`` allows any
-            readable session.
+            it is one the caller owns and hasn't shared with edit or comment access. ``None``
+            allows any readable session.
         :param can_take_home: The same test for a conversation already loaded with the labels
             :meth:`home_eligible` needs, on a bounded read. ``None`` falls back to
             ``can_take_actions``.

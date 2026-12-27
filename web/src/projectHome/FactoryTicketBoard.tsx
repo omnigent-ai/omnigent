@@ -80,6 +80,7 @@ import {
   writeErrorMessage,
   type TicketActions,
   type FactoryStage,
+  type FactoryWorkRules,
   type StageCount,
   type Ticket,
   type TicketGroup,
@@ -155,12 +156,7 @@ import {
   useProjectComposerStore,
 } from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
-import {
-  BOARD_PADDING_PX,
-  collapsedLanes,
-  useLanePreferences,
-  usePhoneLane,
-} from "./factoryBoardLanes";
+import { collapsedLanes, useLanePreferences, usePhoneLane } from "./factoryBoardLanes";
 import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
 import {
   FACTORY_NEW_TICKET,
@@ -1106,6 +1102,7 @@ function FactoryProjectHome({
             <FactoryTicketBoard
               projectId={projectId}
               projectName={projectName}
+              kinds={settings.data.work_rules?.kinds}
               // With the Lead's chat open, the prompt moves into it, so one shows at a time.
               setupPrompt={
                 mandateNotice ? (
@@ -1451,6 +1448,7 @@ export function FactoryTicketBoard({
   rulesView,
   projectId,
   projectName,
+  kinds,
   stages,
   initialStageId,
   canEdit,
@@ -1474,6 +1472,8 @@ export function FactoryTicketBoard({
   initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
+  /** Names each kind label by its id in the work rules. */
+  kinds?: FactoryWorkRules["kinds"];
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -1844,22 +1844,17 @@ export function FactoryTicketBoard({
   const dragHeld = move.isPending;
   const [preferences, setCollapsed] = useLanePreferences(projectId);
   const laneRow = useRef<HTMLDivElement>(null);
-  // The lanes' row, inside its padding.
-  const boardWidth = useElementWidth(laneRow) - 2 * BOARD_PADDING_PX;
-  const fitted =
+  const collapsed =
     searchTerm === "" && !phone
       ? collapsedLanes(
           shown.map((stage) => stage.id),
           preferences,
-          boardWidth > 0 ? boardWidth : null,
-          folded ? 1 : 0,
-          // End lanes someone opened stay open, so active lanes make room.
-          new Set(fold.expanded && ends.length > 1 ? ends.map((stage) => stage.id) : []),
         )
       : new Set<string>();
-  // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
-  // as strips, which take drops, so no open lane collapses mid-drag.
-  const [dragLayout, setDragLayout] = useState<ReadonlySet<string> | null>(null);
+  // A drag reveals folded end lanes as strips that take drops; open lanes stay open.
+  if (dragged !== null && !fold.expanded && ends.length > 1) {
+    for (const stage of ends) collapsed.add(stage.id);
+  }
   const dragScope = useRef(viewId);
   useLayoutEffect(() => {
     if (searchTerm === "" && dragScope.current === viewId) return;
@@ -1871,9 +1866,7 @@ export function FactoryTicketBoard({
     pendingDrag.current = false;
     activeTicket.current = null;
     setDragged(null);
-    setDragLayout(null);
   }, [searchTerm, viewId]);
-  const collapsed = dragLayout ?? fitted;
   // Collapsing or opening a lane swaps its control, so focus follows to the new one.
   const refocusLane = useRef<string | null>(null);
   useEffect(() => {
@@ -1992,6 +1985,7 @@ export function FactoryTicketBoard({
                 // Read markers page by stage only, so filtered cells show none, as search does.
                 unread={[]}
                 cancelled={stageOutcome(stages, stage) === "cancelled"}
+                kinds={kinds}
                 selectedTicketId={selectedTicketId}
                 emptyLabel={emptyLabel}
               />
@@ -2035,23 +2029,19 @@ export function FactoryTicketBoard({
           onDragStart={({ active }) => {
             pendingDrag.current = false;
             move.reset();
-            const unfolding = folded ? ends.map((stage) => stage.id) : [];
             activeTicket.current = (active.data.current?.ticket as Ticket | undefined) ?? null;
-            setDragLayout(new Set([...fitted, ...unfolding]));
             setDragged(activeTicket.current);
           }}
           onDragCancel={() => {
             pendingDrag.current = false;
             activeTicket.current = null;
             setDragged(null);
-            setDragLayout(null);
           }}
           onDragEnd={({ over }) => {
             pendingDrag.current = false;
             const ticket = activeTicket.current;
             activeTicket.current = null;
             setDragged(null);
-            setDragLayout(null);
             dragEndedAt.current = Date.now();
             const stageId = over?.data.current?.stageId as string | undefined;
             if (ticket && stageId && stageId !== ticket.stage_id) move.mutate({ ticket, stageId });
@@ -2099,6 +2089,7 @@ export function FactoryTicketBoard({
                       stage={stage}
                       countLabel={undefined}
                       cancelled={stageOutcome(stages, stage) === "cancelled"}
+                      kinds={kinds}
                       emptyLabel={emptyLaneLabel(stage, initialStageId)}
                       emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
                       selectedTicketId={selectedTicketId}
@@ -2121,6 +2112,7 @@ export function FactoryTicketBoard({
                     stage={stage}
                     countLabel={count && formatTicketCount(count)}
                     cancelled={cancelled}
+                    kinds={kinds}
                     emptyLabel={emptyLaneLabel(stage, initialStageId)}
                     emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
                     onFold={fold.foldControlFor(stage)}
@@ -2147,7 +2139,9 @@ export function FactoryTicketBoard({
                   unread={false}
                   cancelled={false}
                   selected={false}
+                  kinds={kinds}
                   desktopPresentation
+                  dragPreview
                 />
               </div>
             )}
@@ -2206,6 +2200,7 @@ function TicketLane({
   draggable = false,
   dragHeld = false,
   suppressClick,
+  kinds,
   inTab = false,
   scrollPaused = false,
   selectedTicketId,
@@ -2229,6 +2224,7 @@ function TicketLane({
   /** Dragging waits, as for a move still in flight. */
   dragHeld?: boolean;
   suppressClick?: () => boolean;
+  kinds?: FactoryWorkRules["kinds"];
   /** Fills a phone's lane tab, whose trigger already names it. */
   inTab?: boolean;
   scrollPaused?: boolean;
@@ -2284,6 +2280,7 @@ function TicketLane({
       draggable={draggable}
       dragHeld={dragHeld}
       suppressClick={suppressClick}
+      kinds={kinds}
       selectedTicketId={selectedTicketId}
       emptyLabel={emptyLabel}
       emptyAction={emptyAction}
