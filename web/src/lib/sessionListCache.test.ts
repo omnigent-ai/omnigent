@@ -955,12 +955,18 @@ describe("markRecentlyCreated keep-alive window", () => {
 
   const SECOND = 1_000;
 
+  /** Whether a row is kept. Above a window of 0, the tab counts exactly the kept rows as new. */
+  function kept(id: string): boolean {
+    expect(isMarkedNew(id)).toBe(recentlyCreatedSessions.has(id));
+    return recentlyCreatedSessions.has(id);
+  }
+
   /** Mark a row, then report whether it is still kept after `ms`. */
   function keptAfter(ms: number): boolean {
     vi.useFakeTimers();
     markRecentlyCreated(conv("new"));
     vi.advanceTimersByTime(ms);
-    return recentlyCreatedSessions.has("new");
+    return kept("new");
   }
 
   it.each<[number | undefined, number]>([
@@ -974,7 +980,7 @@ describe("markRecentlyCreated keep-alive window", () => {
     setOmnigentHostConfig({ sidebarCacheTtlSeconds: secs });
     expect(keptAfter(windowSecs * SECOND - 1)).toBe(true);
     vi.advanceTimersByTime(1);
-    expect(recentlyCreatedSessions.has("new")).toBe(false);
+    expect(kept("new")).toBe(false);
   });
 
   it("keeps no new row at a window of 0; rows already kept keep their expiry", () => {
@@ -990,7 +996,7 @@ describe("markRecentlyCreated keep-alive window", () => {
     expect(recentlyCreatedSessions.has("before")).toBe(false);
   });
 
-  it("still counts a row marked at a window of 0 as new, until unmarked or 60 seconds pass", () => {
+  it("still counts a row marked at a window of 0 as new, until unmarked, cleared or 60 seconds pass", () => {
     vi.useFakeTimers();
     setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
     markRecentlyCreated(conv("new"));
@@ -1003,6 +1009,9 @@ describe("markRecentlyCreated keep-alive window", () => {
     expect(isMarkedNew("new")).toBe(true);
     vi.advanceTimersByTime(1);
     expect(isMarkedNew("new")).toBe(false);
+    markRecentlyCreated(conv("cleared"));
+    clearRecentlyCreated();
+    expect(isMarkedNew("cleared")).toBe(false);
   });
 
   it("reads the window on each create, so a new host value applies without a reload", () => {
@@ -1011,7 +1020,7 @@ describe("markRecentlyCreated keep-alive window", () => {
     setOmnigentHostConfig({ sidebarCacheTtlSeconds: 120 });
     markRecentlyCreated(conv("after"));
     vi.advanceTimersByTime(60 * SECOND);
-    expect(recentlyCreatedSessions.has("before")).toBe(false);
-    expect(recentlyCreatedSessions.has("after")).toBe(true);
+    expect(kept("before")).toBe(false);
+    expect(kept("after")).toBe(true);
   });
 });
