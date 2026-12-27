@@ -553,12 +553,6 @@ function RuleDetails({ rule }: { rule: ConnectionRule }) {
   // Source rules have no repair route yet; the server’s other actions apply as sent.
   const action =
     rule.health.action === "repair_watcher" ? undefined : watcherActionLabel(rule.health.action);
-  const destination =
-    rule.destination.kind === "lead"
-      ? "Project Lead"
-      : rule.destination.kind === "factory_ticket"
-        ? "Factory ticket"
-        : "Unavailable";
   return (
     <div className="space-y-1 text-sm">
       <p className="font-medium">{rule.source_label}</p>
@@ -570,7 +564,6 @@ function RuleDetails({ rule }: { rule: ConnectionRule }) {
         <summary className="cursor-pointer text-muted-foreground">Connection details</summary>
         <div className="space-y-1 pt-1">
           <p>Events: {rule.events.map(humanizeKey).join(", ") || "Unavailable"}</p>
-          <p>Destination: {destination}</p>
         </div>
       </details>
     </div>

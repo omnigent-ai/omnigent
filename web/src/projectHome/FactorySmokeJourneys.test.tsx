@@ -4200,7 +4200,6 @@ function connectionRule(
     desired_state: "paused",
     health: { state: action === "delivery_recovery" ? "lead_not_started" : "needs_repair" },
     events: ["pr_opened", "updated"],
-    destination: { kind: "lead" },
     can_manage: false as const,
   };
   return owner
@@ -4262,7 +4261,7 @@ it.each(
   expect(row.getByText("Events: PR opened, Updated")).not.toBeVisible();
   fireEvent.click(row.getByText("Connection details", { exact: true }));
   expect(row.getByText("Events: PR opened, Updated")).toBeVisible();
-  expect(row.getByText("Destination: Project Lead")).toBeVisible();
+  expect(row.queryByText(/Destination/)).toBeNull();
   if (owner) {
     expect(
       within(region).getByText("Reconnect the account that set up this connection."),
@@ -4271,7 +4270,7 @@ it.each(
       within(region).getByText("Start the project's Lead so events can be delivered."),
     ).toBeVisible();
   }
-  expect(within(region).queryByText(/needs_repair|repair_watcher|Destination: lead/)).toBeNull();
+  expect(within(region).queryByText(/needs_repair|repair_watcher/)).toBeNull();
   expect(server.ruleQueries).toHaveLength(1);
   expect(server.ruleQueries[0].get("provider")).toBe(provider);
   expect(server.ruleQueries[0].get("limit")).toBe("50");

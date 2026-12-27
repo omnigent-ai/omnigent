@@ -688,7 +688,6 @@ interface ConnectionRuleRead {
   desired_state: string;
   health: { state: string; action?: WatcherAction | null };
   events: string[];
-  destination: { kind: string };
   can_manage: false;
 }
 
@@ -1033,7 +1032,6 @@ function validateConnectionRule(rule: ConnectionRule): ConnectionRule {
     (rule.can_manage && rule.health.action === undefined) ||
     !Array.isArray(rule.events) ||
     !rule.events.every((event) => typeof event === "string") ||
-    typeof rule.destination?.kind !== "string" ||
     typeof rule.can_manage !== "boolean"
   )
     throw new Error("Invalid connection rule response");
