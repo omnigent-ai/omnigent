@@ -67,6 +67,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from tests._helpers.conversation_store import record_background_tasks
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
@@ -4423,6 +4424,7 @@ async def test_message_relaunches_dead_managed_sandbox(
     assert host_registry.get(conv.host_id) is None
     assert env.host_store.is_online(conv.host_id) is False
 
+    started = record_background_tasks(env.conv_store, monkeypatch)
     message_resp = await env.client.post(
         f"/v1/sessions/{session_id}/events",
         json={
@@ -4458,6 +4460,8 @@ async def test_message_relaunches_dead_managed_sandbox(
         f"{fake.provisioned_names} — the dead managed sandbox was not relaunched"
     )
     assert fake.terminated == ["sb-fake-1"]
+    # The relaunch ran in a task the conversation store started.
+    assert "_run_managed_launch" in [task.get_coro().__name__ for task in started]
     # The SAME host row carries the new generation: identity stable,
     # sandbox id rolled. A new host_id here means the relaunch minted a
     # fresh host instead of preserving the session's binding.

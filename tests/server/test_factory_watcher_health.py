@@ -20,7 +20,7 @@ REPAIR = WatcherHealth("needs_repair", "repair_watcher")
 
 def watcher_prompt(rule: ConnectionRule) -> str:
     """A prompt whose trigger header names *rule*, as a Connections watcher's does."""
-    target = {"projectId": rule.project_id, "ruleId": rule.id, "generation": 1}
+    target = {"projectId": rule.project_id, "ruleId": rule.id}
     config = {"source": rule.provider, "factoryTarget": target}
     return f"<!-- omnigent-trigger v1 {json.dumps(config)} -->\nWatch"
 

@@ -2,15 +2,17 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
 from omnigent.factory.connectors import github, jira, linear, pagerduty
 from omnigent.factory.connectors.types import (
+    CAPABILITIES,
     CheckpointState,
     PageResult,
     ProviderResponseError,
+    RuleProvider,
     ScopeDeniedError,
     WatchSpec,
     interrupted_page,
@@ -18,6 +20,7 @@ from omnigent.factory.connectors.types import (
     timestamp,
     unseen_occurrences,
 )
+from omnigent.factory.managed_tasks import RULE_PROVIDERS
 
 TIME = "2026-01-01T00:00:00Z"
 URL = "https://example.com/items/1"
@@ -345,12 +348,11 @@ def test_github_pull_overlap_rerequest_and_snapshot() -> None:
         )
         == ()
     )
-    assert (
-        github.parse_page(
-            provider_instance="tenant-1", repository_id=1, issues=[issue]
-        ).coverage_gap
-        == "missing_pull_representation"
+    # A pull in the issues feed is skipped; the pulls feed carries its occurrences.
+    issue_feed_only = github.parse_page(
+        provider_instance="tenant-1", repository_id=1, issues=[issue]
     )
+    assert (issue_feed_only.occurrences, issue_feed_only.coverage_gap) == ((), None)
     invalid_repository_id: Any = "example/repository"
     with pytest.raises(ValueError, match="numeric repository"):
         github.parse_page(provider_instance="tenant-1", repository_id=invalid_repository_id)
@@ -488,3 +490,8 @@ def test_throttling_preserves_scope_and_checkpoint(
     else:
         with pytest.raises(ScopeDeniedError):
             parse_response()
+
+
+def test_rule_providers_match_the_provider_table() -> None:
+    # The static Literal and the capability map must stay in step with the provider table.
+    assert get_args(RuleProvider) == RULE_PROVIDERS == tuple(CAPABILITIES)
