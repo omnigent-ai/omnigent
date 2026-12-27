@@ -3,7 +3,15 @@
 from collections.abc import Mapping
 from typing import Any
 
-from .types import PageResult, SourceOccurrence, check_response, timestamp
+from .types import Item, PageResult, SourceOccurrence, check_response, timestamp
+
+
+def incident_item(incident: dict[str, Any]) -> Item:
+    return Item(
+        title=incident["title"],
+        url=incident["html_url"],
+        attributes={"status": (incident["status"],)},
+    )
 
 
 def parse_page(
@@ -25,11 +33,12 @@ def parse_page(
             occurrence_id="created",
             event="incident_created",
             occurred_at=timestamp(incident["created_at"]),
-            title=incident["title"],
-            url=incident["html_url"],
-            attributes={"status": (incident["status"],)},
+            title=item.title,
+            url=item.url,
+            attributes=item.attributes,
         )
         for incident in payload["incidents"]
+        for item in (incident_item(incident),)
     )
     more = payload.get("more", False)
     return PageResult(

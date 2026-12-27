@@ -3,7 +3,12 @@
 Factory projects with explicit beta availability show Config beside Board.
 Board stays the default. Config reads existing settings and bounded
 identity/share pages. Owners and Managers can edit **Ticket kinds**.
-Only project owners can edit **Approvals**.
+The project owner edits **Approvals** in Config. The Lead can change kinds and
+approvals with `work_rules_set`. Adding kinds, custom approvals without chosen
+approvers, and approval conditions applies directly, as does editing kind start
+instructions or ungated kind names. Other approval changes, new built-in approvals
+or approvals with chosen approvers, and renaming, removing or reusing the name of a
+kind an approval references become proposal cards only the owner can accept.
 
 ## Sub-features
 
@@ -136,6 +141,8 @@ with **Back** above the content returning to that chat (its tooltip names it), i
 Under **Ticket kinds**, owners and Managers can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
+In the Lead's chat, ask the Lead to change kinds or approvals. A change that needs the
+owner shows its proposal card there, with **Accept** for the owner and **Dismiss** for Managers.
 
 When both `factory` and `spaces` are enabled and the server reports `home_space_id`,
 the project owner can open **⋯ → Home space** to link or remove one of their non-template
@@ -146,7 +153,7 @@ Home shows a recovery notice with **Choose another space** and **Remove Home spa
 Removal asks for confirmation first and doesn’t delete the Space. Cancel leaves Home as is;
 the prompt closes if the Home space changes meanwhile. Removal checks that Home is
 still the one shown; if it changed, it stays linked and the current Home appears instead.
-Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role), including when the project has Editor or Manager shares, when that session is the viewer's own and has no direct editor grants. Delivery registers that session as the viewer's space session, replacing its earlier registration. Later actions from the Space's other surfaces use that registration while the session remains eligible; removing the Home link or turning Factory off does not itself remove the registration.
+Actions the linked Space requests from Home go to the project's router session (the Lead unless the owner chose another role), including when the project has Editor or Manager shares, when that session is the viewer's own and has no direct editor or commenter grants. Delivery registers that session as the viewer's space session, replacing its earlier registration. Later actions from the Space's other surfaces use that registration while the session remains eligible; removing the Home link or turning Factory off does not itself remove the registration.
 **Reply** on a selection in the Home Space stays on Home: the Space's session composer opens by the
 selection with the quote in its draft, and sending, Escape, a click elsewhere or its close button
 closes it. That draft is the one the session's chat panel on the board keeps, not the session
@@ -203,6 +210,9 @@ The Lead builds a Home page unique to the project's mandate, not another Board v
 
 Preconditions: A Factory-enabled server, beta availability and a project shared
 with a Viewer and Manager.
+
+Ask the Lead to change kinds or approvals; a change that needs the owner shows its
+proposal card in the Lead's chat for the owner to accept.
 
 Open `?tab=rules` as each caller. Check their readable sections and permitted Edit
 links. Load another roles page, open Edit mandate as Manager, save in its dedicated
