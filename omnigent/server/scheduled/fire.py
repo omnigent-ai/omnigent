@@ -66,6 +66,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -86,7 +87,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
     START_RETRY_ADVICE,
@@ -103,6 +104,7 @@ from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
+    genie_session_permission_mode,
 )
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
@@ -116,20 +118,27 @@ from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
+    MANAGED_REPO_LABEL_KEYS,
     is_repo_workspace,
     managed_repo_labels,
     parse_repo_workspace,
     read_managed_repo_workspaces,
     read_provider_recovery_hint,
+    sandbox_route_host_id,
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
+from omnigent.server.project_session_cleanup import project_fence_options
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
     validate_session_model_metadata,
 )
-from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+    _CLAUDE_NATIVE_OWNER_PERMISSION_MODES,
+    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+)
 from omnigent.server.routes._sessions.helpers import (
     _announce_session_added,
     _session_status_from_cache,
@@ -162,10 +171,13 @@ from omnigent.server.scheduled.run_sharing import (
     sync_continued_session,
 )
 from omnigent.server.scheduled.schedule import (
+    DEFERRED_START_DEADLINE_S,
+    DEFERRED_START_STEPS_S,
     RATE_LIMITED_STARTUP_ERROR_CODE,
     RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
     continued_task_sandbox_host_id,
+    deferred_start_delay_s,
     is_event_trigger_key,
     is_trigger_automation,
     joins_session_sandbox,
@@ -173,6 +185,7 @@ from omnigent.server.scheduled.schedule import (
     original_trigger_key,
     strip_trigger_header,
     task_timezone,
+    timer_interval,
     timer_origin,
 )
 from omnigent.server.scheduled.source_session import (
@@ -229,6 +242,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     STARTUP_SETTLED_BY_LABEL,
     ConversationNotFoundError,
+    failed_unbound_startup,
     muted_labels,
     runner_seen_is_fresh,
 )
@@ -361,6 +375,9 @@ class FireDeps:
     agent_cache: Any | None = None
     runner_router: Any | None = None
     tunnel_registry: Any | None = None
+    # The server's bulk runner liveness (what ``/health`` reports), keyed by session id.
+    # ``None`` treats every runner-bound session as live.
+    liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None
     file_store: Any | None = None
     artifact_store: Any | None = None
     # Managed-sandbox execution target. Both are needed to provision a fresh
@@ -1593,12 +1610,7 @@ def _active_attach_run(deps: FireDeps, conversation_id: str) -> Any | None:
 
 async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conversation) -> bool:
     """Whether *conv* is the task's sandbox session left hostless by a failed first launch."""
-    from omnigent.server.startup_inputs import STARTUP_LABEL
-
-    if task.execution_target != "managed_sandbox" or conv.host_id is not None:
-        return False
-    # Only a create's launch fails without a move claim; a failed move ran elsewhere first.
-    if conv.labels.get(STARTUP_LABEL) != "failed" or STARTUP_SETTLED_BY_LABEL in conv.labels:
+    if task.execution_target != "managed_sandbox" or not failed_unbound_startup(conv):
         return False
     # A run abandoning its unregistered sandbox fails the prompt before tearing the
     # sandbox down; until that run finishes, no replica may start a replacement.
@@ -1607,7 +1619,11 @@ async def _sandbox_never_started(deps: FireDeps, task: ScheduledTask, conv: Conv
     ):
         return False
     problem = await continued_session_problem(
-        task, conv, host_store=deps.host_store, permission_store=deps.permission_store
+        task,
+        conv,
+        host_store=deps.host_store,
+        permission_store=deps.permission_store,
+        liveness_lookup=deps.liveness_lookup,
     )
     return problem is None
 
@@ -1645,6 +1661,7 @@ async def _continue_session(
         host_store=deps.host_store,
         permission_store=deps.permission_store,
         agents_by_id=agents_by_id,
+        liveness_lookup=deps.liveness_lookup,
     )
     if problem is not None:
         reason, error_code = problem
@@ -1916,6 +1933,12 @@ def _launch_args_approval_skipping_mode(
     launch_args: Sequence[str], *, harness: str | None = None
 ) -> str | None:
     """Check original arguments first, then permission options using equals spellings."""
+    from omnigent.harness_aliases import canonicalize_harness
+
+    if canonicalize_harness(harness) == "genie":
+        # Genie reads its own flag; with none, a session runs with full access.
+        genie_mode = genie_session_permission_mode(launch_args)
+        return genie_mode if genie_mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
     options = list(launch_args)
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(options, needle):
@@ -1933,8 +1956,6 @@ def _launch_args_approval_skipping_mode(
     for needle in _APPROVAL_SKIPPING_LAUNCH_ARGS:
         if launch_args_contain(launch_args, needle):
             return " ".join(needle)
-    from omnigent.harness_aliases import canonicalize_harness
-
     # An unresolved harness keeps the conservative policy check.
     if canonicalize_harness(harness) in (
         None,
@@ -1968,8 +1989,17 @@ def launch_args_skip_approval(launch_args: Sequence[str], *, harness: str | None
     return _launch_args_approval_skipping_mode(launch_args, harness=harness) is not None
 
 
+class _Unresolved(Enum):
+    """A harness the caller hasn't resolved; ``None`` is a resolved, unknown one."""
+
+    HARNESS = "unresolved"
+
+
 def session_approval_skipping_mode(
-    conv: Conversation, *, agents_by_id: Mapping[str, Agent] | None = None
+    conv: Conversation,
+    *,
+    agents_by_id: Mapping[str, Agent] | None = None,
+    harness: str | _Unresolved | None = _Unresolved.HARNESS,
 ) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
 
@@ -1977,6 +2007,9 @@ def session_approval_skipping_mode(
     CLI, so it wins over the launch flags it may have replaced. Without a live
     label, check every original argument first, then permission options using
     the equals spelling, then Codex's own reading of its approval policy.
+
+    :param harness: *conv*'s harness when the caller already resolved it, so the
+        session's agent isn't read again.
     """
     claude_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     if claude_mode:
@@ -1986,7 +2019,11 @@ def session_approval_skipping_mode(
     from omnigent.server.routes._sessions.helpers import _resolve_harness
 
     launch_args = getattr(conv, "terminal_launch_args", None) or ()
-    harness = _resolve_harness(conv, agents_by_id=agents_by_id) if launch_args else None
+    if harness is _Unresolved.HARNESS:
+        harness = _resolve_harness(conv, agents_by_id=agents_by_id)
+    # An unflagged Genie session runs with full access, so its empty args skip approval.
+    if not launch_args and harness != "genie":
+        return None
     return _launch_args_approval_skipping_mode(launch_args, harness=harness)
 
 
@@ -2014,6 +2051,38 @@ async def _inherited_permission_problem(
     return None if problem is None else (problem, UNATTENDED_PERMISSION_ERROR_CODE)
 
 
+def _relaunch_approval_skipping_mode(conv: Conversation) -> str | None:
+    """The approval-skipping mode a stopped Claude Code session relaunches in, or ``None``.
+
+    The runner relaunches from the saved args and owner memory, so the mode is what those
+    resolve to, not the unreadable pane label.
+    """
+    from omnigent.harnesses.claude_native.bridge import (  # noqa: FlagLocalImports
+        claude_effective_permission_mode,
+    )
+
+    mode = claude_effective_permission_mode(
+        conv.terminal_launch_args, conv.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY)
+    )
+    return mode if mode in APPROVAL_SKIPPING_PERMISSION_MODES else None
+
+
+def _runner_is_live(
+    conv: Conversation, liveness_lookup: Callable[[list[str]], dict[str, Any]] | None
+) -> bool:
+    """Whether *conv*'s runner is up, judged as ``/health`` judges it.
+
+    ``runner_id`` outlives a stop or crash until the next launch replaces it, so the
+    binding alone does not mean a runner is reading the pane.
+    """
+    if getattr(conv, "runner_id", None) is None:
+        return False
+    if liveness_lookup is None:
+        return True
+    entry = liveness_lookup([conv.id]).get(conv.id)
+    return entry is None or entry.runner_online
+
+
 async def continued_session_problem(
     task: ScheduledTask,
     conv: Conversation | None,
@@ -2021,6 +2090,7 @@ async def continued_session_problem(
     host_store: Any | None,
     permission_store: Any | None,
     agents_by_id: Mapping[str, Agent] | None = None,
+    liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None,
 ) -> tuple[str, str] | None:
     """Why ``conv`` cannot take *task*'s prompts, with an error code, or ``None`` if it can.
 
@@ -2035,6 +2105,32 @@ async def continued_session_problem(
         host_store=host_store,
         permission_store=permission_store,
         agents_by_id=agents_by_id,
+        liveness_lookup=liveness_lookup,
+    )
+
+
+def continued_session_label_keys() -> tuple[str, ...]:
+    """The labels :func:`check_continued_session` reads, for a bounded session read.
+
+    Keep this in step with that function and its placement check.
+    """
+    from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+    from omnigent.server.routes._sessions.common import (
+        _LAST_TASK_ERROR_CODE_LABEL_KEY,
+        _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    )
+
+    return (
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+        WORKTREE_ROOT_LABEL_KEY,
+        *MANAGED_REPO_LABEL_KEYS,
+        # Only the code and message decide whether the session's context is full.
+        _LAST_TASK_ERROR_CODE_LABEL_KEY,
+        _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
     )
 
 
@@ -2045,8 +2141,13 @@ def check_continued_session(
     host_store: Any | None,
     permission_store: Any | None,
     agents_by_id: Mapping[str, Agent] | None = None,
+    liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None,
+    hosts_by_id: Mapping[str, Host] | None = None,
 ) -> tuple[str, str] | None:
-    """Check a stored continuation from a worker, shared by firing and manager health."""
+    """Check a stored continuation from a worker, shared by firing and manager health.
+
+    :param hosts_by_id: Prefetched hosts to read instead of *host_store*.
+    """
     if conv is None:
         return "the session no longer exists", "continued_session_missing"
     # Ownership first: nothing else about a session the owner cannot see is told.
@@ -2061,11 +2162,17 @@ def check_continued_session(
     if conv.agent_id != task.agent_id:
         return "the session runs a different agent", "continued_session_incompatible"
     # A task without a mode wakes the session in whatever mode it is in.
-    session_mode = (
-        session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
-        if _asks_for_approval(task)
-        else None
-    )
+    unknown_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY) == "unknown"
+    if unknown_mode and _asks_for_approval(task) and _runner_is_live(conv, liveness_lookup):
+        # Only a live runner's unreadable pane leaves its mode unknown.
+        return "the session's permission mode is unknown", UNATTENDED_PERMISSION_ERROR_CODE
+    session_mode: str | None = None
+    if _asks_for_approval(task):
+        if unknown_mode:
+            # A stopped session relaunches from its args and owner memory, never from the pane.
+            session_mode = _relaunch_approval_skipping_mode(conv)
+        else:
+            session_mode = session_approval_skipping_mode(conv, agents_by_id=agents_by_id)
     if session_mode is not None:
         return (
             f"the session is in permission mode {session_mode!r}, which skips approval, but the "
@@ -2073,7 +2180,9 @@ def check_continued_session(
             "to a mode that asks for approval, or clear the automation's mode",
             UNATTENDED_PERMISSION_ERROR_CODE,
         )
-    problem = continued_session_placement_problem(task, conv, host_store=host_store)
+    problem = continued_session_placement_problem(
+        task, conv, host_store=host_store, hosts_by_id=hosts_by_id
+    )
     if problem is not None:
         return problem
     from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
@@ -2091,7 +2200,11 @@ def check_continued_session(
 
 
 def continued_session_placement_problem(
-    task: ScheduledTask, conv: Conversation, *, host_store: Any | None
+    task: ScheduledTask,
+    conv: Conversation,
+    *,
+    host_store: Any | None,
+    hosts_by_id: Mapping[str, Host] | None = None,
 ) -> tuple[str, str] | None:
     """Share continuation placement checks, including the task's own worktree exception."""
     # A pin the task changed since would otherwise be ignored silently: the
@@ -2145,11 +2258,14 @@ def continued_session_placement_problem(
                 "the session runs in a sandbox this automation did not start",
                 "continued_session_incompatible",
             )
-    host = (
-        host_store.get_host(conv.host_id)
-        if host_store is not None and conv.host_id is not None
-        else None
-    )
+    if hosts_by_id is not None:
+        host = hosts_by_id.get(conv.host_id) if conv.host_id is not None else None
+    else:
+        host = (
+            host_store.get_host(conv.host_id)
+            if host_store is not None and conv.host_id is not None
+            else None
+        )
     if host is not None:
         if task.execution_target == "managed_sandbox" and not _task_owns_host(task, host):
             return (
@@ -2606,6 +2722,10 @@ async def _permission_mode_launch_options(
             ) from exc
         if role_options is not None:
             return role_options
+    if task.permission_mode is None and harness == "genie":
+        # Nobody watches an automation's runs, so a Genie one with no saved mode lets
+        # Genie's reviewer approve, rather than run unflagged with full access.
+        return list(PERMISSION_LAUNCH_ARGS["genie"]["approve-for-me"]), {}
     if task.permission_mode is None and not factory_active:
         return None, {}
     if task.permission_mode is None:
@@ -2939,6 +3059,13 @@ async def _create_session_resources(
     )
     workspace = task.workspace
     labels = {**labels, **permission_labels}
+    task_mode = task.permission_mode
+    if (
+        task_mode is not None
+        and task_mode in _CLAUDE_NATIVE_OWNER_PERMISSION_MODES
+        and launch_args == ["--permission-mode", task_mode]
+    ):
+        labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = task_mode
     worktree = None
     if task.base_branch is not None:
         if task.execution_target != "connected_host" or not task.host_id or not workspace:
@@ -2992,6 +3119,7 @@ async def _create_session_resources(
                 terminal_launch_args=launch_args,
                 labels=labels,
                 project_id=project.id if project else None,
+                **project_fence_options(factory, task.user_id),
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
@@ -3107,7 +3235,16 @@ async def _copy_source_session_for_run(
             raise _CannotLaunchScheduledFire(
                 exc.message, error_code="source_session_incompatible"
             ) from exc
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
     agent_changed = source is not None and source.agent_id != task.agent_id
+    if (
+        source is not None
+        and not agent_changed
+        and source.project_id == project_id
+        and PROJECT_IDENTITY_LABEL_KEY in source.labels
+    ):
+        labels = {**labels, PROJECT_IDENTITY_LABEL_KEY: source.labels[PROJECT_IDENTITY_LABEL_KEY]}
     dropped = run_copy_dropped_label_keys(
         source.labels if source is not None else {}, agent_changed=agent_changed
     )
@@ -3126,6 +3263,7 @@ async def _copy_source_session_for_run(
             agent_id=task.agent_id,
             created_by=task.user_id or RESERVED_USER_LOCAL,
             project_id=project_id,
+            **project_fence_options(getattr(deps.app_state, "factory", None), task.user_id),
             carry_history_into_native=carry,
             labels=labels,
             dropped_label_keys=dropped,
@@ -3811,6 +3949,8 @@ async def _send_prompt(
             file_store=deps.file_store,
             artifact_store=deps.artifact_store,
             created_by=task.user_id or RESERVED_USER_LOCAL,
+            user_authored=False,
+            factory=getattr(deps.app_state, "factory", None),
             runner_router=deps.runner_router,
             agent_revision=agent_revision,
         )
@@ -3854,6 +3994,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
                 _prompt_event(run_prompt_text(task)),
                 user_id=task.user_id or RESERVED_USER_LOCAL,
                 headers=Headers({BACKGROUND_SESSION_TITLES_HEADER: "on"}),
+                user_authored=False,
             )
         except BaseException:
             if progress is not None:
@@ -4147,6 +4288,7 @@ class _ClaimedRunRecorder:
         self._task = task
         self._lease = lease
         self._registration_timeout_s = registration_timeout_s
+        self.follows_hand_back = lease.run.follows_hand_back
 
     @property
     def run_id(self) -> str:
@@ -4168,9 +4310,23 @@ class _ClaimedRunRecorder:
             # A timer's wake is never retried, so its ticks skip this write.
             await self._lease.begin_dispatch()
 
-    async def hand_back_timer_firing(self, host_id: str) -> None:
+    async def hand_back_timer_firing(
+        self, host_id: str | None, *, due_at: int | None = None
+    ) -> None:
         """Return a timer's firing unsent, for the replica that owns *host_id* to claim."""
-        await self._lease.hand_back_timer_firing(host_id)
+        await self._lease.hand_back_timer_firing(host_id, due_at=due_at)
+
+    async def defer_timer_firing(
+        self, retry_at: int, *, deadline: int, error: str, error_code: str
+    ) -> bool:
+        """Return a timer's firing unsent, due again at *retry_at* on the same host.
+
+        :returns: ``False``, with nothing written, if the write would make it due after
+            *deadline*.
+        """
+        return await self._lease.defer_timer_firing(
+            retry_at, deadline=deadline, error=error, error_code=error_code
+        )
 
     async def finish(
         self,
@@ -4424,7 +4580,7 @@ async def _timer_session_problem(
         return "the session no longer exists"
     if conv.archived:
         return "the session is archived"
-    if is_session_closed(conv.labels, conv.title):
+    if is_session_closed(conv.labels, conv.title, conversation_id=conv.id):
         return "the session is closed to new messages"
     if deps.permission_store is not None and not await asyncio.to_thread(
         check_session_access,
@@ -4436,6 +4592,98 @@ async def _timer_session_problem(
         conversation=conv,
     ):
         return "the timer's owner can no longer send messages to the session"
+    return None
+
+
+def _timer_identity_retries_enabled(deps: FireDeps) -> bool:
+    """Whether a one-shot timer whose owner couldn't be acted for fires again later."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.TIMER_IDENTITY_RETRIES)
+
+
+def _timer_identity_retry_at(task: ScheduledTask, now: float) -> int | None:
+    """When a one-shot timer fires again after its owner couldn't be acted for, or ``None``.
+
+    The wait grows with how late the timer already is, over the deferred-start steps,
+    and the firing gives up once the next try would land ``DEFERRED_START_DEADLINE_S``
+    after the timer was due. A repeating timer's next firing is its retry, and other
+    tasks keep their own retry settings, so both get ``None``.
+
+    :param task: The claimed task, e.g. a ``kind="timer"`` task with ``COUNT=1``.
+    :param now: The time of the failed firing, as a Unix time.
+    :returns: When the timer is due again, as a Unix time, or ``None``.
+    """
+    if task.kind != "timer" or not is_one_time_rule(task.rrule):
+        return None
+    due = task.created_at + timer_interval(task.rrule)
+    attempt = 1 + sum(now - due >= step for step in DEFERRED_START_STEPS_S)
+    retry_at = math.ceil(now + deferred_start_delay_s(attempt))
+    return retry_at if retry_at <= _timer_identity_deadline(task) else None
+
+
+def _timer_identity_deadline(task: ScheduledTask) -> int:
+    """The latest a one-shot timer may be due again after its owner couldn't be acted for.
+
+    :param task: A ``kind="timer"`` task with ``COUNT=1``.
+    :returns: ``DEFERRED_START_DEADLINE_S`` after the timer was due, as a Unix time.
+    """
+    return task.created_at + timer_interval(task.rrule) + DEFERRED_START_DEADLINE_S
+
+
+# How long a firing handed back to the workspace's default route waits before it is claimed.
+# A replica without this route hands it back to the session's host, so the wait bounds that.
+WORKSPACE_ROUTE_HAND_BACK_DELAY_S = 30
+
+
+def timer_route_host_id(host_store: Any | None, conv: Conversation) -> str | None:
+    """The host a timer for *conv* is saved and claimed under; see ``sandbox_route_host_id``.
+
+    The session's host row is read only on a host-sharded deployment, where it can decide
+    the route. A session without a host has no route to choose.
+
+    :param host_store: The host store, or ``None`` when the deployment has none.
+    :param conv: The timer's session.
+    :returns: The host id, or ``None`` for the workspace's default route.
+    """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if conv.host_id is None or host_store is None or not _deployment_is_sharded():
+        return conv.host_id
+    return sandbox_route_host_id(
+        conv.labels, conv.host_id, host_store.get_host(conv.host_id), sharded=True
+    )
+
+
+def timer_fire_route_host_id(
+    host_store: Any | None, host_registry: Any | None, conv: Conversation, claimed: str | None
+) -> str | None:
+    """The route a firing of *conv*'s timer, claimed under *claimed*, runs from.
+
+    An unkeyed sandbox's tunnel usually connects to the workspace's default route, but a
+    wake routed by the host's id moves it to the host's own route. So while the host is
+    live, the firing follows its tunnel: it stays on a replica that holds it and otherwise
+    goes to the sandbox's other route. An offline sandbox wakes from the default route.
+
+    :param host_store: The host store, or ``None`` when the deployment has none.
+    :param host_registry: This replica's connected hosts, or ``None`` when not wired.
+    :param conv: The timer's session.
+    :param claimed: The route the firing was claimed under.
+    :returns: The host id, or ``None`` for the workspace's default route.
+    """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+    from omnigent.stores.host_store import host_is_live
+
+    if conv.host_id is None or host_store is None or not _deployment_is_sharded():
+        return conv.host_id
+    # One read of the host row serves both the route and the liveness check.
+    host = host_store.get_host(conv.host_id)
+    route = sandbox_route_host_id(conv.labels, conv.host_id, host, sharded=True)
+    if route is not None or claimed not in (None, conv.host_id):
+        return route
+    if host_registry is not None and host_registry.get(conv.host_id) is not None:
+        return claimed
+    if host is not None and host_is_live(host):
+        return conv.host_id if claimed is None else None
     return None
 
 
@@ -4495,10 +4743,12 @@ async def _fire_timer(
     longer send to, stops the timer instead: it is never woken or recreated. So does a
     ``/loop`` timer the session no longer names as its running loop, or whose
     session another has superseded: nothing else can reach it, so it retires. A session
-    that moved to another host gets the firing back unsent, for the replica that owns
-    that host to claim at its next poll. The session's input policies check the wake as
+    whose timer route moved gets the firing back unsent, for the replica that owns the
+    new route to claim at its next poll; one handed back already waits for its next
+    occurrence instead. The session's input policies check the wake as
     they would a message. A cancel stops later firings; one already on its way may still
-    arrive.
+    arrive. A wake that finds its host's tunnel on another replica's route, before its
+    prompt is sent, gets the firing back the same way.
     """
     session_id = task.session_id
     assert session_id is not None  # a timer always names its session
@@ -4523,12 +4773,38 @@ async def _fire_timer(
         )
         await asyncio.to_thread(deps.scheduled_task_store.delete, task.id)
         return
-    # Firings are claimed by the replica that owns the timer's saved host, which may no
+    # Firings are claimed by the replica that owns the timer's saved route, which may no
     # longer serve the session; a session without a host keeps the saved one.
-    if conv.host_id is not None and conv.host_id != task.host_id:
-        _logger.info("scheduled fire: timer %s follows its session to %s", task.id, conv.host_id)
-        await recorder.hand_back_timer_firing(conv.host_id)
-        return
+    if conv.host_id is not None:
+        route = await asyncio.to_thread(
+            timer_fire_route_host_id, deps.host_store, deps.host_registry, conv, task.host_id
+        )
+        if route != task.host_id and recorder.follows_hand_back:
+            # Its tunnel is on neither route's replica, so wait for the next occurrence
+            # rather than pass the firing back and forth.
+            _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
+            await recorder.finish(
+                "skipped",
+                conversation_id=conv.id,
+                error="the timer's session is on neither of its routes",
+                error_code="timer_route_bounced",
+            )
+            return
+        if route != task.host_id:
+            _logger.info(
+                "scheduled fire: timer %s follows its session to %s",
+                task.id,
+                route or "the workspace's default route",
+            )
+            # The workspace route waits a while: an older replica hands a firing back to the
+            # session's host at once, and the wait bounds that bounce.
+            due_at = (
+                None
+                if route is not None
+                else math.ceil(time.time()) + WORKSPACE_ROUTE_HAND_BACK_DELAY_S
+            )
+            await recorder.hand_back_timer_firing(route, due_at=due_at)
+            return
     try:
         await dispatch(conv, task)
     except TimerWakeRefused as refused:
@@ -4540,7 +4816,28 @@ async def _fire_timer(
             error_code="timer_policy_denied",
         )
         return
-    except Exception:
+    except Exception as exc:
+        progress = _PROMPT_SEND_PROGRESS.get()
+        if (
+            isinstance(exc, WrongReplicaError)
+            and exc.host_id != task.host_id
+            and progress is not None
+            and not progress.started
+        ):
+            # Unsent, so the replica that holds the host's tunnel claims it; a firing
+            # already on that route fails instead of handing back to itself.
+            if recorder.follows_hand_back:
+                _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
+                await recorder.finish(
+                    "skipped",
+                    conversation_id=conv.id,
+                    error="the timer's session is on neither of its routes",
+                    error_code="timer_route_bounced",
+                )
+                return
+            _logger.info("scheduled fire: timer %s handed back to host %s", task.id, exc.host_id)
+            await recorder.hand_back_timer_firing(exc.host_id, due_at=None)
+            return
         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
         await recorder.finish(
             "failed",
@@ -4601,6 +4898,25 @@ class ClaimedRunExecutor:
                 _logger.warning(
                     "scheduled fire: could not act as the owner of task %s", task.id, exc_info=True
                 )
+                # No wake went out, and a lost one-shot timer can't be set again, so retry it.
+                # Off with ``timer_identity_retries``: the firing fails as before. A
+                # deployment's gate may read a remote flag service, so it's read off the loop.
+                retry_at = _timer_identity_retry_at(task, self._now())
+                if retry_at is not None and await asyncio.to_thread(
+                    _timer_identity_retries_enabled, self._deps
+                ):
+                    # The write checks the deadline again, since it can commit well after
+                    # *retry_at* was chosen; past it, the firing fails below.
+                    if await recorder.defer_timer_firing(
+                        retry_at,
+                        deadline=_timer_identity_deadline(task),
+                        error="Could not act as the timer's owner; the firing tries again.",
+                        # Its own code keeps a hand-back's mark for the retry's claim.
+                        error_code="owner_identity_unavailable_after_move"
+                        if recorder.follows_hand_back
+                        else "owner_identity_unavailable",
+                    ):
+                        return
                 await recorder.finish(
                     "failed",
                     error="Could not act as the automation's owner. "

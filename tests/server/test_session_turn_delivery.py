@@ -450,7 +450,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             else:
                 conversations.touch_runner_liveness([RUNNER], int(time.time()))
             elsewhere.state.host_sharded = False
-            with recorded_statements(db_uri) as single_server_statements:
+            with recorded_statements(db_uri, own_work_only=True) as single_server_statements:
                 assert (
                     await deliver_turn(
                         elsewhere,
@@ -469,7 +469,7 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
             elsewhere.state.host_sharded = True
             elsewhere.state.feature_flags = FeatureFlags()
             pending_before_off = conversations.list_pending_inputs(session.id)
-            with recorded_statements(db_uri) as off_statements:
+            with recorded_statements(db_uri, own_work_only=True) as off_statements:
                 assert (
                     await deliver_turn(
                         elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
@@ -680,8 +680,13 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "flags",
-    [frozenset({Feature.HOST_SAVED_INPUT_SCAN, Feature.SAVED_MESSAGE_DELIVERY}), frozenset()],
-    ids=["flags-on", "flags-off"],
+    [
+        frozenset({Feature.HOST_SAVED_INPUT_SCAN, Feature.SAVED_MESSAGE_DELIVERY}),
+        frozenset(),
+        frozenset({Feature.FACTORY, Feature.FACTORY_DIGEST_WRITES}),
+        frozenset({Feature.FACTORY}),
+    ],
+    ids=["flags-on", "flags-off", "factory-writer", "factory-writer-off"],
 )
 async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_connects(
     db_uri: str,
@@ -734,12 +739,38 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
 
     monkeypatch.setattr("omnigent.server.routes.sessions.ensure_runner_connected", wake)
     turn = "a" * 32
+    factory_options = {"factory_delivery": True} if Feature.FACTORY in flags else {}
     try:
         assert (
-            await deliver_turn(asleep, inputs, caller, "Asleep", user_id=None, stable_id=turn)
+            await deliver_turn(
+                asleep,
+                inputs,
+                caller,
+                "Asleep",
+                user_id=None,
+                stable_id=turn,
+                **factory_options,
+            )
             is None
         )
         await poll_until_async(lambda: wakes == [session.id], timeout_s=DELIVERY_TIMEOUT_S)
+        [pending] = conversations.list_pending_inputs(session.id)
+        receipt_enabled = Feature.FACTORY_DIGEST_WRITES in flags
+        assert pending.data.startup_options.factory_delivery is receipt_enabled
+        assert conversations.factory_delivery_saved(session.id, turn) is receipt_enabled
+        if receipt_enabled:
+            from omnigent.stores.factory_delivery import FactoryDeliveryCollision
+
+            with pytest.raises(FactoryDeliveryCollision):
+                await deliver_turn(
+                    asleep,
+                    inputs,
+                    caller,
+                    "Changed",
+                    user_id=None,
+                    stable_id=turn,
+                    **factory_options,
+                )
         # The wake reads the stored row, so the requested-host label reaches recovery,
         # while the re-read loads only the wake's labels. The caller's MCP selection is kept,
         # and a wake label only the caller had is not revived.
@@ -749,7 +780,15 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
         assert "example.unrelated" not in wake_labels[0]
         # A retry while the wake runs holds the turn again without a second wake or a second save.
         assert (
-            await deliver_turn(asleep, inputs, session, "Asleep", user_id=None, stable_id=turn)
+            await deliver_turn(
+                asleep,
+                inputs,
+                session,
+                "Asleep",
+                user_id=None,
+                stable_id=turn,
+                **factory_options,
+            )
             is None
         )
         assert [item.id for item in conversations.list_pending_inputs(session.id)] == [turn]
@@ -764,7 +803,9 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
         # The runner registers with the tunnel; the held turn is delivered exactly once.
         asleep.state.tunnel_registry[RUNNER] = object()
         inputs.runner_changed(asleep, RUNNER)
-        await deliver_turn(asleep, inputs, session, "Asleep", user_id=None, stable_id=turn)
+        await deliver_turn(
+            asleep, inputs, session, "Asleep", user_id=None, stable_id=turn, **factory_options
+        )
         await poll_until_async(lambda: sent == ["Asleep"], timeout_s=DELIVERY_TIMEOUT_S)
         await _settled(inputs, session.id, sent)
         assert sent == ["Asleep"]
@@ -774,24 +815,31 @@ async def test_a_turn_to_an_asleep_role_wakes_it_once_and_is_delivered_after_it_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["shutdown", "enqueue"])
+@pytest.mark.parametrize("action", ["shutdown", "enqueue", "flip"])
+@pytest.mark.parametrize("delivery_enabled", [False, True])
 async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch, action: str
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, action: str, delivery_enabled: bool
 ) -> None:
     """Guard shutdown and late saves while a completed database read is waiting to resume."""
     conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.saved_message_delivery_enabled = lambda: delivery_enabled
     session = conversations.create_conversation(agent_id=uuid.uuid4().hex, runner_id=RUNNER)
     inputs = ManagedStartupInputs(conversations, HostRegistry())
     app = SimpleNamespace(state=SimpleNamespace(tunnel_registry={RUNNER: object()}))
     loop = asyncio.get_running_loop()
     read_ready, release_read = asyncio.Event(), threading.Event()
-    list_pending = conversations.list_pending_inputs
+    original_readers = {
+        False: conversations.list_pending_inputs,
+        True: conversations.list_pending_inputs_by_status,
+    }
+    reader_modes: list[bool] = []
     reads = 0
     sent: list[str] = []
 
-    def pause_final_read(session_id: str):
+    def pause_final_read(session_id: str, *, bounded: bool, **kwargs: Any):
         nonlocal reads
-        items = list_pending(session_id)
+        reader_modes.append(bounded)
+        items = original_readers[bounded](session_id, **kwargs)
         reads += 1
         if reads == 2:
             loop.call_soon_threadsafe(read_ready.set)
@@ -803,7 +851,16 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
         sent.append(event.data["content"][0]["text"])
         return {"queued": True}
 
-    monkeypatch.setattr(conversations, "list_pending_inputs", pause_final_read)
+    monkeypatch.setattr(
+        conversations,
+        "list_pending_inputs",
+        lambda session_id, **kwargs: pause_final_read(session_id, bounded=False, **kwargs),
+    )
+    monkeypatch.setattr(
+        conversations,
+        "list_pending_inputs_by_status",
+        lambda session_id, **kwargs: pause_final_read(session_id, bounded=True, **kwargs),
+    )
     inputs.dispatch = dispatch
     assert await inputs.deliver_pending(app, session.id)
     drain = next(iter(inputs._drains.values()))[0]
@@ -822,6 +879,8 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
             await wait_for(inputs.shutdown(), "shutdown to join the paused drain")
             assert drain.done()
         else:
+            if action == "flip":
+                delivery_enabled = not delivery_enabled
             assert await deliver_turn(
                 app, inputs, session, "Two", user_id=None, stable_id="b" * 32
             )
@@ -830,6 +889,9 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
             await wait_for(asyncio.gather(*drains), "the late turn's drains to finish")
             assert sent == ["Two"]
             assert conversations.list_pending_inputs(session.id) == []
+            if action == "flip":
+                assert reader_modes[2:-1]
+                assert all(mode == delivery_enabled for mode in reader_modes[2:-1])
     finally:
         original_error = sys.exception()
         release_read.set()

@@ -96,7 +96,7 @@ runs' sessions in their own Omnigent Automation folder.
   Others), or with Archived on and both owners selected, another user's run
   session shared with the viewer, or a session
   launched from a run's session tree, sits in the viewer's Omnigent Automation
-  folder instead of Shared with me, wherever its owner filed it. Its row stays
+  first-class project folder instead of Shared with me, wherever its owner filed it. Its row stays
   on one line with the people icon owners see on a shared session; hovering it
   reads Shared with you. A fork of a run's session stays under Shared with
   me. With no project of that name, a folder with the same name shows where a

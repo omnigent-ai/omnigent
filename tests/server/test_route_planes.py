@@ -57,7 +57,7 @@ PROJECT_PATHS = frozenset(
 SESSION_PATHS = frozenset({"/v1/sessions", "/v1/hosts", "/v1/sessions/projects"})
 
 
-def _build_route_app(db_uri: str, root: Path, source: str):
+def _build_route_app(db_uri: str, root: Path, source: str, *, plane="all"):
     artifacts = LocalArtifactStore(str(root / "artifacts"))
     accounts = SqlAlchemyAccountStore(db_uri)
     if source == "accounts":
@@ -96,6 +96,7 @@ def _build_route_app(db_uri: str, root: Path, source: str):
     # The real cipher is lazy; enumerating routes never calls its external KMS service.
     cipher = KmsSecretCipher("route-inventory")
     return create_app(
+        plane=plane,
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
@@ -166,9 +167,10 @@ def test_project_routes_across_optional_routers(
             for entry in recorded
         )
         assert {entry.path for entry in recorded if entry.target == "project"} >= PROJECT_PATHS
-        factory_mcp = next(entry for entry in recorded if entry.path == "/v1/factory/mcp")
-        assert factory_mcp.target == "project"
-        assert route_identity(factory_mcp.route) not in PROJECT_SERVED_NOW
+        for factory_mcp_path in ("/v1/factory/mcp", "/v1/factory/mcp/pi-ask"):
+            factory_mcp = next(entry for entry in recorded if entry.path == factory_mcp_path)
+            assert factory_mcp.target == "project"
+            assert route_identity(factory_mcp.route) not in PROJECT_SERVED_NOW
         served = {
             (method, entry.path): route_identity(entry.route)
             for entry in recorded

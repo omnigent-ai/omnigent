@@ -756,7 +756,6 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
-    PROJECT_LABEL_KEY,
     ConversationNotFoundError,
 )
 from omnigent.stores.file_store import FileStore
