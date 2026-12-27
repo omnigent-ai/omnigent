@@ -10,14 +10,14 @@ from fastapi import HTTPException, Request, Response
 
 from omnigent.entities import Conversation, Project
 from omnigent.entities.conversation import MessageData
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.mcp_gateway import gateway_backend
 from omnigent.server.mcp_identity import mcp_policy_actor, runner_authorized
 from omnigent.server.mcp_registry import McpRegistry, McpService
 from omnigent.server.mcp_validation import validate_rpc_header, validate_tool_call
-from omnigent.server.permissions import check_session_access, session_owner_id
+from omnigent.server.permissions import check_session_access
 from omnigent.server.registry_gateway import execute_registry_tool, registry_user
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._sessions.common import (
@@ -197,14 +197,21 @@ class McpPolicyAdapter:
         forwarded_cap = False
         project = None
         if tool_error is None:
-            owner = await asyncio.to_thread(
-                session_owner_id, self.conversation_store, self.permission_store, conv
-            )
+            owner = None
+            if self.permission_store is not None:
+                bounded_owner = await asyncio.to_thread(
+                    self.conversation_store.get_session_owner_bounded, conv.root_conversation_id
+                )
+                if not bounded_owner.complete:
+                    raise OmnigentError(
+                        "The session owner cannot be resolved within the grant limit",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+                owner = bounded_owner.user_id
             project = await asyncio.to_thread(factory.session_events_project, conv.project_id)
             if project is None:
                 raise HTTPException(403, "Factory isn't on for this session")
             request.state.factory_credential_owner = owner
-            from omnigent.errors import OmnigentError
             from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
             from omnigent.server.factory_turn_cap import effective_level_cap, enabled
             from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
