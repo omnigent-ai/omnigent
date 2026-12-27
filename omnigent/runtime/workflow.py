@@ -747,7 +747,7 @@ def configure_agent_harness_with_provider(
     if entry.kind == DATABRICKS_KIND:
         if harness_type not in _HARNESS_DATABRICKS_PROFILE:
             raise HarnessConfigurationError(
-                f"Databricks providers are not supported by the {harness_type!r} harness. "
+                "Databricks providers are not supported by the selected harness. "
                 "Configure a key/gateway provider or use direct authentication instead.",
                 diagnostic=(
                     f"provider {entry.name!r} (kind 'databricks') cannot drive the "
