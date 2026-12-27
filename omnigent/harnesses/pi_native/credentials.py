@@ -39,6 +39,7 @@ from omnigent.databricks_ai_gateway import (
     DATABRICKS_TRUSTED_HOST_SUFFIXES,
     PI_AGENT,
     is_databricks_ai_gateway_url,
+    is_databricks_anthropic_url,
     with_gateway_attribution,
 )
 from omnigent.harnesses.pi_native.auth_command import (
@@ -1744,10 +1745,10 @@ def _inline_family_pi_provider(
             model=resolved_model,
             api_key=api_key,
             auth_header=auth_header,
-            # A Databricks gateway family rejects the eager tool-input field too.
+            # A Databricks Anthropic family rejects the eager tool-input field too.
             compat=(
                 _DATABRICKS_ANTHROPIC_GATEWAY_COMPAT
-                if api == "anthropic-messages" and _is_databricks_ai_gateway_url(family.base_url)
+                if api == "anthropic-messages" and is_databricks_anthropic_url(family.base_url)
                 else None
             ),
             # Advisory when the model landed on the other family's wire; a raw

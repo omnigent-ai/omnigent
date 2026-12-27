@@ -769,17 +769,29 @@ def test_anthropic_only_family_routes_non_claude_model_to_anthropic_surface():
             True,
             id="unity-gateway-host",
         ),
+        # The executor treats any /ai-gateway/ path as a gateway, as for the openai family.
+        pytest.param(
+            {"claude": "https://gateway.example/ai-gateway/anthropic"},
+            True,
+            id="ai-gateway-path",
+        ),
         pytest.param(
             {"claude": "https://workspace.example.test/serving-endpoints/anthropic/"},
             True,
             id="explicit-workspace-serving-endpoints",
         ),
+        pytest.param({"claude": ""}, True, id="empty-claude-url"),
         pytest.param(
             {"openai": "https://workspace.example.test/ai-gateway/codex/v1"},
             True,
             id="databricks-openai-only",
         ),
         pytest.param({"claude": "https://api.moonshot.ai/anthropic"}, False, id="moonshot"),
+        pytest.param(
+            {"claude": "https://proxy.example/serving-endpoints/anthropic"},
+            False,
+            id="other-host-serving-endpoints",
+        ),
         pytest.param({"openai": "https://api.openai.example/v1"}, False, id="generic-openai-only"),
     ],
 )
@@ -791,9 +803,10 @@ def test_anthropic_provider_disables_eager_tool_input_streaming_on_databricks(
     monkeypatch.setattr(
         "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
     )
-    result = _build_models_json(
-        "https://workspace.example.test", "tok", base_urls, model="claude-sonnet-4-6"
-    )
+    # As for a configured provider, the host is the Claude URL's origin when one is set.
+    claude_url = urlparse((base_urls or {}).get("claude") or "https://workspace.example.test")
+    host = f"{claude_url.scheme}://{claude_url.netloc}"
+    result = _build_models_json(host, "tok", base_urls, model="claude-sonnet-4-6")
     provider = result["providers"]["databricks-anthropic"]
     if databricks:
         assert provider["compat"] == {"supportsEagerToolInputStreaming": False}

@@ -57,7 +57,12 @@ from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse as _urlparse
 
 from omnigent._platform import IS_WINDOWS
-from omnigent.databricks_ai_gateway import PI_AGENT, gateway_attribution_headers, is_ug_route
+from omnigent.databricks_ai_gateway import (
+    PI_AGENT,
+    gateway_attribution_headers,
+    is_databricks_anthropic_url,
+    is_ug_route,
+)
 from omnigent.debug_logging import debug_event
 from omnigent.harnesses.pi_native.credentials import (
     _databricks_workspace_url_for_gateway,
@@ -978,15 +983,14 @@ def _build_models_json(
         codex_gateway_url = openai_base_url
         mlflow_gateway_url = openai_base_url
     raw_claude_base_url = (base_urls or {}).get("claude")
-    workspace_claude_base_url = f"{h}/serving-endpoints/anthropic"
-    claude_base_url = raw_claude_base_url or workspace_claude_base_url
+    claude_base_url = raw_claude_base_url or f"{h}/serving-endpoints/anthropic"
     # Only live Databricks Claude surfaces need the gateway compat below: a gateway
-    # URL, or the workspace endpoint whether set or defaulted. Generic vendors keep
-    # Pi's defaults, as does the unused default entry of an openai-only provider.
+    # URL or a Databricks workspace's endpoint, set or defaulted. Generic vendors
+    # keep Pi's defaults, as does the unused default entry of an openai-only provider.
     if raw_claude_base_url:
-        is_databricks_claude = _is_databricks_gateway_base_url(raw_claude_base_url) or (
-            raw_claude_base_url.rstrip("/") == workspace_claude_base_url
-        )
+        is_databricks_claude = _is_databricks_gateway_base_url(
+            raw_claude_base_url
+        ) or is_databricks_anthropic_url(raw_claude_base_url)
     else:
         is_databricks_claude = not is_generic_provider
     _openai_responses_compat: _JsonObject = {

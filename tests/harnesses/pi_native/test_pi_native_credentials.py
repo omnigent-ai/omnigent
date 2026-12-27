@@ -752,14 +752,16 @@ def test_inline_dedicated_gateway_host_stays_single_family(
     }
 
 
-def _databricks_anthropic_gateway_config(**family_extra: object) -> dict[str, object]:
+def _databricks_anthropic_gateway_config(
+    base_url: str = "https://wkspc.example.test/ai-gateway/anthropic", **family_extra: object
+) -> dict[str, object]:
     return {
         "providers": {
             "workspace-gateway": {
                 "kind": "gateway",
                 "default": "pi",
                 "anthropic": {
-                    "base_url": "https://wkspc.example.test/ai-gateway/anthropic",
+                    "base_url": base_url,
                     "api_key": "gw-token",
                     "models": {"default": "system.ai.claude-opus-5", **family_extra},
                 },
@@ -808,6 +810,40 @@ def test_inline_databricks_gateway_single_family_disables_eager_tool_input_strea
         "forceAdaptiveThinking": True,
         "supportsEagerToolInputStreaming": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        pytest.param(
+            "wkspc.example.test",
+            {"forceAdaptiveThinking": True, "supportsEagerToolInputStreaming": False},
+            id="databricks-workspace",
+        ),
+        pytest.param("proxy.example", {"forceAdaptiveThinking": True}, id="other-host"),
+    ],
+)
+def test_inline_serving_endpoints_family_gets_gateway_compat_only_on_databricks(
+    monkeypatch: pytest.MonkeyPatch, host: str, expected: dict[str, bool]
+) -> None:
+    """A ``/serving-endpoints/anthropic`` family needs a Databricks host for the gateway compat."""
+
+    def _unexpected(host: str, token: str):
+        raise AssertionError("a serving-endpoints family must not trigger enumeration")
+
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    monkeypatch.setattr(creds, "_fetch_pi_model_lists", _unexpected)
+    base_url = f"https://{host}/serving-endpoints/anthropic"
+    config = _databricks_anthropic_gateway_config(base_url)
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+
+    assert provider is not None
+    assert provider.base_url == base_url
+    assert not provider.additional_providers
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == expected
 
 
 def test_databricks_gateway_builder_derives_codex_surface_from_anthropic_url(
