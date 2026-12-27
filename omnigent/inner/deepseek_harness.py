@@ -51,6 +51,7 @@ from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.deepseek_executor import DeepSeekExecutor, resolve_route
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
+from omnigent.inner.sandbox import reject_unsupported_harness_sandbox
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 
 _logger = logging.getLogger(__name__)
@@ -117,7 +118,8 @@ def _resolve_base_url() -> str | None:
 
 def _build_deepseek_executor() -> Executor:
     """Construct the inner executor from the spawn environment."""
-    _resolve_os_env()
+    os_env = _resolve_os_env()
+    reject_unsupported_harness_sandbox(os_env, "DeepSeek")
     base_url = _resolve_base_url()
     model = os.environ.get(_ENV_MODEL) or None
     route = resolve_route(
@@ -134,6 +136,7 @@ def _build_deepseek_executor() -> Executor:
         model=model,
         route=route,
         omnigent_mcp=_parse_truthy(_ENV_OMNIGENT_MCP, default=True),
+        os_env=os_env,
     )
 
 

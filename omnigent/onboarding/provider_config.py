@@ -1433,6 +1433,20 @@ def default_provider_for_harness(config: dict[str, object], harness: str) -> Pro
     :raises OmnigentError: If a provider is malformed, or more than one
         default serves the resolved family.
     """
+    if harness == "deepseek":
+        # DeepSeek consumes OpenAI-compatible inline providers (key/gateway/local)
+        # when explicitly configured as the openai default, and falls back to
+        # direct DEEPSEEK_API_KEY / `dsh login` when the default is Anthropic-only
+        # or a harness-specific kind (databricks, subscription, bedrock, cli-config).
+        provider = get_default_provider(config, OPENAI_FAMILY)
+        if provider is None or provider.kind in (
+            DATABRICKS_KIND,
+            SUBSCRIPTION_KIND,
+            BEDROCK_KIND,
+            CLI_CONFIG_KIND,
+        ):
+            return None
+        return provider
     family = _HARNESS_FAMILY.get(harness)
     if family is not None:
         return get_default_provider(config, family)

@@ -2982,3 +2982,48 @@ def test_genie_spawn_env_carries_no_model_or_provider(config_home: Path, tmp_pat
     ]
     assert leaked == []
     assert not any(key.startswith("HARNESS_CODEX_") for key in env)
+
+
+def test_deepseek_spawn_env_skips_incompatible_defaults_and_rejects_explicit_unsupported(
+    config_home: Path,
+) -> None:
+    """Automatic provider selection preserves DeepSeek direct auth; explicit bad bindings fail."""
+    from omnigent.runtime.workflow import HarnessConfigurationError, _build_deepseek_spawn_env
+
+    # 1. Anthropic-only default -> DeepSeek falls back to direct DEEPSEEK_API_KEY / dsh login.
+    _write_config(config_home, _anthropic_default_config())
+    env_ant = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert "HARNESS_DEEPSEEK_BASE_URL" not in env_ant
+    assert "HARNESS_DEEPSEEK_API_KEY" not in env_ant
+
+    # 2. Databricks default -> skipped automatically (no KeyError), preserving direct auth.
+    _write_config(
+        config_home,
+        {"providers": {"dbx": {"kind": "databricks", "default": True, "profile": "my-dbx"}}},
+    )
+    env_dbx = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert "HARNESS_DEEPSEEK_BASE_URL" not in env_dbx
+
+    # 3. Explicit Databricks ProviderAuth -> HarnessConfigurationError (never raw KeyError).
+    with pytest.raises(HarnessConfigurationError, match="kind 'databricks'"):
+        _build_deepseek_spawn_env(_make_spec(harness="deepseek", auth=ProviderAuth(name="dbx")))
+
+    # 4. auth_command-only OpenAI gateway -> rejected clearly rather than placeholder key.
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "cmd-gw": {
+                    "kind": "gateway",
+                    "default": True,
+                    "openai": {
+                        "base_url": "https://gw.example.com/v1",
+                        "auth_command": "printf %s dynamic-token",
+                        "models": {"default": "gw-model"},
+                    },
+                }
+            }
+        },
+    )
+    with pytest.raises(HarnessConfigurationError, match="auth_command"):
+        _build_deepseek_spawn_env(_make_spec(harness="deepseek"))

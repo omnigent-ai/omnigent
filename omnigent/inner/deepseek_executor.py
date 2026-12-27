@@ -65,6 +65,7 @@ from omnigent._platform import resolve_cli_binary
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner._subprocess_lifecycle import close_subprocess_transport, terminate_subprocess
 from omnigent.inner.agent_env import clean_agent_env
+from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import (
     CompactionComplete,
     CompactionStarted,
@@ -86,6 +87,7 @@ from omnigent.inner.executor import (
     pending_interruption_marker,
 )
 from omnigent.inner.native_attachments import parse_data_uri
+from omnigent.inner.sandbox import reject_unsupported_harness_sandbox
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.models.model_fallbacks import DEEPSEEK_SDK_DEFAULT_MODEL
 from omnigent.util.reasoning_effort import EFFORT_CLEAR_VALUES, validate_effort
@@ -836,6 +838,7 @@ class _DeepSeekRpcSession:
                         logger.debug("DeepSeekExecutor: event observer failed: %s", exc)
                 await self._events.put(message)
         except asyncio.CancelledError:
+            self._note_closed("dsh transport cancelled")
             raise
         except Exception as exc:  # noqa: BLE001 — reader failures become transport errors
             self._note_closed(f"dsh transport failed: {describe_exception(exc)}")
@@ -844,6 +847,8 @@ class _DeepSeekRpcSession:
 
     def _note_closed(self, detail: str, *, clean_eof: bool = False) -> None:
         """Fail pending requests and wake the event consumer on EOF."""
+        if self._transport_error is not None:
+            return
         stderr = " ".join(self._stderr_lines[-5:]).strip()
         message = f"{detail}. Stderr: {stderr}" if stderr else detail
         error = HarnessTransportClosed(message, replay_safe=clean_eof and not self._progress_seen)
@@ -925,6 +930,7 @@ class _DeepSeekRpcSession:
 
     async def close(self, *, remove_tmp_dir: bool = True) -> None:
         """Stop the subprocess and release its transport and scratch files."""
+        self._note_closed("dsh session closed")
         for task in (self._read_task, self._stderr_task, *tuple(self._request_tasks)):
             if task is not None:
                 task.cancel()
@@ -987,8 +993,10 @@ class DeepSeekExecutor(Executor):
         model: str | None = None,
         route: DeepSeekRoute | None = None,
         omnigent_mcp: bool = True,
+        os_env: OSEnvSpec | None = None,
         session_factory: Callable[[], _DeepSeekRpcSession] | None = None,
     ) -> None:
+        reject_unsupported_harness_sandbox(os_env, "DeepSeek")
         self._dsh_path = dsh_path
         self._cwd = cwd
         self._env = dict(env) if env is not None else None
@@ -1367,7 +1375,7 @@ class DeepSeekExecutor(Executor):
             state.tmp_dir = tempfile.mkdtemp(prefix="omnigent_dsh_")
             created_tmp_dir = True
         tmp_dir = state.tmp_dir
-        env.setdefault("DSH_HOME", self._session_dsh_home(tmp_dir, env))
+        env["DSH_HOME"] = self._session_dsh_home(tmp_dir, env)
 
         session = self._session_factory() if self._session_factory else _DeepSeekRpcSession()
         session.approval_handler = self._answer_approval
@@ -1596,15 +1604,21 @@ class DeepSeekExecutor(Executor):
         state = self._session_states.get(session_key)
         if state is None or state.rpc is None or state.dsh_session_id is None:
             return False
-        text = content if isinstance(content, str) else json.dumps(content)
-        if not text.strip():
+        if not isinstance(content, (str, Sequence)):
+            return False
+        try:
+            blocks = _split_prompt_content(content)
+        except ValueError as exc:
+            logger.debug("DeepSeekExecutor: rejecting unsupported followup content: %s", exc)
+            return False
+        if not blocks:
             return False
         try:
             await state.rpc.request(
                 "session/prompt",
                 {
                     "sessionId": state.dsh_session_id,
-                    "contentBlocks": [{"type": "text", "text": text}],
+                    "contentBlocks": blocks,
                 },
             )
             return True
@@ -1692,38 +1706,77 @@ def _is_policy_block(error: object, result: object) -> bool:
     return False
 
 
+def _coerce_selected(value: object) -> list[str]:
+    """Normalize a single or multi-choice selection into a list of strings."""
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(item) for item in value if item is not None and str(item)]
+    text = str(value)
+    return [text] if text else []
+
+
 def _answers_for_questions(raw: object, questions: Sequence[object]) -> list[_JsonObject]:
     """Shape a card result into one answer per question id.
 
-    The server rejects an answer set that misses an id, repeats one, or adds
-    an extra, so unanswered questions fall back to an empty selection.
+    The real :class:`ExecutorAdapter` ask-question callback returns
+    ``{"questions": ..., "answers": {question_text: selection}}`` on accept
+    and a plain dismissal string on cancel/decline. Non-mapping results,
+    explicit ``{"cancelled": True}``, or mappings carrying no matching
+    selections return ``[]`` so the caller responds with ``{"cancelled": True}``.
     """
-    supplied: dict[str, _JsonObject] = {}
-    if isinstance(raw, Mapping):
-        entries = raw.get("answers")
-        if isinstance(entries, list):
-            for entry in entries:
-                if isinstance(entry, Mapping) and isinstance(entry.get("id"), str):
-                    supplied[str(entry["id"])] = dict(entry)
-        else:
-            for key, value in raw.items():
-                if isinstance(key, str):
-                    selected = value if isinstance(value, list) else [value]
-                    supplied[key] = {
-                        "id": key,
-                        "selected": [str(item) for item in selected if item is not None],
-                    }
-    answers: list[_JsonObject] = []
+    if not isinstance(raw, Mapping) or raw.get("cancelled") is True:
+        return []
+
+    question_rows: list[tuple[str, Mapping[str, object]]] = []
+    text_to_id: dict[str, str] = {}
     for question in questions:
         if not isinstance(question, Mapping):
             continue
         question_id = question.get("id")
         if not isinstance(question_id, str) or not question_id:
             continue
+        question_rows.append((question_id, question))
+        for field_name in ("question", "prompt", "header"):
+            label = question.get(field_name)
+            if isinstance(label, str) and label and label not in text_to_id:
+                text_to_id[label] = question_id
+
+    valid_ids = {qid for qid, _ in question_rows}
+    supplied: dict[str, _JsonObject] = {}
+    entries = raw.get("answers")
+    if isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, Mapping) and isinstance(entry.get("id"), str):
+                qid = str(entry["id"])
+                if qid in valid_ids:
+                    supplied[qid] = dict(entry)
+    elif isinstance(entries, Mapping):
+        for key, value in entries.items():
+            if not isinstance(key, str):
+                continue
+            qid = key if key in valid_ids else text_to_id.get(key)
+            if qid is None:
+                continue
+            supplied[qid] = {"id": qid, "selected": _coerce_selected(value)}
+    elif "answers" not in raw:
+        for key, value in raw.items():
+            if not isinstance(key, str) or key == "questions":
+                continue
+            qid = key if key in valid_ids else text_to_id.get(key)
+            if qid is None:
+                continue
+            supplied[qid] = {"id": qid, "selected": _coerce_selected(value)}
+
+    if not supplied:
+        return []
+
+    answers: list[_JsonObject] = []
+    for question_id, _ in question_rows:
         entry = supplied.get(question_id, {"id": question_id, "selected": []})
         answer: _JsonObject = {
             "id": question_id,
-            "selected": [str(item) for item in entry.get("selected", [])],
+            "selected": _coerce_selected(entry.get("selected", [])),
         }
         custom = entry.get("custom")
         if isinstance(custom, str) and custom:

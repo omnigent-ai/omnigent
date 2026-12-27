@@ -745,6 +745,16 @@ def configure_agent_harness_with_provider(
         return
 
     if entry.kind == DATABRICKS_KIND:
+        if harness_type not in _HARNESS_DATABRICKS_PROFILE:
+            raise HarnessConfigurationError(
+                f"Databricks providers are not supported by the {harness_type!r} harness. "
+                "Configure a key/gateway provider or use direct authentication instead.",
+                diagnostic=(
+                    f"provider {entry.name!r} (kind 'databricks') cannot drive the "
+                    f"{harness_type!r} harness. Bind an OpenAI-compatible gateway/key "
+                    "provider or leave provider routing unset to use direct auth."
+                ),
+            )
         # A Databricks profile: reuse the existing ucode path so the
         # Databricks coding agent / polly keep working unchanged. The
         # profile name drives model + base URL + auth-command lookup from
@@ -948,6 +958,15 @@ def _apply_provider_to_deepseek(env: dict[str, str], family: FamilyConfig) -> No
     :param env: Mutable spawn-env dict, modified in place.
     :param family: The resolved ``openai`` provider family.
     """
+    if family.auth_command and not family.api_key:
+        raise HarnessConfigurationError(
+            "The DeepSeek harness does not support auth_command gateway providers yet. "
+            "Configure a static api_key / api_key_ref or use direct DEEPSEEK_API_KEY / dsh login.",
+            diagnostic=(
+                "DeepSeek gateway routing cannot refresh tokens via auth_command; "
+                "use a static api_key / api_key_ref or unset provider routing."
+            ),
+        )
     env["HARNESS_DEEPSEEK_BASE_URL"] = family.base_url
     if family.api_key:
         env["HARNESS_DEEPSEEK_API_KEY"] = family.api_key
@@ -1356,7 +1375,15 @@ def _resolve_provider_for_build(
     if for_launch:
         family = harness_family(harness)
         if family is not None:
-            return first_available_provider(effective, family)
+            candidate = first_available_provider(effective, family)
+            if (
+                harness_type == "deepseek"
+                and candidate is not None
+                and candidate.kind
+                in (DATABRICKS_KIND, SUBSCRIPTION_KIND, BEDROCK_KIND, CLI_CONFIG_KIND)
+            ):
+                return None
+            return candidate
     return None
 
 

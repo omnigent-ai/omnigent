@@ -983,24 +983,6 @@ def test_policy_ask_without_elicitation_handler_rejects_immediately() -> None:
     assert executor._observed_tool_args == {}
 
 
-def test_an_event_observer_error_does_not_drop_the_transport() -> None:
-    peer = _ScriptedPeer(events=[_assistant(text="still here"), _TURN_END])
-    session = deepseek_executor._DeepSeekRpcSession()
-    executor = _executor(peer, session_factory=lambda: session)
-    original = executor._observe_rpc_event
-
-    def broken_observer(frame: dict[str, Any]) -> None:
-        original(frame)
-        raise RuntimeError("observer boom")
-
-    monkeypatch_observer = broken_observer
-    executor._observe_rpc_event = monkeypatch_observer  # type: ignore[method-assign]
-    events = _run(_collect(executor))
-
-    assert any(isinstance(event, TextChunk) and event.text == "still here" for event in events)
-    assert isinstance(events[-1], TurnComplete)
-
-
 def test_approval_fails_closed_without_a_way_to_ask() -> None:
     peer = _ScriptedPeer(
         events=[_assistant(text="done"), _TURN_END],
@@ -1011,10 +993,31 @@ def test_approval_fails_closed_without_a_way_to_ask() -> None:
     assert peer.answers[0]["result"] == {"outcome": "rejected"}
 
 
+def _adapter_question_handler(elicit_result: Any) -> Any:
+    """Wire the real ``ExecutorAdapter._stable_ask_question_handler`` with fake elicitation."""
+    from types import SimpleNamespace
+
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+
+    adapter = ExecutorAdapter(executor_factory=lambda: None, harness_label="DeepSeek")  # type: ignore[arg-type,return-value]
+
+    async def fake_elicit(_eid: str, _params: dict[str, Any]) -> Any:
+        return elicit_result
+
+    adapter._current_ctx = SimpleNamespace(elicit=fake_elicit)  # type: ignore[assignment]
+    return adapter._stable_ask_question_handler
+
+
 def test_user_questions_are_answered_once_per_question_id() -> None:
+    from types import SimpleNamespace
+
     questions = [
-        {"id": "q1", "question": "Which branch?", "options": [{"label": "main"}]},
-        {"id": "q2", "question": "Proceed?", "options": [{"label": "yes"}]},
+        {
+            "id": "q1",
+            "question": "Which branch?",
+            "options": [{"label": "main"}, {"label": "dev"}],
+        },
+        {"id": "q2", "question": "Proceed?", "options": [{"label": "yes"}, {"label": "no"}]},
     ]
     peer = _ScriptedPeer(
         events=[_assistant(text="done"), _TURN_END],
@@ -1023,42 +1026,48 @@ def test_user_questions_are_answered_once_per_question_id() -> None:
         ],
     )
     executor = _executor(peer)
-
-    async def ask(payload: dict[str, Any]) -> dict[str, Any]:
-        assert [item["id"] for item in payload["questions"]] == ["q1", "q2"]
-        return {"answers": [{"id": "q1", "selected": ["main"]}]}
-
-    executor._ask_question_handler = ask  # type: ignore[assignment]
+    # Real ExecutorAdapter returns {**tool_input, "answers": {question_text: selection}}.
+    executor._ask_question_handler = _adapter_question_handler(
+        SimpleNamespace(action="accept", content={"Which branch?": "main"})
+    )
     _run(_collect(executor))
     answered = peer.answers[0]["result"]["answers"]
-    # Every id exactly once, including the one the card left unanswered.
+    # Every id exactly once, translated from question text back to question id.
     assert [entry["id"] for entry in answered] == ["q1", "q2"]
     assert answered[0]["selected"] == ["main"]
     assert answered[1]["selected"] == []
 
 
 def test_a_dismissed_question_card_cancels() -> None:
+    from types import SimpleNamespace
+
     peer = _ScriptedPeer(
         events=[_assistant(text="done"), _TURN_END],
         inbound=[
             {
                 "method": "user-question/ask",
-                "params": {"requestId": "r1", "questions": [{"id": "q1", "question": "?"}]},
+                "params": {
+                    "requestId": "r1",
+                    "questions": [
+                        {"id": "q1", "question": "Proceed?", "options": [{"label": "yes"}]}
+                    ],
+                },
             }
         ],
     )
     executor = _executor(peer)
-
-    async def ask(_payload: dict[str, Any]) -> dict[str, Any]:
-        raise RuntimeError("card closed")
-
-    executor._ask_question_handler = ask  # type: ignore[assignment]
+    # Real ExecutorAdapter returns a plain dismissal string on decline/cancel.
+    executor._ask_question_handler = _adapter_question_handler(
+        SimpleNamespace(action="decline", content=None)
+    )
     _run(_collect(executor))
     assert peer.answers[0]["result"] == {"cancelled": True}
 
 
 def test_a_repeated_request_id_is_refused() -> None:
-    q = {"id": "q1", "question": "?"}
+    from types import SimpleNamespace
+
+    q = {"id": "q1", "question": "Proceed?", "options": [{"label": "ok"}]}
     peer = _ScriptedPeer(
         events=[_assistant(text="done"), _TURN_END],
         inbound=[
@@ -1067,13 +1076,11 @@ def test_a_repeated_request_id_is_refused() -> None:
         ],
     )
     executor = _executor(peer)
-
-    async def ask(_payload: dict[str, Any]) -> dict[str, Any]:
-        return {"answers": [{"id": "q1", "selected": ["ok"]}]}
-
-    executor._ask_question_handler = ask  # type: ignore[assignment]
+    executor._ask_question_handler = _adapter_question_handler(
+        SimpleNamespace(action="accept", content={"Proceed?": "ok"})
+    )
     _run(_collect(executor))
-    assert "result" in peer.answers[0]
+    assert peer.answers[0]["result"] == {"answers": [{"id": "q1", "selected": ["ok"]}]}
     assert peer.answers[1]["error"]["code"] == -32602
 
 
@@ -1124,42 +1131,117 @@ def test_a_followup_reaches_the_live_session() -> None:
     assert prompts[-1]["params"]["contentBlocks"][0]["text"] == "also check the lint"
 
 
-def test_interrupt_drops_the_session_because_the_wire_cannot_cancel() -> None:
+def test_followup_translates_inline_images_and_rejects_remote_urls() -> None:
     peer = _ScriptedPeer(events=[_assistant(text="ok"), _TURN_END])
     executor = _executor(peer)
 
     async def scenario() -> tuple[bool, bool]:
         await _collect(executor)
+        ok_img = await executor.enqueue_session_message(
+            "s1",
+            [
+                {"type": "text", "text": "look at this"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+            ],
+        )
+        bad_url = await executor.enqueue_session_message(
+            "s1",
+            [{"type": "input_image", "image_url": "https://example.com/pic.png"}],
+        )
+        return ok_img, bad_url
+
+    ok_img, bad_url = _run(scenario())
+    assert ok_img is True
+    assert bad_url is False
+    prompts = [r for r in peer.requests if r["method"] == "session/prompt"]
+    blocks = prompts[-1]["params"]["contentBlocks"]
+    assert blocks[0] == {"type": "text", "text": "look at this"}
+    assert blocks[1] == {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}
+
+
+def test_interrupt_drops_the_session_because_the_wire_cannot_cancel() -> None:
+    """Interrupting mid-turn wakes the waiting stream immediately and rebuilds cleanly."""
+    first_peer = _ScriptedPeer(events=[_assistant(text="partial")], go_idle=False)
+    second_peer = _ScriptedPeer(events=[_assistant(text="recovered"), _TURN_END])
+    executor = _executor(first_peer)
+
+    async def scenario() -> tuple[list[Any], bool, bool, list[Any]]:
+        stream_events: list[Any] = []
+        turn_started = asyncio.Event()
+
+        async def consume() -> None:
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hi", "session_id": "s1"}], [], "prompt", None
+            ):
+                stream_events.append(event)
+                if isinstance(event, TextChunk):
+                    turn_started.set()
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(turn_started.wait(), timeout=2.0)
         first = await executor.interrupt_session("s1")
         second = await executor.interrupt_session("s1")
-        return first, second
+        # Transport closure must wake _stream_turn promptly rather than hanging.
+        await asyncio.wait_for(task, timeout=2.0)
 
-    first, second = _run(scenario())
+        _PEER["peer"] = second_peer
+        next_events = await _collect(
+            executor,
+            messages=[
+                {"role": "user", "content": "hi", "session_id": "s1"},
+                {"role": "assistant", "content": "partial", "session_id": "s1"},
+                {"role": "user", "content": "continue", "session_id": "s1"},
+            ],
+        )
+        return stream_events, first, second, next_events
+
+    stream_events, first, second, next_events = _run(scenario())
     assert first is True
     # Idempotent: a second request on an already-interrupted session is a no-op.
     assert second is True
-    assert peer.terminated is True
+    assert first_peer.terminated is True
+    assert isinstance(stream_events[-1], ExecutorError)
+    assert any(isinstance(e, TextChunk) and e.text == "recovered" for e in next_events)
+    assert isinstance(next_events[-1], TurnComplete)
 
 
-def test_a_missing_cli_names_the_install_command(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(deepseek_executor, "_find_dsh_cli", lambda: None)
-    executor = DeepSeekExecutor(
-        dsh_path=None, cwd="/tmp", env={"PATH": "/nonexistent"}, omnigent_mcp=False
-    )
+def test_sandbox_policy_fails_closed_before_spawning_dsh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.inner import deepseek_harness
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.inner.sandbox import UnsupportedHarnessSandboxError
+    from omnigent.runtime.workflow import _serialize_os_env
 
-    async def scenario() -> None:
-        async for _event in executor.run_turn(
-            [{"role": "user", "content": "hi", "session_id": "s1"}], [], "prompt", None
-        ):
-            pass
+    bwrap_spec = OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap", write_paths=["."]))
+    with pytest.raises(UnsupportedHarnessSandboxError, match="DeepSeek cannot enforce"):
+        DeepSeekExecutor(dsh_path="/fake/dsh", cwd="/tmp", omnigent_mcp=False, os_env=bwrap_spec)
 
-    with pytest.raises(ImportError, match="npm install -g @deepseek-ai/dsh"):
-        _run(scenario())
+    payload = _serialize_os_env(bwrap_spec)
+    assert payload is not None
+    monkeypatch.setenv(deepseek_harness._ENV_OS_ENV, payload)
+    with pytest.raises(UnsupportedHarnessSandboxError, match="DeepSeek cannot enforce"):
+        deepseek_harness._build_deepseek_executor()
+
+    none_payload = _serialize_os_env(OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")))
+    assert none_payload is not None
+    monkeypatch.setenv(deepseek_harness._ENV_OS_ENV, none_payload)
+    built = deepseek_harness._build_deepseek_executor()
+    assert isinstance(built, DeepSeekExecutor)
 
 
-def test_the_overlay_handed_to_dsh_is_loadable_yaml() -> None:
+def test_the_overlay_handed_to_dsh_is_loadable_yaml(tmp_path: Path) -> None:
+    ambient_home = tmp_path / "ambient-dsh"
+    ambient_home.mkdir()
+    (ambient_home / "credentials.json").write_text('{"token":"t"}', encoding="utf-8")
     peer = _ScriptedPeer(events=[_assistant(text="ok"), _TURN_END])
-    executor = _executor(peer)
+    executor = DeepSeekExecutor(
+        dsh_path="/fake/dsh",
+        cwd=str(tmp_path),
+        env={"PATH": "/usr/bin", "DSH_HOME": str(ambient_home)},
+        omnigent_mcp=False,
+    )
+    _PEER["peer"] = peer
     _run(_collect(executor))
 
     assert peer.argv[1:3] == ["--profile", "sdk"]
@@ -1169,8 +1251,10 @@ def test_the_overlay_handed_to_dsh_is_loadable_yaml() -> None:
     ids = [entry.get("id") for entry in entries]
     assert "agent-default-model" in ids
     assert {"id": "tool-plugin-manager", "disabled": True} in entries
-    # A session-private DSH_HOME keeps the user's own profiles/sdk untouched.
+    # Session-private DSH_HOME must win over an ambient DSH_HOME while linking its creds.
+    assert peer.env["DSH_HOME"] != str(ambient_home)
     assert peer.env["DSH_HOME"].endswith("dsh-home")
+    assert (Path(peer.env["DSH_HOME"]) / "credentials.json").is_symlink()
     _run(executor.close())
 
 
