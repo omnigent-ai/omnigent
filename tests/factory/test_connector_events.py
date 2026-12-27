@@ -2,15 +2,17 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
 from omnigent.factory.connectors import github, jira, linear, pagerduty
 from omnigent.factory.connectors.types import (
+    CAPABILITIES,
     CheckpointState,
     PageResult,
     ProviderResponseError,
+    RuleProvider,
     ScopeDeniedError,
     WatchSpec,
     interrupted_page,
@@ -18,6 +20,7 @@ from omnigent.factory.connectors.types import (
     timestamp,
     unseen_occurrences,
 )
+from omnigent.factory.managed_tasks import RULE_PROVIDERS
 
 TIME = "2026-01-01T00:00:00Z"
 URL = "https://example.com/items/1"
@@ -488,3 +491,8 @@ def test_throttling_preserves_scope_and_checkpoint(
     else:
         with pytest.raises(ScopeDeniedError):
             parse_response()
+
+
+def test_rule_providers_match_the_provider_table() -> None:
+    # The static Literal and the capability map must stay in step with the provider table.
+    assert get_args(RuleProvider) == RULE_PROVIDERS == tuple(CAPABILITIES)

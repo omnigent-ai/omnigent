@@ -414,6 +414,17 @@ def test_post_ticket_link_codec_keeps_unknown_keys(connections: Any) -> None:
     assert store.get(project, rule.id) == rule
 
 
+def test_rule_put_drops_a_field_named_extra(connections: Any) -> None:
+    _, project, beta, tasks, _ = connections
+    rule = _rule(project, _task(tasks), "github", "current")
+    unknown = {"future": 1, "extra": "dropped"}
+    rule = replace(rule, extra=unknown, destination=replace(rule.destination, extra=unknown))
+    assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
+    stored = beta.get_doc_after_gate(project, "connection_rule", rule.id).payload
+    assert stored["future"] == stored["destination"]["future"] == 1
+    assert "extra" not in stored and "extra" not in stored["destination"]
+
+
 async def _walk(server: Any, user: str, *, provider: str | None, limit: int) -> list[str]:
     project = server[2]
     seen: list[str] = []
