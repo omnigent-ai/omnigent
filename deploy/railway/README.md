@@ -22,7 +22,7 @@ No manual infrastructure configuration is required.
 - **Authentication** — built-in accounts provider with a user-defined
   admin password.
   
-For custom infrastructure setup, see [Manual deployment](#manual-deployment) below.
+For custom infrastructure setup, see Manual deployment.
 
 ## Manual deployment
 
@@ -172,13 +172,3 @@ Railway Hobby plan: ~$5/month base + per-minute CPU/memory usage. A lightly
 loaded Omnigent instance (few concurrent users) typically stays under
 $10–15/month total including the Postgres plugin.
 
-## Publishing the template
-
-One-time setup done by the repo owner after the repository is public:
-
-1. Go to `railway.com/new/template` and click **Create template**.
-2. Point it at `github.com/omnigent-ai/omnigent`.
-3. Select the **Postgres** plugin.
-4. Pre-fill default env vars with descriptions for the optional OIDC fields.
-5. Click **Publish**. Copy the generated deploy URL and update the badge at the
-   top of this file and in `deploy/README.md`.
