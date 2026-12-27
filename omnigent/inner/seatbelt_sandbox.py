@@ -760,6 +760,7 @@ def _build_profile(
             # Argument sysctls can fall back to pidinfo on other processes.
             "(deny process-info-pidinfo (require-not (target self)))",
             "(allow signal (target self))",
+            "(allow signal (target same-sandbox))",
             "",
             ";; Mach / IPC / sysctl baseline. Verified empirically as the",
             ";; minimum needed for the Python helper to boot and run user",
