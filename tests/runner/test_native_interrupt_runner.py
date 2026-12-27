@@ -150,7 +150,11 @@ async def register_parked_forwarder() -> AsyncIterator[Callable[[str], asyncio.T
 
 
 def test_native_cancel_capability_follows_stop_registry() -> None:
-    """Parent cancel capability must track ``_UNIFORM_STOP`` plus Claude."""
+    """Parent cancel capability must track ``_UNIFORM_STOP`` plus Claude.
+
+    A Claude Code sub-agent runs inside its parent's Claude process, so only
+    its parent can stop it.
+    """
     from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
     from omnigent.runner.native.interrupt import (
         _UNIFORM_STOP,
@@ -164,7 +168,8 @@ def test_native_cancel_capability_follows_stop_registry() -> None:
         else:
             assert capability == "best_effort", agent.key
         if agent.subagent_wrapper_label:
-            assert native_cancel_capability(agent.subagent_wrapper_label) == capability
+            expected = "parent_owned" if agent.key == "claude" else capability
+            assert native_cancel_capability(agent.subagent_wrapper_label) == expected
 
     assert native_cancel_capability(None) == "inprocess"
     assert native_cancel_capability("not-a-native-wrapper") == "inprocess"
@@ -977,26 +982,43 @@ async def test_codex_interrupt_defers_to_the_runner_turn_while_codex_runs_no_tur
         }
 
 
-@pytest.mark.asyncio
-async def test_claude_stop_is_idempotent_without_advertised_tmux(
-    monkeypatch: pytest.MonkeyPatch,
-    register_parked_forwarder: Callable[[str], asyncio.Task[None]],
+def _claude_stop_without_advertised_tmux(
+    monkeypatch: pytest.MonkeyPatch, labels: dict[str, str] | None
 ) -> None:
-    """An already-absent Claude pane still completes stop teardown, forwarder included."""
+    """Make Claude's kill find no advertised tmux and the label lookup return *labels*."""
     import omnigent.harnesses.claude_native.bridge as claude_bridge
-    from omnigent.runner.native import interrupt as interrupt_mod
 
     async def _fake_bridge_id(*, server_client: Any, session_id: str) -> str:
         del server_client, session_id
         return "bridge123"
+
+    async def _fake_labels(*, server_client: Any, session_id: str) -> dict[str, str] | None:
+        del server_client, session_id
+        return labels
 
     def _absent(bridge_dir: Any, *, timeout_s: float) -> None:
         del bridge_dir, timeout_s
         raise claude_bridge.TmuxSessionNotAdvertised("not advertised")
 
     monkeypatch.setattr(interrupt_mod, "_claude_native_bridge_id_for_session", _fake_bridge_id)
+    monkeypatch.setattr(interrupt_mod, "_session_labels_or_none", _fake_labels)
     monkeypatch.setattr(claude_bridge, "bridge_dir_for_bridge_id", lambda bridge_id: bridge_id)
     monkeypatch.setattr(claude_bridge, "kill_session", _absent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "labels",
+    [{"omnigent.wrapper": "claude-code-native-ui"}, None],
+    ids=["top_level_session", "label_lookup_failed"],
+)
+async def test_claude_stop_is_idempotent_without_advertised_tmux(
+    monkeypatch: pytest.MonkeyPatch,
+    register_parked_forwarder: Callable[[str], asyncio.Task[None]],
+    labels: dict[str, str] | None,
+) -> None:
+    """An already-absent Claude pane still completes stop teardown, forwarder included."""
+    _claude_stop_without_advertised_tmux(monkeypatch, labels)
 
     runner, captured = _make_runner()
     forwarder = register_parked_forwarder("conv_cn")
@@ -1007,6 +1029,28 @@ async def test_claude_stop_is_idempotent_without_advertised_tmux(
     assert captured["wake_calls"][-1]["confirmed_cancellation"] is True
     assert forwarder.cancelled()
     assert "conv_cn" not in orchestration._AUTO_FORWARDER_TASKS
+
+
+@pytest.mark.asyncio
+async def test_claude_stop_refuses_subagent_without_its_own_pane(
+    monkeypatch: pytest.MonkeyPatch,
+    register_parked_forwarder: Callable[[str], asyncio.Task[None]],
+) -> None:
+    """A Claude Code sub-agent has no pane, so a missing pane is not proof it stopped."""
+    _claude_stop_without_advertised_tmux(
+        monkeypatch, {"omnigent.wrapper": "claude-code-native-ui-subagent"}
+    )
+
+    runner, captured = _make_runner()
+    forwarder = register_parked_forwarder("conv_cn_sub")
+    resp = await runner.stop("claude-native", "conv_cn_sub")
+
+    assert resp is not None and resp.status_code == 409
+    assert json.loads(bytes(resp.body))["error"] == "claude_native_subagent_stop_unsupported"
+    assert captured["wakes"] == []
+    assert [e for _, e in captured["published"] if e.get("status") == "idle"] == []
+    assert not forwarder.done()
+    assert orchestration._AUTO_FORWARDER_TASKS["conv_cn_sub"] is forwarder
 
 
 @pytest.mark.asyncio

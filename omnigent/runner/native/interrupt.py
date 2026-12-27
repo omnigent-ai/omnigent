@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Protocol
 import httpx
 from fastapi.responses import JSONResponse, Response
 
+from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runner.native.orchestration import (
     _SESSION_LABEL_LOOKUP_TIMEOUT_SECONDS,
@@ -317,16 +318,21 @@ def native_cancel_capability(wrapper_label: str | None) -> str:
     wrapper label:
 
     * ``"stop"`` — Claude's dedicated stop, or a key in :data:`_UNIFORM_STOP`
+    * ``"parent_owned"`` — a Claude Code sub-agent, which runs inside its
+      parent's Claude Code process and has no pane Omnigent can stop
     * ``"best_effort"`` — remaining native agents (Codex/Pi/OpenCode alias
       stop to interrupt; Antigravity has no stop handler)
     * ``"inprocess"`` — no native agent for this label
 
     :param wrapper_label: The work entry's ``omnigent.wrapper`` value.
-    :returns: One of ``"stop"``, ``"best_effort"``, or ``"inprocess"``.
+    :returns: One of ``"stop"``, ``"parent_owned"``, ``"best_effort"``, or
+        ``"inprocess"``.
     """
     agent = native_agent_for_cancel(wrapper_label)
     if agent is None:
         return "inprocess"
+    if agent.key == "claude" and wrapper_label == agent.subagent_wrapper_label:
+        return "parent_owned"
     if agent.key == "claude" or agent.key in _UNIFORM_STOP:
         return "stop"
     return "best_effort"
@@ -705,6 +711,23 @@ class NativeInterruptRunner:
         try:
             await asyncio.to_thread(kill_session, bridge_dir, timeout_s=1.0)
         except TmuxSessionNotAdvertised:
+            labels = await _session_labels_or_none(
+                server_client=self._server_client, session_id=conv_id
+            )
+            wrapper_label = (labels or {}).get(WRAPPER_LABEL_KEY)
+            if native_cancel_capability(wrapper_label) == "parent_owned":
+                # A Claude Code sub-agent never has its own pane, so a missing
+                # pane does not mean it stopped.
+                return JSONResponse(
+                    status_code=409,
+                    content={
+                        "error": "claude_native_subagent_stop_unsupported",
+                        "detail": (
+                            "This Claude Code sub-agent runs inside its parent's "
+                            "Claude Code process and cannot be stopped on its own."
+                        ),
+                    },
+                )
             self._logger.debug("claude-native stop: no live tmux for %s", conv_id)
         except RuntimeError as exc:
             return JSONResponse(

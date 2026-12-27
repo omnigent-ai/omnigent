@@ -7984,6 +7984,7 @@ async def _drive_cancel_matrix_row(
                 json={
                     "id": child_id,
                     "parent_session_id": parent_id,
+                    "status": status,
                     "labels": {"omnigent.wrapper": wrapper_label},
                 },
             )
@@ -8303,6 +8304,35 @@ async def test_cancel_evicted_native_subagent_503_is_unconfirmed() -> None:
     )
     assert posts == [{"type": "stop_session", "data": {}}]
     _assert_unconfirmed_hard_stop(output, task_id=child_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("evicted", [False, True], ids=["active_entry", "evicted_entry"])
+async def test_sys_cancel_task_reports_claude_subagent_not_cancelled(evicted: bool) -> None:
+    """A Claude Code sub-agent runs inside its parent's process, so cancel must not claim it.
+
+    Its session has no pane: a ``stop_session`` would find nothing to kill and
+    report the still-running sub-agent as cancelled.
+    """
+    parent_id = "conv_parent_claude_subagent"
+    child_id = "conv_child_claude_subagent"
+    posts, output = await _drive_cancel_matrix_row(
+        parent_id=parent_id,
+        child_id=child_id,
+        wrapper_label="claude-code-native-ui-subagent",
+        status="running",
+        http_status=204,
+        evicted=evicted,
+        requesting_parent=parent_id,
+    )
+    assert posts == []
+    assert isinstance(output, dict), output
+    assert output["cancelled"] is False
+    assert output["cancel_requested"] is False
+    assert output["cancel_confirmed"] is False
+    assert output["task_id"] == child_id
+    assert output["status"] == "running"
+    assert "may still be running" in output["message"]
 
 
 def test_session_status_to_task_status_maps_known_values() -> None:

@@ -11911,6 +11911,25 @@ def _best_effort_cancel_result(task_id: str, status: str) -> str:
     )
 
 
+def _parent_owned_cancel_result(task_id: str, status: str) -> str:
+    """Return the cancel result for a sub-agent only its parent process can stop."""
+    return json.dumps(
+        {
+            "cancelled": False,
+            "cancel_requested": False,
+            "cancel_confirmed": False,
+            "task_id": task_id,
+            "status": status,
+            "message": (
+                "Not cancelled: this Claude Code sub-agent runs inside its parent's "
+                "Claude Code process, so Omnigent cannot stop it and it may still be "
+                "running. Stop it from Claude Code instead, for example with TaskStop "
+                "for a background agent."
+            ),
+        }
+    )
+
+
 def _unconfirmed_hard_stop_result(task_id: str, *, status: str) -> str:
     """Return an explicit failed-to-confirm hard-stop.
 
@@ -12005,6 +12024,7 @@ async def _cancel_evicted_native_subagent(
     and the wrapper must name a harness with a runner-side hard-stop — an
     evicted entry means the parent no longer knows the child's state, so
     trusting the caller's task id alone could stop someone else's session.
+    An owned Claude Code sub-agent gets an explicit not-cancelled result.
     """
     from omnigent.runner.native.interrupt import native_cancel_capability
 
@@ -12019,13 +12039,18 @@ async def _cancel_evicted_native_subagent(
     snapshot = resp.json()
     labels = snapshot.get("labels") if isinstance(snapshot, dict) else None
     wrapper = labels.get(_SESSION_WRAPPER_LABEL_KEY) if isinstance(labels, dict) else None
+    capability = native_cancel_capability(wrapper) if isinstance(wrapper, str) else None
     if (
         not isinstance(snapshot, dict)
         or snapshot.get("parent_session_id") != conversation_id
-        or not isinstance(wrapper, str)
-        or native_cancel_capability(wrapper) != "stop"
+        or capability not in ("stop", "parent_owned")
     ):
         return f"Error: no in-flight task with task_id {task_id}"
+    if capability == "parent_owned":
+        status = snapshot.get("status")
+        return _parent_owned_cancel_result(
+            task_id, status if isinstance(status, str) else "unknown"
+        )
     # A 503 is a failed kill, not proof the pane is gone. Report an explicit
     # unconfirmed result rather than ``absent`` / a cached terminal status.
     status_code, stop_error = await _post_session_stop(server_client, task_id)
@@ -12064,6 +12089,9 @@ async def _cancel_subagent_task(
       in-process harnesses — POST ``interrupt``. No runner-side
       hard-stop is wired for them, so the result is reported
       best-effort rather than implying process termination.
+    * Claude Code sub-agents — nothing is posted. They run inside the
+      parent's Claude Code process, so the result says the sub-agent was
+      not cancelled and must be stopped from Claude Code.
 
     :param args: Tool arguments containing ``task_id`` or
         ``handle_id``, e.g. ``{"task_id": "conv_child456"}``.
@@ -12102,6 +12130,8 @@ async def _cancel_subagent_task(
     )
     if entry.status not in ("launching", "running", "waiting") and not can_stop_failed:
         return _cached_subagent_cancel_result(str(task_id), entry.status)
+    if capability == "parent_owned":
+        return _parent_owned_cancel_result(str(task_id), entry.status)
     if server_client is None:
         return "Error: sys_cancel_task requires server access for sub-agent tasks"
 
