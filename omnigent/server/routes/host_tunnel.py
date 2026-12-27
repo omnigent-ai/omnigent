@@ -937,10 +937,7 @@ async def _send_connection_error(
 async def _mark_host_offline(host_store: HostStore, host_id: str) -> bool:
     """Mark a host offline, shielded from cancellation and bounded by the cleanup timeout.
 
-    :param host_store: Store that owns the host row.
-    :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
-    :returns: ``True`` if the write timed out; its worker then skips the write
-        unless it already holds the row lock.
+    :returns: ``True`` on timeout; the worker then skips unless it already holds the row lock.
     """
     offline_cancelled = threading.Event()
     with anyio.move_on_after(_DISCONNECT_CLEANUP_TIMEOUT_S, shield=True) as offline_scope:
