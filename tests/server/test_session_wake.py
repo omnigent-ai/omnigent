@@ -49,6 +49,7 @@ from omnigent.server.managed_hosts import (
     launch_managed_host,
     new_move_claim,
 )
+from omnigent.server.routes._sessions.common import _session_sandbox_status_cache
 from omnigent.server.routes._sessions.helpers import _launch_runner_on_host
 from omnigent.server.routes._sessions.orchestration import (
     _run_managed_launch,
@@ -59,7 +60,12 @@ from omnigent.stores.conversation_store import ConversationNotFoundError
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.statements import recorded_statements
-from tests.server.helpers import FakeRunnerWebSocket, FakeSandboxLauncher, HostStartInvocation
+from tests.server.helpers import (
+    FakeRunnerWebSocket,
+    FakeSandboxLauncher,
+    HostStartInvocation,
+    start_session_stream_collector,
+)
 
 
 @pytest.fixture
@@ -746,6 +752,78 @@ async def test_host_move_during_recovery_read_leaves_previous_host_untouched(
         current = env.session()
         assert (current.host_id, current.runner_id) == ("b" * 32, None)
         assert session_wake.wake_start_failures.get(env.conv.id) is None
+
+
+@pytest.mark.parametrize("mutation", ["move-claim", "starting-runner", "delete"])
+async def test_pinned_resume_refusal_preserves_the_winning_binding_without_failure(
+    sqlite_db_uri: str, tmp_path: Path, mutation: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A move after resume must settle without waiting or publishing failure on the old host."""
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S", 0.05
+    )
+    async with wake_environment(sqlite_db_uri) as env:
+        env.stop_host()
+        engine = get_or_create_engine(sqlite_db_uri)
+        entered, release = threading.Event(), threading.Event()
+        resumed_reads = 0
+
+        def pause_launch_read(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            nonlocal resumed_reads
+            if (
+                env.provider.resumed
+                and statement.startswith("SELECT")
+                and current_query_name() == "omnigent.conversation_store.select_conversation_by_id"
+            ):
+                resumed_reads += 1
+                # The wake refreshes once after resume, then launch admission reads under its lock.
+                if resumed_reads == 2:
+                    entered.set()
+                    assert release.wait(10), "launch admission was not released"
+
+        async def wake() -> str:
+            with recorded_statements(
+                sqlite_db_uri,
+                own_work_only=True,
+                path=tmp_path / f"wake-refusal-{mutation}.jsonl",
+            ):
+                return await _start(env, "background", expected_host_id=env.host_id)
+
+        collector = await start_session_stream_collector(env.conv.id)
+        event.listen(engine, "before_cursor_execute", pause_launch_read)
+        task = asyncio.create_task(wake())
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert resumed_reads == 2 and len(env.provider.resumed) == 1
+            assert len(env.peers) == 2
+            if mutation == "delete":
+                assert await env.store.delete_conversation(env.conv.id)
+                winner = None
+            else:
+                env.store.set_host_id(env.conv.id, "b" * 32, workspace="/other")
+                env.store.set_runner_id(
+                    env.conv.id, new_move_claim() if mutation == "move-claim" else "new-runner"
+                )
+                winner = env.session()
+            release.set()
+            outcome = await asyncio.wait_for(task, 5)
+            stages = []
+            while not stages or stages[-1] not in {"failed", "ready"}:
+                published = await collector.next_event()
+                if published["type"] == "session.sandbox_status":
+                    stages.append(published["stage"])
+            assert outcome == "host_changed"
+            assert env.store.get_conversation(env.conv.id) == winner
+            assert session_wake.wake_start_failures.get(env.conv.id) is None
+            assert "failed" not in stages and stages[-1] == "ready"
+            assert _session_sandbox_status_cache.get(env.conv.id) is None
+            assert all(not peer.started for peer in env.peers)
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            event.remove(engine, "before_cursor_execute", pause_launch_read)
+            await collector.stop()
+            _session_sandbox_status_cache.pop(env.conv.id, None)
 
 
 @pytest.mark.parametrize("profiled", [False, True], ids=["unprofiled", "profiled"])

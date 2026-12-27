@@ -8142,6 +8142,9 @@ def _persist_managed_binding(
     snapshot = sandbox_profile or (
         sandbox_profiles.get_session_snapshot(session_id) if sandbox_profiles is not None else None
     )
+    host_binding_options: dict[str, Any] = (
+        {"expected_host_id": expected_host_id} if expected_host_id is not None else {}
+    )
     conv: Conversation | None = None
     try:
         if snapshot is None and held_runner_id is not None:
@@ -8150,11 +8153,11 @@ def _persist_managed_binding(
                 managed.host_id,
                 managed.workspace,
                 expected_runner_id=held_runner_id,
-                expected_host_id=expected_host_id,
+                **host_binding_options,
             )
         elif snapshot is None:
             conv = conversation_store.set_host_id(
-                session_id, managed.host_id, managed.workspace, expected_host_id=expected_host_id
+                session_id, managed.host_id, managed.workspace, **host_binding_options
             )
         else:
             conversation_store.bind_profiled_host(
@@ -8163,7 +8166,7 @@ def _persist_managed_binding(
                 managed.workspace,
                 snapshot,
                 expected_runner_id=held_runner_id,
-                expected_host_id=expected_host_id,
+                **host_binding_options,
             )
     except ConversationHostChangedError as exc:
         raise _ManagedHostBindingSuperseded from exc

@@ -6897,13 +6897,10 @@ async def _bind_and_launch_managed_runner(
     (the delete route could not see the host binding yet). Settles
     the tracker on every path.
 
-    A launch failure after the host is online also tears the sandbox
-    down — UNLESS *relaunch_host* is set: that means ``managed.host_id``
-    is an existing, persistent host identity getting a new sandbox
-    generation, not a fresh one minted for this launch, so a failed
-    generation is left alone (same reasoning as a failed wake: the
-    identity is the user's, not this attempt's to destroy) rather than
-    torn down.
+    A launch failure after the host is online tears the sandbox down.
+    Relaunches normally preserve their existing host identity and volume.
+    A pinned relaunch that loses its host binding also rolls back its unused
+    generation, preserving a host still bound to another session.
 
     :param session_id: Session/conversation identifier.
     :param managed: The provision result (host id + workspace).
@@ -8691,6 +8688,15 @@ async def _run_managed_wake(
                 host_conn,
                 expected_host_id=expected_host_id,
             )
+            if expected_host_id is not None and launch_attempt.error_code in {
+                "session_binding_changed",
+                "session_not_found",
+            }:
+                if (launch := tracker.get(session_id)) is not None:
+                    launch.superseded = True
+                tracker.finish(session_id)
+                _publish_sandbox_status(session_id, "ready")
+                return
             if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
                 reason = launch_attempt.error or "harness not configured on the sandbox host"
                 tracker.fail(session_id, reason)
