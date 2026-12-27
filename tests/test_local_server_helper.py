@@ -26,7 +26,16 @@ def test_isolated_process_env_keeps_the_suite_harness_root(tmp_path: Path) -> No
     assert "OMNIGENT_HARNESS_TMP_PARENT" not in removed
 
 
-def test_startup_exit_reports_log_and_reaps_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "startup-marker",
+        "Error: Cannot start server on 127.0.0.1:1: port is unavailable (Address already in use).",
+    ],
+)
+def test_startup_exit_reports_log_and_reaps_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str
+):
     children = []
     real_popen = subprocess.Popen
 
@@ -39,13 +48,13 @@ def test_startup_exit_reports_log_and_reaps_child(tmp_path: Path, monkeypatch: p
     with pytest.raises(AssertionError) as error:
         with isolated_local_server(
             tmp_path,
-            bootstrap="print('startup-marker', flush=True); raise SystemExit(23)",
+            bootstrap=f"print({marker!r}, flush=True); raise SystemExit(23)",
             health_timeout=30,
             poll_interval=0.02,
         ):
             pytest.fail("a failed child must not be yielded as a healthy server")
     assert "Server exited with code 23" in str(error.value)
-    assert "startup-marker" in str(error.value)
+    assert marker in str(error.value)
     assert len(children) == 1 and children[0].returncode == 23
 
 
