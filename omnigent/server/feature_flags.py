@@ -105,6 +105,7 @@ class Feature(StrEnum):
     PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_AGENT_ROLE_MENTIONS = "factory_agent_role_mentions"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
@@ -796,6 +797,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         follows=Feature.FACTORY,
     ),
     FeatureDefinition(
+        feature=Feature.FACTORY_AGENT_ROLE_MENTIONS,
+        description="Relay ticket comments from agents to the project roles they mention",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+        follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY_OUTBOX_ELECTION,
         description="Elect a timed notification scanner where replicas can save remote turns",
         owner="server",
@@ -986,8 +995,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         feature=Feature.MANAGED_RESUME_SINGLE_FLIGHT,
         description=(
             "Resume a dormant managed host once across server replicas: each resume claims "
-            "a shared lease, and a wake no request started skips a running sandbox whose "
-            "host is live on another replica"
+            "a shared lease and compatible same-session wakes share a task. Automatic "
+            "wakes with provider status for that sandbox leave running sandboxes alone and defer "
+            "when status is unknown or lookup fails; only confirmed stopped status "
+            "permits restart. Sandboxes without a status hook resume as before. Automatic "
+            "wakes do not repair a dead host process in a running sandbox; explicit "
+            "repair and host-preserving resumes keep their existing behavior"
         ),
         owner="server",
         review_by_release="0.34.0",

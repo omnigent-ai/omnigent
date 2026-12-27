@@ -54,8 +54,11 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.managed_tasks import manager_ownership_policy, request_managed_tasks
-from omnigent.factory.slack_manager_edits import manager_mutation_guard
+from omnigent.factory.managed_tasks import (
+    manager_mutation_guard,
+    manager_ownership_policy,
+    request_managed_tasks,
+)
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime import pending_elicitations
@@ -1686,12 +1689,15 @@ def create_scheduled_tasks_router(
         host = await asyncio.to_thread(host_store.get_host, conv.host_id)
         if host is None or host.sandbox_provider is None:
             return None
-        from omnigent.server.managed_hosts import host_slice_key_enabled
+        from omnigent.server.managed_hosts import sandbox_route_host_id
         from omnigent.server.routes._host_launch import _deployment_is_sharded
 
-        if _deployment_is_sharded() and not host_slice_key_enabled(conv.labels, conv.host_id):
+        route = sandbox_route_host_id(
+            conv.labels, conv.host_id, host, sharded=_deployment_is_sharded()
+        )
+        if route is None:
             raise OmnigentError(_UNKEYED_SANDBOX_REMINDER_MSG, code=ErrorCode.INVALID_INPUT)
-        return conv.host_id
+        return route
 
     def _require_mcp_services_fit_session(
         request: Request, session: Conversation, services: tuple[str, ...]
@@ -4259,6 +4265,13 @@ def create_scheduled_tasks_router(
                 {"durable": False, "reason": "a timer set in a collaborator's turn isn't saved"}
             )
         agent_id = conv.agent_id
+        from omnigent.server.scheduled.fire import timer_route_host_id
+
+        # The replica that claims the timer: the session's host, or the workspace's default
+        # route for a sandbox that doesn't route by its own id.
+        route_host_id = await asyncio.to_thread(
+            timer_route_host_id, getattr(request.app.state, "host_store", None), conv
+        )
         interval = max(1, math.ceil(seconds))
         fire_at = math.ceil(time.time() + seconds)
 
@@ -4281,8 +4294,8 @@ def create_scheduled_tasks_router(
                     timezone="UTC",
                     session_mode="continue",
                     session_id=conv.id,
-                    # Runs route to the replica holding the session's host.
-                    host_id=conv.host_id,
+                    # Runs route to the replica that claims the session's route.
+                    host_id=route_host_id,
                     first_run_at=fire_at,
                     kind="timer",
                     # Firings fall at the anchor plus whole intervals, the first at fire_at.
