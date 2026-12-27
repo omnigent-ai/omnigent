@@ -394,6 +394,8 @@ async def answer_session_prompt(
             reply = prepared.reply
             return reply.model_dump()
         assert prepared.body is not None
+        # Peers compare this absolute deadline without skew correction; synchronized clocks
+        # must leave room for transit and authorization within the ten-second budget.
         body = prepared.body.model_copy(update={"deadline_epoch": time.time() + 10.0})
         from omnigent.planes.inprocess import InProcessTurnDelivery
 
@@ -552,7 +554,8 @@ async def _receive_prompt_answer(
         return caller, canonical, target, client, tuple(parents), ancestry
 
     # Timeout may abandon this read-only pass; only its awaited continuation can send.
-    caller, answer, target, client, parents, ancestry = await asyncio.to_thread(authorize)
+    with factory.bounded_session_reads(_ANSWER_AUTHORIZATION_LABEL_KEYS):
+        caller, answer, target, client, parents, ancestry = await asyncio.to_thread(authorize)
 
     found = await to_thread_joined(
         pending_elicitations.lookup, answer.elicitation_id, conversation_id=target.id

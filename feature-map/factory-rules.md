@@ -19,6 +19,11 @@ kind an approval references become proposal cards only the owner can accept.
   attribution in the session, and log only IDs, action and delivery outcome.
   Cross-replica answering needs host-routed transport, which is not enabled by
   the default production plane constructor. Unsupported transports fail closed.
+  Delivery uses an absolute wall-clock deadline across the source, receiver and
+  runner, with no skew correction. Keep clocks synchronized: skew plus transit
+  and authorization time must fit the remaining 10 s admission budget. An ahead
+  clock can refuse early; a behind clock can admit after the source's deadline.
+  The 15 s client timeout does not compensate for clock skew.
 
 - `navigation`: `tab=rules` selects Config. Its seven sections are Mandate (the
   default), Stages, Ticket kinds, Approvals, Agent teams, Ownership & access, and Advanced. The

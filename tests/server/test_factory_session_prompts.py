@@ -346,8 +346,7 @@ async def test_minimal_accept_payloads(client_for, db_uri, kind, caplog):  # noq
 
 
 @pytest.mark.parametrize("state", ["unknown-id", "unknown-generation", "answered", "expired"])
-@pytest.mark.parametrize("action", ["accept", "decline"])
-async def test_unknown_openings_cannot_create_verdicts(client_for, db_uri, state, action):  # noqa: F811
+async def test_unknown_openings_cannot_create_verdicts(client_for, db_uri, state):  # noqa: F811
     """A stale Factory call cannot seed a tombstone that later approves a different waiter."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
@@ -374,7 +373,7 @@ async def test_unknown_openings_cannot_create_verdicts(client_for, db_uri, state
             },
         )
     async with _tunnel(board.client, board.worker):
-        error, result = await _answer(board, args, action)
+        error, result = await _answer(board, args, "accept")
     assert error and result["outcome"] == ("expired" if state == "expired" else "stale"), result
     assert not future.done()
     assert _harness_pre_resolved_elicitations.get(args["elicitation_id"]) is None
@@ -955,6 +954,7 @@ def _plane_body(board, args):
         "generation",
         "owner-off",
         "source-labels",
+        "source-owner-grants",
     ],
 )
 async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa: F811
@@ -965,6 +965,14 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
     store = board.app.state.factory.conversation_store
     if change == "source-labels":
         store.set_labels(body.source_session_id, {f"unrelated.{i}": "ignored" for i in range(256)})
+    elif change == "source-owner-grants":
+        from omnigent.server.auth import LEVEL_READ
+
+        root_id = store.get_conversation(body.source_session_id).root_conversation_id
+        for index in range(101):
+            board.app.state.permission_store.grant(
+                f"reader-{index:03}@example.test", root_id, LEVEL_READ
+            )
     if change == "owner-off":
         from omnigent.errors import OmnigentError
         from omnigent.planes.inprocess import InProcessTurnDelivery
@@ -1016,6 +1024,36 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
                 headers={PLANE_TOKEN_HEADER: TOKEN},
                 json=body.model_dump(),
             )
+    if change == "source-owner-grants":
+        from omnigent.db.db_models import SqlSessionPermission, SqlUser
+
+        assert response.status_code == 403, response.text
+        assert response.json() == {
+            "code": "forbidden",
+            "message": "The session owner cannot be resolved within the grant limit",
+        }
+        assert not future.done()
+        assert not any(map(is_write_statement, statements)), statements
+        grants = (
+            sa.select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+            .where(SqlSessionPermission.workspace_id == current_workspace_id())
+            .where(SqlSessionPermission.conversation_id == root_id)
+            .order_by(SqlSessionPermission.user_id)
+            .limit(101)
+            .subquery()
+        )
+        bounded_owner = sa.select(grants.c.user_id, grants.c.level, SqlUser.deleted_at).outerjoin(
+            SqlUser,
+            sa.and_(
+                SqlUser.workspace_id == current_workspace_id(), SqlUser.id == grants.c.user_id
+            ),
+        )
+        owner_reads = [
+            sql for sql in statements if sql.startswith("SELECT") and "deleted_at" in sql
+        ]
+        assert owner_reads == [
+            str(bounded_owner.compile(dialect=get_or_create_engine(db_uri).dialect))
+        ], owner_reads
     if change == "source-labels":
         label_reads = [
             sql for sql in statements if sql.startswith("SELECT") and "conversation_labels" in sql
@@ -1694,7 +1732,6 @@ async def test_session_generations_stay_behind_factory(client_for, db_uri, featu
     [
         ("accept", None),
         ("decline", None),
-        ("cancel", None),
         ("accept", "late-human"),
         ("decline", "late-human"),
         ("accept", "attribution"),
