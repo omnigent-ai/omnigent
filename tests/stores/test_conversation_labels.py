@@ -634,6 +634,20 @@ def test_fork_does_not_inherit_archived_at_label(
     assert ARCHIVED_AT_LABEL_KEY not in forked.labels
 
 
+def test_fork_does_not_inherit_the_source_turn_actor(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A fork's turns stamp their own actor, so the source's current-turn
+    actor must not move to the fork's labels."""
+    source = conversation_store.create_conversation()
+    conversation_store.set_labels(source.id, {"omnigent.turn_actor": "editor@example.com"})
+
+    fork = conversation_store.fork_conversation(source.id)
+    forked = conversation_store.get_conversation(fork.id)
+    assert forked is not None
+    assert "omnigent.turn_actor" not in (forked.labels or {})
+
+
 def test_label_reads_use_exact_projection(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -663,6 +677,7 @@ def test_label_reads_use_exact_projection(
 
 
 # ── Sub-agent child lookup by label ────────────────────
+
 
 _WINDOW = "omnigent.stores.conversation_store.sqlalchemy_store._CHILD_LABEL_WINDOW"
 

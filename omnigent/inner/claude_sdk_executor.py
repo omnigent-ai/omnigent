@@ -80,6 +80,7 @@ from omnigent.models.claude_model_vocabulary import (
 )
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
+from omnigent.native.permission_modes import CLAUDE_PREAPPROVED_MODES
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
@@ -127,9 +128,12 @@ from .executor import (
     is_interruption_marker,
     without_tool_history,
 )
+from .model_credential import static_printf_secret as _static_printf_secret
+from .model_signing import SIGNING_REJECTED_ERROR_CODE
 from .native_attachments import (
     TEXT_INLINE_BUDGET_BYTES,
     WORKSPACE_ATTACHMENT_DIR,
+    framework_context_ids,
     framework_notices,
     materialize_workspace_attachment,
     unresolved_attachment_marker,
@@ -172,6 +176,9 @@ _REPLAYED_HISTORY_WINDOW_SHARE = 0.5
 _REPLAYED_HISTORY_BYTES_PER_TOKEN = 3
 # An image's token cost does not follow its encoded size; this also floors a PDF's estimate.
 _REPLAYED_ATTACHMENT_TOKEN_ESTIMATE = 2_000
+# The CLI echoes each user message as one stdout line, so a replayed history with many
+# images can exceed 10 MiB; this leaves headroom over the API's 32 MB request limit.
+_CLI_STDOUT_LINE_LIMIT_BYTES = 64 * 1024 * 1024
 # One text upload may fill at most this share of the context window before it
 # is delivered to the workspace instead of the prompt.
 _TEXT_UPLOAD_WINDOW_SHARE = 0.25
@@ -1643,9 +1650,6 @@ def _ensure_sdk() -> ModuleType:
 # ``_stable_tool_executor``. Every other tool (Claude Code's ``Skill`` and
 # ``ToolSearch``, or a user-configured MCP server) runs inside the CLI.
 _OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
-# Permission modes in which Omnigent's tools are pre-approved (``allowed_tools``), so the
-# CLI asks no consent for them.
-_OMNIGENT_TOOLS_PREAPPROVED_MODES = ("auto", "bypassPermissions")
 
 
 class _RelayConsents:
@@ -1884,7 +1888,7 @@ def _resolve_databricks_claude_model(profile: str | None) -> str:
     The bundled MLflow catalog is a third-party listing whose Databricks ids use
     the legacy ``databricks-`` spelling the gateway now answers with ``501 … Use
     Unity Catalog model services (v3)``. Resolve from the live Unity Catalog
-    listing as claude-native does, keeping the catalog as the last resort.
+    listing as claude-native does, using the catalog only if discovery fails.
 
     :param profile: Databricks CLI profile backing the gateway.
     :returns: The model id to launch on.
@@ -1915,6 +1919,11 @@ def _resolve_databricks_claude_model(profile: str | None) -> str:
             "falling back to the bundled catalog",
             profile,
             exc_info=True,
+        )
+    else:
+        raise model_catalog.ModelResolutionError(
+            f"Databricks profile {profile or 'DEFAULT'!r} exposes no Claude model services. "
+            "Configure an explicit model or ask a workspace admin to grant access."
         )
     resolved = model_catalog.resolve_catalog_model("databricks", family="claude").model_id
     logger.warning(
@@ -2049,31 +2058,6 @@ _STATIC_API_KEY_HELPER_CODE = (
 # Characters that would be reinterpreted by cmd.exe (``%`` / ``!`` expansion)
 # or by POSIX sh (``$`` / backtick / backslash-escape) inside double quotes.
 _UNSAFE_HELPER_PATH_CHARS = frozenset('"%!$`\n\r')
-
-
-def _static_printf_secret(command: str | None) -> str | None:
-    """Return the literal key iff *command* is Omnigent's static-key helper form.
-
-    Only an exact ``printf %s <shlex.quote(key)>`` round-trip is recognized,
-    so a user-supplied command that merely *looks* similar (e.g.
-    ``printf %s "$TOKEN"``, which a shell would expand, or anything with
-    trailing shell syntax) is never treated as a static key.
-
-    :param command: An apiKeyHelper command, e.g. ``"printf %s sk-dummy"``.
-    :returns: The literal key, or ``None`` when *command* is not that form.
-    """
-    if not command or not command.startswith("printf %s "):
-        return None
-    try:
-        parts = shlex.split(command, posix=True)
-    except ValueError:
-        return None
-    if len(parts) != 3 or parts[0] != "printf" or parts[1] != "%s" or not parts[2]:
-        return None
-    secret = parts[2]
-    if command != f"printf %s {shlex.quote(secret)}":
-        return None
-    return secret
 
 
 def _windows_static_key_helper_command(
@@ -2551,6 +2535,7 @@ def prepare_claude_cli_path(
                     allow_private_destinations=sandbox_spec.egress_allow_private_destinations,
                     require_auth=True,
                     credential_rewrites=credential_runtime.rewrites,
+                    mtls_identities=credential_runtime.mtls_identities,
                     request_body_transform=request_body_transform,
                     model_access=model_access,
                 )
@@ -2794,6 +2779,13 @@ def _resolve_skills_option(
     return None
 
 
+@dataclass
+class _FrameworkContextReceipt:
+    text: str
+    attempt_ids: tuple[str, ...]
+    injected: bool = False
+
+
 class ClaudeSDKExecutor(Executor):
     """Execute agent turns using the Claude Agent SDK.
 
@@ -2937,6 +2929,7 @@ class ClaudeSDKExecutor(Executor):
         self._model_override = model
         self._context_window = context_window
         self._permission_mode = permission_mode
+        self._factory_role_automation = False
         self._gateway = gateway
         self._databricks_profile = databricks_profile
         self._gateway_host = gateway_host.rstrip("/") if gateway_host else None
@@ -2975,7 +2968,7 @@ class ClaudeSDKExecutor(Executor):
         self._tool_retry_notifier: ToolRetryNotifier | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
-        self._pending_framework_context: dict[str, str] = {}
+        self._pending_framework_context: dict[str, _FrameworkContextReceipt] = {}
         # Session keys whose Claude harness process crashed and must not be reused.
         self._crashed_sessions: dict[str, str] = {}
         # Force-close tasks for clients evicted on turn cancellation and
@@ -3373,20 +3366,29 @@ class ClaudeSDKExecutor(Executor):
             state.model = model
         return state
 
+    def _server_reviews_automation(self, name: str) -> bool:
+        """Delegate role automation consent to the MCP gate's live Factory check."""
+        return (
+            self._factory_role_automation
+            and getattr(self, "_policy_evaluator", None) is not None
+            and name in ("sys_scheduled_task_create", "sys_scheduled_task_update")
+        )
+
     def _consented_relay_executor(
         self, tool_executor: ToolExecutor, consents: _RelayConsents
     ) -> ToolExecutor:
         """The executor a managed relay dispatches through, asking consent as the CLI would.
 
-        Outside a pre-approving permission mode a call runs only if the CLI's gate
-        approved it (see :class:`_RelayConsents`) or the same gate approves it now, so a
-        process that reads the relay's token cannot skip the consent the CLI asks for.
+        Outside pre-approving modes, calls require CLI consent. Role automations
+        delegate to mandatory server policy, which checks live Factory activation.
         """
         from claude_agent_sdk import PermissionResultAllow
 
         async def dispatch(name: str, arguments: ToolArgs) -> ToolResult:
-            if self._permission_mode not in _OMNIGENT_TOOLS_PREAPPROVED_MODES and not (
-                consents.consume(name, arguments)
+            if (
+                self._permission_mode not in CLAUDE_PREAPPROVED_MODES
+                and not self._server_reviews_automation(name)
+                and not consents.consume(name, arguments)
             ):
                 verdict = await self._can_use_tool_gate(
                     f"{_OMNIGENT_MCP_PREFIX}{name}", arguments, None
@@ -3955,13 +3957,14 @@ class ClaudeSDKExecutor(Executor):
         async def add_context(
             _payload: object, _tool_use_id: str | None, _context: object
         ) -> _JsonObject:
-            text = self._pending_framework_context.pop(session_key, "")
-            if not text:
+            receipt = self._pending_framework_context.pop(session_key, None)
+            if receipt is None or not receipt.text:
                 return {}
+            receipt.injected = True
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "UserPromptSubmit",
-                    "additionalContext": text,
+                    "additionalContext": receipt.text,
                 }
             }
 
@@ -4240,6 +4243,21 @@ class ClaudeSDKExecutor(Executor):
             self._ask_question_handler is not None
             and getattr(sdk, "HookMatcher", None) is not None
         )
+
+    def _gated_shell_via_os_tool(self) -> bool:
+        """Whether policy-gated shell goes through ``sys_os_shell`` instead of native Bash.
+
+        Native Bash runs inside the CLI's sandbox, where it can alter the CLI's own
+        configuration after a policy check. ``sys_os_shell`` runs outside that sandbox.
+        Opt in with ``OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED=1``; skills that
+        interpolate shell output then lose native Bash.
+        """
+        if (
+            os.environ.get("OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED", "").strip()
+            != "1"
+        ):
+            return False
+        return getattr(self, "_policy_evaluator", None) is not None
 
     def _base_tools(self, sdk: _ClaudeSDK) -> list[str]:
         """Native Claude Code tools exposed to the model.
@@ -4607,6 +4625,12 @@ class ClaudeSDKExecutor(Executor):
         :param perm_ctx: :class:`claude_agent_sdk.ToolPermissionContext`.
         :returns: A :class:`~claude_agent_sdk.PermissionResult`.
         """
+        if tool_name.startswith(_OMNIGENT_MCP_PREFIX) and self._server_reviews_automation(
+            tool_name.removeprefix(_OMNIGENT_MCP_PREFIX)
+        ):
+            from claude_agent_sdk import PermissionResultAllow
+
+            return PermissionResultAllow()
         policy_result = await self._evaluate_tool_call_policy(tool_name, tool_input)
         if policy_result is not None:
             # Hard DENY from policy — block before execution.
@@ -4640,6 +4664,8 @@ class ClaudeSDKExecutor(Executor):
             return
 
         session_key = self._session_key(messages)
+        if cfg.factory_role_automation is not None:
+            self._factory_role_automation = cfg.factory_role_automation
         crashed_reason = self._crashed_sessions.get(session_key)
         if crashed_reason is not None:
             yield ExecutorError(
@@ -4741,14 +4767,11 @@ class ClaudeSDKExecutor(Executor):
         # MCP tools so the agent can act autonomously without a per-call
         # human-consent gate.  ``auto`` still runs background safety
         # checks; ``bypassPermissions`` skips all gates entirely.
-        # In any other mode (``default``, ``acceptEdits``, etc.), leave
-        # ``allowed_tools`` empty so every tool call goes through the
-        # SDK's ``can_use_tool`` callback — which routes to the AP
-        # elicitation system when an elicitation handler is wired in.
+        # Other modes use SDK consent; covered Factory automations defer to server review.
         # When ``allowed_tools`` is empty the SDK omits ``--allowedTools``
         # entirely, letting Claude's normal permission flow apply.
         allowed_tools: list[str] = []
-        if self._permission_mode in _OMNIGENT_TOOLS_PREAPPROVED_MODES:
+        if self._permission_mode in CLAUDE_PREAPPROVED_MODES:
             # Allow all Omnigent MCP tools (no per-call human gate needed)
             for schema in tools:
                 raw_tname = schema.get("name")
@@ -4856,7 +4879,11 @@ class ClaudeSDKExecutor(Executor):
         # via its own conversation store.
         # Skill interpolation needs Bash, contained with the entire CLI.
         base_tools: list[str] = self._base_tools(sdk)
-        if self._prepared_cli is not None and self._prepared_cli.sandboxed:
+        if (
+            self._prepared_cli is not None
+            and self._prepared_cli.sandboxed
+            and not self._gated_shell_via_os_tool()
+        ):
             base_tools.append("Bash")
         # Bundle skills are exposed via the SDK's plugin mechanism.
         # The bundle's ``<bundle>/skills/<dir>/SKILL.md`` files are
@@ -4893,7 +4920,7 @@ class ClaudeSDKExecutor(Executor):
             "skills": resolved.skills,
             "plugins": bundle_plugins,
             "extra_args": {"no-session-persistence": None, "replay-user-messages": None},
-            "max_buffer_size": 10 * 1024 * 1024,
+            "max_buffer_size": _CLI_STDOUT_LINE_LIMIT_BYTES,
         }
         if self._system_prompt_preset == "claude_code":
             options_kwargs["system_prompt"] = {
@@ -5093,7 +5120,8 @@ class ClaudeSDKExecutor(Executor):
         transcript = client_state.transcript
         compaction_generation = transcript.generation
 
-        self._pending_framework_context[session_key] = _current_turn_notices(messages)
+        framework_context = _current_turn_framework_context(messages)
+        self._pending_framework_context[session_key] = framework_context
         if client_state is not None:
             client_state.interrupted = False
             client_state.interrupt_requested.clear()
@@ -5415,14 +5443,22 @@ class ClaudeSDKExecutor(Executor):
                             # A rejected credential can arrive with text that names no auth
                             # failure (an apiKeyHelper that minted no token), so the status
                             # counts too.
-                            rejected = error_status in {401, 403}
-                            terminal_auth_failure = rejected or is_claude_auth_failure_text(
-                                failure_text
+                            # The model signer refused the request body; no credential
+                            # change fixes it, so it gets no auth advice.
+                            signing_rejected = SIGNING_REJECTED_ERROR_CODE in failure_text
+                            rejected = error_status in {401, 403} and not signing_rejected
+                            terminal_auth_failure = not signing_rejected and (
+                                rejected or is_claude_auth_failure_text(failure_text)
                             )
                             # Keep the next step in the message too: the REPL and
                             # SDK stream render only code/message.
                             failure_line = failure_text.rstrip(_TRAILING_PUNCTUATION)
-                            if rejected:
+                            if signing_rejected:
+                                terminal_error = (
+                                    "Claude SDK model request refused by the model signing policy"
+                                    f" (status={error_status}): {failure_line}."
+                                )
+                            elif rejected:
                                 terminal_error = (
                                     "Claude SDK provider authentication failed"
                                     f" (status={error_status}): {failure_line}. {auth_remediation}"
@@ -5717,7 +5753,13 @@ class ClaudeSDKExecutor(Executor):
 
         logger.info("ClaudeSDKExecutor: turn complete")
         yield TurnComplete(
-            response=response_text, usage=turn_usage, runtime_connection=runtime_connection
+            response=response_text,
+            usage=turn_usage,
+            runtime_connection=runtime_connection,
+            framework_context_injected=framework_context.injected or None,
+            framework_context_ids=list(framework_context.attempt_ids)
+            if framework_context.injected
+            else None,
         )
 
     async def _spec_or_default_model(self) -> str | None:
@@ -6061,7 +6103,7 @@ class ClaudeSDKExecutor(Executor):
         return "\n\n".join(texts)
 
 
-def _current_turn_notices(messages: list[dict[str, Any]]) -> str:
+def _current_turn_framework_context(messages: list[dict[str, Any]]) -> _FrameworkContextReceipt:
     """Framework context for this turn: only the trailing user messages' notices.
 
     Earlier turns' notices, such as who sent them, would misattribute this turn,
@@ -6075,8 +6117,15 @@ def _current_turn_notices(messages: list[dict[str, Any]]) -> str:
         turn.insert(0, message)
         if is_interruption_marker(message):
             break
-    return "\n\n".join(
-        notice for message in turn for notice in framework_notices(message.get("content"))
+    return _FrameworkContextReceipt(
+        "\n\n".join(
+            notice for message in turn for notice in framework_notices(message.get("content"))
+        ),
+        tuple(
+            attempt_id
+            for message in turn
+            for attempt_id in framework_context_ids(message.get("content"))
+        ),
     )
 
 

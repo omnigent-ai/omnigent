@@ -382,6 +382,13 @@ describe("archiving the open session", () => {
     }: { info?: ServerInfo; parentOf?: Record<string, string> } = {},
   ) {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(
+      ["projects"],
+      [
+        { id: "Ops", name: "Ops" },
+        { id: "Payments", name: "Payments" },
+      ],
+    );
     for (const [childId, parentSessionId] of Object.entries(parentOf)) {
       qc.setQueryData(["session", childId], { parentSessionId });
     }
@@ -460,7 +467,8 @@ describe("archiving the open session", () => {
   it("starts New session in the project of the archived parent the open sub-agent leaves with", () => {
     const inProject = (session: Conversation, project: string) => ({
       ...session,
-      labels: { ...session.labels, omni_project: project },
+      project_id: project,
+      labels: { ...session.labels },
     });
     const [alpha, bravo] = SESSIONS;
     mockConversations([inProject(alpha, "Ops"), inProject(bravo, "Payments")]);

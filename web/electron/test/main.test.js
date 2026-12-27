@@ -281,6 +281,8 @@ function loadNavigationHarness({
     },
   };
   const bannerCalls = { show: [], hide: 0 };
+  const menuBuilds = []; // templates passed to Menu.buildFromTemplate
+  const copyImageCalls = []; // webContents.copyImageAt(x, y) invocations
   // The reconnect overlay's behavior is unit-tested in reconnect_overlay.test.js.
   const overlay = { hint: null, shows: [], hides: 0, raises: 0, cancel: null };
   const browserRegistryCalls = { setActive: [], closeAll: [], setOpenTabSupported: [] };
@@ -321,6 +323,7 @@ function loadNavigationHarness({
     },
     getURL: () => currentUrl,
     setWindowOpenHandler: () => {},
+    copyImageAt: (x, y) => copyImageCalls.push([x, y]),
   };
   const winListeners = new Map();
   const win = {
@@ -455,20 +458,25 @@ function loadNavigationHarness({
       return electron.createWebContentsView(opts);
     },
     Menu: {
-      buildFromTemplate: (template) => ({
-        template,
-        getMenuItemById: (id) => {
-          const find = (items) => {
-            for (const item of items ?? []) {
-              if (item.id === id) return item;
-              const nested = Array.isArray(item.submenu) ? find(item.submenu) : null;
-              if (nested) return nested;
-            }
-            return null;
-          };
-          return find(template);
-        },
-      }),
+      buildFromTemplate: (template) => {
+        menuBuilds.push(template);
+        return {
+          template,
+          popup: () => {},
+          closePopup: () => {},
+          getMenuItemById: (id) => {
+            const find = (items) => {
+              for (const item of items ?? []) {
+                if (item.id === id) return item;
+                const nested = Array.isArray(item.submenu) ? find(item.submenu) : null;
+                if (nested) return nested;
+              }
+              return null;
+            };
+            return find(template);
+          },
+        };
+      },
       setApplicationMenu: (menu) => {
         calls.appMenu = menu;
       },
@@ -740,6 +748,7 @@ function loadNavigationHarness({
         browserIpcDeps = deps;
       },
     },
+    "./macChromeAgentIpc": { registerMacChromeAgentIpc: () => {} },
     "./session-expiry": require("../src/session-expiry"),
     "./popupPolicy": {
       decideWindowOpen: () => ({ kind: "ignore" }),
@@ -821,6 +830,7 @@ function loadNavigationHarness({
     "\nmodule.exports.setBrowserHandoffTimeoutMs = (ms) => { browserHandoffTimeoutMs = ms; };" +
     "\nmodule.exports.registerConversationShownReset = registerConversationShownReset;" +
     "\nmodule.exports.registerLocalhostAccess = registerLocalhostAccess;" +
+    "\nmodule.exports.attachContextMenu = attachContextMenu;" +
     "\nmodule.exports.notificationTestApi = { retainedNotifications: () => retainedNotifications, maxRetainedNotifications: () => MAX_RETAINED_NOTIFICATIONS };" +
     "\nmodule.exports.testApi = { handleDeepLink, buildMenu, openFindBar, signOutOfServer, createWindow, createBrowserRegistryForWindow, loadServerUrl, loadSetupPage, pinWindow, setWindowServerUrl, startArcaHostConnect, pickWorkspaceForBridge, registerIpc, registerPermissions, registerSessionExpiryAccess, registerNavigationFallbacks, windows, SETUP_PAGE, SERVER_SELECTOR_V2_PAGE, disposeAuth: () => { databricksAuth?.dispose(); oidcAuth?.dispose(); for (const watch of awayWatches.values()) watch.dispose(); }, setAwayBannerDelayMs: (ms) => { awayBannerDelayMs = ms; }, setReconnectDelaysMs: (delays) => { reconnectDelaysMs = delays; }, reconnectDelaysMs: () => reconnectDelaysMs, setReconnectSlowDelayMs: (ms) => { reconnectSlowDelayMs = ms; }, reconnectSlowDelayMs: () => reconnectSlowDelayMs, setBlockedHintDelayMs: (ms) => { blockedHintDelayMs = ms; }, blockedHintDelayMs: () => blockedHintDelayMs, setServerResponseTimeoutMs: (ms) => { serverResponseTimeoutMs = ms; }, serverResponseTimeoutMs: () => serverResponseTimeoutMs, cancelReconnect };";
   const module = { exports: {} };
@@ -861,6 +871,7 @@ function loadNavigationHarness({
   api.setBrowserHandoffTimeoutMs = module.exports.setBrowserHandoffTimeoutMs;
   api.registerConversationShownReset = module.exports.registerConversationShownReset;
   api.registerLocalhostAccess = module.exports.registerLocalhostAccess;
+  api.attachContextMenu = module.exports.attachContextMenu;
   api.windows.set(win, {
     origin: new URL(serverUrl).origin,
     serverUrl,
@@ -877,6 +888,8 @@ function loadNavigationHarness({
     overlay,
     bannerCalls,
     browserRegistryCalls,
+    menuBuilds,
+    copyImageCalls,
     browserRegistryDeps: () => browserRegistryDeps,
     browserIpcDeps: () => browserIpcDeps,
     permissionPromptCalls,
@@ -4040,7 +4053,7 @@ describe("recent-server startup wiring (src/main.js)", () => {
   it("reports the local server as running only when start-local would reuse it", () => {
     assert.match(
       liveCode,
-      /ipcMain\.handle\("omnigent:get-cli-status"[\s\S]{0,300}Promise\.all\(\[[\s\S]{0,120}omnigentCli\.localServerHealthy\(\),[\s\S]{0,600}localServerRunning:\s*localUrl !== null/,
+      /ipcMain\.handle\("omnigent:get-cli-status"[\s\S]{0,300}Promise\.all\(\[[\s\S]{0,120}omnigentCli\.localServerRunningForSetup\(resolvedCliPath\(\)\),[\s\S]{0,600}localServerRunning,/,
     );
   });
 });
@@ -6790,6 +6803,96 @@ describe("browser-view teardown on server change (src/main.js)", () => {
         "close a registry with nothing open. Keep the guard.",
       ].join(" "),
     );
+  });
+});
+
+// The shell window's context menu is the ONLY copy affordance for an image the
+// SPA previews (the desktop shell owns the right-click menu; there is no
+// browser-native fallback). Without an image branch, right-clicking a previewed
+// PNG popped no menu at all, so the image could not be copied.
+describe("shell window context menu — images", () => {
+  const baseParams = {
+    misspelledWord: "",
+    dictionarySuggestions: [],
+    linkURL: "",
+    isEditable: false,
+    selectionText: "",
+    mediaType: "none",
+    hasImageContents: false,
+    x: 0,
+    y: 0,
+  };
+
+  function makeMenuHarness() {
+    const harness = loadNavigationHarness({ registerFallbacks: false });
+    harness.api.attachContextMenu(harness.win);
+    return harness;
+  }
+
+  it("pops a menu with Copy Image over an image and copies at the click point", () => {
+    const harness = makeMenuHarness();
+    try {
+      harness.emit("context-menu", {
+        ...baseParams,
+        mediaType: "image",
+        hasImageContents: true,
+        x: 40,
+        y: 50,
+      });
+      assert.equal(harness.menuBuilds.length, 1, "an image right-click must pop a menu");
+      const labels = harness.menuBuilds[0].map((item) => item.label || item.type);
+      assert.ok(
+        labels.some((label) => /copy image/i.test(String(label))),
+        `the menu over an image must offer a copy-image item (got: ${labels.join(", ")})`,
+      );
+      harness.menuBuilds[0].find((item) => item.label === "Copy Image").click();
+      assert.deepEqual(harness.copyImageCalls, [[40, 50]]);
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("keeps link items ahead of Copy Image for a linked image", () => {
+    const harness = makeMenuHarness();
+    try {
+      harness.emit("context-menu", {
+        ...baseParams,
+        linkURL: "https://example.com/page",
+        mediaType: "image",
+        hasImageContents: true,
+        x: 1,
+        y: 2,
+      });
+      assert.equal(harness.menuBuilds.length, 1);
+      // Spread into a host-realm array: the template was built inside the vm
+      // context, and deepEqual rejects cross-realm Array prototypes.
+      assert.deepEqual(
+        [...harness.menuBuilds[0].map((item) => item.label || item.type)],
+        ["Copy Link Address", "separator", "Copy Image"],
+      );
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("pops no menu for an image with no contents to copy", () => {
+    const harness = makeMenuHarness();
+    try {
+      harness.emit("context-menu", { ...baseParams, mediaType: "image" });
+      assert.equal(harness.menuBuilds.length, 0, "a broken image has nothing to copy");
+    } finally {
+      harness.cleanup();
+    }
+  });
+
+  it("still pops nothing over dead space", () => {
+    const harness = makeMenuHarness();
+    try {
+      harness.emit("context-menu", { ...baseParams });
+      assert.equal(harness.menuBuilds.length, 0);
+    } finally {
+      harness.cleanup();
+    }
   });
 });
 

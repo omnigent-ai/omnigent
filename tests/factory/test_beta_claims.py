@@ -28,7 +28,8 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import run_sweep
-from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.managed_tasks import SLACK
+from omnigent.factory.runtime import BETA_RETENTION_INTERVAL_SECONDS, FactoryRuntime
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
@@ -130,6 +131,30 @@ def test_a_moved_binding_locks_both_claims_before_any_counter(
     assert _link(store, project, binding, "C0SECOND") == Claimed(took_over=False)
     assert order[:3] == [binding, "C0SECOND", "C0FIRST"]
     assert set(order[3:]) == {"counter"}
+
+
+@pytest.mark.parametrize("legacy", [{}, {"cursor": [1]}], ids=["fresh", "legacy-cursor"])
+def test_hooked_pods_walk_claims_once_per_cycle(
+    store: SqlAlchemyBetaFactoryStore, clock: FakeClock, legacy: dict[str, Any]
+) -> None:
+    from unittest.mock import patch
+
+    if legacy:
+        store.acquire_lease("sweep", "legacy", 120, state=legacy)
+        store.release_lease("sweep", "legacy")
+
+    def tick(holder: str) -> None:
+        run_sweep(store, holder=holder, filter_projects=lambda _: set())
+
+    with patch.object(store, "next_claim_workspace", wraps=store.next_claim_workspace) as walk:
+        tick("first")
+        clock.now += BETA_RETENTION_INTERVAL_SECONDS - 1
+        tick("second")
+        tick("first")
+        assert walk.call_count == 1
+        clock.now += 1
+        tick("second")
+        assert walk.call_count == 2
 
 
 @pytest.mark.parametrize("failure", ["refusal", "cipher", "storage"])
@@ -313,7 +338,7 @@ def test_displaced_watcher_cleanup_deletes_only_its_generated_watcher(
     runtime.slack_manager_tasks = lambda: tasks
     if kind == "retargeted":
         task = tasks.update(original, prompt="Owner's unrelated work")
-    cleanup_pending_manager(runtime, project, binding, payload, actor=None)
+    cleanup_pending_manager(runtime, project, binding, payload, actor=None, provider=SLACK)
     assert tasks.get(original) == (task if kind == "retargeted" else None)
     assert store.get_doc(project, BINDING, binding).payload["manager_pending_retirement"] is None
     runtime._stores.pop("beta")
@@ -359,7 +384,7 @@ def test_slack_unlink_stops_only_the_owners_manager(
         "created_manager_task_id": task_id if created_by_link else None,
     }
     with pytest.raises(OmnigentError):
-        stop_manager(store, project_id, binding, actor="other@example.com")
+        stop_manager(store, project_id, binding, actor="other@example.com", provider=SLACK)
     assert store.get(task_id).state == "active"
 
     # A database outage during grant deletion must not undo an owner's manager retirement.
@@ -371,7 +396,12 @@ def test_slack_unlink_stops_only_the_owners_manager(
         event.listen(permissions._engine, "do_execute", refuse_cleanup)
     try:
         action = stop_manager(
-            store, project_id, binding, actor="owner@example.com", permissions=permissions
+            store,
+            project_id,
+            binding,
+            actor="owner@example.com",
+            permissions=permissions,
+            provider=SLACK,
         )
     finally:
         if cleanup_fails:
@@ -382,14 +412,19 @@ def test_slack_unlink_stops_only_the_owners_manager(
         assert store.get(task_id).state == "active"
         assert permissions.list_for_scheduled_task(task_id)[0]
         return
-    assert task_id not in {task.id for task in store.list_active()}
+    assert task_id not in {task.id for task in store.list_active_all_workspaces()}
     if cleanup_fails:
         assert "grant cleanup" in caplog.text
         assert "private grant failure" not in caplog.text
         assert permissions.list_for_scheduled_task(task_id)[0]
         assert store.get(task_id) is None
         stop_manager(
-            store, project_id, binding, actor="owner@example.com", permissions=permissions
+            store,
+            project_id,
+            binding,
+            actor="owner@example.com",
+            permissions=permissions,
+            provider=SLACK,
         )
     assert not permissions.list_for_scheduled_task(task_id)[0]
     saved = store.get(task_id)

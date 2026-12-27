@@ -13,7 +13,9 @@ cursor / antigravity wraps' env-var config flow.
 By default the session talks to GitHub's Copilot backend, authenticated by a
 GitHub token. When the workflow layer sets ``HARNESS_COPILOT_GATEWAY``, the
 session instead uses the SDK's bring-your-own-provider mode against the
-Databricks Unity Gateway and no GitHub token is used.
+Databricks Unity Gateway and no GitHub token is used. When it sets
+``HARNESS_COPILOT_PROVIDER_BASE_URL``, the session uses that Anthropic- or
+OpenAI-compatible endpoint the same way.
 
 Env vars read at startup:
 
@@ -43,6 +45,13 @@ Env vars read at startup:
   workspace and credentials the gateway uses. ``None`` uses the default chain.
   The harness derives the gateway URLs from the workspace host and mints the
   bearer with the ``databricks auth token`` helper.
+- ``HARNESS_COPILOT_PROVIDER_BASE_URL``: an Anthropic- or OpenAI-compatible
+  endpoint to route the session through.
+- ``HARNESS_COPILOT_PROVIDER_TYPE``: ``"anthropic"`` or ``"openai"``.
+- ``HARNESS_COPILOT_PROVIDER_AUTH_COMMAND``: shell command that prints the
+  endpoint's bearer token.
+- ``HARNESS_COPILOT_PROVIDER_WIRE_API``: ``"completions"`` or ``"responses"``
+  for an ``openai`` endpoint; unset uses the SDK default.
 """
 
 from __future__ import annotations
@@ -54,7 +63,11 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
-from omnigent.inner.copilot_executor import CopilotExecutor, CopilotGatewayConfig
+from omnigent.inner.copilot_executor import (
+    CopilotExecutor,
+    CopilotGatewayConfig,
+    CopilotProviderConfig,
+)
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
@@ -72,6 +85,10 @@ _ENV_BUNDLE_DIR = "HARNESS_COPILOT_BUNDLE_DIR"
 _ENV_AGENT_NAME = "HARNESS_COPILOT_AGENT_NAME"
 _ENV_GATEWAY = "HARNESS_COPILOT_GATEWAY"
 _ENV_GATEWAY_PROFILE = "HARNESS_COPILOT_DATABRICKS_PROFILE"
+_ENV_PROVIDER_BASE_URL = "HARNESS_COPILOT_PROVIDER_BASE_URL"
+_ENV_PROVIDER_TYPE = "HARNESS_COPILOT_PROVIDER_TYPE"
+_ENV_PROVIDER_AUTH_COMMAND = "HARNESS_COPILOT_PROVIDER_AUTH_COMMAND"
+_ENV_PROVIDER_WIRE_API = "HARNESS_COPILOT_PROVIDER_WIRE_API"
 
 
 def _resolve_os_env() -> OSEnvSpec:
@@ -145,6 +162,30 @@ def _resolve_gateway_config() -> CopilotGatewayConfig | None:
     )
 
 
+def _resolve_provider_config() -> CopilotProviderConfig | None:
+    """Return the compatible-endpoint transport from env, or ``None``.
+
+    :raises RuntimeError: If the endpoint is set without a supported type or
+        a token command.
+    """
+    base_url = _env_value(_ENV_PROVIDER_BASE_URL)
+    if base_url is None:
+        return None
+    provider_type = _env_value(_ENV_PROVIDER_TYPE)
+    auth_command = _env_value(_ENV_PROVIDER_AUTH_COMMAND)
+    if provider_type not in ("anthropic", "openai") or auth_command is None:
+        raise RuntimeError(
+            "Copilot is configured for a model provider, but its type or credential is "
+            "missing; check the provider in ~/.omnigent/config.yaml and retry"
+        )
+    return CopilotProviderConfig(
+        type=provider_type,
+        base_url=base_url,
+        auth_command=auth_command,
+        wire_api=_env_value(_ENV_PROVIDER_WIRE_API),
+    )
+
+
 def _build_copilot_executor() -> Executor:
     """Construct a :class:`CopilotExecutor` from env-var config.
 
@@ -166,6 +207,7 @@ def _build_copilot_executor() -> Executor:
         agent_name=os.environ.get(_ENV_AGENT_NAME, "").strip() or None,
         skills_filter=_resolve_skills_filter(),
         gateway=_resolve_gateway_config(),
+        provider=_resolve_provider_config(),
     )
 
 

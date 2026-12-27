@@ -3684,6 +3684,7 @@ async def test_runner_shutdown_closes_terminal_registry(
     sync_clients: list[_TrackingSyncClient] = []
     terminal_sweeps: list[int] = []
     bridge_sweeps: list[int] = []
+    opencode_reconciles: list[int] = []
     watching = False
     watchdog_roles: list[str] = []
     stall_records: queue.Queue[logging.LogRecord] = queue.Queue()
@@ -3768,6 +3769,11 @@ async def test_runner_shutdown_closes_terminal_registry(
         lambda: bridge_sweeps.append(1) or 0,
     )
     monkeypatch.setattr(
+        "omnigent.harnesses.opencode_native.process_registry."
+        "reconcile_opencode_native_process_registry",
+        lambda: opencode_reconciles.append(1),
+    )
+    monkeypatch.setattr(
         "omnigent.runtime.harnesses.process_manager.HarnessProcessManager",
         _FakeProcessManager,
     )
@@ -3805,6 +3811,7 @@ async def test_runner_shutdown_closes_terminal_registry(
     assert process_managers[0].shutdown_called
     assert terminal_sweeps == ([] if host_owns_global_cleanup else [1])
     assert bridge_sweeps == ([] if host_owns_global_cleanup else [1])
+    assert opencode_reconciles == ([] if host_owns_global_cleanup else [1])
     assert terminal_registries and terminal_registries[0].shutdown_called
     assert terminal_registries[0].conversation_link_base_url == "http://runner.test"
     # In Omnigent mode (P1) the entry point passes mcp_manager=None; MCP calls are
@@ -4985,6 +4992,72 @@ async def test_runner_offers_memory_tools_only_when_the_server_says_memory_is_av
         (False, False),
         (False, False),
     ]
+
+
+@pytest.mark.parametrize(("authored", "search"), [(True, True), (True, False), (False, True)])
+async def test_cached_opted_out_bundle_restores_only_authored_memory(tmp_path, authored, search):
+    from omnigent.memory_availability import (
+        MEMORY_HEADER,
+        MEMORY_OPT_OUT_HEADER,
+        MEMORY_PREFERENCE_HEADER,
+        MEMORY_SEARCH_HEADER,
+    )
+    from omnigent.runner._entry import _load_agent_spec_bundle
+    from omnigent.runner.native.orchestration import (
+        _codex_own_memory_launch,
+        _ensure_orchestrator_skills_in_bundle,
+        _memory_skill_spec,
+        _native_startup_instructions,
+        _session_memory_opted_out,
+    )
+    from omnigent.tools.manager import ToolManager
+    from tests.server.helpers import build_agent_bundle
+
+    response = httpx.Response(
+        200,
+        content=build_agent_bundle("memory-agent", tool_groups={"memory": authored}),
+        headers={
+            MEMORY_HEADER: "0",
+            MEMORY_OPT_OUT_HEADER: "1",
+            MEMORY_PREFERENCE_HEADER: "1",
+            MEMORY_SEARCH_HEADER: "1" if search else "0",
+        },
+    )
+    resolved = _load_agent_spec_bundle(tmp_path / "cache", response, "agent")
+    assert resolved.spec.tool_groups.memory is False
+
+    def handler(request):
+        if request.url.path == "/v1/settings/managed-memory":
+            return httpx.Response(200, json={"enabled": True})
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"memory": True})
+        return httpx.Response(200, json={"entries": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server.test"
+    ) as client:
+        choice = await _session_memory_opted_out(resolved, client, "session")
+        assert choice is False
+        effective = _memory_skill_spec(resolved, choice)
+        assert effective.tool_groups.memory is authored
+        names = {
+            schema["function"]["name"] for schema in ToolManager(effective).get_tool_schemas()
+        }
+        assert ("memory_write" in names) is authored
+        assert ("memory_search" in names) is (authored and search)
+        _ensure_orchestrator_skills_in_bundle(resolved.workdir, effective)
+        assert (resolved.workdir / "skills" / "import-memory").is_symlink() is authored
+        guidance = await _native_startup_instructions(
+            resolved, client, "session", memory_suppressed=False
+        )
+        assert ("Long-term memory" in guidance) is authored
+        assert ("memory_search" in guidance) is (authored and search)
+        overrides, _ = await _codex_own_memory_launch(
+            resolved, client, session_id="session", offer=False, preference=choice
+        )
+        assert (overrides == ["features.memories=false"]) is authored
+        assert _memory_skill_spec(resolved, None).tool_groups.memory is False
+        assert resolved.spec.tool_groups.memory is False
 
 
 async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path):

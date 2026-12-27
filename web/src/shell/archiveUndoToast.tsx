@@ -24,8 +24,13 @@ const ARCHIVE_UNDO_DURATION_MS = 3000;
  */
 const ARCHIVE_UNDO_MAX_LIFETIME_MS = 5000;
 
-/** Stable id so repeated archives update ONE pill (merge). */
-const ARCHIVE_UNDO_TOAST_ID = "archive-undo";
+/**
+ * Each batch's toast id. Archives within a batch update ONE pill; a new batch
+ * gets a new id, so the previous pill's exit can't take the new one with it.
+ */
+function batchToastId(generation: number): string {
+  return `archive-undo-${generation}`;
+}
 
 // The sessions the visible pill would undo. Archives in quick succession
 // (while the pill is still up) merge into this one batch; it's cleared when the
@@ -37,23 +42,38 @@ const ARCHIVE_UNDO_TOAST_ID = "archive-undo";
 let batched: Conversation[] = [];
 // When the current batch's pill first appeared (epoch ms), or null if none.
 let batchStartedAtMs: number | null = null;
+// Counts batches, so a closing pill's late callbacks can't clear a newer batch.
+let batchGeneration = 0;
 // The most recent caller's QueryClient. Every entry point resolves the same
 // app-level client, so the latest one correctly unarchives the whole batch.
 let activeQueryClient: QueryClient | null = null;
 let activeNavigate: NavigateFn | null = null;
+// Closes the pill at the batch's absolute deadline. Sonner pauses its own
+// countdown while the pointer rests on the pill, so it alone can't enforce it.
+let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
 
 function clearBatch(): void {
   batched = [];
   batchStartedAtMs = null;
   activeQueryClient = null;
   activeNavigate = null;
+  if (deadlineTimer !== null) {
+    clearTimeout(deadlineTimer);
+    deadlineTimer = null;
+  }
+}
+
+/** Clear the batch and dismiss its pill. */
+function closeBatch(): void {
+  const hasBatch = batchStartedAtMs !== null;
+  clearBatch();
+  if (hasBatch) toast.dismiss(batchToastId(batchGeneration));
 }
 
 function runUndo(): void {
   const conversations = batched;
   const queryClient = activeQueryClient;
-  clearBatch();
-  toast.dismiss(ARCHIVE_UNDO_TOAST_ID);
+  closeBatch();
   if (queryClient && conversations.length > 0) {
     void undoArchiveConversations(queryClient, conversations);
   }
@@ -61,8 +81,7 @@ function runUndo(): void {
 
 function runViewArchived(): void {
   const navigate = activeNavigate;
-  clearBatch();
-  toast.dismiss(ARCHIVE_UNDO_TOAST_ID);
+  closeBatch();
   navigate?.("/settings/archived");
 }
 
@@ -81,7 +100,8 @@ function runViewArchived(): void {
  * shortens the remaining time toward it. So the pill can't outlive the
  * earliest-archived session's server teardown grace and offer an Undo for a
  * runner already stopped. An archive arriving after the deadline starts a FRESH
- * batch rather than extending the expiring one.
+ * batch rather than extending the expiring one. The deadline holds even while
+ * the pointer rests on the pill, and its close button dismisses it at once.
  */
 export function showArchiveUndoToast(
   queryClient: QueryClient,
@@ -94,8 +114,10 @@ export function showArchiveUndoToast(
   // has hit its absolute deadline — a late archive must not join a batch whose
   // pill is expiring, or it would extend an Undo past the server grace.
   if (batchStartedAtMs === null || now - batchStartedAtMs >= ARCHIVE_UNDO_MAX_LIFETIME_MS) {
-    batched = [];
+    closeBatch();
+    batchGeneration += 1;
     batchStartedAtMs = now;
+    deadlineTimer = setTimeout(closeBatch, ARCHIVE_UNDO_MAX_LIFETIME_MS);
   }
   activeQueryClient = queryClient;
   activeNavigate = navigate;
@@ -114,14 +136,22 @@ export function showArchiveUndoToast(
     batchStartedAtMs + ARCHIVE_UNDO_MAX_LIFETIME_MS - now,
   );
   const count = batched.length;
+  const generation = batchGeneration;
+  // A closing pill stays clickable while it animates out, so only the current
+  // batch's pill may act.
+  const forThisBatch = (run: () => void) => () => {
+    if (generation === batchGeneration) run();
+  };
+  const clearThisBatch = forThisBatch(clearBatch);
   toast(`Archived ${count} ${count === 1 ? "session" : "sessions"}`, {
-    id: ARCHIVE_UNDO_TOAST_ID,
+    id: batchToastId(generation),
     duration: remaining,
-    action: { label: "Undo", onClick: runUndo },
-    cancel: { label: "View archived", onClick: runViewArchived },
+    action: { label: "Undo", onClick: forThisBatch(runUndo) },
+    cancel: { label: "View archived", onClick: forThisBatch(runViewArchived) },
+    closeButton: true,
     testId: "archive-undo-toast-item",
-    onAutoClose: clearBatch,
-    onDismiss: clearBatch,
+    onAutoClose: clearThisBatch,
+    onDismiss: clearThisBatch,
   });
 }
 

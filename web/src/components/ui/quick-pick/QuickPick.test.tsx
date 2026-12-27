@@ -503,8 +503,9 @@ describe("QuickPick async sources", () => {
       },
     };
     renderPicker({ segments: [], sources: [source] });
-    expect(await screen.findByRole("status")).toHaveTextContent("Couldn't reach the server.");
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const retry = await screen.findByRole("button", { name: "Try again" });
+    expect(screen.getByRole("status")).toHaveTextContent("Couldn't reach the server.");
+    fireEvent.click(retry);
     expect(await screen.findByRole("option", { name: "recovered" })).toBeVisible();
   });
 

@@ -38,6 +38,7 @@ import os
 import re
 import stat
 import subprocess
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ from typing import NotRequired, TypeAlias, TypedDict, cast
 
 from omnigent.entities.environment_filesystem import FilesystemEntry, InvalidPath
 from omnigent.entities.pagination import PagedList, paginate_in_memory
+from omnigent.inner.sandbox import has_unresolved_symlink
 from omnigent.runner import github_review_fields as review_fields
 from omnigent.runner import pr_resource
 from omnigent.runner.environment_filesystem import (
@@ -70,6 +72,27 @@ _MAX_READ_BYTES = 10 * 1024 * 1024  # 10 MiB
 _MAX_LINK_TEXT_BYTES = 4096
 _REPOSITORY_BRANCH_TIMEOUT_S = 3.0
 _MAX_REPOSITORY_BRANCHES = 10
+# A HEAD file or a ``.git`` pointer file is one short line.
+_MAX_GIT_POINTER_BYTES = 4096
+# Variables that make Git open a particular repository; dropped so ``ls-remote``
+# runs outside any repository.
+_REPOSITORY_SELECTION_VARIABLES = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    }
+)
+# Launch metadata only carries https:// and git@host: (ssh) URLs; file keeps
+# local bare remotes working. Remote helpers and other transports are refused.
+_REPOSITORY_BRANCH_PROTOCOLS = "https:ssh:file"
+# A reftable repository's loose HEAD; its real HEAD is stored in the reftable.
+_REFTABLE_HEAD_PLACEHOLDER = "ref: refs/heads/.invalid"
 # Chains longer than this stop early; the client lists the rest on expand.
 _MAX_DIRECTORY_CHAIN = 64
 
@@ -90,31 +113,140 @@ class ListedEntry(TypedDict):
     leaf_directory_path: NotRequired[str]
 
 
+def _read_git_pointer(path: Path) -> str | None:
+    """Read a short regular file without blocking; None when it is missing or not a file."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(path, flags)
+    except (OSError, ValueError):
+        # ValueError: a path holding a NUL byte, e.g. from a malformed ``gitdir:`` line.
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read(_MAX_GIT_POINTER_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _checkout_branch(checkout: Path) -> str | None:
+    """Read the branch from HEAD; return None for detached or unreadable HEADs."""
+    dot_git = checkout / ".git"
+    if dot_git.is_dir():
+        git_dir = dot_git
+    else:
+        # Linked worktrees and submodules: ``gitdir: <path>``, relative to the checkout.
+        pointer = _read_git_pointer(dot_git)
+        first_line = pointer.splitlines()[0] if pointer else ""
+        if not first_line.startswith("gitdir: "):
+            return None
+        target = first_line.removeprefix("gitdir: ").strip()
+        if not target or "\0" in target:
+            return None
+        git_dir = checkout / target
+    head = _read_git_pointer(git_dir / "HEAD")
+    if head is None:
+        return None
+    ref = head.strip()
+    if ref == _REFTABLE_HEAD_PLACEHOLDER:
+        # Reftable repositories keep this placeholder in HEAD and the real ref in the reftable.
+        ref = _reftable_head(git_dir)
+        if ref is None:
+            return None
+    if not ref.startswith("ref: refs/heads/"):
+        return None
+    branch = ref.removeprefix("ref: refs/heads/")
+    if not branch or branch == ".invalid" or any(ch.isspace() or ord(ch) < 0x20 for ch in branch):
+        return None
+    return branch
+
+
+def _neutral_git_env(neutral: str) -> dict[str, str]:
+    """An environment that runs Git from the empty *neutral* directory, without prompts."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _REPOSITORY_SELECTION_VARIABLES
+    }
+    env.update(
+        {
+            "GIT_TERMINAL_PROMPT": "0",
+            "GCM_INTERACTIVE": "never",
+            "GIT_ALLOW_PROTOCOL": _REPOSITORY_BRANCH_PROTOCOLS,
+            # Stop repository discovery at the empty directory itself.
+            "GIT_CEILING_DIRECTORIES": str(Path(neutral).parent),
+        }
+    )
+    return env
+
+
+def _reftable_head(git_dir: Path) -> str | None:
+    """
+    Read a reftable repository's HEAD as ``"ref: <target>"`` with a local-only Git read.
+
+    ``symbolic-ref`` only reads refs: it runs no hooks, filters or fsmonitor, and never
+    connects out. It runs from an empty directory, naming the repository explicitly.
+
+    :param git_dir: The checkout's git directory, e.g. ``Path("/work/repo/.git")``.
+    :returns: e.g. ``"ref: refs/heads/main"``, or ``None`` when HEAD is detached or unreadable.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="omnigent-symbolic-ref-") as neutral:
+            env = _neutral_git_env(neutral)
+            env.update(
+                {"GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_OPTIONAL_LOCKS": "0"}
+            )
+            head = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "core.fsmonitor=false",
+                    f"--git-dir={git_dir}",
+                    "symbolic-ref",
+                    "--quiet",
+                    "HEAD",
+                ],
+                cwd=neutral,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=_REPOSITORY_BRANCH_TIMEOUT_S,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    lines = head.stdout.splitlines()
+    if head.returncode != 0 or len(lines) != 1:
+        return None
+    return f"ref: {lines[0]}"
+
+
 def _repository_branch(url: str, checkout: Path) -> _WorkspacePayload:
     """Inspect one checkout without fetching or trusting stale remote-tracking refs."""
     result: _WorkspacePayload = {"url": url, "branch": None, "pushed": None}
     if not (checkout / ".git").exists():
         return result
-
-    def git(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["git", *args],
-            cwd=checkout,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"},
-            capture_output=True,
-            text=True,
-            timeout=_REPOSITORY_BRANCH_TIMEOUT_S,
-            check=False,
-        )
-
+    branch = _checkout_branch(checkout)
+    if branch is None:
+        return result
+    result["branch"] = branch
     try:
-        current = git("symbolic-ref", "--quiet", "HEAD")
-        current_ref = current.stdout.strip()
-        if current.returncode or not current_ref.startswith("refs/heads/"):
-            return result
-        branch = current_ref.removeprefix("refs/heads/")
-        result["branch"] = branch
-        remote = git("ls-remote", "--exit-code", "--heads", "--", url, f"refs/heads/{branch}")
+        # ls-remote needs no repository: the URL is server-owned, so run it from an
+        # empty directory where no checkout configuration applies.
+        with tempfile.TemporaryDirectory(prefix="omnigent-ls-remote-") as neutral:
+            env = _neutral_git_env(neutral)
+            remote = subprocess.run(
+                ["git", "ls-remote", "--exit-code", "--heads", "--", url, f"refs/heads/{branch}"],
+                cwd=neutral,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=_REPOSITORY_BRANCH_TIMEOUT_S,
+                check=False,
+            )
         if remote.returncode == 2:
             result["pushed"] = False
         elif remote.returncode == 0:
@@ -238,6 +370,10 @@ def _resolve_workspace_path(root: Path, path: str) -> Path:
         raise WorkspaceReaderError(
             400, "invalid_path", f"Path {path!r} escapes the workspace root"
         ) from exc
+    if has_unresolved_symlink(str(full)):
+        raise WorkspaceReaderError(
+            400, "invalid_path", f"Path {path!r} escapes the workspace root"
+        )
     return full
 
 
@@ -746,7 +882,10 @@ class WorkspaceReader:
             )
 
         is_deleted = record.get("status") == "deleted"
-        before: str | None = self._registry.get_baseline(relative_path)
+        try:
+            before: str | None = self._registry.get_baseline(relative_path)
+        except GitStatusUnavailable as exc:
+            raise WorkspaceReaderError(500, "git_status_failed", exc.reason) from exc
         after: str | None = None
         if not is_deleted:
             resolved = self._resolve(relative_path)

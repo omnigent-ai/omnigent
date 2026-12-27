@@ -23,11 +23,14 @@ tests shrink ``_LEAVE_GRACE_S`` via monkeypatch the same way
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable
 from typing import Any
 
 import pytest
 
 from omnigent.server import presence
+from tests import budgets
 from tests.server.helpers import start_session_stream_collector
 
 pytestmark = pytest.mark.asyncio
@@ -59,12 +62,38 @@ def _viewer_ids(event: dict[str, Any]) -> list[str]:
     return [viewer["user_id"] for viewer in event["viewers"]]
 
 
-async def test_connect_broadcasts_full_state_join() -> None:
+@pytest.mark.parametrize(
+    "timeout,expected_timeout",
+    [
+        pytest.param(None, 8.0, id="scaled-default"),
+        pytest.param(15.0, 15.0, id="explicit"),
+        pytest.param(8.0, 8.0, id="already-scaled"),
+    ],
+)
+async def test_connect_broadcasts_full_state_join(
+    monkeypatch: pytest.MonkeyPatch,
+    timeout: float | None,
+    expected_timeout: float,
+) -> None:
     """The 0→1 connection edge broadcasts the complete viewer list."""
     collector = await start_session_stream_collector(CONV)
+    # Record the timeout so the regression check does not depend on elapsed time.
+    wait_for = asyncio.wait_for
+    observed_timeouts: list[float | None] = []
+
+    async def record_wait(awaitable: Awaitable[Any], timeout: float | None) -> Any:
+        observed_timeouts.append(timeout)
+        return await wait_for(awaitable, timeout)
+
+    monkeypatch.setattr(budgets, "_TIMEOUT_SCALE", 4)
+    monkeypatch.setattr(asyncio, "wait_for", record_wait)
     try:
         presence.connect(CONV, CONV, ALICE, idle=False)
-        event = await collector.next_event()
+        if timeout is None:
+            event = await collector.next_event()
+        else:
+            event = await collector.next_event(timeout=timeout)
+        assert observed_timeouts == [expected_timeout]
         # Full-state contract: type, conversation, and the complete
         # viewer payload — a delta-shaped or empty event here means
         # clients can no longer replace state wholesale.

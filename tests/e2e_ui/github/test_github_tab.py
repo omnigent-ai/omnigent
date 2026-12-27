@@ -576,7 +576,7 @@ def test_no_pr_keeps_linking_when_another_provider_discovery_fails(
     open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
     rail.get_by_role("tab", name="Pull Requests").click()
-    expect(rail.get_by_text("No open PR for", exact=False)).to_be_visible(timeout=30_000)
+    expect(rail.get_by_text("No PR linked to this session")).to_be_visible(timeout=30_000)
     expect(rail.get_by_role("status")).to_have_text("GitLab discovery failed. Refresh to retry.")
     rail.get_by_role("button", name="Link a PR", exact=True).click()
     expect(rail.get_by_role("textbox", name="Pull request URL")).to_be_visible()

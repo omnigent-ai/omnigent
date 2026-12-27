@@ -129,6 +129,7 @@ def _pull_request_stack(
     comments: list[dict[str, Any]] | None = None,
     size: dict[str, Any] | None = None,
     threads: list[dict[str, Any]] | None = None,
+    overview: dict[str, Any] | None = None,
     host_env: dict[str, str] | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
@@ -149,6 +150,7 @@ def _pull_request_stack(
     :param comments: The PR's conversation comments.
     :param threads: The PR's review conversations.
     :param size: The diff size and update time the PR's overview reports.
+    :param overview: More of the PR's ``gh pr view`` fields, such as its reviews and checks.
     :param host_env: More environment for the host, such as a proxy for its HTTPS reads.
     """
     workspace = tmp_path / "workspace"
@@ -189,6 +191,7 @@ def _pull_request_stack(
         comments=comments,
         size=size,
         threads=threads,
+        overview=overview,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -445,6 +448,40 @@ def test_the_list_shows_and_sorts_by_the_hosts_diff_sizes_and_update_times(
         sidebar.get_by_role("button", name="Full screen").click()
         for index, diff in enumerate(["+40−3", "+1.2k−85", "+9−2"]):
             expect(rows.nth(index)).to_contain_text(re.compile(r"\s*".join(map(re.escape, diff))))
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
+# One reviewer approved, but GitHub still requires another: the PR is blocked, its checks failing.
+_ONE_OF_SEVERAL_APPROVALS = {
+    "latestReviews": [
+        {"author": {"login": "reviewer-a"}, "state": "APPROVED", "submittedAt": _UPDATED_AT}
+    ],
+    "reviewRequests": [{"__typename": "User", "login": "reviewer-b"}],
+    "reviewDecision": "REVIEW_REQUIRED",
+    "mergeStateStatus": "BLOCKED",
+    "statusCheckRollup": [
+        {
+            "__typename": "CheckRun",
+            "name": "unit-tests",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+        }
+    ],
+}
+
+
+def test_a_row_still_needing_approvals_does_not_say_approved(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A PR GitHub still requires reviews for isn't Approved, though one reviewer approved."""
+    with _pull_request_stack(tmp_path, overview=_ONE_OF_SEVERAL_APPROVALS) as session:
+        sidebar = _open_pull_request_list(page, session)
+        row = _row_in_group(sidebar, "Open")
+        # The failing checks show once the row's own read, which carries its reviews, lands.
+        expect(row.locator(".pr-list-checks.failing")).to_be_visible(timeout=60_000)
+        expect(row.locator('[data-status-meaning="approved"]')).to_have_count(0, timeout=5_000)
+        expect(row.get_by_role("img", name="Approved", exact=True)).to_have_count(0)
+        expect(row.get_by_role("img", name="Review Requested", exact=True)).to_be_visible()
         _assert_no_gh_call_failed(session.gh_binary)
 
 
@@ -1823,20 +1860,17 @@ def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_pag
     name = f"{_REPO} #{_NUMBER} — {_TITLE}"
     # The tabs sidebar's Back and Forward; the classic rail has no history.
     tabs = page.get_by_role("group", name="Workspace history")
-    floating = page.locator("[data-floating-panes]")
     with _pull_request_stack(tmp_path, features=features) as session:
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto(f"{session.base_url}/c/{session.session_id}")
         expect(page.get_by_test_id("composer-pr-link")).to_be_visible(timeout=60_000)
         open_right_rail(page)
         expect(tabs).to_have_count(0)
-        expect(floating).to_have_count(0)
 
-        # Workspace sidebar v2 keeps sharp corners; Pull Requests v2 is still off.
+        # Pull Requests v2 is still off.
         _override_ui_flag(page, "Workspace sidebar v2", "On")
         sidebar = _open_pull_requests_app(page)
         expect(tabs).to_be_visible()
-        expect(floating).to_have_count(0)
         classic_list = sidebar.get_by_role("list", name="Pull requests")
         expect(classic_list.get_by_role("button", name=name, exact=True)).to_be_visible(
             timeout=60_000
@@ -1854,7 +1888,6 @@ def test_ui_flag_overrides_turn_on_the_tabs_sidebar_and_the_new_pull_request_pag
         expect(page.get_by_test_id("composer-pr-link")).to_be_visible(timeout=60_000)
         open_right_rail(page)
         expect(tabs).to_have_count(0)
-        expect(floating).to_have_count(0)
         _assert_no_gh_call_failed(session.gh_binary)
 
 

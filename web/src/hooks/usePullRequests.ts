@@ -1,6 +1,10 @@
 import { createComment, type Comment } from "./useComments";
 import { githubReadBudgetEnabled } from "@/lib/capabilities";
-import { SELECTED_PULL_REQUEST_BUDGET_POLL_MS, pacedPollInterval } from "@/lib/pullRequestPolling";
+import { pacedPollInterval } from "@/lib/pullRequestPolling";
+import {
+  pullRequestRefreshPreference,
+  selectedPullRequestPollMs,
+} from "@/lib/pullRequestRefreshPreference";
 import { requestLocalReviewContext } from "@/lib/localReviewContext";
 import { createStoredChoicePreference } from "@/lib/storedChoicePreference";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -144,6 +148,20 @@ export interface PullRequestLabel {
   description: string | null;
 }
 
+/** A project the PR is in, with its Status field's value when the project has one. */
+export interface PullRequestProject {
+  title: string;
+  status: string | null;
+}
+
+/** The PR's milestone. */
+export interface PullRequestMilestone {
+  title: string;
+  /** ISO 8601 due date, or null when the milestone has none. */
+  due_on: string | null;
+  url: string | null;
+}
+
 /** A `gh pr merge` method. */
 export type PullRequestMergeMethod = "merge" | "squash" | "rebase";
 
@@ -188,6 +206,10 @@ export interface PullRequest {
   reviewers?: PullRequestReviewer[];
   /** The PR's labels; absent from older hosts and providers that don't report them. */
   labels?: PullRequestLabel[];
+  /** The projects the PR is in; absent from older hosts and providers that don't report them. */
+  projects?: PullRequestProject[];
+  /** Null when the PR has no milestone; absent when the host can't report it. */
+  milestone?: PullRequestMilestone | null;
   /** GitHub's `mergeStateStatus`, e.g. "CLEAN" or "BLOCKED"; null when unreported.
    *  Absent from older hosts and providers that don't report it. */
   merge_state_status?: string | null;
@@ -757,12 +779,10 @@ function pullRequestInfoQueryOptions(
             options.poll === "list"
               ? computePullRequestPollInterval(info, true)
               : tracking
-                ? budget
-                  ? SELECTED_PULL_REQUEST_BUDGET_POLL_MS
-                  : 10_000
+                ? selectedPullRequestPollMs()
                 : computePullRequestPollInterval(info);
           // With the read budget on, the panel's polls pause in an unfocused window, and the
-          // open PR's 30 s tracking read slows in an idle one, as on the new page. A stopped
+          // open PR's tracking read slows in an idle one, as on the new page. A stopped
           // poll stays stopped: the pacer's retry of an unanswered read isn't pacing.
           return budget && interval !== false
             ? pacedPollInterval(query, interval, null, { idlePaced: tracking })
@@ -803,6 +823,8 @@ export function usePullRequestInfo(
     useSessionActive(context.conversationId),
     "github-info",
   );
+  // A change of the refresh choice re-renders, so the next poll takes its interval at once.
+  pullRequestRefreshPreference.use();
   return useQuery(pullRequestInfoQueryOptions(context, options));
 }
 

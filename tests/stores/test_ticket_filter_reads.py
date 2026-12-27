@@ -31,6 +31,8 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
     ticket_filter,
 )
+from omnigent.factory.work_rules import software_template
+from omnigent.stores.project_store.sqlalchemy_store import encode_config
 from tests._helpers.statements import recorded_statements
 
 ACTOR = EventActor(user_id="filer@example.com")
@@ -57,7 +59,9 @@ def _default_workspace() -> Iterator[None]:
         yield
 
 
-def _ensure_project(store: SqlAlchemyProjectTicketStore, project: str) -> None:
+def _ensure_project(
+    store: SqlAlchemyProjectTicketStore, project: str, *, with_kinds: bool = False
+) -> None:
     workspace_id = current_workspace_id()
     with store._engine.begin() as connection:
         if (
@@ -77,7 +81,11 @@ def _ensure_project(store: SqlAlchemyProjectTicketStore, project: str) -> None:
                     user_id=None,
                     created_at=0,
                     updated_at=None,
-                    config=None,
+                    config=encode_config(
+                        {"factory": {"work_rules": software_template().document()}}
+                    )
+                    if with_kinds
+                    else None,
                 )
             )
 
@@ -91,7 +99,7 @@ def _seed(
 ) -> list[tuple[Ticket, str | None]]:
     """Tickets in three stages, each block of three holding one owner in every stage, six
     to a timestamp so ties break on id; each with the owner it should project."""
-    _ensure_project(store, project)
+    _ensure_project(store, project, with_kinds=group == "kind")
     now = [0]
     seeded = []
     with monkeypatch.context() as patch:
@@ -515,7 +523,9 @@ def _filtered_reads(
                 project, stage_id="open", after=first.next_cursor, limit=1, **{group: lane}
             )
     store.list_tickets(project, stage_ids=STAGES[:2], limit=1, **{group: value})
-    store.filter_lanes(project, group)
+    lanes = store.filter_lanes(project, group)
+    if group == "kind":
+        assert set(lanes.values) == {"bug", "feature"} and lanes.has_none
     store.filter_counts(project, group, [value, ""], ["open"], cap=5)
 
 

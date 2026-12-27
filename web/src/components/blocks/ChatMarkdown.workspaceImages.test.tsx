@@ -6,6 +6,7 @@ import { ImageLightboxProvider } from "@/components/ImageLightbox";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { FileContentResponse } from "@/hooks/useFileContent";
 import type * as workspaceFiles from "@/hooks/useWorkspaceChangedFiles";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { captureDownloads } from "@/test/downloadTestHelpers";
 import { BlockRenderer } from "./BlockRenderer";
 import { FilePathAwareMessageResponse } from "./ChatMarkdown";
@@ -80,6 +81,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  delete window.__OMNIGENT_BASE_PATH__;
+  delete window.__OMNIGENT_API_BASE_PATH__;
   URL.createObjectURL = ORIGINAL_CREATE;
   URL.revokeObjectURL = ORIGINAL_REVOKE;
   vi.unstubAllGlobals();
@@ -123,6 +126,34 @@ function renderMarkdown(
 }
 
 describe("assistant workspace markdown images", () => {
+  it("keys project images but leaves Markdown links unkeyed", async () => {
+    window.__OMNIGENT_BASE_PATH__ = "/ui";
+    window.__OMNIGENT_API_BASE_PATH__ = "/api";
+    const content = "/v1/projects/project/files/file/content";
+    const keyed = `${content}?${SLICE_KEY_PARAM}=project`;
+    const otherKey = `${content}?name=a%20b&${SLICE_KEY_PARAM}=other#section`;
+    renderMarkdown(
+      [
+        `![Screenshot](/api${content})`,
+        `![Unprefixed](${content})`,
+        `![UI-prefixed](/ui${content})`,
+        `[Download](${content}) [Old link](${keyed}) [Other key](${otherKey})`,
+      ].join(" "),
+    );
+    expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute(
+      "src",
+      `/api${keyed}`,
+    );
+    expect(screen.getByRole("img", { name: "Unprefixed" })).toHaveAttribute("src", `/ui${keyed}`);
+    expect(screen.getByRole("img", { name: "UI-prefixed" })).toHaveAttribute("src", `/ui${keyed}`);
+    expect(screen.getByRole("link", { name: "Download" })).toHaveAttribute("href", `/ui${content}`);
+    expect(screen.getByRole("link", { name: "Old link" })).toHaveAttribute("href", `/ui${content}`);
+    expect(screen.getByRole("link", { name: "Other key" })).toHaveAttribute(
+      "href",
+      `/ui${content}?name=a%20b#section`,
+    );
+  });
+
   it.each([false, true])(
     "loads an authenticated blob in streaming=%s replies",
     async (streaming) => {
@@ -537,8 +568,14 @@ describe("assistant workspace markdown images", () => {
   });
 
   it("waits for the workspace root and never fetches without a session", async () => {
+    // Only chat file links fall back to the bound workspace until the environment answers.
+    const coldViewer = {
+      ...VIEWER,
+      workspaceRoot: null,
+      pendingWorkspaceRoot: "/workspace/project",
+    };
     const result = renderMarkdown("![Screenshot](/workspace/project/shot.png)", {
-      viewer: { ...VIEWER, workspaceRoot: null },
+      viewer: coldViewer,
     });
     expect(await screen.findByText("shot.png")).toBeVisible();
     expect(fetchMock).not.toHaveBeenCalled();

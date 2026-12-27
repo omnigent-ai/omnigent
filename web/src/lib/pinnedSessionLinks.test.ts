@@ -18,6 +18,7 @@ vi.mock("@/lib/host", async (importOriginal) => ({
 }));
 
 import {
+  isPinned,
   MAX_PINNED_SESSION_LINKS,
   parsePinnableUrl,
   pinSessionLink,
@@ -26,6 +27,7 @@ import {
   usePinnedSessionLinks,
   type PinnedSessionLink,
 } from "./pinnedSessionLinks";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 
 const url = (target: string, label = target): PinnedSessionLink => ({ kind: "url", target, label });
 
@@ -36,6 +38,50 @@ afterEach(() => {
 });
 
 describe("pinned session links", () => {
+  it("matches legacy project file pins only with their own routing key", () => {
+    const file = `${window.location.origin}/v1/projects/project/files/file/content`;
+    const other = `${window.location.origin}/guide`;
+    const keyed = url(`${file}?${SLICE_KEY_PARAM}=project`);
+    expect(isPinned([url(file)], keyed)).toBe(true);
+    expect(isPinned([keyed], url(file))).toBe(true);
+    expect(isPinned([url(file)], url(`${file}?${SLICE_KEY_PARAM}=other`))).toBe(false);
+    expect(isPinned([url(other)], url(`${other}?${SLICE_KEY_PARAM}=project`))).toBe(false);
+
+    // The key can come before other parameters; pinning and unpinning still find one pin.
+    const download = url(`${file}?download=1`);
+    const keyFirst = url(`${file}?${SLICE_KEY_PARAM}=project&download=1`);
+    const { result } = renderHook(() => usePinnedSessionLinks("session-a"));
+    act(() => {
+      pinSessionLink("session-a", download);
+      pinSessionLink("session-a", keyFirst);
+    });
+    expect(result.current.map((pin) => pin.target)).toEqual([download.target]);
+    act(() => {
+      unpinSessionLink("session-a", keyFirst);
+    });
+    expect(result.current).toEqual([]);
+  });
+
+  it.each([
+    "/v1/projects/project/files/file/content?download=1",
+    "/projects/Example?artifact=file",
+  ])("matches a stored keyed pin for %s without rewriting its target", (path) => {
+    const cleanLink = url(`${window.location.origin}${path}`);
+    const keyedPin = url(`${cleanLink.target}&${SLICE_KEY_PARAM}=project`);
+    expect(isPinned([keyedPin], cleanLink)).toBe(true);
+
+    const { result } = renderHook(() => usePinnedSessionLinks("session-a"));
+    act(() => {
+      expect(pinSessionLink("session-a", keyedPin)).toBe("pinned");
+      expect(pinSessionLink("session-a", cleanLink)).toBe("pinned");
+    });
+    expect(result.current.map((pin) => pin.target)).toEqual([keyedPin.target]);
+    act(() => {
+      expect(unpinSessionLink("session-a", cleanLink)).toBe("unpinned");
+    });
+    expect(result.current).toEqual([]);
+  });
+
   it("keeps pins per session in pin order and drops an unpinned one", () => {
     const { result } = renderHook(() => usePinnedSessionLinks("session-a"));
     act(() => {

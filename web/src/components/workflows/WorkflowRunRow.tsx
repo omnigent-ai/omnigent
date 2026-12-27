@@ -253,7 +253,9 @@ export function DescendantRuns({
 }) {
   const [open, setOpen] = useState<boolean | null>(null);
   const [loadMore, setLoadMore] = useState(false);
-  const more = useWorkflowRunDescendants(run.workflowId ?? workflowId, run, loadMore);
+  // In automatic mode, activity on a later page can still open the list.
+  const watchMore = loadMore && open !== false;
+  const more = useWorkflowRunDescendants(run.workflowId ?? workflowId, run, watchMore);
   // A later page can repeat a run when runs start between pages; list it once.
   const descendants = [
     ...new Map(

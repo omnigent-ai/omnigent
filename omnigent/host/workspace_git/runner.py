@@ -17,6 +17,7 @@ import asyncio
 import contextlib
 import enum
 import errno
+import logging
 import os
 import re
 import select
@@ -107,6 +108,9 @@ _MAGIC_PATHSPEC_SUBCOMMANDS = frozenset({"check-ignore"})
 test_environment: dict[str, str] = {}
 
 
+_logger = logging.getLogger(__name__)
+
+
 class GitProblem(enum.Enum):
     """Why a Git call gave no usable answer."""
 
@@ -116,6 +120,15 @@ class GitProblem(enum.Enum):
     MISSING_OBJECT = "An object this needs isn't in the repository"
     PARTIAL_CLONE_NEEDS_NEWER_GIT = "This partial clone needs Git 2.44 or newer"
     INVALID_REVISION = "That revision can't be passed to Git"
+    INDEX_LOCKED = "Another Git process is using this repository (its index.lock exists)"
+    UNKNOWN_REVISION = "A revision this needs doesn't exist in this repository"
+    INDEX_CORRUPT = "This repository's index file is damaged"
+    CONFIG_INVALID = "This repository's Git configuration has an error"
+    PERMISSION_DENIED = "Git was denied access to a file in this repository"
+    DUBIOUS_OWNERSHIP = (
+        "Git refuses this repository because another user owns it; "
+        "add it to safe.directory in your Git config to allow it"
+    )
     UNSAFE_CONFIGURATION = "This repository's Git configuration can't be read safely"
     FAILED = "Git failed"
 
@@ -124,7 +137,7 @@ class GitError(Exception):
     """A Git call that failed, with a user-safe ``detail``.
 
     :param problem: Why it failed.
-    :param detail: Git's last error line, or a summary; never configuration values.
+    :param detail: A summary; Git's output is included only when verbose errors are enabled.
     """
 
     def __init__(self, problem: GitProblem, detail: str = "") -> None:
@@ -301,13 +314,77 @@ def _without_absolute_paths(message: str) -> str:
     return _UNQUOTED_PATH.sub("<path>", quoted)
 
 
+# Setting this to "1" adds Git's last error line to failure details.
+VERBOSE_GIT_FAILURES_ENV_VAR = "OMNIGENT_GIT_READS_VERBOSE_ERRORS"
+
+# Known Git messages, checked in order, and the problem each names.
+_PROBLEM_MARKERS: tuple[tuple[GitProblem, tuple[str, ...]], ...] = (
+    (GitProblem.INDEX_LOCKED, ("index.lock",)),
+    (GitProblem.DUBIOUS_OWNERSHIP, ("detected dubious ownership",)),
+    (
+        GitProblem.CONFIG_INVALID,
+        (
+            "bad config line",
+            "bad config variable",
+            "bad numeric config value",
+            "bad boolean config value",
+        ),
+    ),
+    (
+        GitProblem.INDEX_CORRUPT,
+        (
+            "index file smaller than expected",
+            "index file corrupt",
+            "bad index file",
+            "bad signature 0x",
+        ),
+    ),
+    (GitProblem.UNKNOWN_REVISION, ("bad revision", "unknown revision", "invalid object name")),
+)
+
+
+def verbose_git_failures() -> bool:
+    """Whether failure details may quote Git's stderr."""
+    return os.environ.get(VERBOSE_GIT_FAILURES_ENV_VAR, "").strip() == "1"
+
+
+def _with_verbose_stderr(detail: str, stderr: str) -> str:
+    if not verbose_git_failures() or not stderr:
+        return detail
+    return f"{detail}: {_without_absolute_paths(stderr.splitlines()[-1])[:300]}"
+
+
 def failure(output: GitOutput, command: str) -> GitError:
-    """The error for a Git child that didn't succeed."""
+    """The error for a Git child that didn't succeed, with Git's stderr kept in the WARNING log."""
+    error = describe_failure(output, command)
+    _logger.warning(
+        "git %s failed (exit %d, %s): %s",
+        command,
+        output.returncode,
+        error.problem.name,
+        output.stderr.strip(),
+    )
+    return error
+
+
+def describe_failure(output: GitOutput, command: str) -> GitError:
+    """The error for a Git child that didn't succeed; its detail never quotes Git by default."""
     if output.returncode < 0:
         return GitError(
             GitProblem.FAILED, f"git {command} was stopped by signal {-output.returncode}"
         )
     stderr = output.stderr.strip()
+    if "partial clone needs Git 2.44" in stderr:
+        return GitError(GitProblem.PARTIAL_CLONE_NEEDS_NEWER_GIT)
+    # Checked before the missing-object markers, whose "unable to read" it also prints.
+    if "Permission denied" in stderr:
+        problem = GitProblem.PERMISSION_DENIED
+        return GitError(
+            problem,
+            _with_verbose_stderr(
+                f"git {command} exited with {output.returncode}: {problem.value}", stderr
+            ),
+        )
     if any(
         marker in stderr
         for marker in (
@@ -319,8 +396,27 @@ def failure(output: GitOutput, command: str) -> GitError:
         )
     ):
         return GitError(GitProblem.MISSING_OBJECT)
-    summary = _without_absolute_paths(stderr.splitlines()[-1])[:300] if stderr else ""
-    return GitError(GitProblem.FAILED, summary or f"git {command} exited with {output.returncode}")
+    # Git's stderr can quote files repository metadata points at, so it isn't passed on: the
+    # detail names the problem a marker shows, or only the exit code.
+    problem = next(
+        (
+            problem
+            for problem, markers in _PROBLEM_MARKERS
+            if any(marker in stderr for marker in markers)
+        ),
+        None,
+    )
+    if problem is None:
+        return GitError(
+            GitProblem.FAILED,
+            _with_verbose_stderr(f"git {command} exited with {output.returncode}", stderr),
+        )
+    return GitError(
+        problem,
+        _with_verbose_stderr(
+            f"git {command} exited with {output.returncode}: {problem.value}", stderr
+        ),
+    )
 
 
 async def _read_capped(
@@ -856,6 +952,7 @@ class GitRepository:
         stdin: bytes | None = None,
         stdout_bytes: int = SMALL_OUTPUT_BYTES,
         background: bool = False,
+        configuration: Sequence[str] = (),
     ) -> bytes:
         """Run a command, failing unless Git exits successfully."""
         output = await self.run_unchecked(
@@ -864,6 +961,7 @@ class GitRepository:
             stdin=stdin,
             stdout_bytes=stdout_bytes,
             background=background,
+            configuration=configuration,
         )
         if not output.success:
             raise failure(output, arguments[0])

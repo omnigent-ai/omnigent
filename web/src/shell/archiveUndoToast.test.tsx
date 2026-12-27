@@ -1,10 +1,7 @@
-// Tests for the post-archive Undo toast. Contract: archives in quick succession
-// merge into ONE toast whose count updates live, Undo unarchives the whole merged
-// batch via undoArchiveConversations, and "View archived" navigates to Settings.
-// The batch is module state, so it's reset between cases and leftover toasts are
-// dismissed.
+// Tests for the post-archive Undo toast. The batch is module state, so it's
+// reset and leftover toasts are dismissed between cases.
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient } from "@tanstack/react-query";
@@ -202,6 +199,100 @@ describe("showArchiveUndoToast", () => {
       fireEvent.click(screen.getByRole("button", { name: "View archived" }));
     });
     expect(navigate).toHaveBeenCalledWith("/settings/archived");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument();
+  });
+
+  it("dismisses via the close button without undoing, and drops the batch", async () => {
+    mountToaster();
+    await show(["a", "b"]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    screen.getByText("Archived 2 sessions");
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Close toast" }));
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(screen.queryByText(/^Archived/)).not.toBeInTheDocument();
+    expect(mocks.undoArchiveConversations).not.toHaveBeenCalled();
+
+    // The dismissed batch is gone: the next archive's Undo covers only itself.
+    await show(["c"]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    screen.getByText("Archived 1 session");
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    });
+    expect(mocks.undoArchiveConversations).toHaveBeenLastCalledWith(queryClient, convs("c"));
+  });
+
+  it("keeps a new archive's pill and batch when it follows a close at once", async () => {
+    mountToaster();
+    await show(["a", "b"]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Close toast" }));
+    });
+    // Archive again while the closed pill is still leaving the screen.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    await show(["c"]);
+    // The leaving pill's Undo must not act on the new batch.
+    const leavingPill = screen.getByText("Archived 2 sessions").closest("li");
+    expect(leavingPill).not.toBeNull();
+    act(() => {
+      fireEvent.click(within(leavingPill!).getByRole("button", { name: "Undo" }));
+    });
+    expect(mocks.undoArchiveConversations).not.toHaveBeenCalled();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+
+    expect(screen.getByText("Archived 1 session")).toBeInTheDocument();
+    act(() => {
+      fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+    });
+    expect(mocks.undoArchiveConversations).toHaveBeenLastCalledWith(queryClient, convs("c"));
+  });
+
+  it("closes at the batch deadline even while the pointer rests on the pill", async () => {
+    mountToaster();
+    await show(["a"]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    // Hovering pauses Sonner's own 3s countdown.
+    fireEvent.mouseMove(screen.getByText("Archived 1 session"));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4000);
+    });
+    // A merge while hovered updates the pill without moving the deadline.
+    await show(["b"]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.getByText("Archived 2 sessions")).toBeInTheDocument();
+
+    // The 5s deadline from the first archive still closes it.
+    // Advance in two steps: Sonner schedules its unmount from an effect.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1100);
+    });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(500);
     });
