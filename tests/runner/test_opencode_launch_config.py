@@ -491,14 +491,12 @@ async def _launch_until_bridge_state(
         ("opencode-go/deepseek-v4.1-flash", None, None, "opencode-go/deepseek-v4.1-flash#max"),
         ("opencode-go/muse#low", None, None, "opencode-go/muse#max"),
         (None, None, "anthropic/claude-opus-4", "anthropic/claude-opus-4#max"),
-        (None, None, None, None),
         ("opencode-go/muse", "anthropic/claude-sonnet-4-5", None, "anthropic/claude-sonnet-4-5"),
     ],
     ids=[
         "bundle-model",
         "replaces-suffix",
         "variant-only-user-default",
-        "variant-only-no-default",
         "session-override-drops-pin",
     ],
 )
@@ -575,9 +573,22 @@ def test_pin_opencode_variant_logs_when_it_overrides_a_suffix(
     )
 
 
-def test_pin_opencode_variant_logs_when_no_model_is_configured(
+async def test_launch_warns_when_a_variant_only_bundle_has_no_default_model(
+    launch_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
-        assert orchestration._pin_opencode_variant(None, "max", session_id="conv_1") is None
+        config_model, state_model = await _launch_until_bridge_state(
+            monkeypatch,
+            tmp_path,
+            executor={
+                "type": "omnigent",
+                "variant": "max",
+                "config": {"harness": "opencode-native"},
+            },
+            session_model_override=None,
+        )
+    assert (config_model, state_model) == (None, None)
     assert any("not applied" in r.getMessage() for r in caplog.records)

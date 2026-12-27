@@ -55,6 +55,7 @@ def test_parse_minimal(agent_dir: Path) -> None:
     assert spec.local_tools == []
     assert spec.sub_agents == []
     assert spec.model_egress is None
+    assert spec.executor.variant is None
 
 
 def test_parse_model_egress_as_distinct_typed_grant(tmp_path: Path) -> None:
@@ -205,10 +206,6 @@ def test_parse_executor_variant(tmp_path: Path) -> None:
     spec = parse(tmp_path)
     assert spec.executor.variant == "max"
     assert spec.executor.config == {"harness": "opencode-native"}
-
-
-def test_parse_executor_variant_defaults_to_none(agent_dir: Path) -> None:
-    assert parse(agent_dir).executor.variant is None
 
 
 def test_parse_llm_missing_model(tmp_path: Path) -> None:

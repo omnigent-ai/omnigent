@@ -573,8 +573,8 @@ class ExecutorSpec:  # type: ignore[explicit-any]  # config: dict[str, Any] fiel
         auto-detection, telemetry, and tool-provider inference.
         ``None`` only when no model is declared anywhere in the spec.
     :param variant: Optional model-variant pin, e.g. ``"max"`` or
-        ``"xhigh"``. Populated by the parser from the
-        ``executor.variant`` YAML key. opencode-native pins it on the
+        ``"xhigh"``. Populated from the ``executor.variant`` key of a
+        bundle ``config.yaml`` or single-file YAML. opencode-native pins it on the
         session model as ``provider/model#variant``; it wins over a
         ``#variant`` suffix on the model id when both are declared.
         ``None`` = no variant pin.
