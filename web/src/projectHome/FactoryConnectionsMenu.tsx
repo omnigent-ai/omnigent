@@ -493,6 +493,7 @@ function RuleReadView({
     queryFn: ({ pageParam, signal }) => listConnectionRules(projectId, provider, pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
+    retry: false,
     refetchInterval: false,
     refetchOnReconnect: false,
   });

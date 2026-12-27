@@ -4315,17 +4315,24 @@ it.each(
   expect(server.ruleQueries[0].get("limit")).toBe("50");
   expect(server.requests.filter((request) => request.includes("/connections/rules/"))).toEqual([]);
   expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
+  try {
+    await act(async () => {
+      focusManager.setFocused(false);
+      onlineManager.setOnline(false);
+      focusManager.setFocused(true);
+      onlineManager.setOnline(true);
+    });
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(server.ruleQueries).toHaveLength(1);
+  } finally {
+    now.mockRestore();
+    focusManager.setFocused(undefined);
+    onlineManager.setOnline(true);
+  }
   fireEvent.keyDown(connectionPage, { key: "Escape" });
   await waitFor(() => expect(document.activeElement).toBe(trigger));
   expect(screen.queryByLabelText(`${triggerServiceName(provider)} connection rules`)).toBeNull();
-  await act(async () => {
-    focusManager.setFocused(false);
-    onlineManager.setOnline(false);
-    focusManager.setFocused(true);
-    onlineManager.setOnline(true);
-  });
-  expect(server.ruleQueries).toHaveLength(1);
-  focusManager.setFocused(undefined);
   fireEvent.click(trigger);
   fireEvent.click(
     await within(screen.getByRole("region", { name: triggerServiceName(provider) })).findByRole(
@@ -4350,7 +4357,10 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
     connectionRule("linear"),
     connectionRule("jira", true, "connection-2"),
   ];
-  const view = mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  const view = mount(<ConnectionsView />, undefined, CONNECTIONS_INFO, {
+    retry: 3,
+    retryDelay: 0,
+  });
   fireEvent.click(screen.getByRole("button", { name: "Connections" }));
   const jira = await screen.findByRole("region", { name: "Jira" });
   fireEvent.click(await within(jira).findByRole("button", { name: "View connections" }));
@@ -4361,10 +4371,12 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
   expect(within(connectionPage).queryByText("Demo jira connection-2")).toBeNull();
   server.ruleFailureAfter = "cursor:connection-1";
   fireEvent.click(within(connectionPage).getByRole("button", { name: "Show more" }));
-  expect(await within(connectionPage).findByRole("alert")).toHaveTextContent(
-    "Couldn’t load connection details.",
-  );
+  expect(
+    await within(connectionPage).findByRole("alert", {}, { timeout: 15_000 }),
+  ).toHaveTextContent("Couldn’t load connection details.");
   expect(within(connectionPage).getByText("Demo jira connection-1")).toBeVisible();
+  expect(server.ruleQueries).toHaveLength(2);
+  expect(within(connectionPage).getByRole("button", { name: "Retry" })).toBeVisible();
   server.ruleFailureAfter = undefined;
   fireEvent.click(within(connectionPage).getByRole("button", { name: "Retry" }));
   expect(await within(connectionPage).findByText("Demo jira connection-2")).toBeVisible();
