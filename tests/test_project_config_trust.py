@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -162,14 +161,12 @@ def test_project_config_still_cannot_select_the_server(
 def test_explicit_server_wins_over_server_env_var(
     config_dirs: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("OMNIGENT_SERVER", "https://exported.example.test")
-    monkeypatch.setattr(
-        cli, "_resolve_server_url", lambda server: SimpleNamespace(api_base=server)
-    )
+    # URLs that carry a path skip the workspace probe, so the real normalizer runs offline.
+    monkeypatch.setenv("OMNIGENT_SERVER", "https://exported.example.test/api")
 
-    assert cli._resolve_host_server("https://explicit.example.test") == (
-        "https://explicit.example.test"
+    assert cli._resolve_host_server("https://explicit.example.test/api") == (
+        "https://explicit.example.test/api"
     )
     # An explicit empty ``--server`` still selects local mode.
     assert cli._resolve_host_server("") is None
-    assert cli._resolve_host_server(None) == "https://exported.example.test"
+    assert cli._resolve_host_server(None) == "https://exported.example.test/api"
