@@ -7484,6 +7484,7 @@ async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff
         "plain",
         "factory-off",
         "owner-flag-off",
+        "caller-on-owner-off",
         "binding-stayed",
         "same-session",
         "native-bound",
@@ -7531,17 +7532,29 @@ async def test_clear_supersession_archives_only_a_replaced_identity(
         monkeypatch.setattr(app.state.factory, "_enabled_for", lambda _user_id: False)
         assert app.state.factory.may_be_enabled()
         assert not app.state.factory.enabled_for(ALICE)
+    elif session_kind == "caller-on-owner-off":
+        monkeypatch.setattr(app.state.factory, "_enabled_for", lambda user_id: user_id == BOB)
+        assert app.state.factory.enabled_for(BOB)
+        assert not app.state.factory.enabled_for(ALICE)
+    caller = BOB if session_kind == "caller-on-owner-off" else ALICE
     archive = AsyncMock(wraps=app.state.session_archive)
     monkeypatch.setattr(app.state, "session_archive", archive)
     request = Request({"type": "http", "app": app, "headers": []})
     with recorded_statements(db_uri) as statements:
         await _archive_cleared_role_session(
-            request, ALICE, source, target_id, store, reason="clear"
+            request, caller, source, target_id, store, reason="clear"
         )
+        first_call_end = len(statements)
         # A retry can still carry the original snapshot.
         await _archive_cleared_role_session(
-            request, ALICE, source, target_id, store, reason="clear"
+            request, caller, source, target_id, store, reason="clear"
         )
+    if session_kind == "caller-on-owner-off":
+        for call_statements in (statements[:first_call_end], statements[first_call_end:]):
+            reads = [sql for sql in call_statements if not sql.startswith(("PRAGMA", "BEGIN"))]
+            assert len(reads) == 1, call_statements
+            assert "\nFROM projects \nWHERE " in reads[0], call_statements
+            assert reads[0].count("FROM ") == 1, call_statements
     should_archive = session_kind in {"role", "lead"}
     assert store.get_conversation(source_id).archived is should_archive
     assert archive.await_count == int(should_archive)
