@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from collections.abc import Callable
 from contextvars import ContextVar
 from typing import TypeVar
 
@@ -15,6 +17,7 @@ from httpx import ASGITransport, AsyncClient
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_CHROME_BROWSER_CONFIG,
+    CAP_CHROME_COPY_ALL_SIGN_INS,
     CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP,
@@ -56,6 +59,32 @@ _FrameT = TypeVar("_FrameT")
 _OWNER = {"x-test-user": "owner@example.com"}
 _VIEWER = {"x-test-user": "viewer@example.com"}
 _ADMIN = {"x-test-user": "admin@example.com"}
+
+
+def _blocking_gate(
+    workspace: ContextVar[str],
+) -> tuple[Callable[[], bool], threading.Event, threading.Event]:
+    entered, release = threading.Event(), threading.Event()
+
+    def enabled() -> bool:
+        current = workspace.get()
+        if current == "slow":
+            entered.set()
+            if not release.wait(timeout=budget(5)):
+                raise TimeoutError("gate wasn't released while another request completed")
+        return current in {"slow", "fast"}
+
+    return enabled, entered, release
+
+
+def _add_workspace_middleware(app: FastAPI, workspace: ContextVar[str]) -> None:
+    @app.middleware("http")
+    async def workspace_context(request: Request, call_next):
+        token = workspace.set(request.headers["x-workspace"])
+        try:
+            return await call_next(request)
+        finally:
+            workspace.reset(token)
 
 
 class _HostOwnerAuth:
@@ -754,6 +783,41 @@ async def test_owner_copies_sign_ins_for_chosen_sites(db_uri: str) -> None:
         assert refused_copy.json()["reason"] == "keychain_denied"
 
 
+async def test_every_site_goes_only_to_a_host_that_copies_them_all(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(
+        app, registry, capabilities=[*_COPY_HOST, CAP_CHROME_COPY_ALL_SIGN_INS]
+    )
+    path = f"/v1/sessions/{session_id}/resources/chrome_browser/copy_sign_ins"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        copy = asyncio.create_task(client.post(path, json={"all_sites": True}, headers=_OWNER))
+        sent = await _next_frame(host, HostChromeCopySignInsFrame)
+        assert (sent.all_sites, sent.domains) == (True, None)
+        await _reply(
+            host,
+            HostChromeCopySignInsResultFrame(
+                request_id=sent.request_id,
+                status="ok",
+                copied=12,
+                domains=["a.example", "b.example"],
+                domains_copied=["a.example", "b.example"],
+            ),
+        )
+        answer = await copy
+        assert (answer.status_code, answer.json()["copied"]) == (200, 12)
+
+    # A host from before it would read the missing sites as its setting's few: refused here.
+    old_app, old_registry, old_session = _app(db_uri)
+    old_host = await _connect_host(old_app, old_registry, capabilities=_COPY_HOST)
+    old_path = f"/v1/sessions/{old_session}/resources/chrome_browser/copy_sign_ins"
+    async with AsyncClient(transport=ASGITransport(app=old_app), base_url="http://test") as client:
+        refused = await client.post(old_path, json={"all_sites": True}, headers=_OWNER)
+    assert refused.status_code == 409
+    assert refused.json()["reason"] == "all_sites_unsupported"
+    conn = old_registry.get(_HOST_ID)
+    assert old_host is not None and conn is not None and not conn.pending_chrome_copy_sign_ins
+
+
 async def test_a_host_without_the_copy_offers_none_and_gets_no_frame(db_uri: str) -> None:
     app, registry, session_id = _app(db_uri)
     host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
@@ -797,6 +861,39 @@ async def test_a_deployment_setting_of_one_part_leaves_the_other_to_the_host(
     assert (answer["status"], answer["deployment"]) == ("ok", deployment.to_json_object())
 
 
+async def test_slow_profile_setup_gate_keeps_other_requests_responsive(db_uri: str) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    profile_setup_enabled, entered, release = _blocking_gate(workspace)
+    setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+
+    app, _registry, _session_id = _app(
+        db_uri, deployment=setting, deployment_enabled=profile_setup_enabled
+    )
+
+    _add_workspace_middleware(app, workspace)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        slow = asyncio.create_task(
+            client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers={**_OWNER, "x-workspace": "slow"})
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, budget(2))
+            fast = await asyncio.wait_for(
+                client.get(
+                    _DEPLOYMENT_PROFILE_SETUP_PATH, headers={**_OWNER, "x-workspace": "fast"}
+                ),
+                timeout=budget(2),
+            )
+            assert fast.status_code == 200
+            assert fast.json() == {"deployment": setting.to_json_object()}
+            assert not slow.done()
+        finally:
+            release.set()
+            completed = await slow
+        assert completed.status_code == 200
+        assert completed.json() == {"deployment": setting.to_json_object()}
+
+
 async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: str) -> None:
     workspace = ContextVar("workspace", default="outside-request")
     setting = ChromeBrowserProfileSetup(
@@ -821,13 +918,7 @@ async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: s
     setting.needs_setup_patterns.append("added-after-construction")
     assert calls == []
 
-    @app.middleware("http")
-    async def workspace_context(request: Request, call_next):
-        token = workspace.set(request.headers["x-workspace"])
-        try:
-            return await call_next(request)
-        finally:
-            workspace.reset(token)
+    _add_workspace_middleware(app, workspace)
 
     host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

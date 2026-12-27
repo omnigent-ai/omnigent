@@ -365,7 +365,15 @@ def test_instantiate_rejects_non_launcher_class(
 
 def test_databricks_provider_is_builtin_and_instantiates_without_extras() -> None:
     """Instantiating the launcher touches no SDK; it is imported on first use."""
+    from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxCliLauncher
+
     reset_plugin_state_for_tests()
     assert "databricks" in available_providers()
     launcher = instantiate("databricks")
     assert launcher.provider == "databricks"
+    assert launcher.capabilities.cli_bootstrap and launcher.capabilities.file_copy
+    assert not launcher.capabilities.local_port_forward
+    assert launcher.owner_credential_provider is None
+    launcher = get_launcher("databricks", workspace_host="https://workspace.example.com/")
+    assert isinstance(launcher, DatabricksSandboxCliLauncher)
+    assert launcher._workspace_host == "https://workspace.example.com"

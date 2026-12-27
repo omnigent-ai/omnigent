@@ -9,13 +9,19 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from omnigent import cli
 from omnigent.harnesses.opencode_native import bridge as opencode_bridge
+from omnigent.host import connect
 from omnigent.runner.native import orchestration
+
+RELAY_ONLY_ENV_VAR = "OMNIGENT_OPENCODE_POLICY_RELAY_ONLY"
 
 
 class PolicyHeadersFileTest(unittest.TestCase):
@@ -90,8 +96,87 @@ class PolicyPluginGuardTest(unittest.TestCase):
         source = inspect.getsource(orchestration)
         self.assertNotIn('policy_env["OMNIGENT_POLICY_HEADERS"]', source)
         self.assertIn(
-            'if _policy_headers:\n            policy_env["OMNIGENT_POLICY_HEADERS_FILE"]', source
+            'if _policy_headers:\n                policy_env["OMNIGENT_POLICY_HEADERS_FILE"]',
+            source,
         )
+
+
+class PolicyRelayOnlyTest(unittest.TestCase):
+    """With the relay-only switch on, no fallback bearer is provisioned.
+
+    The agent's shell runs as the runner's uid, so a 0600 headers file is still readable to it.
+    """
+
+    def test_plugin_denies_without_the_relay_when_it_is_required(self) -> None:
+        source = opencode_bridge._OPENCODE_POLICY_PLUGIN_JS
+        self.assertIn(
+            'const REQUIRE_RELAY = process.env.OMNIGENT_POLICY_REQUIRE_RELAY === "1"', source
+        )
+        self.assertIn("if (!relay && REQUIRE_RELAY) {", source)
+        # The check precedes the fallback request, whose 401 would otherwise read as ALLOW.
+        self.assertLess(
+            source.index("if (!relay && REQUIRE_RELAY)"), source.index("const url = relay")
+        )
+
+    def test_runner_provisions_no_bearer_with_the_switch_on(self) -> None:
+        source = inspect.getsource(orchestration)
+        relay_only = source[
+            source.index('if os.environ.get("OMNIGENT_OPENCODE_POLICY_RELAY_ONLY"') :
+        ]
+        relay_only = relay_only[: relay_only.index("        else:")]
+        self.assertIn("write_opencode_policy_headers(bridge_dir, None)", relay_only)
+        self.assertIn('policy_env["OMNIGENT_POLICY_REQUIRE_RELAY"] = "1"', relay_only)
+        self.assertNotIn("OMNIGENT_POLICY_HEADERS_FILE", relay_only)
+        self.assertNotIn("_make_auth_token_factory", relay_only)
+
+    def test_switch_removes_a_headers_file_from_an_earlier_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge_dir = Path(tmp) / "bridge"
+            path = opencode_bridge.write_opencode_policy_headers(
+                bridge_dir, {"Authorization": "Bearer x"}
+            )
+            opencode_bridge.write_opencode_policy_headers(bridge_dir, None)
+            self.assertFalse(path.exists())
+
+
+class RelayOnlySwitchReachesRunnerTest(unittest.TestCase):
+    """The relay-only switch survives the host daemon and runner env filters.
+
+    The runner reads the switch at launch, so it must pass both environment
+    allowlists without OMNIGENT_RUNNER_ENV_PASSTHROUGH.
+    """
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _runner_env(self, base_env: dict[str, str]) -> dict[str, str]:
+        with mock.patch("omnigent.onboarding.provider_config.load_config", return_value={}):
+            return connect._build_runner_env(
+                base_env,
+                server_url="https://example.invalid",
+                runner_id="runner-test",
+                binding_token="binding-token",
+                workspace=self._tmp.name,
+                parent_pid=123,
+            )
+
+    def test_switch_reaches_the_runner_env(self) -> None:
+        self.assertEqual(self._runner_env({RELAY_ONLY_ENV_VAR: "1"}).get(RELAY_ONLY_ENV_VAR), "1")
+
+    def test_switch_crosses_the_host_daemon_and_runner_env(self) -> None:
+        for server_url in (None, "https://service.example/api"):
+            with (
+                self.subTest(server_url=server_url),
+                mock.patch.dict(os.environ, {RELAY_ONLY_ENV_VAR: "1"}),
+                mock.patch("omnigent.onboarding.provider_config.load_config", dict),
+            ):
+                os.environ.pop(connect.RUNNER_ENV_PASSTHROUGH_ENV_VAR, None)
+                daemon_env = cli._build_host_daemon_env(server_url=server_url)
+                self.assertEqual(daemon_env.get(RELAY_ONLY_ENV_VAR), "1")
+                self.assertEqual(self._runner_env(daemon_env).get(RELAY_ONLY_ENV_VAR), "1")
 
 
 if __name__ == "__main__":

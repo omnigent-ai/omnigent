@@ -35,11 +35,11 @@ PI_ANTHROPIC_THINKING_REQUIRED = StaticModelFallback(
 # ``xhigh``/``max`` are accepted. Pi sends ``none`` for its ``off`` level unless
 # the model entry marks it unsupported.
 PI_GPT_NO_NONE_EFFORT = StaticModelFallback(
-    model_ids=("gpt-6-astra", "gpt-6-2-astra"),
+    model_ids=("gpt-6-astra", "gpt-6-2-astra", "gpt-6-1-sol"),
     owner="Pi model compatibility (omnigent.models.pi_model_compatibility)",
     provenance=(
         "OpenAI GPT-6 Astra upgrade guide (none/minimal unsupported; low..max); "
-        "Databricks gateway 400 listing low, medium, high, xhigh, max"
+        "Databricks gateway 400s for Astra and GPT-6.1 Sol listing low through max"
     ),
     discovery_gap="model listings advertise reasoning but not the supported effort levels",
 )
@@ -72,6 +72,22 @@ PI_ANTHROPIC_BUDGET_THINKING = StaticModelFallback(
     owner="Pi model compatibility (omnigent.models.pi_model_compatibility)",
     provenance="Pi 1.0.4 Anthropic catalog reasoning entries without forceAdaptiveThinking",
     discovery_gap="gateway model listings do not advertise adaptive versus budget thinking",
+)
+
+
+# ── Antigravity-native gateway ──────────────────────────────────────────────
+
+# agy runs its tool loop only for Google model ids it knows, and Google still
+# names these versions with a ``-preview`` suffix that served endpoints drop.
+AGY_GOOGLE_PREVIEW_MODELS = StaticModelFallback(
+    model_ids=(
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3.1-pro-preview",
+    ),
+    owner="Antigravity-native gateway (omnigent.harnesses.antigravity_native.gateway)",
+    provenance="Google Antigravity CLI 1.5.25 model ids for the served Gemini versions",
+    discovery_gap="Databricks model listings carry no Google preview-name alias",
 )
 
 

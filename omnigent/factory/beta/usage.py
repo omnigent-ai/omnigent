@@ -19,8 +19,10 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.db import utils as db_utils
+from omnigent.debug_logging import debug_event
 from omnigent.factory.beta.kinds import EVENT_STREAMS
 from omnigent.factory.beta.store import DAY_RANGE_MAX, PAGE_MAX, BetaStoreError, day_of
+from omnigent.factory.runtime import factory_background_context
 
 if TYPE_CHECKING:
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -29,17 +31,25 @@ if TYPE_CHECKING:
 _logger = logging.getLogger(__name__)
 
 EVENT_PROPERTIES: dict[str, frozenset[str]] = {
-    "message.sent": frozenset(),
     "session.started": frozenset(),
     "ticket.filed": frozenset(),
+    "ticket.updated": frozenset({"changes"}),
+    "ticket.commented": frozenset({"audience"}),
+    "ticket.asked": frozenset({"reason"}),
+    "ticket.approved": frozenset({"action", "kind"}),
     "role.created": frozenset(),
     "role.updated": frozenset({"fields"}),
     "role.deleted": frozenset(),
-    "board.read": frozenset({"action"}),
     "turn.ended": frozenset({"status"}),
 }
 ROLE_FIELDS = frozenset({"name", "instructions", "agent_id", "model", "effort", "scope"})
-BOARD_ACTIONS = frozenset({"list", "get", "comments", "stages"})
+TICKET_CHANGES = frozenset({"stage", "labels", "title", "description", "related"})
+PROPERTY_VALUES = {
+    "audience": frozenset({"human", "agents"}),
+    "reason": frozenset({"question", "product-ok", "risk-ok", "owner-ok", "approved"}),
+    "action": frozenset({"approve", "withdraw"}),
+    "kind": frozenset({"builtin", "custom"}),
+}
 TURN_STATUSES = frozenset({"completed", "failed", "cancelled", "interrupted"})
 USAGE_DAYS_MAX = min(DAY_RANGE_MAX, EVENT_STREAMS["usage"].ttl_days)
 #: Bound both database work and memory, even on projects with many surviving records.
@@ -47,7 +57,8 @@ TELEMETRY_MAX_PAGES = 20
 #: Pending usage events per runtime; further submissions are dropped.
 USAGE_QUEUE_MAX = 1_000
 
-#: Usage events dropped before delivery, by the bounded collection failure.
+#: Events this server process couldn't queue since startup: busy lock or full queue.
+#: Other collection and storage losses are excluded.
 DROPPED: Counter[str] = Counter()
 _drop_lock = threading.Lock()
 
@@ -71,7 +82,7 @@ class UsageDelivery:
 
     def submit(self, call: Callable[[], None]) -> None:
         """Capture the caller's workspace and authority without sharing SQL sessions."""
-        context = contextvars.copy_context()
+        context = factory_background_context()
         context.run(db_utils._shared_read_sessions.set, None)
         try:
             self._queue.put_nowait((context, call))
@@ -123,13 +134,11 @@ def clean_properties(name: str, props: dict[str, Any] | None) -> dict[str, Any]:
     for key, value in (props or {}).items():
         if key not in EVENT_PROPERTIES[name]:
             continue
-        if key == "fields" and isinstance(value, (list, tuple)):
-            fields = sorted(
-                {item for item in value if isinstance(item, str) and item in ROLE_FIELDS}
-            )
-            if fields:
-                result[key] = fields
-        elif (key == "action" and isinstance(value, str) and value in BOARD_ACTIONS) or (
+        if key in {"fields", "changes"} and isinstance(value, (list, tuple)):
+            allowed = ROLE_FIELDS if key == "fields" else TICKET_CHANGES
+            fields = sorted({item for item in value if isinstance(item, str) and item in allowed})
+            result[key] = fields
+        elif (isinstance(value, str) and value in PROPERTY_VALUES.get(key, ())) or (
             key == "status" and isinstance(value, str) and value in TURN_STATUSES
         ):
             result[key] = value
@@ -162,12 +171,24 @@ def record(
             "subject_id": subject_id,
             "props": clean_properties(name, props),
         }
-        runtime.beta.append_events(
+        stored = runtime.beta.append_events(
             project_id,
             "usage",
             [payload],
             event_ids=[event_id] if event_id is not None else None,
             created_at=created_at,
+        )
+        if not stored:
+            return
+        _logger.info(
+            "Factory usage",
+            extra=debug_event(
+                "factory_usage",
+                project_id=project_id,
+                event=name,
+                subject_id=subject_id,
+                **payload["props"],
+            ),
         )
     except Exception:
         _logger.warning("Couldn't record Factory usage event %s", name, exc_info=True)
@@ -208,13 +229,18 @@ def record_turn_end(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
 def telemetry(
     store: SqlAlchemyBetaFactoryStore, project_id: str, days: int = 7, *, now: float | None = None
 ) -> dict[str, Any]:
-    """Count surviving usage records in a bounded UTC window and scan budget."""
+    """Count surviving records; ``dropped`` counts events this process couldn't queue.
+
+    It counts busy locks and full queues since startup, excluding refused, throttled,
+    expired or duplicate writes, storage errors and shutdown losses.
+    """
     if type(days) is not int or not 1 <= days <= USAGE_DAYS_MAX:
         raise BetaStoreError(f"days must be between 1 and {USAGE_DAYS_MAX}")
     today = day_of(time.time() if now is None else now)
     first = today - days + 1
     counts: Counter[str] = Counter()
     daily: dict[int, Counter[str]] = {day: Counter() for day in range(first, today + 1)}
+    daily_changes: dict[int, Counter[str]] = {day: Counter() for day in daily}
     after, unreadable = None, 0
     for _ in range(TELEMETRY_MAX_PAGES):
         page = store.read_events(
@@ -232,6 +258,9 @@ def telemetry(
                 continue
             counts[name] += 1
             daily[event.day][name] += 1
+            props = event.payload.get("props")
+            if name == "ticket.updated" and isinstance(props, dict):
+                daily_changes[event.day].update(clean_properties(name, props).get("changes", []))
         after = page.next_cursor
         if after is None:
             break
@@ -240,6 +269,8 @@ def telemetry(
         reasons.append("unreadable_events")
     if after is not None:
         reasons.append("scan_limit")
+    with _drop_lock:
+        dropped = sum(DROPPED.values())
     return {
         "object": "project.telemetry",
         "project_id": project_id,
@@ -247,8 +278,14 @@ def telemetry(
         "last_day": today,
         "counts": dict(sorted(counts.items())),
         "by_day": [
-            {"day": day, "counts": dict(sorted(values.items()))} for day, values in daily.items()
+            {
+                "day": day,
+                "counts": dict(sorted(values.items())),
+                "ticket_changes": dict(sorted(daily_changes[day].items())),
+            }
+            for day, values in daily.items()
         ],
         "approximate": True,
+        "dropped": {"count": dropped, "scope": "server", "since": "startup", "approximate": True},
         "reasons": reasons,
     }

@@ -141,7 +141,9 @@ the browser, which is how a user switches accounts). To connect a machine over S
 use the SSH field under the `omni host` command (desktop app only; not yet on
 Windows): **Connect new host** in a new session's host menu, or the clone dialog
 (from the header or the reconnect dialog's Clone tab) when no host is online or
-under **Connect another host from your terminal**. Each selects the new host.
+under **Connect another host from your terminal**, or **Project settings → Host →
+Connect new host**. Each selects the new host. Project settings also clears a
+directory from a different host.
 
 **iOS:** Connect on the connect screen to an OIDC server; a server picked in the
 native server menu or the sidebar server picker; relaunching the app, deep links,

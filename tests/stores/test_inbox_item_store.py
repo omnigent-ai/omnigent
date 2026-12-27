@@ -15,9 +15,15 @@ from omnigent.stores.inbox_item_store import (
     DuplicateInboxItemError,
     InboxItemTooLargeError,
     InboxSessionCapError,
+    MarkReadBatch,
     NewInboxItem,
 )
-from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+from omnigent.stores.inbox_item_store.sqlalchemy_store import (
+    SqlAlchemyInboxItemStore,
+)
+from omnigent.stores.inbox_item_store.sqlalchemy_store import (
+    _resolution_envelope as _resolution_envelope,
+)
 
 _SESSION = "4e92b5a0c0ee6db3f874f9c4a3f855a5"
 _Result = TypeVar("_Result")
@@ -313,10 +319,9 @@ def _mark_all(
     batches: list[list[str]] = []
     cursor = None
     for _ in range(20):
-        marked, cursor = store.mark_read_batch(
-            user_id, agent_id=agent_id, after=cursor, limit=limit
-        )
-        batches.append(marked)
+        batch = store.mark_read_batch(user_id, agent_id=agent_id, after=cursor, limit=limit)
+        batches.append(batch.ids)
+        cursor = batch.next_cursor
         if cursor is None:
             return batches
     raise AssertionError("mark_read_batch kept returning a cursor")
@@ -332,7 +337,7 @@ def test_mark_read_batches_are_bounded_and_newest_first(
 
     assert batches == [[ids[4], ids[3]], [ids[2], ids[1]], [ids[0]]]
     assert store.count_unread("alice", limit=100) == 0
-    assert store.mark_read_batch("alice", limit=2) == ([], None)
+    assert store.mark_read_batch("alice", limit=2) == MarkReadBatch([], None, None)
 
 
 def test_mark_read_batches_reach_a_sparse_agent_match(
@@ -357,10 +362,176 @@ def test_mark_read_batch_changes_only_the_owners_unread_items(
     store.update(dismissed.id, "alice", status="dismissed", resolution="not_now", now=100)
     bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
 
-    assert store.mark_read_batch("alice", limit=10) == ([first.id], None)
+    assert store.mark_read_batch("alice", limit=10) == MarkReadBatch([first.id], None, None)
     # A resolved item stays closed, and another owner's item is untouched.
     assert _status(store, dismissed.id) == "dismissed"
     assert _status(store, bobs.id, "bob") == "unread"
+
+
+def test_dismiss_batch_closes_every_open_item_with_not_now(
+    store: SqlAlchemyInboxItemStore,
+) -> None:
+    unread = store.create(_new(dedupe_key="v1:unread"))
+    read = store.create(_new(dedupe_key="v1:read"))
+    store.update(read.id, "alice", status="read", now=100)
+    acted = store.create(_new(dedupe_key="v1:acted"))
+    store.update(
+        acted.id, "alice", status="done", resolution="action_taken", resolution_action=1, now=101
+    )
+    # Feedback saved on an open item (a feedback-only PATCH) must survive the
+    # dismissal, like the single-item update preserves it.
+    feedback = store.create(_new(dedupe_key="v1:feedback"))
+    store.update(feedback.id, "alice", feedback_text="check the staging logs first", now=102)
+    bobs = store.create(_new(dedupe_key="v1:bob", user_id="bob"))
+
+    # Dismiss mode runs exactly one bounded page read and one batch UPDATE on
+    # the table, however many feedback values the page carries.
+    from tests._helpers.statements import recorded_statements
+
+    with recorded_statements(engines=[store._engine]) as captured:
+        batch = store.mark_read_batch("alice", limit=10, dismiss=True, now=200)
+    marked, next_cursor = batch.ids, batch.next_cursor
+
+    # Exactly one page SELECT and one batch UPDATE. Matched in full, lowercased:
+    # bound-parameter rendering differs per dialect (positional "?" vs
+    # "%(name)s"), and truncating at the first parenthesis would cut the batch
+    # UPDATE's CASE off on psycopg.
+    normalized = [" ".join(statement.split()).lower() for statement in captured]
+    page_reads = [s for s in normalized if s.startswith("select inbox_items.id")]
+    batch_updates = [s for s in normalized if s.startswith("update inbox_items") and "case" in s]
+    assert len(page_reads) == 1, page_reads
+    assert len(batch_updates) == 1, batch_updates
+    assert "status=" in batch_updates[0] and "resolution=" in batch_updates[0]
+
+    # Every open item at the read closes with the no-reason dismissal.
+    # Expected lists are compared as sets: the ids are random, so their order
+    # is not part of the contract.
+    assert sorted(marked) == sorted([unread.id, read.id, feedback.id])
+    assert next_cursor is None
+    for item_id in (unread.id, read.id):
+        got = store.get(item_id, "alice")
+        assert got is not None
+        assert (got.status, got.resolution) == ("dismissed", "not_now")
+    feedback_back = store.get(feedback.id, "alice")
+    assert feedback_back is not None
+    assert (
+        feedback_back.status,
+        feedback_back.resolution,
+        feedback_back.feedback_text,
+        feedback_back.resolved_at,
+    ) == ("dismissed", "not_now", "check the staging logs first", 200)
+    acted_back = store.get(acted.id, "alice")
+    assert acted_back is not None
+    assert (
+        acted_back.status,
+        acted_back.resolution,
+        acted_back.resolution_action,
+        acted_back.resolved_at,
+    ) == ("done", "action_taken", 1, 101)
+    assert _status(store, bobs.id, "bob") == "unread"
+
+    # A response accepted after the batch commits wins over the dismissal.
+    answered = store.update(unread.id, "alice", resolution="useful", now=300)
+    assert answered is not None
+    assert (answered.status, answered.resolution) == ("dismissed", "useful")
+
+
+def test_dismiss_batch_agent_filter_cursor_and_limit(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ticking_clock(monkeypatch)
+    agent = "b" * 32
+    # Mixed open and closed items from both agents, interleaved so the keyset
+    # walk spans several pages of one item each.
+    theirs = [store.create(_new(dedupe_key=f"v1:o{n}", agent_id=agent)) for n in range(3)]
+    other_agent_item = store.create(_new(dedupe_key="v1:other", agent_id="c" * 32))
+    read_open = store.create(_new(dedupe_key="v1:read-open", agent_id=agent))
+    store.update(read_open.id, "alice", status="read", now=100)
+    closed = store.create(_new(dedupe_key="v1:closed", agent_id=agent))
+    # A resolution the batch would never write, so overwriting it would fail.
+    store.update(closed.id, "alice", status="dismissed", resolution="useful", now=101)
+
+    # One closable row per batch; the cursor walks over the other agent's
+    # item and the already-closed item without touching either. The
+    # read-open item closes like the unread ones, on the next page.
+    batch = store.mark_read_batch(
+        "alice", agent_id=agent, after=None, limit=1, dismiss=True, now=200
+    )
+    marked, cursor = batch.ids, batch.next_cursor
+    assert marked == []
+    assert cursor is not None
+    expected = [[read_open.id], [], [theirs[2].id], [theirs[1].id], [theirs[0].id]]
+    for wanted, tick in zip(expected, (201, 202, 203, 204, 205), strict=True):
+        batch = store.mark_read_batch(
+            "alice", agent_id=agent, after=cursor, limit=1, dismiss=True, now=tick
+        )
+        marked, cursor = batch.ids, batch.next_cursor
+        assert marked == wanted
+    assert cursor is None
+    for item in theirs:
+        got = store.get(item.id, "alice")
+        assert got is not None
+        assert (got.status, got.resolution) == ("dismissed", "not_now")
+    # The read-open item was closed too, with the same no-reason dismissal.
+    read_open_back = store.get(read_open.id, "alice")
+    assert read_open_back is not None
+    assert (read_open_back.status, read_open_back.resolution) == ("dismissed", "not_now")
+    # The already-closed item keeps its earlier, distinct resolution...
+    closed_back = store.get(closed.id, "alice")
+    assert closed_back is not None
+    assert (closed_back.status, closed_back.resolution) == ("dismissed", "useful")
+    # ...and the other agent's open item is untouched.
+    assert _status(store, other_agent_item.id) == "unread"
+
+
+def test_dismiss_batch_newer_than_bounds_and_first_cursor(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ticking_clock(monkeypatch)
+    agent = "b" * 32
+    items = [store.create(_new(dedupe_key=f"v1:n{n}", agent_id=agent)) for n in range(4)]
+
+    # The walk starts at the newest: the reply names the newest scanned row as
+    # the pass's first position.
+    batch = store.mark_read_batch("alice", agent_id=agent, after=None, limit=10, dismiss=True)
+    assert batch.first_cursor == (items[3].created_at, items[3].id)
+    assert sorted(batch.ids) == sorted(item.id for item in items)
+
+    # Reset the items (resolution "none" reopens a resolved item) and bound
+    # the walk below the second-newest: only the two strictly newer rows are
+    # covered.
+    for item in items:
+        store.update(item.id, "alice", status="unread", resolution="none", now=300)
+
+    bounded = store.mark_read_batch(
+        "alice",
+        agent_id=agent,
+        after=None,
+        limit=10,
+        dismiss=True,
+        newer_than=(items[1].created_at, items[1].id),
+    )
+    assert sorted(bounded.ids) == sorted([items[2].id, items[3].id])
+    # Items at or below the bound are untouched, the bound row included.
+    assert _status(store, items[0].id) == "unread"
+    assert _status(store, items[1].id) == "unread"
+
+    # A continuation page carries both bounds: only the rows strictly older
+    # than `after` and strictly newer than `newer_than` are covered, and a
+    # resumed walk reports no first_cursor.
+    for item in items:
+        store.update(item.id, "alice", status="unread", resolution="none", now=400)
+    combined = store.mark_read_batch(
+        "alice",
+        agent_id=agent,
+        after=(items[2].created_at, items[2].id),
+        limit=10,
+        dismiss=True,
+        newer_than=(items[0].created_at, items[0].id),
+    )
+    assert combined.ids == [items[1].id]
+    assert combined.next_cursor is None
+    assert combined.first_cursor is None
 
 
 def test_update_records_the_answer_and_when_it_was_given(
@@ -494,16 +665,44 @@ def test_mysql_deep_pages_seek_to_the_cursor(
 
 
 @_ITEMS_PER_SECOND
-def test_mysql_mark_read_batch_reads_one_batch_for_a_sparse_agent(
-    store: SqlAlchemyInboxItemStore, per_second: int
+@pytest.mark.parametrize(
+    ("dismiss", "newer_than_index"),
+    [(False, None), (True, None), (True, 4995)],
+    ids=["mark-read", "dismiss", "dismiss-bounded"],
+)
+def test_mysql_sparse_agent_batch_reads_one_bounded_page(
+    store: SqlAlchemyInboxItemStore,
+    per_second: int,
+    dismiss: bool,
+    newer_than_index: int | None,
 ) -> None:
     if store._engine.dialect.name != "mysql":
         pytest.skip("MySQL execution-plan regression")
     _seed_mysql_plan_rows(store, per_second=per_second)
+    if dismiss:
+        # Close a slice of the cursor's neighbourhood, so the dismiss walk
+        # must skip closed rows between open ones.
+        from omnigent.db.db_models import SqlInboxItem
+        from omnigent.db.enum_codecs import encode_inbox_item_status
 
-    # No seeded row belongs to agent b, so the batch matches nothing and
-    # must still stop after one batch of the owner's unread range.
-    (marked, cursor), plans = _explained_reads(
+        closed_ids = [f"{index:032x}" for index in range(5000, 5004)]
+        with store._engine.begin() as connection:
+            for item_id in closed_ids:
+                connection.execute(
+                    SqlInboxItem.__table__.update()
+                    .where(SqlInboxItem.id == item_id)
+                    .values(status=encode_inbox_item_status("dismissed"), resolution=None)
+                )
+
+    # No seeded row belongs to agent b, so the batch matches nothing and must
+    # still stop after one bounded read of the owner's range; the bounded
+    # case covers the combined after + newer_than slice in one read.
+    newer_than = (
+        (newer_than_index // per_second, f"{newer_than_index:032x}")
+        if newer_than_index is not None
+        else None
+    )
+    batch, plans = _explained_reads(
         store,
         partial(
             store.mark_read_batch,
@@ -511,7 +710,13 @@ def test_mysql_mark_read_batch_reads_one_batch_for_a_sparse_agent(
             agent_id="b" * 32,
             after=(5005 // per_second, f"{5005:032x}"),
             limit=50,
+            dismiss=dismiss,
+            newer_than=newer_than,
         ),
     )
-    assert marked == [] and cursor is not None
+    assert batch.ids == []
+    if newer_than_index is None:
+        assert batch.next_cursor is not None
+    # One bounded read over the immutable owner/creation index: a sparse page
+    # costs more batches, never a longer scan.
     _assert_one_bounded_read(plans)

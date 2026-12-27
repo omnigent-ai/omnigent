@@ -6,6 +6,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useState } from "react";
 import { showToast } from "@/components/ui/toast";
+import { ApiError } from "@/lib/apiError";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
 import {
@@ -55,6 +56,32 @@ interface ScopeState {
    */
   resolved: Set<string>;
   /**
+   * Saved agent-scoped mark-read cursors; dismissal continuation lives in
+   * `markAllPasses`. The mark-read walk only ever reads unread rows, so
+   * previously marked rows never block progress and a fresh pass from the
+   * newest is always correct.
+   */
+  markAllCursors: Map<string, string>;
+  /**
+   * The dismiss pass state per scope: the walk's `after` cursor, the `bound`
+   * its catch-up walks use, the `nextTop` the current walk scanned (the next
+   * catch-up's bound), and its phase.
+   */
+  markAllPasses: Map<
+    string,
+    {
+      cursor: string | null;
+      bound: string | null;
+      nextTop: string | null;
+      phase: "main" | "catch-up";
+    }
+  >;
+  /**
+   * An older replica rejected the dismissal field with a 422, so this page
+   * session falls back to mark-read for every later run.
+   */
+  dismissUnsupported: boolean;
+  /**
    * The status the server last agreed to for each pending item, so a list
    * whose loaded pages never reach the item still moves its total the same way.
    */
@@ -69,24 +96,27 @@ interface ScopeState {
    * until the PATCH settles and writes the server's count. Cards are unaffected.
    */
   started: Map<string, Map<string, number>>;
-  /**
-   * Where one agent's Mark all as read left off, keyed by agent id, when it
-   * stopped before the oldest item. That run skips other agents' unread items
-   * without marking them, so restarting from the newest would read the same
-   * batches again on every click. A run for every agent marks all it reads, so
-   * it always starts from the newest and keeps no cursor.
-   */
-  markAllCursors: Map<string, string>;
   /** Instances to re-render when the overlay changes. */
   listeners: Set<() => void>;
 }
 
 const scopes = new WeakMap<QueryClient, Map<string, ScopeState>>();
 
-/** Most server batches one Mark all as read runs; each reads up to 100 unread items. */
+/**
+ * Whether an error is an older replica's 422 rejecting the dismissal field
+ * (rolling deploy or rollback). Narrow: the status plus the field's name in
+ * the validation message the adapter surfaces.
+ */
+function isDismissUnsupported(error: unknown): boolean {
+  return (
+    error instanceof ApiError && error.status === 422 && /(^|\W)dismiss(\W|$)/.test(error.message)
+  );
+}
+
+/** Most server batches one Mark all as read runs; each reads up to 100 items. */
 export const MARK_ALL_READ_BATCHES = 20;
 
-/** How a Mark all as read ended: all marked, stopped at the batch cap, or a request failed. */
+/** How a Mark all as read ended: all closed, stopped at the batch cap, or a request failed. */
 export type MarkAllReadOutcome = "done" | "partial" | "failed";
 
 function scopeState(queryClient: QueryClient, scopeKeyText: string): ScopeState {
@@ -102,9 +132,11 @@ function scopeState(queryClient: QueryClient, scopeKeyText: string): ScopeState 
       inFlight: 0,
       chain: Promise.resolve(),
       resolved: new Set(),
+      dismissUnsupported: false,
+      markAllCursors: new Map(),
+      markAllPasses: new Map(),
       confirmed: new Map(),
       started: new Map(),
-      markAllCursors: new Map(),
       listeners: new Set(),
     };
     byKey.set(scopeKeyText, state);
@@ -232,12 +264,12 @@ export function useProactiveInbox(
     ): Promise<boolean> => {
       const scope = scopeState(queryClient, scopeKeyText);
       const notify = () => scope.listeners.forEach((listener) => listener());
+      const key = JSON.parse(scopeKeyText) as unknown[];
       if ("status" in change && scope.resolved.has(id)) return Promise.resolve(false);
       if ("resolution" in change) {
         if (change.resolution === "none") scope.resolved.delete(id);
         else scope.resolved.add(id);
       }
-      const key = JSON.parse(scopeKeyText) as unknown[];
       // The first unconfirmed change on an item records what the server last
       // agreed to and each list's data version; later changes build on that.
       if (!scope.started.has(id)) {
@@ -293,58 +325,173 @@ export function useProactiveInbox(
   );
 
   /**
-   * Mark all unread suggestions read, or only *agentId*'s, one bounded server
-   * batch at a time. It waits behind any update in flight, like they wait for
-   * each other. Resolves to `"done"`, `"partial"` when it stopped after
-   * {@link MARK_ALL_READ_BATCHES} batches, or `"failed"`; the caller reports it.
-   * An agent's run that stops early leaves its cursor for that agent's next run.
-   * A run picked up that way still has to start over from the newest once it
-   * reaches the oldest, since items above the cursor may have turned unread
-   * since; only a pass from the newest to the oldest reports `"done"`.
+   * Mark all open suggestions read — or, with *dismiss*, close them with the
+   * ``not_now`` resolution — for *agentId*'s items only when set. Serializes
+   * bounded batches and retains continuation per scope. Resolves to
+   * `"done"`, `"partial"` when it stopped after {@link MARK_ALL_READ_BATCHES}
+   * batches, or `"failed"`; the caller reports it.
    */
   const markAllRead = useCallback(
-    (agentId: string | null): Promise<MarkAllReadOutcome> => {
+    (agentId: string | null, dismiss: boolean): Promise<MarkAllReadOutcome> => {
       const scope = scopeState(queryClient, scopeKeyText);
       const key = JSON.parse(scopeKeyText) as unknown[];
       scope.inFlight += 1;
       void queryClient.cancelQueries({ queryKey: key });
-      const applyBatch = (reply: MarkReadBatchResult) => {
+      const applyBatch = (reply: MarkReadBatchResult, effectiveDismiss: boolean) => {
         const before = dataVersions(queryClient, key);
         queryClient.setQueriesData<Pages>({ queryKey: key }, (data) =>
-          data ? { ...data, pages: reconcileMarkAllRead(data.pages, reply) } : data,
+          data
+            ? { ...data, pages: reconcileMarkAllRead(data.pages, reply, effectiveDismiss) }
+            : data,
         );
         // A change queued behind this batch builds on the status the server
         // now holds, so lists that never loaded the item move their total right.
         for (const id of reply.markedIds) {
-          if (scope.confirmed.has(id)) scope.confirmed.set(id, "read");
+          if (scope.confirmed.has(id)) {
+            scope.confirmed.set(id, effectiveDismiss ? "dismissed" : "read");
+          }
         }
         carryStartedVersions(scope, before, dataVersions(queryClient, key));
       };
       const request: Promise<MarkAllReadOutcome> = scope.chain
         .then(async () => {
-          let cursor = agentId === null ? null : (scope.markAllCursors.get(agentId) ?? null);
-          let resumed = cursor !== null;
+          // Resume capped walks; require a fresh pass or an empty catch-up
+          // that started in this click before reporting completion.
+          const readCursorKey = `read:${agentId ?? "all"}`;
+          const dismissCursorKey = `dismiss:${agentId ?? "all"}`;
+          let runDismiss = dismiss && !scope.dismissUnsupported;
+
+          // Mark-read: the agent-scoped cursor persists across clicks; the
+          // All tab needs none, since marked rows leave its unread-only scan.
+          let cursor = agentId !== null ? (scope.markAllCursors.get(readCursorKey) ?? null) : null;
+          let bound: string | null = null;
+          let nextTop: string | null = null;
+          let phase: "main" | "catch-up" = "main";
+          // Whether the current walk's batches all run in this click.
+          let walkStartedFresh: boolean;
+          if (runDismiss) {
+            const saved = scope.markAllPasses.get(dismissCursorKey);
+            if (saved) {
+              ({ cursor, bound, nextTop, phase } = saved);
+            }
+          }
+          walkStartedFresh = cursor === null;
+
+          // Continuation state outlives the run; tell the listeners so the
+          // page can keep a resume action visible while it is saved.
+          const continuationChanged = () => scope.listeners.forEach((listener) => listener());
+          let segmentClosed = 0;
           for (let batch = 0; batch < MARK_ALL_READ_BATCHES; batch += 1) {
             let reply: MarkReadBatchResult;
             try {
               // oxlint-disable-next-line no-await-in-loop -- Each batch starts at the cursor the one before returned.
-              reply = await markAllSuggestionsRead(agentId, cursor);
-            } catch {
+              reply = await markAllSuggestionsRead(
+                agentId,
+                cursor,
+                runDismiss,
+                // The newer-than bound applies to the catch-up walk only,
+                // and stays fixed for the whole walk and across clicks.
+                runDismiss && phase === "catch-up" ? bound : null,
+              );
+            } catch (error) {
+              if (isDismissUnsupported(error)) {
+                // Cache the replica's 422 downgrade and restart in mark-read
+                // mode, reading the agent-scoped cursor it may already have
+                // saved.
+                scope.dismissUnsupported = true;
+                scope.markAllPasses.delete(dismissCursorKey);
+                continuationChanged();
+                runDismiss = false;
+                cursor =
+                  agentId !== null ? (scope.markAllCursors.get(readCursorKey) ?? null) : null;
+                walkStartedFresh = cursor === null;
+                continue;
+              }
               // The caller reports the failure; the refetch below restores the list.
               return "failed";
             }
             // oxlint-disable-next-line no-await-in-loop -- Drop a fetch that may predate this batch.
             await queryClient.cancelQueries({ queryKey: key });
-            applyBatch(reply);
+            applyBatch(reply, runDismiss);
+            if (runDismiss) {
+              segmentClosed += reply.markedIds.length;
+              if (cursor === null && reply.firstCursor) {
+                // The walk started at the newest: its top becomes the next
+                // catch-up's bound.
+                nextTop = reply.firstCursor;
+              }
+            }
             cursor = reply.nextCursor;
-            if (agentId !== null) {
-              if (cursor === null) scope.markAllCursors.delete(agentId);
-              else scope.markAllCursors.set(agentId, cursor);
+            // Persist per mode and scope.
+            if (runDismiss) {
+              scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
+              continuationChanged();
+            } else if (agentId !== null && cursor !== null) {
+              scope.markAllCursors.set(readCursorKey, cursor);
+              continuationChanged();
             }
-            if (cursor === null) {
-              if (!resumed) return "done";
-              resumed = false;
+            if (cursor !== null) continue;
+
+            // The walk reached its end. A resumed walk owes a fresh walk in
+            // this click's budget before the run may report done.
+            if (!runDismiss) {
+              if (walkStartedFresh) {
+                // A fresh mark-read pass reached the oldest: every matching
+                // unread row is read. The All tab keeps no cursor; the
+                // agent-scoped one is cleared so the next click starts fresh.
+                scope.markAllCursors.delete(readCursorKey);
+                continuationChanged();
+                return "done";
+              }
+              cursor = null;
+              walkStartedFresh = true;
+              continue;
             }
+            if (phase === "main") {
+              if (walkStartedFresh) {
+                // A fresh main walk reached the oldest. The run covers items
+                // that were open when the walk reached them: an item reopened
+                // behind the cursor during a multi-click pass is left for the
+                // next click, which starts a fresh pass from the newest.
+                scope.markAllPasses.delete(dismissCursorKey);
+                continuationChanged();
+                return "done";
+              }
+              // A resumed main walk catches the items posted since the pass
+              // began up, even if it closed nothing.
+              phase = "catch-up";
+              bound = nextTop;
+              cursor = null;
+              walkStartedFresh = true;
+              segmentClosed = 0;
+              scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
+              continuationChanged();
+              continue;
+            }
+            if (segmentClosed === 0 && walkStartedFresh) {
+              // An empty catch-up started this click completes the pass.
+              scope.markAllPasses.delete(dismissCursorKey);
+              continuationChanged();
+              return "done";
+            }
+            // The catch-up was resumed, or closed something, so items may
+            // have been posted since its top: another catch-up, bounded by
+            // its own top.
+            bound = nextTop;
+            cursor = null;
+            walkStartedFresh = true;
+            segmentClosed = 0;
+            scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
+            continuationChanged();
+          }
+          // Budget out mid-walk: the persisted state resumes exactly here on
+          // the next click.
+          if (runDismiss) {
+            scope.markAllPasses.set(dismissCursorKey, { cursor, bound, nextTop, phase });
+            continuationChanged();
+          } else if (agentId !== null && cursor !== null) {
+            scope.markAllCursors.set(readCursorKey, cursor);
+            continuationChanged();
           }
           return "partial";
         })
@@ -385,6 +532,25 @@ export function useProactiveInbox(
     update,
     /** Whether {@link markAllRead} is available; older servers mark one item at a time. */
     canMarkAllRead: enabled && info.inbox_mark_all_read === true,
+    /**
+     * Whether {@link markAllRead} can close open items. False once an older
+     * server rejected the dismissal field: the page session falls back to
+     * mark-read, and the header count and button follow mark-read semantics.
+     */
+    canDismissAll: enabled && info.inbox_dismiss_all === true && !state.dismissUnsupported,
+    /**
+     * Whether {@link markAllRead} left a saved continuation for the given
+     * scope (an agent id, or null for every agent), in the mode the next
+     * click would run. Clicking resumes it.
+     */
+    hasMarkAllContinuation: (continuationAgentId: string | null): boolean => {
+      if (!enabled) return false;
+      const continuationScope = continuationAgentId ?? "all";
+      const dismissNext = info.inbox_dismiss_all === true && !state.dismissUnsupported;
+      return dismissNext
+        ? state.markAllPasses.has(`dismiss:${continuationScope}`)
+        : state.markAllCursors.has(`read:${continuationScope}`);
+    },
     markAllRead,
   };
 }

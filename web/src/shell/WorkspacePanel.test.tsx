@@ -1254,7 +1254,7 @@ describe("WorkspacePanel open-file tabs", () => {
 
     // No open files → no per-tab close buttons. A failure means the strip
     // rendered for an empty list.
-    expect(screen.queryByRole("button", { name: /^Close / })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Close (?!right panel$)/ })).toBeNull();
   });
 
   it("marks the active file tab and leaves the Files tab inactive", () => {
@@ -1539,6 +1539,15 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     // No declared terminals (default mock: data undefined) → nothing to open.
     renderWorkspace({ showBrowserTab: false });
     expect(screen.queryByRole("button", { name: "Open new" })).toBeNull();
+  });
+
+  it("keeps browser viewing but hides shell creation at read permission", async () => {
+    declaresShell();
+    renderWorkspace({ showBrowserTab: true, permissionLevel: 1 });
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    expect(await screen.findByRole("menuitem", { name: "Browser" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /shell/i })).toBeNull();
   });
 
   it("leaves the Chrome browser out of the menu where the server doesn't offer it", async () => {
@@ -1941,7 +1950,9 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     isSessionOwnerMock.mockReturnValue(sessionOwner);
     declaresShell();
     writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    // A reader gets no shell entry, so the Browser item shows that the menu opened.
     renderWorkspace({
+      showBrowserTab: true,
       showChromeBrowser: true,
       rightRailTab: "chrome-browser",
       permissionLevel,
@@ -1950,7 +1961,7 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     expect(screen.queryByRole("tab", { name: "Chrome browser" })).toBeNull();
     expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
     fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
-    await screen.findByRole("menuitem", { name: /shell \(zsh\)/i });
+    await screen.findByRole("menuitem", { name: "Browser" });
     expect(screen.queryByRole("menuitem", { name: "Chrome browser" })).toBeNull();
   });
 
@@ -2271,6 +2282,20 @@ describe("WorkspacePanel maximize", () => {
     fireEvent.click(toggle);
 
     expect(onToggleMaximized).toHaveBeenCalledTimes(1);
+  });
+
+  it("ends the header with a Close right panel X after Full screen, only when it can hide", () => {
+    const { rerender } = renderWorkspace();
+
+    const fullScreen = screen.getByRole("button", { name: "Full screen" });
+    const close = screen.getByRole("button", { name: "Close right panel" });
+    expect(close.querySelector(".lucide-x")).not.toBeNull();
+    // The X's tooltip wrapper sits in the header's control group, which ends Full screen, X.
+    const controls = within(close.parentElement!.parentElement!).getAllByRole("button");
+    expect(controls.slice(-2)).toEqual([fullScreen, close]);
+
+    rerender({ withHide: false });
+    expect(screen.queryByRole("button", { name: "Close right panel" })).toBeNull();
   });
 
   it("swaps to the exit-full-screen affordance and covers the content region when maximized", () => {
@@ -2635,6 +2660,31 @@ describe("WorkspacePanel restored side chats", () => {
       useChatStore.setState({ sessionHarness: before.sessionHarness });
     }
   });
+
+  it.each([
+    { viewer: "a reader", permissionLevel: 1, readOnly: "true" },
+    { viewer: "an editor", permissionLevel: 2, readOnly: null },
+  ])(
+    "opens a restored side chat read-only only below edit access ($viewer)",
+    ({ permissionLevel, readOnly }) => {
+      const before = useChatStore.getState();
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      try {
+        writeSessionWorkspaceState("conv_ws", {
+          openSideChats: ["conv_codex_side"],
+          selectedSideChatId: "conv_codex_side",
+        });
+        renderWorkspace({ rightRailTab: "sidechat", permissionLevel });
+
+        const pane = screen.getByTestId("side-chat-pane-stub");
+        expect(pane).toHaveTextContent("conv_codex_side");
+        // An editor leaves the decision to the pane, which knows whether the chat is closed.
+        expect(pane.getAttribute("data-read-only")).toBe(readOnly);
+      } finally {
+        useChatStore.setState({ sessionHarness: before.sessionHarness });
+      }
+    },
+  );
 });
 
 describe("WorkspacePanel side chat start", () => {
@@ -2902,11 +2952,13 @@ describe("WorkspacePanel mobile side chats", () => {
     },
   );
 
-  // Owner level either way: an admin has it without owning the session.
+  // At owner level the server decides: an admin has the level without owning the session.
+  // A read-level panel (a viewer, or a closed or read-only sub-agent session) offers none.
   it.each([
-    [true, true],
-    [false, false],
-  ])("offers a new side chat when the server allows it (%s)", (sideChatAllowed, offered) => {
+    [true, 4, true],
+    [false, 4, false],
+    [true, 1, false],
+  ])("offers a new side chat if the server allows it (%s, level %i)", (allowed, level, offered) => {
     isMobileMock.mockReturnValue(true);
     const before = useChatStore.getState();
     useChatStore.setState({ sessionHarness: "claude-native" });
@@ -2918,13 +2970,13 @@ describe("WorkspacePanel mobile side chats", () => {
       createdAt: 0,
       labels: {},
       permissionLevel: 4,
-      sideChatAllowed,
+      sideChatAllowed: allowed,
     });
     try {
       renderWorkspace({
         rightRailTab: "sidechat",
         mobileSideChatsOpen: true,
-        permissionLevel: 4,
+        permissionLevel: level,
         queryClient,
       });
 
@@ -3257,6 +3309,47 @@ describe("WorkspacePanel sub-agent tabs", () => {
         sessionHarness: before.sessionHarness,
         boundAgentId: before.boundAgentId,
         send: before.send,
+      });
+    }
+  });
+
+  it("still fills a pending native side chat when the rail remounts during the fork", async () => {
+    const before = useChatStore.getState();
+    const send = vi.fn(() => Promise.resolve());
+    useChatStore.setState({
+      sessionHarness: "codex-native",
+      boundAgentId: "agent_x",
+      send,
+      sideChatComposers: { "pending:one": { text: "", files: [], starting: true } },
+      awaitingSideChatDrafts: [],
+    });
+    try {
+      writeSessionWorkspaceState("conv_ws", {
+        openSideChats: ["pending:one"],
+        selectedSideChatId: "pending:one",
+      });
+      const first = renderWorkspace({ rightRailTab: "sidechat" });
+      fireEvent.click(screen.getByRole("button", { name: "Start side chat" }));
+      await waitFor(() => expect(send).toHaveBeenCalled());
+      first.view.unmount();
+      renderWorkspace({ rightRailTab: "sidechat" });
+
+      act(() => {
+        useChatStore.setState({ sideChatToOpen: { childId: "conv_fork", parentId: "conv_ws" } });
+      });
+
+      const rail = screen.getByRole("complementary", { name: "Workspace" });
+      expect(within(rail).queryByRole("tab", { name: "Side chat 2" })).not.toBeInTheDocument();
+      expect(screen.getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_fork");
+      // Its composer goes with it, so no tab is left showing Working.
+      expect(useChatStore.getState().sideChatComposers["pending:one"]).toBeUndefined();
+    } finally {
+      useChatStore.setState({
+        sessionHarness: before.sessionHarness,
+        boundAgentId: before.boundAgentId,
+        send: before.send,
+        sideChatComposers: {},
+        awaitingSideChatDrafts: [],
       });
     }
   });
