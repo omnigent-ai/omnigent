@@ -886,6 +886,8 @@ class SqlConversationMetadata(OmnigentBase):
     live_status: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     # Outstanding elicitation (approval-prompt) count; NULL = never written.
     pending_elicitation_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Epoch seconds; NULL until observed. One nonzero-count period spans overlapping prompts.
+    pending_elicitation_since: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # Whether the agent's work outlives its ended turn, e.g. a background shell;
     # NULL = never written.
     background_work_running: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
