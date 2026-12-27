@@ -50,6 +50,7 @@ from omnigent.server._elicitation_registry import (
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.session_live_state import settle_pending_count_writes
 from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
@@ -1058,18 +1059,23 @@ def _plane_body(board, args):
         "owner-off",
         "source-labels",
         "source-owner-grants",
+        "preflight-owner-grants",
     ],
 )
 async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa: F811
-    """Trusted plane delivery cannot retain authority that has since changed."""
+    """Answer preflight and trusted delivery cannot retain authority that has changed."""
     board = await _board(client_for, db_uri)
     args, future = _park(board)
     body = _plane_body(board, args)
     store = board.app.state.factory.conversation_store
     if change == "source-labels":
         store.set_labels(body.source_session_id, {f"unrelated.{i}": "ignored" for i in range(256)})
-    elif change == "source-owner-grants":
-        root_id = store.get_conversation(body.source_session_id).root_conversation_id
+    elif change in ("source-owner-grants", "preflight-owner-grants"):
+        owner_session = body.source_session_id
+        if change == "preflight-owner-grants":
+            owner_session = _agent_in(db_uri, board.project)[ORCHESTRATION_SOURCE_HEADER]
+            store.set_labels(body.source_session_id, {CREATED_BY_SESSION_LABEL_KEY: owner_session})
+        root_id = store.get_conversation(owner_session).root_conversation_id
         for index in range(101):
             board.app.state.permission_store.grant(
                 f"reader-{index:03}@example.test", root_id, LEVEL_READ
@@ -1115,25 +1121,58 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
         body = body.model_copy(
             update={"answer": body.answer.model_copy(update={"generation": uuid.uuid4().hex})}
         )
-    private = create_session_plane_app(board.app, auth=SharedTokenAuth(TOKEN))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=private), base_url="http://plane"
-    ) as client:
+    if change == "preflight-owner-grants":
+        from omnigent.factory.tools import FactoryTools
+
+        factory = board.app.state.factory
+        source = store.get_conversation(body.source_session_id)
+        project = factory.project(board.project, refresh_gate=False)
+        request = Request(
+            {
+                "type": "http",
+                "app": board.app,
+                "headers": [
+                    (key.lower(), value)
+                    for key, value in httpx.Headers(
+                        {**board.lead, "X-Omnigent-Session-Id": body.source_session_id}
+                    ).raw
+                ],
+            }
+        )
+        # The gateway already authenticated this owner; provenance still needs bounded reads.
+        request.state.factory_credential_owner = body.principal_id
         with recorded_statements(db_uri, own_work_only=True) as statements:
-            response = await client.post(
-                SESSION_PROMPT_ANSWER_PATH,
-                headers={PLANE_TOKEN_HEADER: TOKEN},
-                json=body.model_dump(),
+            refusal = await FactoryTools(factory).preflight_prompt_answer(
+                source, {**args, "action": "accept"}, None, request, project=project
             )
-    if change == "source-owner-grants":
+        assert refusal == "The session owner cannot be resolved within the grant limit", (
+            refusal,
+            statements,
+        )
+    else:
+        private = create_session_plane_app(board.app, auth=SharedTokenAuth(TOKEN))
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=private), base_url="http://plane"
+        ) as client:
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                response = await client.post(
+                    SESSION_PROMPT_ANSWER_PATH,
+                    headers={PLANE_TOKEN_HEADER: TOKEN},
+                    json=body.model_dump(),
+                )
+    if change in ("source-owner-grants", "preflight-owner-grants"):
         from omnigent.db.db_models import SqlSessionPermission, SqlUser
 
-        assert response.status_code == 403, response.text
-        assert response.json() == {
-            "code": "forbidden",
-            "message": "The session owner cannot be resolved within the grant limit",
-        }
+        if change == "source-owner-grants":
+            assert response.status_code == 403, response.text
+            assert response.json() == {
+                "code": "forbidden",
+                "message": "The session owner cannot be resolved within the grant limit",
+            }
         assert not future.done()
+        assert pending_elicitations.generation_is_current(
+            board.target, args["elicitation_id"], args["generation"]
+        )
         assert not any(map(is_write_statement, statements)), statements
         grants = (
             sa.select(SqlSessionPermission.user_id, SqlSessionPermission.level)
@@ -1155,6 +1194,8 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
         assert owner_reads == [
             str(bounded_owner.compile(dialect=get_or_create_engine(db_uri).dialect))
         ], owner_reads
+        if change == "preflight-owner-grants":
+            return
     if change == "source-labels":
         label_reads = [
             sql for sql in statements if sql.startswith("SELECT") and "conversation_labels" in sql
@@ -2816,18 +2857,17 @@ async def test_router_schema_budget_preserves_human_recovery(client_for, db_uri,
     prompt = pending_elicitations.lookup(args["elicitation_id"], conversation_id=board.target)[1]
     prompt["params"]["requestedSchema"] = {
         "type": "object",
-        "properties": {
-            "value": {"type": "array", "items": {"enum": [str(i) for i in range(10000)]}}
-        },
+        "properties": {"value": {"type": "array", "items": {"enum": [str(i) for i in range(32)]}}},
     }
+    assert pending_elicitations.require_bounded_answer_event(prompt)
     session_stream.publish(board.target, prompt)
     args["generation"] = pending_elicitations.snapshot_for(board.target, include_generation=True)[
         0
     ]["generation"]
-    content = {"value": ["9999"] * 1024}
+    content = {"value": ["31"] * 1024}
     if entry == "tool":
         error, result = await _answer(board, args, "accept", content=content)
-        assert error and "Pending prompt exceeds the router validation budget" in str(result)
+        assert error and "Question schema exceeds the router validation budget" in str(result)
     else:
         body = _plane_body(board, args)
         body = body.model_copy(
@@ -2842,7 +2882,10 @@ async def test_router_schema_budget_preserves_human_recovery(client_for, db_uri,
                 headers={PLANE_TOKEN_HEADER: TOKEN},
                 json=body.model_dump(),
             )
-        assert response.status_code == 403 and "validation budget" in response.text, response.text
+        assert response.status_code == 403 and response.json() == {
+            "code": "forbidden",
+            "message": "Question schema exceeds the router validation budget; answer it in person",
+        }, response.text
     assert not future.done()
     response = await board.client.post(
         f"/v1/sessions/{board.target}/elicitations/{args['elicitation_id']}/resolve",

@@ -333,25 +333,27 @@ def prepare_prompt_answer(
     identities: dict[str, ProjectIdentity | None] = {}
     if source.project_id != project.id:
         raise _refusal("The router's source session is unavailable")
-    caller = agent_caller(
-        factory,
-        project,
-        source.id,
-        user_id,
-        level_cap,
-        conversation=source,
-        credential_owner=credential_owner,
-    )
-    require_router_source(
-        request,
-        factory,
-        caller,
-        action="Answering session prompts",
-        refusal=_refusal("Only the project's router can answer its session prompts"),
-        project=project,
-        conversation=source,
-        identities=identities,
-    )
+    # Creator provenance must use the same bounded ownership page as delivery.
+    with factory.bounded_session_reads(_ANSWER_AUTHORIZATION_LABEL_KEYS):
+        caller = agent_caller(
+            factory,
+            project,
+            source.id,
+            user_id,
+            level_cap,
+            conversation=source,
+            credential_owner=credential_owner,
+        )
+        require_router_source(
+            request,
+            factory,
+            caller,
+            action="Answering session prompts",
+            refusal=_refusal("Only the project's router can answer its session prompts"),
+            project=project,
+            conversation=source,
+            identities=identities,
+        )
     canonical, target, ancestry = _answer_target(factory, project_id, answer, source.id)
     remote_route = None
     try:
