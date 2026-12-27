@@ -152,6 +152,7 @@ def startup_failure_stage(error_code: str | None) -> str | None:
         "automation_policies_disabled": "session_policies",
         "reauthorization_required": "owner_identity",
         "owner_identity_unavailable": "owner_identity",
+        "owner_identity_unavailable_after_move": "owner_identity",
         "owner_deleted": "owner_identity",
         "owner_grant_failed": "owner_grant",
         "session_create_failed": "session_create",

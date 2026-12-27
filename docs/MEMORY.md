@@ -79,10 +79,10 @@ authenticated request; neither the agent nor the request body can name another
 owner. In single-user mode every session shares the `local` user's memory.
 
 The memory tools are refused in a session that is shared with anyone who can add
-input (an `EDIT` grant or higher), because the collaborator's turns would run
-with the owner's memory. Read-only sharing is unaffected. An embedded server
-with sign-in but no permission store can't check this, so it refuses memory tool
-calls.
+input (a `COMMENT` or `EDIT` grant, or higher), because the collaborator's turns
+would run with the owner's memory. Read-only sharing is unaffected. An embedded
+server with sign-in but no permission store can't check this, so it refuses memory
+tool calls.
 
 ## Backends
 

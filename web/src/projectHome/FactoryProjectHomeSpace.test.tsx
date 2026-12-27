@@ -2,18 +2,22 @@ import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { Toaster } from "sonner";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Toaster, toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { factoryKeys, setHomeSpace } from "@/lib/factoryApi";
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import type * as MobileViewportModule from "@/hooks/useIsMobileViewport";
 import type { Space } from "@/spaces/api/spaceApi";
+import { spaceKey } from "@/spaces/ui/spaceQueries";
 import { FactoryProjectGate } from "./FactoryTicketBoard";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
+import { suggestableHomeSpace } from "./FactoryHomeSpaceNotice";
+import { queueProjectSetup, resetSetupRunsForTesting } from "./FactorySetupProject";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { ProjectHomeTitle } from "./ProjectHomeHeader";
 
@@ -113,39 +117,66 @@ function serverInfo({ spaces = true }: { spaces?: boolean } = {}) {
 
 function stubServer({
   homeSpaceId,
+  mandate = "",
+  betaAvailable = true,
   omitHomeSpaceField = false,
   refusesExpectedHomeSpace = false,
+  refusesRequireNoHomeSpace = false,
   spaces = [
     makeSpace("overview_1", "Project Overview"),
     makeSpace("tpl_1", "Template Blueprint", { share_mode: "template" }),
     makeSpace("ops_2", "Ops Board"),
   ],
   missingSpaceIds = new Set<string>(),
+  identitiesGate = null,
+  proposalsGate = null,
+  leadSessionGate = null,
+  identities = [],
+  suggestionId = null,
+  suggestionDismissed = false,
 }: {
   homeSpaceId: string | null;
+  suggestionId?: string | null;
+  suggestionDismissed?: boolean;
+  identities?: Record<string, unknown>[];
+  identitiesGate?: Promise<void> | null;
+  proposalsGate?: Promise<void> | null;
+  leadSessionGate?: Promise<void> | null;
+  mandate?: string;
+  betaAvailable?: boolean;
   omitHomeSpaceField?: boolean;
   refusesExpectedHomeSpace?: boolean;
+  refusesRequireNoHomeSpace?: boolean;
   spaces?: Space[];
   missingSpaceIds?: Set<string>;
 }) {
   const state = {
     homeSpaceId,
+    suggestionId,
+    suggestionDismissed,
     spaceStatusOverride: null as number | null,
     saveGate: null as Promise<void> | null,
     nextSaveError: null as string | null,
+    nextSaveStatus: 503,
     requests: [] as { method: string; path: string; body: unknown }[],
   };
   const settings = () => ({
     project_id: PROJECT_ID,
     enabled: true,
-    beta_available: true,
-    mandate: "",
+    beta_available: betaAvailable,
+    mandate,
     stages: { stages: [{ id: "open", name: "Open" }] },
     permission_level: LEVEL_MANAGE,
     ...(ownership.owned
       ? {
           board_readers: [],
-          ...(omitHomeSpaceField ? {} : { home_space_id: state.homeSpaceId }),
+          ...(omitHomeSpaceField
+            ? {}
+            : {
+                home_space_id: state.homeSpaceId,
+                home_space_suggestion_id: state.suggestionId,
+                home_space_suggestion_dismissed: state.suggestionDismissed,
+              }),
         }
       : // A member's response carries the field too; only the owner condition keeps it quiet.
         omitHomeSpaceField
@@ -178,12 +209,22 @@ function stubServer({
         if (state.nextSaveError !== null) {
           const message = state.nextSaveError;
           state.nextSaveError = null;
-          return Response.json({ error: { code: "UNAVAILABLE", message } }, { status: 503 });
+          const status = state.nextSaveStatus;
+          const code = status === 409 ? "conflict" : "UNAVAILABLE";
+          return Response.json({ error: { code, message } }, { status });
         }
         const patch = body as {
           home_space_id?: string | null;
-          expected_home_space_id?: string;
+          expected_home_space_id?: string | null;
+          require_no_home_space?: boolean;
+          home_space_suggestion_dismissed?: boolean;
         };
+        if (refusesRequireNoHomeSpace && "require_no_home_space" in patch) {
+          return Response.json(
+            { detail: [{ type: "extra_forbidden", loc: ["body", "require_no_home_space"] }] },
+            { status: 422 },
+          );
+        }
         if (refusesExpectedHomeSpace && "expected_home_space_id" in patch) {
           return Response.json(
             { detail: [{ type: "extra_forbidden", loc: ["body", "expected_home_space_id"] }] },
@@ -191,8 +232,9 @@ function stubServer({
           );
         }
         if (
-          patch.expected_home_space_id !== undefined &&
-          patch.expected_home_space_id !== state.homeSpaceId
+          (patch.expected_home_space_id !== undefined &&
+            patch.expected_home_space_id !== state.homeSpaceId) ||
+          (patch.require_no_home_space === true && state.homeSpaceId !== null)
         ) {
           return Response.json(
             {
@@ -206,6 +248,9 @@ function stubServer({
           );
         }
         if ("home_space_id" in patch) state.homeSpaceId = patch.home_space_id ?? null;
+        // Like the server, linking a Home space clears the suggestion.
+        if (state.homeSpaceId !== null) state.suggestionId = null;
+        if (patch.home_space_suggestion_dismissed === true) state.suggestionDismissed = true;
         return Response.json(settings());
       }
       if (url.pathname === `${PROJECT}/tickets/summary` && method === "GET") {
@@ -214,11 +259,14 @@ function stubServer({
       if (url.pathname === `${PROJECT}/tickets` && method === "GET") {
         return Response.json({ data: [], next_cursor: null });
       }
+      if (url.pathname === "/v1/sessions/lead-1" && leadSessionGate) await leadSessionGate;
       if (url.pathname === `${PROJECT}/identities` && method === "GET") {
-        return Response.json({ data: [], next_cursor: null });
+        if (identitiesGate) await identitiesGate;
+        return Response.json({ data: identities, next_cursor: null });
       }
       // The owner's ⋯ menu counts waiting mandate proposals; none wait here.
       if (url.pathname === `${PROJECT}/factory/mandate-proposals` && method === "GET") {
+        if (proposalsGate) await proposalsGate;
         return Response.json({ items: [], next_cursor: null });
       }
       if (url.pathname.endsWith("/spend") && method === "GET") {
@@ -299,14 +347,382 @@ function renderWithProviders(
   return { ...view, client };
 }
 
+// Waits until every query, including ones a settled query enables, has finished.
+async function settleQueries(client: QueryClient, passes = 3): Promise<void> {
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  await act(async () => {});
+  if (passes > 1) await settleQueries(client, passes - 1);
+}
+
 afterEach(() => {
   cleanup();
+  toast.dismiss();
+  resetSetupRunsForTesting();
   ownership.owned = true;
   ownership.real = false;
   vi.unstubAllGlobals();
 });
 
 describe("Factory Home Space", () => {
+  describe("Home space suggestion", () => {
+    // Ownership decides the suggestion, so these read the real project list over the HTTP fake.
+    beforeEach(() => {
+      ownership.real = true;
+    });
+
+    const board = () => (
+      <FactoryProjectGate projectName="Payments" searchQuery="" sessionsBoard={<div />} />
+    );
+    const spaceReads = (server: ReturnType<typeof stubServer>) =>
+      server.requests.filter((r) => r.method === "GET" && r.path.startsWith("/v1/spaces"));
+    const SUGGESTED = `/v1/spaces/overview_1`;
+    const LIST = "/v1/spaces";
+
+    it.each([
+      { scenario: "suggested", shown: true, read: true },
+      { scenario: "no suggestion", shown: false, read: false },
+      { scenario: "viewer", shown: false, read: false },
+      { scenario: "linked", shown: false, read: false },
+      { scenario: "dismissed", shown: false, read: false },
+      { scenario: "spaces off", shown: false, read: false },
+      { scenario: "beta off", shown: false, read: false },
+      { scenario: "old server", shown: false, read: false },
+    ])(
+      "offers the recorded suggestion only when eligible ($scenario)",
+      async ({ scenario, shown, read }) => {
+        ownership.owned = scenario !== "viewer";
+        const server = stubServer({
+          homeSpaceId: scenario === "linked" ? "ops_2" : null,
+          mandate: "Ship the board.",
+          betaAvailable: scenario !== "beta off",
+          omitHomeSpaceField: scenario === "old server",
+          suggestionId: scenario === "no suggestion" ? null : "overview_1",
+          suggestionDismissed: scenario === "dismissed",
+        });
+        const { client } = renderWithProviders(board(), { spaces: scenario !== "spaces off" });
+        await screen.findByTestId("factory-ticket-board");
+        await settleQueries(client);
+        // One lookup of the suggested Space, then the picker's list once the notice shows.
+        expect(spaceReads(server).map((r) => r.path)).toEqual(read ? [SUGGESTED, LIST] : []);
+        if (shown) {
+          const notice = await screen.findByRole("note", { name: "Home space" });
+          expect(notice).toHaveTextContent(
+            "Project Overview is ready for this project's Home tab.",
+          );
+          // Choose another opens the existing picker.
+          fireEvent.click(within(notice).getByRole("button", { name: "Choose another" }));
+          const dialog = await screen.findByTestId("factory-home-space-dialog");
+          expect(await within(dialog).findAllByRole("radio")).toHaveLength(2);
+          expect(within(dialog).queryByText("Template Blueprint")).not.toBeInTheDocument();
+        } else {
+          expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+        }
+      },
+    );
+
+    it.each(["linked", "conflict"] as const)(
+      "links the suggested Space in one click (%s)",
+      async (scenario) => {
+        const spaces = [makeSpace("overview_1", "Project Overview")];
+        const server = stubServer({
+          homeSpaceId: null,
+          mandate: "Ship the board.",
+          spaces,
+          suggestionId: "overview_1",
+        });
+        renderWithProviders(
+          <>
+            {board()}
+            <Toaster />
+          </>,
+        );
+        const notice = await screen.findByRole("note", { name: "Home space" });
+        const readsBefore = server.requests.filter((r) => r.path === `${PROJECT}/factory`).length;
+        // Another tab links a space it just made before this click lands.
+        if (scenario === "conflict") {
+          spaces.push(makeSpace("ops_2", "Ops Runbook"));
+          server.homeSpaceId = "ops_2";
+        }
+        fireEvent.click(within(notice).getByRole("button", { name: "Set as Home" }));
+        await screen.findByRole("link", { name: "Home" });
+        await waitFor(() =>
+          expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument(),
+        );
+        expect(server.requests.filter((r) => r.method === "PATCH").map((r) => r.body)).toEqual([
+          { home_space_id: "overview_1", require_no_home_space: true },
+        ]);
+        await waitFor(() =>
+          expect(
+            server.requests.filter((r) => r.path === `${PROJECT}/factory`).length,
+          ).toBeGreaterThan(readsBefore),
+        );
+        if (scenario === "conflict")
+          expect(
+            await screen.findByText(
+              "The Home space was already set. Showing the current Home space.",
+            ),
+          ).toBeInTheDocument();
+        const nav = screen.getByRole("navigation", { name: "Project views" });
+        expect(within(nav).getByRole("link", { name: "Board" })).toHaveAttribute(
+          "aria-current",
+          "page",
+        );
+        fireEvent.click(within(nav).getByRole("link", { name: "Home" }));
+        const current = scenario === "conflict" ? "ops_2" : "overview_1";
+        await waitFor(() =>
+          expect(within(nav).getByRole("link", { name: "Home" })).toHaveAttribute(
+            "aria-current",
+            "page",
+          ),
+        );
+        expect(await screen.findByTestId("mock-space-view")).toHaveAttribute(
+          "data-space-id",
+          current,
+        );
+      },
+    );
+
+    it("never replaces a Home space through a server that can't check it's empty", async () => {
+      const server = stubServer({
+        homeSpaceId: null,
+        mandate: "Ship the board.",
+        suggestionId: "overview_1",
+        refusesRequireNoHomeSpace: true,
+      });
+      renderWithProviders(board());
+      const notice = await screen.findByRole("note", { name: "Home space" });
+      // Another tab links a Space before the click reaches an older replica.
+      server.homeSpaceId = "ops_2";
+      fireEvent.click(within(notice).getByRole("button", { name: "Set as Home" }));
+      expect(await within(notice).findByRole("alert")).toHaveTextContent(
+        "Couldn’t set the Home space",
+      );
+      expect(server.requests.filter((r) => r.method === "PATCH").map((r) => r.body)).toEqual([
+        { home_space_id: "overview_1", require_no_home_space: true },
+      ]);
+      expect(server.homeSpaceId).toBe("ops_2");
+    });
+
+    it("offers Choose another only when the picker has another Space", async () => {
+      stubServer({
+        homeSpaceId: null,
+        mandate: "Ship the board.",
+        suggestionId: "overview_1",
+        spaces: [
+          makeSpace("overview_1", "Project Overview"),
+          makeSpace("tpl_1", "Template Blueprint", { share_mode: "template" }),
+        ],
+      });
+      const { client } = renderWithProviders(board());
+      const notice = await screen.findByRole("note", { name: "Home space" });
+      await settleQueries(client);
+      expect(within(notice).getByRole("button", { name: "Set as Home" })).toBeInTheDocument();
+      expect(within(notice).queryByRole("button", { name: /Choose/ })).not.toBeInTheDocument();
+    });
+
+    it("hides the notice when a refetch finds the suggested Space gone", async () => {
+      const server = stubServer({
+        homeSpaceId: null,
+        mandate: "Ship the board.",
+        suggestionId: "overview_1",
+      });
+      const { client } = renderWithProviders(board());
+      await screen.findByRole("note", { name: "Home space" });
+      server.spaceStatusOverride = 404;
+      await act(() => client.refetchQueries({ queryKey: spaceKey("overview_1") }));
+      await waitFor(() =>
+        expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument(),
+      );
+      expect(spaceReads(server).filter((r) => r.path === SUGGESTED)).toHaveLength(2);
+    });
+
+    it.each([
+      { scenario: "template", overrides: { share_mode: "template" }, offered: false },
+      { scenario: "someone else's", overrides: { owner_id: "other@example.com" }, offered: false },
+      { scenario: "theirs", overrides: {}, offered: true },
+    ] as const)("offers only a Space the owner can link ($scenario)", ({ overrides, offered }) => {
+      const space = makeSpace("overview_1", "Project Overview", overrides);
+      expect(suggestableHomeSpace(space)).toBe(offered ? space : null);
+      expect(suggestableHomeSpace(undefined)).toBeNull();
+    });
+
+    it("shows a 409 that isn't about the Home space inline and keeps the notice", async () => {
+      const server = stubServer({
+        homeSpaceId: null,
+        mandate: "Ship the board.",
+        suggestionId: "overview_1",
+      });
+      renderWithProviders(
+        <>
+          {board()}
+          <Toaster />
+        </>,
+      );
+      const notice = await screen.findByRole("note", { name: "Home space" });
+      server.nextSaveStatus = 409;
+      server.nextSaveError = "This project is being deleted.";
+      fireEvent.click(within(notice).getByRole("button", { name: "Set as Home" }));
+      const error = await within(notice).findByRole("alert");
+      expect(error).toHaveTextContent("Couldn’t set the Home space");
+      expect(error).toHaveTextContent("This project is being deleted.");
+      expect(
+        screen.queryByText("The Home space was already set. Showing the current Home space."),
+      ).not.toBeInTheDocument();
+      expect(screen.queryByRole("link", { name: "Home" })).not.toBeInTheDocument();
+    });
+
+    it("keeps a dismissal on the server, past a reload and a later suggestion", async () => {
+      const server = stubServer({
+        homeSpaceId: null,
+        mandate: "Ship the board.",
+        suggestionId: "overview_1",
+      });
+      const first = renderWithProviders(board());
+      fireEvent.click(await screen.findByRole("button", { name: "Dismiss Home space suggestion" }));
+      await waitFor(() =>
+        expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument(),
+      );
+      expect(server.requests.filter((r) => r.method === "PATCH").map((r) => r.body)).toEqual([
+        { home_space_suggestion_dismissed: true },
+      ]);
+      first.unmount();
+
+      // A fresh page, after the Lead records another Space.
+      server.suggestionId = "ops_2";
+      server.requests.length = 0;
+      const { client } = renderWithProviders(board());
+      await screen.findByTestId("factory-ticket-board");
+      await settleQueries(client);
+      expect(server.requests.some((r) => r.path === `${PROJECT}/identities`)).toBe(true);
+      expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+      expect(spaceReads(server)).toHaveLength(0);
+
+      // The ⋯ menu still links a Home space.
+      renderWithProviders(<ProjectHomeTitle projectName="Payments" />);
+      fireEvent.pointerDown(
+        await screen.findByRole("button", { name: "Project actions for Payments" }),
+        { button: 0 },
+      );
+      expect(await screen.findByTestId("project-home-space")).toBeInTheDocument();
+    });
+
+    it("shows a failed dismissal inline and keeps the notice", async () => {
+      const server = stubServer({
+        homeSpaceId: null,
+        mandate: "Ship the board.",
+        suggestionId: "overview_1",
+      });
+      renderWithProviders(board());
+      const notice = await screen.findByRole("note", { name: "Home space" });
+      server.nextSaveError = "Try again later.";
+      fireEvent.click(
+        within(notice).getByRole("button", { name: "Dismiss Home space suggestion" }),
+      );
+      const error = await within(notice).findByRole("alert");
+      expect(error).toHaveTextContent("Couldn’t hide the suggestion");
+      expect(error).toHaveTextContent("Try again later.");
+      expect(server.suggestionDismissed).toBe(false);
+    });
+
+    it.each([false, true])(
+      "keeps the mandate notice ahead of a Home space suggestion (setup queued: %s)",
+      async (setupQueued) => {
+        // A queued setup hides the setup prompt before the proposals are read.
+        if (setupQueued) queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: "" });
+        let releaseProposals = () => {};
+        const proposalsGate = new Promise<void>((resolve) => {
+          releaseProposals = resolve;
+        });
+        const server = stubServer({ homeSpaceId: null, proposalsGate, suggestionId: "overview_1" });
+        renderWithProviders(board());
+        await waitFor(() =>
+          expect(
+            server.requests.some((r) => r.path === `${PROJECT}/factory/mandate-proposals`),
+          ).toBe(true),
+        );
+        await waitFor(() =>
+          expect(server.requests.some((r) => r.path === `${PROJECT}/identities`)).toBe(true),
+        );
+        await act(async () => {});
+        expect(spaceReads(server)).toHaveLength(0);
+        releaseProposals();
+        expect(await screen.findByRole("note", { name: "Project mandate" })).toBeInTheDocument();
+        expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+        expect(spaceReads(server)).toHaveLength(0);
+      },
+    );
+
+    it("keeps the team setup prompt ahead of a Home space suggestion", async () => {
+      // With only the Lead on the team and no mandate, the board shows team setup.
+      const lead = {
+        object: "project.identity",
+        id: "orchestrator",
+        project_id: PROJECT_ID,
+        name: "Lead",
+        is_lead: true,
+        retired: null,
+        router: true,
+        reviewer: false,
+        instructions: "",
+        session_overrides: {},
+        agent_id: null,
+        active_session_id: null,
+        created_by_session_id: null,
+        created_at: 1_700_000_000,
+        updated_at: null,
+      };
+      const server = stubServer({
+        homeSpaceId: null,
+        identities: [lead],
+        suggestionId: "overview_1",
+      });
+      const { client } = renderWithProviders(board());
+      expect(await screen.findByRole("button", { name: "Set up my project" })).toBeInTheDocument();
+      await settleQueries(client);
+      expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("note", { name: "Project mandate" })).not.toBeInTheDocument();
+      expect(spaceReads(server)).toHaveLength(0);
+    });
+
+    it.each([false, true])(
+      "reads the suggested Space only once the roster shows setup is done (setup queued: %s)",
+      async (setupQueued) => {
+        // A queued or sent setup hides the setup prompt, but setup is still underway. The Lead's
+        // session read never returns, so the run stays queued.
+        if (setupQueued) queueProjectSetup(PROJECT_ID, { leadSessionId: "lead-1", brief: "" });
+        let releaseRoster = () => {};
+        const identitiesGate = new Promise<void>((resolve) => {
+          releaseRoster = resolve;
+        });
+        const server = stubServer({
+          homeSpaceId: null,
+          mandate: "Ship the board.",
+          identitiesGate,
+          leadSessionGate: new Promise<void>(() => {}),
+          suggestionId: "overview_1",
+        });
+        const { client } = renderWithProviders(board());
+        await screen.findByRole("navigation", { name: "Project views" });
+        await waitFor(() =>
+          expect(server.requests.some((r) => r.path === `${PROJECT}/identities`)).toBe(true),
+        );
+        await act(async () => {});
+        expect(spaceReads(server)).toHaveLength(0);
+        releaseRoster();
+        if (setupQueued) {
+          // The roster and settings settle; only the held Lead session read stays open.
+          const rosterKey = factoryIdentitiesOptions(PROJECT_ID).queryKey;
+          await waitFor(() => expect(client.getQueryState(rosterKey)?.status).toBe("success"));
+          await act(async () => {});
+          expect(screen.queryByRole("note", { name: "Home space" })).not.toBeInTheDocument();
+          expect(spaceReads(server)).toHaveLength(0);
+        } else {
+          expect(await screen.findByRole("note", { name: "Home space" })).toBeInTheDocument();
+        }
+      },
+    );
+  });
+
   it("hides the Home tab when no space is linked, and shows Home first once linked while keeping Board default", async () => {
     const unlinked = stubServer({ homeSpaceId: null });
     const { unmount } = renderWithProviders(

@@ -152,6 +152,10 @@ def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
     """Guards that a blocked agent raises needs-human at once instead of stopping quietly."""
     flat = _flat(text)
     for required in (
+        "Before raising, repeating or relaying a merge ask, check the pull request's live state",
+        "If it has merged and the ask only requests that merge, remove needs-human "
+        "and continue the ticket's own steps",
+        "if the ask holds anything else, leave needs-human for the person",
         "Ask right away whenever you can't go on without a person acting",
         "a write a permission check refused",
         "a sign-off or label only a person can set",
@@ -426,8 +430,7 @@ def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(li
     assert f"That value is current and wins over the {limit} here" in text
     assert f"If the read fails, keep to {limit}." in text
     assert "including your harness's own subagents" in text
-    assert "edit-shared session cannot create independent helper sessions" in text
-    assert "including with `same_host`" in text
+    assert "edit-shared" not in text
     assert "use supported native subagents within existing authority" in text
     assert "keep authorized implementation in the accountable role's session" in text
     assert "The Lead hands substantial work to that role and continues coordinating" in text
@@ -510,6 +513,44 @@ def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
     assert "Never delete it" in linked
     assert "Keep both the page and its data current yourself" in linked
     assert OFFERED_TEXT not in linked
+
+
+def test_a_recorded_or_hidden_suggestion_stops_the_lead_offering_another() -> None:
+    assert "record it with `omnigent_factory__home_space_suggest` instead" in OFFERED_TEXT
+    assert "built an overview for this project earlier" in OFFERED_TEXT
+    suggested = for_session(
+        LEAD,
+        router_id=None,
+        settings={"home_space_suggestion_id": "project-overview"},
+        spaces_on=True,
+    )
+    assert "Space `project-overview` is recorded as its suggested Home" in suggested
+    assert "don't build or suggest another unless the owner asks" in suggested
+    assert OFFERED_TEXT not in suggested
+    hidden = for_session(
+        LEAD,
+        router_id=None,
+        settings={
+            "home_space_suggestion_id": "project-overview",
+            "home_space_suggestion_dismissed": True,
+        },
+        spaces_on=True,
+    )
+    assert "the owner hid the suggested one" in hidden
+    assert "Don't build or suggest a Home space unless the owner asks" in hidden
+    assert "project-overview" not in hidden and OFFERED_TEXT not in hidden
+    # A linked Home wins over both.
+    linked = for_session(
+        LEAD,
+        router_id=None,
+        settings={
+            "home_space_id": "linked-home",
+            "home_space_suggestion_id": "project-overview",
+            "home_space_suggestion_dismissed": True,
+        },
+        spaces_on=True,
+    )
+    assert linked.startswith(f"{LEAD_SKILL}\n\n{home_space_section('linked-home')}")
 
 
 @pytest.mark.parametrize("invalid", ["Bad Id!", "x" * 65, "", None, 7])

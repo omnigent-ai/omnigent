@@ -9578,6 +9578,7 @@ def test_serve_mcp_answers_while_relay_call_is_blocked(
         bridge_dir: Path,
         name: str,
         arguments: dict[str, Any],
+        **_kwargs: object,
     ) -> dict[str, Any]:
         del bridge_dir, arguments
         if name == "sys_slow":
@@ -12906,6 +12907,55 @@ def test_compute_transcript_cumulative_cost_dedupes_inference_records(
     )
     cost = claude_native_bridge.compute_transcript_cumulative_cost(path, include_sidechains=True)
     assert cost == pytest.approx(110.0)
+
+
+def test_tally_transcript_cost_resumes_to_the_full_read_total(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pricing a transcript in two reads, split anywhere, matches one full read; a model
+    that becomes priceable, a shorter file or a provider change re-prices from the start."""
+    from omnigent.llms.context_window import ModelPricing
+
+    pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
+    priced_models = {"m"}
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda model: pricing if model in priced_models else None,
+    )
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    claude_native_bridge._TRANSCRIPT_PRICING_CACHE.clear()
+    entries = [
+        _assistant_entry(model="m", input_tokens=2, output_tokens=1, request_id="req_A"),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=1),
+        _assistant_entry(model="later", input_tokens=1, output_tokens=0),
+        _assistant_entry(
+            model="m", input_tokens=2, output_tokens=3, message_id="msg_A", request_id="req_A"
+        ),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=2),
+    ]
+    content = "".join(json.dumps(entry) + "\n" for entry in entries).encode("utf-8")
+    path = tmp_path / "transcript.jsonl"
+    for split in range(1, len(content)):
+        path.write_bytes(content[:split])
+        tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True)
+        path.write_bytes(content)
+        tally = claude_native_bridge.tally_transcript_cost(
+            path, include_sidechains=True, tally=tally
+        )
+        assert tally.cost_usd == pytest.approx(160.0), f"split at byte {split}"
+
+    priced_models.add("later")
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(170.0)
+
+    _write_transcript_jsonl(path, entries[:2])
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(70.0)
+
+    pricing = ModelPricing(input_per_token=20.0, output_per_token=40.0)
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", lambda: {"revision": 2})
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(140.0)
 
 
 @pytest.mark.parametrize(
@@ -17275,6 +17325,18 @@ def _hook_relay(tmp_path, monkeypatch, client):
     return relay, bridge_dir
 
 
+def _name_hook_relay_session(bridge_dir: Path) -> None:
+    """
+    Name the hook relay's session in ``bridge.json``, as a Claude launch does.
+
+    The autouse fixture makes ``tmp_path`` the Claude-native root, where a relay
+    refuses tool calls from a bridge that names no session.
+    """
+    (bridge_dir / claude_native_bridge._CONFIG_FILE).write_text(
+        json.dumps({"active_session_id": "conv_hook_eval"}), encoding="utf-8"
+    )
+
+
 def _relay_request_raw(bridge_dir: Path, path: str, payload: dict[str, object]) -> str:
     """POST to the relay and return the raw response body text."""
     import urllib.request
@@ -17300,6 +17362,7 @@ async def test_relay_tool_update_preserves_cached_policy_endpoint(
     verdict = {"result": "POLICY_ACTION_DENY", "reason": "blocked by test"}
     policy_client = _ScriptedPolicyClient(verdict)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy_client)
+    _name_hook_relay_session(bridge_dir)
     relay_file = bridge_dir / claude_native_bridge._TOOL_RELAY_FILE
     initial = json.loads(relay_file.read_text())
     calls: list[str] = []
@@ -17406,6 +17469,45 @@ async def test_tool_relay_runs_only_advertised_tools(
 
 
 @pytest.mark.asyncio
+async def test_mcp_tool_call_passes_codex_thread_to_relay_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex call's ``_meta.threadId`` reaches the executor; other calls carry none."""
+    from omnigent.harnesses.codex_native import bridge as codex_native_bridge
+
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-native")
+    bridge_dir = codex_native_bridge.prepare_bridge_dir("conv_relay_thread")
+    seen: list[str | None] = []
+
+    async def _executor(name: str, arguments: dict[str, object]) -> str:
+        del name, arguments
+        seen.append(claude_native_bridge.relay_caller_thread_id())
+        return "ok"
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": "sys_session_message", "parameters": {"type": "object"}}],
+        tool_executor=_executor,
+        loop=asyncio.get_running_loop(),
+    )
+    call = {"name": "sys_session_message", "arguments": {}}
+    try:
+        results = [
+            await asyncio.to_thread(claude_native_bridge._call_mcp_tool, params, bridge_dir)
+            for params in (
+                {**call, "_meta": {"threadId": "thread_side"}},
+                call,
+                {**call, "_meta": {"threadId": ""}},
+            )
+        ]
+    finally:
+        relay.close()
+
+    assert all("isError" not in result for result in results)
+    assert seen == ["thread_side", None, None]
+
+
+@pytest.mark.asyncio
 async def test_hook_evaluate_endpoint_allows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -17466,6 +17568,7 @@ async def test_policy_hook_command_answers_inside_no_policy_allow_window(
     """
     client = _ScriptedPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _name_hook_relay_session(bridge_dir)
     try:
         args = augment_claude_args((), bridge_dir=bridge_dir, ap_server_url="http://127.0.0.1:9")
         settings = _load_invocation_settings(args)
@@ -17544,6 +17647,7 @@ async def test_late_no_policy_allow_cannot_reopen_window_after_sys_add_policy(
     """
     client = _HeldPolicyClient(_NO_POLICY_ALLOW)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
+    _name_hook_relay_session(bridge_dir)
     try:
         pending = asyncio.ensure_future(
             asyncio.to_thread(
@@ -19456,21 +19560,17 @@ def test_usable_composer_height_does_not_deliver_after_resize_failure(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("own", [True, False], ids=["own", "peer"])
-@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
-async def test_scheduled_delete_keeps_claude_native_consent(db_uri, tmp_path, own, factory_on):
+async def test_scheduled_delete_keeps_claude_native_consent(db_uri, tmp_path):
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
-    from tests._helpers.automation_review import automation_delete_review
+    from tests._helpers.automation_review import automation_delete_task
 
-    prompts, mutations = [], []
     approved = False
     tool = "sys_scheduled_task_delete"
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
 
     class ApprovalServer(BaseHTTPRequestHandler):
         def do_POST(self):
-            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            prompts.append(payload)
+            self.rfile.read(int(self.headers["Content-Length"]))
             body = json.dumps(
                 {
                     "hookSpecificOutput": {
@@ -19487,78 +19587,65 @@ async def test_scheduled_delete_keeps_claude_native_consent(db_uri, tmp_path, ow
         def log_message(self, *_args):
             pass
 
-    with automation_delete_review(
-        db_uri,
-        tmp_path,
-        harness="claude-native",
-        lead=False,
-        role=True,
-        own=own,
-        factory_on=factory_on,
-    ) as (engine, task):
-        arguments = {"scheduled_task_id": task.id}
+    task = automation_delete_task(db_uri)
+    arguments = {"scheduled_task_id": task.id}
 
-        async def executor(name, arguments):
-            mutations.append((name, arguments))
-            return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
+    async def executor(name, arguments):
+        return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
 
-        bridge_dir = prepare_bridge_dir(engine.conversation_id, workspace=tmp_path)
-        relay = start_tool_relay(
-            bridge_dir=bridge_dir,
-            tools=[{"name": tool}],
-            tool_executor=executor,
-            loop=asyncio.get_running_loop(),
-            session_id=engine.conversation_id,
+    bridge_dir = prepare_bridge_dir(task.session_id, workspace=tmp_path)
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": tool}],
+        tool_executor=executor,
+        loop=asyncio.get_running_loop(),
+        session_id=task.session_id,
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), ApprovalServer)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        settings = _load_invocation_settings(
+            augment_claude_args(
+                (),
+                bridge_dir=bridge_dir,
+                ap_server_url=f"http://127.0.0.1:{server.server_port}",
+            )
         )
-        server = ThreadingHTTPServer(("127.0.0.1", 0), ApprovalServer)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            settings = _load_invocation_settings(
-                augment_claude_args(
-                    (),
-                    bridge_dir=bridge_dir,
-                    ap_server_url=f"http://127.0.0.1:{server.server_port}",
-                )
-            )
-            assert not any(
-                tool in entry.get("matcher", "") for entry in settings["hooks"]["PreToolUse"]
-            )
-            assert f"mcp__omnigent__{tool}" not in settings.get("permissions", {}).get("allow", [])
-            permission_command = settings["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
-            payload = {
-                "hook_event_name": "PermissionRequest",
-                "tool_name": f"mcp__omnigent__{tool}",
-                "tool_input": arguments,
-                "permission_mode": "default",
-            }
-            call_command = claude_native_bridge._relay_hook_command(bridge_dir, "/tool", "exit 1")
-            for approved in (False, True):
-                output = json.loads(await _run_shell_hook(permission_command, payload))
-                decision = output["hookSpecificOutput"]["decision"]["behavior"]
-                if decision == "allow":
-                    result = json.loads(
-                        await _run_shell_hook(
-                            call_command,
-                            {
-                                "name": tool,
-                                "arguments": arguments,
-                            },
-                        )
+        assert not any(
+            tool in entry.get("matcher", "") for entry in settings["hooks"]["PreToolUse"]
+        )
+        assert f"mcp__omnigent__{tool}" not in settings.get("permissions", {}).get("allow", [])
+        permission_command = settings["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+        payload = {
+            "hook_event_name": "PermissionRequest",
+            "tool_name": f"mcp__omnigent__{tool}",
+            "tool_input": arguments,
+            "permission_mode": "default",
+        }
+        call_command = claude_native_bridge._relay_hook_command(bridge_dir, "/tool", "exit 1")
+        for approved in (False, True):
+            output = json.loads(await _run_shell_hook(permission_command, payload))
+            decision = output["hookSpecificOutput"]["decision"]["behavior"]
+            if decision == "allow":
+                result = json.loads(
+                    await _run_shell_hook(
+                        call_command,
+                        {
+                            "name": tool,
+                            "arguments": arguments,
+                        },
                     )
-                    assert json.loads(result["content"][0]["text"]) == {"deleted": True}
-                else:
-                    assert decision == "deny"
-                assert tasks.get(task.id) == (None if approved else task)
-                assert mutations == ([(tool, arguments)] if approved else [])
-            assert [(prompt["tool_name"], prompt["tool_input"]) for prompt in prompts] == [
-                (f"mcp__omnigent__{tool}", arguments)
-            ] * 2
-        finally:
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=5)
-            relay.close()
+                )
+                assert json.loads(result["content"][0]["text"]) == {"deleted": True}
+            else:
+                assert decision == "deny"
+            assert tasks.get(task.id) == (None if approved else task)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        relay.close()
 
 
 @pytest.mark.asyncio

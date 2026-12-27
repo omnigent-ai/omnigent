@@ -1,0 +1,99 @@
+name: Docs leftovers
+
+# doc-sync opens each site PR against the X.Y-docs staging branch, and
+# publish-changelog merges that branch into the site's main when X.Y ships.
+# A doc-sync PR still open after that targets a branch that will never be
+# published again. This sweep finds those PRs and closes each one whose docs
+# are already on main, moves it to main when it still applies, or labels it
+# docs-leftover for a redraft. PRs labeled docs-held, and PRs whose product PR
+# is labeled docs-on-flag, are left alone. Logic and rules:
+# .github/scripts/changelog/docs_leftovers.py.
+#
+# Manual runs are dry runs unless dry_run is unchecked. Scheduled runs act
+# only when the repository variable DOCS_LEFTOVERS_APPLY is "true"; until
+# then they report what they would do in the run summary.
+
+on:
+  schedule:
+    - cron: "41 6 * * *" # 06:41 UTC daily
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only report what would change"
+        type: boolean
+        default: true
+      docs_branch:
+        description: "Only sweep this X.Y-docs branch, e.g. 0.18-docs (blank: all)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-leftovers
+  cancel-in-progress: false
+
+jobs:
+  sweep:
+    if: github.repository == 'omnigent-ai/omnigent'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out the sweep script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts/changelog
+            omnigent/version.py
+          sparse-checkout-cone-mode: false
+
+      # Full history so each PR can be test-merged into main locally. The site
+      # is public, so no token is needed to read it.
+      - name: Check out omnigent-site
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/omnigent-site
+          ref: main
+          path: omnigent-site
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Closing, retargeting, labeling and commenting on site PRs, and reading
+      # product PR labels, as the omnigent-ci App (the same identity doc-sync
+      # opens the PRs with).
+      - name: Mint App token (omnigent + omnigent-site)
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.OMNIGENT_BOT_APP_ID }}
+          private-key: ${{ secrets.OMNIGENT_BOT_APP_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: omnigent,omnigent-site
+
+      - name: Sweep published docs branches
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SITE_REPO: ${{ github.repository_owner }}/omnigent-site
+          DOCS_BRANCH: ${{ inputs.docs_branch }}
+          APPLY: >-
+            ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+            || (github.event_name == 'schedule' && vars.DOCS_LEFTOVERS_APPLY == 'true') }}
+        run: |
+          set -euo pipefail
+          args=(--site-repo "$SITE_REPO" --product-repo "$GITHUB_REPOSITORY"
+                --site-dir omnigent-site --main-ref origin/main
+                --version-file omnigent/version.py
+                --summary "$GITHUB_STEP_SUMMARY" --json-out docs-leftovers.json)
+          if [ -n "$DOCS_BRANCH" ]; then args+=(--docs-branch "$DOCS_BRANCH"); fi
+          if [ "$APPLY" = "true" ]; then args+=(--apply); fi
+          python3 .github/scripts/changelog/docs_leftovers.py "${args[@]}"
+
+      - name: Upload decisions
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-leftovers
+          path: docs-leftovers.json
+          if-no-files-found: ignore

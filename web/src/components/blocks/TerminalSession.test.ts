@@ -930,6 +930,45 @@ describe("TerminalSession", () => {
     session.dispose();
   });
 
+  it("gives emoji the two columns tmux and the TUIs give them, so redraws line up", async () => {
+    // tmux holds the pane at these widths and the TUI positions its redraws by them.
+    const { socket, session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    const widths = (texts: string[]) =>
+      Promise.all(
+        texts.map(
+          (text) =>
+            new Promise<[string, number]>((resolve) => {
+              term.write(`\x1b[H\x1b[2K${text}`, () => resolve([text, term.buffer.active.cursorX]));
+            }),
+        ),
+      );
+    // Widths tmux 3.6a reports through #{cursor_x}, including VS16, skin tone, flag and ZWJ.
+    const wide = ["😀", "✅", "⚡", "⚠️", "❤️", "👍🏽", "🇮🇳", "👨‍👩‍👧", "中"];
+    expect(await widths(wide)).toEqual(wide.map((text) => [text, 2]));
+    const narrow = ["a", "é", "─", "❯", "⏺"];
+    expect(await widths(narrow)).toEqual(narrow.map((text) => [text, 1]));
+
+    // A status update that moves to its column and rewrites the value in place.
+    await new Promise<void>((resolve) => {
+      term.write("\x1b[H\x1b[2K😀✅⚡ status: idle\x1b[1;16Hbusy", resolve);
+    });
+    expect(session.readScreen().rows[0].trimEnd()).toBe("😀✅⚡ status: busy");
+
+    // Pane output frames can end inside a cluster, so send one code point per frame.
+    for (const codePoint of "\x1b[H\x1b[2K⚠️❤️👍🏽🇮🇳👨‍👩‍👧 status: idle\x1b[1;20Hbusy") {
+      const bytes = new TextEncoder().encode(codePoint);
+      const data = new ArrayBuffer(bytes.length);
+      new Uint8Array(data).set(bytes);
+      socket.emit("message", { data });
+    }
+    await new Promise<void>((resolve) => {
+      term.write("", resolve);
+    });
+    expect(session.readScreen().rows[0].trimEnd()).toBe("⚠️❤️👍🏽🇮🇳👨‍👩‍👧 status: busy");
+    session.dispose();
+  });
+
   describe("pasteCommand", () => {
     function inputFrames(socket: FakeWebSocket) {
       return socket.sent.flatMap((frame) =>

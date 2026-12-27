@@ -44,7 +44,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useStickyScroll } from "@/lib/fileViewPreferences";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
 import { isFileComment } from "@/lib/localReviewComments";
-import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { canCommentLevel, isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { cn } from "@/lib/utils";
 import { CodeMirrorFileEditor } from "@/shell/codeMirror/CodeMirrorFileEditor";
 import { classifyAndRemapComments } from "@/shell/commentAnchoring";
@@ -232,6 +232,7 @@ export function FilesPageViewer({
           commentsOpen={commentsOpen}
           onCommentsOpenChange={setCommentsOpen}
           canEdit={isEditorLevel(permissionLevel ?? null)}
+          canComment={canCommentLevel(permissionLevel ?? null)}
           registerLeaveGuard={registerLeaveGuard}
           searchOpen={searchOpen}
           searchFocusNonce={searchFocusNonce}
@@ -351,6 +352,7 @@ function TextFile({
   commentsOpen,
   onCommentsOpenChange,
   canEdit,
+  canComment,
   registerLeaveGuard,
   searchOpen,
   searchFocusNonce,
@@ -371,6 +373,8 @@ function TextFile({
   commentsOpen: boolean;
   onCommentsOpenChange: (open: boolean) => void;
   canEdit: boolean;
+  /** The viewer may comment, as a commenter can without edit access. */
+  canComment: boolean;
   registerLeaveGuard?: (guard: FilesPageLeaveGuard) => () => void;
   /** The editor's find bar is open, as from the toolbar's Find in file. */
   searchOpen: boolean;
@@ -432,7 +436,7 @@ function TextFile({
   useCommentSelectionRequest(
     commentSelection,
     path,
-    settled && !dirty && canEdit && fileComments.settled ? content : null,
+    settled && !dirty && canComment && fileComments.settled ? content : null,
     selectText,
   );
   // Once shown, the comments stay mounted while hidden, so a comment being written survives.
@@ -457,9 +461,11 @@ function TextFile({
       pendingBodyRef,
       onSetActiveSelection: (next: ActiveSelection | null) =>
         next ? selectText(next) : setSelection(null),
-      canComment: true,
+      canComment,
+      // Attaching a selection feeds the agent, which a commenter can't message.
+      canMessageAgent: canEdit,
     }),
-    [comments, shownSelection, pendingBodyRef, selectText],
+    [comments, shownSelection, pendingBodyRef, selectText, canComment, canEdit],
   );
   const stickyScroll = useStickyScroll();
   const leave = useLeaveQuestion(UNSAVED_EDITS);
@@ -531,6 +537,7 @@ function TextFile({
             }}
             pendingBodyRef={pendingBodyRef}
             canEdit={canEdit}
+            canComment={canComment}
           />
         )}
       </div>
@@ -558,6 +565,7 @@ interface TextFileCommentsProps {
   pendingBodyRef: RefObject<string>;
   onOpenComment?: (commentId: string) => void;
   canEdit: boolean;
+  canComment: boolean;
 }
 
 /** The file's comments beside its editor, with a box for a new one on the selection. */
@@ -584,6 +592,7 @@ function TextFileCommentsPanel({
   pendingBodyRef,
   onOpenComment,
   canEdit,
+  canComment,
 }: TextFileCommentsProps) {
   const addComment = useAddComment(conversationId);
   const updateComment = useUpdateComment(conversationId);
@@ -633,6 +642,7 @@ function TextFileCommentsPanel({
       }}
       onDeleteComment={(id) => deleteComment.mutate(id)}
       canEdit={canEdit}
+      canComment={canComment}
     />
   );
 }
