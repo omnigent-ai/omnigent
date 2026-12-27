@@ -27,7 +27,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -46,6 +46,7 @@ from omnigent.harnesses.antigravity_native.bridge import bridge_dir_for_bridge_i
 from omnigent.harnesses.antigravity_native.main import _materialize_antigravity_agent_spec
 from omnigent.onboarding.gemini_auth import gemini_auth_has_credential
 from omnigent.runner.identity import token_bound_runner_id
+from tests._helpers.session import send_user_text
 from tests.e2e_ui.conftest import _find_free_port
 from tests.e2e_ui.shells.test_terminal_direct_attach import _BLOCK_LOOPBACK_DIALS
 
@@ -58,19 +59,42 @@ pytestmark = [
 ]
 
 _ROOT = Path(__file__).resolve().parents[3]
+_WRITE_PROMPT = re.compile(r"Create the file (/\S+) containing the single word (\w+)\.")
+
+
+@dataclass
+class GeminiMock:
+    replies: list[str] = field(default_factory=list)
+    tool_results: list[dict] = field(default_factory=list)
+
+
+def _write_call(request: dict, target: str, word: str) -> dict | None:
+    declared = {
+        declaration.get("name")
+        for tool in request.get("tools", [])
+        for declaration in tool.get("functionDeclarations", [])
+    }
+    if "write_file" in declared:
+        return {"name": "write_file", "args": {"Path": target, "Content": word, "Overwrite": True}}
+    if "write_to_file" in declared:
+        return {
+            "name": "write_to_file",
+            "args": {"TargetFile": target, "CodeContent": word, "Overwrite": True},
+        }
+    return None
 
 
 @pytest.fixture
 def antigravity_model(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, built_spa: None
-) -> Iterator[list[str] | None]:
+) -> Iterator[GeminiMock | None]:
     """Build with the caller's HOME before isolating agy credentials."""
     if os.environ.get("OMNIGENT_E2E_ANTIGRAVITY") != "mock":
         assert gemini_auth_has_credential(), "set GEMINI_API_KEY or sign in with `agy`, then rerun"
         yield None
         return
 
-    replies: list[str] = []
+    mock = GeminiMock()
 
     class GeminiHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: object) -> None:
@@ -82,20 +106,34 @@ def antigravity_model(
                 self.send_error(404)
                 return
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            reply = "Ready."
+            parts: list[dict] = [{"text": "Ready."}]
             for content in reversed(request.get("contents", [])):
+                results = [
+                    part["functionResponse"]
+                    for part in content.get("parts", [])
+                    if "functionResponse" in part
+                ]
+                if results:
+                    mock.tool_results.extend(results)
+                    parts = [{"text": "DONE."}]
+                    break
                 if content.get("role") != "user":
                     continue
                 text = "\n".join(part.get("text", "") for part in content.get("parts", []))
+                write = _WRITE_PROMPT.search(text)
+                call = write and _write_call(request, *write.groups())
+                if call:
+                    parts = [{"functionCall": call}]
+                    break
                 matches = re.findall(r"Reply (agy-e2e-[0-9a-f]{8})\.", text)
                 if matches:
-                    reply = matches[-1]
-                    replies.append(reply)
+                    parts = [{"text": matches[-1]}]
+                    mock.replies.append(matches[-1])
                     break
             response = {
                 "candidates": [
                     {
-                        "content": {"role": "model", "parts": [{"text": reply}]},
+                        "content": {"role": "model", "parts": parts},
                         "finishReason": "STOP",
                         "index": 0,
                     }
@@ -126,7 +164,7 @@ def antigravity_model(
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield replies
+            yield mock
         finally:
             server.shutdown()
             thread.join(timeout=5)
@@ -206,7 +244,7 @@ def _write_tmux_shim(directory: Path, real_tmux: str) -> Path:
     return shim_dir
 
 
-def _create_session(base_url: str, directory: Path) -> str:
+def _create_session(base_url: str, directory: Path, launch_args: tuple[str, ...]) -> str:
     spec = _materialize_antigravity_agent_spec(directory)
     bundle = io.BytesIO()
     with tarfile.open(fileobj=bundle, mode="w:gz") as archive:
@@ -224,6 +262,7 @@ def _create_session(base_url: str, directory: Path) -> str:
                     "terminal_launch_args": [
                         "--settings",
                         json.dumps({"trustedWorkspaces": [str(directory.resolve())]}),
+                        *launch_args,
                     ],
                 }
             )
@@ -236,7 +275,9 @@ def _create_session(base_url: str, directory: Path) -> str:
 
 
 @contextlib.contextmanager
-def _antigravity_stack(directory: Path) -> Iterator[AntigravitySession]:
+def _antigravity_stack(
+    directory: Path, launch_args: tuple[str, ...] = ()
+) -> Iterator[AntigravitySession]:
     tmux = shutil.which("tmux")
     assert tmux is not None, "install tmux before running this test"
     shim_dir = _write_tmux_shim(directory, tmux)
@@ -315,7 +356,7 @@ def _antigravity_stack(directory: Path) -> Iterator[AntigravitySession]:
 
         try:
             _wait_until(ready, f"server/runner did not become ready; see {directory}", 120)
-            session_id = _create_session(base_url, directory)
+            session_id = _create_session(base_url, directory, launch_args)
             session = AntigravitySession(base_url, session_id, runner, directory, tmux)
             response = httpx.patch(
                 f"{base_url}/v1/sessions/{session_id}", json={"runner_id": runner_id}, timeout=30
@@ -338,7 +379,7 @@ def _antigravity_stack(directory: Path) -> Iterator[AntigravitySession]:
 
 @pytest.fixture
 def antigravity_session(
-    request: pytest.FixtureRequest, tmp_path: Path, antigravity_model: list[str] | None
+    request: pytest.FixtureRequest, tmp_path: Path, antigravity_model: GeminiMock | None
 ) -> Iterator[AntigravitySession]:
     assert not request.config.getoption("--ui-base-url"), "this test requires its own server"
     assert shutil.which("agy"), "install agy before running this test"
@@ -347,7 +388,7 @@ def antigravity_session(
 
 
 def test_antigravity_survives_probe_outage_then_detects_exit(
-    page: Page, antigravity_session: AntigravitySession, antigravity_model: list[str] | None
+    page: Page, antigravity_session: AntigravitySession, antigravity_model: GeminiMock | None
 ) -> None:
     session = antigravity_session
     page.add_init_script(_BLOCK_LOOPBACK_DIALS)
@@ -365,7 +406,7 @@ def test_antigravity_survives_probe_outage_then_detects_exit(
         reply = page.locator('[data-testid="message-bubble"][data-role="assistant"]')
         expect(reply.filter(has_text=token)).to_have_count(1, timeout=180_000)
         if antigravity_model is not None:
-            assert token in antigravity_model, "agy did not request this reply from the mock model"
+            assert token in antigravity_model.replies, "agy did not request this reply"
         expect(page.get_by_test_id("working-indicator")).to_have_count(0, timeout=60_000)
         page.get_by_test_id("view-mode-terminal").click()
         expect(terminal).to_have_attribute("data-state", "connected", timeout=30_000)
@@ -430,3 +471,46 @@ def test_antigravity_survives_probe_outage_then_detects_exit(
     response.raise_for_status()
     assert response.json()["status"] == "idle"
     assert session.runner.poll() is None, "terminal exit killed the runner"
+
+
+def test_skip_permissions_session_applies_deny_policy_before_native_write(
+    tmp_path: Path, antigravity_model: GeminiMock | None
+) -> None:
+    if antigravity_model is None:
+        pytest.skip("the scripted mock model chooses the file write")
+    with _antigravity_stack(tmp_path, ("--dangerously-skip-permissions",)) as session:
+        response = httpx.post(
+            f"{session.base_url}/v1/sessions/{session.session_id}/policies",
+            json={
+                "name": "deny_all_tool_calls",
+                "type": "python",
+                "handler": "omnigent.policies.builtins.cel.cel_policy",
+                "factory_params": {
+                    "expression": 'event.type == "tool_call" ? {"result": "DENY"} : null',
+                    "reason": "Session policy denies every tool call.",
+                },
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        target = tmp_path / "probe.txt"
+        with httpx.Client(base_url=session.base_url) as client:
+            send_user_text(
+                client,
+                session_id=session.session_id,
+                text=(
+                    f"Create the file {target} containing the single word x. "
+                    "Use your file-writing tool, not the shell. Then say DONE."
+                ),
+            )
+        _wait_until(
+            lambda: antigravity_model.tool_results,
+            f"agy never returned the write result; see logs in {tmp_path}",
+            180,
+        )
+        assert not target.exists(), (
+            "agy wrote the file although a session policy denies every tool call: "
+            f"{antigravity_model.tool_results}"
+        )
+        denial = "Session policy denies every tool call."
+        assert denial in json.dumps(antigravity_model.tool_results)
