@@ -1,3 +1,4 @@
+import { FactoryTicketLinksProvider } from "@/components/blocks/FactoryTicketLink";
 import {
   memo,
   startTransition,
@@ -586,24 +587,26 @@ function TranscriptImpl({
               <>
                 {/* Older pages prepend here while their request is in flight. */}
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-                <FactoryCardPinsProvider pins={factoryPins}>
-                  <VirtualBubbleList
-                    bubbles={display.streamBubbles}
-                    scrollEl={scroller?.el ?? null}
-                    lastAssistantIndex={lastAssistantIndex}
-                    showsWorking={display.showsWorking}
-                    sessionIdle={sessionStatus === "idle"}
-                    conversationId={display.conversationId}
-                    hasTasks={display.hasTasks}
-                    loadingMoreHistory={display.loadingMoreHistory}
-                    disableVirtualization={disableVirtualization}
-                    recoveryDisabled={readOnly}
-                    messageId={messageId}
-                    onGeometryChange={onGeometryChange}
-                  />
-                  {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
-                  <PinnedFactoryCards pins={factoryPins} />
-                </FactoryCardPinsProvider>
+                <FactoryTicketLinksProvider sessionId={display.conversationId}>
+                  <FactoryCardPinsProvider pins={factoryPins}>
+                    <VirtualBubbleList
+                      bubbles={display.streamBubbles}
+                      scrollEl={scroller?.el ?? null}
+                      lastAssistantIndex={lastAssistantIndex}
+                      showsWorking={display.showsWorking}
+                      sessionIdle={sessionStatus === "idle"}
+                      conversationId={display.conversationId}
+                      hasTasks={display.hasTasks}
+                      loadingMoreHistory={display.loadingMoreHistory}
+                      disableVirtualization={disableVirtualization}
+                      recoveryDisabled={readOnly}
+                      messageId={messageId}
+                      onGeometryChange={onGeometryChange}
+                    />
+                    {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
+                    <PinnedFactoryCards pins={factoryPins} />
+                  </FactoryCardPinsProvider>
+                </FactoryTicketLinksProvider>
                 {/* Pending elicitation cards, floated to the bottom of the chat
                 so an outstanding question stays in view. Newest renders last,
                 nearest the composer. Above the Working… indicator. */}

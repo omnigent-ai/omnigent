@@ -181,7 +181,7 @@ export const PULL_REQUEST_REFRESH_ENTRY = settingsEntry({
   section: "general",
   label: "Open pull request refresh",
   description:
-    "How often an open pull request checks GitHub for changes: every 30 seconds, or every 10 seconds with Faster, which uses more of the host's GitHub API budget. Either way, it pauses while the window isn't focused and slows down while nobody uses it.",
+    "How often an open pull request checks GitHub for changes: every 2 minutes, or every 10 seconds with Faster, which uses more of the host's GitHub API budget. Either way, it pauses while the window isn't focused and slows down while nobody uses it.",
   keywords: ["pull requests", "refresh", "poll", "interval", "github", "api", "rate limit"],
   choices: ["Standard", "Faster"],
 });

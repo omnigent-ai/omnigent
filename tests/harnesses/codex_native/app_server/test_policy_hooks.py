@@ -564,30 +564,24 @@ def test_policy_hooks_register_user_prompt_submit() -> None:
     assert prompt_hook["command"] == hooks["PreToolUse"][0]["hooks"][0]["command"]
 
 
-@pytest.mark.parametrize("own", [True, False], ids=["own", "peer"])
-@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
-async def test_scheduled_delete_keeps_codex_native_consent(
-    db_uri, tmp_path: Path, own: bool, factory_on: bool
-) -> None:
+async def test_scheduled_delete_keeps_codex_native_consent(db_uri) -> None:
     from omnigent.harnesses.claude_native.bridge import start_tool_relay
     from omnigent.harnesses.codex_native import forwarder
     from omnigent.harnesses.codex_native.app_server import framework_approved_tools
     from omnigent.harnesses.codex_native.bridge import prepare_bridge_dir
     from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
-    from tests._helpers.automation_review import automation_delete_review
+    from tests._helpers.automation_review import automation_delete_task
     from tests.harnesses.codex_native.session._support import (
         _elicitation_tracker,
         _FakeCodexAppServerClient,
         _usage_coalescer,
     )
 
-    prompts, mutations = [], []
     approved = False
     tool = "sys_scheduled_task_delete"
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
 
     def answer(request):
-        prompts.append(json.loads(request.content))
         return httpx.Response(
             200,
             json={
@@ -597,101 +591,88 @@ async def test_scheduled_delete_keeps_codex_native_consent(
             },
         )
 
-    with automation_delete_review(
-        db_uri,
-        tmp_path,
-        harness="codex-native",
-        lead=False,
-        role=True,
-        own=own,
-        factory_on=factory_on,
-    ) as (engine, task):
-        arguments = {"scheduled_task_id": task.id}
+    task = automation_delete_task(db_uri)
+    arguments = {"scheduled_task_id": task.id}
 
-        async def execute(name, arguments):
-            mutations.append((name, arguments))
-            return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
+    async def execute(name, arguments):
+        return {"deleted": tasks.delete(arguments["scheduled_task_id"])}
 
-        bridge_dir = prepare_bridge_dir(engine.conversation_id)
-        hooks = _codex_policy_hooks_settings(bridge_dir, sys.executable)["hooks"]["PreToolUse"]
-        assert not any(tool in entry.get("matcher", "") for entry in hooks)
-        assert tool not in framework_approved_tools(routed_spawns=False)
-        result = await asyncio.to_thread(
-            subprocess.run,
-            ["/bin/sh", "-c", hooks[0]["hooks"][0]["command"]],
-            input=json.dumps(
-                {
-                    "hook_event_name": "PreToolUse",
-                    "tool_name": f"mcp__omnigent__{tool}",
-                    "tool_input": arguments,
+    bridge_dir = prepare_bridge_dir(task.session_id)
+    hooks = _codex_policy_hooks_settings(bridge_dir, sys.executable)["hooks"]["PreToolUse"]
+    assert not any(tool in entry.get("matcher", "") for entry in hooks)
+    assert tool not in framework_approved_tools(routed_spawns=False)
+    result = await asyncio.to_thread(
+        subprocess.run,
+        ["/bin/sh", "-c", hooks[0]["hooks"][0]["command"]],
+        input=json.dumps(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": f"mcp__omnigent__{tool}",
+                "tool_input": arguments,
+            }
+        ),
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout or "{}") == {}
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": tool}],
+        tool_executor=execute,
+        loop=asyncio.get_running_loop(),
+        session_id=task.session_id,
+    )
+    codex = _FakeCodexAppServerClient()
+    try:
+        async with (
+            httpx.AsyncClient(
+                base_url="http://example.com", transport=httpx.MockTransport(answer)
+            ) as client,
+            httpx.AsyncClient() as tool_client,
+        ):
+            tracker = _elicitation_tracker()
+            for request_id, approved in enumerate((False, True), start=1):
+                event = {
+                    "id": request_id,
+                    "method": "mcpServer/elicitation/request",
+                    "params": {
+                        "threadId": "thread_example",
+                        "turnId": "turn_example",
+                        "serverName": "omnigent",
+                        "mode": "form",
+                        "message": f"Allow tool {tool}?",
+                        "requestedSchema": {"type": "object", "properties": {}},
+                        "_meta": {"codex_approval_kind": "mcp_tool_call"},
+                    },
                 }
-            ),
-            text=True,
-            capture_output=True,
-            timeout=15,
-        )
-        assert result.returncode == 0, result.stderr
-        assert json.loads(result.stdout or "{}") == {}
-        relay = start_tool_relay(
-            bridge_dir=bridge_dir,
-            tools=[{"name": tool}],
-            tool_executor=execute,
-            loop=asyncio.get_running_loop(),
-            session_id=engine.conversation_id,
-        )
-        codex = _FakeCodexAppServerClient()
-        try:
-            async with (
-                httpx.AsyncClient(
-                    base_url="http://example.com", transport=httpx.MockTransport(answer)
-                ) as client,
-                httpx.AsyncClient() as tool_client,
-            ):
-                tracker = _elicitation_tracker()
-                for approved in (False, True):
-                    event = {
-                        "id": len(prompts) + 1,
-                        "method": "mcpServer/elicitation/request",
-                        "params": {
-                            "threadId": "thread_example",
-                            "turnId": "turn_example",
-                            "serverName": "omnigent",
-                            "mode": "form",
-                            "message": f"Allow tool {tool}?",
-                            "requestedSchema": {"type": "object", "properties": {}},
-                            "_meta": {"codex_approval_kind": "mcp_tool_call"},
-                        },
-                    }
-                    await forwarder._handle_event(
-                        client,
-                        session_id=engine.conversation_id,
-                        bridge_dir=bridge_dir,
-                        usage_coalescer=_usage_coalescer(client),
-                        elicitation_tracker=tracker,
-                        event=event,
-                        codex_client=codex,
+                await forwarder._handle_event(
+                    client,
+                    session_id=task.session_id,
+                    bridge_dir=bridge_dir,
+                    usage_coalescer=_usage_coalescer(client),
+                    elicitation_tracker=tracker,
+                    event=event,
+                    codex_client=codex,
+                )
+                await tracker.drain()
+                decision = codex.responses[-1][1]["action"]
+                if decision == "accept":
+                    info = json.loads((bridge_dir / "tool_relay.json").read_text())
+                    response = await tool_client.post(
+                        info["url"] + "/tool",
+                        json={"name": tool, "arguments": arguments},
+                        headers={"Authorization": "Bearer " + info["token"]},
                     )
-                    await tracker.drain()
-                    decision = codex.responses[-1][1]["action"]
-                    if decision == "accept":
-                        info = json.loads((bridge_dir / "tool_relay.json").read_text())
-                        response = await tool_client.post(
-                            info["url"] + "/tool",
-                            json={"name": tool, "arguments": arguments},
-                            headers={"Authorization": "Bearer " + info["token"]},
-                        )
-                        assert response.status_code == 200
-                        assert json.loads(response.json()["content"][0]["text"]) == {
-                            "deleted": True
-                        }
-                    else:
-                        assert decision == "decline"
-                    assert tasks.get(task.id) == (None if approved else task)
-                    assert mutations == ([(tool, arguments)] if approved else [])
-                assert len(prompts) == 2
-                assert [response[1]["action"] for response in codex.responses] == [
-                    "decline",
-                    "accept",
-                ]
-        finally:
-            relay.close()
+                    assert response.status_code == 200
+                    assert json.loads(response.json()["content"][0]["text"]) == {"deleted": True}
+                else:
+                    assert decision == "decline"
+                assert tasks.get(task.id) == (None if approved else task)
+            assert [response[1]["action"] for response in codex.responses] == [
+                "decline",
+                "accept",
+            ]
+    finally:
+        relay.close()

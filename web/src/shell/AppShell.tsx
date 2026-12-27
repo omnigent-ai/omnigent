@@ -88,6 +88,7 @@ import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
 import {
+  canReadLevel,
   derivePermissionLevel,
   isEditorLevel,
   isOwnerLevel,
@@ -420,9 +421,7 @@ function sessionActionGates({
   // Any viewer can fork, sub-agents included (that promotes a child to top level),
   // once the session kind is known so the action doesn't flicker in.
   const canFork =
-    !!conversationId &&
-    (isKnownTopLevel || isChildSession) &&
-    (permissionLevel === null || permissionLevel >= 1);
+    !!conversationId && (isKnownTopLevel || isChildSession) && canReadLevel(permissionLevel);
   return {
     canShare,
     canFork,
@@ -4064,6 +4063,8 @@ function AppShellImpl() {
                         showTasksTab={railTabsAvailable.tasks}
                         showContentSearch={railTabsAvailable["content-search"]}
                         showBrowserTab={railTabsAvailable.browser}
+                        showChromeBrowser={railTabsAvailable["chrome-browser"]}
+                        chromeBrowserPending={serverInfo === "loading"}
                         onReveal={revealRightPanel}
                         // The drawer's own Close puts it away.
                         onHide={!tabsInDrawer && rightPanelOpen ? toggleRightPanel : undefined}
