@@ -51,7 +51,12 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
+from omnigent.stores.project_store import (
+    APPROVAL_MEMBERSHIP,
+    FACTORY_CONFIG_KEY,
+    ProjectOrderPreference,
+    ProjectStore,
+)
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 from omnigent.stores.project_store.factory_seal import (
     plain_config_length,
@@ -415,11 +420,14 @@ def decode_config(raw: str | None) -> dict[str, Any]:
     return decoded if isinstance(decoded, dict) else {}
 
 
+_FACTORY_KEYS = (FACTORY_CONFIG_KEY, APPROVAL_MEMBERSHIP)
+
+
 def _without_factory(config: dict[str, Any] | None) -> dict[str, Any] | None:
     """*config* without the reserved Factory namespace, which only the Factory module writes."""
-    if not config or FACTORY_CONFIG_KEY not in config:
+    if not config:
         return config
-    return {key: value for key, value in config.items() if key != FACTORY_CONFIG_KEY}
+    return {key: value for key, value in config.items() if key not in _FACTORY_KEYS}
 
 
 def owner_page_statement(
@@ -888,12 +896,10 @@ class SqlAlchemyProjectStore(ProjectStore):
                 row.name = name
                 changed = True
             if client_config is not None:
-                stored_factory = stored_config.get(FACTORY_CONFIG_KEY)
-                full_config = (
-                    client_config
-                    if stored_factory is None
-                    else {**client_config, FACTORY_CONFIG_KEY: stored_factory}
-                )
+                full_config = {
+                    **client_config,
+                    **{key: stored_config[key] for key in _FACTORY_KEYS if key in stored_config},
+                }
                 encoded_config = encode_config(full_config, seal=False)
                 if row.config != encoded_config:
                     row.config = encoded_config

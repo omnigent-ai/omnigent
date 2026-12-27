@@ -6,6 +6,9 @@ import { describe, expect, it } from "vitest";
 import {
   MANDATE_PROPOSAL_FENCE,
   parseFactoryFence,
+  QUESTION_FENCE,
+  QUESTION_FENCE_QUESTION_MAX_CHARS,
+  QUESTION_FENCE_SUGGESTION_MAX_CHARS,
   TEAM_FENCE,
   TEAM_FENCE_MAX_ROLES,
   TEAM_FENCE_SUMMARY_MAX_CHARS,
@@ -127,6 +130,58 @@ describe("a factory-team block", () => {
   });
 });
 
+// The setup-project skill writes this block; a change here must change the skill too.
+describe("a factory-question block", () => {
+  const question = (body: string) => parseFactoryFence("factory-question", body);
+
+  it("reads the question and its suggested answer, in any case, ignoring blank lines", () => {
+    expect(
+      question("\nquestion:  Who is it for? \n\nSUGGESTED ANSWER: Owners: new ones first.\n"),
+    ).toEqual({
+      kind: "question",
+      question: "Who is it for?",
+      suggestion: "Owners: new ones first.",
+    });
+    expect(question("Question: Who is it for?")).toEqual({
+      kind: "question",
+      question: "Who is it for?",
+    });
+  });
+
+  it("ignores keys it doesn't know, which a newer skill may add", () => {
+    expect(question("Topic: Goal\nQuestion: Who is it for?\nSuggested answer: Owners")).toEqual({
+      kind: "question",
+      question: "Who is it for?",
+      suggestion: "Owners",
+    });
+  });
+
+  it("counts characters, so the limits themselves still fit", () => {
+    const longest = "🚀".repeat(QUESTION_FENCE_QUESTION_MAX_CHARS);
+    expect(question(`Question: ${longest}`)).not.toBeNull();
+    expect(question(`Question: ${longest}🚀`)).toBeNull();
+    const suggestion = "x".repeat(QUESTION_FENCE_SUGGESTION_MAX_CHARS);
+    expect(question(`Question: Q?\nSuggested answer: ${suggestion}`)).not.toBeNull();
+    expect(question(`Question: Q?\nSuggested answer: ${suggestion}x`)).toBeNull();
+  });
+
+  it.each([
+    ["no question", "Suggested answer: Owners"],
+    ["a blank question", "Question:   \nSuggested answer: Owners"],
+    ["a blank suggested answer", "Question: Who is it for?\nSuggested answer:"],
+    ["the question twice", "Question: Who?\nQuestion: Why?"],
+    ["a question on two lines", "Question: Who is it\nfor?"],
+    [
+      "a question wrapped onto a field-like line",
+      "Question: Which services, for\nexample: billing?",
+    ],
+    ["a line that isn't a field", "Question: Who is it for?\n- Owners"],
+    ["a control character", "Question: Who\u0007?"],
+  ])("keeps a block with %s as code", (_case, body) => {
+    expect(question(body)).toBeNull();
+  });
+});
+
 // The Lead ends /setup-project with these blocks, so the skill's examples must read as cards.
 describe("the setup-project skill's closing blocks", () => {
   const skill = readFileSync(
@@ -144,10 +199,16 @@ describe("the setup-project skill's closing blocks", () => {
     body
       .replaceAll("<role id>", "a".repeat(32))
       .replaceAll("<what this role does>", "Builds the feature")
-      .replaceAll("<proposal id>", "b".repeat(32));
+      .replaceAll("<proposal id>", "b".repeat(32))
+      .replaceAll("<the question>", "Who is the project for?")
+      .replaceAll("<your answer>", "New owners");
 
-  it("shows the team, then the mandate proposal", () => {
-    expect(blocks.map(({ language }) => language)).toEqual([TEAM_FENCE, MANDATE_PROPOSAL_FENCE]);
+  it("asks with the question block, then shows the team and the mandate proposal", () => {
+    expect(blocks.map(({ language }) => language)).toEqual([
+      QUESTION_FENCE,
+      TEAM_FENCE,
+      MANDATE_PROPOSAL_FENCE,
+    ]);
   });
 
   it("reads each block as its card once the placeholders are filled in", () => {

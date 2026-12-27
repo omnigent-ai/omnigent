@@ -183,6 +183,11 @@ _DEFAULT_ENV_PASSTHROUGH: tuple[str, ...] = (
     "PYTHONUNBUFFERED",
     "PYTHONDONTWRITEBYTECODE",
     "PYTHONFAULTHANDLER",
+    # Kill switch for the uncontained Git read hardening: helpers on every
+    # sandbox type, windows_jobobject included, must see the runner's setting.
+    "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING",
+    # The operator's fetch opt-in must reach every helper, windows_jobobject included.
+    "OMNIGENT_GIT_READS_ALLOW_FETCH",
     # Omnigent session marker: always pass the "inside Omnigent" marker
     # through so an agent's sandboxed shell can detect the session, the
     # way CLAUDE_CODE / CODEX are visible in their agents' shells. Set on
@@ -1818,6 +1823,10 @@ def _copy_fd_metadata(source_stat: os.stat_result, fd: int) -> None:
     os.utime(fd, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
 
 
+# Sandbox backends that run the helper, and so Git, inside their confinement.
+_GIT_CONTAINING_SANDBOXES = frozenset({"linux_bwrap", "darwin_seatbelt"})
+
+
 def _handle_helper_request(
     *,
     request: OpRequest,
@@ -1834,7 +1843,11 @@ def _handle_helper_request(
     if op == "git":
         from omnigent.runtime.filesystem_registry import (
             _LOCK_FREE_GIT_READ_OPTIONS,
+            GitRepositoryNotLocated,
             _anchored_git_env,
+            refine_uncontained_git_read,
+            uncontained_git_read,
+            uncontained_git_read_hardening_enabled,
         )
 
         args, target, timeout = request.get("argv"), request.get("cwd"), request.get("timeout")
@@ -1866,14 +1879,28 @@ def _handle_helper_request(
             if args[0] == "show":
                 # Baseline reads distinguish missing HEAD paths from other Git failures.
                 git_env["LC_ALL"] = "C"
-            with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            # Only an active bwrap or seatbelt sandbox contains what the repository's
+            # configuration makes Git run; otherwise it would run as the session owner.
+            contained = sandbox.active and sandbox.backend_type in _GIT_CONTAINING_SANDBOXES
+            hardened = not contained and uncontained_git_read_hardening_enabled()
+            read = (
+                uncontained_git_read(args, git_cwd, timeout=timeout, env=git_env)
+                if hardened
+                else contextlib.nullcontext((argv, git_env, timeout))
+            )
+            with (
+                read as (argv, git_env, read_timeout),
+                tempfile.TemporaryFile() as stdout,
+                tempfile.TemporaryFile() as stderr,
+            ):
+                started = time.monotonic()
                 completed = subprocess.run(
                     argv,
                     cwd=git_cwd,
                     env=git_env,
                     stdout=stdout,
                     stderr=stderr,
-                    timeout=timeout,
+                    timeout=read_timeout,
                 )
                 stdout.seek(0)
                 stderr.seek(0)
@@ -1881,12 +1908,25 @@ def _handle_helper_request(
                     stdout.read(10 * 1024 * 1024 + 1),
                     stderr.read(10 * 1024 * 1024 + 1),
                 )
+                if hardened and completed.returncode == 0 and len(output) <= 10 * 1024 * 1024:
+                    output = refine_uncontained_git_read(
+                        args,
+                        output,
+                        env=git_env,
+                        timeout=read_timeout - (time.monotonic() - started),
+                    )
             if max(len(output), len(errors)) > 10 * 1024 * 1024:
                 return {"error": "Git output exceeds the 10 MiB read limit"}
             return {
                 "returncode": completed.returncode,
                 "stdout": base64.b64encode(output).decode("ascii"),
                 "stderr": base64.b64encode(errors).decode("ascii"),
+            }
+        except GitRepositoryNotLocated as exc:
+            return {
+                "returncode": exc.completed.returncode,
+                "stdout": "",
+                "stderr": base64.b64encode(exc.completed.stderr[: 64 * 1024]).decode("ascii"),
             }
         except subprocess.TimeoutExpired:
             return {"timed_out": True}

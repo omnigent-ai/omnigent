@@ -5,7 +5,8 @@
 
 import { LoaderCircleIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { ChromeBrowserProfile } from "./chromeBrowserProtocol";
+import type { ChromeBrowserProfile, SignInWallReason } from "./chromeBrowserProtocol";
+import type { SignInsPlace } from "./ChromeBrowserCopyFromChrome";
 
 /** Shown when a host predates the setup routes. */
 export const SETUP_NOT_SUPPORTED_TEXT =
@@ -29,8 +30,41 @@ const CLOSE_WINDOW_STEPS = [
   "Close the Chrome window when you're done.",
 ];
 
+/** Where the sign-in window opens: on the session's host, or on this Mac (its desktop's Chrome). */
+const PLACE_TEXT: Record<SignInsPlace, { window: string; shared: string }> = {
+  host: {
+    window: "Finish signing in in the Chrome window on this session's host.",
+    shared: "Every session on this host shares one Chrome.",
+  },
+  mac: {
+    window: "Finish signing in in the Chrome window on this Mac.",
+    shared: "Every session using this Mac's Chrome shares it.",
+  },
+};
+
+/**
+ * A sign-in the page can't finish in this Chrome profile: it refuses all but a managed one, or it
+ * wants Okta Verify on a machine other than this one.
+ */
+export type SignInWall = SignInWallReason | "okta_verify_elsewhere";
+
+const WALL_TEXT: Record<SignInWall, { title: string; body: string }> = {
+  managed_profile: {
+    title: "This site needs a managed work profile.",
+    body: "Sign this browser in once, in a Chrome window, with your work account, and accept when Chrome asks to make it a work profile.",
+  },
+  okta_verify_elsewhere: {
+    title: "This sign-in wants Okta Verify, which can't open from here.",
+    body: "Sign this browser in once, in a Chrome window, with your work account instead, and accept when Chrome asks to make it a work profile.",
+  },
+};
+
 export interface ChromeBrowserSetupCardProps {
   profile: ChromeBrowserProfile;
+  /** Whose Chrome is signing in; a host's unless the pane shows this Mac's. */
+  place?: SignInsPlace;
+  /** The page's sign-in can't finish in this profile; the card offers a single "Sign in". */
+  wall?: SignInWall | null;
   /** Whether setup was started from this pane's session. */
   startedHere: boolean;
   /** Title of the session that started a running setup, when it is another one. */
@@ -82,6 +116,8 @@ function CardError({ error }: { error: string | null }) {
 
 export function ChromeBrowserSetupCard({
   profile,
+  place = "host",
+  wall = null,
   startedHere,
   startedByTitle,
   busy,
@@ -99,8 +135,7 @@ export function ChromeBrowserSetupCard({
           Browser setup is running (started from {startedByTitle ?? "another session"}).
         </p>
         <p className="text-muted-foreground">
-          Every session on this host shares one Chrome. This tab comes back on its own page when
-          setup finishes.
+          {PLACE_TEXT[place].shared} This tab comes back on its own page when setup finishes.
         </p>
       </CardShell>
     );
@@ -110,7 +145,7 @@ export function ChromeBrowserSetupCard({
       <CardShell label="Browser setup" focusRef={focusRef}>
         <p role="status" className="mb-1 flex items-center gap-2 font-semibold text-base">
           <LoaderCircleIcon aria-hidden className="size-4 shrink-0 animate-spin" />
-          {profile.message ?? "Finish signing in in the Chrome window on this session's host."}
+          {profile.message ?? PLACE_TEXT[place].window}
         </p>
         <ol className="mt-2 list-decimal space-y-1 pl-5 text-muted-foreground">
           {(profile.closeWhenDone ? CLOSE_WINDOW_STEPS : DONE_PAGE_STEPS).map((step) => (
@@ -126,6 +161,27 @@ export function ChromeBrowserSetupCard({
           </Button>
         </div>
         <CardError error={error} />
+      </CardShell>
+    );
+  }
+  if (wall !== null && profile.status === "needs_setup") {
+    return (
+      <CardShell label="Browser sign-in" focusRef={focusRef}>
+        <p role="status" className="mb-1 font-semibold text-base">
+          {WALL_TEXT[wall].title}
+        </p>
+        <p className="text-muted-foreground">{WALL_TEXT[wall].body}</p>
+        <div className="mt-4 flex items-center gap-3">
+          {unsupportedText === null && (
+            <Button size="sm" onClick={onStart} disabled={busy}>
+              Sign in
+            </Button>
+          )}
+          <Button variant="ghost" size="sm" onClick={onDismiss}>
+            Not now
+          </Button>
+        </div>
+        <CardError error={unsupportedText ?? error} />
       </CardShell>
     );
   }

@@ -1,3 +1,9 @@
+import { useQueryClient } from "@tanstack/react-query";
+import {
+  createProject as apiCreateProject,
+  listProjects as apiListProjects,
+  projectAfterCreateConflict,
+} from "@/lib/projectsApi";
 import { ScheduleSelect as Select } from "./ScheduleSelect";
 import { useScheduleEscape } from "./useScheduleEscape";
 // Dialog for creating or editing a scheduled task. Reuses the existing agent,
@@ -16,6 +22,7 @@ import {
   RefreshCwIcon,
   ShieldCheckIcon,
   TriangleAlertIcon,
+  ZapIcon,
 } from "lucide-react";
 import {
   Dialog,
@@ -47,6 +54,13 @@ import { Textarea } from "@/components/ui/textarea";
 import { SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Label } from "@/components/scheduled/Label";
 import { ScheduleFields } from "@/components/scheduled/ScheduleFields";
+import { OmnigentEventTriggerFields } from "@/components/scheduled/OmnigentEventTriggerFields";
+import {
+  emptyOmnigentEventTrigger,
+  normalizeOmnigentEventTrigger,
+  sameOmnigentEventTrigger,
+  type OmnigentEventTriggerConfig,
+} from "@/lib/omnigentEventTriggers";
 import {
   acceptsApprovalSkippingModes,
   useScheduledHarnessSettings,
@@ -129,11 +143,7 @@ import {
 import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
 import { AgentHarnessPicker } from "@/shell/NewChatDialog";
 import { ProjectPicker, ProjectRowIcon } from "@/shell/ProjectPicker";
-import {
-  useProjects,
-  useResolveOrCreateProjectId,
-  useSetConversationMuted,
-} from "@/hooks/useConversations";
+import { useProjects, useSetConversationMuted } from "@/hooks/useConversations";
 import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useHosts } from "@/hooks/useHosts";
 import { usePolicyRegistry } from "@/hooks/usePolicies";
@@ -151,7 +161,17 @@ import {
 } from "@/hooks/useFactoryWatcher";
 import { useCreateScheduledTask, useUpdateScheduledTask } from "@/hooks/useScheduledTasks";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
-import { nativeAgentHasModelSettings } from "@/lib/nativeCodingAgents";
+import { useWorkspaceTrustPreAnsweredHarnesses } from "@/lib/agentLabels";
+import {
+  nativeAgentHasModelSettings,
+  nativeCodingAgentForAvailableAgent,
+} from "@/lib/nativeCodingAgents";
+import {
+  workspaceTrustDisclosureCopy,
+  workspaceTrustFolderKey,
+  workspaceTrustPreAnswered,
+} from "@/lib/workspaceTrustDisclosure";
+import { WorkspaceTrustNotice } from "@/components/composer/WorkspaceTrustNotice";
 import {
   APPROVAL_SKIPPING_PERMISSION_MODES,
   NEW_AUTOMATION_PERMISSION_MODES,
@@ -217,8 +237,19 @@ const AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME = `${AUTOMATION_CONTROL_TRI
 // Offered in this order when the server accepts them.
 const OVERLAP_MODES: readonly ScheduledTaskOverlapMode[] = ["allow", "skip", "queue"];
 
-type AutomationTriggerType = "schedule" | TriggerSource;
-const AUTOMATION_TRIGGER_TYPES: readonly AutomationTriggerType[] = ["schedule", ...TRIGGER_SOURCES];
+// `omnigent_events` runs on events the server sees (trigger_config), not on a schedule.
+type AutomationTriggerType = "schedule" | "omnigent_events" | TriggerSource;
+const AUTOMATION_TRIGGER_TYPES: readonly AutomationTriggerType[] = [
+  "schedule",
+  "omnigent_events",
+  ...TRIGGER_SOURCES,
+];
+const OMNIGENT_EVENTS_NAME = "Omnigent events";
+
+/** Whether the type renders a trigger template's form. */
+function isTemplateTriggerType(type: AutomationTriggerType): type is TriggerSource {
+  return type !== "schedule" && type !== "omnigent_events";
+}
 
 /** A Trigger type option: the integration's brand mark, or a clock for a schedule. */
 function TriggerTypeOption({ type }: { type: AutomationTriggerType }) {
@@ -227,6 +258,14 @@ function TriggerTypeOption({ type }: { type: AutomationTriggerType }) {
       <>
         <ClockIcon className="text-muted-foreground" />
         Schedule
+      </>
+    );
+  }
+  if (type === "omnigent_events") {
+    return (
+      <>
+        <ZapIcon className="text-muted-foreground" />
+        {OMNIGENT_EVENTS_NAME}
       </>
     );
   }
@@ -371,7 +410,7 @@ function ScheduledTaskDialogContent({
     isSuccess: projectsLoaded,
     isError: projectsFailed,
   } = useProjects({ enabled: open && projectsSupported });
-  const resolveProjectId = useResolveOrCreateProjectId();
+  const queryClient = useQueryClient();
   const worktreesSupported = info !== "loading" && info.scheduled_task_worktrees === true;
   const notificationsSupported = info !== "loading" && info.scheduled_task_notifications === true;
   const sessionModesSupported = info !== "loading" && info.scheduled_task_session_modes === true;
@@ -382,6 +421,8 @@ function ScheduledTaskDialogContent({
   );
   const triggersSupported =
     sessionModesSupported && isFeatureEnabled(info, "session_orchestration");
+  // The feature that gates the server's event triggers.
+  const eventTriggersSupported = isFeatureEnabled(info, "session_triggers");
   // Provider-named label for the sandbox host option (e.g. "Modal Sandbox"),
   // falling back to the generic "New Sandbox" — same helper the New Chat picker uses.
   const sandboxLabel = sandboxOptionLabel(info !== "loading" ? info.sandbox_provider : null);
@@ -402,8 +443,10 @@ function ScheduledTaskDialogContent({
   const [sourceSnapshot, setSourceSnapshot] = useState<Session | null>(null);
   // A task saved from a trigger template keeps its one session on edit too; only
   // the reset below stays, for a session that's broken or stale.
+  // An event trigger runs on its events, whatever its prompt reads like.
   const editingTemplateTrigger =
     editingTask !== null &&
+    !editingTask.triggerConfig &&
     editingTask.sessionMode === "continue" &&
     isTriggerPrompt(editingTask.prompt);
   // A trigger with a valid header reopens in its form. One edited outside the form
@@ -657,6 +700,11 @@ function ScheduledTaskDialogContent({
   // switches the trigger to another integration.
   const [trigger, setTrigger] = useState<TriggerSource | null>(null);
   const [triggerType, setTriggerType] = useState<AutomationTriggerType>("schedule");
+  const [eventTrigger, setEventTrigger] =
+    useState<OmnigentEventTriggerConfig>(emptyOmnigentEventTrigger);
+  const savedEventTrigger = editingTask?.triggerConfig ?? null;
+  // Runs on events, so the form has no schedule.
+  const eventsMode = triggerType === "omnigent_events";
   const typeDrafts = useRef<Partial<Record<AutomationTriggerType, AutomationTypeDraft>>>({});
   const [triggerFields, setTriggerFields] = useState<TriggerFields>(() =>
     emptyTriggerFields("jira"),
@@ -721,7 +769,8 @@ function ScheduledTaskDialogContent({
   );
   // A new automation's default schedule runs at a random minute, so the automations that keep
   // it don't all start together. The minute is chosen once per draft, after /v1/info settles,
-  // and replaces only the untouched default.
+  // and replaces only the untouched default. With automation_random_minute off, it stays 9:00.
+  const randomDraftMinute = isFeatureEnabled(info, "automation_random_minute");
   const draftScheduleRef = useRef<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
   const draftMinuteChosenRef = useRef(false);
 
@@ -743,7 +792,14 @@ function ScheduledTaskDialogContent({
       setSwitchedWorkerSettings(null);
       setSwitchedWorkerPlacement(null);
       setNewTriggerWorkerSettings(null);
-      setTriggerType(sourceSession ? "schedule" : (initialTrigger ?? "schedule"));
+      setTriggerType(
+        editingTask?.triggerConfig
+          ? "omnigent_events"
+          : sourceSession
+            ? "schedule"
+            : (initialTrigger ?? "schedule"),
+      );
+      setEventTrigger(editingTask?.triggerConfig ?? emptyOmnigentEventTrigger());
       resetMenus();
       // A source switch keeps the saved trigger's task-session choice.
       setTriggerTaskSessionMode(
@@ -889,10 +945,11 @@ function ScheduledTaskDialogContent({
   useEffect(() => {
     if (!open || isEdit || curationPending || draftMinuteChosenRef.current) return;
     draftMinuteChosenRef.current = true;
+    if (!randomDraftMinute) return;
     const randomized = randomMinuteScheduleModel();
     draftScheduleRef.current = randomized;
     setSchedule((current) => (current === DEFAULT_SCHEDULE_MODEL ? randomized : current));
-  }, [open, isEdit, curationPending]);
+  }, [open, isEdit, curationPending, randomDraftMinute]);
 
   // A new task starts on a server sandbox when one is offered, so it doesn't
   // depend on the creator's machine being online at fire time; otherwise it pins
@@ -1054,6 +1111,21 @@ function ScheduledTaskDialogContent({
     open,
   );
   const supportsModel = harnessSettings.supportsModel;
+  // Only harnesses whose workspace trust Omnigent answers at launch show the notice.
+  const workspaceTrustPreAnsweredHarnesses = useWorkspaceTrustPreAnsweredHarnesses(open);
+  const workspaceTrustAgentName =
+    harnessSettings.harness &&
+    workspaceTrustPreAnswered(harnessSettings.harness, workspaceTrustPreAnsweredHarnesses)
+      ? (nativeCodingAgentForAvailableAgent(selectedAgent)?.displayName ?? harnessSettings.harness)
+      : null;
+  const workspaceTrustDisclosure = workspaceTrustAgentName
+    ? workspaceTrustDisclosureCopy(workspaceTrustAgentName)
+    : null;
+  // Same folder identity the new-session form keys its dismissal by. A new
+  // unpinned automation's folder is not known yet, so it offers no dismissal.
+  const workspaceTrustFolder = sandboxMode
+    ? workspaceTrustFolderKey({ repoUrls: [splitSandboxWorkspace(sandboxWorkspace).url] })
+    : workspaceTrustFolderKey({ hostId, folderPath: workspace });
   const supportsPermission = harnessSettings.permissions.length > 0;
   const approvalSkippingAccepted = acceptsApprovalSkippingModes(info);
   // A saved mode the server would refuse edits as the harness default, so saving sends null.
@@ -1457,7 +1529,9 @@ function ScheduledTaskDialogContent({
     trigger !== null ||
     (sessionMode === "continue" && (editingTemplateTrigger || isTriggerPrompt(effectivePrompt)));
   const usesTriggerSchedule =
-    triggerMode || triggerType !== "schedule" || editedTriggerSource !== null;
+    triggerMode || isTemplateTriggerType(triggerType) || editedTriggerSource !== null;
+  // A trigger's schedule is set for it, and an event trigger has none.
+  const scheduleHidden = usesTriggerSchedule || eventsMode;
   // A trigger polls again within minutes, which a retry would rarely beat.
   const retriesShown = retriesSupported && !usesTriggerSchedule;
   // A trigger has its own check for a busy polling session.
@@ -1493,6 +1567,11 @@ function ScheduledTaskDialogContent({
     (!anchoredScheduling && schedule.end?.type === "count");
   useEffect(() => {
     if (!open) return;
+    if (eventsMode) {
+      setScheduleMenuOpen(false);
+      setEndingMenuOpen(false);
+      return;
+    }
     if (usesTriggerSchedule) {
       setScheduleMenuOpen(false);
       if (!curationPending && scheduleInvalid && !hiddenTriggerScheduleNeedsReplacement) {
@@ -1510,6 +1589,7 @@ function ScheduledTaskDialogContent({
     }
   }, [
     open,
+    eventsMode,
     usesTriggerSchedule,
     curationPending,
     scheduleInvalid,
@@ -1749,8 +1829,18 @@ function ScheduledTaskDialogContent({
     (effectivePrompt.trim() === "" || (trigger === null && withWorkflow(prompt).trim() === ""));
   // The schedule's control sits in the top row, under Advanced, or (for a trigger) is
   // hidden behind a replace note below the instructions.
-  const scheduleInTopRow = !usesTriggerSchedule && !isEdit && fromSession === null;
-  const scheduleInAdvanced = !usesTriggerSchedule && (isEdit || fromSession !== null);
+  const scheduleInTopRow = !scheduleHidden && !isEdit && fromSession === null;
+  const scheduleInAdvanced = !scheduleHidden && (isEdit || fromSession !== null);
+  // With event triggers off, a saved trigger shows and keeps its saved events, and an edit made
+  // before the feature turned off isn't sent, so other changes still save.
+  const eventTriggerFrozen = !curationPending && !eventTriggersSupported;
+  const shownEventTrigger =
+    eventTriggerFrozen && savedEventTrigger !== null ? savedEventTrigger : eventTrigger;
+  const eventTriggerToSave = normalizeOmnigentEventTrigger(shownEventTrigger);
+  const eventTriggerChanged =
+    !eventTriggerFrozen &&
+    (savedEventTrigger === null ||
+      !sameOmnigentEventTrigger(eventTriggerToSave, savedEventTrigger));
   const scheduleReason = hiddenTriggerScheduleNeedsReplacement
     ? "Use a supported schedule."
     : scheduleError;
@@ -1759,6 +1849,17 @@ function ScheduledTaskDialogContent({
     curationPending && "Loading…",
     name.trim() === "" && "Enter a name in the field at the top.",
     scheduleInTopRow && scheduleReason,
+    eventsMode &&
+      !isEdit &&
+      eventTriggerFrozen &&
+      "Event triggers are off on this server. Choose another trigger type.",
+    eventsMode && eventTriggerToSave.events.length === 0 && "Pick at least one event.",
+    eventsMode &&
+      sandboxMode &&
+      sessionMode === "new" &&
+      (workflowNeedsNewSessions
+        ? "On a sandbox, an event trigger continues one session, and a workflow runs in a new one. Remove the workflow or run on a host."
+        : "On a sandbox, an event trigger continues one session. Set Session continuity under Advanced settings."),
     missingInstructions &&
       (trigger === null
         ? "Add instructions."
@@ -1790,7 +1891,7 @@ function ScheduledTaskDialogContent({
   // Problems that disable Save but whose explanation or fix lives under Advanced settings.
   const advancedBlocksSubmit =
     !curationPending &&
-    ((!usesTriggerSchedule &&
+    ((!scheduleHidden &&
       (endingInvalid ||
         ((isEdit || fromSession !== null) &&
           (!recurrenceValid || scheduleUnsupported || unsupportedByScheduler)))) ||
@@ -1805,7 +1906,14 @@ function ScheduledTaskDialogContent({
   }, [open, advancedBlocksSubmit]);
 
   function handleTriggerTypeChange(next: AutomationTriggerType) {
-    if (isEdit || next === triggerType || (next !== "schedule" && !triggersSupported)) return;
+    if (isEdit || next === triggerType) return;
+    if (
+      next === "omnigent_events"
+        ? !eventTriggersSupported
+        : next !== "schedule" && !triggersSupported
+    ) {
+      return;
+    }
     typeDrafts.current[triggerType] = {
       name,
       prompt,
@@ -1817,7 +1925,7 @@ function ScheduledTaskDialogContent({
       sessionMode: pickedSessionMode,
     };
     const defaultName = (source: AutomationTriggerType) =>
-      source === "schedule"
+      !isTemplateTriggerType(source)
         ? (initialName ?? "")
         : factoryIntakePreset && initialProject
           ? factoryIntakeName(source, initialProject.name)
@@ -1831,8 +1939,8 @@ function ScheduledTaskDialogContent({
     setName(draft?.name ?? (customName ? name : nextDefaultName));
     setPrompt(draft?.prompt ?? nextPrompt);
     setSystemPrompt(draft?.systemPrompt ?? null);
-    setTrigger(draft ? draft.trigger : next === "schedule" ? null : next);
-    const defaults = emptyTriggerFields(next === "schedule" ? "jira" : next);
+    setTrigger(draft ? draft.trigger : isTemplateTriggerType(next) ? next : null);
+    const defaults = emptyTriggerFields(isTemplateTriggerType(next) ? next : "jira");
     const nextFields = {
       ...(draft?.triggerFields ?? { ...defaults, instructions: nextPrompt }),
     };
@@ -1843,9 +1951,11 @@ function ScheduledTaskDialogContent({
     }
     setTriggerFields(nextFields);
     setSchedule(
-      draft?.schedule ?? (next === "schedule" ? draftScheduleRef.current : defaultTriggerSchedule),
+      draft?.schedule ??
+        (isTemplateTriggerType(next) ? defaultTriggerSchedule : draftScheduleRef.current),
     );
     setTimezone(draft?.timezone ?? timezone);
+    // Events continue one session, which takes the events that arrive while it's busy together.
     setSessionMode(draft?.sessionMode ?? (next === "schedule" ? "new" : "continue"));
     setScheduleUnsupported(false);
     setError(null);
@@ -1974,7 +2084,13 @@ function ScheduledTaskDialogContent({
         name: name.trim(),
         prompt: systemPrompt === null ? effectivePrompt.trim() : effectivePrompt,
         // An untouched schedule keeps its stored spelling, so the pending run isn't rescheduled.
-        rrule: editingTask?.rrule && scheduleUnchanged ? editingTask.rrule : buildRRule(schedule),
+        // An event trigger has none: the server keeps its own rule.
+        rrule: eventsMode
+          ? undefined
+          : editingTask?.rrule && scheduleUnchanged
+            ? editingTask.rrule
+            : buildRRule(schedule),
+        ...(eventsMode && eventTriggerChanged ? { triggerConfig: eventTriggerToSave } : {}),
         timezone,
         ...(maxCostUsd !== (editingTask?.maxCostUsd ?? null) ? { maxCostUsd } : {}),
         ...(sendsRetries ? { maxRetries: retriesShown ? maxRetries : 0 } : {}),
@@ -2000,7 +2116,18 @@ function ScheduledTaskDialogContent({
         effectiveProjectChoice ?? (savedProjectDeleted ? "" : null),
         pickedProjectId,
         savedProjectId,
-        resolveProjectId,
+        async (requestedName) => {
+          const existing =
+            projects.find((project) => project.name === requestedName) ??
+            (await apiListProjects()).find((project) => project.name === requestedName);
+          if (existing) return existing.id;
+          const created = await apiCreateProject(requestedName).catch((creationError: unknown) =>
+            projectAfterCreateConflict(requestedName, creationError),
+          );
+          setPickedProjectId(created.id);
+          void queryClient.invalidateQueries({ queryKey: ["projects"] });
+          return created.id;
+        },
       );
       if (editingTask) {
         // Continued-session edits omit launch settings, except to clear a stored mode
@@ -2058,7 +2185,9 @@ function ScheduledTaskDialogContent({
       } else {
         if (effectiveAgentId === null) return;
         const scheduleTemplateId = initialTrigger ? undefined : initialTemplateId;
-        const templateId = triggerType === "schedule" ? scheduleTemplateId : triggerType;
+        let templateId: AutomationTemplateId | undefined;
+        if (isTemplateTriggerType(triggerType)) templateId = triggerType;
+        else if (triggerType === "schedule") templateId = scheduleTemplateId;
         const created = await createMutation.mutateAsync({
           ...(templateId ? { templateId } : {}),
           ...input,
@@ -2255,7 +2384,7 @@ function ScheduledTaskDialogContent({
                             <TooltipTrigger asChild>
                               <span
                                 className={`inline-flex w-full ${
-                                  usesTriggerSchedule ? "sm:col-span-6" : "sm:col-span-3"
+                                  scheduleHidden ? "sm:col-span-6" : "sm:col-span-3"
                                 }`}
                               >
                                 <SelectTrigger
@@ -2274,14 +2403,16 @@ function ScheduledTaskDialogContent({
                             <PickerSectionHeader>Trigger type</PickerSectionHeader>
                             {(editedTriggerSource !== null
                               ? TRIGGER_SOURCES
-                              : AUTOMATION_TRIGGER_TYPES
+                              : AUTOMATION_TRIGGER_TYPES.filter(
+                                  (type) => type !== "omnigent_events" || eventTriggersSupported,
+                                )
                             ).map((type) => (
                               <SelectItem
                                 key={type}
                                 value={type}
                                 disabled={
                                   editedTriggerSource === null &&
-                                  type !== "schedule" &&
+                                  isTemplateTriggerType(type) &&
                                   !triggersSupported
                                 }
                                 data-testid={`task-trigger-type-${type}`}
@@ -2291,7 +2422,7 @@ function ScheduledTaskDialogContent({
                             ))}
                           </SelectContent>
                         </Select>
-                        {!usesTriggerSchedule && (
+                        {!scheduleHidden && (
                           <Popover open={scheduleMenuOpen} onOpenChange={changeScheduleMenuOpen}>
                             <Tooltip>
                               <TooltipTrigger asChild>
@@ -2353,6 +2484,17 @@ function ScheduledTaskDialogContent({
                         )}
                     </div>
                   )}
+                  {eventsMode && (
+                    <div className="sm:col-span-6">
+                      <OmnigentEventTriggerFields
+                        config={shownEventTrigger}
+                        continuesSession={sessionMode === "continue"}
+                        disabled={curationPending || mutationPending}
+                        unavailable={eventTriggerFrozen}
+                        onChange={setEventTrigger}
+                      />
+                    </div>
+                  )}
                   <div className="sm:col-span-6">
                     {trigger !== null ? (
                       <TriggerTemplateFields
@@ -2373,6 +2515,11 @@ function ScheduledTaskDialogContent({
                         workflowField={workflowField}
                         instructionsAreDetails={workflowChoice !== null}
                         hideInstructions={!showsInstructions}
+                        defaultInstructions={
+                          !isEdit && factoryIntakePreset && !sourceSession && !workflowChoice
+                            ? initialPrompt
+                            : undefined
+                        }
                         mcpService={triggerMcpNote}
                         instructionsMaxChars={messageBudget.instructionsMaxChars}
                         instructionsUpgradeHint={messageBudget.upgradeHint}
@@ -2405,7 +2552,9 @@ function ScheduledTaskDialogContent({
                                   ? WORKFLOW_DETAILS_PLACEHOLDER
                                   : startsFromSession
                                     ? "Optional. For example: Use this week's data."
-                                    : "What should the agent do each run?"
+                                    : eventsMode
+                                      ? "What should the agent do with the events?"
+                                      : "What should the agent do each run?"
                               }
                               data-testid="task-prompt-input"
                               componentId="tasks.scheduled.prompt"
@@ -2624,6 +2773,18 @@ function ScheduledTaskDialogContent({
                       </div>
                     )}
 
+                    {workspaceTrustDisclosure && workspaceTrustAgentName && (
+                      <div className="min-w-0 sm:col-span-6">
+                        <WorkspaceTrustNotice
+                          layout="line"
+                          disclosure={workspaceTrustDisclosure}
+                          displayName={workspaceTrustAgentName}
+                          testId="task-workspace-trust"
+                          folderKey={workspaceTrustFolder}
+                        />
+                      </div>
+                    )}
+
                     <Collapsible
                       open={advancedOpen}
                       onOpenChange={setAdvancedOpen}
@@ -2827,7 +2988,7 @@ function ScheduledTaskDialogContent({
                             </div>
                           )}
 
-                          {!usesTriggerSchedule && (isEdit || fromSession !== null) && (
+                          {!scheduleHidden && (isEdit || fromSession !== null) && (
                             <div className="flex min-h-9 items-center justify-between gap-4 py-px">
                               <span className="text-ui text-muted-foreground">Schedule</span>
                               <Popover
@@ -2868,7 +3029,7 @@ function ScheduledTaskDialogContent({
                             </div>
                           )}
 
-                          {!usesTriggerSchedule && (
+                          {!scheduleHidden && (
                             <div className="flex min-h-9 items-center justify-between gap-4 py-px">
                               <span className="text-ui text-muted-foreground">Ends</span>
                               <DropdownMenu
@@ -2920,54 +3081,64 @@ function ScheduledTaskDialogContent({
                               <span className="text-ui text-muted-foreground">
                                 {sandboxMode ? "Repository" : "Workspace"}
                               </span>
-                              {sandboxMode ? (
-                                <Select
-                                  value={sandboxWorkspace || PROVIDER_DEFAULT}
-                                  onValueChange={(value) =>
-                                    setWorkspace(value === PROVIDER_DEFAULT ? "" : value)
-                                  }
-                                  onOpenChange={handleSelectOpenChange}
-                                  componentId="tasks.scheduled.sandbox_repository"
-                                >
-                                  <SelectTrigger asChild hideIcon>
-                                    <ComposerHarnessTrigger
-                                      label="Repository"
-                                      model={workspaceSummary}
-                                      icon={<FolderOpenIcon className="size-4 shrink-0" />}
-                                      className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
-                                      data-testid="task-sandbox-repository"
-                                    />
-                                  </SelectTrigger>
-                                  <SelectContent position="popper" align="end">
-                                    <SelectItem value={PROVIDER_DEFAULT}>
-                                      Provider default
-                                    </SelectItem>
-                                    {savedSandboxWorkspace &&
-                                      !sandboxRepoCatalog.some(
-                                        (repo) => repo.url === savedSandboxWorkspace,
-                                      ) && (
-                                        <SelectItem value={savedSandboxWorkspace}>
-                                          {savedSandboxWorkspace}
-                                        </SelectItem>
-                                      )}
-                                    {sandboxRepoCatalog.map((repo) => (
-                                      <SelectItem key={repo.url} value={repo.url}>
-                                        {repo.name}
+                              <span className="flex min-w-0 items-center gap-1">
+                                {sandboxMode ? (
+                                  <Select
+                                    value={sandboxWorkspace || PROVIDER_DEFAULT}
+                                    onValueChange={(value) =>
+                                      setWorkspace(value === PROVIDER_DEFAULT ? "" : value)
+                                    }
+                                    onOpenChange={handleSelectOpenChange}
+                                    componentId="tasks.scheduled.sandbox_repository"
+                                  >
+                                    <SelectTrigger asChild hideIcon>
+                                      <ComposerHarnessTrigger
+                                        label="Repository"
+                                        model={workspaceSummary}
+                                        icon={<FolderOpenIcon className="size-4 shrink-0" />}
+                                        className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                                        data-testid="task-sandbox-repository"
+                                      />
+                                    </SelectTrigger>
+                                    <SelectContent position="popper" align="end">
+                                      <SelectItem value={PROVIDER_DEFAULT}>
+                                        Provider default
                                       </SelectItem>
-                                    ))}
-                                  </SelectContent>
-                                </Select>
-                              ) : (
-                                <ComposerHarnessTrigger
-                                  label="Workspace"
-                                  model={workspaceSummary}
-                                  icon={<FolderOpenIcon className="size-4 shrink-0" />}
-                                  disabled={hostId === "" || workspaceHostOffline}
-                                  className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
-                                  data-testid="task-workspace-trigger"
-                                  onClick={() => setWorkspaceBrowserOpen(true)}
-                                />
-                              )}
+                                      {savedSandboxWorkspace &&
+                                        !sandboxRepoCatalog.some(
+                                          (repo) => repo.url === savedSandboxWorkspace,
+                                        ) && (
+                                          <SelectItem value={savedSandboxWorkspace}>
+                                            {savedSandboxWorkspace}
+                                          </SelectItem>
+                                        )}
+                                      {sandboxRepoCatalog.map((repo) => (
+                                        <SelectItem key={repo.url} value={repo.url}>
+                                          {repo.name}
+                                        </SelectItem>
+                                      ))}
+                                    </SelectContent>
+                                  </Select>
+                                ) : (
+                                  <ComposerHarnessTrigger
+                                    label="Workspace"
+                                    model={workspaceSummary}
+                                    icon={<FolderOpenIcon className="size-4 shrink-0" />}
+                                    disabled={hostId === "" || workspaceHostOffline}
+                                    className={AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME}
+                                    data-testid="task-workspace-trigger"
+                                    onClick={() => setWorkspaceBrowserOpen(true)}
+                                  />
+                                )}
+                                {workspaceTrustDisclosure && workspaceTrustAgentName && (
+                                  <WorkspaceTrustNotice
+                                    disclosure={workspaceTrustDisclosure}
+                                    displayName={workspaceTrustAgentName}
+                                    testId="task-workspace-trust-field"
+                                    folderKey={workspaceTrustFolder}
+                                  />
+                                )}
+                              </span>
                             </div>
                           )}
 
@@ -3054,6 +3225,10 @@ function ScheduledTaskDialogContent({
                                   )}
                                   <ProjectPicker
                                     currentProject={projectName || null}
+                                    onCreate={(next) => {
+                                      setProjectChoice(next);
+                                      setPickedProjectId(null);
+                                    }}
                                     onSelect={(next) => {
                                       setProjectChoice(next);
                                       setPickedProjectId(
@@ -3385,18 +3560,18 @@ function unresolvedProjectText(
 /**
  * The project field to send for a pick, and nothing when it is unchanged. An
  * existing project is sent by the id captured when it was picked; a typed name
- * is created (or found) first, as moving a session does.
+ * creates a first-class project before the task is saved.
  */
 async function projectChangeInput(
   choice: string | null,
   pickedId: string | null,
   savedProjectId: string | null,
-  resolveProjectId: (name: string) => Promise<string>,
+  projectIdForName: (name: string) => Promise<string>,
 ): Promise<{ projectId?: string | null }> {
   if (choice === null) return {};
   if (choice === "") return savedProjectId !== null ? { projectId: null } : {};
   if (pickedId !== null) return pickedId === savedProjectId ? {} : { projectId: pickedId };
-  return { projectId: await resolveProjectId(choice) };
+  return { projectId: await projectIdForName(choice) };
 }
 
 const TRIGGER_SCHEDULE_MODEL: ScheduleModel = {

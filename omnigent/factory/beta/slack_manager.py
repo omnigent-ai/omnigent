@@ -6,7 +6,7 @@ import json
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -36,8 +36,13 @@ from omnigent.factory.beta.slack_recovery import (
     validated_checkpoint,
 )
 from omnigent.factory.beta.store import BetaStoreError
+from omnigent.factory.managed_tasks import (
+    managed_run_problem,
+    managed_task_message,
+    management_documents,
+    watcher_target,
+)
 from omnigent.factory.project_settings import factory_enabled
-from omnigent.factory.slack_manager_edits import WATCHER_SETTINGS_MESSAGE
 from omnigent.factory.slack_trigger import (
     ManagerPlacement,
     PreparedManagerSession,
@@ -48,9 +53,13 @@ from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
 )
+from omnigent.stores.conversation_store import (
+    failed_managed_launch_reason,
+    failed_unbound_startup,
+)
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project, ScheduledTask
+    from omnigent.entities import Conversation, Project, ScheduledTask, SessionPermission
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.permission_store import PermissionStore
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -76,30 +85,30 @@ def manager_mutation_problem(
         return None
     try:
         if not factory.beta_ready():
-            return WATCHER_SETTINGS_MESSAGE
-        binding = factory.beta.get_doc_after_gate(
-            target[0], BINDING_KIND, target[1], require_readable=True
-        )
+            return managed_task_message("slack")
+        with factory.beta._session("resolve_managed_automation") as session:
+            documents = management_documents(session, [(task.id, task.prompt)])
+        marker = watcher_target(task.prompt)
+        if marker is None:
+            return None
+        if marker in documents and documents[marker] is None:
+            return managed_task_message("slack")
+        payload = documents.get(marker)
     except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError):
-        return WATCHER_SETTINGS_MESSAGE
-    if binding is None:
-        return WATCHER_SETTINGS_MESSAGE if action == "run" else None
-    if binding.payload.get("v") != 1:
-        return WATCHER_SETTINGS_MESSAGE
-    payload = binding.payload
+        return managed_task_message("slack")
+    if payload is None:
+        return managed_task_message("slack") if action == "run" else None
+    if payload.get("v") != 1:
+        return managed_task_message("slack")
     current = payload.get("manager_task_id") == task.id
     if action == "run":
-        return (
-            None
-            if current
-            and payload.get("desired_state", "active") == "active"
-            and payload.get("manager_operation") is None
-            else WATCHER_SETTINGS_MESSAGE
+        return managed_run_problem(
+            {"kind": "slack_binding", "provider": "slack"}, payload, task.id, True
         )
     # A displaced watcher stays managed until Repair or Unlink retires it.
     pending = payload.get(PENDING_MANAGER_RETIREMENT)
     retiring = isinstance(pending, dict) and pending.get("task_id") == task.id
-    return WATCHER_SETTINGS_MESSAGE if current or retiring else None
+    return managed_task_message("slack") if current or retiring else None
 
 
 def _trigger_fingerprint(config: dict[str, Any], body: str) -> str:
@@ -239,9 +248,28 @@ def manager_state(
         factory.slack_manager_permissions, task.id
     ):
         return "needs_repair"
-    if task.session_id is None or _unbound_first_start(factory, task, saved.payload):
+    conversations = factory.conversation_store
+    source = (
+        conversations.get_conversation(task.session_id)
+        if conversations and task.session_id
+        else None
+    )
+    if (
+        task.execution_target == "managed_sandbox"
+        and source is not None
+        and failed_unbound_startup(source)
+    ):
+        binding["manager_reason"] = start_failed_reason(
+            failed_managed_launch_reason(source) or "the sandbox did not start"
+        )
+        return "needs_repair"
+    if task.session_id is None or (
+        saved.payload.get(INITIALIZING_FIELD) == task.id
+        and source is not None
+        and source.host_id is None
+    ):
         return _sessionless_state(task, saved.payload, binding)
-    if _usable_manager_session(factory, task) is None:
+    if source is None or _usable_manager_session(factory, task, source=source) is None:
         return "needs_repair"
     if task.state != binding.get("desired_state", task.state):
         return "needs_repair"
@@ -275,15 +303,6 @@ def _start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
     return None
 
 
-def _unbound_first_start(factory: FactoryRuntime, task: ScheduledTask, payload: Any) -> bool:
-    """A marked first start whose saved session has no host yet is still starting."""
-    conversations = factory.conversation_store
-    if payload.get(INITIALIZING_FIELD) != task.id or conversations is None or not task.session_id:
-        return False
-    session = conversations.get_conversation(task.session_id)
-    return session is not None and session.host_id is None
-
-
 def _sessionless_state(
     task: ScheduledTask, payload: dict[str, Any], binding: dict[str, Any]
 ) -> str:
@@ -297,6 +316,9 @@ def _sessionless_state(
     if task.state == "paused" and binding.get("desired_state") == "paused":
         return "paused"
     if task.state == "active":
+        if time.time() - task.created_at >= STARTING_TIMEOUT_SECONDS:
+            binding["manager_reason"] = "The watcher didn't finish starting."
+            return "needs_repair"
         binding["manager_reason"] = STARTING_REASON
         return "starting"
     return "needs_repair"
@@ -469,19 +491,14 @@ def _pause_unbound_task(
     tasks.update(task.id, state="paused", guard=unchanged)
 
 
-def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
-    """Keep a private continuation with the expected agent, origin and target label."""
+def manager_session_matches(
+    task: ScheduledTask, source: Conversation | None, *, target: str
+) -> bool:
+    """Whether *source* is *task*'s own top-level continuation for the watcher *target*."""
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
-    from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
     from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
-    conversations = factory.conversation_store
-    source = (
-        conversations.get_conversation(task.session_id)
-        if conversations and task.session_id
-        else None
-    )
-    if (
+    return not (
         source is None
         or source.archived
         or source.project_id is not None
@@ -490,9 +507,38 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
         or source.agent_id != task.agent_id
         or (
             source.labels.get(MANAGER_TARGET_LABEL) is not None
-            and source.labels[MANAGER_TARGET_LABEL] != ":".join(factory_target(task.prompt) or ())
+            and source.labels[MANAGER_TARGET_LABEL] != target
         )
-    ):
+    )
+
+
+def sole_owner_grant(
+    task: ScheduledTask, grants: Sequence[SessionPermission], after: str | None
+) -> bool:
+    """Whether a session's direct grants are exactly the task owner's owner grant."""
+    from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+
+    return (
+        after is None
+        and len(grants) == 1
+        and grants[0].user_id == (task.user_id or RESERVED_USER_LOCAL)
+        and grants[0].level == LEVEL_OWNER
+    )
+
+
+def _usable_manager_session(
+    factory: FactoryRuntime, task: ScheduledTask, *, source: Conversation | None = None
+) -> str | None:
+    """Keep a private continuation with the expected agent, origin and target label."""
+    if source is None:
+        conversations = factory.conversation_store
+        source = (
+            conversations.get_conversation(task.session_id)
+            if conversations and task.session_id
+            else None
+        )
+    target = ":".join(factory_target(task.prompt) or ())
+    if source is None or not manager_session_matches(task, source, target=target):
         return None
     problem = factory.slack_manager_session_problem
     if problem is not None and problem(task, source) is not None:
@@ -500,16 +546,8 @@ def _usable_manager_session(factory: FactoryRuntime, task: ScheduledTask) -> str
     permissions = factory.slack_manager_permissions
     if permissions is None:
         return source.id if task.user_id is None else None
-    owner = task.user_id or RESERVED_USER_LOCAL
     grants, after = permissions.list_direct_for_session(source.id, limit=2)
-    if (
-        after is not None
-        or len(grants) != 1
-        or grants[0].user_id != owner
-        or grants[0].level != LEVEL_OWNER
-    ):
-        return None
-    return source.id
+    return source.id if sole_owner_grant(task, grants, after) else None
 
 
 def _prepare_manager_session(
@@ -1200,6 +1238,8 @@ def clear_manager_checkpoint(
 
 # A check in flight for less than this is waited out; an older one is stopped once.
 SETTLE_SECONDS = 15 * 60
+# Bound the marked watcher's first start; Repair creates a watcher with a fresh clock.
+STARTING_TIMEOUT_SECONDS = 20 * 60
 ALREADY_STARTING = "The Slack manager is already starting; check again in a few minutes"
 
 

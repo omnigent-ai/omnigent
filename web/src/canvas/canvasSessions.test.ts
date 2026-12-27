@@ -26,7 +26,8 @@ vi.mock("@/lib/identity", () => ({
   resolveIdentity: vi.fn(async () => null),
 }));
 
-vi.mock("@/lib/host", () => ({
+vi.mock("@/lib/host", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   getOmnigentPollIntervals: vi.fn(() => undefined),
   getOmnigentServerIdentity: vi.fn(() => "server-a"),
 }));
@@ -664,6 +665,46 @@ describe("useCanvasSessions", () => {
     expect(result.current.sessions.map((row) => row.id)).toEqual(["a"]);
     expect(result.current.loadingMore).toBe(false);
     expect(identity.authenticatedFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("runs the poll tick and focus and visibility refreshes as host background tasks", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const kinds: string[] = [];
+    host.setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        kinds.push(kind);
+        task();
+      },
+    });
+    try {
+      vi.mocked(identity.authenticatedFetch).mockImplementation(async () =>
+        jsonResponse(page([session("a", 1)], null, false)),
+      );
+      const { result } = renderHook(() => useCanvasSessions(), {
+        wrapper: wrapper(new QueryClient()),
+      });
+      await waitFor(() => expect(result.current.complete).toBe(true));
+      expect(kinds).toEqual([]);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SESSION_POLL_INTERVAL_MS + 50);
+      });
+      expect(kinds).toEqual(["poll"]);
+
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + SESSION_POLL_INTERVAL_MS);
+      try {
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+          document.dispatchEvent(new Event("visibilitychange"));
+          await Promise.resolve();
+        });
+      } finally {
+        now.mockRestore();
+      }
+      expect(kinds).toEqual(["poll", "focus_refresh", "focus_refresh"]);
+    } finally {
+      host.setOmnigentHostConfig({});
+    }
   });
 
   it("skips focus and visibility refreshes within a poll interval of the last one", async () => {

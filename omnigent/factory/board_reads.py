@@ -68,7 +68,7 @@ def require_open(factory: FactoryRuntime) -> None:
 #: A filing refusal the caller can act on, given once its user already has access to both projects.
 NOT_A_BOARD_READER = (
     "The target project doesn't list this project in its board readers, so this project "
-    "can't file there. The target project's owner can add it under Rules, Board readers."
+    "can't file there. The target project's owner can add it in Config, under Ownership & access."
 )
 
 
@@ -99,11 +99,20 @@ def core_project(factory: FactoryRuntime, project_id: str | None) -> Project:
 
 
 def preflight(
-    factory: FactoryRuntime, source: Conversation, target_id: str
+    factory: FactoryRuntime,
+    source: Conversation,
+    target_id: str,
+    *,
+    projects: tuple[Project, Project] | None = None,
 ) -> tuple[Project, Project]:
     """Resolve both core gates before checking either project's active witness."""
-    own = core_project(factory, source.project_id)
-    target = core_project(factory, target_id)
+    if projects is None:
+        own = core_project(factory, source.project_id)
+        target = core_project(factory, target_id)
+    else:
+        own, target = projects
+        if own.id != parse_id(source.project_id) or target.id != parse_id(target_id):
+            raise not_found()
     if target.id == own.id:
         raise not_found()
     return own, target
@@ -127,12 +136,13 @@ def authorize_lead(
     target_id: str,
     *,
     reading: bool = True,
+    projects: tuple[Project, Project] | None = None,
 ) -> tuple[Project, Project, str | None]:
     """Check the live router for reads or the live Lead for filing, with current grants."""
-    own, target = preflight(factory, source, target_id)
+    own, target = preflight(factory, source, target_id, projects=projects)
     # Re-read the session: a cached tool conversation may predate a role rollover.
     store = factory.conversation_store
-    current = store.get_conversation(source.id) if store is not None else None
+    current = factory.session_conversation(source.id) if store is not None else None
     if current is None or current.project_id != own.id or current.archived:
         raise _refused()
     user_id = (actor or {}).get("run_as") or None

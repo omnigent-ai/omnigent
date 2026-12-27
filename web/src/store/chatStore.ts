@@ -57,6 +57,7 @@ import type {
   ToolGroup,
   UserMessageBlock,
 } from "@/lib/blocks";
+import { refreshAnsweredSessions } from "@/lib/answeredSessionRefresh";
 import { userInputElicitationKey } from "@/lib/askUserQuestion";
 import { type ApprovalSendFailure, approvalSendFailureReason } from "@/lib/approvalSendFailure";
 import { clearAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
@@ -163,7 +164,6 @@ import {
   insertNewRowsIntoPages,
   markRecentlyCreated,
   overlayTitleIntoCaches,
-  PROJECT_LABEL_KEY,
   removeIdsFromPages,
   type ConversationsInfiniteData,
 } from "@/lib/sessionListCache";
@@ -232,7 +232,7 @@ import {
   resolveSessionHost,
   subscribeIdentity,
 } from "@/lib/identity";
-import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
+import { isDatabricksWorkspace, isHostRoutingEnabled, withHostBackgroundTask } from "@/lib/host";
 // Routing-free emit primitive (not "@/lib/analytics", which pulls in useLocation
 // and would form a routing↔store import cycle).
 import { emitInteractionPhase, startTimedInteraction } from "@/lib/analyticsEmit";
@@ -374,7 +374,7 @@ function unlessAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Pr
  * disables per-row mutations until it's rekeyed to the real id.
  */
 export interface LocalConversationProject {
-  id: string | null;
+  id: string;
   name: string;
 }
 
@@ -390,7 +390,7 @@ function makeConvRow(
     title: null,
     created_at: now,
     updated_at: now,
-    labels: project?.id === null ? { [PROJECT_LABEL_KEY]: project.name } : {},
+    labels: {},
     permission_level: null,
     ...(project?.id ? { project_id: project.id } : {}),
     ...(provisional ? { provisional: true } : {}),
@@ -1422,6 +1422,14 @@ export interface AppChatState {
    */
   sideChatComposers: Record<string, SideChatComposerDraft>;
   /**
+   * Draft side chat tabs waiting for a natively forked child, oldest first. Codex's
+   * child arrives later as a `session_created` with no id to pair on, so it fills the
+   * oldest draft waiting on that parent. Kept here, not in the rail, so a rail that
+   * remounts while Codex forks still rekeys the draft instead of opening the child as
+   * a second tab and leaving the draft on Working. In-memory only.
+   */
+  awaitingSideChatDrafts: { parentId: string; draftKey: string }[];
+  /**
    * Messages submitted while the agent is busy, held client-side (not yet
    * POSTed) and shown in the composer's queue strip. The head is flushed
    * FIFO — one per turn — when the session goes idle. In-memory only.
@@ -1475,6 +1483,12 @@ export interface ChatActions {
   requestSideChatFocus: (childSessionId: string) => void;
   /** Drop a side chat's unsent composer state (sent, or the tab was closed). */
   clearSideChatComposer: (childSessionId: string) => void;
+  /** Queue a draft side chat tab to take `parentId`'s next natively forked child. */
+  queueAwaitingSideChatDraft: (parentId: string, draftKey: string) => void;
+  /** Remove and return the oldest draft waiting on `parentId`'s native fork. */
+  takeAwaitingSideChatDraft: (parentId: string) => string | undefined;
+  /** Stop a draft waiting for its native fork: its send failed, or its tab closed. */
+  dropAwaitingSideChatDraft: (draftKey: string) => void;
   /**
    * Queue a message client-side instead of POSTing it now, for a send made
    * while the agent is busy. The head is flushed automatically (FIFO, one per
@@ -1947,7 +1961,14 @@ function waitForInitialDispatch(conversationId: string, tempId: string): Promise
           .then(() => {
             check();
             // A launch during the read re-armed the deadlines; the newer one applies.
-            if (armedDeadlines === armed) finish(false, new Error(message));
+            if (settled || armedDeadlines !== armed) return;
+            finish(false, new Error(message));
+            // Stop waiting for a report that never came, as a reload would: the runner
+            // waits for the CLI itself, so a retry posts instead of failing again.
+            const entry = conversationRegistry.peek(conversationId);
+            if (entry !== undefined && !entry.disposed) {
+              entrySetter(entry)({ sessionModelSeeded: false });
+            }
           });
       }, ms);
     };
@@ -2795,6 +2816,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   sideChatSelectionTarget: null,
   sideChatDrafts: {},
   sideChatComposers: {},
+  awaitingSideChatDrafts: [],
   subAgentName: null,
   contextWindow: null,
   tokensUsed: null,
@@ -3328,6 +3350,28 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       return {
         sideChatComposers: Object.fromEntries(
           Object.entries(s.sideChatComposers).filter(([key]) => key !== childSessionId),
+        ),
+      };
+    });
+  },
+  queueAwaitingSideChatDraft: (parentId, draftKey) => {
+    useChatStore.setState((s) => ({
+      awaitingSideChatDrafts: [...s.awaitingSideChatDrafts, { parentId, draftKey }],
+    }));
+  },
+  takeAwaitingSideChatDraft: (parentId) => {
+    const waiting = get().awaitingSideChatDrafts;
+    const index = waiting.findIndex((entry) => entry.parentId === parentId);
+    if (index === -1) return undefined;
+    useChatStore.setState({ awaitingSideChatDrafts: waiting.filter((_, i) => i !== index) });
+    return waiting[index].draftKey;
+  },
+  dropAwaitingSideChatDraft: (draftKey) => {
+    useChatStore.setState((s) => {
+      if (!s.awaitingSideChatDrafts.some((entry) => entry.draftKey === draftKey)) return {};
+      return {
+        awaitingSideChatDrafts: s.awaitingSideChatDrafts.filter(
+          (entry) => entry.draftKey !== draftKey,
         ),
       };
     });
@@ -4332,6 +4376,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // Targets the session the command posted to: a backgrounded
         // conversation must still roll its echo back, and settling the VISIBLE
         // one would clobber an unrelated chat.
+        // A denied skill never ran, so its quoted draft goes back to its own composer.
+        if (opts?.replyDraft) restoreQuotedSkillDraft(sessionId, opts.replyDraft);
         setterFor(sessionId)((s) => {
           const patch: Partial<ChatState> = {
             pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
@@ -4374,6 +4420,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       failSet((s) => ({
         pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
       }));
+      // A quoted draft comes back only when the skill can't have run: it failed before its POST
+      // (binding the session), or the error proves the runner never got it. An unanswered POST,
+      // or a coded 5xx such as `runner_unavailable`, may have run the skill.
+      const neverPosted = postedSessionId === null;
+      if (opts?.replyDraft && (neverPosted || provesNotDelivered(err)) && failTarget !== null) {
+        restoreQuotedSkillDraft(failTarget, opts.replyDraft);
+      }
       if (!alreadyStreaming) {
         finalizeActive(failSet, "failed", message, null);
         failSet({ status: "idle" });
@@ -4677,15 +4730,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       ),
     }));
     // Sidebar counts drop now, before the server confirms the verdict.
-    const holdToken = beginLocalElicitationResolution(
-      elicitationId,
-      affectedSessionIds(
-        [sessionId, targetSessionId],
-        (knownSessionId) =>
-          queryClient?.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
-      ),
-      { nativeDelivery: Boolean(originalBlock?.nativeDelivery) },
+    const answeredIds = affectedSessionIds(
+      [sessionId, targetSessionId],
+      (knownSessionId) =>
+        queryClient?.getQueryData<Session>(["session", knownSessionId])?.parentSessionId,
     );
+    const holdToken = beginLocalElicitationResolution(elicitationId, answeredIds, {
+      nativeDelivery: Boolean(originalBlock?.nativeDelivery),
+    });
     // Human-in-the-loop decision: accept = granted, decline = rejected, cancel =
     // dismissed without deciding. Fires on the user's action (live only).
     emitInteractionPhase({
@@ -4703,6 +4755,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         ...(meta === undefined ? {} : { _meta: meta }),
       });
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
+      if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
       clearAskUserQuestionDraft(elicitationId);
       if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
         void recheckAnsweredElicitation(sessionId, elicitationId);
@@ -6048,6 +6101,12 @@ function setterFor(conversationId: string | null): Setter {
   return entrySetter(entry);
 }
 
+/** Hand a quoted skill that never ran back to the composer of the session it was sent to. */
+function restoreQuotedSkillDraft(conversationId: string, replyDraft: StoredReplyDraft): void {
+  const text = serializeReplyDraft(replyDraft);
+  setterFor(conversationId)({ failedSendDraft: { conversationId, text, files: [], replyDraft } });
+}
+
 /**
  * Move conversation state written before a session existed onto its new entry.
  *
@@ -6981,9 +7040,9 @@ async function bindStream(
   // snapshot so any no-longer-pending card flips to resolved. Removed when
   // the stream unbinds (abort), so it never leaks across conversations.
   if (typeof document !== "undefined") {
-    const onVisible = (): void => {
+    const onVisible = withHostBackgroundTask("focus_refresh", (): void => {
       if (document.visibilityState === "visible") void reconcilePendingElicitations(id);
-    };
+    });
     document.addEventListener("visibilitychange", onVisible);
     controller.signal.addEventListener("abort", () => {
       document.removeEventListener("visibilitychange", onVisible);
@@ -8530,9 +8589,11 @@ export async function startStreamPump(
       statusReconcileInFlight = false;
     });
   };
+  // The catch-up when a paused tab is shown again is a focus refresh, not a tick.
   const stopStatusReconcile = startVisibleInterval(
-    runGuardedStatusReconcile,
+    withHostBackgroundTask("poll", runGuardedStatusReconcile),
     ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
+    withHostBackgroundTask("focus_refresh", runGuardedStatusReconcile),
   );
   // Pending post-reconnect catch-up timers. Tracked so each reconnect cancels
   // the previous burst before scheduling a new one — otherwise recurring
@@ -10995,9 +11056,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       return;
     case "session_permission_mode":
       // Pane-driven (in-TUI shift+tab) or UI-driven; either way the server
-      // has confirmed this is the session's live mode.
+      // has confirmed this is the session's live mode. "unknown" (the
+      // unreadable-footer debounce) maps to the unavailable state a reload shows.
       applyToNamedConversation(event.conversationId, {
-        claudePermissionMode: event.permissionMode,
+        claudePermissionMode: event.permissionMode === "unknown" ? "" : event.permissionMode,
       });
       return;
     case "session_collaboration_mode":
@@ -11697,12 +11759,31 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       applyToConversation((s) => settleShellInputs(s, [event], true));
       return;
     }
-    case "session_interrupted":
+    case "session_interrupted": {
       // Explicit user-cancel signal. Distinguishes "interrupted by
       // user action" from the generic `response.incomplete` that
       // the responses-API path emits. Sets the active response's
       // state to `cancelled`; the response_end branch of the pump
       // becomes a no-op when it sees the existing terminal state.
+      // The session stream is shared by every turn, so a Stop that names
+      // an older turn is a late ack: it marks that turn's bubble and
+      // leaves the active turn (and its saved sends and spinners) alone.
+      const streamState =
+        sourceConversationId === null
+          ? null
+          : (setterForState(sourceConversationId) ??
+            (useChatStore.getState().conversationId === sourceConversationId
+              ? useChatStore.getState()
+              : null));
+      if (isStaleInterrupt(event.responseId, streamState?.activeResponse?.responseId)) {
+        const staleResponseId = event.responseId;
+        applyToConversation((s) => {
+          if (staleResponseId === undefined || s.interruptedResponseIds.includes(staleResponseId))
+            return {};
+          return { interruptedResponseIds: [...s.interruptedResponseIds, staleResponseId] };
+        });
+        return;
+      }
       // Stop deletes the saved sends the agent has not taken, with no
       // receipt, so drop their bubbles here (as the Stop tab does).
       applyToConversation((s) => {
@@ -11731,6 +11812,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         return blocks === null ? {} : { blocks };
       });
       return;
+    }
     case "session_created":
       // A side chat the user asked for (via `/side`, the `+` tray, or the rail's
       // "+"): open it as a soft tab in the main chat's Workspace rail — the user
@@ -12117,6 +12199,26 @@ async function* tapSessionEvents(
     pushSseEvent(conversationId, event);
     yield event;
   }
+}
+
+/**
+ * Whether a `session.interrupted` names a turn other than the active one.
+ *
+ * The server names the turn a Stop targeted, so a late ack for an earlier turn
+ * can arrive after the next turn has started. Only a known, different id is
+ * stale: an event without an id (older servers, id-less turns) or a missing
+ * active id keeps the event's original meaning, including the stuck-UI escape.
+ *
+ * :param eventResponseId: the stopped turn's id, e.g. ``"resp_abc"``, or
+ *     ``undefined`` when the server named no turn.
+ * :param activeResponseId: the conversation's active response id, or
+ *     ``undefined`` when there is none.
+ */
+function isStaleInterrupt(
+  eventResponseId: string | undefined,
+  activeResponseId: string | undefined,
+): boolean {
+  return !!eventResponseId && !!activeResponseId && eventResponseId !== activeResponseId;
 }
 
 /**

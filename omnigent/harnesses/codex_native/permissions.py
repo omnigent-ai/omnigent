@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import re
 import secrets
@@ -12,7 +11,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
-from omnigent.util.http_retry import wait_out_rate_limits
+from omnigent.native.elicitation_reattach import HELD_POLL_READ_TIMEOUT_S
+from omnigent.util.http_retry import retry_wait_seconds, wait_out_rate_limits
 
 if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
@@ -21,8 +21,9 @@ _logger = logging.getLogger(__name__)
 
 _POLL_INTERVAL_S = 0.75
 _STARTUP_OBSERVATION_WINDOW_S = 60.0
-_POST_TIMEOUT_S = 86400.0
-_HOOK_COUNT_RE = re.compile(r"(?im)^\s*(\d+)\s+hooks?\s+are\s+new\s+or\s+changed\.")
+_SELECTION_POLL_S = 0.05
+_SELECTION_POLLS = 10
+_HOOK_COUNT_RE = re.compile(r"(?im)^\s*(\d+)\s+(?:hook is|hooks are)\s+new\s+or\s+changed\.")
 _OPTION_RE = re.compile(r"(?m)^\s*(?:(?:›|>|❯)\s*)?(\d+)\.\s*(.*?)\s*$")
 _SELECTED_OPTION_RE = re.compile(r"(?m)^\s*[›>❯]\s*(\d+)\.")
 
@@ -39,6 +40,15 @@ class CodexHookReviewPrompt:
     selected_option: int | None
     trust_option: int | None
     continue_option: int | None
+
+    def same_review(self, other: CodexHookReviewPrompt | None) -> bool:
+        """Moving the cursor doesn't start a new review."""
+        return (
+            other is not None
+            and self.hook_count == other.hook_count
+            and self.trust_option == other.trust_option
+            and self.continue_option == other.continue_option
+        )
 
     @property
     def message(self) -> str:
@@ -139,21 +149,24 @@ async def _post_external_elicitation_resolved(
         _logger.exception("codex hook-review resolution POST failed")
 
 
-async def _request_hook_review(
+async def _wait_for_hook_review_action(
     client: httpx.AsyncClient,
     *,
     session_id: str,
     terminal: TerminalInstance,
     prompt: CodexHookReviewPrompt,
     elicitation_id: str,
-) -> bool:
-    """Park the prompt in chat and return the selected choice to the TUI."""
+) -> str | None:
+    """Reconnect a severed wait with the same ID so it can collect a verdict made in the gap."""
     attempts = 0
 
     async def send_request() -> httpx.Response:
         nonlocal attempts
-        if attempts and parse_codex_hook_review_prompt(await _read_screen(terminal) or "") is None:
-            raise _HookReviewGone
+        if attempts:
+            while (screen := await _read_screen(terminal)) is None:
+                await asyncio.sleep(_POLL_INTERVAL_S)
+            if not prompt.same_review(parse_codex_hook_review_prompt(screen)):
+                raise _HookReviewGone
         attempts += 1
         return await client.post(
             f"/v1/sessions/{session_id}/hooks/native-permission-request",
@@ -167,37 +180,67 @@ async def _request_hook_review(
                     "Trust all and continue, or continue without trusting the hooks."
                 ),
             },
-            timeout=_POST_TIMEOUT_S,
+            timeout=httpx.Timeout(HELD_POLL_READ_TIMEOUT_S, connect=10.0),
         )
 
-    try:
-        response = await wait_out_rate_limits(send_request)
-    except _HookReviewGone:
-        return False
-    except httpx.HTTPError:
-        _logger.exception("codex hook-review request failed; session=%s", session_id)
-        return False
-    if response.status_code >= 400:
-        _logger.warning(
-            "codex hook-review request rejected: status=%s body=%s",
-            response.status_code,
-            response.text[:512],
-        )
-        return False
-    if not response.content:
-        return False
+    backoff = 1.0
+    while True:
+        try:
+            response = await wait_out_rate_limits(send_request)
+        except _HookReviewGone:
+            return None
+        except httpx.HTTPError:
+            _logger.warning("codex hook-review wait interrupted; session=%s", session_id)
+            response = None
+        if response is not None and response.status_code < 500 and response.status_code != 429:
+            if response.status_code >= 400:
+                _logger.warning(
+                    "codex hook-review request rejected: status=%s", response.status_code
+                )
+                return None
+            if response.content:
+                break
+            screen = await _read_screen(terminal)
+            if screen is not None and not prompt.same_review(
+                parse_codex_hook_review_prompt(screen)
+            ):
+                return None
+        # An empty 200 can also mean the long poll disconnected. Recheck the
+        # terminal before retrying within the server's 30s reconnect grace.
+        await asyncio.sleep(retry_wait_seconds(response, backoff=backoff))
+        backoff = min(backoff * 2, 10.0)
+
     try:
         result = response.json()
     except ValueError:
         _logger.warning("codex hook-review request returned non-JSON")
-        return False
+        return None
 
     action = result.get("action") if isinstance(result, dict) else None
-    if action not in {"accept", "decline", "cancel"}:
+    return action if action in ("accept", "decline", "cancel") else None
+
+
+async def _request_hook_review(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    terminal: TerminalInstance,
+    prompt: CodexHookReviewPrompt,
+    elicitation_id: str,
+) -> bool:
+    """Park the prompt in chat and return the selected choice to the TUI."""
+    action = await _wait_for_hook_review_action(
+        client,
+        session_id=session_id,
+        terminal=terminal,
+        prompt=prompt,
+        elicitation_id=elicitation_id,
+    )
+    if action is None:
         return False
 
     current_prompt = parse_codex_hook_review_prompt(await _read_screen(terminal) or "")
-    if current_prompt is None:
+    if current_prompt is None or not prompt.same_review(current_prompt):
         return False
     keys = _keys_for_action(current_prompt, action)
     if keys is None:
@@ -216,18 +259,26 @@ async def _request_hook_review(
                 session_id,
             )
             return False
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(_SELECTION_POLL_S)
 
     expected_option = (
         current_prompt.trust_option if action == "accept" else current_prompt.continue_option
     )
-    confirmed_prompt = parse_codex_hook_review_prompt(await _read_screen(terminal) or "")
-    if (
-        confirmed_prompt is None
-        or confirmed_prompt.selected_option != expected_option
-        or confirmed_prompt.trust_option != current_prompt.trust_option
-        or confirmed_prompt.continue_option != current_prompt.continue_option
-    ):
+    # Codex can still be drawing the old selection when tmux returns.
+    for attempt in range(_SELECTION_POLLS):
+        confirmed_prompt = parse_codex_hook_review_prompt(await _read_screen(terminal) or "")
+        if confirmed_prompt is None or not prompt.same_review(confirmed_prompt):
+            return False
+        if confirmed_prompt.selected_option == expected_option:
+            break
+        if attempt == _SELECTION_POLLS // 2 and confirmed_prompt.selected_option is not None:
+            # Startup can swallow an arrow. A numbered shortcut selects the
+            # same row even if a late arrow has already moved the cursor.
+            if "error" in await terminal.send(keys=str(expected_option)):
+                return False
+        await asyncio.sleep(_SELECTION_POLL_S)
+    else:
+        _logger.warning("codex hook-review selection was not confirmed; session=%s", session_id)
         return False
 
     sent = await terminal.send(keys="Enter")
@@ -245,71 +296,49 @@ async def supervise_codex_hook_review_mirror(
     poll_interval_s: float = _POLL_INTERVAL_S,
 ) -> None:
     """Mirror a live hook-review prompt and retain the terminal as the source of truth."""
-    elicitation_id: str | None = None
-    request_task: asyncio.Task[bool] | None = None
-    retry_after = 0.0
     loop = asyncio.get_running_loop()
-    observation_started = loop.time()
-    try:
-        while True:
-            screen = await _read_screen(terminal)
-            prompt = parse_codex_hook_review_prompt(screen) if screen is not None else None
-            if (
-                prompt is None
-                and elicitation_id is None
-                and loop.time() - observation_started >= _STARTUP_OBSERVATION_WINDOW_S
-            ):
+    deadline = loop.time() + _STARTUP_OBSERVATION_WINDOW_S
+    while True:
+        prompt = parse_codex_hook_review_prompt(await _read_screen(terminal) or "")
+        if prompt is None:
+            if loop.time() >= deadline:
                 return
-
-            if elicitation_id is not None and screen is not None and prompt is None:
-                if request_task is not None and not request_task.done():
-                    request_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await request_task
-                    request_task = None
-                await _post_external_elicitation_resolved(client, session_id, elicitation_id)
-                elicitation_id = None
-
-            if (
-                prompt is not None
-                and elicitation_id is None
-                and request_task is None
-                and loop.time() >= retry_after
-            ):
-                elicitation_id = codex_hook_review_elicitation_id(session_id)
-                request_task = asyncio.create_task(
-                    _request_hook_review(
-                        client,
-                        session_id=session_id,
-                        terminal=terminal,
-                        prompt=prompt,
-                        elicitation_id=elicitation_id,
-                    )
-                )
-
-            if request_task is not None and request_task.done():
-                try:
-                    delivered = request_task.result()
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    _logger.exception(
-                        "codex hook-review request task failed; session=%s", session_id
-                    )
-                    delivered = False
-                request_task = None
-                if not delivered:
-                    elicitation_id = None
-                    retry_after = loop.time() + 1.0
-
             await asyncio.sleep(poll_interval_s)
-    finally:
-        if request_task is not None and not request_task.done():
-            request_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await request_task
-        if elicitation_id is not None:
-            await _post_external_elicitation_resolved(client, session_id, elicitation_id)
+            continue
+
+        # Only the terminal can end a review. A finished request (including a
+        # failed key submission) must not mint a second card for this menu.
+        elicitation_id = codex_hook_review_elicitation_id(session_id)
+        async with asyncio.TaskGroup() as tasks:
+            request_task = tasks.create_task(
+                _request_hook_review(
+                    client,
+                    session_id=session_id,
+                    terminal=terminal,
+                    prompt=prompt,
+                    elicitation_id=elicitation_id,
+                )
+            )
+            try:
+                while True:
+                    await asyncio.sleep(poll_interval_s)
+                    screen = await _read_screen(terminal)
+                    if screen is not None and not prompt.same_review(
+                        parse_codex_hook_review_prompt(screen)
+                    ):
+                        break
+            except asyncio.CancelledError:
+                # On shutdown the menu can still be visible. Stop retries before
+                # releasing the request so it can't reopen the card.
+                request_task.cancel()
+                raise
+            finally:
+                # Release the parked request before disconnecting it. Otherwise
+                # the server keeps the card open for a possible reconnect.
+                await _post_external_elicitation_resolved(client, session_id, elicitation_id)
+                if not request_task.done():
+                    await asyncio.wait({request_task}, timeout=1.0)
+                    request_task.cancel()
 
 
 __all__ = [

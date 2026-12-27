@@ -61,6 +61,9 @@ async def make(
             conversation = app.state.factory.conversation_store.get_conversation(seeded["id"])
             agent = app.state.agent_store.get(conversation.agent_id)
             app.state.agent_store.create(uuid.uuid4().hex, "slack-default", agent.bundle_location)
+            app.state.picker_curation = replace(
+                app.state.picker_curation, default_agent_name="slack-default"
+            )
             if kwargs.get("opted_in"):
                 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
                 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -98,6 +101,9 @@ def _connect_manager_host(
     host_id = uuid.uuid4().hex
     app.state.host_store = HostStore(db_uri)
     _register_host(app, host_id, owner)
+    app.state.host_store.update_harness_readiness(
+        host_id, {"claude-native": True, "claude-sdk": True}
+    )
     online = getattr(app.state.host_registry, "online", set())
     app.state.host_registry = FakeHostRegistry({*online, host_id})
     # Keep the real routing classifier pointed at this test host registry and store.
@@ -266,61 +272,78 @@ async def test_link_prepares_an_unfiled_manager_with_automatic_review(make: Any)
 @pytest.mark.parametrize(
     "scenario",
     [
-        "devin-first",
+        "project-over-default",
+        "native-harness-override",
+        "prefer-codex",
+        "native-order",
+        "unsupported-default",
+        "unknown-host",
         "project-outside-picker",
-        "deployment-default",
-        "missing-default",
+        "missing-default-native-fallback",
         "private",
         "project-harness-unavailable",
-        "unavailable",
+        "project-sdk-unavailable",
         "blocked",
     ],
 )
 async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
-    from omnigent.harness_plugins import CLAUDE_NATIVE_CODING_AGENT, DEVIN_NATIVE_CODING_AGENT
+    from omnigent.harness_plugins import (
+        CLAUDE_NATIVE_CODING_AGENT,
+        CODEX_NATIVE_CODING_AGENT,
+        DEVIN_NATIVE_CODING_AGENT,
+    )
     from omnigent.server.bundles import bundle_location
     from tests.server.helpers import build_agent_bundle
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     agents = app.state.agent_store
     candidates = []
-    for index, native in enumerate((DEVIN_NATIVE_CODING_AGENT, CLAUDE_NATIVE_CODING_AGENT), 1):
+    natives = (DEVIN_NATIVE_CODING_AGENT, CODEX_NATIVE_CODING_AGENT, CLAUDE_NATIVE_CODING_AGENT)
+    for index, native in enumerate(natives, 1):
         agent_id = uuid.UUID(int=index).hex
-        bundle = build_agent_bundle(
-            native.agent_name, executor={"config": {"harness": native.harness}}
-        )
+        harness = native.harness
+        if scenario == "native-harness-override" and native == CLAUDE_NATIVE_CODING_AGENT:
+            harness = "claude-sdk"
+        bundle = build_agent_bundle(native.agent_name, executor={"config": {"harness": harness}})
         location = bundle_location(agent_id, bundle)
         app.state.factory.artifact_store.put(location, bundle)
         candidates.append(agents.create(agent_id, native.agent_name, location))
-    devin, claude = candidates
+    devin, codex, claude = candidates
     default = {
-        "deployment-default": devin.name,
-        "missing-default": "missing",
+        "project-over-default": devin.name,
+        "missing-default-native-fallback": "missing",
         "private": devin.name,
+        "prefer-codex": codex.name,
+        "unsupported-default": devin.name,
     }
     app.state.picker_curation = replace(
         app.state.picker_curation,
         restrict_to_agent_names=(devin.name,)
         if scenario == "project-outside-picker"
-        else (devin.name, claude.name),
+        else (devin.name, codex.name, claude.name),
         default_agent_name=default.get(scenario),
     )
+    (host_id,) = app.state.host_registry.online
+    readiness = {
+        "devin-native": scenario
+        in ("private", "project-outside-picker", "native-order", "project-over-default"),
+        "codex-native": scenario in ("prefer-codex", "native-order", "unsupported-default"),
+        "claude-native": scenario not in ("blocked", "native-harness-override"),
+        "claude-sdk": scenario == "native-harness-override",
+    }
+    app.state.host_store.update_harness_readiness(
+        host_id, {} if scenario == "unknown-host" else readiness
+    )
     if scenario in (
+        "project-over-default",
+        "private",
         "project-outside-picker",
         "project-harness-unavailable",
-        "unavailable",
-        "blocked",
+        "project-sdk-unavailable",
     ):
-        (host_id,) = app.state.host_registry.online
-        app.state.host_store.update_harness_readiness(
-            host_id,
-            {
-                "devin-native": scenario == "project-outside-picker",
-                "claude-native": scenario != "blocked",
-            },
-        )
-    if scenario not in ("unavailable", "blocked"):
         configured = devin if scenario == "project-harness-unavailable" else claude
+        if scenario == "project-sdk-unavailable":
+            configured = agents.get_by_name("slack-default")
         if scenario == "private":
             configured = agents.create_user_agent(
                 uuid.uuid4().hex, claude.name, claude.bundle_location, BOB
@@ -332,12 +355,42 @@ async def test_link_selects_watcher_agent(make: Any, scenario: str) -> None:
     response = await _link(client, project)
     assert response.status_code == 200, response.text
     binding = response.json()
-    if scenario == "blocked":
-        assert binding["manager_reason"] == "Choose a default agent before linking Slack"
-        assert "manager_task_id" not in binding
+    if scenario in (
+        "blocked",
+        "unknown-host",
+        "project-harness-unavailable",
+        "project-sdk-unavailable",
+    ):
+        assert binding["manager_state"] == "needs_repair"
+        assert not binding.get("manager_task_id")
+        reason = binding["manager_reason"].lower()
+        assert "host" in reason or "harness" in reason
+        if scenario == "project-harness-unavailable":
+            assert "devin-native" in reason
+        if scenario == "project-sdk-unavailable":
+            assert "claude-sdk" in reason
+        listing = await client.get(_links(project))
+        assert listing.status_code == 200, listing.text
+        assert listing.json()["data"][0]["manager_reason"] == binding["manager_reason"]
         return
+    expected = {"private": devin, "prefer-codex": codex}.get(scenario, claude)
     task = app.state.scheduled_task_store.get(binding["manager_task_id"])
-    assert task.agent_id == (devin.id if scenario == "private" else claude.id)
+    assert task.agent_id == expected.id
+
+    if scenario in ("prefer-codex", "native-order", "unsupported-default"):
+        if scenario == "unsupported-default":
+            readiness["claude-native"] = False
+            app.state.host_store.update_harness_readiness(host_id, readiness)
+        else:
+            app.state.picker_curation = replace(
+                app.state.picker_curation,
+                default_agent_name=codex.name if scenario == "native-order" else None,
+            )
+        repaired = await client.post(f"{_links(project)}/{binding['id']}/repair")
+        assert repaired.status_code == 200, repaired.text
+        replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
+        assert replacement.id != task.id
+        assert replacement.agent_id == (claude.id if expected == codex else codex.id)
 
 
 @pytest.mark.asyncio
@@ -366,6 +419,56 @@ async def test_repair_selects_watcher_agent(make: Any, saved: str) -> None:
         app.state.factory.conversation_store.get_conversation(task.session_id).agent_id
         == selected.id
     )
+
+
+@pytest.mark.asyncio
+async def test_failed_watcher_repair_reason_is_private_and_clears_on_recovery(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project, binding, original = await _manager(make)
+    SqlProjectShareProvider(db_uri).grant(
+        app.state.factory.project(project), BOB, LEVEL_READ, actor=ALICE
+    )
+    links = _links(project)
+    repair = f"{links}/{binding['id']}/repair"
+    app.state.host_store.update_harness_readiness(original.host_id, {"claude-sdk": False})
+    failed = await client.post(repair)
+    assert failed.status_code == 400, failed.text
+    owner = (await client.get(links)).json()["data"][0]
+    assert owner["manager_state"] == "needs_repair"
+    assert owner["manager_task_id"] == original.id
+    assert "harness" in owner["manager_reason"].lower()
+    reader = (await client.get(links, headers=BOB_HEADERS)).json()["data"][0]
+    assert reader["manager_state"] == "needs_repair"
+    assert "manager_reason" not in reader and "manager_task_id" not in reader
+
+    app.state.host_store.update_harness_readiness(original.host_id, {"claude-sdk": True})
+    # Older servers release the lease without clearing selection advice.
+    store = app.state.factory.beta
+    cleanup = store.cleanup_claim_metadata
+
+    def old_release(scope, kind, key, metadata, **kwargs):
+        return cleanup(
+            scope,
+            kind,
+            key,
+            {k: v for k, v in metadata.items() if k != "manager_selection_reason"},
+            **kwargs,
+        )
+
+    monkeypatch.setattr(store, "cleanup_claim_metadata", old_release)
+    recovered = await client.post(repair)
+    assert recovered.status_code == 200, recovered.text
+    assert (
+        store.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload[
+            "manager_selection_reason"
+        ]["manager_task_id"]
+        == original.id
+    )
+    owner = (await client.get(links)).json()["data"][0]
+    assert owner["manager_state"] == "active"
+    assert owner["manager_task_id"] != original.id
+    assert "manager_reason" not in owner
 
 
 @pytest.mark.asyncio
@@ -465,11 +568,14 @@ async def test_one_slack_channel_per_project(make: Any, concurrent: bool) -> Non
 
 
 @pytest.mark.asyncio
-async def test_pilot_hook_refuses_new_shares_and_links_for_its_owner_but_keeps_existing_ones(
+async def test_pilot_hook_allows_viewers_but_gates_higher_shares_and_new_links(
     make: Any, db_uri: str
 ) -> None:
-    """Bob's pilot seat ends: his new shares and links are refused, including a Manager's
-    share on his project, while his existing share and link still list and revoke."""
+    """Viewer grants stay available outside the pilot; higher grants and new links do not.
+    Existing shares and links remain readable and revocable.
+    """
+    from omnigent.server.auth import SharingMode
+
     pilot = {ALICE, BOB}
     app, alice, alice_project, _ = await make("factory", opted_in=True, people=True)
     app.state.factory_sharing_allowed = lambda owner_id: owner_id in pilot
@@ -507,14 +613,15 @@ async def test_pilot_hook_refuses_new_shares_and_links_for_its_owner_but_keeps_e
         ).status_code == 200
 
         pilot.discard(BOB)
-        # Bob's new share and link are refused, and so is Alice's Manager share on his project.
-        assert (await bob.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})).status_code == 403
+        # Higher grants still need the owner's pilot seat, even when a Manager grants them.
+        assert (await bob.put(f"{bob_shares}/{DANA}", json={"level": "editor"})).status_code == 403
         # Retrying a link that already exists returns it, not a refusal.
         retried = await bob.post(bob_links, json={"channel_id": "C0BOB"})
         assert retried.status_code == 200 and retried.json()["id"] == link_id
         assert (
-            await alice.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})
+            await alice.put(f"{bob_shares}/{DANA}", json={"level": "manager"})
         ).status_code == 403
+        assert (await bob.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})).status_code == 200
 
         # Existing grants and links still read, list and revoke, and stay listed as Bob's.
         carol = {"X-Forwarded-Email": CAROL}
@@ -529,6 +636,8 @@ async def test_pilot_hook_refuses_new_shares_and_links_for_its_owner_but_keeps_e
         assert (await bob.delete(f"{bob_links}/{link_id}")).json()["deleted"] is True
         assert (await bob.post(bob_links, json={"channel_id": "C0NEW"})).status_code == 403
         assert _claim(app, "C0NEW") is None
+        app.state.factory_sharing_mode = lambda: SharingMode.OFF
+        assert (await bob.put(f"{bob_shares}/{DANA}", json={"level": "viewer"})).status_code == 403
 
 
 @pytest.mark.asyncio
@@ -1113,7 +1222,8 @@ def _mount_automations(app: FastAPI, *, auth_provider: AuthProvider | None = Non
         )
         for action in ("edit", "delete", "run")
     ]
-    + [pytest.param("off", {"session_mode": "new"}, id="off-new-session")],
+    + [pytest.param("off", {"session_mode": "new"}, id="off-new-session")]
+    + [("lead-agent", action) for action in ("edit", "delete")],
 )
 async def test_generated_watcher_mutations_belong_to_settings(
     make: Any, db_uri: str, mode: str, change: Any
@@ -1125,7 +1235,7 @@ async def test_generated_watcher_mutations_belong_to_settings(
     app, client, project, binding, task = await _manager(make)
     tasks, factory = app.state.scheduled_task_store, app.state.factory
     headers = {}
-    if mode == "scoped-agent":
+    if mode in {"scoped-agent", "lead-agent"}:
         from omnigent.runner.identity import (
             ORCHESTRATION_SOURCE_HEADER,
             RUNNER_TUNNEL_TOKEN_HEADER,
@@ -1143,6 +1253,12 @@ async def test_generated_watcher_mutations_belong_to_settings(
             ORCHESTRATION_SOURCE_HEADER: source.id,
             RUNNER_TUNNEL_TOKEN_HEADER: token,
         }
+        if mode == "lead-agent":
+            from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+            from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+            conversations.set_labels(source.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+            task = tasks.update(task.id, session_id=source.id, project_id=project)
     if mode.startswith("ordinary"):
         task = tasks.update(task.id, prompt="Ordinary scheduled work")
     if mode == "missing-binding":
@@ -1205,9 +1321,13 @@ async def test_generated_watcher_mutations_belong_to_settings(
             for sql in statements
             if sql.lstrip().upper().startswith("SELECT") and "beta_factory_docs" in sql
         ]
-        guarded = mode in ("generated", "opted-out", "damaged-binding", "unsupported-binding") or (
-            mode == "missing-binding" and operation == "run"
-        )
+        guarded = mode in (
+            "generated",
+            "opted-out",
+            "damaged-binding",
+            "unsupported-binding",
+            "lead-agent",
+        ) or (mode == "missing-binding" and operation == "run")
         if mode == "scoped-agent":
             # The watcher's continuation is unfiled, so a project agent sees it as missing.
             assert (response.status_code, len(reads)) == (404, 0), response.text
@@ -1797,7 +1917,7 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
 
 
 # Queries one bound connected poll runs, excluding connection PRAGMAs.
-BOUND_CONNECTED_POLL_STATEMENTS = 47
+BOUND_CONNECTED_POLL_STATEMENTS = 45
 
 
 # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because

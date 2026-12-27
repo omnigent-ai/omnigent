@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { SIDEBAR_ROW } from "./sidebarStyles";
+import { PromotedNavItemMenu } from "./SidebarPromotedNav";
 
 const HOVER_HIGHLIGHT = "hover:bg-muted hover:text-foreground dark:hover:bg-muted/50";
 const ACTIVE_HIGHLIGHT =
@@ -18,6 +19,8 @@ export interface PrimaryNavLinkDisclosure {
 }
 
 export interface PrimaryNavLinkProps {
+  /** The row's promoted-nav ID, which Edit sidebar stores to hide it. */
+  navItemId: string;
   to: string;
   label: string;
   icon: LucideIcon;
@@ -35,6 +38,7 @@ export interface PrimaryNavLinkProps {
 }
 
 export function PrimaryNavLink({
+  navItemId,
   to,
   label,
   icon: Icon,
@@ -74,66 +78,68 @@ export function PrimaryNavLink({
       }
     : undefined;
   return (
-    <Button
-      asChild
-      variant="ghost"
-      className={cn(
-        SIDEBAR_ROW,
-        "w-full justify-start border-0 font-normal mobile-touch-target",
-        disclosure && "group",
-        HOVER_HIGHLIGHT,
-        active && ACTIVE_HIGHLIGHT,
-      )}
-      data-testid={testId}
-    >
-      <Link
-        to={to}
-        onClick={handleClick}
-        onKeyDown={handleKeyDown}
-        componentId={componentId}
-        aria-current={active ? "page" : undefined}
-        aria-expanded={disclosure?.expanded}
+    <PromotedNavItemMenu id={navItemId} to={to}>
+      <Button
+        asChild
+        variant="ghost"
+        className={cn(
+          SIDEBAR_ROW,
+          "w-full justify-start border-0 font-normal mobile-touch-target",
+          disclosure && "group",
+          HOVER_HIGHLIGHT,
+          active && ACTIVE_HIGHLIGHT,
+        )}
+        data-testid={testId}
       >
-        {disclosure ? (
-          <span className="relative flex size-4 shrink-0 items-center justify-center">
-            <span className="flex md:transition-opacity md:group-hover:opacity-0 md:group-focus-visible:opacity-0">
-              {iconNode}
-            </span>
-            {/* Only the chevron toggles: on touch layouts, where it is hidden, the icon opens
+        <Link
+          to={to}
+          onClick={handleClick}
+          onKeyDown={handleKeyDown}
+          componentId={componentId}
+          aria-current={active ? "page" : undefined}
+          aria-expanded={disclosure?.expanded}
+        >
+          {disclosure ? (
+            <span className="relative flex size-4 shrink-0 items-center justify-center">
+              <span className="flex md:transition-opacity md:group-hover:opacity-0 md:group-focus-visible:opacity-0">
+                {iconNode}
+              </span>
+              {/* Only the chevron toggles: on touch layouts, where it is hidden, the icon opens
                 Spaces like the rest of the row. */}
+              <span
+                data-section-toggle
+                title={toggleTitle}
+                className="absolute inset-0 hidden cursor-default items-center justify-center md:flex"
+              >
+                <ChevronRightIcon
+                  aria-hidden
+                  className={cn(
+                    "size-3.5 opacity-0 transition-[transform,opacity]",
+                    disclosure.expanded && "rotate-90",
+                    "md:group-hover:opacity-100 md:group-focus-visible:opacity-100",
+                  )}
+                />
+              </span>
+            </span>
+          ) : (
+            iconNode
+          )}
+          {label}
+          {disclosure && (
             <span
               data-section-toggle
               title={toggleTitle}
-              className="absolute inset-0 hidden cursor-default items-center justify-center md:flex"
+              className="flex shrink-0 cursor-default items-center md:hidden"
             >
               <ChevronRightIcon
                 aria-hidden
-                className={cn(
-                  "size-3.5 opacity-0 transition-[transform,opacity]",
-                  disclosure.expanded && "rotate-90",
-                  "md:group-hover:opacity-100 md:group-focus-visible:opacity-100",
-                )}
+                className={cn("size-3.5 transition-transform", disclosure.expanded && "rotate-90")}
               />
             </span>
-          </span>
-        ) : (
-          iconNode
-        )}
-        {label}
-        {disclosure && (
-          <span
-            data-section-toggle
-            title={toggleTitle}
-            className="flex shrink-0 cursor-default items-center md:hidden"
-          >
-            <ChevronRightIcon
-              aria-hidden
-              className={cn("size-3.5 transition-transform", disclosure.expanded && "rotate-90")}
-            />
-          </span>
-        )}
-        {trailing}
-      </Link>
-    </Button>
+          )}
+          {trailing}
+        </Link>
+      </Button>
+    </PromotedNavItemMenu>
   );
 }

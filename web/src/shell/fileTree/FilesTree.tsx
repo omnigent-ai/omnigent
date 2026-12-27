@@ -467,9 +467,11 @@ function FilesTreeRows(props: FilesTreeProps) {
   });
 
   const failed = loadingFolders.find((folder) => directories.get(folder)?.isError);
-  const pending = loadingFolders.find(
+  const pendingFolders = loadingFolders.filter(
     (folder) => directories.get(folder)?.isLoading && !directories.get(folder)?.data,
   );
+  const pending = pendingFolders[0];
+  const pendingTreePaths = new Set(pendingFolders.map(folderTreePath));
   const cutOffListings = rawListings.filter(({ entries }) => listingCutOff(entries));
   // Only a cut-off folder whose entries show is named; one status line has room for one.
   const shownCutOffFolder = useShownFolder(
@@ -497,6 +499,10 @@ function FilesTreeRows(props: FilesTreeProps) {
         model={model}
         aria-label={props.label}
         className={WORKSPACE_FILE_TREE_CLASS}
+        // Each folder being listed says so on its row; a merged chain's row is its deepest folder's.
+        renderRowDecoration={(row) =>
+          pendingTreePaths.has(row.path) ? { text: "Loading…" } : null
+        }
         // The panel's own menu opens, with the row's file actions.
         onRowMenu={(row, anchor) =>
           setMenu({

@@ -19,8 +19,8 @@
   --home-card-bg: color-mix(in srgb, var(--foreground) 2.5%, var(--background));
   --home-card-hover: color-mix(in srgb, var(--foreground) 4.5%, var(--background));
   --home-card-border: color-mix(in srgb, var(--foreground) 10%, transparent);
-  --home-card-warm: color-mix(in srgb, var(--home-edge-start) 12%, transparent);
-  --home-card-cool: color-mix(in srgb, var(--home-edge-end) 16%, transparent);
+  --home-card-warm: color-mix(in srgb, var(--home-edge-start) 6%, transparent);
+  --home-card-cool: color-mix(in srgb, var(--home-edge-end) 8%, transparent);
   --home-badge-bg: rgb(238 242 255);
   --home-badge-fg: rgb(49 46 129);
   scrollbar-gutter: stable;
@@ -32,8 +32,8 @@
   --home-composer-focus-border: color-mix(in srgb, var(--foreground) 12%, transparent);
   --home-tray-bg: color-mix(in srgb, var(--foreground) 3%, var(--background));
   --home-composer-accent: oklch(from var(--primary) clamp(0.64, l, 0.8) min(c, 0.14) h);
-  --home-glow-start: rgb(0 0 0 / 34%);
-  --home-glow-end: rgb(0 0 0 / 34%);
+  --home-glow-start: rgb(0 0 0 / 0%);
+  --home-glow-end: rgb(0 0 0 / 0%);
   --home-glow-blur: 8px;
   --home-edge-opacity: 0.25;
   --home-card-bg: color-mix(in srgb, var(--foreground) 3%, var(--background));
@@ -48,6 +48,43 @@
 .new-session-home-content {
   max-width: calc(48rem + 80px);
   padding: clamp(48px, 10vh, 104px) 40px 40px;
+}
+
+/* Two classes so the embed, which flattens Tailwind's layers, still beats the
+   div's own `flex` and `min-h-0` utilities. */
+.new-session-home-content.new-session-home-content-centered {
+  /* Equal outer rows center the composer; intrinsic minimums keep overflow reachable. */
+  position: relative;
+  display: grid;
+  min-height: 100%;
+  grid-template-rows: minmax(min-content, 1fr) auto minmax(min-content, 1fr);
+  padding-block: 40px;
+}
+
+.new-session-home-content-centered > .new-session-home-heading {
+  align-self: end;
+}
+
+.new-session-home-followup {
+  display: contents;
+}
+
+.new-session-home-content-centered > .new-session-home-followup {
+  display: flex;
+  flex-direction: column;
+  align-self: start;
+}
+
+/* Keep the notice spacing when the connection error is a sibling. */
+.new-session-home-followup:has(> .new-session-home-connection-notice)
+  > [data-testid="new-chat-landing-notices"]:empty {
+  display: flex;
+}
+
+.new-session-home-followup
+  > [data-testid="new-chat-landing-notices"]:not(:empty)
+  + .new-session-home-connection-notice {
+  margin-top: 4px;
 }
 
 .new-session-home-heading {
@@ -238,7 +275,8 @@
   height: 100%;
   flex-direction: column;
   align-items: flex-start;
-  justify-content: space-between;
+  /* The copy sits a fixed gap under the icons; a taller card's spare room goes below it. */
+  justify-content: flex-start;
   gap: 24px;
   border: 1px solid transparent;
   border-radius: 12px;
@@ -252,7 +290,7 @@
     border-color 150ms;
 }
 
-.home-idea-card:hover {
+.home-idea-card:hover:not(:disabled) {
   background-color: var(--home-card-hover);
   border-color: var(--home-card-border);
 }
@@ -272,6 +310,36 @@
       transparent 78%
     ),
     var(--background);
+}
+
+/* Custom spans the section above the categories in one row: icon, copy, then its call to action. */
+.home-idea-card-custom {
+  width: 100%;
+  min-height: 0;
+  flex-direction: row;
+  align-items: center;
+  gap: 16px;
+  margin-bottom: 24px;
+  border-color: var(--home-card-border);
+}
+
+.home-idea-card-custom .home-idea-card-copy {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr) auto;
+  column-gap: 16px;
+}
+
+.home-idea-card-custom .home-idea-card-title,
+.home-idea-card-custom .home-idea-card-description {
+  grid-column: 1;
+}
+
+.home-idea-card-custom .home-idea-card-cta {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+  margin-top: 0;
 }
 
 .home-idea-card-copy {
@@ -299,25 +367,28 @@
 }
 
 .home-avatar-track {
-  display: flex;
-  width: max-content;
-  animation: home-avatar-travel 79s linear infinite;
-  animation-play-state: paused;
-}
-
-.home-avatar-marquee[data-playing="true"] .home-avatar-track {
-  animation-play-state: running;
+  position: relative;
+  width: 100%;
+  height: 100%;
 }
 
 .home-avatar-slot {
-  position: relative;
-  flex: 0 0 68px;
+  position: absolute;
+  top: 0;
+  left: 0;
   width: 68px;
   padding: 8px 6px 20px;
 }
 
 .home-avatar-slot > svg {
+  box-sizing: border-box;
   padding: 8px;
+  border-radius: 12px;
+  background-color: transparent;
+}
+
+.dark .home-avatar-slot > svg {
+  background-color: rgb(255 255 255 / 2.5%);
 }
 
 .home-avatar-harness {
@@ -337,12 +408,6 @@
 .dark .home-avatar-harness {
   border: 2px solid color-mix(in srgb, var(--foreground) 14%, var(--background));
   background: color-mix(in srgb, var(--foreground) 3%, var(--background));
-}
-
-@keyframes home-avatar-travel {
-  to {
-    transform: translateX(-50%);
-  }
 }
 
 @media (width < 680px) {
@@ -368,10 +433,127 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .home-avatar-track {
-    animation: none;
-  }
   .home-idea-card {
+    transition: none;
+  }
+}
+
+/* Project mode: a starter card names a new Factory project the composer creates. */
+.new-session-home {
+  --home-project-accent: oklch(from var(--primary) min(l, 0.56) c h);
+  --home-project-soft: color-mix(in srgb, var(--primary) 9%, var(--background));
+  --home-project-line: color-mix(in srgb, var(--primary) 34%, transparent);
+}
+
+.dark .new-session-home {
+  --home-project-accent: oklch(from var(--primary) max(l, 0.78) calc(c * 0.8) h);
+  --home-project-soft: color-mix(in srgb, var(--primary) 14%, var(--background));
+  --home-project-line: color-mix(in srgb, var(--primary) 40%, transparent);
+}
+
+.new-session-home .new-session-home-surface[data-home-project] .composer-reference-surface,
+.new-session-home
+  .new-session-home-surface[data-home-project]:focus-within
+  .composer-reference-surface {
+  border-color: var(--home-project-line);
+  transition:
+    border-color 150ms ease,
+    box-shadow 150ms ease;
+}
+
+.new-session-home .new-session-home-surface[data-home-project] .composer-context-bar {
+  border-color: var(--home-project-line);
+  background: color-mix(in srgb, var(--primary) 4%, var(--home-tray-bg));
+}
+
+.new-session-home .new-session-home-surface[data-home-project="flash"] .composer-reference-surface {
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary) 16%, transparent);
+}
+
+.home-project-tag {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  padding: 4px;
+  border-radius: 6px;
+  background: var(--home-project-soft);
+  color: var(--home-project-accent);
+}
+
+.home-project-name-input {
+  border-color: var(--home-project-line);
+}
+
+.home-project-note {
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 7px;
+  max-width: 620px;
+  margin: 10px auto 0;
+  color: var(--muted-foreground);
+  text-wrap: pretty;
+}
+
+.home-project-note svg {
+  margin-top: 2px;
+  color: var(--home-project-accent);
+}
+
+.home-project-note b {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.home-project-note-error,
+.home-project-note-error svg {
+  color: var(--destructive);
+}
+
+.home-project-retry {
+  margin-left: 4px;
+  color: var(--foreground);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.home-project-retry:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.home-idea-card-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 10px;
+  color: var(--home-project-accent);
+  font-weight: 500;
+  opacity: 0;
+  transform: translateY(2px);
+  transition:
+    opacity 150ms,
+    transform 150ms;
+}
+
+.home-idea-card:hover:not(:disabled) .home-idea-card-cta,
+.home-idea-card:focus-visible .home-idea-card-cta,
+.home-idea-card[data-chosen] .home-idea-card-cta {
+  opacity: 1;
+  transform: none;
+}
+
+.home-idea-card[data-chosen] {
+  border-color: var(--home-project-line);
+}
+
+.home-idea-card:disabled {
+  cursor: default;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-idea-card-cta {
     transition: none;
   }
 }
