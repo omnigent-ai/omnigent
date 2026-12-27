@@ -12,8 +12,10 @@ local; automatic client sync and shared/machine scope controls remain deferred.
   config, invalid keys, legacy scalar harness settings, and custom config homes.
 - `project-defaults`: project YAML overrides user YAML for the model and the
   default harness; cover absent files, explicit clears, and scalar harness
-  selection. Server selection and per-harness commands and arguments are read
-  only from user YAML, and `config list` names any ignored project entries.
+  selection. Server selection comes from `--server`, then a non-empty
+  `OMNIGENT_SERVER`, then user YAML; project YAML never selects it. Per-harness
+  commands and arguments are read only from user YAML, and `config list` shows
+  the on-disk defaults and names any ignored project entries.
 - `launch-choice`: explicit invocation choices take precedence over defaults;
   keep configured startup arguments ordered before invocation arguments.
 - `inspect-host-defaults`: inspect the selected host's startup settings and
