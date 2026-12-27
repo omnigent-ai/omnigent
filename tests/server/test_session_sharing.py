@@ -17,6 +17,7 @@ import pytest
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
@@ -149,7 +150,8 @@ def test_workspace_is_loaded_only_under_restricted_mode(
 
 
 def test_read_only_levels_constant_is_the_overlay_seam(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert frozenset({LEVEL_READ}) == session_sharing.READ_ONLY_MODE_LEVELS
+    # Read-only modes accept comment grants as well as read grants.
+    assert frozenset({LEVEL_READ, LEVEL_COMMENT}) == session_sharing.READ_ONLY_MODE_LEVELS
     # A downstream deployment widens read-only modes by patching this constant.
     monkeypatch.setattr(
         session_sharing, "READ_ONLY_MODE_LEVELS", frozenset({LEVEL_READ, LEVEL_EDIT})
@@ -332,6 +334,34 @@ def test_continuation_public_spelling_variants_hit_public_gate(public_spelling: 
         _kept_continuation_grants(_state(ceiling=PublicSharingMaxLevel.EDIT), edit_grants)
         == edit_grants
     )
+
+
+@pytest.mark.parametrize("comment_sharing", [False, True])
+def test_continuation_copies_comment_grants_only_while_comment_sharing_is_on(
+    comment_sharing: bool,
+) -> None:
+    """Off, a continuation writes no comment grant, as the share route refuses one."""
+    reads = 0
+
+    def read_comment_sharing() -> bool:
+        nonlocal reads
+        reads += 1
+        return comment_sharing
+
+    state = _state()
+    state.comment_sharing = read_comment_sharing
+    grants = {
+        "owner@example.com": LEVEL_OWNER,
+        "reviewer@example.com": LEVEL_COMMENT,
+        "second-reviewer@example.com": LEVEL_COMMENT,
+        "reader@example.com": LEVEL_READ,
+    }
+    kept = _kept_continuation_grants(state, grants)
+    if comment_sharing:
+        assert kept == grants
+    else:
+        assert kept == {"owner@example.com": LEVEL_OWNER, "reader@example.com": LEVEL_READ}
+    assert reads == 1
 
 
 def test_continuation_hand_built_state_defaults_to_allowing_grants() -> None:
