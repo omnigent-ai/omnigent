@@ -60,6 +60,7 @@ from omnigent.factory.session_overlay import (
     uses_sandbox_placement,
     with_project_defaults,
 )
+from omnigent.factory.ticket_store import parse_id
 from omnigent.inference_config import normalize_inference_harness
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.planes.api import (
@@ -75,6 +76,7 @@ from omnigent.planes.session_harness import (
 )
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
+from omnigent.spec.types import AgentSpec
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -98,6 +100,24 @@ _ROLE_START_WAIT = 40.0
 # A pending start retries an unavailable session plane after 1 s, then backs off to once a minute.
 _PENDING_RETRY_BASE_S = 1.0
 _PENDING_RETRY_MAX_S = 60.0
+
+
+def unbound_sandbox_start(
+    session: Conversation,
+    *,
+    sandbox_placement: bool,
+    launch_pending: Callable[[], bool] | None = None,
+) -> bool:
+    """Whether a sandbox role is starting or failed before its host and runner bind."""
+    return (
+        session.host_id is None
+        and session.runner_id is None
+        and sandbox_placement
+        and (
+            session.labels.get(STARTUP_LABEL) in {"pending", "failed"}
+            or (launch_pending is not None and launch_pending())
+        )
+    )
 
 
 class _IdentityLifecycleLock:
@@ -318,13 +338,27 @@ async def _adopt_role_session(
     return await _ready_role_session(factory, project_id, identity_id, started)
 
 
-def _role_agent_launch_settings(project: Project, identity: ProjectIdentity) -> dict[str, Any]:
+def _role_agent_launch_settings(
+    project: Project,
+    identity: ProjectIdentity,
+    *,
+    agent: Agent | None = None,
+    spec: AgentSpec | None = None,
+    project_agent_harness: str | None = None,
+) -> dict[str, Any]:
     """Keep sandbox placement while merging settings for the role's agent choice."""
     saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
     sandbox = saved_host == SANDBOX_HOST_CHOICE or uses_sandbox_placement(
         identity.session_overrides, project.config
     )
-    settings = identity_launch_settings(project, identity, managed=sandbox)
+    settings = identity_launch_settings(
+        project,
+        identity,
+        managed=sandbox,
+        agent=agent,
+        spec=spec,
+        project_agent_harness=project_agent_harness,
+    )
     settings["host_id"] = SANDBOX_HOST_CHOICE if sandbox else saved_host
     return settings
 
@@ -668,14 +702,14 @@ async def _replace_identity_session(
                 code=ErrorCode.CONFLICT,
             )
         if (
-            session.host_id is None
-            and session.runner_id is None
-            and request.app.state.sandbox_config is not None
+            request.app.state.sandbox_config is not None
             and request.app.state.sandbox_config.managed_launch_supported
-            and uses_sandbox_placement(target.session_overrides, project.config)
-            and (
-                session.labels.get(STARTUP_LABEL) in {"pending", "failed"}
-                or request.app.state.managed_launches.get(session.id) is not None
+            and unbound_sandbox_start(
+                session,
+                sandbox_placement=uses_sandbox_placement(target.session_overrides, project.config),
+                launch_pending=lambda: (
+                    request.app.state.managed_launches.get(session.id) is not None
+                ),
             )
         ):
             return project, target, session, router_session
@@ -745,17 +779,36 @@ async def _replace_identity_session(
                 explicit, automatic = split_agent_reference(
                     current_project, current_target_identity.id, current_target_identity.agent_id
                 )
+                role_agents = _RoleAgents(
+                    factory,
+                    current_project,
+                    request,
+                    router_session=current_router_session,
+                )
                 role_agent = await asyncio.to_thread(
-                    _RoleAgents(
-                        factory,
-                        current_project,
-                        request,
-                        router_session=current_router_session,
-                    ).resolve,
+                    role_agents.resolve,
                     explicit,
                     launch_settings,
                     role_copy=(current_target_identity.id, automatic) if automatic else None,
                 )
+
+                def resolved_launch_settings() -> dict[str, Any]:
+                    spec = role_agents.specs.get(role_agent.id) if role_agent is not None else None
+                    if spec is None and role_agent is not None:
+                        try:
+                            spec = role_agents.spec(role_agent, quiet=True)
+                        except OmnigentError:
+                            spec = None
+                    return _role_agent_launch_settings(
+                        current_project,
+                        current_target_identity,
+                        agent=role_agent,
+                        spec=spec,
+                        project_agent_harness=role_agents.project_harness(memory_only=False),
+                    )
+
+                launch_settings = await asyncio.to_thread(resolved_launch_settings)
+                model_override = launch_settings.get("model")
                 source_agent = role_agent
                 if source_agent is None or source_agent.id != current_session.agent_id:
                     if factory.agent_store is None or current_session.agent_id is None:
@@ -1026,7 +1079,12 @@ async def _start_identity_session(
             )
         return agent
 
-    def settings_for(identity: ProjectIdentity) -> _RoleSettings:
+    def settings_for(
+        identity: ProjectIdentity,
+        *,
+        validate_own_agent: bool = False,
+        prepared: IdentityStart | None = None,
+    ) -> _RoleSettings:
         # A role in a sandbox project gets its own sandbox, as a person's session there does.
         managed = bool(sandbox_providers) and uses_sandbox_placement(
             identity.session_overrides, project.config
@@ -1039,8 +1097,11 @@ async def _start_identity_session(
             managed=managed,
             identity=identity,
             check_live=False,
+            validate_own_agent=validate_own_agent,
+            prepared=prepared,
         )
         fields = dict(start.fields)
+        project_agents = dict(start.project_agents)
         if managed:
             # A sandbox clones the project's repository; it has no host path or worktree.
             for field in ("workspace", "git"):
@@ -1056,6 +1117,8 @@ async def _start_identity_session(
         # host's native default, and a project that names one gives the role its copy of it.
         # A copy of the named default is checked first: its id can equal a native default's.
         configured = project.config.get("agent_id")
+        if isinstance(configured, str):
+            configured = parse_id(configured) or configured
         follows_native_copy = identity.agent_id is not None and (
             native_role_copy_source(project, identity.id, identity.agent_id) is not None
         )
@@ -1068,9 +1131,12 @@ async def _start_identity_session(
                     current_workspace_id(), project.id, identity.id, configured
                 )
                 if agent is not None and agent.id == configured:
-                    default = agent if usable_by_identities(agent, project) else None
-                else:
-                    default = default_role_agent(factory, project)
+                    project_agents[configured] = agent
+                elif configured not in project_agents:
+                    project_agents[configured] = default_role_agent(factory, project)
+                default = project_agents[configured]
+                if default is not None and not usable_by_identities(default, project):
+                    default = None
                 if default is not None:
                     # Run the default by reference until the start claims the role's copy of it.
                     fields["agent_id"] = default.id
@@ -1102,7 +1168,7 @@ async def _start_identity_session(
                 code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
             )
         return _RoleSettings(
-            IdentityStart(start.identity_id, fields, start.active_session_id), agent, claim
+            replace(start, fields=fields, project_agents=project_agents), agent, claim
         )
 
     from omnigent.planes.inprocess import InProcessRoleSessions, LocalManagedRoleSessionRequest
@@ -1125,7 +1191,7 @@ async def _start_identity_session(
             )
         )
 
-    def resolve_settings() -> _RoleSettings | None:
+    def resolve_settings(prepared: IdentityStart | None = None) -> _RoleSettings | None:
         existing = (
             factory._sessions.get_conversation(snapshot.active_session_id)
             if factory._sessions is not None and snapshot.active_session_id is not None
@@ -1133,7 +1199,7 @@ async def _start_identity_session(
         )
         if existing is not None and resumable(existing, snapshot.id):
             return None
-        settings = settings_for(snapshot)
+        settings = settings_for(snapshot, validate_own_agent=True, prepared=prepared)
         if settings.agent is not None:
             require_agent_keeps_approval(factory, settings.agent, snapshot.name)
         return settings
@@ -1173,7 +1239,7 @@ async def _start_identity_session(
             copy_failed = True
             break
         snapshot = claimed
-        validated = await asyncio.to_thread(resolve_settings)
+        validated = await asyncio.to_thread(resolve_settings, validated.start)
     if validated is not None and validated.claim is not None and not copy_failed:
         # The host moved while copies were made, and each round's claim left another to make.
         raise OmnigentError(
@@ -1207,7 +1273,7 @@ async def _start_identity_session(
             current = factory._project_store.get(project.id, user_id=project.user_id)
             if current is None or current.config != project.config:
                 raise OmnigentError("The project settings changed; retry", code=ErrorCode.CONFLICT)
-        agent = settings_for(identity).agent
+        agent = settings_for(identity, prepared=validated.start if validated else None).agent
         if (
             validated is None
             or identity.agent_id != snapshot.agent_id

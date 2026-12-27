@@ -3,7 +3,7 @@
 
 import { githubReadBudgetEnabled } from "./capabilities";
 import {
-  SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
+  STANDARD_PULL_REQUEST_REFRESH_MS,
   UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS,
 } from "./pullRequestPolling";
 import { createStoredChoicePreference } from "./storedChoicePreference";
@@ -28,7 +28,7 @@ export const PULL_REQUEST_REFRESH_LABELS: Record<PullRequestRefreshChoice, strin
 
 /** The open PR's poll in a session that tracks its PRs, before pausing and idle pacing. */
 const PULL_REQUEST_REFRESH_MS: Record<PullRequestRefreshChoice, number> = {
-  standard: SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
+  standard: STANDARD_PULL_REQUEST_REFRESH_MS,
   faster: UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS,
 };
 
