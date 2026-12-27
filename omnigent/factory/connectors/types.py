@@ -102,6 +102,12 @@ class CheckpointState(Enum):
     COMPLETE = "complete"
 
 
+#: Why a page left a hole in the source's history that retrying can't fill.
+COVERAGE_GAP_REASONS = frozenset({"cursor_expired", "late_occurrence"})
+#: Why a page must be fetched again before its checkpoint can advance.
+RETRY_REASONS = frozenset({"delayed_indexing", "rate_limited", "provider_unavailable"})
+
+
 @dataclass(frozen=True)
 class PageResult:
     occurrences: tuple[SourceOccurrence, ...] = ()
@@ -222,6 +228,6 @@ def unseen_occurrences(
 def interrupted_page(
     reason: Literal["cursor_expired", "delayed_indexing", "rate_limited"],
 ) -> PageResult:
-    if reason == "cursor_expired":
+    if reason in COVERAGE_GAP_REASONS:
         return PageResult(coverage_gap=reason)
     return PageResult(retry_reason=reason)

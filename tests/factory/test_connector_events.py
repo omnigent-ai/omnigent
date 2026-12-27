@@ -348,12 +348,11 @@ def test_github_pull_overlap_rerequest_and_snapshot() -> None:
         )
         == ()
     )
-    assert (
-        github.parse_page(
-            provider_instance="tenant-1", repository_id=1, issues=[issue]
-        ).coverage_gap
-        == "missing_pull_representation"
+    # A pull in the issues feed is skipped; the pulls feed carries its occurrences.
+    issue_feed_only = github.parse_page(
+        provider_instance="tenant-1", repository_id=1, issues=[issue]
     )
+    assert (issue_feed_only.occurrences, issue_feed_only.coverage_gap) == ((), None)
     invalid_repository_id: Any = "example/repository"
     with pytest.raises(ValueError, match="numeric repository"):
         github.parse_page(provider_instance="tenant-1", repository_id=invalid_repository_id)

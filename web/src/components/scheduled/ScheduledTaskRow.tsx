@@ -262,14 +262,9 @@ function ScheduledTaskRowContent({
               <MoreHorizontalIcon className="size-4" />
             </Button>
           </DropdownMenuTrigger>
-          {/* The menu content portals to the body, so a click inside it can't
-            bubble to the card; guard anyway for the rare non-portalled path and
-            to keep item selection from triggering navigation. */}
-          <DropdownMenuContent
-            align="end"
-            onClick={(e) => e.stopPropagation()}
-            onPointerDown={(e) => e.stopPropagation()}
-          >
+          {/* Let pointerdown reach Radix's outside-click check; stop portalled clicks
+            from bubbling to the card and opening the task. */}
+          <DropdownMenuContent align="end" onClick={(e) => e.stopPropagation()}>
             <TaskMenuItems Item={DropdownMenuItem} {...menuItemProps} />
           </DropdownMenuContent>
         </DropdownMenu>
@@ -281,14 +276,17 @@ function ScheduledTaskRowContent({
   if (hideActions) return card;
   return (
     <ContextMenu>
-      <ContextMenuTrigger asChild disabled={busy}>
+      <ContextMenuTrigger
+        asChild
+        disabled={busy}
+        onPointerDown={(event) => {
+          // A touch held in the portalled dropdown must not open the row context menu.
+          if (!event.currentTarget.contains(event.target as Node)) event.preventDefault();
+        }}
+      >
         {card}
       </ContextMenuTrigger>
-      <ContextMenuContent
-        className="min-w-40"
-        onClick={(e) => e.stopPropagation()}
-        onPointerDown={(e) => e.stopPropagation()}
-      >
+      <ContextMenuContent className="min-w-40" onClick={(e) => e.stopPropagation()}>
         <TaskMenuItems Item={ContextMenuItem} {...menuItemProps} />
       </ContextMenuContent>
     </ContextMenu>
