@@ -1210,7 +1210,7 @@ async def test_an_owner_or_manager_lists_up_to_five_current_identities_as_review
     assert _stored_reviewers(db_uri, project_id) is None
 
 
-async def test_a_manager_keeps_reviewer_creation_eligibility_and_live_access(
+async def test_people_choose_agent_created_reviewers_and_keep_live_access(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client, app, project_id = board
@@ -1225,26 +1225,26 @@ async def test_a_manager_keeps_reviewer_creation_eligibility_and_live_access(
     agent_created = created.json()["id"]
     _share(db_uri, project_id, LEVEL_MANAGE)
 
-    refused = await client.put(
+    chosen = await client.put(
         url,
         json={"identity_ids": [person_created, agent_created]},
-        headers=AS_BOB,
+        headers=AS_ALICE,
     )
-    assert refused.status_code == 400, refused.text
-    assert "Extra reviewers must be identities created by a person" in refused.text
-    assert _stored_reviewers(db_uri, project_id) is None
+    assert chosen.status_code == 200, chosen.text
+    assert chosen.json()["identity_ids"] == [person_created, agent_created]
+    listing = (await client.get(_url(project_id), headers=AS_ALICE)).json()
+    assert listing["reviewer_identity_ids"] == [person_created, agent_created]
+    listed_extra = next(entry for entry in listing["data"] if entry["id"] == agent_created)
+    assert listed_extra["created_by_session_id"] == agent_headers[ORCHESTRATION_SOURCE_HEADER]
+    refused = await client.patch(
+        _url(project_id, f"/{agent_created}"),
+        json={"instructions": "Changed"},
+        headers=agent_headers,
+    )
+    assert refused.status_code == 403, refused.text
+    assert "Only a Manager in person can edit one of the project's reviewers" in refused.text
 
     unrelated = await _create(client, project_id, "Unrelated role")
-    # A later server may leave an agent-created extra in the stored settings.
-    stored = SqlAlchemyFactorySettingsStore(db_uri).update(
-        project_id,
-        actor_user_id=ALICE,
-        changes={
-            REVIEWER_SETTING: person_created,
-            EXTRA_REVIEWERS_SETTING: {"first": person_created, "ids": [agent_created]},
-        },
-    )
-    assert stored is not None
     routed = await client.put(
         _router_url(project_id), json={"identity_id": person_created}, headers=AS_ALICE
     )
