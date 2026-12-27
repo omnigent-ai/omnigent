@@ -908,6 +908,43 @@ async def test_a_workflow_question_marks_its_task_and_returns_the_answer(
     }
 
 
+async def test_a_task_moved_past_its_open_question_stops_waiting_for_the_user(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The user answers a still-open question another way; once its task resumes,
+    the question no longer waits in the Inbox."""
+    from omnigent.runner import journal_tools
+    from omnigent.runtime import pending_elicitations
+
+    monkeypatch.setattr(journal_tools, "_ANSWER_WAIT_IN_TURN_S", 0.2)
+    session_id = _session(db_uri)
+    client.headers.update(_runner(session_id))
+
+    async def run(tool: str, args: dict[str, object], call_id: str | None = None) -> dict:
+        output = await journal_tools.execute_journal_tool(
+            tool,
+            json.dumps(args),
+            server_client=client,
+            conversation_id=session_id,
+            call_id=call_id,
+        )
+        return json.loads(output)
+
+    await run("sys_journal_write_plan", _ONE_TASK_PLAN)
+    try:
+        ask = {"step": "deploy", "questions": [_DEPLOY_QUESTION]}
+        assert (await run("sys_workflow_request_input", ask, call_id="call_ask"))["still_open"]
+        assert pending_elicitations.snapshot_for(session_id)
+        resumed = await run("sys_journal_write_status", {"step": "deploy", "status": "started"})
+        assert "error" not in resumed
+        assert pending_elicitations.snapshot_for(session_id) == []
+        done = {"step": "deploy", "status": "done", "text": "Deployed"}
+        assert "error" not in await run("sys_journal_write_status", done)
+        assert pending_elicitations.snapshot_for(session_id) == []
+    finally:
+        await journal_tools.cancel_session_questions(session_id)
+
+
 @pytest.mark.parametrize("settled", [True, False])
 async def test_a_human_turn_after_a_continued_automation_restores_interactive_attribution(
     client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, settled: bool

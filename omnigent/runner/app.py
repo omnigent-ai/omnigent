@@ -59,6 +59,7 @@ from omnigent.entities.session_resources import (
     session_resource_view_to_dict,
     terminal_resource_id,
 )
+from omnigent.entities.workflow_questions import is_workflow_elicitation_id
 from omnigent.errors import (
     SESSION_AGENT_MISSING_MESSAGE,
     SUB_AGENT_UNRESOLVED_MESSAGE,
@@ -10897,6 +10898,8 @@ def create_runner_app(
             codex_hook_review = str(_data.get("elicitation_id", "")).startswith(
                 "elicit_codex_hooks_"
             )
+            # A workflow question no wait holds anymore was withdrawn or already answered.
+            workflow_question = is_workflow_elicitation_id(str(_data.get("elicitation_id", "")))
             if (
                 _elicit_action == "decline"
                 and not answer_by_message
@@ -10904,7 +10907,7 @@ def create_runner_app(
                 and _session_harness_name(conversation_id) != "antigravity-native"
                 and (
                     runner_owned_approval
-                    or not (pi_dialog or claude_mcp_form or codex_hook_review)
+                    or not (pi_dialog or claude_mcp_form or codex_hook_review or workflow_question)
                 )
             ):
                 try:

@@ -586,6 +586,12 @@ def test_a_question_returns_to_its_agent_before_the_native_tool_relay_gives_up()
     assert journal_tools._ANSWER_WAIT_IN_TURN_S < bridge._TOOL_CALL_TIMEOUT_S
 
 
+def _status_written(request: httpx.Request) -> httpx.Response:
+    """The server's reply to a status write: the entry it appended."""
+    body = json.loads(request.content)
+    return httpx.Response(200, json={**_STATUS, "step": body["step"], "content": body["content"]})
+
+
 def _late_question_server(
     elicitation_id: str,
     messages: list[dict[str, object]],
@@ -597,6 +603,8 @@ def _late_question_server(
         if request.url.path == f"/v1/sessions/{SESSION}/events":
             messages.append(json.loads(request.content))
             return httpx.Response(200, json={"queued": True})
+        if request.url.path == f"/v1/sessions/{SESSION}/journal":
+            return _status_written(request)
         if asked is not None:
             asked.append(json.loads(request.content))
         return httpx.Response(200, json={"entry": _STATUS, "elicitation_id": elicitation_id})
@@ -614,26 +622,33 @@ _ANSWERED_NOTICE = (
 
 
 @pytest.mark.parametrize(
-    ("action", "content", "notice", "reconnect"),
+    ("action", "content", "notice", "first"),
     [
-        ("accept", {"Deploy to prod now?": "Deploy"}, _ANSWERED_NOTICE, False),
+        ("accept", {"Deploy to prod now?": "Deploy"}, _ANSWERED_NOTICE, None),
         (
             "decline",
             None,
             '[System: the user dismissed your question on task "deploy"]\n'
             "The task stays waiting for them; don't ask again unless they bring it up.",
-            False,
+            None,
         ),
-        ("accept", {"Deploy to prod now?": "Deploy"}, _ANSWERED_NOTICE, True),
+        ("accept", {"Deploy to prod now?": "Deploy"}, _ANSWERED_NOTICE, "server_reconnect"),
+        # A stale card can still send its dismissal after the question was withdrawn.
+        ("decline", None, None, "task_moved_on"),
     ],
-    ids=["answered", "dismissed", "answered_after_server_reconnect"],
+    ids=[
+        "answered",
+        "dismissed",
+        "answered_after_server_reconnect",
+        "dismissed_after_the_task_moved_on",
+    ],
 )
 async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_message(
     monkeypatch: pytest.MonkeyPatch,
     action: str,
     content: dict | None,
-    notice: str,
-    reconnect: bool,
+    notice: str | None,
+    first: str | None,
 ) -> None:
     from omnigent.runner import create_runner_app
     from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
@@ -669,11 +684,16 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
             assert [event["type"] for event in published] == ["session.journal.appended"]
             # No turn waits on it any more, so the session's messages aren't held back.
             assert not pending_approvals.has_pending(SESSION)
-            if reconnect:
+            if first == "server_reconnect":
                 pending_approvals.notify_server_reconnect()
                 await poll_until_async(lambda: len(asked) == 2, timeout_s=5)
                 assert asked[0] == asked[1]
                 assert not pending_approvals.has_pending(SESSION)
+            elif first == "task_moved_on":
+                status = {"step": "deploy", "status": "started", "text": "Answered in chat"}
+                assert "error" not in await _run(
+                    server, "sys_journal_write_status", status, publish_event=lambda *_: None
+                )
             # The server forwards the answer to the runner as it does any other.
             response = await runner_client.post(
                 f"/v1/sessions/{SESSION}/events",
@@ -687,10 +707,11 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
                 },
             )
             assert response.status_code in (200, 204)
-            await poll_until_async(lambda: messages, timeout_s=5)
+            if notice is not None:
+                await poll_until_async(lambda: messages, timeout_s=5)
         finally:
             await journal_tools.cancel_session_questions(SESSION)
-    assert messages == [
+    expected_messages = [
         {
             "type": "message",
             "data": {
@@ -702,11 +723,13 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
             },
         }
     ]
+    assert messages == (expected_messages if notice is not None else [])
     # A late dismissal doesn't interrupt what the agent is doing by then.
     assert [event["type"] for event in harness.patched_events] == ["approval"]
     assert published[-1] == {
         "type": "response.elicitation_resolved",
         "elicitation_id": elicitation_id,
+        **({"reason": "unanswered"} if notice is None else {}),
     }
     assert not journal_tools.answer_arrives_as_message(elicitation_id)
     assert not pending_approvals.has_pending(SESSION)
@@ -759,7 +782,7 @@ async def test_deleting_the_session_stops_an_answer_on_its_way(
     assert delivered == []
 
 
-@pytest.mark.parametrize("then", ["server_back", "session_deleted"])
+@pytest.mark.parametrize("then", ["server_back", "session_deleted", "task_resumed"])
 async def test_a_late_answer_outlasts_a_failed_delivery(
     monkeypatch: pytest.MonkeyPatch, then: str
 ) -> None:
@@ -784,6 +807,8 @@ async def test_a_late_answer_outlasts_a_failed_delivery(
                 return httpx.Response(503, json={"error": "runner_unavailable"})
             messages.append(json.loads(request.content))
             return httpx.Response(200, json={"queued": True})
+        if request.url.path == f"/v1/sessions/{SESSION}/journal":
+            return _status_written(request)
         return httpx.Response(200, json={"entry": _STATUS, "elicitation_id": elicitation_id})
 
     async with _client(handler) as server:
@@ -806,9 +831,16 @@ async def test_a_late_answer_outlasts_a_failed_delivery(
             assert journal_tools.answer_arrives_as_message(elicitation_id)
             if then == "session_deleted":
                 await journal_tools.cancel_session_questions(SESSION)
+            elif then == "task_resumed":
+                # Resuming the task doesn't take back the answer the user already gave.
+                status = {"step": "deploy", "status": "started"}
+                assert "error" not in await _run(
+                    server, "sys_journal_write_status", status, publish_event=lambda *_: None
+                )
+                assert journal_tools.answer_arrives_as_message(elicitation_id)
             server_up = True
             pending_approvals.notify_server_reconnect()
-            if then == "server_back":
+            if then != "session_deleted":
                 await poll_until_async(lambda: messages, timeout_s=5)
             else:
                 await asyncio.sleep(0.1)
@@ -824,7 +856,7 @@ async def test_a_late_answer_outlasts_a_failed_delivery(
             ).hex,
         },
     }
-    assert messages == ([expected] if then == "server_back" else [])
+    assert messages == ([] if then == "session_deleted" else [expected])
     assert not journal_tools.answer_arrives_as_message(elicitation_id)
 
 
@@ -859,7 +891,7 @@ async def test_a_stopped_turn_leaves_its_question_open_for_a_late_answer() -> No
     assert [message["data"]["content"][0]["text"] for message in messages] == [_ANSWERED_NOTICE]
 
 
-@pytest.mark.parametrize("ending", ["expiry", "session_deleted"])
+@pytest.mark.parametrize("ending", ["expiry", "session_deleted", "started", "done", "failed"])
 async def test_a_question_closed_without_an_answer_wakes_nobody(
     monkeypatch: pytest.MonkeyPatch, ending: str
 ) -> None:
@@ -881,6 +913,12 @@ async def test_a_question_closed_without_an_answer_wakes_nobody(
             assert result["still_open"] is True
             if ending == "session_deleted":
                 await journal_tools.cancel_session_questions(SESSION)
+            elif ending != "expiry":
+                # The agent moved the task on, e.g. after the user answered in a message.
+                status = {"step": "deploy", "status": ending, "text": "Answered in chat"}
+                assert "error" not in await _run(
+                    server, "sys_journal_write_status", status, publish_event=lambda *_: None
+                )
             await poll_until_async(
                 lambda: not journal_tools.answer_arrives_as_message(elicitation_id), timeout_s=5
             )
@@ -893,6 +931,84 @@ async def test_a_question_closed_without_an_answer_wakes_nobody(
         "reason": "unanswered",
     }
     assert not pending_approvals.has_pending(SESSION)
+
+
+async def test_an_answer_accepted_as_its_task_moves_on_still_reaches_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(journal_tools, "_ANSWER_WAIT_IN_TURN_S", 0.2)
+    elicitation_id = workflow_elicitation_id(SESSION, "tool:toolu_crossed")
+    messages: list[dict[str, object]] = []
+    published: list[dict[str, object]] = []
+    late_question = _late_question_server(elicitation_id, messages)
+    status_received = asyncio.Event()
+    status_released = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/sessions/{SESSION}/journal":
+            status_received.set()
+            await status_released.wait()
+        return late_question(request)
+
+    async with _client(handler) as server:
+        try:
+            result = await _run(
+                server,
+                "sys_workflow_request_input",
+                {"step": "deploy", "questions": [_QUESTION]},
+                call_id="toolu_crossed",
+                publish_event=lambda _session, event: published.append(event),
+            )
+            assert result["still_open"] is True
+            status = {"step": "deploy", "status": "started", "text": "Deploying"}
+            written = asyncio.create_task(
+                _run(server, "sys_journal_write_status", status, publish_event=lambda *_: None)
+            )
+            await status_received.wait()
+            # The status write resumes before the wait this answer wakes.
+            status_released.set()
+            assert pending_approvals.resolve(
+                elicitation_id, True, {"Deploy to prod now?": "Deploy"}
+            )
+            assert "error" not in await written
+            await poll_until_async(lambda: messages, timeout_s=5)
+        finally:
+            await journal_tools.cancel_session_questions(SESSION)
+    assert [message["data"]["content"][0]["text"] for message in messages] == [_ANSWERED_NOTICE]
+    assert published[-1] == {
+        "type": "response.elicitation_resolved",
+        "elicitation_id": elicitation_id,
+    }
+
+
+@pytest.mark.parametrize(("step", "status"), [("verify", "done"), ("deploy", "needs_input")])
+async def test_a_status_that_leaves_the_task_waiting_keeps_its_question_open(
+    monkeypatch: pytest.MonkeyPatch, step: str, status: str
+) -> None:
+    monkeypatch.setattr(journal_tools, "_ANSWER_WAIT_IN_TURN_S", 0.2)
+    elicitation_id = workflow_elicitation_id(SESSION, "tool:toolu_kept")
+    published: list[dict[str, object]] = []
+    async with _client(_late_question_server(elicitation_id, [])) as server:
+        try:
+            result = await _run(
+                server,
+                "sys_workflow_request_input",
+                {"step": "deploy", "questions": [_QUESTION]},
+                call_id="toolu_kept",
+                publish_event=lambda _session, event: published.append(event),
+            )
+            assert result["still_open"] is True
+            written = await _run(
+                server,
+                "sys_journal_write_status",
+                {"step": step, "status": status, "text": "Still waiting"},
+                publish_event=lambda _session, event: published.append(event),
+            )
+            assert "error" not in written
+            assert journal_tools.answer_arrives_as_message(elicitation_id)
+            assert [event["type"] for event in published] == ["session.journal.appended"] * 2
+        finally:
+            await journal_tools.cancel_session_questions(SESSION)
 
 
 # ── Saved workflows ───────────────────────────────────
