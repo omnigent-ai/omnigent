@@ -472,6 +472,26 @@ def test_retiring_native_previews_preserves_unfinished_messages() -> None:
     ] == [("m2", "still streaming")]
 
 
+def test_commit_naming_its_stream_retires_only_that_stream() -> None:
+    """Concurrent streams keep replaying when another stream's item commits by id.
+
+    Unnamed reconciliation would drop the older ``m1`` as a superseded prefix; a finalized
+    ``m0`` still retires as it does for unnamed commits.
+    """
+    cid = "conv_native_named_commit"
+    inflight_text.record_publish(cid, _native_delta("m0", 0, "done", final=True))
+    inflight_text.record_publish(cid, _native_delta("m1", 0, "be"))
+    inflight_text.record_publish(cid, _native_delta("m2", 0, "beta"))
+    inflight_text.record_publish(cid, _native_delta("m3", 0, "gamma"))
+
+    inflight_text.retire_native_previews(cid, "m2")
+    inflight_text.record_publish(cid, {**_message_done("ci_2", text="beta"), "message_id": "m2"})
+
+    assert [
+        (event["message_id"], event["delta"]) for event in inflight_text.snapshot_for(cid)
+    ] == [("m1", "be"), ("m3", "gamma")]
+
+
 def test_native_messages_replay_in_order_not_blobbed() -> None:
     """Each native message keeps its own reconnect aggregate."""
     cid = "conv_native_multi"

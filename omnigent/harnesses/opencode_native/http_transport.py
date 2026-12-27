@@ -266,7 +266,12 @@ class OpenCodeHttpTransport:
             _logger.warning("opencode-native: ignoring unqualified model id %r", model)
             return
         state = read_bridge_state(self._bridge_dir) if self._bridge_dir is not None else None
-        last_applied = state.last_applied_model if state is not None else self._last_applied_model
+        if state is None:
+            last_applied = self._last_applied_model
+        else:
+            # The cache records the web target's model; another session's prompt may differ.
+            target_matches = state.opencode_session_id == session_id
+            last_applied = state.last_applied_model if target_matches else None
         if last_applied == model:
             return
         provider_id, model_id, variant = split

@@ -190,7 +190,7 @@ class _NativeMessage:
 
 
 # Per-conversation, insertion-ordered mapping of message_id to streamed text.
-# Native done items carry no message_id, so they reconcile by text content.
+# Done items without a message_id reconcile by text content.
 _native_inflight: WorkspaceScopedCache[str, dict[str, _NativeMessage]] = WorkspaceScopedCache()
 
 # Only the latest few committed messages can race their deltas. A count
@@ -281,6 +281,42 @@ def _supersede_older_native(conversation_id: str, committed_id: str | None) -> N
             _drop_native_message(conversation_id, message_id)
 
 
+def _reconcile_unnamed_native_commit(conversation_id: str, text: str) -> None:
+    """Retire the aggregate a committed item without a stream id matches by text.
+
+    Caller holds :data:`_lock`.
+    """
+    messages = _native_inflight.get(conversation_id, {})
+    exact_id = next(
+        (message_id for message_id, message in messages.items() if message.text == text),
+        None,
+    )
+    if exact_id is not None:
+        # Native text commits in stream order, so every earlier un-committed aggregate is
+        # superseded by this one — evict them before dropping the match so a mis-reconciled
+        # entry can't linger and replay.
+        _supersede_older_native(conversation_id, exact_id)
+        _drop_native_message(conversation_id, exact_id)
+        return
+    claimed_id = next(
+        (
+            message_id
+            for message_id, message in messages.items()
+            if message.text and text.startswith(message.text)
+        ),
+        None,
+    )
+    if claimed_id is not None:
+        _supersede_older_native(conversation_id, claimed_id)
+        claimed = messages[claimed_id]
+        claimed.claimed = True
+        claimed.forwarded = False
+        return
+    # The commit matched no tracked aggregate (its own deltas were lost or mismatched).
+    # Everything but the tail — which may still be streaming — is superseded and safe to evict.
+    _supersede_older_native(conversation_id, None)
+
+
 def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any] | None:
     """
     Update the index from an SSE event on the publish path.
@@ -302,9 +338,10 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
       On divergence, forward the whole aggregate once, then resume sending
       incremental deltas.
     * ``response.output_item.done`` for a ``message`` item — it just
-      committed to the conversation store. Drop an equal aggregate or claim
-      a matching prefix so it no longer appears in reconnect snapshots, then
-      remember the committed text for late deltas.
+      committed to the conversation store. Without a ``message_id``, drop an
+      equal aggregate or claim a matching prefix so it no longer appears in
+      reconnect snapshots; with one, the publisher already retired that stream.
+      Then remember the committed text for late deltas.
     * a terminal turn event (see :data:`_TERMINAL_EVENT_TYPES`) — drop
       both the response-scoped and native entries; the turn's text is now
       either persisted (``completed``) or discarded.
@@ -433,44 +470,13 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
         item = event.get("item")
         if isinstance(item, dict) and item.get("type") == "message":
             text = _committed_message_text(item)
+            committed_id = event.get("message_id")
             if text is not None:
                 with _lock:
-                    messages = _native_inflight.get(conversation_id, {})
-                    exact_id = next(
-                        (
-                            message_id
-                            for message_id, message in messages.items()
-                            if message.text == text
-                        ),
-                        None,
-                    )
-                    if exact_id is not None:
-                        # Native text commits in stream order, so every
-                        # earlier un-committed aggregate is superseded by
-                        # this one — evict them before dropping the match so
-                        # a mis-reconciled entry can't linger and replay.
-                        _supersede_older_native(conversation_id, exact_id)
-                        _drop_native_message(conversation_id, exact_id)
-                    else:
-                        claimed_id = next(
-                            (
-                                message_id
-                                for message_id, message in messages.items()
-                                if message.text and text.startswith(message.text)
-                            ),
-                            None,
-                        )
-                        if claimed_id is not None:
-                            _supersede_older_native(conversation_id, claimed_id)
-                            claimed = messages[claimed_id]
-                            claimed.claimed = True
-                            claimed.forwarded = False
-                        else:
-                            # The commit matched no tracked aggregate (its
-                            # own deltas were lost or mismatched). Everything
-                            # but the tail — which may still be streaming —
-                            # is superseded and safe to evict.
-                            _supersede_older_native(conversation_id, None)
+                    # An item naming its stream was retired by id before publishing; text or
+                    # order matching could drop a concurrent stream that is still being written.
+                    if not isinstance(committed_id, str) or not committed_id:
+                        _reconcile_unnamed_native_commit(conversation_id, text)
                     recent = _native_recent_committed.setdefault(
                         conversation_id, deque(maxlen=_RECENT_NATIVE_MESSAGES)
                     )
@@ -587,14 +593,20 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         return events
 
 
-def retire_native_previews(conversation_id: str) -> None:
-    """Stop replaying finalized native previews after an assistant item commits."""
+def retire_native_previews(conversation_id: str, committed_id: str | None = None) -> None:
+    """Stop replaying finalized native previews after an assistant item commits.
+
+    :param committed_id: The preview stream the item commits, when the producer names it;
+        other unfinished streams then keep replaying, e.g. ``"opencode:msg_1:text:0"``.
+    """
     with _lock:
         messages = _native_inflight.get(conversation_id)
         if not messages:
             return
         finalized = [message_id for message_id, message in messages.items() if message.final_seen]
-        if not finalized:
+        if committed_id is not None:
+            finalized.append(committed_id)
+        elif not finalized:
             # A provider may commit without reporting a final chunk. Without
             # an item-to-preview id, prefer the authoritative item to a ghost.
             _native_inflight.pop(conversation_id, None)

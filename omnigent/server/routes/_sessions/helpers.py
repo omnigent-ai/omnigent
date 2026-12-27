@@ -4030,7 +4030,7 @@ def _publish_external_conversation_item(
         and isinstance(item.data, MessageData)
         and item.data.role == "assistant"
     ):
-        inflight_text.retire_native_previews(session_id)
+        inflight_text.retire_native_previews(session_id, message_id)
     event = OutputItemDoneEvent(type="response.output_item.done", item=item.to_api_dict())
     payload = event.model_dump()
     if message_id is not None:

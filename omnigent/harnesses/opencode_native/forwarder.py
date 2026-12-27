@@ -32,6 +32,7 @@ import httpx
 from omnigent.harnesses.opencode_native.bridge import (
     update_active_message_id,
     update_opencode_session_id,
+    update_root_session_ids,
 )
 from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
@@ -603,10 +604,11 @@ class OpenCodeNativeForwarder:
                 session_id=opencode_session_id, conversation_id=session_id
             )
         }
-        # Root sessions mirrored into this conversation, the one web prompts target,
-        # a target whose bridge write failed and is retried on the next event, and
-        # the prompt that picked the target.
+        # Root sessions mirrored into this conversation, whether their bridge write
+        # failed, the one web prompts target, a target whose bridge write failed (both
+        # are retried on the next event), and the prompt that picked the target.
         self._root_session_ids: set[str] = {opencode_session_id}
+        self._unsaved_roots = False
         self._web_target_id = opencode_session_id
         self._pending_web_target: str | None = None
         self._web_target_prompt_id: str | None = None
@@ -832,6 +834,8 @@ class OpenCodeNativeForwarder:
             return
         if self._pending_web_target is not None:
             await self._follow_session(self._pending_web_target)
+        if self._unsaved_roots:
+            await self._save_root_session_ids()
         handler = _HANDLERS.get(event.type)
         if handler is None:
             _logger.debug(
@@ -915,7 +919,27 @@ class OpenCodeNativeForwarder:
                 self._pending_web_target = session_id
                 return
         self._pending_web_target = None
+        self._unsaved_roots = False
         self._web_target_id = session_id
+
+    async def _save_root_session_ids(self) -> None:
+        """Record the mirrored roots for web Stop; a failed write is retried on the next event."""
+        if self._bridge_dir is None:
+            return
+        try:
+            await asyncio.to_thread(
+                update_root_session_ids, self._bridge_dir, sorted(self._root_session_ids)
+            )
+        except Exception:
+            if not self._unsaved_roots:
+                _logger.warning(
+                    "OpenCode forwarder could not record root sessions for session=%s",
+                    self._session_id,
+                    exc_info=True,
+                )
+            self._unsaved_roots = True
+            return
+        self._unsaved_roots = False
 
     def _key(self, *parts: str) -> str:
         """
@@ -2093,6 +2117,7 @@ class OpenCodeNativeForwarder:
                 session_id=session_id, conversation_id=self._session_id
             )
             self._root_session_ids.add(session_id)
+            await self._save_root_session_ids()
             return
         self._turns[session_id] = _SessionTurn(session_id=session_id, conversation_id=None)
         self._pending_children[session_id] = _PendingChild(

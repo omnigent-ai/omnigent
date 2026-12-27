@@ -477,7 +477,7 @@ class _FakeOpenCodeClient:
     """Records native interrupts, raising *error* for every session or those in *errors*."""
 
     def __init__(
-        self, error: Exception | None = None, *, errors: dict[str, Exception] | None = None
+        self, error: Exception | None = None, *, errors: dict[str, BaseException] | None = None
     ) -> None:
         self.error = error
         self.errors = errors or {}
@@ -608,6 +608,31 @@ async def test_opencode_interrupt_stops_native_turn(
     assert captured["wakes"] == []
     pending = (True, "work_oc") if status_code == 204 else (False, None)
     assert runner.take_pending_interrupt("conv_oc") == pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(RuntimeError("boom"), id="unexpected"),
+        pytest.param(asyncio.CancelledError(), id="cancelled"),
+    ],
+)
+async def test_opencode_interrupt_raising_after_one_root_leaves_nothing_pending(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: BaseException
+) -> None:
+    """A Stop that raises after stopping one root withdraws its record, as a failed root does."""
+    _write_opencode_bridge(tmp_path, monkeypatch, root_session_ids=("ses_new",))
+    client = _FakeOpenCodeClient(errors={"ses_new": error})
+    _patch_opencode_client(monkeypatch, client)
+    runner, captured = _make_runner()
+    captured["current_work_id"] = "work_oc"
+
+    with pytest.raises(type(error)):
+        await runner.interrupt("opencode-native", "conv_oc")
+
+    assert client.interrupt_calls == ["ses_oc", "ses_new"] and client.closed
+    assert runner.take_pending_interrupt("conv_oc") == (False, None)
 
 
 @pytest.mark.asyncio

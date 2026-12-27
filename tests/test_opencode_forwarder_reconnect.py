@@ -829,6 +829,39 @@ async def test_failed_web_target_write_is_retried_on_the_next_event(
     ] == ["new prompt"]
 
 
+async def test_failed_root_write_is_retried_on_the_next_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A new root is recorded for web Stop even when the first bridge write fails."""
+    write_bridge_state(
+        tmp_path,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id=_SESSION
+        ),
+    )
+    disk_full = True
+    real_replace = os.replace
+
+    def _replace(source: str, destination: str) -> None:
+        if disk_full:
+            raise OSError(28, "No space left on device")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", _replace)
+    fwd = _forwarder(_RecordingServerClient(), _FakeOpenCodeClient(), bridge_dir=tmp_path)
+
+    def recorded_roots() -> tuple[str, ...]:
+        state = read_bridge_state(tmp_path)
+        assert state is not None
+        return state.root_session_ids
+
+    await fwd.handle_event(_ev("session.created", sessionID="ses_new"))
+    assert recorded_roots() == ()
+    disk_full = False
+    await fwd.handle_event(_ev("session.execution.started", sessionID="ses_new"))
+    assert recorded_roots() == tuple(sorted((_SESSION, "ses_new")))
+
+
 async def test_permission_asked_during_an_outage_is_answered_once() -> None:
     """``permission.asked`` is not in history; the pending listing still gets a reply."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()

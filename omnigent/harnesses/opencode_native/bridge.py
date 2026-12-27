@@ -1012,6 +1012,28 @@ def update_opencode_session_id(
         )
 
 
+def update_root_session_ids(bridge_dir: Path, root_session_ids: Iterable[str]) -> None:
+    """
+    Record every mirrored root session so web Stop reaches each of their turns.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :param root_session_ids: Every mirrored root session, e.g.
+        ``["ses_abc123", "ses_def456"]``.
+    :returns: None.
+    """
+    if not bridge_dir.is_dir():
+        return
+    import dataclasses
+
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return
+        _write_bridge_state_unlocked(
+            bridge_dir, dataclasses.replace(state, root_session_ids=tuple(root_session_ids))
+        )
+
+
 def update_last_event_id(bridge_dir: Path, last_event_id: str) -> None:
     """
     Record the last SSE event id seen by the forwarder.

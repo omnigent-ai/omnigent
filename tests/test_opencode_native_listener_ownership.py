@@ -25,6 +25,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     read_bridge_state,
     update_active_message_id,
     update_opencode_session_id,
+    update_root_session_ids,
     write_bridge_state,
 )
 from omnigent.harnesses.opencode_native.client import (
@@ -547,6 +548,7 @@ def test_update_after_clear_bridge_state_does_not_recreate_state(tmp_path: Path)
     assert read_bridge_state(tmp_path) is None
     update_active_message_id(tmp_path, "msg_1", status="busy")
     update_opencode_session_id(tmp_path, "ses_new", root_session_ids=["ses_new", "ses_test"])
+    update_root_session_ids(tmp_path, ["ses_new", "ses_test"])
     assert read_bridge_state(tmp_path) is None
 
 

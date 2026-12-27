@@ -247,9 +247,11 @@ async def test_codex_resume_idle_wakes_only_recovered_dispatch(
         rig.close()
 
 
-def _accept_claude_interrupt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def _accept_claude_interrupt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, conv_id: str
+) -> None:
     """Make the claude-native Escape inject succeed without a real pane."""
-    del tmp_path
+    del tmp_path, conv_id
     import omnigent.harnesses.claude_native.bridge as claude_bridge
     from omnigent.runner.native import interrupt as interrupt_mod
 
@@ -273,6 +275,7 @@ class _InterruptingClient:
 def _accept_opencode_interrupt(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    conv_id: str,
     *,
     client: Any = None,
     root_session_ids: tuple[str, ...] = (),
@@ -281,22 +284,24 @@ def _accept_opencode_interrupt(
     import omnigent.harnesses.opencode_native.app_server as opencode_app_server
     import omnigent.harnesses.opencode_native.bridge as opencode_bridge
 
-    client = client or _InterruptingClient()
-    state = opencode_bridge.OpenCodeNativeBridgeState(
-        session_id="unused",
-        server_base_url="http://127.0.0.1:1",
-        opencode_session_id="ses_oc",
-        root_session_ids=root_session_ids,
-    )
-
     def _no_cli(opencode_path: str | None = None) -> str:
         raise opencode_app_server.OpenCodeCliNotFoundError(opencode_path or "opencode")
 
     # Keep session creation off the real home and from launching an installed ``opencode``.
     monkeypatch.setattr(opencode_bridge, "_BRIDGE_ROOT", tmp_path / "opencode-native")
     monkeypatch.setattr(opencode_app_server, "find_opencode_cli", _no_cli)
-    monkeypatch.setattr(opencode_bridge, "read_bridge_state", lambda bridge_dir: state)
-    monkeypatch.setattr(opencode_app_server, "client_for_state", lambda **_: client)
+    monkeypatch.setattr(
+        opencode_app_server, "client_for_state", lambda **_: client or _InterruptingClient()
+    )
+    opencode_bridge.write_bridge_state(
+        opencode_bridge.bridge_dir_for_bridge_id(conv_id),
+        opencode_bridge.OpenCodeNativeBridgeState(
+            session_id=conv_id,
+            server_base_url="http://127.0.0.1:1",
+            opencode_session_id="ses_oc",
+            root_session_ids=root_session_ids,
+        ),
+    )
 
 
 @pytest.mark.asyncio
@@ -314,10 +319,9 @@ async def test_interrupt_then_quiescence_idle_delivers_cancelled_with_output(
     -- and the output the edge carried (a survivor's real result, or partial
     work) must reach the parent instead of being discarded.
     """
-    accept_interrupt(monkeypatch, tmp_path)
-
     rig = _Rig(harness)
     try:
+        accept_interrupt(monkeypatch, tmp_path, rig.child_id)
         async with _runner_client(rig.app) as client:
             await rig.create_child_session(client)
             resp = await client.post(
@@ -367,13 +371,17 @@ async def test_opencode_grace_cancel_waits_for_every_root(
                     raise httpx.ReadTimeout("stalled")
             return True
 
-    _accept_opencode_interrupt(
-        monkeypatch, tmp_path, client=_StallingClient(), root_session_ids=("ses_oc", "ses_tui")
-    )
     monkeypatch.setattr(interrupt_mod, "_NATIVE_INTERRUPT_CANCEL_GRACE_S", 0.05)
 
     rig = _Rig("opencode-native")
     try:
+        _accept_opencode_interrupt(
+            monkeypatch,
+            tmp_path,
+            rig.child_id,
+            client=_StallingClient(),
+            root_session_ids=("ses_oc", "ses_tui"),
+        )
         async with _runner_client(rig.app) as client:
             await rig.create_child_session(client)
             resp = await client.post(
@@ -388,6 +396,61 @@ async def test_opencode_grace_cancel_waits_for_every_root(
             resp = await rig.post_status(client, {"status": "idle", "output": "the verdict"})
             assert resp.status_code == 204, resp.text
         assert [(item["status"], item["output"]) for item in rig.drained()] == after_idle
+    finally:
+        rig.close()
+
+
+@pytest.mark.asyncio
+async def test_opencode_stop_failing_late_keeps_a_newer_stops_cancellation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Only the newest OpenCode Stop decides the outcome when two overlap.
+
+    The first Stop's TUI-root abort fails after a second Stop stopped every root, so the
+    later idle still settles the dispatch as cancelled.
+    """
+    tui_attempts = 0
+    release_first_stop = asyncio.Event()
+
+    class _FirstTuiAbortFailsLate(_InterruptingClient):
+        async def interrupt(self, session_id: str) -> bool:
+            nonlocal tui_attempts
+            if session_id == "ses_tui":
+                tui_attempts += 1
+                if tui_attempts == 1:
+                    await release_first_stop.wait()
+                    raise httpx.ReadTimeout("stalled")
+            return True
+
+    rig = _Rig("opencode-native")
+    try:
+        _accept_opencode_interrupt(
+            monkeypatch,
+            tmp_path,
+            rig.child_id,
+            client=_FirstTuiAbortFailsLate(),
+            root_session_ids=("ses_oc", "ses_tui"),
+        )
+        async with _runner_client(rig.app) as client:
+            await rig.create_child_session(client)
+            stop = {"type": "interrupt"}
+            first_stop = asyncio.create_task(
+                client.post(f"/v1/sessions/{rig.child_id}/events", json=stop)
+            )
+            await poll_until_async(lambda: tui_attempts == 1, timeout_s=5)
+            resp = await client.post(f"/v1/sessions/{rig.child_id}/events", json=stop)
+            assert resp.status_code == 204, resp.text
+
+            release_first_stop.set()
+            resp = await first_stop
+            assert resp.status_code == 503, resp.text
+            assert rig.drained() == []
+
+            resp = await rig.post_status(client, {"status": "idle", "output": "the verdict"})
+            assert resp.status_code == 204, resp.text
+        assert [(item["status"], item["output"]) for item in rig.drained()] == [
+            ("cancelled", "the verdict")
+        ]
     finally:
         rig.close()
 

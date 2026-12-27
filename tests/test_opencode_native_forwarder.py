@@ -2285,7 +2285,11 @@ def _root_created(session_id: str) -> OpenCodeEvent:
 
 
 async def test_root_session_the_user_prompts_in_becomes_the_web_target(tmp_path: Path) -> None:
-    """Web prompts follow the root last prompted in the TUI, not a new or subagent session."""
+    """Web prompts and the mirrored model follow the root last prompted in the TUI.
+
+    A new root is recorded for web Stop at once, but neither it nor a subagent becomes the
+    target until the user prompts in it.
+    """
     write_bridge_state(
         tmp_path,
         OpenCodeNativeBridgeState(
@@ -2297,23 +2301,32 @@ async def test_root_session_the_user_prompts_in_becomes_the_web_target(tmp_path:
     )
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+    other_model = {"id": "gpt-5", "providerID": "openai"}
 
     def web_target() -> tuple[str, str | None, tuple[str, ...]]:
         state = read_bridge_state(tmp_path)
         assert state is not None
         return state.opencode_session_id, state.last_applied_model, state.root_session_ids
 
+    await fwd.handle_event(_step_started("msg_a"))
     await fwd.handle_event(_root_created("ses_new"))
     await fwd.handle_event(_child_created("ses_child", parent_id="ses_new"))
     await fwd.handle_event(_enqueued("msg_child", "subagent prompt", session_id="ses_child"))
-    assert web_target() == (_SESSION, "anthropic/claude-sonnet-4-5", ())
+    await fwd.handle_event(_step_started("msg_b", sessionID="ses_new", model=other_model))
+    await fwd.handle_event(
+        _event("session.model.selected", sessionID="ses_new", model=other_model)
+    )
+    roots = tuple(sorted((_SESSION, "ses_new")))
+    assert web_target() == (_SESSION, "anthropic/claude-sonnet-4-5", roots)
+    assert "external_model_change" not in _types(server.posts)
 
     await fwd.handle_event(_enqueued("msg_new", "prompt in new session", session_id="ses_new"))
-    roots = tuple(sorted((_SESSION, "ses_new")))
     assert web_target() == ("ses_new", None, roots)
     await fwd.handle_event(
         _event("session.inbox.delivered", sessionID="ses_new", inboxID="msg_new")
     )
+    await fwd.handle_event(_step_started("msg_c", sessionID="ses_new", model=other_model))
+    assert _datas(server.posts, "external_model_change") == [{"model": "openai/gpt-5"}]
     await fwd.handle_event(_enqueued("msg_back", "back in the first session"))
     assert web_target() == (_SESSION, None, roots)
     await fwd.handle_event(_event("session.inbox.delivered", inboxID="msg_back"))
@@ -2612,24 +2625,6 @@ async def test_usage_sums_every_root_session() -> None:
         )
     )
     assert cumulative() == (0.08, 1100, 60, 40)
-
-
-async def test_model_change_is_mirrored_only_from_the_web_target() -> None:
-    """Another root's model must not become the model applied to web prompts."""
-    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
-    fwd = _forwarder(server, opencode)
-    other_model = {"id": "gpt-5", "providerID": "openai"}
-    await fwd.handle_event(_step_started("msg_a"))
-    await fwd.handle_event(_root_created("ses_new"))
-    await fwd.handle_event(_step_started("msg_b", sessionID="ses_new", model=other_model))
-    await fwd.handle_event(
-        _event("session.model.selected", sessionID="ses_new", model=other_model)
-    )
-    assert "external_model_change" not in _types(server.posts)
-
-    await fwd.handle_event(_enqueued("msg_u", "switch here", session_id="ses_new"))
-    await fwd.handle_event(_step_started("msg_c", sessionID="ses_new", model=other_model))
-    assert _datas(server.posts, "external_model_change") == [{"model": "openai/gpt-5"}]
 
 
 # --- history seeding --------------------------------------------------------

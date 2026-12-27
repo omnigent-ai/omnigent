@@ -289,7 +289,7 @@ async def test_cancelled_model_switch_finishes_its_cache_write_before_returning(
 async def test_model_switch_racing_a_web_target_change_is_applied_to_the_new_target(
     tmp_path: Path,
 ) -> None:
-    """A model applied to the old target is not recorded once the web target moves."""
+    """A model applied to one target is neither recorded for nor reused by another."""
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
     write_bridge_state(
@@ -301,12 +301,16 @@ async def test_model_switch_racing_a_web_target_change_is_applied_to_the_new_tar
     client = _FakeClient()
     record_set_model = client.set_model
 
-    async def _move_target_after_set_model(session_id: str, **kwargs: Any) -> None:
+    moved_target = False
+
+    async def _move_target_after_first_set_model(session_id: str, **kwargs: Any) -> None:
+        nonlocal moved_target
         await record_set_model(session_id, **kwargs)
-        if session_id == "ses_1":
+        if not moved_target:
+            moved_target = True
             update_opencode_session_id(bridge_dir, "ses_2")
 
-    client.set_model = _move_target_after_set_model  # type: ignore[method-assign]
+    client.set_model = _move_target_after_first_set_model  # type: ignore[method-assign]
     transport = OpenCodeHttpTransport(bridge_dir=bridge_dir, client_factory=lambda: client)
 
     await transport.send_prompt("ses_1", NativePrompt(text="a", model="acme/model-a"))
@@ -316,7 +320,13 @@ async def test_model_switch_racing_a_web_target_change_is_applied_to_the_new_tar
     await transport.send_prompt("ses_2", NativePrompt(text="b", model="acme/model-a"))
     state = read_bridge_state(bridge_dir)
     assert state is not None and state.last_applied_model == "acme/model-a"
+
+    # A prompt still bound for the old target cannot reuse the new target's cache.
+    await transport.send_prompt("ses_1", NativePrompt(text="c", model="acme/model-a"))
+    state = read_bridge_state(bridge_dir)
+    assert state is not None and state.last_applied_model == "acme/model-a"
     assert [call[1] for call in client.calls if call[0] == "set_model"] == [
         ("ses_1", "acme", "model-a"),
         ("ses_2", "acme", "model-a"),
+        ("ses_1", "acme", "model-a"),
     ]

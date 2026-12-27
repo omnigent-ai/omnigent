@@ -7950,6 +7950,50 @@ async def test_native_final_item_retires_server_preview_without_text_matching(
     ]
 
 
+async def test_committing_one_stream_keeps_a_concurrent_streams_preview(
+    client: httpx.AsyncClient,
+) -> None:
+    """An item naming its stream retires only that preview; the other stream still replays."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    session_id = session["id"]
+    for message_id, delta in (("m_a", "Root A done"), ("m_b", "Root B is still")):
+        preview = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_output_text_delta",
+                "data": {"delta": delta, "message_id": message_id, "index": 0, "final": False},
+            },
+        )
+        assert preview.status_code == 202
+
+    completed = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "message",
+                "response_id": "resp_1",
+                "message_id": "m_a",
+                "item_data": {
+                    "role": "assistant",
+                    "agent": "opencode",
+                    "content": [{"type": "output_text", "text": "Root A done"}],
+                },
+            },
+        },
+    )
+    assert completed.status_code == 202
+    assert inflight_text.snapshot_for(session_id) == [
+        {
+            "type": "response.output_text.delta",
+            "delta": "Root B is still",
+            "message_id": "m_b",
+            "index": 0,
+        }
+    ]
+
+
 @pytest.mark.parametrize(
     "bad_data,expected_msg",
     [
