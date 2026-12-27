@@ -291,7 +291,7 @@ describe("keepStreamedLiveness", () => {
     });
 
     const projFetch = deferredFetch();
-    const projRequest = fetchProjectSessionsPage("Alpha");
+    const projRequest = fetchProjectSessionsPage("Alpha", new QueryClient());
     noteStreamLiveness([{ id: "sess_proj_race", runner_online: false, host_online: true }]);
     projFetch.respond([
       livenessRow("sess_proj", { runner_id: "runner_3", host_id: "host_1" }),
