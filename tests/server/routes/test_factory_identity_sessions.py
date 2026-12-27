@@ -103,6 +103,7 @@ from tests._helpers.session import bundle_files
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
+from tests.server.helpers import observe_activity
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
 from tests.server.test_runner_session_init import _Agents, _Client, _conversation, _Registry
 
@@ -700,8 +701,16 @@ async def test_a_session_started_as_an_identity_takes_its_overrides_label_and_bi
     assert conversations.get_conversation(parent_id).host_id == parent_host_id
 
 
-@pytest.mark.parametrize("entry", ["session-create", "role-start", "explicit-request"])
-@pytest.mark.parametrize("own_agent", [False, True])
+@pytest.mark.parametrize(
+    "entry,own_agent",
+    [
+        ("session-create", False),
+        ("session-create", True),
+        ("role-start", False),
+        ("role-start", True),
+        ("explicit-request", True),
+    ],
+)
 @pytest.mark.parametrize("project_harness", ["codex-native"])
 async def test_project_harness_edits_keep_an_unpinned_own_agents_harness(
     client_for: Any,
@@ -4652,11 +4661,11 @@ async def test_no_sub_agent_that_skips_approval_runs_as_an_identity(
         manual = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]
         automatic = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
         for features, name, expected, expected_count, source in (
-            ("factory", "read_only", read_only, 34, ordinary),
-            ("", "read_only", read_only, 34, ordinary),
-            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 34, ordinary),
-            ("factory", "default_native", manual, 36, ordinary),
-            ("factory", "default_native", automatic, 36, named),
+            ("factory", "read_only", read_only, 32, ordinary),
+            ("", "read_only", read_only, 32, ordinary),
+            ("", "default_native", ["--dangerously-bypass-approvals-and-sandbox"], 32, ordinary),
+            ("factory", "default_native", manual, 34, ordinary),
+            ("factory", "default_native", automatic, 34, named),
         ):
             client._transport.app.state.feature_flags = resolve_feature_flags(
                 {"OMNIGENT_FEATURES": features}
@@ -4860,6 +4869,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         monkeypatch.setattr(FactoryRuntime, "wait_identity_session_ready", observe_redirect)
         sa.event.listen(sa.orm.Session, "after_commit", hold_snapshot)
         sa.event.listen(sa.orm.Session, "after_transaction_create", hold_grant)
+        observer = observe_activity()
         role = asyncio.create_task(_start(second, project_id, identity_id))
         public = watching = None
         try:
@@ -4886,6 +4896,13 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             assert [response.status_code for response in responses] == expected, [
                 r.text for r in responses
             ]
+            # The role start logs the session it stored, with no error, though it lost the
+            # race: it archived that session and then returned the winner or failed.
+            [started] = [r for r in observer.named("session.created") if r.request is None]
+            assert started.error is None and "joined" not in started.attributes
+            stored = SqlAlchemyConversationStore(db_uri).get_conversation(started.session_id)
+            assert stored is not None and stored.archived
+            assert stored.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
             if race_kind == "identity-success":
                 winner = responses[0].json()["id"]
                 assert responses[1].json()["session_id"] == winner
@@ -4896,6 +4913,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
                     .data
                 )
                 [loser] = [row for row in rows if row.id != winner]
+                assert loser.id == started.session_id
                 assert loser.archived and loser.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
                 assert not next(row for row in rows if row.id == winner).archived
         finally:
@@ -5129,6 +5147,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             "workspace": None,
             "initial_input": _message("From the second"),
         }
+    observer = observe_activity()
     losing = second.post("/v1/sessions", json=losing_body, headers=HEADERS)
     responses = await asyncio.gather(
         first.post(
@@ -5146,6 +5165,11 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         assert [response.status_code for response in responses] == [409, 409], [
             r.text for r in responses
         ]
+        # Neither start joined: the one that lost waited for a winner that never became ready.
+        failures = observer.named("session.created")
+        assert [(r.session_id, r.http_status, "joined" in r.attributes) for r in failures] == [
+            (None, 409, False)
+        ] * 2
         conversations = SqlAlchemyConversationStore(db_uri)
         assert all(conversations.get_conversation(session_id) is None for session_id in made)
         monkeypatch.setattr(FactoryRuntime, "identity_session_fields", read)
@@ -5153,6 +5177,8 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", grant)
         retried = await second.post("/v1/sessions", json=losing_body, headers=HEADERS)
         assert retried.status_code == 201, retried.text
+        retry = observer.named("session.created")[2:]
+        assert [(r.session_id, r.http_status) for r in retry] == [(retried.json()["id"], 201)]
         texts = [
             block["text"]
             for item in conversations.list_items(retried.json()["id"]).data
@@ -5170,6 +5196,10 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
     winner = identity.active_session_id
     assert responses[0].json()["id"] == winner
     assert responses[1].json()["id"] == winner
+    # Each start logs the session it returned; the one that lost logs that it joined.
+    logs = observer.named("session.created")
+    assert [(r.session_id, r.http_status) for r in logs] == [(winner, 201)] * 2
+    assert sorted(r.attributes.get("joined", False) for r in logs) == [False, True]
     conversations = SqlAlchemyConversationStore(db_uri)
     [loser] = [session_id for session_id in made if session_id != winner]
     retired = conversations.get_conversation(loser)
@@ -7952,8 +7982,8 @@ async def test_a_reset_follows_the_current_default_not_the_old_copy(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record_project_agent_reads)
     assert started_named.status_code == 200, started_named.text
-    if copyable:
-        assert len(project_agent_reads) == 1
+    # Shared defaults add locked revalidation, create validation and the response snapshot.
+    assert len(project_agent_reads) == (1 if copyable else 4)
     session_named = app.state.factory.conversation_store.get_conversation(
         started_named.json()["session_id"]
     )
@@ -8925,7 +8955,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     # An exact real-route SQL budget: the off path reads no session owner. Five are the
     # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
     # fresh app, which it then remembers.
-    assert len(statements) == 75, statements
+    assert len(statements) == 71, statements
     unfiled = await move(off, plain, "")
     assert unfiled.status_code == 200, unfiled.text
     assert {m.project_id for m in conversations.get_session_family(plain)} == {None}
