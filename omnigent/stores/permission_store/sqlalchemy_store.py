@@ -1383,6 +1383,42 @@ class SqlAlchemyPermissionStore(PermissionStore):
         ]
         return max(levels, key=level_rank) if levels else None
 
+    def get_permission_levels(
+        self, user_id: str | None, conversation_ids: list[str]
+    ) -> dict[str, int | None]:
+        if (
+            type(self).get is not SqlAlchemyPermissionStore.get
+            or type(self).get_permission_level
+            is not SqlAlchemyPermissionStore.get_permission_level
+            or type(self).list_for_sessions is not SqlAlchemyPermissionStore.list_for_sessions
+        ):
+            return super().get_permission_levels(user_id, conversation_ids)
+        levels: dict[str, int | None] = dict.fromkeys(conversation_ids)
+        if user_id is None or not conversation_ids:
+            return levels
+        grants = self.list_for_sessions(conversation_ids, user_id=user_id)
+        for session_id, rows in grants.items():
+            levels[session_id] = rows[0].level if rows else None
+        unresolved = [
+            key for key, level in levels.items() if not level_satisfies(level, LEVEL_OWNER)
+        ]
+        if not unresolved:
+            return levels
+        if effective_admin(self.is_admin(user_id)):
+            return dict.fromkeys(conversation_ids, LEVEL_OWNER)
+        public = self.list_for_sessions(unresolved, user_id=RESERVED_USER_PUBLIC)
+        for session_id, rows in public.items():
+            candidates = [
+                level
+                for level in (
+                    levels[session_id],
+                    effective_public_level(rows[0].level if rows else None),
+                )
+                if level is not None
+            ]
+            levels[session_id] = max(candidates, key=level_rank) if candidates else None
+        return levels
+
     def _resolve_cache_lookup(self, conversation_id: str, user_id: str) -> ResolvedAccess | None:
         """Return a live cached resolve_access result, or ``None`` on miss/expiry."""
         now = self._resolve_cache_clock()

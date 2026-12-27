@@ -876,6 +876,7 @@ async def test_role_continuations_detach_only_deleted_identities(
         ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     )
     from tests.server.integration._session_continuation import (
+        _RUNNER_ID,
         continue_session,
         create_placed_session,
         install_live_runner,
@@ -892,6 +893,7 @@ async def test_role_continuations_detach_only_deleted_identities(
         client,
         store,
         host=False,
+        **({"runner_id": None} if identity_state == "deleted_project" else {}),
         executor={"config": {"harness": "claude-sdk", "permission_mode": "default"}},
     )
     store.set_conversation_project(source_id, project_id)
@@ -906,10 +908,12 @@ async def test_role_continuations_detach_only_deleted_identities(
     if identity_state == "deleted_identity":
         assert identities.delete_identity(project_id, identity.id, actor_user_id=None)
     elif identity_state == "deleted_project":
+        cleaned = await client.post(f"/v1/projects/{project_id}/sessions:cleanup")
+        assert cleaned.status_code == 200 and cleaned.json()["remaining"] is False, cleaned.text
         deleted = await client.delete(f"/v1/projects/{project_id}")
         assert deleted.status_code == 200, deleted.text
-        if command == "native":
-            store.set_conversation_project(source_id, None)
+        resumed = await client.patch(f"/v1/sessions/{source_id}", json={"archived": False})
+        assert resumed.status_code == 200, resumed.text
     elif identity_state == "globally_disabled":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     elif identity_state == "stale":
@@ -943,6 +947,8 @@ async def test_role_continuations_detach_only_deleted_identities(
                     headers={RUNNER_TUNNEL_TOKEN_HEADER: token},
                 )
             else:
+                if identity_state == "deleted_project":
+                    store.replace_runner_id(source_id, _RUNNER_ID)
                 response = await continue_session(client, store, source_id, command)
     if identity_state == "globally_disabled":
         assert not any("project_identities" in statement for statement in statements)
@@ -1044,8 +1050,8 @@ async def test_project_delete_rechecks_tickets_before_removing_other_data(
         insert_ticket(target)
         return remaining
 
-    def insert_after_prepare(project: Project) -> bool:
-        ready = prepare(project)
+    def insert_after_prepare(project: Project, *, require_empty: bool = False) -> bool:
+        ready = prepare(project, require_empty=require_empty)
         assert ready
         insert_ticket(project.id)
         return ready

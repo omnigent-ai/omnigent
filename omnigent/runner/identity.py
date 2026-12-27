@@ -86,6 +86,8 @@ RUNNER_ISOLATE_SESSION_ENV_VAR = "OMNIGENT_RUNNER_ISOLATE_SESSION"
 # Set by a launching host for its first-connect watchdog; absent for CLI-local
 # runners, which have no host watching them.
 RUNNER_CONNECT_MARKER_ENV_VAR = "OMNIGENT_RUNNER_CONNECT_MARKER"
+# Present only for server launches with Factory stop evidence enabled.
+RUNNER_STOP_EVIDENCE_ENV_VAR = "OMNIGENT_RUNNER_STOP_EVIDENCE"
 RUNNER_SIGN_IN_PENDING_WAIT_S = 150.0
 
 # Marker env var stamped into every agent-facing environment so any

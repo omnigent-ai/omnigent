@@ -2537,14 +2537,14 @@ class FactoryRuntime:
                 self._cost_buffer_closed = False
             self._stop_beta_hooks = hooks.register(self)
 
-    def prepare_project_deletion(self, project: Project) -> bool:
+    def prepare_project_deletion(self, project: Project, *, require_empty: bool = False) -> bool:
         """Drain files, folders and file comments while the project still
         exists so incomplete cleanup can retry."""
         if not self.tables_ready() or FACTORY_CONFIG_KEY not in project.config:
             return True
         if self.tickets.count_project_tickets(project.id, limit=1):
             return False
-        if not self._delete_project_files(project.id):
+        if not self._delete_project_files(project.id, require_empty=require_empty):
             return False
         return self._delete_project_file_review(project.id)
 
@@ -2625,7 +2625,7 @@ class FactoryRuntime:
             provider = provider.inner
         return isinstance(provider, SqlProjectShareProvider)
 
-    def _delete_project_files(self, project_id: str) -> bool:
+    def _delete_project_files(self, project_id: str, *, require_empty: bool = False) -> bool:
         """Delete the project's files in bounded batches; ``False`` while some remain."""
         # Imported here because the files module builds on this one.
         from omnigent.factory.file_lifecycle import FactoryFileLifecycle, scope, supported
@@ -2638,7 +2638,7 @@ class FactoryRuntime:
             original = SqlAlchemyFileStore(self._storage_location)
             # Cached lifecycles or other servers may still write the original database.
             FactoryFileLifecycle(original, self._storage_location).mark_project_deleting(
-                project_id
+                project_id, require_empty=require_empty
             )
             stores: list[FileStore] = [original]
             if self.file_store is not None:
@@ -2658,6 +2658,7 @@ class FactoryRuntime:
             self,
             project_id,
             max_batches=PROJECT_DELETE_MAX_BATCHES,
+            require_empty=require_empty,
         )
 
     def _delete_project_file_review(self, project_id: str) -> bool:

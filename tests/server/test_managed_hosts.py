@@ -4547,6 +4547,7 @@ async def test_run_managed_wake_forwards_recorded_repo(
         inference_snapshot=None,
         labels={MANAGED_REPO_LABEL_KEY: raw_repo} if raw_repo is not None else {},
         host_id="host_1",
+        project_id=None,
     )
     tracker = ManagedLaunchTracker()
     tracker.begin("conv_1")
@@ -4609,7 +4610,9 @@ async def test_wake_rendezvous_reports_sandbox_host_that_cannot_register(
     tracker.begin("conv-wake")
     state = tracker.get("conv-wake")
     assert state is not None
-    conv = SimpleNamespace(inference_snapshot=None, labels={}, host_id=first.host_id)
+    conv = SimpleNamespace(
+        inference_snapshot=None, labels={}, host_id=first.host_id, project_id=None
+    )
     conversations = SimpleNamespace(get_conversation=lambda _sid: conv)
     with pytest.raises(OmnigentError, match="still provisioning"):
         await _await_settled_managed_launch(state, conv, conversations)
@@ -5195,7 +5198,7 @@ async def test_waking_a_running_host_with_no_live_tunnel_here_resumes_it(
     assert exc.value.code == ErrorCode.WRONG_REPLICA
     assert host_store.is_online(host.host_id) is True
     # Each wake, the joined one too, ran in a task the conversation store started.
-    assert {task.get_coro().__name__ for task in started} == {"_run_managed_wake"}
+    assert {task.get_name() for task in started} == {"_run_managed_wake"}
     original = "tok-" + host.host_id[:6]
     if caller == "timer-after-host-reconnects":
         # The wake no request started leaves the running, live host alone.
@@ -7263,7 +7266,7 @@ async def test_kick_managed_wake_defers_the_classifier_to_the_wake_task(
             return super().get(agent_id)
 
     store = _RecordingStore({builtin.id: builtin})
-    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id)
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id, project_id=None)
     before = set(orchestration._managed_launch_tasks)
     orchestration._kick_managed_wake_impl(
         session_id="conv_1",
@@ -7320,7 +7323,7 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
     )
     orchestration._kick_managed_wake_impl(
         session_id="conv_wake",
-        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None),
+        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None, project_id=None),
         tracker=ManagedLaunchTracker(),
         provider="arclet",
         **shared,

@@ -4526,6 +4526,204 @@ def test_main_reports_tunnel_rejection_without_traceback(
     assert "Traceback" not in stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="runner lifetime evidence uses flock")
+@pytest.mark.parametrize(
+    "state",
+    [
+        "retained",
+        "creation_failures",
+        "factory_off",
+        "preexisting",
+        "replaced",
+        "fifo",
+        "symlink",
+        "released_live_identity",
+        "copied_live_identity",
+        "unreadable_live_identity",
+    ],
+)
+def test_main_retains_lifetime_lock_until_process_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    import subprocess
+    from textwrap import indent
+
+    import psutil
+
+    from omnigent.host.connect import _build_runner_env
+    from omnigent.runner.identity import RUNNER_STOP_EVIDENCE_ENV_VAR
+    from omnigent.runner.lifetime_lock import (
+        runner_lifetime_lock_path,
+        runner_lifetime_lock_proves_exit,
+    )
+    from tests._helpers.runner_lifetime import runner_lifetime_process
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "")
+    monkeypatch.setenv("OMNIGENT_RUNNER_LAUNCH_HARNESS", "")
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    log_directory = tmp_path / "logs"
+    log_directory.mkdir()
+    runner_id = "a" * 32
+    lock_path = runner_lifetime_lock_path(log_directory, runner_id)
+    (log_directory / f"runner-{runner_id}.locking").touch()
+    assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+    with pytest.raises(ValueError, match="invalid runner id"):
+        runner_lifetime_lock_path(log_directory, "../outside")
+    bootstrap = (
+        "from omnigent.runner._entry import main\n"
+        "try:\n"
+        "    main()\n"
+        "except RuntimeError as error:\n"
+        "    if str(error) != "
+        "'RUNNER_SERVER_URL is required for the runner WebSocket tunnel':\n"
+        "        raise\n"
+        "else:\n"
+        "    raise AssertionError('missing server URL must stop startup')\n"
+    )
+    lock_failure = state == "creation_failures"
+    if state == "preexisting":
+        lock_path.touch()
+    if state in {"released_live_identity", "unreadable_live_identity"}:
+        bootstrap = (
+            "import os\n"
+            "from omnigent.runner.lifetime_lock import acquire_runner_lifetime_lock\n"
+            "descriptor = acquire_runner_lifetime_lock()\n"
+            "assert descriptor is not None\n"
+            "os.close(descriptor)\n"
+        )
+    environment = _build_runner_env(
+        {RUNNER_STOP_EVIDENCE_ENV_VAR: "1"},
+        server_url="",
+        runner_id=runner_id,
+        binding_token="token",
+        workspace=str(tmp_path),
+        parent_pid=os.getpid(),
+        session_env={RUNNER_STOP_EVIDENCE_ENV_VAR: "1"},
+        stop_evidence=state != "factory_off",
+    )
+    assert (RUNNER_STOP_EVIDENCE_ENV_VAR in environment) is (state != "factory_off")
+    if lock_failure:
+        if os.geteuid() == 0:
+            pytest.skip("root can write to directories without write permission")
+        bootstrap = (
+            "import io, logging, os\n"
+            "from pathlib import Path\n"
+            "from omnigent.runner.lifetime_lock import acquire_runner_lifetime_lock\n"
+            "marker = Path(os.environ['OMNIGENT_RUNNER_CONNECT_MARKER'])\n"
+            "temporary = marker.with_suffix(f'.{os.getpid()}.locking')\n"
+            "warnings = io.StringIO()\n"
+            "handler = logging.StreamHandler(warnings)\n"
+            "logging.getLogger('omnigent.runner.lifetime_lock').addHandler(handler)\n"
+            "for failure in ('temporary_exists', 'unwritable_directory'):\n"
+            "    try:\n"
+            "        if failure == 'temporary_exists':\n"
+            "            temporary.touch()\n"
+            "        else:\n"
+            "            marker.parent.chmod(0o500)\n"
+            "        warnings.seek(0)\n"
+            "        warnings.truncate()\n"
+            "        assert acquire_runner_lifetime_lock() is None\n"
+            "        assert warnings.getvalue().count('Runner lifetime lock unavailable') == 1\n"
+            + indent(bootstrap, "        ")
+            + "        assert warnings.getvalue().count('Runner lifetime lock unavailable') == 2\n"
+            "    finally:\n"
+            "        marker.parent.chmod(0o700)\n"
+            "        temporary.unlink(missing_ok=True)\n"
+        )
+    with runner_lifetime_process(
+        log_directory,
+        runner_id,
+        bootstrap=bootstrap,
+        env={RUNNER_STOP_EVIDENCE_ENV_VAR: environment.get(RUNNER_STOP_EVIDENCE_ENV_VAR)},
+    ) as process:
+        assert lock_path.exists() is (not lock_failure and state != "factory_off")
+        if state in {"replaced", "fifo", "symlink"}:
+            lock_path.unlink()
+            if state == "replaced":
+                lock_path.touch()
+            elif state == "fifo":
+                os.mkfifo(lock_path)
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "from pathlib import Path; "
+                        "from omnigent.runner.lifetime_lock import "
+                        "runner_lifetime_lock_proves_exit; "
+                        f"assert not runner_lifetime_lock_proves_exit("
+                        f"Path({str(log_directory)!r}), {runner_id!r})",
+                    ],
+                    check=True,
+                    timeout=2,
+                )
+            else:
+                target = log_directory / "other.lock"
+                target.write_text("1 0\n")
+                lock_path.symlink_to(target)
+        if state in {
+            "preexisting",
+            "released_live_identity",
+            "copied_live_identity",
+            "unreadable_live_identity",
+        }:
+            from omnigent.inner._proc import process_create_time
+
+            pid, create_time = lock_path.read_text().split()
+            assert int(pid) == process.pid
+            assert float(create_time) == process_create_time(process.pid)
+        if state == "copied_live_identity":
+            identity = lock_path.read_bytes()
+            original_inode = lock_path.stat().st_ino
+            lock_path.unlink()
+            lock_path.write_bytes(identity)
+            assert lock_path.stat().st_ino != original_inode
+        with monkeypatch.context() as process_probe:
+            if state == "unreadable_live_identity":
+
+                def unreadable_process(pid: int) -> psutil.Process:
+                    assert pid == process.pid
+                    raise psutil.AccessDenied(pid)
+
+                process_probe.setattr(psutil, "Process", unreadable_process)
+            assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+        process.kill()
+        process.wait(timeout=5)
+    if lock_failure or state == "factory_off":
+        assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+        assert not lock_path.exists()
+        return
+    if state in {"replaced", "fifo", "symlink"}:
+        assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+        return
+    assert runner_lifetime_lock_proves_exit(log_directory, runner_id)
+    assert runner_lifetime_lock_proves_exit(log_directory, runner_id)
+    assert lock_path.exists()
+    if state == "released_live_identity":
+        identity = lock_path.read_bytes()
+        for invalid in (
+            b"",
+            b"invalid",
+            b"1 nan",
+            b"1 inf",
+            b"-1 0",
+            b"1 -1",
+            b"1 0 " + b" " * 256,
+            b"\xff",
+        ):
+            lock_path.write_bytes(invalid)
+            assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+        lock_path.write_bytes(identity)
+        alias_path = log_directory / "alias.lock"
+        os.link(lock_path, alias_path)
+        assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+        alias_path.unlink()
+        assert runner_lifetime_lock_proves_exit(log_directory, runner_id)
+    lock_path.unlink()
+    assert not runner_lifetime_lock_proves_exit(log_directory, runner_id)
+    assert not lock_path.exists()
+
+
 def test_main_configures_runner_process_logging(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

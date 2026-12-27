@@ -85,6 +85,8 @@ CAP_CODEX_SIDE_CHAT_RESUME = "codex_side_chat_resume"
 CAP_CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
 # The host answers ``host.mcp_servers`` with its user-level MCP inventory:
 CAP_MCP_INVENTORY = "mcp_inventory"
+# Exact session and generation teardown evidence, retained after process exit.
+CAP_SESSION_STOP_STATUS = "session_stop_status"
 CAP_HARNESS_STARTUP = "harness_startup"
 CAP_PLUGINS = "plugins"
 CAP_SKILL_CONTENT = "skill_content"
@@ -155,6 +157,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_MCP_REGISTRY,
     CAP_TCP_EGRESS,
     CAP_MCP_INVENTORY,
+    CAP_SESSION_STOP_STATUS,
     CAP_HARNESS_STARTUP,
     CAP_REFRESH_HARNESSES,
     CAP_WORKTREE_CREATE_BUDGET,
@@ -295,6 +298,8 @@ class HostFrameKind(str, Enum):
     STOP_RUNNER = "host.stop_runner"
     STOP_RUNNER_RESULT = "host.stop_runner_result"
     RUNNER_EXITED = "host.runner_exited"
+    SESSION_STOP_STATUS = "host.session_stop_status"
+    SESSION_STOP_STATUS_RESULT = "host.session_stop_status_result"
     RUNNER_STATUS = "host.runner_status"
     RUNNER_STATUS_RESULT = "host.runner_status_result"
     STAT = "host.stat"
@@ -536,6 +541,8 @@ class HostLaunchRunnerFrame:
         falls back to stopping every runner launched for ``session_id``; an
         empty tuple stops none, e.g. after /clear moved the old runner to
         another session.
+    :param stop_evidence: Hold persistent runner exit evidence for this launch.
+        Absent or false preserves startup without a lifetime lock.
     :param session_env_handoff_id: Opaque ID of the launching CLI's local
         forwarded-environment handoff, e.g. ``"3qA0x_7Kp2..."``. ``None`` when
         no CLI handed values to this launch, as for a server-driven restart.
@@ -552,6 +559,7 @@ class HostLaunchRunnerFrame:
     mcp_disabled_servers_active_harnesses: list[str] | None = None
     session_env_handoff_id: str | None = None
     recovery: bool = False
+    stop_evidence: bool = False
 
 
 @dataclass
@@ -595,10 +603,12 @@ class HostStopRunnerFrame:
         e.g. ``"req_def456"``.
     :param runner_id: Runner to stop, e.g.
         ``"runner_token_abc123..."``.
+    :param stop_evidence: Include exact-generation exit confirmation for cleanup.
     """
 
     request_id: str
     runner_id: str
+    stop_evidence: bool = False
 
 
 @dataclass
@@ -610,11 +620,13 @@ class HostStopRunnerResultFrame:
     :param status: ``"stopped"`` or ``"failed"``.
     :param error: Error message when ``status`` is ``"failed"``.
         ``None`` on success.
+    :param exit_confirmed: Process exit was observed; omitted for legacy stop callers.
     """
 
     request_id: str
     status: str
     error: str | None = None
+    exit_confirmed: bool | None = None
 
 
 @dataclass
@@ -686,6 +698,25 @@ class HostRunnerStatusResultFrame:
     """
 
     request_id: str
+    status: str
+
+
+@dataclass
+class HostSessionStopStatusFrame:
+    """Server → host: ask for teardown evidence for one session generation."""
+
+    request_id: str
+    session_id: str
+    runner_id: str
+
+
+@dataclass
+class HostSessionStopStatusResultFrame:
+    """Host → server: stopped, teardown_in_progress, running, or unknown."""
+
+    request_id: str
+    session_id: str
+    runner_id: str
     status: str
 
 
@@ -2141,6 +2172,8 @@ HostFrame = (
     | HostStopRunnerFrame
     | HostStopRunnerResultFrame
     | HostRunnerExitedFrame
+    | HostSessionStopStatusFrame
+    | HostSessionStopStatusResultFrame
     | HostRunnerStatusFrame
     | HostRunnerStatusResultFrame
     | HostStatFrame
@@ -2371,6 +2404,8 @@ def encode_host_frame(frame: HostFrame) -> str:
             )
         if frame.scheduled_run is not None:
             payload["scheduled_run"] = frame.scheduled_run.model_dump()
+        if frame.stop_evidence:
+            payload["stop_evidence"] = True
         if frame.recovery:
             payload["recovery"] = True
         if frame.superseded_runner_ids is not None:
@@ -2389,22 +2424,24 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostStopRunnerFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.STOP_RUNNER.value,
-                "request_id": frame.request_id,
-                "runner_id": frame.runner_id,
-            }
-        )
+        payload = {
+            "kind": HostFrameKind.STOP_RUNNER.value,
+            "request_id": frame.request_id,
+            "runner_id": frame.runner_id,
+        }
+        if frame.stop_evidence:
+            payload["stop_evidence"] = True
+        return _encode_payload(payload)
     if isinstance(frame, HostStopRunnerResultFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.STOP_RUNNER_RESULT.value,
-                "request_id": frame.request_id,
-                "status": frame.status,
-                "error": frame.error,
-            }
-        )
+        payload = {
+            "kind": HostFrameKind.STOP_RUNNER_RESULT.value,
+            "request_id": frame.request_id,
+            "status": frame.status,
+            "error": frame.error,
+        }
+        if frame.exit_confirmed is not None:
+            payload["exit_confirmed"] = frame.exit_confirmed
+        return _encode_payload(payload)
     if isinstance(frame, HostRunnerExitedFrame):
         return _encode_payload(
             {
@@ -2430,6 +2467,20 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "status": frame.status,
             }
         )
+    if isinstance(frame, HostSessionStopStatusFrame | HostSessionStopStatusResultFrame):
+        stop_status_payload: _JsonObject = {
+            "kind": (
+                HostFrameKind.SESSION_STOP_STATUS_RESULT.value
+                if isinstance(frame, HostSessionStopStatusResultFrame)
+                else HostFrameKind.SESSION_STOP_STATUS.value
+            ),
+            "request_id": frame.request_id,
+            "session_id": frame.session_id,
+            "runner_id": frame.runner_id,
+        }
+        if isinstance(frame, HostSessionStopStatusResultFrame):
+            stop_status_payload["status"] = frame.status
+        return _encode_payload(stop_status_payload)
     if isinstance(frame, HostStatFrame):
         return _encode_payload(
             {
@@ -3536,6 +3587,19 @@ def _decode_known_host_frame(
             return _decode_stop_runner_result(msg)
         case HostFrameKind.RUNNER_EXITED:
             return _decode_runner_exited(msg)
+        case HostFrameKind.SESSION_STOP_STATUS:
+            return HostSessionStopStatusFrame(
+                request_id=_required_str(msg, "request_id"),
+                session_id=_required_str(msg, "session_id"),
+                runner_id=_required_str(msg, "runner_id"),
+            )
+        case HostFrameKind.SESSION_STOP_STATUS_RESULT:
+            return HostSessionStopStatusResultFrame(
+                request_id=_required_str(msg, "request_id"),
+                session_id=_required_str(msg, "session_id"),
+                runner_id=_required_str(msg, "runner_id"),
+                status=_required_str(msg, "status"),
+            )
         case HostFrameKind.RUNNER_STATUS:
             return _decode_runner_status(msg)
         case HostFrameKind.RUNNER_STATUS_RESULT:
@@ -4011,6 +4075,7 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
     return HostLaunchRunnerFrame(
         request_id=_required_str(msg, "request_id"),
         recovery=_optional_bool(msg, "recovery"),
+        stop_evidence=_optional_bool(msg, "stop_evidence"),
         binding_token=_required_str(msg, "binding_token"),
         workspace=_required_str(msg, "workspace"),
         session_id=_optional_nullable_str(msg, "session_id"),
@@ -4059,6 +4124,7 @@ def _decode_stop_runner(msg: _JsonObject) -> HostStopRunnerFrame:
     return HostStopRunnerFrame(
         request_id=_required_str(msg, "request_id"),
         runner_id=_required_str(msg, "runner_id"),
+        stop_evidence=_optional_bool(msg, "stop_evidence"),
     )
 
 
@@ -4074,6 +4140,9 @@ def _decode_stop_runner_result(
         request_id=_required_str(msg, "request_id"),
         status=_required_str(msg, "status"),
         error=_optional_nullable_str(msg, "error"),
+        exit_confirmed=(
+            _required_bool(msg, "exit_confirmed") if "exit_confirmed" in msg else None
+        ),
     )
 
 

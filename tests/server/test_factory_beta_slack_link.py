@@ -1004,6 +1004,8 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
     # So does deleting the project: its claim stays for the sweep to release, and
     # another project takes the channel over meanwhile, which its audit says.
     await linked(first)
+    cleaned = await client.post(f"/v1/projects/{first}/sessions:cleanup")
+    assert cleaned.status_code == 200 and cleaned.json()["remaining"] is False, cleaned.text
     assert (await client.delete(f"/v1/projects/{first}")).is_success
     claim = _claim(app)
     assert claim is not None and claim["project_id"] == first

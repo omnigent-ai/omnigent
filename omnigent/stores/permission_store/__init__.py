@@ -483,6 +483,15 @@ class PermissionStore(ABC):
         """
         ...
 
+    def get_permission_levels(
+        self, user_id: str | None, conversation_ids: list[str]
+    ) -> dict[str, int | None]:
+        """Read live levels, retaining deployment overrides of individual lookups."""
+        return {
+            session_id: self.get_permission_level(user_id, session_id)
+            for session_id in conversation_ids
+        }
+
     @abstractmethod
     def resolve_access(
         self,

@@ -90,6 +90,10 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.managed_hosts import parse_project_repository
+from omnigent.server.project_session_cleanup import (
+    UnlaunchedReceiptGuard,
+    runner_binding_options,
+)
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
@@ -1396,7 +1400,10 @@ def create_hosts_router(
                     exc_info=True,
                 )
 
-        from omnigent.stores.conversation_store import ProfileHostBinding
+        from omnigent.stores.conversation_store import (
+            CleanupArchivedLaunchError,
+            ProfileHostBinding,
+        )
 
         profile_binding: ProfileHostBinding | None = None
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -1536,8 +1543,11 @@ def create_hosts_router(
                     workspace = worktree.workspace or worktree.worktree_path
                     git_branch = worktree.branch
 
+            binding_options = await runner_binding_options(
+                getattr(request.app.state, "factory", None), target.conv
+            )
             try:
-                await host_registry.admit_launch(
+                voided = await host_registry.admit_launch(
                     conn,
                     body.session_id,
                     allow_unbound=True,
@@ -1547,84 +1557,97 @@ def create_hosts_router(
                 await _rollback_worktree()
                 raise
 
-            bound = host_profile is not None or await asyncio.to_thread(
-                conversation_store.set_runner_id,
-                body.session_id,
-                runner_id,
-            )
-            if not bound:
-                await _rollback_worktree()
-                raise HTTPException(
-                    status_code=400,
-                    detail="session already has a runner bound",
-                )
+            # A profiled launch binds in persist_binding, whose own guard takes the token.
+            async with UnlaunchedReceiptGuard(conversation_store, voided) as unlaunched:
+                refusal = "session already has a runner bound"
+                try:
+                    bound = host_profile is not None or await asyncio.to_thread(
+                        conversation_store.set_runner_id,
+                        body.session_id,
+                        runner_id,
+                        **binding_options,
+                    )
+                except CleanupArchivedLaunchError as error:
+                    bound, refusal = False, error.message
+                if not bound:
+                    await _rollback_worktree()
+                    raise HTTPException(status_code=400, detail=refusal)
+                unlaunched.disarm()
 
             async def persist_binding() -> None:
                 """Record cleanup identity before making the new binding visible."""
                 nonlocal profile_binding
-                if worktree is not None:
-                    from omnigent.server.routes._host_worktree import (
-                        WORKTREE_ROOT_LABEL_KEY,
-                        worktree_root_fingerprint,
-                    )
-
-                    root = worktree.worktree_path
-                    await asyncio.to_thread(
-                        conversation_store.set_labels,
-                        body.session_id,
-                        {WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint(root)},
-                    )
-                elif body.git is not None and body.git.existing_worktree:
-                    from omnigent.server.routes._host_worktree import (
-                        WORKTREE_ROOT_LABEL_KEY,
-                        recorded_worktree_root,
-                    )
-
-                    fingerprint = target.conv.labels.get(WORKTREE_ROOT_LABEL_KEY)
-                    if (
-                        fingerprint is not None
-                        and recorded_worktree_root(workspace, fingerprint) is None
-                    ):
-                        await asyncio.to_thread(
-                            conversation_store.delete_label,
-                            body.session_id,
+                # This task outlives a cancelled request, so it owns the profiled bind's token.
+                async with UnlaunchedReceiptGuard(
+                    conversation_store, voided if host_profile is not None else None
+                ) as unlaunched:
+                    if worktree is not None:
+                        from omnigent.server.routes._host_worktree import (
                             WORKTREE_ROOT_LABEL_KEY,
+                            worktree_root_fingerprint,
                         )
-                if host_profile is not None:
-                    try:
-                        profile_binding = await asyncio.to_thread(
-                            conversation_store.get_profile_host_binding, body.session_id
-                        )
-                        tunnels = getattr(request.app.state, "tunnel_registry", None)
-                        if (
-                            profile_binding.runner_id is not None
-                            and tunnels is not None
-                            and tunnels.get(profile_binding.runner_id) is not None
-                        ):
-                            raise HTTPException(
-                                status_code=409, detail="The previous runner is still connected"
-                            )
+
+                        root = worktree.worktree_path
                         await asyncio.to_thread(
-                            conversation_store.bind_profiled_host,
+                            conversation_store.set_labels,
+                            body.session_id,
+                            {WORKTREE_ROOT_LABEL_KEY: worktree_root_fingerprint(root)},
+                        )
+                    elif body.git is not None and body.git.existing_worktree:
+                        from omnigent.server.routes._host_worktree import (
+                            WORKTREE_ROOT_LABEL_KEY,
+                            recorded_worktree_root,
+                        )
+
+                        fingerprint = target.conv.labels.get(WORKTREE_ROOT_LABEL_KEY)
+                        if (
+                            fingerprint is not None
+                            and recorded_worktree_root(workspace, fingerprint) is None
+                        ):
+                            await asyncio.to_thread(
+                                conversation_store.delete_label,
+                                body.session_id,
+                                WORKTREE_ROOT_LABEL_KEY,
+                            )
+                    if host_profile is not None:
+                        try:
+                            profile_binding = await asyncio.to_thread(
+                                conversation_store.get_profile_host_binding, body.session_id
+                            )
+                            tunnels = getattr(request.app.state, "tunnel_registry", None)
+                            if (
+                                profile_binding.runner_id is not None
+                                and tunnels is not None
+                                and tunnels.get(profile_binding.runner_id) is not None
+                            ):
+                                # A runner is bound, so its bind already settled the receipt.
+                                raise HTTPException(
+                                    status_code=409,
+                                    detail="The previous runner is still connected",
+                                )
+                            await asyncio.to_thread(
+                                conversation_store.bind_profiled_host,
+                                body.session_id,
+                                host_id,
+                                workspace,
+                                host_profile,
+                                runner_id=runner_id,
+                                git_branch=git_branch,
+                                expected_binding=profile_binding,
+                                replace_stale_runner=True,
+                                **binding_options,
+                            )
+                        except ValueError as exc:
+                            raise HTTPException(status_code=409, detail=str(exc)) from exc
+                    else:
+                        await asyncio.to_thread(
+                            conversation_store.set_host_id,
                             body.session_id,
                             host_id,
                             workspace,
-                            host_profile,
-                            runner_id=runner_id,
-                            git_branch=git_branch,
-                            expected_binding=profile_binding,
-                            replace_stale_runner=True,
+                            git_branch,
                         )
-                    except ValueError as exc:
-                        raise HTTPException(status_code=409, detail=str(exc)) from exc
-                else:
-                    await asyncio.to_thread(
-                        conversation_store.set_host_id,
-                        body.session_id,
-                        host_id,
-                        workspace,
-                        git_branch,
-                    )
+                    unlaunched.disarm()
                 from omnigent.server.routes._sessions.helpers import (
                     _drop_claude_launch_args_from_another_host,
                 )
@@ -1677,6 +1700,7 @@ def create_hosts_router(
                 workspace=workspace,
                 session_id=body.session_id,
                 harness=harness,
+                stop_evidence=host_registry.runner_stop_evidence_enabled(),
                 mcp_disabled_servers_active_harnesses=host_registry.mcp_disabled_servers_active_harnesses(),
                 inference_config=(
                     target.conv.inference_snapshot["runtime_config"]

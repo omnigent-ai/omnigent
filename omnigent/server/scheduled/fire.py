@@ -116,7 +116,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
-from omnigent.server.host_registry import host_owner_scope
+from omnigent.server.host_registry import host_owner_scope, launch_admissions
 from omnigent.server.managed_hosts import (
     MANAGED_REPO_LABEL_KEYS,
     is_repo_workspace,
@@ -127,6 +127,11 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
+from omnigent.server.project_session_cleanup import (
+    invalidate_cleared_runner_receipt,
+    project_fence_options,
+    restore_unlaunched_receipt,
+)
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -249,6 +254,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 if TYPE_CHECKING:
     from omnigent.server.managed_hosts import ManagedLaunch, ManagedLaunchTracker
     from omnigent.spec import ExecutorSpec
+    from omnigent.stores.conversation_store import ClearedRunnerReceiptVoid
     from omnigent.stores.host_store import Host
 
 _logger = logging.getLogger(__name__)
@@ -274,6 +280,11 @@ class _PromptSendProgress:
 # A shared object rather than a flag, so a mark made in a child task is still seen.
 _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
     "scheduled_prompt_send_progress", default=None
+)
+# Set around a run's dispatch while it holds a receipt void; the connected-host launch
+# hands it to its launcher, whose guard owns it once admission records the session.
+_FIRE_RECEIPT_VOID: ContextVar[ClearedRunnerReceiptVoid | None] = ContextVar(
+    "scheduled_fire_receipt_void", default=None
 )
 
 # How long to wait for a freshly launched runner to connect before giving up on
@@ -1359,7 +1370,20 @@ async def _run_fire_for_task(
     await recorder.check()
     try:
         start_fire_stage("sandbox_create" if managed else "runner_start", session_id=conv.id)
-        await dispatch(conv, effective)
+        with launch_admissions() as admitted:
+            voided = await invalidate_cleared_runner_receipt(
+                getattr(deps.app_state, "factory", None), deps.conversation_store, conv
+            )
+            handed = _FIRE_RECEIPT_VOID.set(voided) if voided is not None else None
+            try:
+                await dispatch(conv, effective)
+            except BaseException:
+                # Before admission the void is this fire's; after it, the launcher's guard's.
+                await restore_unlaunched_receipt(deps.conversation_store, voided, admitted)
+                raise
+            finally:
+                if handed is not None:
+                    _FIRE_RECEIPT_VOID.reset(handed)
     except Exception as exc:
         # The session + grant are already persisted and owner-visible, so a
         # launch/dispatch failure still records a run — just a failed one.
@@ -3117,6 +3141,7 @@ async def _create_session_resources(
                 terminal_launch_args=launch_args,
                 labels=labels,
                 project_id=project.id if project else None,
+                **project_fence_options(factory, task.user_id),
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
@@ -3260,6 +3285,7 @@ async def _copy_source_session_for_run(
             agent_id=task.agent_id,
             created_by=task.user_id or RESERVED_USER_LOCAL,
             project_id=project_id,
+            **project_fence_options(getattr(deps.app_state, "factory", None), task.user_id),
             carry_history_into_native=carry,
             labels=labels,
             dropped_label_keys=dropped,
@@ -3764,11 +3790,15 @@ def _make_connected_host_dispatch(deps: FireDeps) -> LaunchDispatch:
                 permission_store=deps.permission_store,
             )
 
+            fire_void = _FIRE_RECEIPT_VOID.get()
+            # Without a void the launch call is unchanged.
+            void_option: dict[str, Any] = {} if fire_void is None else {"request_void": fire_void}
             attempt = await _launch_runner_on_host(
                 target.conv,
                 deps.conversation_store,
                 deps.host_registry,
                 target.conn,
+                **void_option,
             )
             if attempt.error is not None:
                 raise RuntimeError(f"host launch failed: {attempt.error}")

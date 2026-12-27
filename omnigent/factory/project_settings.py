@@ -107,6 +107,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
+    PROJECT_SESSION_CLEANUP_STARTED,
     factory_config_enabled,
 )
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
@@ -816,7 +817,13 @@ class SqlAlchemyFactorySettingsStore:
         self._committed(project)
         return project
 
-    def disable_for_cleanup(self, project_id: str, *, actor_user_id: str | None) -> Project | None:
+    def disable_for_cleanup(
+        self,
+        project_id: str,
+        *,
+        actor_user_id: str | None,
+        mark_session_cleanup: bool = False,
+    ) -> Project | None:
         """Disable an owned project even when partial deletion already removed its Lead."""
         parsed = parse_id(project_id)
         if parsed is None:
@@ -830,8 +837,15 @@ class SqlAlchemyFactorySettingsStore:
             _require_allowed(row, ["enabled"], actor_user_id, None)
             config = decode_config(row.config)
             # Flip the plain flag on the stored form, so cleanup needs no key call.
-            if factory_enabled(config):
-                config[FACTORY_CONFIG_KEY] = {**config[FACTORY_CONFIG_KEY], "enabled": False}
+            settings = config.get(FACTORY_CONFIG_KEY, {})
+            if factory_enabled(config) or (
+                mark_session_cleanup and settings.get(PROJECT_SESSION_CLEANUP_STARTED) is not True
+            ):
+                settings = dict(settings)
+                if mark_session_cleanup:
+                    settings[PROJECT_SESSION_CLEANUP_STARTED] = True
+                settings["enabled"] = False
+                config[FACTORY_CONFIG_KEY] = settings
                 row.config = encode_config(config, seal=False, enforce_limit=False)
                 row.updated_at = now_epoch()
             return project_entity(row)

@@ -838,9 +838,15 @@ def delete_ticket_files(factory: FactoryRuntime, project_id: str, ticket_id: str
             return
 
 
-def delete_project_files(factory: FactoryRuntime, project_id: str, *, max_batches: int) -> bool:
+def delete_project_files(
+    factory: FactoryRuntime, project_id: str, *, max_batches: int, require_empty: bool = False
+) -> bool:
     """Drain active and incomplete files while preserving durable retry references."""
     _files, artifacts = _stores(factory)
     return factory.file_lifecycle.drain(
-        project_id, artifacts, max_batches=max_batches, batch_size=FILE_DELETE_BATCH
+        project_id,
+        artifacts,
+        max_batches=max_batches,
+        batch_size=FILE_DELETE_BATCH,
+        require_empty=require_empty,
     )

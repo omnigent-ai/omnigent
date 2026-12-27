@@ -2260,12 +2260,9 @@ async def test_move_launch_queued_behind_a_refused_relaunch_still_starts(
     monkeypatch.setattr(env.conv_store, "get_conversation", first_read_waits)
     admissions: list[str] = []
 
-    class _Registry:
+    class _Registry(HostRegistry):
         async def admit_launch(self, conn: object, conversation_id: str, **_: object) -> None:
             admissions.append(conversation_id)
-
-        def mcp_disabled_servers_active_harnesses(self) -> tuple[str, ...]:
-            return ()
 
         def send_text(self, conn: object, text: str) -> None:
             # The runner is bound by now; the host's answer isn't under test.
@@ -4461,7 +4458,7 @@ async def test_message_relaunches_dead_managed_sandbox(
     )
     assert fake.terminated == ["sb-fake-1"]
     # The relaunch ran in a task the conversation store started.
-    assert "_run_managed_launch" in [task.get_coro().__name__ for task in started]
+    assert "_run_managed_launch" in [task.get_name() for task in started]
     # The SAME host row carries the new generation: identity stable,
     # sandbox id rolled. A new host_id here means the relaunch minted a
     # fresh host instead of preserving the session's binding.

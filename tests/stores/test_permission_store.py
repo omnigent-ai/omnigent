@@ -1327,6 +1327,7 @@ def test_get_permission_level_admin_gets_owner(
     conv = _create_conversation(db_uri)
 
     assert store.get_permission_level("admin_user", conv) == LEVEL_OWNER
+    assert store.get_permission_levels("admin_user", [conv]) == {conv: LEVEL_OWNER}
 
 
 def test_get_permission_level_public_fallback(
@@ -1384,6 +1385,10 @@ def test_get_permission_level_reads_grants_together(
     reads = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
     assert len(reads) == 2, reads
     assert all("password_hash" not in statement for statement in reads)
+    with public_sharing_policy_scope(lambda: ceiling):
+        assert store.get_permission_levels(user, [conversation_id]) == {
+            conversation_id: max(levels) if levels else None
+        }
     store.revoke(user, conversation_id)
     store.revoke(RESERVED_USER_PUBLIC, conversation_id)
     assert store.get_permission_level(user, conversation_id) is None
@@ -1401,8 +1406,14 @@ def test_get_permission_level_preserves_custom_grant_lookup(db_uri: str) -> None
     store = MappedPermissions(db_uri)
     store.grant("viewer@example.test", conversation_id, LEVEL_EDIT)
     assert store.get_permission_level("viewer@example.test", "session-alias") == LEVEL_EDIT
+    assert store.get_permission_levels("viewer@example.test", ["session-alias"]) == {
+        "session-alias": LEVEL_EDIT
+    }
     store.revoke("viewer@example.test", conversation_id)
     assert store.get_permission_level("viewer@example.test", "session-alias") is None
+    assert store.get_permission_levels("viewer@example.test", ["session-alias"]) == {
+        "session-alias": None
+    }
 
 
 # ── set_admin ─────────────────────────────────────────────────────────────────

@@ -25,13 +25,18 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.file_store.sqlalchemy_store import _effective_blob_key, _to_entity
-from omnigent.stores.project_store import FACTORY_CONFIG_KEY
-from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY, PROJECT_FILES_DELETING
+from omnigent.stores.project_store.sqlalchemy_store import (
+    decode_config,
+    encode_config,
+    lock_project,
+    require_project_empty,
+)
 
 _T = TypeVar("_T")
 
 FILES_NAMESPACE = uuid.UUID("5d0c7f3e-2b8a-4e61-9a47-0c2f6b1d8e93")
-FILES_DELETING = "files_deleting"
+FILES_DELETING = PROJECT_FILES_DELETING
 RECOVERY_BATCH = 10
 PENDING_TTL_SECONDS = 3600
 _logger = logging.getLogger(__name__)
@@ -305,13 +310,13 @@ class FactoryFileLifecycle:
             raise _conflict()
         return True
 
-    def mark_project_deleting(self, project_id: str) -> None:
+    def mark_project_deleting(self, project_id: str, *, require_empty: bool = False) -> None:
         def write(session: Session) -> None:
-            row = session.get(
-                SqlProject, (current_workspace_id(), project_id), with_for_update=True
-            )
+            row = lock_project(session, project_id)
             if row is None:
                 return
+            if require_empty:
+                require_project_empty(session, project_id)
             config = decode_config(row.config)
             settings = dict(config.get(FACTORY_CONFIG_KEY, {}))
             settings[FILES_DELETING] = True
@@ -360,9 +365,15 @@ class FactoryFileLifecycle:
                     _logger.warning("Project file recovery deferred: %s", type(exc).__name__)
 
     def drain(
-        self, project_id: str, artifacts: ArtifactStore, *, max_batches: int, batch_size: int
+        self,
+        project_id: str,
+        artifacts: ArtifactStore,
+        *,
+        max_batches: int,
+        batch_size: int,
+        require_empty: bool = False,
     ) -> bool:
-        self.mark_project_deleting(project_id)
+        self.mark_project_deleting(project_id, require_empty=require_empty)
         for _ in range(max_batches):
             remaining = batch_size
             for state in ("deleting", "pending", "active"):
