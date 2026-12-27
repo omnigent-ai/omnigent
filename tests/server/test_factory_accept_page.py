@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 from dataclasses import fields, replace
 from datetime import UTC, datetime, timedelta
@@ -377,8 +378,13 @@ def test_counter_invariant_after_accept_replay_stale_and_full(ready: Any) -> Non
     with recorded_statements(engines=[beta._engine]) as statements:
         replay = beta.accept_page(rule, rule.manager_task_id, page)
     assert replay.duplicate == PAGE_OCCURRENCE_LIMIT
-    # The dedupe lookup reads keys only, in one statement for a full page.
-    lookups = [sql for sql in statements if sql.startswith("SELECT") and " IN (" in sql]
+    # The dedupe lookup reads keys only, in one statement for a full page. Placeholders
+    # differ by driver, and psycopg's %(name)s has its own parentheses.
+    lookups = [
+        re.sub(r"%\(\w+\)s", "?", sql)
+        for sql in statements
+        if sql.startswith("SELECT") and " IN (" in sql
+    ]
     assert [sql.split(" IN (", 1)[1].split(")", 1)[0].count(",") + 1 for sql in lookups] == [
         PAGE_OCCURRENCE_LIMIT
     ]
@@ -448,13 +454,13 @@ def test_transitions_update_counts_and_keep_terminal_receipts(ready: Any) -> Non
     assert_backlog_matches_receipts(beta, rule)
 
 
-def test_transition_missing_does_not_initialize_counters(ready: Any) -> None:
+def test_transition_missing_does_not_initialize_counters(ready: Any, db_uri: str) -> None:
     beta, _, rule = ready
-    before = _docs(str(beta._engine.url), rule.project_id, 0)
+    before = _docs(db_uri, rule.project_id, 0)
     assert beta.transition_delivery(
         rule.project_id, "0" * 64, "pending", "delivered", None
     ).mismatch
-    assert _docs(str(beta._engine.url), rule.project_id, 0) == before
+    assert _docs(db_uri, rule.project_id, 0) == before
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -1106,7 +1112,9 @@ def test_stored_authority_matches_under_both_locks(ready: Any, target: Any) -> N
 @pytest.mark.parametrize(
     "change", ["authority", "paused", "provider_instance", "provider", "deleted", "legacy"]
 )
-def test_stored_authority_rejects_stale_decision(ready: Any, target: Any, change: str) -> None:
+def test_stored_authority_rejects_stale_decision(
+    ready: Any, db_uri: str, target: Any, change: str
+) -> None:
     beta, rules, rule = ready
     item = replace(occurrence(), provider_instance=rule.provider_instance)
     if change == "provider_instance":
@@ -1130,7 +1138,7 @@ def test_stored_authority_rejects_stale_decision(ready: Any, target: Any, change
         beta.put_doc(rule.project_id, "pending_delivery", key, stored)
     before = receipts(beta, rule)
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
-    counters = _docs(str(beta._engine.url), rule.project_id, 0)
+    counters = _docs(db_uri, rule.project_id, 0)
     with recorded_statements(engines=[beta._engine]) as statements:
         result = beta.transition_delivery(
             rule.project_id,
@@ -1145,7 +1153,7 @@ def test_stored_authority_rejects_stale_decision(ready: Any, target: Any, change
     )
     assert receipts(beta, rule) == before
     assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
-    assert _docs(str(beta._engine.url), rule.project_id, 0) == counters
+    assert _docs(db_uri, rule.project_id, 0) == counters
     assert_backlog_matches_receipts(beta, rule)
 
 
