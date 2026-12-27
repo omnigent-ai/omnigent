@@ -829,12 +829,10 @@ def test_recount_actual_receipt_cap_within_time_budget(ready: Any) -> None:
 LIFECYCLE_FIELDS = {
     "id",
     "revision",
-    "watcher_generation",
     "created_by",
     "created_at",
     "request_key",
     "manager_task_id",
-    "retiring_manager_task_id",
     "manager_operation",
     "desired_state",
     # What delivery does with an item, not which items a receipt may carry.
@@ -914,12 +912,10 @@ def test_lifecycle_fields_do_not_change_digest(ready: Any) -> None:
         rule,
         id=uuid.uuid4().hex,
         revision=2,
-        watcher_generation=2,
         created_by="other@example.test",
         created_at=2,
         request_key=uuid.uuid4().hex,
         manager_task_id="other",
-        retiring_manager_task_id="retiring",
         manager_operation={"state": "pending"},
         desired_state="paused",
         post_ticket_link=True,
@@ -1225,7 +1221,6 @@ def test_lost_acknowledgment_and_reassignment_around_watcher_repair(
         repaired_rule = replace(
             rule,
             manager_task_id=_task(tasks).id,
-            watcher_generation=rule.watcher_generation + 1,
             revision=rule.revision + 1,
         )
         assert rules.put(repaired_rule, expected_revision=rule.revision)
@@ -1267,7 +1262,6 @@ def test_checkpoint_progress_is_bound_to_its_source_authority(
             rule,
             revision=2,
             manager_task_id=_task(tasks).id,
-            watcher_generation=rule.watcher_generation + 1,
         )
     assert rules.put(edited, expected_revision=1)
     task = edited.manager_task_id
