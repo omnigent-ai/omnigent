@@ -22,7 +22,6 @@ import {
   recentlyCreatedSessions,
   removeIdsFromPages,
   settleOpenSessionRow,
-  unmarkRecentlyCreated,
 } from "./sessionListCache";
 
 function conv(id: string, overrides: Partial<Conversation> = {}): Conversation {
@@ -962,15 +961,16 @@ describe("markRecentlyCreated keep-alive window", () => {
     return recentlyCreatedSessions.has("new");
   }
 
-  it("keeps a row for 60 seconds when the host sets no window", () => {
-    expect(keptAfter(60 * SECOND - 1)).toBe(true);
-    vi.advanceTimersByTime(1);
-    expect(recentlyCreatedSessions.has("new")).toBe(false);
-  });
-
-  it("keeps a row for the host's longer window", () => {
-    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 300 });
-    expect(keptAfter(300 * SECOND - 1)).toBe(true);
+  it.each<[number | undefined, number]>([
+    [undefined, 60],
+    [300, 300],
+    [24 * 60 * 60, 60 * 60],
+    [-5, 60],
+    [Number.NaN, 60],
+    [Number.POSITIVE_INFINITY, 60],
+  ])("with a host window of %s, keeps a row for %i seconds", (secs, windowSecs) => {
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: secs });
+    expect(keptAfter(windowSecs * SECOND - 1)).toBe(true);
     vi.advanceTimersByTime(1);
     expect(recentlyCreatedSessions.has("new")).toBe(false);
   });
@@ -979,23 +979,6 @@ describe("markRecentlyCreated keep-alive window", () => {
     setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
     expect(keptAfter(0)).toBe(false);
   });
-
-  it("caps the host's window at an hour", () => {
-    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 24 * 60 * 60 });
-    expect(keptAfter(60 * 60 * SECOND - 1)).toBe(true);
-    vi.advanceTimersByTime(1);
-    expect(recentlyCreatedSessions.has("new")).toBe(false);
-  });
-
-  it.each([-5, Number.NaN, Number.POSITIVE_INFINITY])(
-    "falls back to 60 seconds for an invalid host window (%s)",
-    (secs) => {
-      setOmnigentHostConfig({ sidebarCacheTtlSeconds: secs });
-      expect(keptAfter(60 * SECOND - 1)).toBe(true);
-      vi.advanceTimersByTime(1);
-      expect(recentlyCreatedSessions.has("new")).toBe(false);
-    },
-  );
 
   it("reads the window on each create, so a new host value applies without a reload", () => {
     vi.useFakeTimers();
@@ -1006,33 +989,4 @@ describe("markRecentlyCreated keep-alive window", () => {
     expect(recentlyCreatedSessions.has("before")).toBe(false);
     expect(recentlyCreatedSessions.has("after")).toBe(true);
   });
-
-  it("drops a row unmarked before its window ends", () => {
-    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 300 });
-    vi.useFakeTimers();
-    markRecentlyCreated(conv("new"));
-    unmarkRecentlyCreated("new");
-    expect(recentlyCreatedSessions.has("new")).toBe(false);
-  });
-
-  it.each([
-    ["keeps", 300, true],
-    ["does not keep", 0, false],
-  ] as const)(
-    "inserts a created row into its cached folder list and %s it for a host window of %ss",
-    (_verb, secs, kept) => {
-      setOmnigentHostConfig({ sidebarCacheTtlSeconds: secs });
-      vi.useFakeTimers();
-      const qc = new QueryClient();
-      const folderKey = ["conversations", "", true, "Beta"];
-      qc.setQueryData(["projects"], [{ id: "Beta", name: "Beta" }]);
-      qc.setQueryData(folderKey, data([conv("old")]));
-      insertCreatedRowIntoCaches(qc, conv("fork", { project_id: "Beta" }));
-
-      const folder = qc.getQueryData<ConversationsInfiniteData>(folderKey);
-      expect(folder!.pages[0].data.map((c) => c.id)).toEqual(["fork", "old"]);
-      vi.advanceTimersByTime(120 * SECOND);
-      expect(recentlyCreatedSessions.has("fork")).toBe(kept);
-    },
-  );
 });

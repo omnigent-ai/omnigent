@@ -70,6 +70,7 @@ import {
 import { SidebarConfigContext, sidebarConfig } from "@/lib/sidebarConfig";
 import { PINNED_CONVERSATION_IDS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { useScopeCache } from "./useScopeCache";
+import { setOmnigentHostConfig } from "@/lib/host";
 
 vi.mock("./useSessionUpdatesConnected", () => ({ useSessionUpdatesConnected: vi.fn() }));
 
@@ -1597,6 +1598,26 @@ describe("recently-created keep-alive (project folders)", () => {
 
     expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(["conv_new", "conv_old"]);
   });
+
+  it.each<[string, number, number, string[]]>([
+    // Two minutes on is past the 60-second default, so only the host's window keeps it.
+    ["keeps", 300, 120, ["conv_new", "conv_old"]],
+    // With the window off, it isn't kept even straight away.
+    ["does not keep", 0, 0, ["conv_old"]],
+  ])(
+    "%s a just-created member in a lagging folder fetch for a host window of %i s, %i s on",
+    async (_verb, secs, afterSecs, expected) => {
+      setOmnigentHostConfig({ sidebarCacheTtlSeconds: secs });
+      onTestFinished(() => setOmnigentHostConfig({}));
+      vi.useFakeTimers({ toFake: ["setTimeout"] });
+      markRecentlyCreated(created());
+      vi.advanceTimersByTime(afterSecs * 1_000);
+      vi.useRealTimers();
+      fetchMock.mockResolvedValueOnce(listResponse(["conv_old"]));
+
+      expect(await folderIds("Sprint 42", clientWithProjects())).toEqual(expected);
+    },
+  );
 
   it("injects nothing while the folder's project id is not cached", async () => {
     markRecentlyCreated(created());
