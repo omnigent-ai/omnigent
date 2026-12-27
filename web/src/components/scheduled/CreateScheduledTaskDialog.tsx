@@ -154,11 +154,7 @@ import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry
 import { withBasePath } from "@/lib/basePath";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { isFeatureEnabled, pickerCuration, sandboxOptionLabel } from "@/lib/capabilities";
-import {
-  FactoryWatcherProvider,
-  useFactoryWatcher,
-  FACTORY_WATCHER_SETTINGS_MESSAGE,
-} from "@/hooks/useFactoryWatcher";
+import { FactoryWatcherProvider, useFactoryWatcher } from "@/hooks/useFactoryWatcher";
 import { useCreateScheduledTask, useUpdateScheduledTask } from "@/hooks/useScheduledTasks";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
 import { useWorkspaceTrustPreAnsweredHarnesses } from "@/lib/agentLabels";
@@ -320,7 +316,7 @@ export function CreateScheduledTaskDialog(
   props: ComponentProps<typeof ScheduledTaskDialogContent>,
 ) {
   return (
-    <FactoryWatcherProvider task={props.editingTask} enabled={props.open}>
+    <FactoryWatcherProvider task={props.editingTask}>
       <ScheduledTaskDialogContent {...props} />
     </FactoryWatcherProvider>
   );
@@ -2257,21 +2253,7 @@ function ScheduledTaskDialogContent({
       onChange={handleWorkerSettingsChange}
     />
   );
-  if (open && watcher.restricted)
-    return (
-      <Dialog open={open} onOpenChange={handleOpenChange}>
-        <DialogContent onCloseAutoFocus={onCloseAutoFocus}>
-          <DialogHeader>
-            <DialogTitle>Slack watcher</DialogTitle>
-            <DialogDescription>{FACTORY_WATCHER_SETTINGS_MESSAGE}</DialogDescription>
-          </DialogHeader>
-          <p className="text-sm">
-            Open the watcher from Connections to view its status and history.
-          </p>
-          <Button onClick={() => handleOpenChange(false)}>Close</Button>
-        </DialogContent>
-      </Dialog>
-    );
+  if (open && watcher.restricted) return null;
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
