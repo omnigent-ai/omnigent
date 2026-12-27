@@ -3868,6 +3868,9 @@ async def _resolve_elicitation_impl(
         return "stale"
     registration_tasks: tuple[asyncio.Task[None], ...] = ()
     verdict_delivered_to_hook = False
+    runner_forward_attempted = False
+    forward_failure: BaseException | None = None
+    forward_condition: Callable[[dict[str, Any] | None], bool] | None = None
     question_resolution_complete = False
     written_tombstone: _PreResolvedHarnessElicitation | None = None
     try:
@@ -4097,6 +4100,57 @@ async def _resolve_elicitation_impl(
                         on_accepted()
                     verdict_delivered_to_hook = True
                     harness_parked = retry_parked
+        if (
+            resolution_claim is True
+            and question_claim is None
+            and on_accepted is None
+            and not verdict_delivered_to_hook
+            and not runner_forwarded
+        ):
+            opening = await to_thread_joined(
+                pending_elicitations.identity_for, session_id, elicitation_id
+            )
+            not_delivered = False
+
+            def failed_before_send() -> None:
+                nonlocal not_delivered
+                not_delivered = True
+
+            # Retain the opening until a definite connect failure can release it to a waiter.
+            runner_forward_attempted = True
+            try:
+                await _forward_approval_to_runner(
+                    session_id,
+                    data,
+                    runner_router,
+                    resolved_by=resolved_by,
+                    conversation=conversation,
+                    agents_by_id=agents_by_id,
+                    on_not_delivered=failed_before_send,
+                )
+            except BaseException as exc:  # noqa: BLE001 - Re-raised after the uncertain clear.
+                # A cancelled or uncertain send must clear before a waiting answer can retry.
+                forward_failure = exc
+            if not_delivered and (
+                written_tombstone is None
+                or _harness_pre_resolved_elicitations.get(elicitation_id) is written_tombstone
+            ):
+                # A hook that already consumed the tombstone would make delivery uncertain.
+                if written_tombstone is not None:
+                    _discard_pre_resolved_harness_elicitation(
+                        session_id, elicitation_id, written_tombstone
+                    )
+                raise OmnigentError(
+                    "The runner did not receive the answer. Retry when it reconnects.",
+                    code=ErrorCode.RUNNER_UNAVAILABLE,
+                )
+
+            # A receipt or replacement during the forward owns the newer projection.
+            def forward_condition(current: dict[str, Any] | None) -> bool:
+                return current is opening and (
+                    question_event is None or publication_condition(current)
+                )
+
         # Wake a currently-parked long-poll via resolved_elsewhere, not only its
         # Future: setting the Future alone races the sever/re-park cycle and the
         # ASK-gated call hangs. Set the event directly; the signal helper's
@@ -4115,7 +4169,7 @@ async def _resolve_elicitation_impl(
         # The verdict rides along so the parent-side resolution notice
         # states how the gate was answered instead of a bare "resolved".
         if isinstance(elicitation_id, str) and elicitation_id:
-            if question_event is None and on_accepted is None:
+            if question_event is None and on_accepted is None and forward_condition is None:
                 _publish_elicitation_resolved(
                     session_id, elicitation_id, action=data.get("action")
                 )
@@ -4125,9 +4179,8 @@ async def _resolve_elicitation_impl(
                     session_id,
                     elicitation_id,
                     action=data.get("action"),
-                    pending_condition=publication_condition
-                    if question_event is not None
-                    else None,
+                    pending_condition=forward_condition
+                    or (publication_condition if question_event is not None else None),
                 )
             if conversation_store is not None:
                 publication = asyncio.to_thread(
@@ -4138,14 +4191,16 @@ async def _resolve_elicitation_impl(
                     data.get("action"),
                     ancestor_ids=question_ancestor_ids,
                 )
-                if on_accepted is None:
+                if on_accepted is None and forward_failure is None:
                     await publication
                 else:
                     # Router attribution must follow fan-out even when its request is cancelled.
                     await await_joined(publication)
+        if forward_failure is not None:
+            raise forward_failure
         # Runner-side elicitations (policy approvals, scaffold dispatch)
         # resolve when the canonical approval event reaches the runner.
-        if not runner_forwarded:
+        if not runner_forwarded and not runner_forward_attempted:
             try:
                 await _forward_approval_to_runner(
                     session_id,

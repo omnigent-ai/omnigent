@@ -301,6 +301,8 @@ async def test_unsupported_accepts(client_for, db_uri, kind):  # noqa: F811
     args, future = _park(board, kind)
     error, result = await _answer(board, args, "accept")
     assert error, result
+    if kind in ("plan", "codex-profile"):
+        assert result == "This prompt cannot be accepted by the router; answer it in person"
     assert not future.done()
 
 

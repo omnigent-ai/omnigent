@@ -4296,6 +4296,7 @@ async def _forward_approval_to_runner(
     resolved_by: str | None = None,
     conversation: Conversation | None = None,
     agents_by_id: Mapping[str, Agent] | None = None,
+    on_not_delivered: Callable[[], None] | None = None,
 ) -> bool:
     """
     Forward an approval verdict to the session's bound runner.
@@ -4350,7 +4351,11 @@ async def _forward_approval_to_runner(
             timeout=10.0,
         )
         return 200 <= response.status_code < 300
-    except (httpx.HTTPError, ConnectionError):
+    except (httpx.HTTPError, ConnectionError) as exc:
+        if on_not_delivered is not None and isinstance(
+            exc, (httpx.ConnectError, httpx.ConnectTimeout)
+        ):
+            on_not_delivered()
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
