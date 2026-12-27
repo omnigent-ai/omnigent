@@ -5705,6 +5705,13 @@ def _codex_resume_permission_params(terminal_launch_args: Sequence[str] | None) 
     return params
 
 
+_CODEX_PROFILE_SANDBOXES = {
+    ":read-only": "read-only",
+    ":workspace": "workspace-write",
+    ":danger-full-access": "danger-full-access",
+}
+
+
 def codex_permission_params(
     terminal_launch_args: Sequence[str] | None, labels: Mapping[str, str] | None = None
 ) -> dict[str, str]:
@@ -5720,6 +5727,8 @@ def codex_permission_params(
         params = _codex_resume_permission_params(terminal_launch_args)
     except ValueError:
         return {}
+    if profile_sandbox := _CODEX_PROFILE_SANDBOXES.get(str(params.get("permissions"))):
+        params["sandbox"] = profile_sandbox
     return {
         key: value
         for key in ("approvalPolicy", "approvalsReviewer", "sandbox")

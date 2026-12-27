@@ -5948,9 +5948,13 @@ class CodexExecutor(Executor):
         }
         policy_sandbox = session.policy_sandbox
         if session._containment_confirmed:
-            settings["sandbox"] = "danger-full-access"
-            if settings["approvalPolicy"] != "never":
+            # Codex can't nest its own sandbox here, so a narrower pick asks instead.
+            if settings["approvalPolicy"] != "never" or settings["sandbox"] in (
+                "read-only",
+                "workspace-write",
+            ):
                 settings["approvalPolicy"] = "untrusted"
+            settings["sandbox"] = "danger-full-access"
         elif policy_sandbox is not None and policy_sandbox in UNCONTAINED_POLICY_SANDBOXES:
             settings["sandbox"] = narrower_sandbox(
                 settings["sandbox"] or policy_sandbox, policy_sandbox

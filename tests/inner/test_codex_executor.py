@@ -7958,3 +7958,38 @@ def test_populate_codex_home_preserves_relative_agent_config(
     else:
         assert not (target / "agents").exists()
         assert not (target / "agents").is_symlink()
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "contained", "policy_sandbox", "approval", "sandbox"),
+    [
+        (["-s", "read-only", "-a", "never"], True, None, "untrusted", "danger-full-access"),
+        (["-s", "danger-full-access", "-a", "never"], True, None, "never", "danger-full-access"),
+        (["-s", "read-only", "-a", "never"], False, "danger-full-access", "never", "read-only"),
+        (
+            ["-c", 'default_permissions=":danger-full-access"'],
+            False,
+            "danger-full-access",
+            "never",
+            "danger-full-access",
+        ),
+        (["-s", "danger-full-access"], False, "read-only", "never", "read-only"),
+    ],
+)
+async def test_picked_permissions_never_widen(
+    launch_args: list[str],
+    contained: bool,
+    policy_sandbox: str | None,
+    approval: str,
+    sandbox: str,
+) -> None:
+    from omnigent.harnesses.codex_native.app_server import codex_permission_params
+
+    executor = CodexExecutor(
+        codex_path="/usr/bin/codex", permissions=codex_permission_params(launch_args)
+    )
+    session = SimpleNamespace(_containment_confirmed=contained, policy_sandbox=policy_sandbox)
+
+    settings = await executor._thread_start_permissions(session)  # type: ignore[arg-type]
+
+    assert (settings["approvalPolicy"], settings["sandbox"]) == (approval, sandbox)
