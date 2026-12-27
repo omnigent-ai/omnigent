@@ -1692,6 +1692,7 @@ def test_form_multiselect_maps_labels_to_values() -> None:
 
 def test_form_blank_option_labels_get_unique_display_labels() -> None:
     """Blank labels show a description's first line, else the position, unique as displayed."""
+    long_prefix = "x" * 79
     fields = [
         {
             "key": "q0",
@@ -1704,6 +1705,8 @@ def test_form_blank_option_labels_get_unique_display_labels() -> None:
                 {"value": "Run tests ", "label": "Run tests "},
                 {"value": "d", "label": "", "description": "Run  tests"},
                 {"value": "e", "label": "", "description": "Run tests"},
+                {"value": "f", "label": "", "description": f"{long_prefix} truncated"},
+                {"value": "other", "label": f"{long_prefix} "},
             ],
             "custom": True,
         }
@@ -1718,9 +1721,23 @@ def test_form_blank_option_labels_get_unique_display_labels() -> None:
         {"label": "Run tests "},
         {"label": "Run tests (2)", "description": "Run  tests"},
         {"label": "Run tests (3)", "description": "Run tests"},
+        {"label": f"{long_prefix} (2)", "description": f"{long_prefix} truncated"},
+        {"label": f"{long_prefix} "},
     ]
-    content = {"q0": ["Option 1", "Red (2)", "Use the default", "Red", "Run tests (3)"]}
-    assert fwd_mod.form_answer(questions, fields, content) == {"q0": ["a", "b", "c", "Red", "e"]}
+    content = {
+        "q0": [
+            "Option 1",
+            "Red (2)",
+            "Use the default",
+            "Red",
+            "Run tests (3)",
+            f"{long_prefix} (2)",
+            f"{long_prefix} ",
+        ]
+    }
+    assert fwd_mod.form_answer(questions, fields, content) == {
+        "q0": ["a", "b", "c", "Red", "e", "f", "other"]
+    }
 
 
 def test_form_boolean_number_and_integer_fields() -> None:

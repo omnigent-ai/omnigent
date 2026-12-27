@@ -271,22 +271,27 @@ class FormQuestion:
     values_by_label: dict[str, str]
 
 
+def _as_displayed(text: str) -> str:
+    """Collapse whitespace the way the web card renders a label."""
+    return " ".join(text.split())
+
+
 def _option_display_labels(options: list[Mapping[str, Any]]) -> list[str]:
     """
     Return a unique card label for each option, deriving one for a blank label.
 
     OpenCode's question tool accepts blank labels and its TUI still offers those
     options, so the card names them by their description's first line, else
-    their position. Labels are compared with whitespace collapsed, as the card shows them.
+    their position. Labels are compared as displayed, with whitespace collapsed.
     """
-    used = {" ".join(option["label"].split()) for option in options if option["label"].strip()}
+    used = {_as_displayed(option["label"]) for option in options if option["label"].strip()}
     labels: list[str] = []
     for position, option in enumerate(options, start=1):
         label = option["label"]
         if not label.strip():
             description = _str_field(option, "description") or ""
             lines = description.strip().splitlines()
-            base = " ".join(lines[0].split())[:80] if lines else f"Option {position}"
+            base = _as_displayed(lines[0][:80]) if lines else f"Option {position}"
             label, suffix = base, 2
             while label in used:
                 label = f"{base} ({suffix})"
@@ -344,7 +349,7 @@ def form_questions(fields: object) -> list[FormQuestion] | None:
                 description = _str_field(option, "description")
                 # A label derived from a one-line description already shows it.
                 if description is not None and (
-                    label == option["label"] or " ".join(description.split()) != label
+                    label == option["label"] or _as_displayed(description) != label
                 ):
                     entry["description"] = description
                 options.append(entry)
