@@ -29,6 +29,7 @@ from omnigent.harnesses.codex_native.bridge import (
     acknowledge_steered_input,
     clear_active_turn_id_if_matches,
     clear_bridge_startup_error,
+    clear_bridge_state,
     end_startup_pending,
     read_bridge_state,
     read_codex_config_effort,
@@ -866,16 +867,19 @@ async def test_draining_refusal_holds_input_for_the_replacement_app_server(
         [{"role": "user", "content": [{"type": "input_text", "text": "keep this input"}]}], [], ""
     ):
         if len(events) == 2:
-            # Codex finished its active turn and exited; the runner relaunched it.
+            # Codex finished its active turn and exited.
             record_app_server_stopped(tmp_path)
         if len(events) == 4:
+            # The runner's relaunch clears the stopped server's state before starting another.
+            clear_bridge_state(tmp_path)
+        if len(events) == 6:
             write_bridge_state(
                 tmp_path, replace(drained, socket_path=replacement_socket, active_turn_id=None)
             )
         events.append(event)
 
     *held, outcome = events
-    assert len(held) > 4
+    assert len(held) > 6
     assert all(isinstance(event, ExecutorWait) for event in held)
     assert draining_client.created[-1][0] == Path(replacement_socket)
     assert draining_client.requests[-1][0] == "turn/start"
@@ -887,6 +891,114 @@ async def test_draining_refusal_holds_input_for_the_replacement_app_server(
         assert outcome.undelivered is True
         assert outcome.code == CODEX_APP_SERVER_STOPPED.code
         assert draining_client.accepted_inputs == []
+
+
+def _drain_hold_clock(
+    monkeypatch: pytest.MonkeyPatch, steps: dict[float, Callable[[], None]]
+) -> Callable[[], float]:
+    """Advance only the executor's clock, running each step once its time is reached."""
+    elapsed_seconds = 0.0
+
+    async def advance(seconds: float) -> None:
+        nonlocal elapsed_seconds
+        elapsed_seconds += seconds
+        for due in sorted(at for at in steps if at <= elapsed_seconds):
+            steps.pop(due)()
+        assert elapsed_seconds < 600, "the drain hold outlived its deadline"
+        await asyncio.sleep(0)
+
+    executor_asyncio = SimpleNamespace(**vars(asyncio))
+    executor_asyncio.sleep = advance
+    executor_asyncio.get_running_loop = lambda: SimpleNamespace(time=lambda: elapsed_seconds)
+    monkeypatch.setattr(codex_native_executor, "asyncio", executor_asyncio)
+    return lambda: elapsed_seconds
+
+
+@pytest.mark.parametrize(
+    ("replacement", "ended_at"),
+    [("stalls", 61.0), ("stalls-with-budget", 126.0), ("launch-ends", 12.0)],
+)
+async def test_drain_hold_deadline_runs_from_the_stop_through_replacement_startup(
+    draining_client,
+    replacement: str,
+    ended_at: float,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _seed_bridge(tmp_path, active_turn_id="turn_existing")
+    draining_client.connect_errors = [draining_client.delivery_errors[0]]
+    draining_client.delivery_errors = []
+
+    def relaunch() -> None:
+        clear_bridge_state(tmp_path)
+        write_bridge_startup_error(
+            tmp_path, "Codex is still starting.", code=CODEX_STARTUP_PENDING_CODE
+        )
+        if replacement == "stalls-with-budget":
+            write_bridge_startup_timeout(tmp_path, 120.0)
+
+    steps = {1.0: lambda: record_app_server_stopped(tmp_path), 10.0: relaunch}
+    if replacement == "launch-ends":
+        steps[12.0] = lambda: end_startup_pending(tmp_path)
+    clock = _drain_hold_clock(monkeypatch, steps)
+
+    *held, failure = [
+        event
+        async for event in CodexNativeExecutor(bridge_dir=tmp_path).run_turn(
+            [{"role": "user", "content": "keep this input"}], [], ""
+        )
+    ]
+
+    # One deadline from the stop: 60s, or the relaunch's advertised 120s plus grace.
+    assert clock() == ended_at
+    assert all(isinstance(event, ExecutorWait) for event in held)
+    assert isinstance(failure, ExecutorError)
+    assert failure.undelivered is True
+    assert failure.code == CODEX_APP_SERVER_STOPPED.code
+    assert draining_client.connections == 1
+    assert draining_client.accepted_inputs == []
+
+
+async def test_stop_during_drain_hold_never_delivers_the_held_input(
+    draining_client, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A Stop that lands as the replacement becomes ready ends the turn before it is sent."""
+    _seed_bridge(tmp_path, active_turn_id="turn_existing")
+    drained = read_bridge_state(tmp_path)
+    assert drained is not None
+    draining_client.connect_errors = [draining_client.delivery_errors[0]]
+    draining_client.delivery_errors = []
+    stopped = False
+
+    def replacement_ready_and_stop() -> None:
+        nonlocal stopped
+        write_bridge_state(
+            tmp_path,
+            replace(drained, socket_path=str(tmp_path / "replacement.sock"), active_turn_id=None),
+        )
+        stopped = True
+
+    _drain_hold_clock(
+        monkeypatch,
+        {
+            1.0: lambda: record_app_server_stopped(tmp_path),
+            5.0: lambda: clear_bridge_state(tmp_path),
+            8.0: replacement_ready_and_stop,
+        },
+    )
+    turn = CodexNativeExecutor(bridge_dir=tmp_path).run_turn(
+        [{"role": "user", "content": "keep this input"}], [], ""
+    )
+    events = []
+    async for event in turn:
+        events.append(event)
+        if stopped:
+            break
+    await turn.aclose()
+
+    assert events and all(isinstance(event, ExecutorWait) for event in events)
+    assert draining_client.connections == 1
+    assert draining_client.accepted_inputs == []
 
 
 _PROJECT_CONFIG_REFUSAL = (
@@ -1736,10 +1848,9 @@ def test_goal_draining_refusal_retains_restart_remediation(
     assert failure.remediation == CODEX_APP_SERVER_STOPPED.remediation
     assert failure.undelivered is True
     assert failure.preserve_session is (active_turn_id is not None)
-    assert (
-        _GoalDrainingClient.requests
-        == [("thread/goal/set", {"threadId": "thread_123", "objective": "Finish tests"})] * 2
-    )
+    assert _GoalDrainingClient.requests == [
+        ("thread/goal/set", {"threadId": "thread_123", "objective": "Finish tests"})
+    ]
 
 
 @pytest.mark.parametrize(

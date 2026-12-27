@@ -69,10 +69,13 @@ When a draining app-server refuses a chat turn's input, the executor logs
 Codex finishes its active turn and exits. The runner replaces a stopped
 app-server while the turn's heartbeats report the held input. The input is
 then submitted once to the replacement. `codex_input_hold_ended` records how
-long it waited, with outcome `replaced` or `not_replaced`. If no replacement
-appears within 60 seconds of the app-server stopping, or the replacement
-refuses the input too, the turn reports `codex_app_server_stopped` with the
-input undelivered.
+long it waited, with outcome `replaced`, `startup_failed`, or `not_replaced`.
+One deadline covers the exit, the relaunch, and the replacement's startup: 60
+seconds after the app-server stops, or the relaunch's configured startup budget
+plus 5 seconds when that is longer. If no replacement is ready by then, or the
+replacement refuses the input too, the turn reports `codex_app_server_stopped`
+with the input undelivered. A failed replacement startup reports its own error
+with the input undelivered.
 
 The native web runner currently buffers messages sent during an active turn
 for a continuation turn. Those messages produce `native_input_execution_*`

@@ -51,7 +51,9 @@ def _native_codex_app_server_pid() -> int:
         with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied):
             argv = process.cmdline()
             # The npm launcher forwards signals, and Codex exits at once on a second one.
-            if {"app-server", "--listen"} <= set(argv) and not argv[0].startswith("node"):
+            if {"app-server", "--listen"} <= set(argv) and not os.path.basename(
+                argv[0]
+            ).startswith("node"):
                 pids.append(process.pid)
     assert len(pids) == 1, f"expected one listening Codex app-server, found {pids}"
     return pids[0]

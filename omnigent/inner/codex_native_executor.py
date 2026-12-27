@@ -132,7 +132,7 @@ _DELIVERY_RPC_TIMEOUT_SECONDS = 30.0
 _GOAL_RPC_TIMEOUT_SECONDS = 30.0
 _DELIVERY_RECEIPT_TIMEOUT_SECONDS = 2.0
 # A draining app-server finishes its active turn, then exits for the runner to
-# replace. Refused input waits for that; a server stopped this long gets no replacement.
+# replace. Refused input waits this long after the exit for a ready replacement.
 _CODEX_DRAIN_REPLACEMENT_WAIT_SECONDS = 60.0
 _MAX_CODEX_TEXT_INPUT_CHARS = 1 << 20
 _CODEX_COMPACTING_FAILURE = CodexStartupFailure(
@@ -226,6 +226,7 @@ class _DrainRefusal:
 
     def __init__(self) -> None:
         self.refused = False
+        self.replacement_expired = False
 
     async def __aenter__(self) -> None:
         self.refused = False
@@ -332,24 +333,31 @@ async def _wait_out_codex_startup(
 
 
 async def _hold_through_codex_drain(
-    bridge_dir: Path, drained: CodexNativeBridgeState, *, session_id: str | None
+    bridge_dir: Path,
+    drained: CodexNativeBridgeState,
+    refusal: _DrainRefusal,
+    *,
+    session_id: str | None,
 ) -> AsyncIterator[ExecutorEvent]:
     """
-    Hold input Codex refused while draining, until another app-server can take it.
+    Hold input Codex refused while draining, until a replacement app-server can take it.
 
     A draining app-server refuses new input until its active turn finishes and
-    it exits; the runner then replaces it while this turn holds. The hold ends
-    when the bridge state changes, or when the app-server has been recorded as
-    stopped for :data:`_CODEX_DRAIN_REPLACEMENT_WAIT_SECONDS` without a replacement.
+    it exits; the runner then relaunches it while this turn holds. The hold ends
+    when a replacement publishes its bridge state or records a startup failure.
+    It sets ``refusal.replacement_expired`` instead once the app-server has been
+    gone for :data:`_CODEX_DRAIN_REPLACEMENT_WAIT_SECONDS`, or the relaunch's
+    longer advertised startup budget, without a ready replacement.
 
     :param bridge_dir: Native Codex bridge directory.
     :param drained: Bridge state of the app-server that refused the input.
+    :param refusal: Refusal whose ``replacement_expired`` records the outcome.
     :param session_id: Omnigent session the message belongs to, for logging.
     :returns: Async iterator yielding :class:`ExecutorWait` after each check.
     """
     loop = asyncio.get_running_loop()
     held_at = loop.time()
-    stopped_at: float | None = None
+    gone_at: float | None = None
     outcome = "replaced"
     _logger.info(
         "Codex app-server is draining; holding the message for its replacement",
@@ -357,14 +365,25 @@ async def _hold_through_codex_drain(
             debug_event("codex_input_held", session_id=session_id, stage="app_server_draining")
         ),
     )
-    while (current := read_bridge_state(bridge_dir)) is not None and _codex_binding_matches(
-        current, drained
-    ):
+    while True:
+        current = read_bridge_state(bridge_dir)
         failure = read_bridge_startup_failure(bridge_dir)
-        if failure is not None and failure.code == CODEX_APP_SERVER_STOPPED.code:
+        if current is not None and not _codex_binding_matches(current, drained):
+            break
+        if current is None and failure is not None and failure.code != CODEX_STARTUP_PENDING_CODE:
+            outcome = "startup_failed"
+            break
+        # A cleared state is the relaunch starting, still within the stopped server's deadline.
+        if current is None or (
+            failure is not None and failure.code == CODEX_APP_SERVER_STOPPED.code
+        ):
             now = loop.time()
-            stopped_at = now if stopped_at is None else stopped_at
-            if now - stopped_at >= _CODEX_DRAIN_REPLACEMENT_WAIT_SECONDS:
+            gone_at = now if gone_at is None else gone_at
+            allowance = _bridge_state_wait_seconds(
+                bridge_dir, minimum=_CODEX_DRAIN_REPLACEMENT_WAIT_SECONDS
+            )
+            if now - gone_at >= allowance:
+                refusal.replacement_expired = True
                 outcome = "not_replaced"
                 break
         yield ExecutorWait()
@@ -383,15 +402,14 @@ async def _hold_through_codex_drain(
     )
 
 
-def _bridge_state_wait_seconds(bridge_dir: Path) -> float:
-    """Return the legacy wait or the advertised configured-command budget."""
+def _bridge_state_wait_seconds(
+    bridge_dir: Path, *, minimum: float = _LEGACY_BRIDGE_STATE_WAIT_SECONDS
+) -> float:
+    """Return *minimum* or the advertised configured-command budget, whichever is longer."""
     configured_timeout = read_bridge_startup_timeout(bridge_dir)
     if configured_timeout is None:
-        return _LEGACY_BRIDGE_STATE_WAIT_SECONDS
-    return max(
-        _LEGACY_BRIDGE_STATE_WAIT_SECONDS,
-        configured_timeout + CODEX_NATIVE_STARTUP_PUBLICATION_GRACE_SECONDS,
-    )
+        return minimum
+    return max(minimum, configured_timeout + CODEX_NATIVE_STARTUP_PUBLICATION_GRACE_SECONDS)
 
 
 # Bridge-state fields that identify one native session binding.
@@ -1775,23 +1793,20 @@ class CodexNativeExecutor(Executor):
                     finally:
                         await client.close()
             if drain_refusal.refused:
-                if drain_held or state is None:
-                    # Refused again after the hold: nothing took over, so keep the sender's copy.
-                    startup_failure = CODEX_APP_SERVER_STOPPED
-                    error_msg = startup_failure.message
-                    undelivered = True
-                    break
-                drain_held = True
-                async for wait_event in _hold_through_codex_drain(
-                    self._bridge_dir, state, session_id=self._request_session_id
-                ):
-                    yield wait_event
-                # Deliver to the replacement app-server, which starts like a fresh launch.
-                state = None
-                waited_seconds = 0.0
-                max_wait_seconds = _bridge_state_wait_seconds(self._bridge_dir)
-                startup_timeout_observed = max_wait_seconds > _LEGACY_BRIDGE_STATE_WAIT_SECONDS
-                continue
+                if not drain_held and state is not None:
+                    drain_held = True
+                    async for wait_event in _hold_through_codex_drain(
+                        self._bridge_dir, state, drain_refusal, session_id=self._request_session_id
+                    ):
+                        yield wait_event
+                    if not drain_refusal.replacement_expired:
+                        # The replacement's bridge state, or its startup failure, is recorded.
+                        state = None
+                        continue
+                # Nothing took over the refused input, so keep the sender's copy.
+                startup_failure = CODEX_APP_SERVER_STOPPED
+                error_msg = startup_failure.message
+                undelivered = True
             break
         if error_msg is not None:
             yield ExecutorError(
