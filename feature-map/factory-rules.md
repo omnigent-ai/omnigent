@@ -86,12 +86,12 @@ kind an approval references become proposal cards only the owner can accept.
   reject stale settings with Reload. At each initialization, a role prepares its next harness
   start using the last owner choice from the session's picker, **Approve & switch to
   auto mode**, or the plan card's **Yes, and use auto mode** (`ExitPlanMode` with
-  `allow_all_edits`), while the role's fresh-start mode still matches the mode recorded
-  with that choice, including an explicit marker when both role and project modes were
-  unset. With that marker, changes to the agent definition's pin or the Factory default
-  do not discard the choice. An unrelated role edit does not discard it. An Editor's or admin's
-  approval or switch changes only the live session. If the fresh-start mode can't be read
-  at the switch, no choice is recorded. Otherwise the saved order applies: the role's
+  `allow_all_edits`), while the role's saved mode, or else the project default, still equals
+  the mode recorded with that choice (recorded as unset when neither was set). Changes to
+  the agent definition's pin or the Factory default never discard the choice. An unrelated
+  role edit does not discard it. An Editor's or admin's approval or switch changes only
+  the live session. If the role and project modes can't be read at the switch, no choice
+  is recorded. Otherwise the saved order applies: the role's
   saved permission mode, then the eligible project default, then the agent definition's
   harness-matched mode or launch settings, then the Factory default. A mode
   that skips approval is never used. An incompatible saved role mode or agent pin leaves
