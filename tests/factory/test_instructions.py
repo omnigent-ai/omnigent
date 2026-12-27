@@ -939,6 +939,66 @@ async def test_role_init_reapplies_saved_mode(
             assert after_stale is not None
             assert after_stale.terminal_launch_args == winner.terminal_launch_args
             assert after_stale.labels == winner.labels
+            # Init B commits between A's two writes.
+            store.update_conversation(
+                session.id, terminal_launch_args=role_permission_args(harness, "plan")
+            )
+            store.set_labels(
+                session.id,
+                {
+                    **role_permission_config_labels(
+                        harness, "plan", role_permission_args(harness, None)
+                    ),
+                    "omnigent.claude_native.launch_permission_mode": "plan",
+                },
+            )
+            loop = asyncio.get_running_loop()
+            reconcile = store.set_labels_if_match
+            interleaved = False
+            after_b = None
+            interleaved_winner = None
+
+            def initialize_after_first_write(
+                session_id: str,
+                expected: dict[str, str | None],
+                updates: dict[str, str],
+                **kwargs: Any,
+            ) -> bool:
+                nonlocal interleaved, after_b, interleaved_winner
+                if not interleaved:
+                    interleaved = True
+                    result = reconcile(session_id, expected, updates, **kwargs)
+                    if result:
+                        asyncio.run_coroutine_threadsafe(initialize(), loop).result(timeout=10)
+                        interleaved_winner = store.get_conversation(session_id)
+                        after_b = len(statements)
+                    return result
+                return reconcile(session_id, expected, updates, **kwargs)
+
+            with (
+                monkeypatch.context() as patch,
+                recorded_statements(engines=store_engines) as statements,
+            ):
+                patch.setattr(store, "set_labels_if_match", initialize_after_first_write)
+                with pytest.raises(OmnigentError, match="changed during initialization"):
+                    await initialize()
+            assert interleaved_winner is not None and after_b is not None
+            assert interleaved_winner.terminal_launch_args == role_permission_args(harness, "auto")
+            assert (
+                json.loads(interleaved_winner.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])[
+                    "configured_mode"
+                ]
+                == "auto"
+            )
+            assert (
+                interleaved_winner.labels["omnigent.claude_native.launch_permission_mode"]
+                == "auto"
+            )
+            after_stale = store.get_conversation(session.id)
+            assert after_stale is not None
+            assert after_stale.terminal_launch_args == interleaved_winner.terminal_launch_args
+            assert after_stale.labels == interleaved_winner.labels
+            assert not any(is_write_statement(sql) for sql in statements[after_b:])
             # Start the separate owner-choice race from Plan again.
             store.update_conversation(
                 session.id, terminal_launch_args=role_permission_args(harness, "plan")
@@ -985,15 +1045,76 @@ async def test_role_init_reapplies_saved_mode(
             )
 
         # An older replica's args-only picker also invalidates a stale init.
-        stale = dataclasses.replace(store.get_conversation(session.id), agent_id="agent_instr")
-        other_args = role_permission_args(harness, changed)
-        if other_args == stale.terminal_launch_args:
-            other_args = role_permission_args(harness, running)
-        store.update_conversation(session.id, terminal_launch_args=other_args)
-        with pytest.raises(OmnigentError, match="changed during initialization"):
-            await session_instructions.session_init_payload_with_window(
-                build_runner_session_init_payload(stale, server_version="1.0"), stale
+        if widening_race:
+            identities.update_identity(
+                project_id,
+                role.id,
+                actor_user_id=None,
+                session_overrides={"permission_mode": "auto"},
             )
+            store.set_labels(
+                session.id,
+                {
+                    **role_permission_config_labels(
+                        harness, "plan", role_permission_args(harness, None)
+                    ),
+                    "omnigent.claude_native.launch_permission_mode": "plan",
+                },
+            )
+            stale = dataclasses.replace(store.get_conversation(session.id), agent_id="agent_instr")
+            other_args = role_permission_args(harness, "default")
+            reconcile = store.set_labels_if_match
+            picked = False
+            label_updates: list[dict[str, str]] = []
+
+            def pick_before_args(
+                session_id: str,
+                expected: dict[str, str | None],
+                updates: dict[str, str],
+                **kwargs: Any,
+            ) -> bool:
+                nonlocal picked
+                if expected and updates:
+                    label_updates.append(dict(updates))
+                elif not picked and kwargs.get("terminal_launch_args") is not None:
+                    picked = True
+                    store.update_conversation(session_id, terminal_launch_args=other_args)
+                return reconcile(session_id, expected, updates, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "set_labels_if_match", pick_before_args)
+                with pytest.raises(OmnigentError, match="changed during initialization"):
+                    await session_instructions.session_init_payload_with_window(
+                        build_runner_session_init_payload(stale, server_version="1.0"), stale
+                    )
+                after_pick = store.get_conversation(session.id)
+                assert after_pick is not None and after_pick.terminal_launch_args == other_args
+                assert len(label_updates) == 1
+                assert after_pick.labels == {**stale.labels, **label_updates[0]}
+                sent = await initialize()
+                assert len(label_updates) == 2 and label_updates[-1]
+                assert sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["terminal_launch_args"] == (
+                    role_permission_args(harness, "auto")
+                )
+                assert store.get_conversation(
+                    session.id
+                ).terminal_launch_args == role_permission_args(harness, "auto")
+            identities.update_identity(
+                project_id,
+                role.id,
+                actor_user_id=None,
+                session_overrides={"permission_mode": changed},
+            )
+        else:
+            stale = dataclasses.replace(store.get_conversation(session.id), agent_id="agent_instr")
+            other_args = role_permission_args(harness, changed)
+            if other_args == stale.terminal_launch_args:
+                other_args = role_permission_args(harness, running)
+            store.update_conversation(session.id, terminal_launch_args=other_args)
+            with pytest.raises(OmnigentError, match="changed during initialization"):
+                await session_instructions.session_init_payload_with_window(
+                    build_runner_session_init_payload(stale, server_version="1.0"), stale
+                )
 
         sent = await initialize()
         snapshot = sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]

@@ -462,52 +462,54 @@ class FactoryInstructionsProvider:
                     )
                     if store is None:
                         raise conflict
-                    # Commit the args first so a label conflict only undoes this init's own write.
-                    args_changed = args != conversation.terminal_launch_args
-                    if args_changed and not store.set_labels_if_match(
-                        conversation.id,
-                        {},
-                        {},
-                        terminal_launch_args=args,
-                        expected_terminal_launch_args=conversation.terminal_launch_args,
+                    # Commit the narrower side first; a miss leaves only this init's own write.
+                    snapshot_args = conversation.terminal_launch_args
+                    args_changed = args != snapshot_args
+                    widening = (
+                        args_changed
+                        and harness in ROLE_PERMISSION_MODE_LABELS
+                        and resolved_mode is not None
+                        and role_observed_permission_args(
+                            harness,
+                            conversation.labels,
+                            role_session_permission_args(
+                                harness, conversation.labels, snapshot_args
+                            ),
+                            resolved_mode,
+                        )
+                        != args
+                    )
+                    if (
+                        args_changed
+                        and not widening
+                        and not store.set_labels_if_match(
+                            conversation.id,
+                            {},
+                            {},
+                            terminal_launch_args=args,
+                            expected_terminal_launch_args=snapshot_args,
+                        )
                     ):
                         raise conflict
                     args_check = (
-                        {}
-                        if args_changed
-                        else {
-                            "terminal_launch_args": args,
-                            "expected_terminal_launch_args": conversation.terminal_launch_args,
+                        {
+                            "terminal_launch_args": snapshot_args,
+                            "expected_terminal_launch_args": snapshot_args,
                         }
+                        if not args_changed or widening
+                        else {}
                     )
                     if not store.set_labels_if_match(
                         conversation.id, expected, updates, **args_check
                     ):
-                        if (
-                            args_changed
-                            and harness in ROLE_PERMISSION_MODE_LABELS
-                            and resolved_mode is not None
-                        ):
-                            snapshot_args = role_session_permission_args(
-                                harness, conversation.labels, conversation.terminal_launch_args
-                            )
-                            if (
-                                role_observed_permission_args(
-                                    harness, conversation.labels, snapshot_args, resolved_mode
-                                )
-                                != args
-                            ):
-                                if not store.set_labels_if_match(
-                                    conversation.id,
-                                    {},
-                                    {},
-                                    terminal_launch_args=snapshot_args,
-                                    expected_terminal_launch_args=args,
-                                ):
-                                    _logger.info(
-                                        "Launch args changed for %s; skipped restoring stale init",
-                                        conversation.id,
-                                    )
+                        raise conflict
+                    if widening and not store.set_labels_if_match(
+                        conversation.id,
+                        {},
+                        {},
+                        terminal_launch_args=args,
+                        expected_terminal_launch_args=snapshot_args,
+                    ):
                         raise conflict
                     launch.permission_labels = updates
                 if harness in ROLE_PERMISSION_MODE_LABELS:
