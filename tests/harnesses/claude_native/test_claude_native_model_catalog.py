@@ -619,7 +619,7 @@ _PASSTHROUGH_PICKER: list[dict[str, Any]] = [
     {"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001", "displayName": "Haiku"},
 ]
 _PASSTHROUGH_ROWS = ["opus[1m]", "sonnet", "haiku"]
-_LITELLM_URL = "http://litellm.litellm.svc.cluster.local"
+_LITELLM_URL = "http://litellm.gateway.example"
 _DATABRICKS_GATEWAY_URL = "https://workspace.ai-gateway.example.test/anthropic"
 _LITELLM_CREDENTIAL = {
     "ANTHROPIC_AUTH_TOKEN": "sk-ant-oat01-subscription",
@@ -813,7 +813,7 @@ async def test_catalog_asks_the_ambient_gateway_the_way_claude_code_does(
     await claude_native.claude_model_catalog(None)
 
     (request,) = requests
-    assert request.url.host == "litellm.litellm.svc.cluster.local"
+    assert request.url.host == "litellm.gateway.example"
     assert request.url.path == "/v1/models"
     assert request.url.params["return_wildcard_routes"] == "true"
     assert request.headers["authorization"] == "Bearer sk-ant-oat01-subscription"

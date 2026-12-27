@@ -3999,18 +3999,13 @@ def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcod
         default_env_var = ALIAS_MODEL_ENV_VARS.get(base_alias)
         if default_env_var:
             pin_env.setdefault(default_env_var, family.default_model)
-    gateway_env: dict[str, str] = {}
+    # Inherited custom headers authenticate the ambient endpoint, not this provider.
+    gateway_env = {_CLAUDE_CODE_CUSTOM_HEADERS_ENV: ""}
     if is_databricks_ai_gateway_url(family.base_url):
         gateway_env[_CLAUDE_CODE_DISABLE_ADVISOR_TOOL_ENV] = "1"
-        # Keep any headers the user already sends; the config env replaces theirs.
         gateway_env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
-            os.environ.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV),
-            CLAUDE_CODE_AGENT,
-            via_ug=is_ug_route(family.base_url),
+            None, CLAUDE_CODE_AGENT, via_ug=is_ug_route(family.base_url)
         )
-    else:
-        # Inherited custom headers authenticate the ambient endpoint, not this provider.
-        gateway_env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = ""
     return ClaudeNativeUcodeConfig(
         env={
             _ANTHROPIC_BASE_URL_ENV: family.base_url,

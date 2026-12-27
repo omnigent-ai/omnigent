@@ -11030,7 +11030,7 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
     monkeypatch: pytest.MonkeyPatch,
     ci: bool,
 ) -> None:
-    """A provider on the Unity Gateway adds attribution after the user's own headers."""
+    """A provider on the Unity Gateway sends attribution, not the shell's own headers."""
     from omnigent.onboarding.provider_config import load_providers
 
     if ci:
@@ -11053,9 +11053,9 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
     cfg = claude_native._provider_config_for_native_claude(entry)
 
     assert cfg is not None
-    preserved_headers = ["X-Team: search"]
+    ci_tag_headers: list[str] = []
     if ci:
-        preserved_headers.append(
+        ci_tag_headers.append(
             'Databricks-Ai-Gateway-Request-Tags: {"pipeline":"polly-review","run_id":"123"}'
         )
     assert cfg.env == {
@@ -11063,7 +11063,7 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
         "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1",
         "ANTHROPIC_CUSTOM_HEADERS": "\n".join(
             [
-                *preserved_headers,
+                *ci_tag_headers,
                 "Databricks-Custom-Coding-Agent: claude-code",
                 "Databricks-Custom-Client-Surfaces: omnigent",
             ]
@@ -11071,44 +11071,86 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
     }
     terminal_env = claude_native.build_native_claude_terminal_env(cfg, client_surface="desktop")
     assert terminal_env["ANTHROPIC_CUSTOM_HEADERS"].splitlines() == [
-        *preserved_headers,
+        *ci_tag_headers,
         "Databricks-Custom-Coding-Agent: claude-code",
         "Databricks-Custom-Client-Surfaces: omnigent-desktop",
     ]
 
 
+_AMBIENT_SECRET_HEADER = "x-ambient-key: secret"
+_BEDROCK_PROVIDER = {
+    "kind": "bedrock",
+    "anthropic": {
+        "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com",
+        "api_key": "absk-test",
+    },
+}
+
+
 @pytest.mark.parametrize(
-    "provider",
+    ("provider", "ambient_base_url", "expected_headers"),
     [
-        {"kind": "key", "anthropic": {"base_url": "https://gw.example/v1", "api_key": "sk-test"}},
-        {
-            "kind": "bedrock",
-            "anthropic": {
-                "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com",
-                "api_key": "absk-test",
+        pytest.param(
+            {
+                "kind": "key",
+                "anthropic": {"base_url": "https://gw.example/v1", "api_key": "sk-test"},
             },
-        },
+            "https://ambient.gateway.example",
+            [],
+            id="gateway",
+        ),
+        pytest.param(_BEDROCK_PROVIDER, "https://ambient.gateway.example", [], id="bedrock"),
+        pytest.param(
+            {
+                "kind": "gateway",
+                "anthropic": {
+                    "base_url": "https://workspace.ai-gateway.example.test/anthropic",
+                    "auth_command": "my-cli print-token",
+                },
+            },
+            "https://ambient.gateway.example",
+            [
+                "Databricks-Custom-Coding-Agent: claude-code",
+                "Databricks-Custom-Client-Surfaces: omnigent",
+            ],
+            id="unity-gateway",
+        ),
+        # Bedrock sets no ANTHROPIC_BASE_URL, so the terminal may attribute the ambient URL.
+        pytest.param(
+            _BEDROCK_PROVIDER,
+            "https://ambient.ai-gateway.example.test/anthropic",
+            None,
+            id="bedrock-under-an-ambient-unity-gateway",
+        ),
     ],
-    ids=["gateway", "bedrock"],
 )
 def test_a_configured_provider_never_receives_the_ambient_custom_headers(
     provider: dict[str, object],
+    ambient_base_url: str,
+    expected_headers: list[str] | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Headers that authenticate the shell's own gateway stay off a configured endpoint."""
     from omnigent.inner.terminal import terminal_pane_environment
     from omnigent.onboarding.provider_config import load_providers
 
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ambient.gateway.example")
-    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "x-ambient-key: secret")
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    monkeypatch.delenv("OMNIGENT_CI_CONTEXT", raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", ambient_base_url)
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", _AMBIENT_SECRET_HEADER)
     entry = load_providers({"providers": {"configured": provider}})["configured"]
 
     cfg = claude_native._native_claude_config_from_entry(entry, refresh_models=False)
     terminal_env = claude_native.build_native_claude_terminal_env(cfg)
     pane_env = terminal_pane_environment(inherit_env=True, env=terminal_env, env_unset=())
 
-    # Claude Code sends no custom headers for an empty value.
-    assert pane_env["ANTHROPIC_CUSTOM_HEADERS"] == ""
+    # An empty value overrides the inherited one, and Claude Code then sends no custom headers.
+    header_lines = pane_env["ANTHROPIC_CUSTOM_HEADERS"].splitlines()
+    assert _AMBIENT_SECRET_HEADER not in header_lines
+    if expected_headers is not None:
+        assert header_lines == expected_headers
 
 
 @pytest.mark.parametrize(
@@ -14703,7 +14745,7 @@ def test_ambient_passthrough_catalog_serves_canonical_families(
     gate folds an uncataloged canonical id onto a listed family the same way
     it does for Claude's own login; a family the catalog lacks still refuses.
     """
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://litellm.litellm.svc.cluster.local")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://litellm.gateway.example")
     rows = [
         {"id": "opus[1m]", "model": "claude-opus-5-5[1m]"},
         {"id": "sonnet", "model": "claude-sonnet-5"},
@@ -14878,7 +14920,7 @@ def test_catalog_fingerprint_tracks_the_ambient_credential(
     """A changed ambient credential re-probes the same gateway; its value never enters the key."""
     _point_claude_at(monkeypatch, tmp_path / "claude")
     (tmp_path / "claude").write_text("binary")
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://litellm.litellm.svc.cluster.local")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://litellm.gateway.example")
     without_credential = claude_native.claude_catalog_fingerprint(None)
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-ant-first")
     first = claude_native.claude_catalog_fingerprint(None)
