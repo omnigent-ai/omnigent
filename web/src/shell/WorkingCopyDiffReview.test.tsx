@@ -77,7 +77,10 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
     }),
 }));
 
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: () => true }));
+vi.mock("@/hooks/usePermissions", () => ({
+  useCanComment: () => true,
+  useCanEdit: () => true,
+}));
 vi.mock("./workingCopyBase", async (importOriginal) => ({
   ...(await importOriginal<typeof WorkingCopyBaseModule>()),
   useWorkingCopyBase: () => null,

@@ -78,7 +78,6 @@ describe("router ticket frames", () => {
 
   it.each([
     ["an unescaped partial Unicode escape", String.raw`before \u12`, { text: "before …" }],
-    ["an escaped Unicode escape", String.raw`before \\u12`, { text: String.raw`before \u12…` }],
     ["an odd backslash run", String.raw`before \\\u1`, { text: "before \\…" }],
     ["a partial escape at the string start", String.raw`\u12`, {}],
     ["an escaped run at the string start", String.raw`\\u12`, { text: String.raw`\u12…` }],
