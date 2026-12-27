@@ -25,7 +25,7 @@ from omnigent.db.db_models import DEFAULT_WORKSPACE_ID
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.entities import Conversation
 from omnigent.factory.background import set_background_scope
-from omnigent.factory.beta.memory import project_memory_index
+from omnigent.factory.beta.memory import memory_index
 from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
@@ -242,11 +242,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
         with recorded_statements(db_uri) as statements:
             body = await _init_body(conversation, monkeypatch)
         # Role sessions also get the shared memory index, with no entries here.
-        index = (
-            project_memory_index(app.state.factory.beta, conversation.project_id)
-            if enabled
-            else ""
-        )
+        index = memory_index([]) if enabled else ""
         if empty_lead:
             ordinary_body = await _init_body(ordinary, monkeypatch)
             ordinary_text = json.loads(ordinary_body)[SESSION_INIT_PAYLOAD_KEY][

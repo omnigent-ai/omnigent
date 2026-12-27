@@ -16,7 +16,7 @@ import logging
 import posixpath
 import re
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
@@ -73,11 +73,20 @@ MEMORY_INDEX_LABEL = "PROJECT_MEMORY_INDEX"
 
 
 def working_state_guidance(
-    runtime: FactoryRuntime, project: Project, identity: ProjectIdentity
+    runtime: FactoryRuntime,
+    project: Project,
+    identity: ProjectIdentity,
+    *,
+    listed: Mapping[str, Doc] | None = None,
 ) -> str | None:
-    """Read one role's checkpoint and frame a bounded excerpt for its next launch."""
+    """Frame a bounded excerpt of one role's checkpoint for its next launch.
+
+    :param listed: Memory documents this launch already read, by key. The checkpoint is
+        read by its key only when it isn't among them.
+    """
     path = f"/identities/{api_identity_id(identity.id)}/working-state"
-    entry = ProjectMemory(runtime.beta, project.id).read(path)
+    doc = (listed or {}).get(memory_key(path))
+    entry = _entry(doc) if doc is not None else ProjectMemory(runtime.beta, project.id).read(path)
     if entry is None:
         return None
     prefix = (
@@ -106,18 +115,36 @@ def role_memory_guidance(
 ) -> str | None:
     """A role's checkpoint, then the project's shared memory index, read once per refresh pass.
 
-    A failed index read is logged and leaves only the index out.
+    The index page is read first, and the checkpoint comes from it when it's there. Later
+    sessions in a pass reuse only the index, so they read their checkpoint by its key.
+    A failed read is logged and leaves out only its own block.
     """
-    state = working_state_guidance(runtime, project, identity)
+    listed: dict[str, Doc] = {}
     index = read_once_per_pass(
-        ("project_memory_index", project.id), partial(_memory_index_or_none, runtime, project)
+        ("project_memory_index", project.id),
+        partial(_memory_index_or_none, runtime, project, listed),
     )
+    try:
+        state = working_state_guidance(runtime, project, identity, listed=listed)
+    except Exception as error:  # noqa: BLE001 - A failed checkpoint must not drop the index.
+        _logger.warning(
+            "Couldn't read Factory working state for role %s in project %s (%s)",
+            identity.id,
+            project.id,
+            type(error).__name__,
+        )
+        state = None
     return "\n\n".join(block for block in (state, index) if block) or None
 
 
-def _memory_index_or_none(runtime: FactoryRuntime, project: Project) -> str | None:
+def _memory_index_or_none(
+    runtime: FactoryRuntime, project: Project, listed: dict[str, Doc]
+) -> str | None:
+    """The index from one page, whose documents are kept in *listed* for this launch."""
     try:
-        return project_memory_index(runtime.beta, project.id)
+        page = runtime.beta.list_docs(project.id, "memory", limit=SCAN_PAGE)
+        listed.update((doc.key, doc) for doc in page.items)
+        return memory_index(page.items)
     except Exception as error:  # noqa: BLE001 - A failed index must not drop the checkpoint.
         _logger.warning(
             "Couldn't read the shared memory index for project %s (%s)",
@@ -127,16 +154,15 @@ def _memory_index_or_none(runtime: FactoryRuntime, project: Project) -> str | No
         return None
 
 
-def project_memory_index(store: SqlAlchemyBetaFactoryStore, project_id: str) -> str:
+def memory_index(docs: Iterable[Doc]) -> str:
     """The suggested /project/ folders, each with the path and first line of its entries.
 
-    Reads one page of up to :data:`SCAN_PAGE` entries, so it's a sample in key order;
+    *docs* is one page of up to :data:`SCAN_PAGE` memory documents, a sample in key order;
     entries outside the folders are left out, and memory_list finds the rest.
     """
-    page = store.list_docs(project_id, "memory", limit=SCAN_PAGE)
     entries = sorted(
         (entry["path"], (_list_snippet(entry["text"]).splitlines() or [""])[0])
-        for entry in map(_entry, page.items)
+        for entry in map(_entry, docs)
         if entry is not None and entry["path"].startswith("/project/")
     )
     lines = []
