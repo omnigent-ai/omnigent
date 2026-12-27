@@ -136,6 +136,7 @@ def _pr_data() -> dict[str, object]:
         "milestone": None,
         "mergeStateStatus": "CLEAN",
         "autoMergeRequest": None,
+        "reviewDecision": "REVIEW_REQUIRED",
         "additions": 120,
         "deletions": 7,
         "changedFiles": 4,
@@ -164,6 +165,7 @@ def _assert_reviewer_fields(argv: list[str]) -> None:
     fields = argv[argv.index("--json") + 1].split(",")
     assert "latestReviews" in fields
     assert "reviewRequests" in fields
+    assert "reviewDecision" in fields
     assert "labels" in fields
 
 
@@ -194,6 +196,7 @@ def test_workspace_info_shapes_reviewers_with_conversation_read() -> None:
         {"login": "alice", "kind": "user", "state": "APPROVED"},
         {"login": "platform", "kind": "team", "state": "PENDING"},
     ]
+    assert payload["pr"]["review_decision"] == "REVIEW_REQUIRED"
     assert payload["pr"]["labels"] == _PR_LABELS
     # The diff size and last update come with the title, so the page shows them first.
     assert {key: payload["pr"][key] for key in _SIZE_KEYS} == _PR_SIZE
@@ -236,6 +239,7 @@ def test_reference_info_shapes_reviewers_with_conversation_read() -> None:
         {"login": "alice", "kind": "user", "state": "APPROVED"},
         {"login": "platform", "kind": "team", "state": "PENDING"},
     ]
+    assert payload["pr"]["review_decision"] == "REVIEW_REQUIRED"
     assert payload["pr"]["labels"] == _PR_LABELS
     # The diff size and last update come with the title, so the page shows them first.
     assert {key: payload["pr"][key] for key in _SIZE_KEYS} == _PR_SIZE

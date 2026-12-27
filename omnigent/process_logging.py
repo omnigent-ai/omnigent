@@ -1029,6 +1029,16 @@ def ensure_stdio_survives_unencodable_output() -> None:
                 reconfigure(errors="replace")
 
 
+# HTTP client loggers; httpx logs every request's full URL at INFO.
+HTTP_CLIENT_LOGGER_NAMES = ("httpx", "httpcore")
+
+
+def quiet_http_client_loggers() -> None:
+    """Keep HTTP client request lines, and the URLs in them, out of INFO logs."""
+    for name in HTTP_CLIENT_LOGGER_NAMES:
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
 def configure_process_logging(
     destination: str,
     *,
