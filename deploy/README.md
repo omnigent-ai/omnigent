@@ -18,12 +18,6 @@ Omnigent server is live with HTTPS in a few minutes.
 | **Render** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/omnigent-ai/omnigent) | [`render/README.md`](render/README.md) |
 | **Railway** | [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/sJZQNA) | [`railway/README.md`](railway/README.md) |
 
-<!-- TODO(oss-release): publish the Railway template at railway.com/new/template
-     once the repo is public, then replace the Railway row above with:
-     [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/<template-id>)
-     Steps: railway.com/new/template → point at public repo → add Postgres plugin
-     → publish → copy the deploy URL → update this file and deploy/railway/README.md. -->
-
 Both provision a managed Postgres database automatically and default to the
 built-in `accounts` auth provider, so a fresh deploy is multi-user with no
 external IdP. First boot auto-creates an admin (password in the service
