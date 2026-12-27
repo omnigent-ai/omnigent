@@ -44,6 +44,8 @@ const CreateScheduledTaskDialog = lazy(() =>
   })),
 );
 
+type ConnectionPage = "slack" | ConnectionRuleProvider;
+
 interface ConnectionsProps {
   projectId: string;
   projectName: string;
@@ -89,7 +91,13 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const [localOpen, setLocalOpen] = useState(false);
   const open = props.panel?.open ?? localOpen;
   const setOpen = props.panel?.onOpenChange ?? setLocalOpen;
-  const [slackOpen, setSlackOpen] = useState(false);
+  const [page, setPage] = useState<ConnectionPage | null>(null);
+  const pageAvailable = (candidate: ConnectionPage) =>
+    factoryOn && (candidate === "slack" ? props.slackAvailable : !props.owner || sourcesAvailable);
+  const openPage = (nextPage: ConnectionPage) => {
+    setOpen(false);
+    setPage(nextPage);
+  };
   const [source, setSource] = useState<ConnectionRuleProvider | null>(null);
   const preset =
     source &&
@@ -106,7 +114,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     retry: false,
     staleTime: 30_000,
   });
-  if (slackOpen && (!factoryOn || !props.slackAvailable)) setSlackOpen(false);
+  if (page !== null && !pageAvailable(page)) setPage(null);
   if (!available) return null;
   return (
     <>
@@ -156,29 +164,27 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
                   setOpen(false);
                   setSource(provider);
                 }}
-                onOpenSlackSettings={() => {
-                  setOpen(false);
-                  setSlackOpen(true);
-                }}
+                onOpenPage={openPage}
               />
             ) : (
               <ReaderConnections
-                projectId={props.projectId}
                 connections={connections.data}
                 pending={connections.isPending}
                 error={connections.isError}
                 retry={() => void connections.refetch()}
                 slackAvailable={props.slackAvailable === true}
-                onOpenSlackSettings={() => {
-                  setOpen(false);
-                  setSlackOpen(true);
-                }}
+                onOpenPage={openPage}
               />
             ))}
         </PopoverContent>
       </Popover>
-      {props.slackAvailable && slackOpen && (
-        <Dialog open onOpenChange={setSlackOpen}>
+      {page !== null && pageAvailable(page) && (
+        <Dialog
+          open
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setPage(null);
+          }}
+        >
           <DialogContent
             className="max-h-[85vh] overflow-y-auto sm:max-w-xl"
             aria-describedby={undefined}
@@ -189,9 +195,13 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             }}
           >
             <DialogHeader>
-              <DialogTitle>Connections · Slack channels</DialogTitle>
+              <DialogTitle>{`Connections · ${triggerServiceName(page)}`}</DialogTitle>
             </DialogHeader>
-            <FactorySlackLinksSettings projectId={props.projectId} canManage={props.owner} />
+            {page === "slack" ? (
+              <FactorySlackLinksSettings projectId={props.projectId} canManage={props.owner} />
+            ) : (
+              <RuleReadView key={page} projectId={props.projectId} provider={page} />
+            )}
           </DialogContent>
         </Dialog>
       )}
@@ -221,21 +231,19 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
 }
 
 function ReaderConnections({
-  projectId,
   connections,
   pending,
   error,
   retry,
   slackAvailable,
-  onOpenSlackSettings,
+  onOpenPage,
 }: {
-  projectId: string;
   connections: ProjectConnections | null | undefined;
   pending: boolean;
   error: boolean;
   retry: () => void;
   slackAvailable: boolean;
-  onOpenSlackSettings: () => void;
+  onOpenPage: (page: ConnectionPage) => void;
 }) {
   if (pending) {
     return (
@@ -278,7 +286,9 @@ function ReaderConnections({
               <p className="font-medium">{triggerServiceName(provider)}</p>
               <p className="text-muted-foreground">{summary}</p>
             </div>
-            <RuleConnections projectId={projectId} provider={provider} />
+            <Button size="sm" variant="outline" onClick={() => onOpenPage(provider)}>
+              View connections
+            </Button>
           </section>
         );
       })}
@@ -294,9 +304,9 @@ function ReaderConnections({
           variant="outline"
           size="sm"
           disabled={!slackAvailable}
-          onClick={onOpenSlackSettings}
+          onClick={() => onOpenPage("slack")}
         >
-          View
+          View connections
         </Button>
       </div>
       {!connections.source_scan_complete && (
@@ -313,18 +323,23 @@ function OwnerConnections({
   projectId,
   initialStage,
   onSetup,
-  onOpenSlackSettings,
+  onOpenPage,
   slackAvailable,
   sourcesAvailable,
 }: ConnectionsProps & {
   onSetup: (source: ConnectionRuleProvider) => void;
-  onOpenSlackSettings: () => void;
+  onOpenPage: (page: ConnectionPage) => void;
   sourcesAvailable: boolean;
 }) {
   return (
     <>
       {sourcesAvailable && (
-        <SourceConnections projectId={projectId} initialStage={initialStage} onSetup={onSetup} />
+        <SourceConnections
+          projectId={projectId}
+          initialStage={initialStage}
+          onSetup={onSetup}
+          onOpenPage={onOpenPage}
+        />
       )}
       <section aria-label="Slack" className="space-y-2 border-t pt-3 text-sm">
         <h3 className="font-medium">Slack</h3>
@@ -332,7 +347,7 @@ function OwnerConnections({
           variant="outline"
           size="sm"
           disabled={!slackAvailable}
-          onClick={onOpenSlackSettings}
+          onClick={() => onOpenPage("slack")}
         >
           Manage channel links
         </Button>
@@ -345,10 +360,12 @@ function SourceConnections({
   projectId,
   initialStage,
   onSetup,
+  onOpenPage,
 }: {
   projectId: string;
   initialStage?: { id: string; name: string };
   onSetup: (source: ConnectionRuleProvider) => void;
+  onOpenPage: (page: ConnectionPage) => void;
 }) {
   const info = useServerInfo();
   const tasks = useScheduledTasks();
@@ -403,7 +420,9 @@ function SourceConnections({
             className="space-y-2 border-t pt-3 text-sm"
           >
             <h3 className="font-medium">{triggerServiceName(provider)}</h3>
-            <RuleConnections projectId={projectId} provider={provider} />
+            <Button size="sm" variant="outline" onClick={() => onOpenPage(provider)}>
+              View connections
+            </Button>
             {rows.map((task) => {
               const config = decodeTriggerPrompt(task.prompt);
               const scope =
@@ -458,29 +477,6 @@ function SourceConnections({
         <p>Confirmed ticket intake: Not available yet</p>
       </div>
     </>
-  );
-}
-
-function RuleConnections({
-  projectId,
-  provider,
-}: {
-  projectId: string;
-  provider: ConnectionRuleProvider;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  return (
-    <div className="space-y-2">
-      <Button
-        size="sm"
-        variant="outline"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((value) => !value)}
-      >
-        {expanded ? "Hide connections" : "View connections"}
-      </Button>
-      {expanded && <RuleReadView projectId={projectId} provider={provider} />}
-    </div>
   );
 }
 

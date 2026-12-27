@@ -4,7 +4,12 @@ import { Toaster, toast } from "sonner";
 import { MANAGED_CONNECTION_MESSAGE } from "@/hooks/useFactoryWatcher";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  focusManager,
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
@@ -196,6 +201,8 @@ function serve({
     refuseLinks: false,
     ruleRows: [] as ConnectionRule[],
     ruleQueries: [] as URLSearchParams[],
+    ruleGate: null as Promise<void> | null,
+    ruleGateProvider: null as ConnectionRuleProvider | null,
     rulePageSize: 50,
     ruleFailureAfter: undefined as string | null | undefined,
     missingLinks: false,
@@ -224,6 +231,7 @@ function serve({
     shares: [] as FactoryShare[],
     grantableLevels: undefined as FactoryShareLevel[] | undefined,
     links: [...links],
+    linkQueries: [] as URLSearchParams[],
     connections: {
       object: "project.connections",
       configured_count: 0,
@@ -364,6 +372,8 @@ function serve({
     }
     if (path === `${PROJECT}/connections/rules`) {
       state.ruleQueries.push(new URLSearchParams(requestUrl.search));
+      if (state.ruleGate && requestUrl.searchParams.get("provider") === state.ruleGateProvider)
+        await state.ruleGate;
       const after = requestUrl.searchParams.get("after");
       if (state.ruleFailureAfter === after)
         return json({ error: { code: "unavailable", message: "Try again" } }, 422);
@@ -556,6 +566,7 @@ function serve({
       return json(share);
     }
     if (path === `${PROJECT}/slack/links`) {
+      if (method === "GET") state.linkQueries.push(new URLSearchParams(requestUrl.search));
       if (state.missingLinks)
         return json({ error: { code: "not_found", message: "Project not found" } }, 404);
       if (state.refuseLinks)
@@ -1282,12 +1293,12 @@ it.each([
       expect(connectionReads()).toHaveLength(2);
     }
     if (mode === "shared-capabilities-off-no-slack") {
-      expect(screen.getByRole("button", { name: "View" })).toBeDisabled();
+      expect(screen.getAllByRole("button", { name: "View connections" }).at(-1)!).toBeDisabled();
       expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
       return;
     }
-    fireEvent.click(screen.getByRole("button", { name: "View" }));
-    const details = await screen.findByRole("dialog", { name: "Connections · Slack channels" });
+    fireEvent.click(screen.getAllByRole("button", { name: "View connections" }).at(-1)!);
+    const details = await screen.findByRole("dialog", { name: "Connections · Slack" });
     if (mode === "shared-details-unavailable") {
       expect(await within(details).findByRole("alert")).toHaveTextContent("Project not found");
       server.missingLinks = false;
@@ -1300,6 +1311,17 @@ it.each([
     expect(within(details).queryByRole("button", { name: "Link channel" })).toBeNull();
     expect(within(details).queryByRole("link", { name: "Open watcher" })).toBeNull();
     expect(screen.queryByText("private-watcher-task")).toBeNull();
+    if (mode === "shared") {
+      const trigger = screen.getByRole("button", { name: "Connections", hidden: true });
+      expect(within(details).getByText("Connections · Slack", { exact: true })).toBeVisible();
+      fireEvent.keyDown(details, { key: "Escape" });
+      await waitFor(() => expect(document.activeElement).toBe(trigger));
+      fireEvent.click(trigger);
+      fireEvent.click((await screen.findAllByRole("button", { name: "View connections" })).at(-1)!);
+      const reopened = await screen.findByRole("dialog", { name: "Connections · Slack" });
+      fireEvent.click(within(reopened).getByRole("button", { name: "Close" }));
+      await waitFor(() => expect(document.activeElement).toBe(trigger));
+    }
     return;
   }
   if (mode.endsWith("off")) {
@@ -1468,19 +1490,29 @@ it("keeps stale rows through a refresh outage and opens Jira setup without savin
 });
 
 it("hands the Connections menu off to Slack channel links and keeps settings free of them", async () => {
-  const { view } = await mountBoardConnections([
+  const { view, server } = await mountBoardConnections([
     { ...sourceAutomation(), id: "never", name: "New source" },
   ]);
   // Follow the board entry so a callback alone cannot satisfy this journey.
+  expect(server.linkQueries).toHaveLength(0);
   fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
-  const connections = await screen.findByRole("dialog", { name: "Connections · Slack channels" });
+  const connections = await screen.findByRole("dialog", { name: "Connections · Slack" });
   expect(await within(connections).findByText("Slack channels")).toBeVisible();
+  expect(server.linkQueries).toHaveLength(1);
+  expect(server.linkQueries[0].get("limit")).toBe("50");
   expect(screen.queryByRole("dialog", { name: "Project settings" })).toBeNull();
   await waitFor(() =>
     expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
   );
   fireEvent.keyDown(connections, { key: "Escape" });
   await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
+  const trigger = screen.getByRole("button", { name: "Connections" });
+  fireEvent.click(trigger);
+  fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
+  const reopened = await screen.findByRole("dialog", { name: "Connections · Slack" });
+  expect(within(reopened).getByText("Connections · Slack", { exact: true })).toBeVisible();
+  fireEvent.click(within(reopened).getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
   view.unmount();
   const { client: settingsClient, unmount: unmountSettings } = mount(
     <SidebarDataProvider identityReady={false}>
@@ -3717,7 +3749,7 @@ it.each([
   await waitFor(() => expect(toggle).toBeEnabled());
   fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
   fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
-  expect(await screen.findByRole("dialog", { name: "Connections · Slack channels" })).toBeVisible();
+  expect(await screen.findByRole("dialog", { name: "Connections · Slack" })).toBeVisible();
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(toggle).toHaveAttribute("aria-checked", String(gates.enabled));
   expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
@@ -4242,40 +4274,71 @@ it.each(
     CONNECTIONS_INFO,
   );
   expect(server.ruleQueries).toHaveLength(0);
-  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  const trigger = screen.getByRole("button", { name: "Connections" });
+  fireEvent.click(trigger);
   const region = await screen.findByRole("region", {
     name: triggerServiceName(provider),
   });
   await waitFor(() => expect(view.client.isFetching()).toBe(0));
   if (owner) expect(server.requests).toEqual(["GET /v1/scheduled-tasks"]);
-  expect(screen.getAllByRole("button", { name: "View connections" })).toHaveLength(4);
+  expect(screen.getAllByRole("button", { name: "View connections" })).toHaveLength(owner ? 4 : 5);
   expect(server.ruleQueries).toHaveLength(0);
   fireEvent.click(within(region).getByRole("button", { name: "View connections" }));
-  const title = await within(region).findByText(rule.source_label);
+  const name = `Connections · ${triggerServiceName(provider)}`;
+  const connectionPage = await screen.findByRole("dialog", { name });
+  expect(within(connectionPage).getByText(name, { exact: true })).toBeVisible();
+  await waitFor(() =>
+    expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
+  );
+  const title = await within(connectionPage).findByText(rule.source_label);
   await waitFor(() => expect(view.client.isFetching()).toBe(0));
   const row = within(title.closest("li")!);
-  expect(within(region).queryByText(/Connect a host/)).toBeNull();
+  expect(within(connectionPage).queryByText(/Connect a host/)).toBeNull();
   expect(row.getByText("Paused · Needs repair")).toBeVisible();
-  expect(within(region).getByText("Active")).toBeVisible();
-  expect(within(region).getByText("Paused", { exact: true })).toBeVisible();
+  expect(within(connectionPage).getByText("Active")).toBeVisible();
+  expect(within(connectionPage).getByText("Paused", { exact: true })).toBeVisible();
   expect(row.getByText("Events: PR opened, Updated")).not.toBeVisible();
   fireEvent.click(row.getByText("Connection details", { exact: true }));
   expect(row.getByText("Events: PR opened, Updated")).toBeVisible();
   expect(row.queryByText(/Destination/)).toBeNull();
   if (owner) {
     expect(
-      within(region).getByText("Reconnect the account that set up this connection."),
+      within(connectionPage).getByText("Reconnect the account that set up this connection."),
     ).toBeVisible();
     expect(
-      within(region).getByText("Start the project's Lead so events can be delivered."),
+      within(connectionPage).getByText("Start the project's Lead so events can be delivered."),
     ).toBeVisible();
   }
-  expect(within(region).queryByText(/needs_repair|repair_watcher/)).toBeNull();
+  expect(within(connectionPage).queryByText(/needs_repair|repair_watcher/)).toBeNull();
   expect(server.ruleQueries).toHaveLength(1);
   expect(server.ruleQueries[0].get("provider")).toBe(provider);
   expect(server.ruleQueries[0].get("limit")).toBe("50");
   expect(server.requests.filter((request) => request.includes("/connections/rules/"))).toEqual([]);
   expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
+  fireEvent.keyDown(connectionPage, { key: "Escape" });
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+  expect(screen.queryByLabelText(`${triggerServiceName(provider)} connection rules`)).toBeNull();
+  await act(async () => {
+    focusManager.setFocused(false);
+    onlineManager.setOnline(false);
+    focusManager.setFocused(true);
+    onlineManager.setOnline(true);
+  });
+  expect(server.ruleQueries).toHaveLength(1);
+  focusManager.setFocused(undefined);
+  fireEvent.click(trigger);
+  fireEvent.click(
+    await within(screen.getByRole("region", { name: triggerServiceName(provider) })).findByRole(
+      "button",
+      { name: "View connections" },
+    ),
+  );
+  const reopened = await screen.findByRole("dialog", { name });
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  expect(server.ruleQueries).toHaveLength(1);
+  fireEvent.click(within(reopened).getByRole("button", { name: "Close" }));
+  await waitFor(() => expect(document.activeElement).toBe(trigger));
+  expect(screen.queryByLabelText(`${triggerServiceName(provider)} connection rules`)).toBeNull();
 });
 
 it("shows a rule the summary doesn't list, and keeps its first page while retrying the cursor", async () => {
@@ -4287,30 +4350,70 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
     connectionRule("linear"),
     connectionRule("jira", true, "connection-2"),
   ];
-  mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  const view = mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
   fireEvent.click(screen.getByRole("button", { name: "Connections" }));
   const jira = await screen.findByRole("region", { name: "Jira" });
   fireEvent.click(await within(jira).findByRole("button", { name: "View connections" }));
-  await within(jira).findByText("Demo jira connection-1");
-  expect(within(jira).queryByText(/Connect a host, then repair/)).toBeNull();
-  expect(within(jira).getByText("Paused · Needs repair")).toBeVisible();
-  expect(within(jira).queryByText("Demo jira connection-2")).toBeNull();
+  const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
+  await within(connectionPage).findByText("Demo jira connection-1");
+  expect(within(connectionPage).queryByText(/Connect a host, then repair/)).toBeNull();
+  expect(within(connectionPage).getByText("Paused · Needs repair")).toBeVisible();
+  expect(within(connectionPage).queryByText("Demo jira connection-2")).toBeNull();
   server.ruleFailureAfter = "cursor:connection-1";
-  fireEvent.click(within(jira).getByRole("button", { name: "Show more" }));
-  expect(await within(jira).findByRole("alert")).toHaveTextContent(
+  fireEvent.click(within(connectionPage).getByRole("button", { name: "Show more" }));
+  expect(await within(connectionPage).findByRole("alert")).toHaveTextContent(
     "Couldn’t load connection details.",
   );
-  expect(within(jira).getByText("Demo jira connection-1")).toBeVisible();
+  expect(within(connectionPage).getByText("Demo jira connection-1")).toBeVisible();
   server.ruleFailureAfter = undefined;
-  fireEvent.click(within(jira).getByRole("button", { name: "Retry" }));
-  expect(await within(jira).findByText("Demo jira connection-2")).toBeVisible();
-  expect(within(jira).getAllByRole("listitem")).toHaveLength(2);
+  fireEvent.click(within(connectionPage).getByRole("button", { name: "Retry" }));
+  expect(await within(connectionPage).findByText("Demo jira connection-2")).toBeVisible();
+  expect(within(connectionPage).getAllByRole("listitem")).toHaveLength(2);
   expect(server.ruleQueries.map((query) => query.get("after"))).toEqual([
     null,
     "cursor:connection-1",
     "cursor:connection-1",
   ]);
-  expect(within(jira).queryByRole("button", { name: "Show more" })).toBeNull();
+  expect(within(connectionPage).queryByRole("button", { name: "Show more" })).toBeNull();
+  fireEvent.keyDown(connectionPage, { key: "Escape" });
+  const trigger = screen.getByRole("button", { name: "Connections" });
+  await waitFor(() => expect(trigger).toHaveFocus());
+  view.client.removeQueries({ queryKey: factoryKeys.connectionRules(PROJECT_ID, "jira") });
+  let releaseJira!: () => void;
+  server.ruleGate = new Promise<void>((resolve) => {
+    releaseJira = resolve;
+  });
+  server.ruleGateProvider = "jira";
+  fireEvent.click(trigger);
+  fireEvent.click(
+    await within(screen.getByRole("region", { name: "Jira" })).findByRole("button", {
+      name: "View connections",
+    }),
+  );
+  const waiting = await screen.findByRole("dialog", { name: "Connections · Jira" });
+  expect(within(waiting).getByRole("status")).toHaveTextContent("Loading connections…");
+  await waitFor(() => expect(server.ruleQueries).toHaveLength(4));
+  fireEvent.keyDown(waiting, { key: "Escape" });
+  await waitFor(() => expect(trigger).toHaveFocus());
+  fireEvent.click(trigger);
+  fireEvent.click(
+    await within(screen.getByRole("region", { name: "Linear" })).findByRole("button", {
+      name: "View connections",
+    }),
+  );
+  const linear = await screen.findByRole("dialog", { name: "Connections · Linear" });
+  expect(await within(linear).findByText("Demo linear connection-1")).toBeVisible();
+  await act(async () => {
+    releaseJira();
+    await server.ruleGate;
+  });
+  expect(within(linear).getByText("Demo linear connection-1")).toBeVisible();
+  expect(within(linear).queryByText("Demo jira connection-1")).toBeNull();
+  expect(within(linear).queryByText("Demo jira connection-2")).toBeNull();
+  expect(server.ruleQueries.slice(-2).map((query) => query.get("provider"))).toEqual([
+    "jira",
+    "linear",
+  ]);
 });
 
 it("hides unknown rule codes and uses the shared repair sentence for Slack", async () => {
@@ -4325,10 +4428,14 @@ it("hides unknown rule codes and uses the shared repair sentence for Slack", asy
   fireEvent.click(screen.getByRole("button", { name: "Connections" }));
   const jira = await screen.findByRole("region", { name: "Jira" });
   fireEvent.click(await within(jira).findByRole("button", { name: "View connections" }));
-  await within(jira).findByText(rule.source_label);
-  expect(within(jira).getByText("Unavailable")).toBeVisible();
-  expect(within(jira).queryByText(/future_/)).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Manage channel links" }));
+  const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
+  await within(connectionPage).findByText(rule.source_label);
+  expect(within(connectionPage).getByText("Unavailable")).toBeVisible();
+  expect(within(connectionPage).queryByText(/future_/)).toBeNull();
+  fireEvent.keyDown(connectionPage, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
   expect(await screen.findByText("Needs repair")).toBeVisible();
   expect(
     screen.getByText("Connect a host, then repair the watcher. Repair keeps it paused or active."),
