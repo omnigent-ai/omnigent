@@ -348,10 +348,14 @@ def test_wait_for_ready_paths(bridge_dir: Path, monkeypatch: pytest.MonkeyPatch)
     _advertise(bridge_dir)
     sent: list[tuple[str, ...]] = []
     monkeypatch.setattr(bridge, "_run_tmux", lambda s, *a: sent.append(a))
-    panes = iter(["Select a profile", "? for shortcuts"])
-    monkeypatch.setattr(bridge, "_capture_pane", lambda s, t: next(panes, "x ? for shortcuts"))
-    assert bridge.wait_for_ready(bridge_dir, timeout_s=0.5) is True
-    assert sent == [("send-keys", "-t", "gen:0.0", "Enter")]
+    for picker in ("Select a profile", "Choose a Databricks profile"):
+        sent.clear()
+        panes = iter([picker, "? for shortcuts"])
+        monkeypatch.setattr(
+            bridge, "_capture_pane", lambda s, t, panes=panes: next(panes, "x ? for shortcuts")
+        )
+        assert bridge.wait_for_ready(bridge_dir, timeout_s=0.5) is True
+        assert sent == [("send-keys", "-t", "gen:0.0", "Enter")]
 
     monkeypatch.setattr(bridge, "_capture_pane", lambda s, t: "")
     assert bridge.wait_for_ready(bridge_dir, timeout_s=0.01) is False

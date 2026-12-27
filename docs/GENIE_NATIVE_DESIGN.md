@@ -7,7 +7,7 @@ omnigent-ai/omnigent#6109 anticipated (its headless `CodexExecutor` wrapper was
 blocked on the CLI surface of genie 0.1.0-beta.2 — resolved in 0.4.x, which now
 ships `resume`/`fork`/`app-server` subcommands).
 
-Verified against `genie` v0.4.1; rollout record shapes rechecked against v0.6.0.
+Verified against `genie` v0.6.0.
 
 ## Architecture — a hybrid of the copilot and codex models
 
@@ -19,7 +19,7 @@ rich codex-format session rollout per session under
 a file tail** (the qwen-/copilot-native model), with no pane scraping.
 
 Unlike copilot, the vendor session id is **not assignable** (no `--session-id`
-flag): the runner launches plain `genie`, then **discovers** the minted session
+flag): the runner launches `genie --no-daemon`, then **discovers** the minted session
 id from the rollout whose `session_meta` matches the workspace and this launch's
 start time, and persists it as `external_session_id` for `genie resume <id>` on
 re-launch. Genie creates the file only on the first turn, so discovery waits for
@@ -34,11 +34,12 @@ web UI ◄──external_conversation_item── forwarder ◄── sessions/�
 
 | Concern | Mechanism |
 | --- | --- |
+| Launch isolation | `--no-daemon` — each managed terminal runs in-process, so a deleted workspace cannot poison the shared app-server daemon for later launches |
 | Message injection | `bridge.inject_user_message` — `load-buffer` + `paste-buffer -p` (multi-line safe) + single Enter |
 | Interrupt (Stop button) | `bridge.inject_interrupt` — `send-keys Escape` |
 | Hard stop | `bridge.kill_session` — `tmux kill-session` |
 | Transcript mirror | `forwarder.supervise_genie_forwarder` — byte-offset tail of the rollout file, durable cursor `genie_forwarder.json` in the bridge dir |
-| Readiness | `bridge.wait_for_ready` — pane scrape; auto-answers the "Select a profile" picker (Enter selects the highlighted last-used profile), then waits for the composer footer (`? for shortcuts`) |
+| Readiness | `bridge.wait_for_ready` — pane scrape; auto-answers the profile picker (Enter selects the highlighted last-used profile), then waits for the composer footer (`? for shortcuts`) |
 | Session id | vendor-minted; discovered via `bridge.discover_new_rollout` (`session_meta` `cwd` + `timestamp` match), persisted as `external_session_id`; `genie resume <id>` when a matching rollout still exists |
 | Working/idle | pane-activity watcher (`GENIE_NATIVE_TERMINAL_ROLE`) + `external_session_status` idle on `task_complete` / `turn_aborted` |
 

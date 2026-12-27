@@ -5370,6 +5370,14 @@ async def _auto_create_qwen_terminal(
     return terminal_view
 
 
+def _genie_native_launch_args(user_args: list[str], resume_args: list[str]) -> list[str]:
+    """Build genie's argv with the managed terminal isolated from the shared daemon."""
+    args = list(user_args)
+    if "--no-daemon" not in args:
+        args.append("--no-daemon")
+    return [*args, *resume_args]
+
+
 async def _auto_create_genie_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -5450,10 +5458,10 @@ async def _auto_create_genie_terminal(
     # ``--no-alt-screen``) precede the bridge flags. Approval stays the
     # default in-terminal prompt (the embedded pane shows it) — Omnigent-side
     # gating and MCP relay wiring are follow-ups.
-    genie_args = [
-        *(launch_config.terminal_launch_args or []),
-        *resume_args,
-    ]
+    genie_args = _genie_native_launch_args(
+        list(launch_config.terminal_launch_args or []),
+        resume_args,
+    )
     # Inherit the agent's os_env so its declared sandbox (e.g. ``type: none``),
     # egress_rules and env_passthrough are honoured.
     agent_os_env = _agent_os_env_from_spec(agent_spec)

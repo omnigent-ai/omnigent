@@ -19,11 +19,11 @@ Unlike copilot-native, the vendor session id is **not** assignable (no
 for this launch (``session_meta`` cwd and start time match), and the runner
 persists its embedded uuid as ``external_session_id`` for ``genie resume``.
 
-Genie's first-launch **profile picker** (``Select a profile …``) is answered
-automatically by :func:`wait_for_ready` — Enter selects the highlighted
-last-used profile — so a managed launch never deadlocks on the modal.
+Genie's first-launch **profile picker** is answered automatically by
+:func:`wait_for_ready` — Enter selects the highlighted last-used profile —
+so a managed launch never deadlocks on the modal.
 
-Verified against ``genie`` v0.4.1. See ``docs/GENIE_NATIVE_DESIGN.md``.
+Verified against ``genie`` v0.6.0. See ``docs/GENIE_NATIVE_DESIGN.md``.
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ _DISCOVER_POLL_INTERVAL_S = 1.0
 
 #: Pane needles. The profile picker blocks input until answered; the composer
 #: footer marker appears once the prompt accepts typing (absent on the picker).
-_PROFILE_PICKER_NEEDLE = "Select a profile"
+_PROFILE_PICKER_NEEDLES = ("Select a profile", "Choose a Databricks profile")
 _COMPOSER_NEEDLE = "? for shortcuts"
 
 
@@ -436,8 +436,8 @@ def wait_for_ready(
 ) -> bool:
     """Block until the genie composer accepts input; auto-answer the profile picker.
 
-    A multi-profile setup opens on genie's "Select a profile" modal, which
-    swallows keys — a paste sent into it is lost. Enter selects the highlighted
+    A multi-profile setup can open genie's profile picker modal, which swallows
+    keys — a paste sent into it is lost. Enter selects the highlighted
     (last-used) profile, then we wait for the composer footer marker. Returns
     ``False`` on timeout — the caller injects anyway (best effort).
 
@@ -457,7 +457,7 @@ def wait_for_ready(
         pane = _capture_pane(socket_path, tmux_target)
         if _COMPOSER_NEEDLE in pane:
             return True
-        if not picker_answered and _PROFILE_PICKER_NEEDLE in pane:
+        if not picker_answered and any(needle in pane for needle in _PROFILE_PICKER_NEEDLES):
             _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
             picker_answered = True
         time.sleep(poll_interval_s)

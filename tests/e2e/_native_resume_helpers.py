@@ -313,19 +313,19 @@ def spawn_cli_background(
     return handle
 
 
-_CONV_ID_RE = re.compile(r"(conv_[0-9a-f]+)")
+_CONV_ID_RE = re.compile(r"(conv_[0-9a-f]+|(?<=/c/)[0-9a-f]{32}\b)")
 
 
 def wait_for_conversation_id(handle: PtyHandle, *, timeout: float) -> str:
     """
     Poll a backgrounded session's output until it prints its conversation id.
 
-    Both CLIs print ``Omnigent: <url>/c/conv_<hex>`` shortly after creating
-    the session. The wide PTY geometry keeps the id from wrapping.
+    Both CLIs print ``Omnigent: <url>/c/<id>`` shortly after creating the
+    session. The wide PTY geometry keeps the id from wrapping.
 
     :param handle: The backgrounded session from :func:`spawn_cli_background`.
     :param timeout: Max seconds to wait for the id line.
-    :returns: The conversation id, e.g. ``"conv_25cf39e3b0ea4d0c8721277215"``.
+    :returns: The conversation id, with or without the legacy ``conv_`` prefix.
     :raises AssertionError: If no id appears within *timeout*.
     """
     deadline = time.monotonic() + timeout
@@ -343,14 +343,16 @@ def conversation_id_from_output(output: str) -> str:
     """
     Extract the conversation id from a finished one-shot run's output.
 
-    The CLI prints ``Resume with: … --resume conv_<hex>`` on exit (the full,
-    un-truncated id); falls back to the ``…/c/conv_<hex>`` web link.
+    The CLI prints ``Resume with: … --resume <id>`` on exit (the full,
+    un-truncated id); falls back to the ``…/c/<id>`` web link.
 
     :param output: Captured PTY output of a fresh ``-p`` run.
     :returns: The conversation id.
     :raises AssertionError: If no id is found (the run never created a session).
     """
-    match = re.search(r"--resume (conv_[0-9a-f]+)", output) or _CONV_ID_RE.search(output)
+    match = re.search(r"--resume (conv_[0-9a-f]+|[0-9a-f]{32}\b)", output) or _CONV_ID_RE.search(
+        output
+    )
     assert match is not None, f"no conversation id in CLI output:\n{output[-2000:]}"
     return match.group(1)
 
