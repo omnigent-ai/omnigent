@@ -20,11 +20,12 @@ Omnigent server is live with HTTPS in a few minutes.
 
 Both provision a managed Postgres database automatically and default to the
 built-in `accounts` auth provider, so a fresh deploy is multi-user with no
-external IdP. First boot auto-creates an admin (password in the service
-logs); invite teammates from the web UI. Prefer your own IdP? Switch to OIDC
-after deploy by setting the `OMNIGENT_OIDC_*` vars (auth stays enabled; the
-issuer is what flips the mode); see the platform README for both
-walkthroughs.
+external IdP. On Render, first boot auto-creates an admin (password in the
+service logs). On Railway, you set the admin password before deployment.
+Invite teammates from the web UI. Prefer your own IdP? On either platform,
+switch to OIDC after deploy by setting the `OMNIGENT_OIDC_*` vars (auth stays
+enabled; the issuer is what flips the mode); see the platform README for
+both walkthroughs.
 
 **Three more platforms** are supported with a little more setup (not a single
 button): **Fly.io** (`fly deploy`, or its web-UI Launch), **Hugging Face
