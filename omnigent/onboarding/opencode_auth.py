@@ -127,7 +127,7 @@ def _v2_credential_rows(db_path: Path | None) -> list[_CredentialRow] | None:
 
     Returns:
         The rows with an integration ID, an empty list for an unavailable store,
-        or None on overflow. A partial history cannot establish precedence.
+        or None when the history is too large or cannot be ordered.
     """
     path = db_path or opencode_db_path()
     if path is None or not path.is_file():
@@ -155,6 +155,14 @@ def _v2_credential_rows(db_path: Path | None) -> list[_CredentialRow] | None:
         conn.close()
     if len(rows) > _MAX_CREDENTIAL_ROWS:
         _logger.warning("OpenCode credential history exceeds %d rows", _MAX_CREDENTIAL_ROWS)
+        return None
+    # SQLite permits text in integer columns. Do not rank an invalid row
+    # below a key that it may have replaced.
+    if any(
+        not isinstance(active, int) or not isinstance(updated, int)
+        for _integration_id, _label, _raw, active, updated in rows
+    ):
+        _logger.warning("OpenCode credential history has an invalid active flag or update time")
         return None
     rows.sort(key=itemgetter(3, 4))
     return [
@@ -273,11 +281,11 @@ def user_opencode_credentials(db_path: Path | None = None) -> OpenCodeCredential
         db_path: Optional database path. The default follows OpenCode's settings.
 
     Returns:
-        The seed entries and API keys, both empty if the history exceeds the limit.
+        The seed entries and API keys, both empty when precedence is unknown.
     """
     rows = _v2_credential_rows(db_path)
     if rows is None:
-        # A row beyond the cap could supersede even a legacy key.
+        # A missing or unordered row could supersede even a legacy key.
         return OpenCodeCredentials({}, {})
     auth = _legacy_auth_entries()
     keys: dict[str, OpenCodeApiKey] = {}

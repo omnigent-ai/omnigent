@@ -290,8 +290,8 @@ async def test_launch_adopts_managed_connect_providers_plugins_and_model(
 
 async def _launch_with_client(
     monkeypatch: pytest.MonkeyPatch, client: _FakeOpenCodeClient
-) -> None:
-    """Run the launch through session creation without opening a terminal."""
+) -> str | None:
+    """Return the persisted session ID after a launch without a real terminal."""
     monkeypatch.setattr(
         app_server, "OpenCodeNativeServer", partial(_FakeStartedServer, client=client)
     )
@@ -305,8 +305,7 @@ async def _launch_with_client(
     await orchestration._auto_create_opencode_terminal("conv_launch", registry, Mock())
 
     state = bridge.read_bridge_state(bridge.bridge_dir_for_bridge_id("conv_launch"))
-    assert state is not None and state.opencode_session_id == "ses_launch"
-    assert client.aclosed
+    return state.opencode_session_id if state is not None else None
 
 
 async def test_launch_connects_env_provider_keys_before_resolving_session(
@@ -318,8 +317,7 @@ async def test_launch_connects_env_provider_keys_before_resolving_session(
     monkeypatch.setenv("ANTHROPIC_API_KEY", "shadowed")
     monkeypatch.setenv("OPENAI_API_KEY", "env")
 
-    await _launch_with_client(monkeypatch, client)
-
+    assert await _launch_with_client(monkeypatch, client) == "ses_launch"
     assert client.events == ["list", "openai", "create"]
     assert client.credentials == {"anthropic": "existing", "openai": "env"}
 
@@ -348,8 +346,7 @@ async def test_launch_restores_user_api_keys_before_env_keys(
     monkeypatch.setenv("OPENAI_API_KEY", "oauth-fallback")
     monkeypatch.setenv("GROQ_API_KEY", "env")
 
-    await _launch_with_client(monkeypatch, client)
-
+    assert await _launch_with_client(monkeypatch, client) == "ses_launch"
     connect.assert_called_once()
     assert opened.count("auth.json") == 1
     if list_fails:
@@ -374,8 +371,8 @@ async def test_launch_survives_credential_hand_off_failures(
     monkeypatch.setenv("OPENAI_API_KEY", "rejected")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "fallback")
 
-    await _launch_with_client(monkeypatch, client)
-
+    assert await _launch_with_client(monkeypatch, client) == "ses_launch"
+    assert client.aclosed
     assert client.events == ["list", "anthropic", "openai", "anthropic", "create"]
     assert client.credentials == {"anthropic": "fallback"}
 

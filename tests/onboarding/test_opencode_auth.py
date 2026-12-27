@@ -235,21 +235,28 @@ def test_user_opencode_api_keys_keep_v2_keys_convert_legacy_and_skip_oauth(
     }
 
 
-def test_credential_history_requires_a_complete_snapshot(tmp_path: Path) -> None:
-    """Count even unassigned rows before choosing a winner from the history."""
+@pytest.mark.parametrize(
+    ("row_count", "updated"),
+    [(oc._MAX_CREDENTIAL_ROWS, 2), (1, "invalid")],
+    ids=["overflow", "invalid-timestamp"],
+)
+def test_credential_history_requires_a_complete_snapshot(
+    tmp_path: Path, row_count: int, updated: int | str
+) -> None:
+    """A partial or unordered history cannot establish precedence over OAuth."""
     _write_auth(tmp_path, {"anthropic": {"type": "api", "key": "legacy"}})
     path = write_credential_db(
         oc.opencode_data_dir(),
         [("anthropic", {"type": "key", "key": "saved"}, 1, 1)]
-        + [(None, {}, None, 0)] * (oc._MAX_CREDENTIAL_ROWS - 1),
+        + [(None, {}, None, 0)] * (row_count - 1),
     )
     assert oc.user_opencode_api_keys() == {"anthropic": oc.OpenCodeApiKey("x", "saved")}
     with sqlite3.connect(path) as conn:
         conn.execute(
-            "INSERT INTO credential VALUES ('z', 'anthropic', 'x', ?, NULL, NULL, 1, 0, 2)",
-            (json.dumps({"type": "oauth", "refresh": "r", "access": "a", "expires": 99}),),
+            "INSERT INTO credential VALUES ('z', 'anthropic', 'x', ?, NULL, NULL, 1, 0, ?)",
+            (json.dumps({"type": "oauth", "refresh": "r", "access": "a", "expires": 99}), updated),
         )
-    # A truncated read could restore either the saved or the legacy key over OAuth.
+    # Neither the saved key nor the legacy key can safely override the OAuth row.
     assert oc.stored_v2_credentials() == {}
     assert oc.user_opencode_credentials() == oc.OpenCodeCredentials({}, {})
     assert oc.opencode_auth_summary().stored_providers == ()

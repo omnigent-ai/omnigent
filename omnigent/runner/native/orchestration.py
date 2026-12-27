@@ -2364,7 +2364,7 @@ async def _auto_create_opencode_terminal(
             # server through its integration API (best effort). They skip integrations
             # the session holds, so an OAuth-only provider (not copied) can use one.
             stored_ids = (
-                seeded_provider_ids(bridge_dir)
+                await asyncio.to_thread(seeded_provider_ids, bridge_dir)
                 if session_credentials is None
                 else session_credentials
             )
