@@ -33,7 +33,11 @@ from sqlalchemy.exc import SQLAlchemyError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Agent, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.beta.reply_settings import reply_view
+from omnigent.factory.beta.reply_settings import (
+    SlackReplySettingsBody,
+    reply_view,
+    stored_reply_settings,
+)
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
 from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_notice
 from omnigent.factory.beta.store import (
@@ -1140,6 +1144,36 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         """Resume a usable current watcher without rebuilding it."""
         return await change_desired_state(request, binding_id, caller, "active")
+
+    @router.put(base + "/links/{binding_id}/reply-settings")
+    async def put_slack_reply_settings(
+        request: Request, binding_id: str, body: SlackReplySettingsBody, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Replace this link's reply settings; its watcher keeps running unchanged."""
+        from omnigent.factory.beta.slack_manager import manager_state
+
+        key = parse_id(binding_id)
+        if key is None:
+            raise _invalid("Give a binding id")
+        store, factory = beta(request), request.app.state.factory
+
+        def save() -> dict[str, Any] | None:
+            # The change applies under the link's row lock, so the last save wins without a retry.
+            settings = stored_reply_settings(SLACK, body.model_dump())
+            if not store.update_claim_metadata(
+                caller.project.id, BINDING_KIND, key, settings, claim_kind=CLAIM_KIND
+            ):
+                return None
+            current = store.get_doc(caller.project.id, BINDING_KIND, key)
+            return None if current is None else _link_json(key, current.payload, factory)
+
+        found = await asyncio.to_thread(save)
+        if found is None:
+            raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
+        found["manager_state"] = await asyncio.to_thread(
+            manager_state, factory, caller.project, found
+        )
+        return found
 
     @router.get(base + "/audit")
     async def get_slack_link_audit(

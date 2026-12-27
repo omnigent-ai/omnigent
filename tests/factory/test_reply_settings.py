@@ -67,9 +67,9 @@ def test_stored_reply_settings_saves_what_the_reader_reads() -> None:
     assert stored_reply_settings(
         SLACK, {"allow_lead_reply": False, "ask_ticket_link": True, "post_as_bot": True}
     ) == {"allow_lead_reply": False, "ask_ticket_link": False, "reply_as_bot": False}
-    assert stored_reply_settings(JIRA, {"ask_ticket_link": True}) == {
+    assert stored_reply_settings(SLACK, {"post_as_bot": False})["reply_as_bot"] is False
+    # Rule bodies can't carry Post as @omni; a provider without a bot never stores it.
+    assert stored_reply_settings(JIRA, {"ask_ticket_link": True, "post_as_bot": True}) == {
         "allow_lead_reply": True,
         "ask_ticket_link": True,
     }
-    with pytest.raises(ValueError, match="Jira"):
-        stored_reply_settings(JIRA, {"post_as_bot": False})

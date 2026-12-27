@@ -490,6 +490,8 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
         ("POST", f"{links}/{uuid.uuid4().hex}/repair"),
         ("POST", f"{links}/{uuid.uuid4().hex}/pause"),
         ("POST", f"{links}/{uuid.uuid4().hex}/resume"),
+        # The owner gate answers before the missing body is read.
+        ("PUT", f"{links}/{uuid.uuid4().hex}/reply-settings"),
         ("DELETE", f"{links}/{uuid.uuid4().hex}"),
         ("GET", f"/v1/projects/{project}/slack/audit"),
     ):
@@ -535,6 +537,30 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
         "data": [linked],
         "next_cursor": None,
     }
+    # A save replaces all three settings, stores booleans and never touches the watcher.
+    settings, tasks = f"{links}/{linked['id']}/reply-settings", app.state.scheduled_task_store
+    watchers = tasks.list(owner_user_id=ALICE)
+    off = {"allow_lead_reply": False, "ask_ticket_link": True, "post_as_bot": True}
+    for refused in (
+        {**off, "post_ticket_link": False},
+        {**off, "post_as_bot": 1},
+        {"post_as_bot": True},
+    ):
+        assert (await client.put(settings, json=refused)).status_code == 422, refused
+    saved = (await client.put(settings, json=off)).json()
+    assert saved == {**linked, "allow_lead_reply": False, "post_as_bot": False}
+    assert (await client.get(links)).json()["data"] == [saved]
+    stored = app.state.factory.beta.get_doc(project, "slack_binding", linked["id"]).payload
+    assert (
+        stored["allow_lead_reply"] is stored["ask_ticket_link"] is stored["reply_as_bot"] is False
+    )
+    on = {**off, "allow_lead_reply": True, "post_as_bot": False}
+    assert (await client.put(settings, json=on)).json() == {
+        **linked,
+        "ask_ticket_link": True,
+        "post_as_bot": False,
+    }
+    assert tasks.list(owner_user_id=ALICE) == watchers
 
     assert (await client.delete(f"{links}/{linked['id']}")).json()["deleted"] is True
     second = (await _link(client, project, "C0SECOND")).json()
