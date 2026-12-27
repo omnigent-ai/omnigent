@@ -232,6 +232,7 @@ from omnigent.server.routes._sessions.helpers import (
     ManagedLaunchWaitTimeoutError,
     SessionLiveness,
     _apply_pending_policy_ask_writes,
+    _archive_cleared_role_session,
     _await_settled_managed_launch,
     _background_task_delivery_status,
     _build_actor,
@@ -3728,6 +3729,9 @@ def register_events_routes(
             # The native move already happened; loop cleanup must not prevent its redirect.
             await _stop_superseded_loops(session_id, conversation_store)
             target = target_conversation_id.strip()
+            await _archive_cleared_role_session(
+                request, user_id, conv, target, conversation_store, reason=reason
+            )
             if reason == "clear":
                 _publish_session_superseded(session_id, target)
             else:
