@@ -24,13 +24,13 @@ from omnigent.factory.beta.store import DECODED_LIMITS, BetaStoreError, _open_pa
 from omnigent.factory.managed_tasks import (
     UNVERIFIED,
     WatcherTarget,
+    document_provider,
     managed_run_problem,
     managed_task_message,
-    unverified_rule_watchers,
+    unverified_watchers,
     watcher_target,
 )
 from omnigent.factory.project_settings import factory_enabled
-from omnigent.factory.slack_trigger import factory_target
 
 _logger = logging.getLogger(__name__)
 
@@ -109,22 +109,20 @@ def managed_tasks(
     marked = [(task_id, target) for task_id, prompt in tasks if (target := watcher_target(prompt))]
     result: dict[str, dict[str, Any]] = {}
     for task_id, target in marked:
-        payload = documents.get(target)
-        if target.kind == "connection_rule" and target in documents:
-            try:
-                if not isinstance(payload, dict):
-                    raise ValueError("The connection rule is unreadable")
+        if target not in documents:
+            continue
+        payload = documents[target]
+        try:
+            if not isinstance(payload, dict) or payload.get("v") != 1:
+                raise ValueError("The watcher document is unreadable")
+            if target.kind == "connection_rule":
                 ConnectionRule.from_payload(payload)
-            except (KeyError, TypeError, ValueError):
-                # A present rule that can't be read may still name this task.
-                result[task_id] = {"kind": UNVERIFIED}
-                continue
-        if payload is None or payload.get("v") != 1:
+        except (KeyError, TypeError, ValueError):
+            # A present document that can't be read may still name this task.
+            result[task_id] = {"kind": UNVERIFIED}
             continue
         pending = payload.get("manager_pending_retirement")
-        retiring = payload.get("retiring_manager_task_id")
-        if target.kind == "slack_binding" and isinstance(pending, dict):
-            retiring = pending.get("task_id")
+        retiring = pending.get("task_id") if isinstance(pending, dict) else None
         watcher = (
             "current"
             if payload.get("manager_task_id") == task_id
@@ -134,14 +132,14 @@ def managed_tasks(
         )
         if watcher is None:
             continue
-        provider = "slack" if target.kind == "slack_binding" else payload.get("provider")
-        if provider not in ("slack", "jira", "linear", "github", "pagerduty"):
+        provider = document_provider(target.kind, payload)
+        if provider is None:
             continue
         result[task_id] = {
             "kind": target.kind,
             "project_id": target.project_id,
             "connection_id": target.connection_id,
-            "provider": provider,
+            "provider": provider.source,
             "watcher": watcher,
             "slack_channel_id": payload.get("channel_id")
             if target.kind == "slack_binding"
@@ -163,7 +161,7 @@ def resolve_managed_tasks(factory: Any, tasks: list[Any]) -> dict[str, dict[str,
             projects.update(factory.projects(project_ids[offset : offset + 500]))
     except OWNERSHIP_READ_ERRORS:
         _logger.warning("Could not resolve Factory-managed automation metadata")
-        return unverified_rule_watchers(tasks)
+        return unverified_watchers(tasks)
     from omnigent.server.routes.scheduled_task_permissions import (
         owns_scheduled_task,
         scheduled_task_owner_id,
@@ -180,13 +178,11 @@ def resolve_managed_tasks(factory: Any, tasks: list[Any]) -> dict[str, dict[str,
         opted_in = project is not None and factory_enabled(project.config)
         if ownership["kind"] == "connection_rule":
             problem = managed_run_problem(ownership, documents.get(target), task.id, opted_in)
-        elif (
-            project is not None
-            and factory_target(task.prompt) is not None
-            and owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
+        elif project is not None and owns_scheduled_task(
+            task, scheduled_task_owner_id(project.user_id)
         ):
             problem = managed_run_problem(ownership, documents.get(target), task.id, opted_in)
             if factory.slack_manager_mutation_problem is None or not factory.beta_ready():
-                problem = managed_task_message(ownership)
+                problem = managed_task_message(ownership["provider"])
         ownership["run_blocked_reason"] = problem
     return ownerships
