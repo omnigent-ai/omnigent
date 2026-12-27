@@ -277,16 +277,16 @@ def _option_display_labels(options: list[Mapping[str, Any]]) -> list[str]:
 
     OpenCode's question tool accepts blank labels and its TUI still offers those
     options, so the card names them by their description's first line, else
-    their position.
+    their position. Labels are compared with whitespace collapsed, as the card shows them.
     """
-    used = {option["label"] for option in options if option["label"].strip()}
+    used = {" ".join(option["label"].split()) for option in options if option["label"].strip()}
     labels: list[str] = []
     for position, option in enumerate(options, start=1):
         label = option["label"]
         if not label.strip():
             description = _str_field(option, "description") or ""
             lines = description.strip().splitlines()
-            base = lines[0].strip()[:80] if lines else f"Option {position}"
+            base = " ".join(lines[0].split())[:80] if lines else f"Option {position}"
             label, suffix = base, 2
             while label in used:
                 label = f"{base} ({suffix})"
@@ -343,7 +343,9 @@ def form_questions(fields: object) -> list[FormQuestion] | None:
                 entry: _JsonObject = {"label": label}
                 description = _str_field(option, "description")
                 # A label derived from a one-line description already shows it.
-                if description is not None and (label == option["label"] or description != label):
+                if description is not None and (
+                    label == option["label"] or " ".join(description.split()) != label
+                ):
                     entry["description"] = description
                 options.append(entry)
                 values[label] = option["value"]
