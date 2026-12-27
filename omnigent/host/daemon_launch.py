@@ -22,6 +22,12 @@ import httpx
 
 from omnigent.harnesses.claude_native.bridge import url_component
 from omnigent.host.launch_audit import launch_audit_headers
+from omnigent.host.session_env import (
+    SESSION_ENV_PASSTHROUGH_ENV_VAR,
+    requested_session_env,
+    session_env_handoff,
+    session_env_handoff_pending,
+)
 from omnigent.process_logging import display_log_path, process_log_dir
 
 # Steady-state poll cadence while waiting for a daemon-spawned runner to
@@ -76,6 +82,19 @@ def _json_body(resp: httpx.Response) -> dict[str, object]:
     return body if isinstance(body, dict) else {}
 
 
+class _NetworkTransport(httpx.AsyncBaseTransport):
+    """Send through a plain client, so environment proxies apply as without a wrapper."""
+
+    def __init__(self, *, trust_env: bool) -> None:
+        self._client = httpx.AsyncClient(trust_env=trust_env)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._client.send(request, stream=True)
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+
 def open_daemon_client(
     base_url: str,
     headers: dict[str, str],
@@ -95,34 +114,48 @@ def open_daemon_client(
     (:func:`~omnigent.cli_auth.databricks_request_headers`) emits the header
     only on a host-sharded mount, so an unsharded server is unaffected.
 
+    A rate-limited request is waited out and re-sent, as in the CLI's SDK client
+    (:class:`~omnigent.sdk_rate_limit.RateLimitRetryTransport`): at least
+    ``Retry-After``, a jittered backoff, a minute's budget, and a line telling the
+    user.
+
     :param base_url: Omnigent server base URL, e.g. the workspace API mount.
     :param headers: Base HTTP headers (auth bearer, workspace routing); not
         mutated — a fresh dict carries the merged routing headers.
     :param host_id: The host to pin to, e.g. ``"host_abc123"``; ``None`` (a
-        hostless / local session) leaves routing to the default fallback.
+        hostless / local session) uses this machine's own routing key.
     :param auth: Optional per-request ``httpx.Auth`` (e.g. token refresh).
     :param timeout: Optional httpx timeout for the client.
     :returns: An ``httpx.AsyncClient`` whose requests all name *host_id*.
     """
     from omnigent_client._http import is_loopback_url
 
-    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER, databricks_request_headers
+    from omnigent.cli_auth import (
+        OMNIGENT_SLICE_KEY_HEADER,
+        UNKEYED_REQUEST_EXTENSION,
+        databricks_request_headers,
+    )
+    from omnigent.sdk_rate_limit import RateLimitRetryTransport
 
-    pinned = {**headers, **databricks_request_headers(base_url, host_id=host_id)}
+    # httpx.Headers so a caller's lowercase header name replaces the builder's, not duplicates it.
+    pinned = httpx.Headers(headers)
+    pinned.update(databricks_request_headers(base_url, host_id=host_id))
 
     async def pin_request(request: httpx.Request) -> None:
         # Auth refresh may inject this machine's key; the selected host wins.
         key = client.headers.get(OMNIGENT_SLICE_KEY_HEADER)
-        if key is not None:
+        if key is not None and not request.extensions.get(UNKEYED_REQUEST_EXTENSION):
             request.headers[OMNIGENT_SLICE_KEY_HEADER] = key
 
     # A proxy cannot reach a loopback server, so local targets bypass it.
+    trust_env = not is_loopback_url(base_url)
     client = httpx.AsyncClient(
         base_url=base_url,
         headers=pinned,
         auth=auth,
         timeout=timeout,
-        trust_env=not is_loopback_url(base_url),
+        trust_env=trust_env,
+        transport=RateLimitRetryTransport(_NetworkTransport(trust_env=trust_env)),
         event_hooks={"request": [pin_request]},
     )
     return client
@@ -151,6 +184,8 @@ async def wait_for_host_online(
     :param timeout_s: Max seconds to wait, e.g. ``30.0``.
     :returns: None once the host reports ``status == "online"``.
     :raises click.ClickException: If the host is not online in time.
+    :raises ServerRejectionError: If the server rate limits the polls past the
+        client's wait, or bans the caller.
     """
     deadline = asyncio.get_event_loop().time() + timeout_s
     intervals = daemon_poll_intervals()
@@ -163,6 +198,7 @@ async def wait_for_host_online(
         else:
             if resp.status_code == 200 and _json_body(resp).get("status") == "online":
                 return
+            _raise_rejection(resp)
         await asyncio.sleep(next(intervals))
     message = (
         f"The connect daemon for host {host_id!r} did not come online within {timeout_s:.0f}s."
@@ -215,6 +251,8 @@ async def wait_for_runner_online(
     :returns: None once the runner is online.
     :raises click.ClickException: If the runner process died, or if it
         does not connect in time.
+    :raises ServerRejectionError: If the server rate limits the polls past the
+        client's wait, or bans the caller.
     """
     deadline = asyncio.get_event_loop().time() + timeout_s
     intervals = daemon_poll_intervals()
@@ -225,6 +263,7 @@ async def wait_for_runner_online(
         except httpx.TransportError as exc:
             last_error = exc
         else:
+            _raise_rejection(resp)
             if resp.status_code == 200:
                 body = _json_body(resp)
                 if body.get("online"):
@@ -259,7 +298,10 @@ async def launch_or_reuse_daemon_runner(
     Reuses the session's currently-bound runner when it is still online
     (resume into a live session). Otherwise clears any stale binding and
     asks the server to launch a fresh runner on the host via
-    ``POST /v1/hosts/{host_id}/runners`` (which atomically binds it).
+    ``POST /v1/hosts/{host_id}/runners`` (which atomically binds it). A fresh
+    runner receives the variables named in
+    :data:`~omnigent.host.session_env.SESSION_ENV_PASSTHROUGH_ENV_VAR`; a
+    reused runner keeps the environment it was launched with.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param host_id: This machine's host id, e.g. ``"host_abc123"``.
@@ -273,10 +315,13 @@ async def launch_or_reuse_daemon_runner(
         the read would always return empty and only add latency (~2-3s).
     :returns: The bound runner id, e.g. ``"runner_abc123"``.
     :raises click.ClickException: If the launch request fails.
+    :raises ServerRejectionError: If the server rate limits the launch past the
+        client's wait, or bans the caller.
     """
     from omnigent.cli_auth import databricks_request_headers
     from omnigent.session_host import set_session_host
 
+    session_env = requested_session_env()
     headers = launch_audit_headers(host_id=host_id, fresh=fresh)
     owner_host = host_id
     if fresh:
@@ -313,28 +358,56 @@ async def launch_or_reuse_daemon_runner(
     # high-latency / reconnecting setups start reliably. Bounded, so a
     # genuinely-offline host still fails reasonably fast.
     _RETRY_DELAYS_S = (0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.0, 3.0)  # ~16.5s budget
-    for attempt in range(len(_RETRY_DELAYS_S) + 1):
-        if attempt:
-            await asyncio.sleep(_RETRY_DELAYS_S[attempt - 1])
-        resp = await client.post(
-            f"/v1/hosts/{url_component(host_id)}/runners",
-            json={"session_id": session_id, "workspace": workspace},
-            headers=headers,
-            timeout=60.0,
-        )
-        if resp.status_code < 400:
-            break
-        transient = resp.status_code == 409 and "offline" in error_text(resp).lower()
-        if not (transient and attempt < len(_RETRY_DELAYS_S)):
-            raise click.ClickException(
-                f"Failed to launch a runner on host {host_id!r} "
-                f"({resp.status_code}): {error_text(resp)}"
+    with session_env_handoff(session_id, session_env) as handoff_id:
+        launch_body = {"session_id": session_id, "workspace": workspace}
+        if handoff_id is not None:
+            launch_body["session_env_handoff_id"] = handoff_id
+        for attempt in range(len(_RETRY_DELAYS_S) + 1):
+            if attempt:
+                await asyncio.sleep(_RETRY_DELAYS_S[attempt - 1])
+            resp = await client.post(
+                f"/v1/hosts/{url_component(host_id)}/runners",
+                json=launch_body,
+                headers=headers,
+                timeout=60.0,
             )
+            if resp.status_code < 400:
+                if handoff_id is not None and session_env_handoff_pending(session_id, handoff_id):
+                    click.echo(
+                        f"Warning: the host daemon did not receive the "
+                        f"{SESSION_ENV_PASSTHROUGH_ENV_VAR} variables, so the runner "
+                        f"started without them. The server or daemon may be older than "
+                        f"this CLI, or the daemon may use a different data directory.",
+                        err=True,
+                    )
+                break
+            _raise_rejection(resp)
+            transient = resp.status_code == 409 and "offline" in error_text(resp).lower()
+            if not (transient and attempt < len(_RETRY_DELAYS_S)):
+                raise click.ClickException(
+                    f"Failed to launch a runner on host {host_id!r} "
+                    f"({resp.status_code}): {error_text(resp)}"
+                )
     runner_id = resp.json().get("runner_id")
     if not isinstance(runner_id, str) or not runner_id:
         raise click.ClickException("Host launch response did not include a runner_id.")
     set_session_host(session_id, host_id)
     return runner_id
+
+
+def _raise_rejection(resp: httpx.Response) -> None:
+    """Raise the server's rate limit or ban, which the client could not wait out.
+
+    It is the server's answer, not a failed host, so it exits like any other rejected
+    CLI request rather than with host-restart advice.
+
+    :param resp: A response from the host-runner protocol.
+    :raises ServerRejectionError: If *resp* is a 429 or an administrator ban.
+    """
+    from omnigent.server_rejection import ServerRejectionError, server_rejection
+
+    if (rejection := server_rejection(resp)) is not None:
+        raise ServerRejectionError(rejection)
 
 
 def error_text(resp: httpx.Response) -> str:

@@ -31,7 +31,7 @@ from tests.e2e_ui.conftest import fetch_with_retry
 
 _OLD_CREATED_AT = 1_700_000_000
 _RECONNECT_BANNER = "Agent disconnected — click to reconnect"
-_OFFLINE_PLACEHOLDER = "Session offline — reconnect below to continue"
+_OFFLINE_PLACEHOLDER = "Session offline — draft now, reconnect below to send"
 
 
 def _force_runner_offline(page: Page, session_id: str) -> None:

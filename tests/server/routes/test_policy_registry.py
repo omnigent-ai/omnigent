@@ -66,3 +66,23 @@ async def test_internal_only_policies_excluded_from_registry(
     assert len(internal_only_handlers) > 0, (
         "Registry should contain at least one internal_only policy"
     )
+
+
+async def test_policy_registry_marks_automation_defaults(client: httpx.AsyncClient) -> None:
+    """Entries a new automation gets by default carry their name and parameters."""
+    resp = await client.get("/v1/policy-registry")
+    assert resp.status_code == 200
+    defaults = {
+        entry["handler"].rsplit(".", 1)[-1]: entry["automation_default"]
+        for entry in resp.json()["data"]
+        if entry["automation_default"] is not None
+    }
+
+    assert defaults["allow_only_tools"] == {
+        "name": "allowed_tools",
+        "factory_params": {
+            "groups": ["agent", "files_and_shell", "web", "slack", "sessions", "workflow"]
+        },
+    }
+    assert defaults["contain_session"] == {"name": "session_containment"}
+    assert set(defaults) == {"allow_only_tools", "slack_policy", "contain_session"}

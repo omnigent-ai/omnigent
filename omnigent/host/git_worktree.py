@@ -13,9 +13,12 @@ import os
 import re
 import subprocess
 import time
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+
+from omnigent.host.workspace_git.runner import is_object_name
 
 _logger = logging.getLogger(__name__)
 
@@ -112,7 +115,9 @@ def _sanitize_dirname(branch_name: str) -> str:
     return branch_name.strip("/").replace("/", "-")
 
 
-def _exec_git(args: list[str], *, cwd: str, timeout: float) -> subprocess.CompletedProcess[str]:
+def _exec_git(
+    args: list[str], *, cwd: str, timeout: float, extra_env: Mapping[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """Spawn one git command, killing it after ``timeout`` seconds.
 
     :param args: Git argv *after* ``git``, e.g. ``["rev-parse", "--show-toplevel"]``.
@@ -127,7 +132,7 @@ def _exec_git(args: list[str], *, cwd: str, timeout: float) -> subprocess.Comple
         cwd=cwd,
         # Keep failure diagnostics stable for repository classification, and
         # fail a credential prompt at once instead of holding the create budget.
-        env={**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"},
+        env={**os.environ, "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})},
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -141,6 +146,7 @@ def _run_git(
     *,
     cwd: str,
     timeout: float | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a git command, returning the completed process.
 
@@ -166,7 +172,9 @@ def _run_git(
         if remaining < bound:
             bound, cut_by_deadline = remaining, True
     try:
-        return _exec_git(args, cwd=cwd, timeout=bound)
+        if extra_env is None:
+            return _exec_git(args, cwd=cwd, timeout=bound)
+        return _exec_git(args, cwd=cwd, timeout=bound, extra_env=extra_env)
     except FileNotFoundError as exc:
         raise WorktreeError("git is not installed on the host") from exc
     except subprocess.TimeoutExpired as exc:
@@ -307,10 +315,26 @@ class WorktreeInfo:
 
 def _commit_updated_ats(repo_root: str, heads: list[str | None]) -> dict[str, int]:
     """Return checked-out commit timestamps with one bounded local git call."""
-    unique_heads = list(dict.fromkeys(head for head in heads if head is not None))
+    unique_heads = list(
+        dict.fromkeys(head for head in heads if head is not None and is_object_name(head))
+    )
     if not unique_heads:
         return {}
-    result = _run_git(["show", "-s", "--format=%H%x00%ct", *unique_heads], cwd=repo_root)
+    result = _run_git(
+        [
+            "-c",
+            "protocol.allow=never",
+            "log",
+            "--no-walk=unsorted",
+            "--no-show-signature",
+            "--format=%H%x00%ct",
+            "--end-of-options",
+            *unique_heads,
+            "--",
+        ],
+        cwd=repo_root,
+        extra_env={"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+    )
     if result.returncode != 0:
         return {}
     timestamps: dict[str, int] = {}
@@ -622,12 +646,12 @@ def _create_worktree(
         work_deadline -= min(_GIT_TIMEOUT_S, budget_s * _ROLLBACK_RESERVE_FRACTION)
         _CREATE_DEADLINE.set((work_deadline, budget_s))
     if base_branch is not None:
-        _ensure_base_resolvable(repo_root, base_branch, deadline=work_deadline, budget_s=budget_s)
+        _ensure_base_resolvable(repo_path, base_branch, deadline=work_deadline, budget_s=budget_s)
     validated_commit: str | None = None
     if relative_directory:
         revision = f"refs/heads/{branch_name}" if existing_branch else (base_branch or "HEAD")
         resolved = _run_git(
-            ["rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"], cwd=repo_root
+            ["rev-parse", "--verify", "--end-of-options", f"{revision}^{{commit}}"], cwd=repo_path
         )
         if resolved.returncode != 0:
             raise _git_error("could not resolve worktree revision", resolved)
@@ -660,8 +684,9 @@ def _create_worktree(
             add_args.insert(2, "--no-checkout")
         if base_branch is not None:
             add_args += ["--end-of-options", base_branch]
+    # Resolve HEAD in the selected checkout; placement still uses the main repository.
     result = _run_git_within_budget(
-        add_args, cwd=repo_root, deadline=work_deadline, budget_s=budget_s
+        add_args, cwd=repo_path, deadline=work_deadline, budget_s=budget_s
     )
     if result.returncode != 0:
         raise _git_error("git worktree add failed", result)
@@ -758,12 +783,15 @@ def remove_worktree(
         remaining time, which can outlast the metadata bound on a large
         worktree, and every other command keeps its own bound within it.
         ``None`` gives each command :data:`_GIT_TIMEOUT_S`.
-    :raises WorktreeError: If the worktree path is missing/invalid, a
-        git command fails, or ``deadline`` passes.
+    :raises WorktreeError: If the branch name or worktree path is invalid,
+        a git command fails, or ``deadline`` passes.
     """
 
     def bound(cap: float | None) -> float | None:
         return None if deadline is None else _rollback_timeout(deadline, cap)
+
+    if delete_branch and branch is not None:
+        validate_branch_name(branch)
 
     if not Path(worktree_path).exists():
         raise WorktreeError(f"worktree path does not exist: {worktree_path}")
@@ -778,7 +806,7 @@ def remove_worktree(
     if os.path.normcase(root.stdout.strip()) != os.path.normcase(os.path.abspath(worktree_path)):
         raise WorktreeError(f"path is not the expected worktree root: {worktree_path}")
     remove_result = _run_git(
-        ["worktree", "remove", "--force", root.stdout.strip()],
+        ["worktree", "remove", "--force", "--", root.stdout.strip()],
         cwd=main_repo,
         timeout=bound(None),
     )
@@ -786,7 +814,9 @@ def remove_worktree(
         raise _git_error("git worktree remove failed", remove_result)
     if delete_branch and branch is not None:
         branch_result = _run_git(
-            ["branch", "-D", branch], cwd=main_repo, timeout=bound(_GIT_TIMEOUT_S)
+            ["branch", "-D", "--end-of-options", branch],
+            cwd=main_repo,
+            timeout=bound(_GIT_TIMEOUT_S),
         )
         if branch_result.returncode != 0:
             raise _git_error("git branch -D failed", branch_result)

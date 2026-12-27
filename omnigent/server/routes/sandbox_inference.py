@@ -85,6 +85,7 @@ async def prepare_create_inference(
     user_id: str | None,
     conversation_store: Any,
     *,
+    parent: Conversation | None = None,
     harness_override: str | None = None,
     model_override: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -101,9 +102,10 @@ async def prepare_create_inference(
         )
     snapshot = None
     if body.parent_session_id:
-        parent = await asyncio.to_thread(
-            conversation_store.get_conversation, body.parent_session_id
-        )
+        if parent is None or parent.id != body.parent_session_id:
+            parent = await asyncio.to_thread(
+                conversation_store.get_conversation, body.parent_session_id
+            )
         if parent is not None and parent.inference_snapshot is not None:
             snapshot = copy.deepcopy(parent.inference_snapshot)
             snapshot["harness"] = harness

@@ -1,10 +1,16 @@
 import { CornerLeftUpIcon, FolderDotIcon } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import type { WorkspaceReach } from "@/hooks/useWorkspaceChangedFiles";
+import { OUTSIDE_REACH_REASON } from "./fileTree/treeRoot";
 import { WorkspacePickerDialog } from "./WorkspacePickerDialog";
+
+export const AT_TOP_FOLDER_REASON = "Already at the top folder.";
+export const HOSTLESS_REASON = "Only a session with a host can browse outside its workspace.";
+export const SANDBOXED_REASON = "This session’s sandbox keeps it inside its workspace.";
+export const WORKSPACE_ONLY_REASON = "This session can only browse inside its workspace.";
 
 interface BrowseLocationBarProps {
   /** Absolute path currently shown. */
@@ -39,7 +45,8 @@ interface BrowseLocationBarProps {
  *
  * Falls back to a plain path label when the full browser is unavailable. The
  * parent button remains enabled only while moving upward stays inside the
- * workspace, avoiding an owner-scoped host browse that would be refused.
+ * workspace, avoiding an owner-scoped host browse that would be refused; its
+ * tooltip otherwise says why it can't go up.
  *
  * @param current Absolute path currently shown.
  * @param workspace Absolute workspace root, for the picker's return button.
@@ -59,16 +66,27 @@ export function BrowseLocationBar({
   error,
 }: BrowseLocationBarProps) {
   const [open, setOpen] = useState(false);
-  const canRoam = canBrowseOutside && (reach?.unconfined ?? false) && hostId !== null;
-  const parent = parentPath(current);
-  const navigableParent =
-    parent !== null && (canRoam || pathIsWithin(parent, workspace)) ? parent : null;
+  const {
+    canRoam,
+    parent: navigableParent,
+    parentUnavailableReason,
+  } = browseNavigation({
+    current,
+    workspace,
+    hostId,
+    canBrowseOutside,
+    reach,
+  });
 
   if (!canRoam) {
     return (
       <TooltipProvider>
         <span className="flex min-w-0 flex-1 items-center gap-[2px]">
-          <ParentFolderButton parent={navigableParent} onNavigate={onNavigate} />
+          <ParentFolderButton
+            parent={navigableParent}
+            unavailableReason={parentUnavailableReason}
+            onNavigate={onNavigate}
+          />
           <WorkspaceRootButton current={current} workspace={workspace} onNavigate={onNavigate} />
           <Tooltip>
             <TooltipTrigger asChild>
@@ -86,7 +104,11 @@ export function BrowseLocationBar({
   return (
     <span className="flex min-w-0 flex-1 flex-col">
       <span className="flex min-w-0 items-center gap-[2px]">
-        <ParentFolderButton parent={navigableParent} onNavigate={onNavigate} />
+        <ParentFolderButton
+          parent={navigableParent}
+          unavailableReason={parentUnavailableReason}
+          onNavigate={onNavigate}
+        />
         <WorkspaceRootButton current={current} workspace={workspace} onNavigate={onNavigate} />
         <button
           type="button"
@@ -151,31 +173,103 @@ function WorkspaceRootButton({
 
 function ParentFolderButton({
   parent,
+  unavailableReason,
   onNavigate,
 }: {
   parent: string | null;
+  unavailableReason: string | null;
   onNavigate: (absolutePath: string) => void;
 }) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  // Pressing or clicking the button closes its tooltip unless prevented, which would hide the reason.
+  const keepReasonOpen = (event: { preventDefault: () => void }) => {
+    if (parent === null) event.preventDefault();
+  };
   return (
     <TooltipProvider>
       <Tooltip>
         <TooltipTrigger asChild>
+          {/* aria-disabled, not disabled, so the tooltip can still say why. */}
           <Button
+            ref={buttonRef}
             type="button"
             variant="ghost"
             size="icon-sm"
             aria-label="Go to parent folder"
-            disabled={parent === null}
-            className="shrink-0 text-muted-foreground hover:text-foreground"
-            onClick={() => parent && onNavigate(parent)}
+            aria-disabled={parent === null || undefined}
+            className="shrink-0 text-muted-foreground hover:text-foreground aria-disabled:cursor-default aria-disabled:opacity-50 aria-disabled:hover:bg-transparent aria-disabled:hover:text-muted-foreground"
+            onPointerDown={keepReasonOpen}
+            onClick={(event) => {
+              if (parent) onNavigate(parent);
+              else keepReasonOpen(event);
+            }}
           >
             <CornerLeftUpIcon />
           </Button>
         </TooltipTrigger>
-        <TooltipContent side="bottom">Back one folder</TooltipContent>
+        <TooltipContent
+          side="bottom"
+          onPointerDownOutside={(event) => {
+            if (buttonRef.current?.contains(event.target as Node)) keepReasonOpen(event);
+          }}
+        >
+          {unavailableReason ?? "Back one folder"}
+        </TooltipContent>
       </Tooltip>
     </TooltipProvider>
   );
+}
+
+/** A path as `/`-separated, without a trailing `/`, so two spellings of one folder compare equal. */
+const normalizePath = (value: string) => value.replaceAll("\\", "/").replace(/\/+$/, "");
+
+/**
+ * Where the files header can step from ``current``: its parent, while moving up stays
+ * inside the workspace or this viewer may roam the host, and back to the workspace root.
+ * When ``parent`` is null, ``parentUnavailableReason`` says why.
+ */
+export function browseNavigation({
+  current,
+  workspace,
+  hostId,
+  canBrowseOutside,
+  reach,
+}: Pick<
+  BrowseLocationBarProps,
+  "current" | "workspace" | "hostId" | "canBrowseOutside" | "reach"
+>): {
+  canRoam: boolean;
+  parent: string | null;
+  parentUnavailableReason: string | null;
+  workspaceRoot: string | null;
+} {
+  const canRoam = canBrowseOutside && (reach?.unconfined ?? false) && hostId !== null;
+  const parent = parentPath(current);
+  const navigable = parent !== null && (canRoam || pathIsWithin(parent, workspace));
+  return {
+    canRoam,
+    parent: navigable ? parent : null,
+    parentUnavailableReason: navigable
+      ? null
+      : blockedParentReason(parent, { hostId, canBrowseOutside, reach }),
+    // "/repo/" and "C:\repo" name the same folder as "/repo" and "C:/repo".
+    workspaceRoot: normalizePath(current) === normalizePath(workspace) ? null : workspace,
+  };
+}
+
+/** Why the header can't step up: there's no parent, or this viewer can't leave the workspace. */
+function blockedParentReason(
+  parent: string | null,
+  {
+    hostId,
+    canBrowseOutside,
+    reach,
+  }: Pick<BrowseLocationBarProps, "hostId" | "canBrowseOutside" | "reach">,
+): string {
+  if (parent === null) return AT_TOP_FOLDER_REASON;
+  if (!canBrowseOutside) return OUTSIDE_REACH_REASON;
+  if (hostId === null) return HOSTLESS_REASON;
+  return reach?.unconfined === false ? SANDBOXED_REASON : WORKSPACE_ONLY_REASON;
 }
 
 /**
@@ -220,8 +314,7 @@ function parentPath(absolutePath: string): string | null {
 }
 
 function pathIsWithin(path: string, root: string): boolean {
-  const normalize = (value: string) => value.replaceAll("\\", "/").replace(/\/+$/, "");
-  const normalizedPath = normalize(path);
-  const normalizedRoot = normalize(root);
+  const normalizedPath = normalizePath(path);
+  const normalizedRoot = normalizePath(root);
   return normalizedPath === normalizedRoot || normalizedPath.startsWith(`${normalizedRoot}/`);
 }

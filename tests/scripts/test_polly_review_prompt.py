@@ -1,5 +1,5 @@
-"""Exercise how Polly composes its review prompt: the required database reference
-and the rules included only for some changes."""
+"""Exercise how Polly composes its review prompt: the required database and
+event-loop references and the rules included only for some changes."""
 
 import hashlib
 import json
@@ -22,12 +22,17 @@ _BOOTSTRAP_ENDPOINT = (
 _BOOTSTRAP_SHA256 = "a8c4c1237aad86004f47475f81a3fb8bde672e095fa4e6f87ad79c89a5b381c4"
 _TEST_BOOTSTRAP_GUIDANCE = b"# Database practices\n\nKeep application writes bounded.\n"
 _TEST_BOOTSTRAP_SHA256 = hashlib.sha256(_TEST_BOOTSTRAP_GUIDANCE).hexdigest()
+_EVENT_LOOP_GUIDANCE = "docs/EVENT_LOOP_BEST_PRACTICES.md"
 
 
 @pytest.fixture
 def prompt_workspace(tmp_path: Path) -> Path:
     checkout = tmp_path / "trusted checkout"
     (checkout / "docs").mkdir(parents=True)
+    (checkout / _EVENT_LOOP_GUIDANCE).write_text("# Event-loop practices\n", encoding="utf-8")
+    policy = checkout / "dev/lint/lint_reference_policy.py"
+    policy.parent.mkdir(parents=True)
+    policy.write_text("PROHIBITED_NAMES = {'sampletool'}\n", encoding="utf-8")
     artifacts = checkout / "artifacts"
     artifacts.mkdir()
     (artifacts / "pr_meta.json").write_text(
@@ -118,11 +123,43 @@ def test_prompt_references_readable_guidance_from_checkout(
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert not (prompt_workspace / "artifacts/gh_args.json").exists()
+    prompt = (prompt_workspace / "artifacts/review_prompt.txt").read_text()
+    normalized = " ".join(prompt.split())
+    policy = (prompt_workspace / "dev/lint/lint_reference_policy.py").resolve()
+    for phrase in (
+        "**Reference policy** — treat new violations as blocking contract violations.",
+        f"Read `{policy}` from the trusted checkout",
+        "Do not explain prohibited names",
+        "Test fixtures and parametrized values are not exempt: use reserved example domains",
+        "tests must not duplicate prohibited literals",
+        "Include this absolute path and the policy requirements in every reviewer task",
+        "If the policy cannot be read, report an incomplete review; do not claim a clean review",
+    ):
+        assert phrase in normalized
+    event_loop_guidance = (prompt_workspace / _EVENT_LOOP_GUIDANCE).resolve()
+    for phrase in (
+        f"The event-loop review reference is `{event_loop_guidance}`, from the trusted checkout.",
+        "**Event-loop safety** — each server process serves every request",
+        "work that holds the server's event loop (see Event-loop safety)",
+        "the Load safety gate rule, the Server background jobs rule "
+        "and the Event-loop safety rules",
+        "**Server background jobs (blocking)**",
+        "section of the event-loop reference, even when the work runs off the loop",
+        "new work on an existing scheduler poll",
+        "explicit maintainer-approved justification in the PR description",
+        "A default-off flag alone does not clear this finding",
+        "correctness-only modifications to existing jobs",
+        "one-shot per-request tasks tied to and joined with the request or its teardown",
+        "client-side and CI jobs under this rule",
+        "doesn't free the loop, because it holds the GIL for the whole call;",
+        "the fix is to parse or encode less, and an offload alone doesn't clear it.",
+        "Never suggest a rate limit, a throttle, a longer interval or a smaller workload.",
+    ):
+        assert phrase in normalized
     references = _prompt_references(prompt_workspace)
-    assert references == {guidance.resolve()}
-    reference = references.pop()
-    assert reference.is_absolute()
-    assert reference.read_text(encoding="utf-8") == contents
+    assert references == {guidance.resolve(), event_loop_guidance}
+    assert all(reference.is_absolute() for reference in references)
+    assert guidance.resolve().read_text(encoding="utf-8") == contents
 
 
 @pytest.mark.parametrize(
@@ -170,6 +207,52 @@ def test_prompt_generation_fails_without_usable_guidance(
     assert not (prompt_workspace / "artifacts/review_prompt.txt").exists()
 
 
+@pytest.mark.parametrize("failure", ["missing", "blank", "directory", "invalid-utf8"])
+def test_prompt_generation_fails_without_usable_event_loop_guidance(
+    prompt_workspace: Path, failure: str
+) -> None:
+    (prompt_workspace / "docs/DATABASE_BEST_PRACTICES.md").write_text("# Database practices\n")
+    guidance = prompt_workspace / _EVENT_LOOP_GUIDANCE
+    guidance.unlink()
+    if failure == "blank":
+        guidance.write_text(" \n\t")
+    elif failure == "directory":
+        guidance.mkdir()
+    elif failure == "invalid-utf8":
+        guidance.write_bytes(b"# Event-loop practices\n\xff")
+
+    result = _generate_prompt(prompt_workspace, "MEMBER")
+
+    assert result.returncode != 0
+    assert "::error::" in result.stderr
+    assert str(guidance.resolve()) in result.stderr
+    assert not (prompt_workspace / "artifacts/gh_args.json").exists()
+    assert not (prompt_workspace / "artifacts/review_prompt.txt").exists()
+
+
+@pytest.mark.parametrize("failure", ["missing", "blank", "directory", "invalid-utf8"])
+def test_prompt_generation_fails_without_usable_policy(
+    prompt_workspace: Path, failure: str
+) -> None:
+    (prompt_workspace / "docs/DATABASE_BEST_PRACTICES.md").write_text("# Database practices\n")
+    policy = prompt_workspace / "dev/lint/lint_reference_policy.py"
+    policy.unlink()
+    if failure == "blank":
+        policy.write_text(" \n\t")
+    elif failure == "directory":
+        policy.mkdir()
+    elif failure == "invalid-utf8":
+        policy.write_bytes(b"\xff")
+
+    result = _generate_prompt(prompt_workspace, "MEMBER")
+
+    assert result.returncode != 0
+    assert "::error::" in result.stderr
+    assert str(policy.resolve()) in result.stderr
+    assert not (prompt_workspace / "artifacts/gh_args.json").exists()
+    assert not (prompt_workspace / "artifacts/review_prompt.txt").exists()
+
+
 @pytest.mark.parametrize("author_association", ["MEMBER", "NONE"], ids=["internal", "external"])
 def test_missing_local_guidance_uses_verified_bootstrap_snapshot(
     prompt_workspace: Path, author_association: str
@@ -183,7 +266,10 @@ def test_missing_local_guidance_uses_verified_bootstrap_snapshot(
     assert result.returncode == 0, result.stdout + result.stderr
     _expect_bootstrap_fetch(prompt_workspace)
     snapshot = artifacts / "polly_database_best_practices.md"
-    assert _prompt_references(prompt_workspace) == {snapshot.resolve()}
+    assert _prompt_references(prompt_workspace) == {
+        snapshot.resolve(),
+        (prompt_workspace / _EVENT_LOOP_GUIDANCE).resolve(),
+    }
     assert snapshot.read_bytes() == _TEST_BOOTSTRAP_GUIDANCE
     assert hashlib.sha256(snapshot.read_bytes()).hexdigest() == _TEST_BOOTSTRAP_SHA256
     assert stat.S_IMODE(snapshot.stat().st_mode) == 0o444

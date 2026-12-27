@@ -183,7 +183,7 @@ export type ReasoningContentProps = ComponentProps<typeof CollapsibleContent> & 
 };
 
 export const ReasoningContent = memo(({ className, children, ...props }: ReasoningContentProps) => {
-  const { expandable } = useReasoning();
+  const { expandable, isStreaming } = useReasoning();
   const themeMode = useResolvedThemeMode();
   const normalizedChildren = useMemo(() => normalizeExplicitMathDelimiters(children), [children]);
   const mermaidOptions = useMemo(() => mermaidOptionsForTheme(themeMode), [themeMode]);
@@ -214,6 +214,11 @@ export const ReasoningContent = memo(({ className, children, ...props }: Reasoni
           linkSafety={CHAT_LINK_SAFETY}
           // Block remote image fetches that can exfiltrate data through URLs.
           rehypePlugins={SECURE_STREAMDOWN_REHYPE_PLUGINS}
+          // Close unfinished emphasis only while text grows; a lone "__" in finished text stays as written.
+          parseIncompleteMarkdown={isStreaming}
+          // Streamdown's memo ignores parseIncompleteMarkdown, so a settle with unchanged
+          // text re-renders only through a prop it compares, such as className.
+          className={isStreaming ? "reasoning-markdown-streaming" : undefined}
         >
           {normalizedChildren}
         </Streamdown>
