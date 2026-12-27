@@ -130,10 +130,13 @@ def test_update_opencode_session_id_resets_only_the_applied_model(bridge_dir: Pa
             last_applied_model="anthropic/claude-opus-4",
         ),
     )
-    update_opencode_session_id(bridge_dir, "ses_new")
+    update_opencode_session_id(bridge_dir, "ses_new", root_session_ids=["ses_abc", "ses_new"])
+    update_opencode_session_id(bridge_dir, "ses_abc")
     loaded = read_bridge_state(bridge_dir)
     assert loaded == _state(
-        bridge_dir, opencode_session_id="ses_new", model_override="anthropic/claude-opus-4"
+        bridge_dir,
+        model_override="anthropic/claude-opus-4",
+        root_session_ids=("ses_abc", "ses_new"),
     )
 
 
@@ -188,11 +191,6 @@ def test_concurrent_target_and_model_updates_both_persist(
     assert read_bridge_state(bridge_dir) == _state(
         bridge_dir, opencode_session_id="ses_new", model_override="openai/gpt-5"
     )
-
-
-def test_update_opencode_session_id_without_state_is_noop(bridge_dir: Path) -> None:
-    update_opencode_session_id(bridge_dir, "ses_new")
-    assert read_bridge_state(bridge_dir) is None
 
 
 def test_update_model_override(bridge_dir: Path) -> None:

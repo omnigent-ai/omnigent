@@ -511,14 +511,14 @@ async def test_catch_up_ends_overlapping_root_turns_when_both_are_idle() -> None
     }
 
     await fwd.catch_up_from_history()
-    assert _status_edges(server) == [("running", "msg_a"), ("running", "msg_b")]
+    assert _status_edges(server) == [("running", "msg_a"), ("running", "msg_a")]
 
     opencode.messages_by_session["ses_new"] = [
         _assistant("msg_b", _text("second")),
         _idle("msg_ib"),
     ]
     await fwd.catch_up_from_history()
-    assert _status_edges(server) == [("running", "msg_a"), ("running", "msg_b"), ("idle", "msg_a")]
+    assert _status_edges(server) == [("running", "msg_a"), ("running", "msg_a"), ("idle", "msg_a")]
     assert _assistant_texts(server) == ["first", "second"]
 
 
@@ -538,7 +538,7 @@ async def test_catch_up_keeps_a_root_failure_while_a_root_started_in_the_outage_
     }
 
     await fwd.catch_up_from_history()
-    assert _status_edges(server) == [("running", "msg_1"), ("running", "msg_2")]
+    assert _status_edges(server) == [("running", "msg_1"), ("running", "msg_1")]
 
     opencode.messages_by_session["ses_new"] = [
         _assistant("msg_2", _text("second")),
@@ -547,7 +547,7 @@ async def test_catch_up_keeps_a_root_failure_while_a_root_started_in_the_outage_
     await fwd.catch_up_from_history()
     assert _status_edges(server) == [
         ("running", "msg_1"),
-        ("running", "msg_2"),
+        ("running", "msg_1"),
         ("failed", "msg_1"),
     ]
 
@@ -595,8 +595,9 @@ async def test_newest_prompt_sent_during_an_outage_moves_the_web_target(tmp_path
     ] == ["live prompt", "older gap prompt", "newest gap prompt"]
 
 
-async def test_failed_web_target_write_during_catch_up_is_retried_on_the_next_event(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("delivery", ["live", "catch-up"])
+async def test_failed_web_target_write_is_retried_on_the_next_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delivery: str
 ) -> None:
     write_bridge_state(
         tmp_path,
@@ -617,7 +618,6 @@ async def test_failed_web_target_write_during_catch_up_is_retried_on_the_next_ev
     fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
     await fwd.seed_dedupe_from_history()
     await fwd.handle_event(_ev("session.created", sessionID="ses_new"))
-    opencode.messages_by_session = {"ses_new": [_user("msg_u1", "gap prompt")]}
 
     def web_target() -> str:
         state = read_bridge_state(tmp_path)
@@ -625,7 +625,17 @@ async def test_failed_web_target_write_during_catch_up_is_retried_on_the_next_ev
         return state.opencode_session_id
 
     disk_full = True
-    await fwd.catch_up_from_history()
+    if delivery == "live":
+        prompt = {"type": "user", "payload": {"text": "new prompt"}, "delivery": "steer"}
+        await fwd.handle_event(
+            _ev("session.inbox.enqueued", sessionID="ses_new", inboxID="msg_u1", item=prompt)
+        )
+        await fwd.handle_event(
+            _ev("session.inbox.delivered", sessionID="ses_new", inboxID="msg_u1")
+        )
+    else:
+        opencode.messages_by_session = {"ses_new": [_user("msg_u1", "new prompt")]}
+        await fwd.catch_up_from_history()
     assert web_target() == _SESSION
     disk_full = False
     await fwd.handle_event(_ev("session.execution.started", sessionID="ses_new"))
@@ -634,7 +644,7 @@ async def test_failed_web_target_write_during_catch_up_is_retried_on_the_next_ev
         body["data"]["item_data"]["content"][0]["text"]
         for _u, body in server.posts
         if body["type"] == "external_conversation_item"
-    ] == ["gap prompt"]
+    ] == ["new prompt"]
 
 
 async def test_permission_asked_during_an_outage_is_answered_once() -> None:

@@ -1131,6 +1131,10 @@ class NativeInterruptRunner:
             # from session.execution.interrupted, usually within milliseconds.
             await client.interrupt(state.opencode_session_id)
             self._defer_parent_wake_after_native_interrupt(conv_id)
+            # Every mirrored root's turn shares the web turn, so Stop ends each of them.
+            for root_session_id in state.root_session_ids:
+                if root_session_id != state.opencode_session_id:
+                    await client.interrupt(root_session_id)
         except (OpenCodeClientError, httpx.HTTPError) as exc:
             self._logger.warning(
                 "OpenCode-native interrupt failed for session=%s opencode_session=%s",

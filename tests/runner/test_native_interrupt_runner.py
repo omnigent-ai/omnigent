@@ -478,6 +478,7 @@ _OPENCODE_STATE = SimpleNamespace(
     opencode_session_id="ses_oc",
     auth_secret="secret",
     workspace="/ws",
+    root_session_ids=(),
 )
 
 
@@ -516,23 +517,32 @@ def _patch_opencode_bridge(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["interrupt", "stop"])
+@pytest.mark.parametrize(
+    ("root_session_ids", "interrupted"),
+    [((), ["ses_oc"]), (("ses_new", "ses_oc"), ["ses_oc", "ses_new"])],
+    ids=["launch-root", "tui-created-root"],
+)
 async def test_opencode_interrupt_stops_native_turn(
-    monkeypatch: pytest.MonkeyPatch, method: str
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    root_session_ids: tuple[str, ...],
+    interrupted: list[str],
 ) -> None:
-    """Interrupt and stop end the turn on OpenCode's own server and record it for the dispatch.
+    """Interrupt and stop end every mirrored root's turn and record it for the dispatch.
 
     The pending record lets a bare idle or the grace timer settle the dispatch as
     cancelled; the handler itself wakes nothing.
     """
     client = _FakeOpenCodeClient()
-    routed = _patch_opencode_bridge(monkeypatch, state=_OPENCODE_STATE, client=client)
+    state = SimpleNamespace(**{**vars(_OPENCODE_STATE), "root_session_ids": root_session_ids})
+    routed = _patch_opencode_bridge(monkeypatch, state=state, client=client)
     runner, captured = _make_runner()
     captured["current_work_id"] = "work_oc"
 
     resp = await getattr(runner, method)("opencode-native", "conv_oc")
 
     assert isinstance(resp, Response) and resp.status_code == 204
-    assert client.interrupt_calls == ["ses_oc"] and client.closed
+    assert client.interrupt_calls == interrupted and client.closed
     assert routed == {
         "base_url": "http://127.0.0.1:9999/",
         "auth_secret": "secret",

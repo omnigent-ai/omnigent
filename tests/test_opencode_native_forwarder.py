@@ -6,15 +6,16 @@ import asyncio
 import contextlib
 import json
 import logging
-import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 import omnigent.harnesses.opencode_native.forwarder as fwd_mod
+from omnigent.db.utils import generate_agent_id
 from omnigent.harnesses.opencode_native.bridge import (
     OpenCodeNativeBridgeState,
     read_bridge_state,
@@ -22,6 +23,11 @@ from omnigent.harnesses.opencode_native.bridge import (
 )
 from omnigent.harnesses.opencode_native.client import OpenCodeClientError, OpenCodeEvent
 from omnigent.harnesses.opencode_native.permissions import evaluate_elicitation_id
+from omnigent.server.host_session_recovery import HostSessionRecoverer, record_turn
+from omnigent.server.routes.sessions import _parse_external_conversation_item
+from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.opencode_v2_fixtures import events_of_type, load_events, load_messages
 
 _SESSION = "ses_1"
@@ -1114,16 +1120,29 @@ async def test_user_interrupt_posts_idle_only() -> None:
     assert _status_edges(server.posts)[-1] == {"status": "idle", "response_id": "msg_1"}
 
 
-async def test_shutdown_interrupt_posts_interrupted_then_idle() -> None:
+@pytest.mark.parametrize("roots", [[_SESSION], [_SESSION, "ses_new"]], ids=["one", "overlapping"])
+async def test_shutdown_interrupt_posts_interrupted_then_idle(roots: list[str]) -> None:
+    """A shutdown marks the shared turn cut short once its last running root stops."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
-    await fwd.handle_event(_event("session.execution.started"))
-    await fwd.handle_event(_step_started("msg_1"))
-    await fwd.handle_event(_event("session.execution.interrupted", reason="shutdown"))
+    for index, session_id in enumerate(roots, start=1):
+        if session_id != _SESSION:
+            await fwd.handle_event(_root_created(session_id))
+        await fwd.handle_event(_event("session.execution.started", sessionID=session_id))
+        await fwd.handle_event(_step_started(f"msg_{index}", sessionID=session_id))
+    for session_id in roots[:-1]:
+        await fwd.handle_event(
+            _event("session.execution.interrupted", sessionID=session_id, reason="shutdown")
+        )
+        assert "external_session_interrupted" not in _types(server.posts)
+        assert {edge["status"] for edge in _status_edges(server.posts)} == {"running"}
+    await fwd.handle_event(
+        _event("session.execution.interrupted", sessionID=roots[-1], reason="shutdown")
+    )
     types = _types(server.posts)
     assert _datas(server.posts, "external_session_interrupted") == [{"response_id": "msg_1"}]
     assert types.index("external_session_interrupted") < len(types) - 1
-    assert _status_edges(server.posts)[-1]["status"] == "idle"
+    assert _status_edges(server.posts)[-1] == {"status": "idle", "response_id": "msg_1"}
 
 
 @pytest.mark.parametrize("reason", ["user", "shutdown"])
@@ -2226,23 +2245,24 @@ async def test_root_session_the_user_prompts_in_becomes_the_web_target(tmp_path:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
 
-    def web_target() -> tuple[str, str | None]:
+    def web_target() -> tuple[str, str | None, tuple[str, ...]]:
         state = read_bridge_state(tmp_path)
         assert state is not None
-        return state.opencode_session_id, state.last_applied_model
+        return state.opencode_session_id, state.last_applied_model, state.root_session_ids
 
     await fwd.handle_event(_root_created("ses_new"))
     await fwd.handle_event(_child_created("ses_child", parent_id="ses_new"))
     await fwd.handle_event(_enqueued("msg_child", "subagent prompt", session_id="ses_child"))
-    assert web_target() == (_SESSION, "anthropic/claude-sonnet-4-5")
+    assert web_target() == (_SESSION, "anthropic/claude-sonnet-4-5", ())
 
     await fwd.handle_event(_enqueued("msg_new", "prompt in new session", session_id="ses_new"))
-    assert web_target() == ("ses_new", None)
+    roots = tuple(sorted((_SESSION, "ses_new")))
+    assert web_target() == ("ses_new", None, roots)
     await fwd.handle_event(
         _event("session.inbox.delivered", sessionID="ses_new", inboxID="msg_new")
     )
     await fwd.handle_event(_enqueued("msg_back", "back in the first session"))
-    assert web_target() == (_SESSION, None)
+    assert web_target() == (_SESSION, None, roots)
     await fwd.handle_event(_event("session.inbox.delivered", inboxID="msg_back"))
     assert [
         (url, body["data"]["item_data"]["content"][0]["text"])
@@ -2254,53 +2274,52 @@ async def test_root_session_the_user_prompts_in_becomes_the_web_target(tmp_path:
     ]
 
 
-async def test_failed_web_target_write_is_retried_on_the_next_event(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    write_bridge_state(
-        tmp_path,
-        OpenCodeNativeBridgeState(
-            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id=_SESSION
-        ),
-    )
-    disk_full = True
-    real_replace = os.replace
+_RUNNER = "runner_1"
 
-    def _replace(source: str, destination: str) -> None:
-        if disk_full:
-            raise OSError(28, "No space left on device")
-        real_replace(source, destination)
 
-    monkeypatch.setattr(os, "replace", _replace)
-    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
-    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+class _PersistingServerClient(_RecordingServerClient):
+    """Persists mirrored items and records turn evidence as the events route does."""
 
-    def web_target() -> str:
-        state = read_bridge_state(tmp_path)
-        assert state is not None
-        return state.opencode_session_id
+    def __init__(self, store: SqlAlchemyConversationStore, conversation_id: str) -> None:
+        super().__init__()
+        self.store = store
+        self.conversation_id = conversation_id
 
-    await fwd.handle_event(_root_created("ses_new"))
-    await fwd.handle_event(_enqueued("msg_1", "first", session_id="ses_new"))
-    await fwd.handle_event(_event("session.inbox.delivered", sessionID="ses_new", inboxID="msg_1"))
-    assert web_target() == _SESSION
-    disk_full = False
-    await fwd.handle_event(_event("session.execution.started", sessionID="ses_new"))
-    assert web_target() == "ses_new"
-    assert [
-        body["data"]["item_data"]["content"][0]["text"]
-        for _url, body in server.posts
-        if body["type"] == "external_conversation_item"
-    ] == ["first"]
+    async def post(self, url: str, *, json: dict[str, Any]) -> httpx.Response:
+        event = SessionEventInput(type=json["type"], data=json["data"])
+        if event.type == "external_conversation_item":
+            self.store.append(self.conversation_id, [_parse_external_conversation_item(event)])
+        elif event.type == "external_session_status":
+            # A native harness's idle, failure, wait or block ends the turn for recovery.
+            record_turn(
+                self.store,
+                self.conversation_id,
+                _RUNNER,
+                event.data.get("response_id"),
+                finished=event.data["status"] != "running" or bool(event.data.get("blocked_on")),
+            )
+        return await super().post(url, json=json)
 
 
 @pytest.mark.parametrize(
-    "failing_session",
-    [None, _SESSION, "ses_new"],
-    ids=["both-succeed", "first-ending-fails", "last-ending-fails"],
+    ("prompt_order", "failing_session"),
+    [
+        ("interleaved", None),
+        ("interleaved", _SESSION),
+        ("interleaved", "ses_new"),
+        ("prompts-first", None),
+        ("delivered-after-first-ends", None),
+    ],
+    ids=[
+        "both-succeed",
+        "first-ending-fails",
+        "last-ending-fails",
+        "prompts-before-execution",
+        "queued-prompt-delivered-later",
+    ],
 )
 async def test_overlapping_root_turns_end_as_one_conversation_turn(
-    tmp_path: Path, failing_session: str | None
+    tmp_path: Path, db_uri: str, prompt_order: str, failing_session: str | None
 ) -> None:
     """A TUI ``/new`` prompt while the first root still replies keeps each reply separate."""
     write_bridge_state(
@@ -2309,7 +2328,13 @@ async def test_overlapping_root_turns_end_as_one_conversation_turn(
             session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id=_SESSION
         ),
     )
-    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = SqlAlchemyAgentStore(db_uri).create(generate_agent_id(), "opencode", "bundle")
+    conversation = store.create_conversation(
+        agent_id=agent.id, host_id="a" * 32, workspace="/work", runner_id=_RUNNER
+    )
+    store.set_session_live_status(conversation.id, "running")
+    server, opencode = _PersistingServerClient(store, conversation.id), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
 
     def bridge_activity() -> tuple[str | None, str]:
@@ -2317,26 +2342,29 @@ async def test_overlapping_root_turns_end_as_one_conversation_turn(
         assert state is not None
         return state.active_message_id, state.status
 
-    await fwd.handle_event(_root_created("ses_new"))
-    await fwd.handle_event(_event("session.execution.started"))
-    await fwd.handle_event(_step_started("msg_a"))
-    await fwd.handle_event(_event("session.execution.started", sessionID="ses_new"))
-    await fwd.handle_event(_step_started("msg_b", sessionID="ses_new"))
-    for session_id, message_id, text in [
-        (_SESSION, "msg_a", "first root"),
-        ("ses_new", "msg_b", "new root"),
-    ]:
-        await fwd.handle_event(
-            _event(
-                "session.text.ended",
-                sessionID=session_id,
-                assistantMessageID=message_id,
-                ordinal=0,
-                text=text,
-            )
+    def recovery() -> tuple[str, str | None] | None:
+        record = store.get_session_recovery(conversation.id)
+        return None if record is None else (record.phase, record.response_id)
+
+    def queued(session_id: str, inbox_id: str) -> list[OpenCodeEvent]:
+        return [
+            _enqueued(inbox_id, f"prompt {inbox_id}", session_id=session_id),
+            _event("session.execution.started", sessionID=session_id),
+        ]
+
+    def delivered(session_id: str, inbox_id: str) -> OpenCodeEvent:
+        return _event("session.inbox.delivered", sessionID=session_id, inboxID=inbox_id)
+
+    def text(session_id: str, message_id: str, reply: str) -> OpenCodeEvent:
+        return _event(
+            "session.text.ended",
+            sessionID=session_id,
+            assistantMessageID=message_id,
+            ordinal=0,
+            text=reply,
         )
 
-    for session_id in (_SESSION, "ses_new"):
+    async def end(session_id: str) -> None:
         if session_id == failing_session:
             error = {"type": "unknown", "message": f"{session_id} broke"}
             await fwd.handle_event(
@@ -2345,8 +2373,35 @@ async def test_overlapping_root_turns_end_as_one_conversation_turn(
         else:
             await fwd.handle_event(_event("session.execution.succeeded", sessionID=session_id))
         if session_id == _SESSION:
-            assert [e["status"] for e in _status_edges(server.posts)] == ["running", "running"]
-            assert bridge_activity() == ("msg_b", "busy")
+            assert {e["status"] for e in _status_edges(server.posts)} == {"running"}
+            assert recovery() == ("active", "msg_a")
+
+    first_root = [*queued(_SESSION, "msg_ua"), delivered(_SESSION, "msg_ua")]
+    new_root = [*queued("ses_new", "msg_ub"), delivered("ses_new", "msg_ub")]
+    first_reply = [text(_SESSION, "msg_a", "first root")]
+    new_reply = [text("ses_new", "msg_b", "new root")]
+    await fwd.handle_event(_root_created("ses_new"))
+    if prompt_order == "interleaved":
+        events = [*first_root, _step_started("msg_a"), *new_root]
+        events += [_step_started("msg_b", sessionID="ses_new"), *first_reply, *new_reply]
+    elif prompt_order == "prompts-first":
+        events = [*first_root, *new_root, _step_started("msg_a")]
+        events += [_step_started("msg_b", sessionID="ses_new"), *first_reply, *new_reply]
+    else:
+        events = [*first_root, _step_started("msg_a"), *queued("ses_new", "msg_ub")]
+        events += first_reply
+    for event in events:
+        await fwd.handle_event(event)
+    await end(_SESSION)
+    if prompt_order == "delivered-after-first-ends":
+        for event in [
+            delivered("ses_new", "msg_ub"),
+            _step_started("msg_b", sessionID="ses_new"),
+            *new_reply,
+        ]:
+            await fwd.handle_event(event)
+    assert bridge_activity() == ("msg_b", "busy")
+    await end("ses_new")
 
     terminal = _status_edges(server.posts)[-1]
     if failing_session is None:
@@ -2357,11 +2412,18 @@ async def test_overlapping_root_turns_end_as_one_conversation_turn(
             "response_id": "msg_a",
             "output": f"{failing_session} broke",
         }
+    assert [e["response_id"] for e in _status_edges(server.posts)] == ["msg_a"] * 3
     assert [
         (item["response_id"], item["item_data"]["content"][0]["text"])
         for item in _items(server.posts)
+        if item["item_data"]["role"] == "assistant"
     ] == [("msg_a", "first root"), ("msg_b", "new root")]
     assert bridge_activity() == (None, "idle")
+    assert recovery() == ("stopped", "msg_a")
+    HostSessionRecoverer(store, Mock(), Mock(), Mock(), Mock()).record_interruption(
+        store.get_conversation(conversation.id)
+    )
+    assert recovery() == ("stopped", "msg_a")
 
     await fwd.handle_event(_event("session.execution.started", sessionID="ses_new"))
     await fwd.handle_event(_step_started("msg_c", sessionID="ses_new"))

@@ -1398,28 +1398,34 @@ async def test_opencode_model_switch_sets_model_on_live_session(
 
 @pytest.mark.asyncio
 async def test_opencode_model_switch_records_last_applied_model(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from omnigent.harnesses.opencode_native.bridge import OpenCodeNativeBridgeState
+    from omnigent.harnesses.opencode_native.bridge import (
+        OpenCodeNativeBridgeState,
+        bridge_dir_for_bridge_id,
+        read_bridge_state,
+        write_bridge_state,
+    )
     from omnigent.runner.app import _AUTO_OPENCODE_SERVERS
+    from tests._helpers.native_bridge import isolate_native_bridge_roots
 
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
     conv_id = "d7e2f3a4b5c64d7e8f9a0b1c2d3e4f5a"
-    monkeypatch.setattr(
-        "omnigent.harnesses.opencode_native.bridge.update_model_override",
-        Mock(return_value=True),
-    )
-    record = Mock(return_value=True)
-    monkeypatch.setattr(
-        "omnigent.harnesses.opencode_native.bridge.update_last_applied_model", record
-    )
-    monkeypatch.setattr(
-        "omnigent.harnesses.opencode_native.bridge.read_bridge_state",
-        lambda _dir: OpenCodeNativeBridgeState(
+    bridge_dir = bridge_dir_for_bridge_id(conv_id)
+    bridge_dir.mkdir(parents=True)
+    write_bridge_state(
+        bridge_dir,
+        OpenCodeNativeBridgeState(
             session_id=conv_id,
             server_base_url="http://127.0.0.1:1",
             opencode_session_id="ses_live",
         ),
     )
+
+    def applied_models() -> tuple[str | None, str | None]:
+        state = read_bridge_state(bridge_dir)
+        assert state is not None
+        return state.model_override, state.last_applied_model
 
     class _OkClient:
         closed = False
@@ -1475,10 +1481,7 @@ async def test_opencode_model_switch_records_last_applied_model(
                 json={"type": "model_change", "model": "openai/gpt-5#high"},
             )
             assert response.status_code == 200, response.text
-            assert record.call_args.args[1] == "openai/gpt-5#high"
-            assert record.call_args.kwargs == {"opencode_session_id": "ses_live"}
-
-            record.reset_mock()
+            assert applied_models() == ("openai/gpt-5#high", "openai/gpt-5#high")
 
             class _FailingServer:
                 def client(self, *, directory: str | None = None) -> _FailingClient:
@@ -1490,7 +1493,7 @@ async def test_opencode_model_switch_records_last_applied_model(
                 json={"type": "model_change", "model": "openai/gpt-5-mini"},
             )
             assert response.status_code == 200, response.text
-            record.assert_not_called()
+            assert applied_models() == ("openai/gpt-5-mini", "openai/gpt-5#high")
     finally:
         _AUTO_OPENCODE_SERVERS.pop(conv_id, None)
 

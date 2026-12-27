@@ -578,8 +578,8 @@ class OpenCodeNativeForwarder:
         self._root_session_ids: set[str] = {opencode_session_id}
         self._web_target_id = opencode_session_id
         self._pending_web_target: str | None = None
-        # Overlapping root turns share one conversation turn: the id its running edge
-        # went out with, and the first failure among them.
+        # Overlapping root turns share one conversation turn: the id all their status
+        # edges carry, and the first failure among them.
         self._root_response_id: str | None = None
         self._root_turn_failure: _JsonObject | None = None
         self._permission_tasks: dict[str, asyncio.Task[None]] = {}
@@ -647,12 +647,11 @@ class OpenCodeNativeForwarder:
                         self._session_id,
                         exc_info=True,
                     )
-            terminal_id = turn.running_response_id or turn.assistant_message_id
-            if root:
-                terminal_id = self._root_response_id or terminal_id
             observed_status = turn.terminal_status
             final_status = observed_status or _STATUS_FAILED
-            merged: _JsonObject = {"response_id": terminal_id or turn.session_id}
+            merged: _JsonObject = {
+                "response_id": self._edge_response_id(turn, turn.assistant_message_id)
+            }
             if turn.terminal_extra:
                 merged.update(turn.terminal_extra)
             elif observed_status is None:
@@ -851,7 +850,12 @@ class OpenCodeNativeForwarder:
             return
         if self._bridge_dir is not None:
             try:
-                await asyncio.to_thread(update_opencode_session_id, self._bridge_dir, session_id)
+                await asyncio.to_thread(
+                    update_opencode_session_id,
+                    self._bridge_dir,
+                    session_id,
+                    root_session_ids=sorted(self._root_session_ids),
+                )
             except Exception:
                 if self._pending_web_target != session_id:
                     _logger.warning(
@@ -914,13 +918,25 @@ class OpenCodeNativeForwarder:
         """Per-turn ``response_id``: the running edge's id, else the message id."""
         return turn.running_response_id or message_id or turn.session_id
 
+    def _edge_response_id(self, turn: _SessionTurn, message_id: str | None) -> str:
+        """``response_id`` for *turn*'s status edges.
+
+        Overlapping roots share one conversation turn, which host recovery and the
+        web track by the id of its first ``running`` edge; their items keep their own.
+        """
+        if self._is_root(turn) and self._root_response_id is not None:
+            return self._root_response_id
+        return self._response_id(turn, message_id)
+
     async def _begin_turn_if_needed(self, turn: _SessionTurn) -> None:
         """Emit the turn's id-bearing ``running`` edge once, when the id is known.
 
         ``session.execution.started`` / ``session.status busy`` open the turn
         before ``session.step.started`` supplies the assistant message id, so
         the edge is deferred until that id exists; the mirrored items carry
-        the same id, which lets the web render in-flight tool calls live.
+        the same id, which lets the web render in-flight tool calls live. A
+        root joining a running root repeats the shared turn's id, which re-arms
+        host recovery after its prompt cleared it.
         """
         turn.turn_active = True
         turn.terminal_status = None
@@ -930,7 +946,7 @@ class OpenCodeNativeForwarder:
             if self._is_root(turn) and self._root_response_id is None:
                 self._root_response_id = turn.running_response_id
             await self._post_status(
-                turn, _STATUS_RUNNING, extra={"response_id": turn.running_response_id}
+                turn, _STATUS_RUNNING, extra={"response_id": self._edge_response_id(turn, None)}
             )
 
     async def _end_turn(
@@ -959,10 +975,9 @@ class OpenCodeNativeForwarder:
         if overlapped:
             turn.reset()
             return
-        terminal_id = turn.running_response_id or turn.assistant_message_id
-        if root:
-            terminal_id = self._root_response_id or terminal_id
-        merged: _JsonObject = {"response_id": terminal_id or turn.session_id}
+        merged: _JsonObject = {
+            "response_id": self._edge_response_id(turn, turn.assistant_message_id)
+        }
         if extra:
             merged.update(extra)
         if self._bridge_dir is not None and root:
@@ -1050,7 +1065,9 @@ class OpenCodeNativeForwarder:
         if turn.retry_label is not None:
             turn.retry_label = None
             await self._post_status(
-                turn, _STATUS_RUNNING, extra={"response_id": self._response_id(turn, message_id)}
+                turn,
+                _STATUS_RUNNING,
+                extra={"response_id": self._edge_response_id(turn, message_id)},
             )
 
     @staticmethod
@@ -1518,15 +1535,17 @@ class OpenCodeNativeForwarder:
 
         A ``user`` interrupt (web Stop or TUI Esc) is an ordinary idle; any
         other reason (``shutdown``/``superseded``/``inactivity``) also posts
-        ``external_session_interrupted`` so the web marks the turn cut short.
+        ``external_session_interrupted`` so the web marks the turn cut short,
+        unless another root still runs the shared turn.
         """
         turn = await self._active_turn(event)
         if turn is None:
             return
-        if event.data.get("reason") != "user":
+        overlapped = self._is_root(turn) and self._other_root_turn_active(turn)
+        if event.data.get("reason") != "user" and not overlapped:
             await self._post_event(
                 _EXTERNAL_SESSION_INTERRUPTED,
-                {"response_id": self._response_id(turn, turn.assistant_message_id)},
+                {"response_id": self._edge_response_id(turn, turn.assistant_message_id)},
                 conversation_id=turn.conversation_id,
             )
         await self._end_turn(turn)
@@ -1547,7 +1566,7 @@ class OpenCodeNativeForwarder:
             turn,
             _STATUS_RUNNING,
             extra={
-                "response_id": self._response_id(turn, turn.assistant_message_id),
+                "response_id": self._edge_response_id(turn, turn.assistant_message_id),
                 "blocked_on": label,
             },
         )
@@ -1755,7 +1774,7 @@ class OpenCodeNativeForwarder:
             await self._post_status(
                 turn,
                 _STATUS_RUNNING,
-                extra={"response_id": self._response_id(turn, turn.assistant_message_id)},
+                extra={"response_id": self._edge_response_id(turn, turn.assistant_message_id)},
             )
 
     async def _resolve_permission(

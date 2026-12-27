@@ -341,6 +341,9 @@ class OpenCodeNativeBridgeState:
     :param last_applied_model: Model most recently pushed to the OpenCode
         session via ``POST /api/session/{id}/model``, e.g.
         ``"opencode/big-pickle"``; ``None`` until the first switch.
+    :param root_session_ids: Every root session mirrored into the
+        conversation, e.g. ``("ses_abc123", "ses_def456")``; Stop interrupts
+        each of them.
     """
 
     session_id: str
@@ -357,6 +360,7 @@ class OpenCodeNativeBridgeState:
     last_applied_model: str | None = None
     server_pid: int | None = None
     server_start_id: str | None = None
+    root_session_ids: tuple[str, ...] = ()
 
     def auth_headers(self) -> dict[str, str]:
         """
@@ -831,6 +835,7 @@ def _write_bridge_state_unlocked(bridge_dir: Path, state: OpenCodeNativeBridgeSt
                     "last_applied_model": state.last_applied_model,
                     "server_pid": state.server_pid,
                     "server_start_id": state.server_start_id,
+                    "root_session_ids": list(state.root_session_ids),
                 },
                 handle,
                 sort_keys=True,
@@ -916,6 +921,7 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         else None
     )
     status = raw.get("status")
+    raw_roots = raw.get("root_session_ids")
     return OpenCodeNativeBridgeState(
         session_id=session_id,
         server_base_url=server_base_url,
@@ -931,6 +937,9 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         last_applied_model=_opt_str("last_applied_model"),
         server_pid=server_pid,
         server_start_id=_opt_str("server_start_id"),
+        root_session_ids=tuple(root for root in raw_roots if isinstance(root, str) and root)
+        if isinstance(raw_roots, list)
+        else (),
     )
 
 
@@ -967,7 +976,9 @@ def update_active_message_id(
         )
 
 
-def update_opencode_session_id(bridge_dir: Path, opencode_session_id: str) -> None:
+def update_opencode_session_id(
+    bridge_dir: Path, opencode_session_id: str, *, root_session_ids: Iterable[str] | None = None
+) -> None:
     """
     Point web prompts, interrupts and compaction at another OpenCode session.
 
@@ -976,6 +987,8 @@ def update_opencode_session_id(bridge_dir: Path, opencode_session_id: str) -> No
 
     :param bridge_dir: Native OpenCode bridge directory.
     :param opencode_session_id: OpenCode session id, e.g. ``"ses_abc123"``.
+    :param root_session_ids: Every mirrored root session, e.g.
+        ``["ses_abc123", "ses_def456"]``; ``None`` keeps the recorded ones.
     :returns: None.
     """
     if not bridge_dir.is_dir():
@@ -989,7 +1002,12 @@ def update_opencode_session_id(bridge_dir: Path, opencode_session_id: str) -> No
         _write_bridge_state_unlocked(
             bridge_dir,
             dataclasses.replace(
-                state, opencode_session_id=opencode_session_id, last_applied_model=None
+                state,
+                opencode_session_id=opencode_session_id,
+                last_applied_model=None,
+                root_session_ids=state.root_session_ids
+                if root_session_ids is None
+                else tuple(root_session_ids),
             ),
         )
 

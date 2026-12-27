@@ -13,6 +13,7 @@ import sys
 import threading
 from collections import deque
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -23,6 +24,7 @@ from omnigent.harnesses.opencode_native.bridge import (
     clear_bridge_state,
     read_bridge_state,
     update_active_message_id,
+    update_opencode_session_id,
     write_bridge_state,
 )
 from omnigent.harnesses.opencode_native.client import (
@@ -544,6 +546,7 @@ def test_update_after_clear_bridge_state_does_not_recreate_state(tmp_path: Path)
     clear_bridge_state(tmp_path)
     assert read_bridge_state(tmp_path) is None
     update_active_message_id(tmp_path, "msg_1", status="busy")
+    update_opencode_session_id(tmp_path, "ses_new", root_session_ids=["ses_new", "ses_test"])
     assert read_bridge_state(tmp_path) is None
 
 
@@ -619,20 +622,29 @@ def test_ownership_loss_posts_failed_status_even_if_flush_raises(
             self, path: str, *, json: dict[str, object], timeout: float = 10.0
         ) -> object:
             posted.append(json)
+            if json.get("type") == "external_conversation_item":
+                raise RuntimeError("item persistence failed")
             return object()
+
+    def _event(event_type: str, session_id: str, **data: object) -> OpenCodeEvent:
+        return OpenCodeEvent(
+            id=None, type=event_type, data={"sessionID": session_id, **data}, location=None
+        )
 
     class _FakeOpenCode:
         async def stream_events(self):
             for session_id in root_sessions[1:]:
-                yield OpenCodeEvent(
-                    id=None, type="session.created", data={"sessionID": session_id}, location=None
-                )
+                yield _event("session.created", session_id)
             for session_id in root_sessions:
-                yield OpenCodeEvent(
-                    id=None,
-                    type="session.execution.started",
-                    data={"sessionID": session_id},
-                    location=None,
+                message_id = f"msg_{session_id}"
+                yield _event("session.execution.started", session_id)
+                yield _event("session.step.started", session_id, assistantMessageID=message_id)
+                yield _event(
+                    "session.text.ended",
+                    session_id,
+                    assistantMessageID=message_id,
+                    ordinal=0,
+                    text=f"reply in {session_id}",
                 )
             raise OpenCodeListenerOwnershipError("lost listener")
 
@@ -654,22 +666,20 @@ def test_ownership_loss_posts_failed_status_even_if_flush_raises(
             bridge_dir=tmp_path,
             workspace=str(tmp_path),
         )
-
-        async def _boom(_turn: object) -> None:
-            raise RuntimeError("flush failed")
-
-        forwarder._flush_pending_text = _boom  # type: ignore[method-assign]
         await asyncio.wait_for(forwarder.run(max_reconnects=3), timeout=5.0)
         assert not any(forwarder._turns[session_id].turn_active for session_id in root_sessions)
 
     asyncio.run(_exercise())
-    statuses = [
-        payload["data"].get("status")
-        for payload in posted
-        if payload.get("type") == "external_session_status"
-        and isinstance(payload.get("data"), dict)
-    ]
-    assert statuses == ["failed"]
+
+    def _posted(event_type: str) -> list[Any]:
+        return [payload["data"] for payload in posted if payload["type"] == event_type]
+
+    assert [
+        item["item_data"]["content"][0]["text"] for item in _posted("external_conversation_item")
+    ] == [f"reply in {session_id}" for session_id in root_sessions]
+    assert [
+        (edge["status"], edge["response_id"]) for edge in _posted("external_session_status")
+    ] == [("running", "msg_ses_test")] * len(root_sessions) + [("failed", "msg_ses_test")]
     state = read_bridge_state(tmp_path)
     assert state is not None
     assert (state.active_message_id, state.status) == (None, "idle")
