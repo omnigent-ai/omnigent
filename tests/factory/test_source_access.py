@@ -4,7 +4,9 @@ won't show this module in their diff. Providers are faked only at their HTTP bou
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -201,6 +203,10 @@ def _answer(source: Source, answer: Any, request: httpx.Request, ok: dict[str, A
         answer = "NOT_FOUND" if source.urls[0].endswith("/graphql") else 404
     if answer == "throttled":
         return httpx.Response(403, headers={"x-ratelimit-remaining": "0"}, json={})
+    if answer == "secondary":  # GitHub's secondary rate limit says so only in its body
+        return httpx.Response(403, json={"message": "You have exceeded a secondary rate limit."})
+    if answer == "oversized":  # a throttle, were it read past the size cap
+        return httpx.Response(429, json={**ok, "pad": "x" * 8 * 1024 * 1024})
     if answer == "nested":
         # Just deep enough for Python 3.12's JSON decoder to raise RecursionError.
         return httpx.Response(200, content=b"[" * 10_000 + b"]" * 10_000)
@@ -247,6 +253,8 @@ ROWS = [
     ("item-nested-too-deep", ("github",), "ok", "nested", Unknown("provider_error"), 2),
     ("too-many-requests", ALL, 429, None, LIMITED, 1),
     ("throttled-403", ALL, "throttled", None, LIMITED, 1),
+    ("secondary-rate-limit", ("github",), "secondary", None, LIMITED, 1),
+    ("oversized", ("github",), "oversized", None, Unknown("provider_error"), 1),
     ("graphql-rate-limited", ("linear",), "RATELIMITED", None, LIMITED, 1),
     ("graphql-forbidden", ("linear",), "FORBIDDEN", None, DENIED, 1),
     ("graphql-unrecognized", ("linear",), "INPUT_ERROR", None, Unknown("provider_error"), 1),
@@ -332,7 +340,60 @@ async def test_each_answer_maps_to_one_outcome(
     for text in (repr(result), *ours):
         for value in (TOKEN, source.item_id, source.instance):
             assert value not in text
-    if scope_answer in (429, "throttled"):
+    if scope_answer in (429, "throttled", "secondary", "RATELIMITED"):
         # The account's rate limit pauses its next check before any request.
         assert await source_access.check_source_grant(**ask) == LIMITED
         assert len(seen) == calls
+    elif scope_answer == "oversized":
+        # An oversized answer pauses nothing: the next check reads again.
+        ask["transport"] = _provider(source, "ok", None, [])
+        assert await source_access.check_source_grant(**ask) == Granted()
+
+
+def _slowly(read: Callable[..., Any]) -> Callable[..., Any]:
+    def slow_read(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.3)
+        return read(*args, **kwargs)
+
+    return slow_read
+
+
+async def test_the_gate_credential_and_reads_share_one_deadline(
+    runtime: FactoryRuntime, db_uri: str, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The gate and credential reads take 0.6 s of the 1 s; the item read never gets its 0.6 s.
+    monkeypatch.setattr(provider_reads, "READ_DEADLINE_S", 1.0)
+    source = SOURCES["github"]
+    connections = _connect(db_uri, "github", expires_at=None)
+    monkeypatch.setattr(runtime, "beta_open", _slowly(runtime.beta_open))
+    monkeypatch.setattr(connections["github"], "get", _slowly(connections["github"].get))
+    seen: list[httpx.Request] = []
+    cancelled = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(200, json=source.scope_body(source.source_id))
+        try:
+            await asyncio.sleep(0.6)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return httpx.Response(200, json=source.item_body(False))
+
+    result = await source_access.fetch_source_item(
+        runtime=runtime,
+        connections=connections,
+        project_id=project,
+        transport=httpx.MockTransport(handler),
+        connection_ref=source.account,
+        principal_user_id=OWNER,
+        provider="github",
+        provider_instance=source.instance,
+        source_scope=source.source_scope,
+        scope_key=f"github:{source.source_id}",
+        item_id=source.item_id,
+    )
+    assert result == UNAVAILABLE
+    assert len(seen) == 2
+    assert cancelled.is_set()
