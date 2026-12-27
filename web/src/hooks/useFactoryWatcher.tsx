@@ -27,9 +27,7 @@ export function factoryWatcherMessage(
     provider === "slack" ? "Slack link" : `${triggerServiceName(provider)} connection`;
   return (
     `This automation is run by the project's ${subject}. ` +
-    (readOnly
-      ? ASK_PROJECT_OWNER
-      : `Use Connections to pause, resume, repair or ${provider === "slack" ? "unlink" : "disconnect"} it.`)
+    (readOnly ? ASK_PROJECT_OWNER : "Use Connections to pause, resume, repair or disconnect it.")
   );
 }
 

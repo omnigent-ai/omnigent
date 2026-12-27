@@ -1121,7 +1121,7 @@ function ConnectionsView() {
 async function openSlackConnections() {
   fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
   fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
-  return screen.findByRole("region", { name: /Slack channels/ });
+  return screen.findByRole("region", { name: "Slack connections" });
 }
 
 beforeEach(() => {
@@ -1300,14 +1300,18 @@ it.each([
     fireEvent.click(screen.getAllByRole("button", { name: "View connections" }).at(-1)!);
     const details = await screen.findByRole("dialog", { name: "Connections · Slack" });
     if (mode === "shared-details-unavailable") {
-      expect(await within(details).findByRole("alert")).toHaveTextContent("Project not found");
+      expect(await within(details).findByRole("alert")).toHaveTextContent(
+        "Couldn't load connection details. Please retry.",
+      );
       server.missingLinks = false;
-      fireEvent.click(within(details).getByRole("button", { name: "Try again" }));
+      fireEvent.click(within(details).getByRole("button", { name: "Retry" }));
     }
     expect(await within(details).findByText("#project-updates")).toBeVisible();
-    expect(within(details).getByText(/answered by its Lead/)).toBeVisible();
+    expect(
+      within(details).getByText("Connection settings are read-only for your project role."),
+    ).toBeVisible();
     expect(within(details).getByText("Active")).toBeVisible();
-    expect(within(details).queryByRole("button", { name: /Pause|Unlink|Repair/ })).toBeNull();
+    expect(within(details).queryByRole("button", { name: /Pause|Disconnect|Repair/ })).toBeNull();
     expect(within(details).queryByRole("button", { name: "Link channel" })).toBeNull();
     expect(within(details).queryByRole("link", { name: "Open watcher" })).toBeNull();
     expect(screen.queryByText("private-watcher-task")).toBeNull();
@@ -1326,8 +1330,8 @@ it.each([
   }
   if (mode.endsWith("off")) {
     fireEvent.click(screen.getByRole("button", { name: "Manage channel links" }));
-    await screen.findByRole("region", { name: /Slack channels/ });
-    await screen.findByText("No Slack channels linked.");
+    await screen.findByRole("region", { name: "Slack connections" });
+    await screen.findByText("No connections configured.");
     expect(taskReads()).toEqual([]);
     expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
     return;
@@ -1497,7 +1501,7 @@ it("hands the Connections menu off to Slack channel links and keeps settings fre
   expect(server.linkQueries).toHaveLength(0);
   fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
   const connections = await screen.findByRole("dialog", { name: "Connections · Slack" });
-  expect(await within(connections).findByText("Slack channels")).toBeVisible();
+  expect(await within(connections).findByText("Slack connections")).toBeVisible();
   expect(server.linkQueries).toHaveLength(1);
   expect(server.linkQueries[0].get("limit")).toBe("50");
   expect(screen.queryByRole("dialog", { name: "Project settings" })).toBeNull();
@@ -3625,7 +3629,7 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   await resolveIdentity();
   const { client } = mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
   const slack = await openSlackConnections();
-  await within(slack).findByText("No Slack channels linked.");
+  await within(slack).findByText("No connections configured.");
   const channel = () => within(slack).getByRole("textbox", { name: "Channel link or ID" });
   const workspace = () => within(slack).getByRole("textbox", { name: "Workspace ID (optional)" });
   fireEvent.change(channel(), { target: { value: "C0123ABCD" } });
@@ -3653,6 +3657,7 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
   expect(await within(slack).findByText("#project-updates")).toBeVisible();
   expect(server.links[0]).toMatchObject({ channel_id: "G0456EFGH", team_id: null });
+  fireEvent.click(within(slack).getByText("Connection details", { exact: true }));
   expect(within(slack).getByRole("link", { name: "Open watcher" })).toHaveAttribute(
     "href",
     "/tasks/watcher-task",
@@ -3666,8 +3671,8 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   expect(within(slack).queryByRole("button", { name: /Repair/ })).not.toBeInTheDocument();
   expect(within(slack).queryByText("Needs repair")).not.toBeInTheDocument();
   expect(within(slack).queryByRole("button", { name: "Link channel" })).toBeNull();
-  fireEvent.click(within(slack).getByRole("button", { name: "Unlink #project-updates" }));
-  await within(slack).findByText("No Slack channels linked.");
+  fireEvent.click(within(slack).getByRole("button", { name: "Disconnect #project-updates" }));
+  await within(slack).findByText("No connections configured.");
   expect(server.links).toEqual([]);
   expect(server.requests.some((request) => request.endsWith("/repair"))).toBe(false);
   fireEvent.change(channel(), {
@@ -3677,8 +3682,8 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   expect(await within(slack).findByText("C0123ABCD")).toBeVisible();
   expect(server.links[0]).toMatchObject({ channel_id: "C0123ABCD", team_id: "T0123ABCD" });
   expect(within(slack).queryByRole("button", { name: "Link channel" })).toBeNull();
-  fireEvent.click(within(slack).getByRole("button", { name: "Unlink C0123ABCD" }));
-  await within(slack).findByText("No Slack channels linked.");
+  fireEvent.click(within(slack).getByRole("button", { name: "Disconnect C0123ABCD" }));
+  await within(slack).findByText("No connections configured.");
   fireEvent.change(channel(), {
     target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
   });
@@ -3695,14 +3700,14 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   server.refuseLinks = true;
   await act(() => client.invalidateQueries({ queryKey: factoryKeys.slackLinks(PROJECT_ID) }));
   expect(await within(slack).findByRole("alert")).toHaveTextContent(
-    "Couldn’t refresh linked channels",
+    "Couldn't load connection details.",
   );
   expect(within(slack).getByText("G0987MNOP")).toBeVisible();
   server.refuseLinks = false;
-  fireEvent.click(within(slack).getByRole("button", { name: "Try again" }));
+  fireEvent.click(within(slack).getByRole("button", { name: "Retry" }));
   await waitFor(() => expect(within(slack).queryByRole("alert")).toBeNull());
-  fireEvent.click(within(slack).getByRole("button", { name: "Unlink G0987MNOP" }));
-  await within(slack).findByText("No Slack channels linked.");
+  fireEvent.click(within(slack).getByRole("button", { name: "Disconnect G0987MNOP" }));
+  await within(slack).findByText("No connections configured.");
   server.claimedChannel = true;
   fireEvent.change(channel(), { target: { value: "C0CLAIMED" } });
   fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
@@ -3730,18 +3735,18 @@ it.each([
     mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
     fireEvent.click(screen.getByRole("button", { name: "Connections" }));
     fireEvent.click(screen.getByRole("button", { name: "Manage channel links" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("Loading Slack channel settings");
+    expect(await screen.findByRole("status")).toHaveTextContent("Loading connections");
     expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
     server.refuseSettings = true;
     await act(async () => releaseSettings());
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Couldn’t load Slack channel settings.",
+      "Couldn't load connection details. Please retry.",
     );
     expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
     server.refuseSettings = false;
     server.settingsGate = null;
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByText("No Slack channels linked.")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No connections configured.")).toBeVisible();
     return;
   }
   const { client } = mount(<SettingsView />, undefined, CONNECTIONS_INFO);
@@ -3752,7 +3757,7 @@ it.each([
   expect(await screen.findByRole("dialog", { name: "Connections · Slack" })).toBeVisible();
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(toggle).toHaveAttribute("aria-checked", String(gates.enabled));
-  expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Slack connections" })).toBeNull();
   expect(screen.getByRole("status")).toHaveTextContent("Slack channel management is unavailable");
   expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
 
@@ -3762,14 +3767,14 @@ it.each([
   fireEvent.click(toggle);
   await waitFor(() => expect(toggle).toBeChecked());
   await openSlackConnections();
-  await screen.findByText("No Slack channels linked.");
+  await screen.findByText("No connections configured.");
   expect(toggle).toBeChecked();
   // Another browser can opt the project out while Connections remains open.
   server.enabled = false;
   await act(() => client.invalidateQueries({ queryKey: factoryKeys.optIn(PROJECT_ID) }));
   await waitFor(() => expect(toggle).not.toBeChecked());
   await waitFor(() => expect(client.isFetching()).toBe(0));
-  expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Slack connections" })).toBeNull();
   expect(server.enabled).toBe(false);
 });
 
@@ -4372,7 +4377,7 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
   fireEvent.click(within(connectionPage).getByRole("button", { name: "Show more" }));
   expect(
     await within(connectionPage).findByRole("alert", {}, { timeout: 15_000 }),
-  ).toHaveTextContent("Couldn’t load connection details.");
+  ).toHaveTextContent("Couldn't load connection details.");
   expect(within(connectionPage).getByText("Demo jira connection-1")).toBeVisible();
   expect(server.ruleQueries).toHaveLength(2);
   expect(within(connectionPage).getByRole("button", { name: "Retry" })).toBeVisible();
@@ -4441,7 +4446,7 @@ it("hides unknown rule codes and uses the shared repair sentence for Slack", asy
   fireEvent.click(await within(jira).findByRole("button", { name: "View connections" }));
   const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
   await within(connectionPage).findByText(rule.source_label);
-  expect(within(connectionPage).getByText("Unavailable")).toBeVisible();
+  expect(within(connectionPage).getByText("Unknown")).toBeVisible();
   expect(within(connectionPage).queryByText(/future_/)).toBeNull();
   fireEvent.keyDown(connectionPage, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

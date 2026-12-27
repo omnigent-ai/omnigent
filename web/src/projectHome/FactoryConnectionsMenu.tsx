@@ -6,6 +6,7 @@ import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/compon
 import { Spinner } from "@/components/ui/spinner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
+import { ConnectionRow, ConnectionList } from "./ConnectionRow";
 import { useFactoryFeature } from "./useFactoryProject";
 import {
   decodeTriggerPrompt,
@@ -29,8 +30,6 @@ import {
   getProjectConnections,
   listConnectionRules,
   watcherStateLabel,
-  watcherActionLabel,
-  type ConnectionRule,
   type ConnectionRuleProvider,
   type ProjectConnections,
 } from "@/lib/factoryApi";
@@ -499,70 +498,30 @@ function RuleReadView({
   });
   return (
     <div className="space-y-2" aria-label={`${triggerServiceName(provider)} connection rules`}>
-      {rules.isPending && <p role="status">Loading connections…</p>}
-      <ul className="space-y-2">
-        {rules.data?.pages
-          .flatMap((page) => page.data)
-          .map((rule) => (
-            <li key={rule.id} className="rounded-md px-2 py-1.5">
-              <RuleDetails rule={rule} />
-            </li>
-          ))}
-      </ul>
-      {rules.isSuccess && rules.data.pages.every((page) => page.data.length === 0) && (
-        <p>No connections configured.</p>
-      )}
-      {rules.isError && (
-        <div role="alert" className="space-y-2 text-sm">
-          <p>Couldn’t load connection details. Please retry.</p>
-          {rules.error instanceof ApiError && rules.error.status === 404 && (
+      <ConnectionList
+        query={rules}
+        rows={
+          rules.data?.pages
+            .flatMap((page) => page.data)
+            .map((rule) => (
+              <ConnectionRow
+                key={rule.id}
+                label={rule.source_label}
+                state={rule.desired_state}
+                health={rule.health.state}
+                action={rule.health.action === "repair_watcher" ? undefined : rule.health.action}
+              >
+                <p>Events: {rule.events.map(humanizeKey).join(", ") || "Unavailable"}</p>
+              </ConnectionRow>
+            )) ?? []
+        }
+        errorHelp={
+          rules.error instanceof ApiError &&
+          rules.error.status === 404 && (
             <p>This server may need an update to show connection details.</p>
-          )}
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={rules.isFetching}
-            onClick={() =>
-              void (rules.isFetchNextPageError ? rules.fetchNextPage() : rules.refetch())
-            }
-          >
-            Retry
-          </Button>
-        </div>
-      )}
-      {rules.hasNextPage && !rules.isError && (
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={rules.isFetching}
-          onClick={() => void rules.fetchNextPage()}
-        >
-          Show more
-        </Button>
-      )}
-    </div>
-  );
-}
-
-function RuleDetails({ rule }: { rule: ConnectionRule }) {
-  const state = watcherStateLabel(rule.desired_state);
-  const health = watcherStateLabel(rule.health.state);
-  // Source rules have no repair route yet; the server’s other actions apply as sent.
-  const action =
-    rule.health.action === "repair_watcher" ? undefined : watcherActionLabel(rule.health.action);
-  return (
-    <div className="space-y-1 text-sm">
-      <p className="font-medium">{rule.source_label}</p>
-      <p className="text-muted-foreground">
-        {rule.health.state !== "healthy" && state !== health ? `${state} · ${health}` : state}
-      </p>
-      {action && <p className="text-xs text-muted-foreground">{action}</p>}
-      <details>
-        <summary className="cursor-pointer text-muted-foreground">Connection details</summary>
-        <div className="space-y-1 pt-1">
-          <p>Events: {rule.events.map(humanizeKey).join(", ") || "Unavailable"}</p>
-        </div>
-      </details>
+          )
+        }
+      />
     </div>
   );
 }
