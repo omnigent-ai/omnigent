@@ -223,10 +223,13 @@ class TestModelFamilyMismatch:
             ("antigravity", "claude-opus-4-8", "Gemini-native"),
             ("agy", "gpt-5.4-mini", "Gemini-native"),
             ("google-antigravity", "databricks-gpt-5-4", "Gemini-native"),
-            # The native agy CLI runs Claude/GPT ids but still has no gateway
-            # path, so only a databricks- id is rejected for it.
-            ("antigravity-native", "databricks-claude-sonnet-4-6", "no Databricks-gateway path"),
-            ("native-antigravity", "databricks-gpt-5-4", "no Databricks-gateway path"),
+            # The native agy CLI runs Claude/GPT ids but never a Databricks-served
+            # spelling, so every such prefix is rejected for it.
+            ("antigravity-native", "databricks-claude-sonnet-4-6", "not Databricks-served"),
+            ("native-antigravity", "databricks-gpt-5-4", "not Databricks-served"),
+            ("antigravity-native", "system.ai.claude-sonnet-4-6", "not Databricks-served"),
+            ("antigravity-native", "system.ai.gemini-3-8-flash", "not Databricks-served"),
+            ("agy-native", "databricks/databricks-gpt-5-4", "not Databricks-served"),
         ],
     )
     def test_wrong_or_unknown_family_is_rejected(

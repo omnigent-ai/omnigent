@@ -98,11 +98,11 @@ _ANTIGRAVITY_FAMILY_HARNESSES: frozenset[str] = frozenset(
     {"antigravity", "agy", "google-antigravity"}
 )
 # The native agy harness is deliberately absent above: it passes the override to
-# ``agy --model`` and the CLI's catalog is the signed-in account's (Gemini plus
-# Claude/GPT), so only ``databricks-`` gateway ids are unroutable for it.
+# ``agy --model``, whose catalog is the signed-in account's (Gemini plus Claude/GPT)
+# and never lists Databricks-served spellings, even behind a Databricks profile.
 _ANTIGRAVITY_NATIVE_HARNESSES: frozenset[str] = frozenset({"antigravity-native"})
 # A ``databricks-`` gateway prefix marks an id bound to the Databricks gateway,
-# which neither antigravity harness reaches — a definitive mismatch on its own.
+# which antigravity never reaches — a definitive mismatch on its own.
 _DATABRICKS_GATEWAY_PREFIX = "databricks-"
 
 
@@ -157,8 +157,9 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
     The Gemini-native ``antigravity`` SDK harness rejects the Claude/GPT
     families and any ``databricks-`` gateway id (it has no gateway path),
     but accepts Gemini shapes and bare/ambiguous ids the SDK may honor.
-    The native ``antigravity-native`` harness rejects only ``databricks-``
-    gateway ids: the agy CLI serves whatever its account's catalog lists.
+    The native ``antigravity-native`` harness rejects only Databricks-served
+    ids (:func:`is_databricks_model_id`): the agy CLI serves whatever its
+    account's catalog lists, under agy's own model names.
     Multi-model harnesses (pi, openai-agents) accept any validated id.
 
     :param harness: Harness id from the sub-agent spec, alias or
@@ -195,11 +196,11 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
             f"Databricks-gateway models; got {model!r}. Use a Gemini id "
             "or the claude_code / codex / pi worker for those families."
         )
-    if canon in _ANTIGRAVITY_NATIVE_HARNESSES and lower.startswith(_DATABRICKS_GATEWAY_PREFIX):
+    if canon in _ANTIGRAVITY_NATIVE_HARNESSES and is_databricks_model_id(model):
         return (
-            f"harness {canon!r} launches the agy CLI, which has no Databricks-gateway "
-            f"path; got {model!r}. Use an id that `agy models` lists, or the "
-            "claude_code / codex / pi worker for gateway models."
+            f"harness {canon!r} launches the agy CLI, which takes the ids `agy models` "
+            f"lists, not Databricks-served ids; got {model!r}. Use an agy model id, "
+            "or the claude_code / codex / pi worker for gateway models."
         )
     return None
 

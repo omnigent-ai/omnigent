@@ -155,8 +155,9 @@ The native `antigravity-native` harness (aliases `agy-native`,
 session or dispatch `model` straight to `agy --model`, so it accepts any id the
 CLI's `agy models` catalog lists — Gemini as well as the Claude / GPT ids the
 account's separate quota offers. For `sys_session_send` dispatch overrides,
-Omnigent rejects only `databricks-` gateway ids for it; neither antigravity
-harness has a gateway path.
+Omnigent rejects only Databricks-served ids (`system.ai.`, `databricks-` or
+`databricks/` prefixes) for it: agy takes its own model names, including behind
+a Databricks profile.
 
 ### Codex tool switches
 

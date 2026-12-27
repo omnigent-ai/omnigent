@@ -5980,6 +5980,12 @@ async def test_sys_session_send_model_rejected_for_unplumbed_harness(
             "only runs Claude models",
             id="unknown-family-on-claude",
         ),
+        pytest.param(
+            "antigravity-native",
+            "system.ai.claude-sonnet-4-6",
+            "not Databricks-served",
+            id="databricks-served-on-agy-native",
+        ),
     ],
 )
 async def test_sys_session_send_model_rejected_for_wrong_family(
