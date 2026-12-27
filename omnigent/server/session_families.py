@@ -16,6 +16,8 @@ from omnigent.server.schemas import SessionFamily
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.server.sharing_settings import SiblingSessionDestinations
 from omnigent.stores.conversation_store import (
+    CREATED_BY_SESSION_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationStore,
@@ -118,6 +120,12 @@ async def complete_sibling_creation(
         raise
 
 
+def _agent_created(session: Conversation) -> bool:
+    """Whether an agent created *session*; role sessions count as person-made."""
+    labels = session.labels or {}
+    return CREATED_BY_SESSION_LABEL_KEY in labels and PROJECT_IDENTITY_LABEL_KEY not in labels
+
+
 def project_families(
     conversations: ConversationStore,
     permissions: PermissionStore | None,
@@ -169,7 +177,9 @@ def project_families(
         members = members_by_family.get(family_id, [])
         owned = [member for member in members if member.id in member_owners]
         active = [member for member in owned if not member.archived]
-        representative = (active or owned)[0] if owned else None
+        # A session an agent created heads its family only when no person-made one is active.
+        listed = [member for member in active if not _agent_created(member)]
+        representative = (listed or active or owned)[0] if owned else None
         info = SessionFamily(
             id=family_id,
             representative_id=representative.id if representative else None,

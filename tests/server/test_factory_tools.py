@@ -1562,6 +1562,30 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         assert getattr(record, "session_id", None) is None
 
 
+async def test_restarted_role_takes_its_source_place_beside_its_workers(restart_case) -> None:
+    """The replacement joins the role's family, so no worker stands for it in the project."""
+    from omnigent.server.session_families import project_families
+
+    async with restart_case() as case:
+        source = case.store.get_conversation(case.source)
+        worker = case.store.create_conversation(
+            title="Worker",
+            project_id=source.project_id,
+            labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
+        )
+        case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
+
+        failed, result = await case.replace()
+
+        assert not failed, result
+        old = case.store.get_conversation(case.source)
+        successor = case.store.get_conversation(result["session_id"])
+        assert old.archived and successor.family_id == old.family_id == case.source
+        rows = [case.store.get_conversation(worker.id), successor]
+        _, families = project_families(case.store, None, rows, None)
+        assert families[worker.id].representative_id == successor.id
+
+
 @pytest.mark.parametrize(
     "model_source",
     [

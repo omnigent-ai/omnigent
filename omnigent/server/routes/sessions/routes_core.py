@@ -8746,6 +8746,20 @@ def register_core_routes(
             move(), name=f"continue-{source.id}", store=conversation_store
         )
 
+    async def _join_source_family(fork_id: str, source_id: str, user_id: str) -> None:
+        """Seat a role's replacement in its source's family, beside the role's workers."""
+        try:
+            await asyncio.to_thread(
+                conversation_store.set_session_nest, fork_id, source_id, user_id=user_id
+            )
+        except Exception:
+            # The replacement already holds the work; it then lists on its own.
+            _logger.warning(
+                "Replacement role session did not join its source's family",
+                exc_info=True,
+                extra={"session_id": source_id, "replacement_session_id": fork_id},
+            )
+
     async def replace_role_session(
         request: Request,
         source: Conversation,
@@ -8803,6 +8817,8 @@ def register_core_routes(
                         source_agent=source_agent,
                     )
                     activity.session_id = fork_id
+                    if source.family_id is not None:
+                        await _join_source_family(fork_id, source.id, user_id)
                     try:
                         archived = await archive_session_for_person(request, user_id, source.id)
                     except Exception:
