@@ -306,14 +306,6 @@ describe("resolveServerInfo comment_sharing_enabled", () => {
   });
 });
 
-it.each([
-  [{ session_leave_enabled: false }, false],
-  // An older server omits the field, and always lets a grantee leave.
-  [{ sharing_mode: "on" }, true],
-])("parses session_leave_enabled fail open for %j", async (body, expected) => {
-  expect((await probe(body)).session_leave_enabled).toBe(expected);
-});
-
 describe("resolveServerInfo release features", () => {
   it("keeps boolean feature values and drops malformed entries", async () => {
     const parsed = await probe({
@@ -584,6 +576,14 @@ it.each([
   expect((await probe({ session_message_max_chars: advertised })).session_message_max_chars).toBe(
     expected,
   );
+});
+
+it.each([
+  [{ session_leave_enabled: false }, false],
+  // An older server omits the field, and always lets a grantee leave.
+  [{ sharing_mode: "on" }, true],
+])("parses session_leave_enabled fail open for %j", async (body, expected) => {
+  expect((await probe(body)).session_leave_enabled).toBe(expected);
 });
 
 describe("resolveServerInfo scheduled_task_session_modes", () => {
