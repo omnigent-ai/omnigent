@@ -9392,6 +9392,57 @@ async def test_missed_role_notice_survives_deferred_delivery(
     ]
 
 
+@pytest.mark.asyncio
+async def test_expired_handoff_retries_do_not_repeat_a_frozen_miss(board: _Board) -> None:
+    """A receipt outage spanning UTC hours must not repeat a ticket notice in the digest."""
+    project = board.project()
+    ticket = board.ticket(project)
+    board.lead(project)
+    qa = board.role(project, "QA", running=False)
+    recipient = board.role(project, "Engineer").active_session_id
+    assert recipient
+    now = time.time()
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: now,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    board.comment(project, ticket, "@QA @Engineer please review")
+    await worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_AWAITING_WORKER]
+    assert board.states(project, ticket, "execution") == [NOTIFICATION_DIGEST_PENDING]
+
+    board.sent.deferred.add(recipient)
+    [change] = _written(lambda: board.comment(project, ticket, "@QA @Engineer any update?"))
+    await worker.after_write([change])
+    store = board.factory.tickets
+    held = store.notification_event(change.events[0])
+    assert held and held.notification_state == NOTIFICATION_HANDOFF_PENDING
+    assert held.payload[ticket_store.BATCH_PAYLOAD_KEY][ticket_store.NOTICE_KEY] == [
+        [qa.id, "no_taker", qa.name]
+    ]
+    now = held.created_at + notifications.BACKGROUND_DIGEST_SECONDS
+    await worker.run_pass()
+    line = "Not delivered to QA: no available session"
+    assert sum(turn.text.count(line) for turn in board.sent.turns) == 1
+
+    now = held.created_at + notifications.PENDING_MAX_AGE_SECONDS
+    with _failed_specialist_read(board, recipient):
+        for _ in range(2):
+            # A push leaves any new digest entries visible until the next poll.
+            with recorded_statements(board.db_uri, own_work_only=True) as statements:
+                await worker.after_write([change])
+            assert any(
+                sql.startswith("UPDATE") and "project_ticket_events" in sql for sql in statements
+            )
+            assert store.notification_event(held) == held
+            now += 3600
+    assert board.states(project, ticket, "execution") == [NOTIFICATION_QUEUED]
+    assert sum(turn.text.count(line) for turn in board.sent.turns) == 1
+
+
 def test_frozen_route_only_accepts_its_first_matching_snapshot(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:

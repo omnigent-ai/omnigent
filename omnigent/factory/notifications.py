@@ -1345,7 +1345,11 @@ class FactoryNotifications:
             if not self._runtime.tickets.set_notification_state(event, state):
                 return False
             decision.record(event, state)
-            if project is None or event.actor.agent_id == SYSTEM_ACTOR:
+            if (
+                state == event.notification_state
+                or project is None
+                or event.actor.agent_id == SYSTEM_ACTOR
+            ):
                 return True
             try:
                 if isinstance(event, TicketEvent):
