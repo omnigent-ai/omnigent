@@ -599,12 +599,22 @@ def test_transient_listener_inspection_blip_retries_without_killing_session() ->
 
 
 @pytest.mark.parametrize(
-    "root_sessions", [["ses_test"], ["ses_test", "ses_new"]], ids=["one-root", "two-roots"]
+    ("root_sessions", "first_root_end"),
+    [
+        (["ses_test"], None),
+        (["ses_test", "ses_new"], None),
+        (["ses_test", "ses_new"], "failed"),
+        (["ses_test", "ses_new"], "shutdown"),
+    ],
+    ids=["one-root", "two-roots", "two-roots-first-failed", "two-roots-first-cut-short"],
 )
 def test_ownership_loss_posts_failed_status_even_if_flush_raises(
-    tmp_path: Path, root_sessions: list[str]
+    tmp_path: Path, root_sessions: list[str], first_root_end: str | None
 ) -> None:
-    """Active root turns, including a TUI-created root's, end with one failed edge."""
+    """Active root turns, including a TUI-created root's, end with one failed edge.
+
+    It keeps the error and cut-short marker of a root that ended while another ran.
+    """
     posted: list[dict[str, object]] = []
     write_bridge_state(
         tmp_path,
@@ -646,6 +656,11 @@ def test_ownership_loss_posts_failed_status_even_if_flush_raises(
                     ordinal=0,
                     text=f"reply in {session_id}",
                 )
+            if first_root_end == "failed":
+                error = {"type": "provider.api", "message": "rate limited"}
+                yield _event("session.execution.failed", "ses_test", error=error)
+            elif first_root_end == "shutdown":
+                yield _event("session.execution.interrupted", "ses_test", reason="shutdown")
             raise OpenCodeListenerOwnershipError("lost listener")
 
         async def list_messages(self, session_id: str, **kwargs):
@@ -677,9 +692,24 @@ def test_ownership_loss_posts_failed_status_even_if_flush_raises(
     assert [
         item["item_data"]["content"][0]["text"] for item in _posted("external_conversation_item")
     ] == [f"reply in {session_id}" for session_id in root_sessions]
+    running = {"status": "running", "response_id": "msg_ses_test"}
+    expected: list[tuple[str, dict[str, object]]] = [("external_session_status", running)] * len(
+        root_sessions
+    )
+    if first_root_end == "shutdown":
+        expected.append(("external_session_interrupted", {"response_id": "msg_ses_test"}))
+    error: dict[str, object] = (
+        {"output": "rate limited"}
+        if first_root_end == "failed"
+        else {"error": "OpenCode server exited or lost listener ownership"}
+    )
+    failed = {"status": "failed", "response_id": "msg_ses_test", **error}
+    expected.append(("external_session_status", failed))
     assert [
-        (edge["status"], edge["response_id"]) for edge in _posted("external_session_status")
-    ] == [("running", "msg_ses_test")] * len(root_sessions) + [("failed", "msg_ses_test")]
+        (payload["type"], payload["data"])
+        for payload in posted
+        if payload["type"] in ("external_session_status", "external_session_interrupted")
+    ] == expected
     state = read_bridge_state(tmp_path)
     assert state is not None
     assert (state.active_message_id, state.status) == (None, "idle")

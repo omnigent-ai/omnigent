@@ -36,7 +36,10 @@ class _RecordingServerClient:
 
     async def post(self, url: str, *, json: dict[str, Any]) -> httpx.Response:
         self.posts.append((url, json))
-        return httpx.Response(200, request=httpx.Request("POST", url))
+        request = httpx.Request("POST", url)
+        if json.get("type") == "external_subagent_start":
+            return httpx.Response(200, json={"child_session_id": "conv_child"}, request=request)
+        return httpx.Response(200, request=request)
 
 
 class _FakeOpenCodeClient:
@@ -653,6 +656,108 @@ async def test_newest_prompt_sent_during_an_outage_moves_the_web_target(tmp_path
         for _u, body in server.posts
         if body["type"] == "external_conversation_item"
     ] == ["live prompt", "older gap prompt", "newest gap prompt"]
+
+
+def _prompt(session_id: str, message_id: str, text: str) -> list[OpenCodeEvent]:
+    item = {"type": "user", "payload": {"text": text}, "delivery": "steer"}
+    return [
+        _ev("session.inbox.enqueued", sessionID=session_id, inboxID=message_id, item=item),
+        _ev("session.inbox.delivered", sessionID=session_id, inboxID=message_id),
+    ]
+
+
+def _subagent_tool_calls(count: int) -> list[OpenCodeEvent]:
+    """A launch-root sub-agent's tool calls, each adding a dedupe key."""
+    return [
+        _ev("session.created", sessionID="ses_child", parentID=_SESSION, agent="explore"),
+        *[
+            _ev("session.tool.called", sessionID="ses_child", id=f"call_{index}", input={})
+            for index in range(count)
+        ],
+    ]
+
+
+async def test_prompt_keys_evicted_by_a_subagent_do_not_move_the_web_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reconnect keeps web prompts on the root prompted last."""
+    monkeypatch.setattr(fwd_mod, "_MAX_DEDUPE_KEYS", 4)
+    write_bridge_state(
+        tmp_path,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id=_SESSION
+        ),
+    )
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+    await fwd.seed_dedupe_from_history()
+    first_turn = _live_text_turn("msg_02", "one")
+    for event in [
+        *_prompt(_SESSION, "msg_01", "first"),
+        *first_turn[:2],
+        *_subagent_tool_calls(4),
+        *first_turn[2:],
+        _ev("session.created", sessionID="ses_new"),
+        *_prompt("ses_new", "msg_04", "second"),
+    ]:
+        await fwd.handle_event(event)
+    assert fwd._key("user", "msg_01") not in fwd.state.seen
+    edges_before = _status_edges(server)
+    opencode.messages_by_session = {
+        _SESSION: [_user("msg_01", "first"), _assistant("msg_02", _text("one")), _idle("msg_03")],
+        "ses_new": [_user("msg_04", "second")],
+    }
+
+    await fwd.catch_up_from_history()
+
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    assert state.opencode_session_id == "ses_new"
+    assert _status_edges(server) == edges_before
+
+
+async def test_a_live_turn_stays_open_after_a_subagent_evicts_an_older_prompt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-read execution whose prompt key aged out does not end the root's live turn."""
+    monkeypatch.setattr(fwd_mod, "_MAX_DEDUPE_KEYS", 4)
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    await fwd.seed_dedupe_from_history()
+    first_turn = _live_text_turn("msg_02", "one")
+    for event in [*_prompt(_SESSION, "msg_01", "first"), *first_turn[:2]]:
+        await fwd.handle_event(event)
+    # Reconnecting mid-execution keeps the cursor before its prompt.
+    opencode.messages_by_session = {
+        _SESSION: [_user("msg_01", "first"), _assistant("msg_02", completed=False)]
+    }
+    await fwd.catch_up_from_history()
+    for event in [
+        *_subagent_tool_calls(4),
+        *first_turn[2:],
+        *_prompt(_SESSION, "msg_04", "second"),
+        *_live_text_turn("msg_05", "two")[:2],
+    ]:
+        await fwd.handle_event(event)
+    assert fwd._key("user", "msg_01") not in fwd.state.seen
+    opencode.messages_by_session = {
+        _SESSION: [
+            _user("msg_01", "first"),
+            _assistant("msg_02", _text("one")),
+            _idle("msg_03"),
+            _user("msg_04", "second"),
+            _assistant("msg_05", completed=False),
+        ]
+    }
+
+    await fwd.catch_up_from_history()
+
+    assert _status_edges(server) == [
+        ("running", "msg_02"),
+        ("idle", "msg_02"),
+        ("running", "msg_05"),
+    ]
+    assert fwd._turns[_SESSION].turn_active
 
 
 @pytest.mark.parametrize("delivery", ["live", "catch-up"])

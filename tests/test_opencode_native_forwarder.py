@@ -1156,6 +1156,33 @@ async def test_shutdown_interrupt_posts_interrupted_then_idle(
     assert _status_edges(server.posts)[-1] == {"status": "idle", "response_id": "msg_1"}
 
 
+async def test_shutdown_cancelled_mid_end_is_marked_cut_short_once() -> None:
+    """Ownership-loss teardown after a cancelled terminal post does not repeat the interrupt."""
+
+    class CancelFirstTerminalPost(_RecordingServerClient):
+        cancelled = False
+
+        async def post(self, url: str, *, json: dict[str, Any]) -> httpx.Response:
+            data = json.get("data") or {}
+            terminal = (
+                json.get("type") == "external_session_status" and data["status"] != "running"
+            )
+            if terminal and not self.cancelled:
+                self.cancelled = True
+                raise asyncio.CancelledError
+            return await super().post(url, json=json)
+
+    server, opencode = CancelFirstTerminalPost(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    await fwd.handle_event(_event("session.execution.started"))
+    await fwd.handle_event(_step_started("msg_1"))
+    with pytest.raises(asyncio.CancelledError):
+        await fwd.handle_event(_event(_SHUTDOWN[0], **_SHUTDOWN[1]))
+    await fwd._finalize_turns_on_ownership_loss()
+    assert _datas(server.posts, "external_session_interrupted") == [{"response_id": "msg_1"}]
+    assert _status_edges(server.posts)[-1]["status"] != "running"
+
+
 async def test_child_shutdown_after_several_steps_names_the_turn_its_edges_carry() -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
