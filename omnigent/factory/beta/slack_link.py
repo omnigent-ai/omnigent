@@ -21,7 +21,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -30,11 +30,10 @@ from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 
-from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Agent, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
-from omnigent.factory.beta.routes import BetaCaller, BetaGate
+from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
 from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_notice
 from omnigent.factory.beta.store import (
     CLAIM_HOLDER_KEY,
@@ -695,13 +694,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         )
         from omnigent.factory.beta.slack_manager import manager_lead_started, manager_state
 
-        scope = (
-            await asyncio.to_thread(request.app.state.factory_owner_scope, caller.project.user_id)
-            if page.items and not caller.is_owner and current_account_user() is not None
-            else nullcontext()
-        )
         # Shared health checks use the live owner's generation, never the reader's.
-        with scope:
+        with await owner_scope(request, caller, bool(page.items)):
             reason = None
             lead_started: bool | None = None
             if page.items:

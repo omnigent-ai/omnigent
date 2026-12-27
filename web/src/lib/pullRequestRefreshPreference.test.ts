@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type * as CapabilitiesModule from "./capabilities";
 import {
-  SELECTED_PULL_REQUEST_BUDGET_POLL_MS,
+  STANDARD_PULL_REQUEST_REFRESH_MS,
   UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS,
 } from "./pullRequestPolling";
 import {
@@ -41,7 +41,7 @@ describe("selectedPullRequestPollMs", () => {
   it.each<[boolean, PullRequestRefreshChoice, number]>([
     [false, "standard", UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS],
     [false, "faster", UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS],
-    [true, "standard", SELECTED_PULL_REQUEST_BUDGET_POLL_MS],
+    [true, "standard", STANDARD_PULL_REQUEST_REFRESH_MS],
     [true, "faster", UNBUDGETED_SELECTED_PULL_REQUEST_POLL_MS],
   ])("with the read budget %s and refresh %s, polls every %i ms", (on, choice, interval) => {
     budget.on = on;

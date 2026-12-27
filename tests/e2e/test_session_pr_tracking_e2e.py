@@ -83,7 +83,9 @@ async def test_native_session_tracks_prs_across_repositories(
     monkeypatch.setenv("PATH", f"{binary}{os.pathsep}{os.environ['PATH']}")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    bridge_dir = bridge.prepare_bridge_dir("tracking", workspace=workspace)
+    # A Claude launch names the relay's session in bridge.json; the relay refuses
+    # to record for a session the bridge does not name.
+    bridge_dir = bridge.prepare_bridge_dir("conv_owned", bridge_id="tracking", workspace=workspace)
     relay = bridge.start_tool_relay(
         bridge_dir=bridge_dir,
         tools=[],

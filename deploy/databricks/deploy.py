@@ -1220,8 +1220,11 @@ def main() -> int:
     ):
         raise SystemExit(
             "uv-based Databricks Apps deploys require every Omnigent wheel to "
-            "fit under the 10 MB Workspace file cap. Reduce the Python payload "
-            "or pass --skip-web-ui; the SPA ships outside the wheel."
+            "fit under the 10 MB Workspace file cap, and an Omnigent wheel is "
+            "over it (sizes above). --skip-web-ui does not shrink the wheel: "
+            "build.sh already keeps the SPA out of it. Reduce the Python payload, "
+            "or ship the package as a compressed archive as the UI preview does "
+            "(.github/ui-preview/preview_bundle.py)."
         )
 
     # Late-import the SDK so `--help` works without it installed.

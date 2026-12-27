@@ -1,0 +1,338 @@
+"""Security grid for the source-grant contract; later changes to the shared classifier or client
+won't show this module in their diff. Providers are faked only at their HTTP boundary.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+import pytest
+
+from omnigent.connections import sources
+from omnigent.connections.github import GithubConnectionStore
+from omnigent.factory.beta import source_access
+from omnigent.factory.beta.source_access import Granted, NotVisible, Revoked, Unknown
+from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+from omnigent.factory.connectors.types import Item
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.server import provider_reads
+from omnigent.server.github_app import GitHubTokenSet
+from tests.factory._beta_helpers import opt_in_runtime
+from tests.server.test_github_store import SecretBox
+
+OWNER = "owner@example.com"
+MEMBER = "member@example.com"
+TOKEN = "example-access-token"
+REPO_API = "https://api.github.com/repos/example/widgets"
+CLOUD = "11111111-2222-3333-4444-555555555555"
+TITLE = "Checkout fails"
+
+
+@dataclass(frozen=True)
+class Source:
+    instance: str
+    other_instance: str
+    source_id: str
+    source_scope: dict[str, Any]
+    account: str
+    item_id: str
+    urls: tuple[str, str]
+    #: The source read's body, showing the given source id.
+    scope_body: Callable[[str], dict[str, Any]]
+    #: The item read's body, inside the source or elsewhere.
+    item_body: Callable[[bool], dict[str, Any]]
+    item: Item
+
+
+def _jira_issue(elsewhere: bool) -> dict[str, Any]:
+    fields = {
+        "summary": TITLE,
+        "project": {"id": "20000" if elsewhere else "10000"},
+        "labels": ["triage"],
+        "assignee": {"accountId": "assignee-1"},
+        "status": {"id": "3"},
+    }
+    return {"id": "10001", "key": "EX-1", "fields": fields}
+
+
+def _linear_issue(elsewhere: bool) -> dict[str, Any]:
+    team = {"id": "team-2" if elsewhere else "team-1"}
+    issue = {"title": TITLE, "url": "https://linear.example.com/EX-1", "team": team}
+    return {"data": {"issue": {**issue, "assignee": None, "labels": {"nodes": [{"id": "l"}]}}}}
+
+
+def _pagerduty_incident(elsewhere: bool) -> dict[str, Any]:
+    service = {"id": "POTHER" if elsewhere else "PSERVICE"}
+    url = "https://example.pagerduty.com/incidents/PINCIDENT"
+    return {
+        "incident": {"title": TITLE, "html_url": url, "status": "triggered", "service": service}
+    }
+
+
+SOURCES = {
+    "github": Source(
+        instance="github.com",
+        other_instance="ghe.example.com",
+        source_id="1296269",
+        source_scope={"repository_id": 1296269, "repository": "example/widgets"},
+        account="583231",
+        item_id="1347",
+        urls=(
+            "https://api.github.com/repositories/1296269",
+            "https://api.github.com/repositories/1296269/issues/1347",
+        ),
+        scope_body=lambda shown: {"id": int(shown), "url": REPO_API},
+        item_body=lambda elsewhere: {
+            "title": TITLE,
+            "html_url": "https://github.com/example/widgets/issues/1347",
+            "repository_url": f"{REPO_API}-moved" if elsewhere else REPO_API,
+            "user": {"id": 1},
+            "labels": [{"id": 2}],
+        },
+        item=Item(
+            TITLE,
+            "https://github.com/example/widgets/issues/1347",
+            {"author_id": ("1",), "label": ("2",)},
+        ),
+    ),
+    "jira": Source(
+        instance=CLOUD,
+        other_instance="99999999-2222-3333-4444-555555555555",
+        source_id="10000",
+        source_scope={"project_id": "10000", "project": "EX"},
+        account="account-1",
+        item_id="10001",
+        urls=(
+            f"https://api.atlassian.com/ex/jira/{CLOUD}/rest/api/3/project/10000",
+            f"https://api.atlassian.com/ex/jira/{CLOUD}/rest/api/3/issue/10001",
+        ),
+        scope_body=lambda shown: {"id": shown, "key": "EX"},
+        item_body=_jira_issue,
+        item=Item(
+            TITLE,
+            "https://example.atlassian.net/browse/EX-1",
+            {"label": ("triage",), "assignee_id": ("assignee-1",), "status": ("3",)},
+        ),
+    ),
+    "linear": Source(
+        instance="org-1",
+        other_instance="org-2",
+        source_id="team-1",
+        source_scope={"team_id": "team-1"},
+        account="account-1",
+        item_id="issue-1",
+        urls=("https://api.linear.app/graphql", "https://api.linear.app/graphql"),
+        scope_body=lambda shown: {"data": {"team": {"id": shown}}},
+        item_body=_linear_issue,
+        item=Item(TITLE, "https://linear.example.com/EX-1", {"assignee_id": (), "label": ("l",)}),
+    ),
+    "pagerduty": Source(
+        instance="example.pagerduty.com",
+        other_instance="other.pagerduty.com",
+        source_id="PSERVICE",
+        source_scope={"service_id": "PSERVICE"},
+        account="PUSER",
+        item_id="PINCIDENT",
+        urls=(
+            "https://api.pagerduty.com/services/PSERVICE",
+            "https://api.pagerduty.com/incidents/PINCIDENT",
+        ),
+        scope_body=lambda shown: {"service": {"id": shown}},
+        item_body=_pagerduty_incident,
+        item=Item(
+            TITLE, "https://example.pagerduty.com/incidents/PINCIDENT", {"status": ("triggered",)}
+        ),
+    ),
+}
+STORES = {
+    "jira": sources.JiraConnectionStore,
+    "linear": sources.LinearConnectionStore,
+    "pagerduty": sources.PagerDutyConnectionStore,
+}
+ALL = tuple(SOURCES)
+# The shared request code answers these alike for every REST provider.
+REST_AND_GRAPHQL = ("jira", "linear")
+DENIED = Revoked("provider_denied")
+LIMITED = Unknown("rate_limited")
+UNAVAILABLE = Unknown("provider_unavailable")
+MISMATCH = Unknown("binding_mismatch")
+
+
+@pytest.fixture
+def runtime(
+    db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore
+) -> Iterator[FactoryRuntime]:
+    with opt_in_runtime(db_uri, project, store) as factory:
+        yield factory
+    provider_reads.clear_pauses()
+
+
+def _connect(
+    db_uri: str, provider: str, *, expires_at: int | None, user: str = OWNER
+) -> dict[str, Any]:
+    source = SOURCES[provider]
+    if provider == "github":
+        github = GithubConnectionStore(db_uri, SecretBox("test-key"))
+        tokens = GitHubTokenSet(TOKEN, None, expires_at, None, "")
+        github.upsert(user, github_login="octocat", github_user_id=583231, tokens=tokens)
+        return {provider: github}
+    connections = STORES[provider](db_uri, SecretBox("test-key"))
+    connections.upsert(
+        user,
+        account_id=source.account,
+        instance=source.instance,
+        site_url="https://example.atlassian.net" if provider == "jira" else "",
+        access_token=TOKEN,
+        token_expires_at=expires_at,
+    )
+    return {provider: connections}
+
+
+def _answer(source: Source, answer: Any, request: httpx.Request, ok: dict[str, Any]) -> Any:
+    if answer == "timeout":
+        raise httpx.ReadTimeout("timed out", request=request)
+    if answer == "transport":
+        raise httpx.ConnectError("refused", request=request)
+    if answer == "not_found":
+        answer = "NOT_FOUND" if source.urls[0].endswith("/graphql") else 404
+    if answer == "throttled":
+        return httpx.Response(403, headers={"x-ratelimit-remaining": "0"}, json={})
+    if answer == "nested":
+        # Just deep enough for Python 3.12's JSON decoder to raise RecursionError.
+        return httpx.Response(200, content=b"[" * 10_000 + b"]" * 10_000)
+    if isinstance(answer, int):
+        return httpx.Response(answer, json={})
+    if answer.isupper():  # a GraphQL error code
+        return httpx.Response(
+            200, json={"data": None, "errors": [{"extensions": {"code": answer}}]}
+        )
+    bodies = {"ok": ok, "elsewhere": source.item_body(True), "other": source.scope_body("42")}
+    return httpx.Response(200, json=bodies[answer])
+
+
+def _provider(
+    source: Source, scope_answer: Any, item_answer: Any, seen: list[httpx.Request]
+) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Read-only: a GET, or a posted GraphQL query.
+        assert request.method == "GET" or json.loads(request.content)["query"].startswith("query(")
+        assert request.headers["Authorization"] == f"Bearer {TOKEN}"
+        assert str(request.url.copy_with(query=None)) == source.urls[len(seen)]
+        seen.append(request)
+        if len(seen) == 1:
+            return _answer(source, scope_answer, request, source.scope_body(source.source_id))
+        return _answer(source, item_answer, request, source.item_body(False))
+
+    return httpx.MockTransport(handler)
+
+
+ROWS = [
+    # Provider answers.
+    ("granted", ALL, "ok", None, Granted(), 1),
+    ("item", ALL, "ok", "ok", "item", 2),
+    ("unauthorized", ALL, 401, None, DENIED, 1),
+    ("forbidden", ALL, 403, None, DENIED, 1),
+    ("scope-not-found", ALL, "not_found", None, Revoked("scope_not_found"), 1),
+    ("scope-shows-another-id", ALL, "other", None, Unknown("provider_error"), 1),
+    ("item-not-found", ALL, "ok", "not_found", NotVisible(), 2),
+    ("item-forbidden", ALL, "ok", 403, NotVisible(), 2),
+    ("item-unauthorized", ALL, "ok", 401, DENIED, 2),
+    ("item-throttled-403", ALL, "ok", "throttled", LIMITED, 2),
+    ("item-graphql-forbidden", ("linear",), "ok", "FORBIDDEN", NotVisible(), 2),
+    ("item-elsewhere", ALL, "ok", "elsewhere", NotVisible(), 2),
+    ("item-nested-too-deep", ("github",), "ok", "nested", Unknown("provider_error"), 2),
+    ("too-many-requests", ALL, 429, None, LIMITED, 1),
+    ("throttled-403", ALL, "throttled", None, LIMITED, 1),
+    ("graphql-rate-limited", ("linear",), "RATELIMITED", None, LIMITED, 1),
+    ("graphql-forbidden", ("linear",), "FORBIDDEN", None, DENIED, 1),
+    ("graphql-unrecognized", ("linear",), "INPUT_ERROR", None, Unknown("provider_error"), 1),
+    ("graphql-internal", ("linear",), "INTERNAL_SERVER_ERROR", None, UNAVAILABLE, 1),
+    ("server-error", REST_AND_GRAPHQL, 503, None, UNAVAILABLE, 1),
+    ("timeout", REST_AND_GRAPHQL, "timeout", None, UNAVAILABLE, 1),
+    ("transport-error", REST_AND_GRAPHQL, "transport", None, UNAVAILABLE, 1),
+    # Local answers, each before any provider call.
+    ("instance-mismatch", ALL, "ok", "ok", MISMATCH, 0),
+    ("scope-key-mismatch", ALL, "ok", "ok", MISMATCH, 0),
+    ("disconnected", ALL, "ok", "ok", Revoked("disconnected"), 0),
+    ("other-account", ALL, "ok", "ok", Revoked("account_mismatch"), 0),
+    ("expired-token", ALL, "ok", "ok", Unknown("credential_expired"), 0),
+    ("gate-closed", ALL, "ok", "ok", Unknown("factory_disabled"), 0),
+    ("gate-closed-live-credential", ALL, "ok", "ok", Unknown("factory_disabled"), 0),
+    ("member-connection-check", ALL, "ok", None, Revoked("disconnected"), 0),
+    ("member-connection-fetch", ALL, "ok", "ok", Revoked("disconnected"), 0),
+]
+
+
+@pytest.mark.parametrize(
+    ("provider", "case", "scope_answer", "item_answer", "expected", "calls"),
+    [
+        pytest.param(provider, row[0], *row[2:], id=f"{provider}-{row[0]}")
+        for row in ROWS
+        for provider in row[1]
+    ],
+)
+async def test_each_answer_maps_to_one_outcome(
+    runtime: FactoryRuntime,
+    db_uri: str,
+    project: str,
+    caplog: pytest.LogCaptureFixture,
+    provider: str,
+    case: str,
+    scope_answer: Any,
+    item_answer: Any,
+    expected: Any,
+    calls: int,
+) -> None:
+    caplog.set_level("INFO", logger=source_access.__name__)
+    source = SOURCES[provider]
+    seen: list[httpx.Request] = []
+    connections = _connect(db_uri, provider, expires_at=1 if case == "expired-token" else None)
+    ask = {
+        "runtime": runtime,
+        "connections": connections,
+        "project_id": project,
+        "transport": _provider(source, scope_answer, item_answer, seen),
+        "connection_ref": source.account,
+        "principal_user_id": OWNER,
+        "provider": provider,
+        "provider_instance": source.instance,
+        "source_scope": source.source_scope,
+        "scope_key": f"{provider}:{source.source_id}",
+    }
+    if case == "instance-mismatch":
+        ask["provider_instance"] = source.other_instance
+    elif case == "scope-key-mismatch":
+        ask["scope_key"] = f"{provider}:42"
+    elif case == "disconnected":
+        connections[provider].delete(OWNER)
+    elif case == "other-account":
+        ask["connection_ref"] = "another-account"
+    elif case.startswith("gate-closed"):
+        runtime.settings.update(project, actor_user_id=None, changes={"enabled": False})
+        assert runtime.project(project) is not None
+        if case == "gate-closed":
+            # With no store to read, reading a credential before the gate answers differently.
+            ask["connections"] = {}
+    elif case.startswith("member-connection"):
+        # Another member's live connection to the same account never stands in for the Owner's.
+        _connect(db_uri, provider, expires_at=None, user=MEMBER)
+        connections[provider].delete(OWNER)
+    if item_answer is None:
+        result = await source_access.check_source_grant(**ask)
+    else:
+        result = await source_access.fetch_source_item(**ask, item_id=source.item_id)
+    assert result == (source.item if expected == "item" else expected)
+    assert len(seen) == calls
+    ours = [r.getMessage() for r in caplog.records if r.name == source_access.__name__]
+    assert ours, "every answer is logged"
+    for text in (repr(result), *ours):
+        for value in (TOKEN, source.item_id, source.instance):
+            assert value not in text
+    if scope_answer in (429, "throttled"):
+        # The account's rate limit pauses its next check before any request.
+        assert await source_access.check_source_grant(**ask) == LIMITED
+        assert len(seen) == calls
