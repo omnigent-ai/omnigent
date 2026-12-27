@@ -55,6 +55,7 @@ from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
     LABEL_VALUE_MAX_LEN,
+    InvalidUuidError,
     SqlAgent,
     SqlComment,
     SqlConversation,
@@ -192,6 +193,7 @@ from omnigent.stores.conversation_store import (
     LoopSessionSupersededError,
     ProfileHostBinding,
     ProjectTextRefreshPage,
+    RunnerLivenessReadsFailed,
     SessionActivity,
     SessionConnectivity,
     SessionListCursor,
@@ -269,6 +271,8 @@ _FAMILY_READ_BATCH_SIZE = 10
 # Children one sub-agent label lookup statement examines, and matches one hydration reads.
 _CHILD_LABEL_WINDOW = 500
 _CHILD_LABEL_HYDRATE_BATCH_SIZE = 100
+# Primary-key IN lists stay well under MySQL's 200-value range-optimizer dive limit.
+_RUNNER_LIVENESS_BATCH_SIZE = 100
 # Runners show agents only the first 200 characters of an error body; this fits.
 FAMILY_FULL_MESSAGE = (
     f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
@@ -2096,6 +2100,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._engine,
             query_name_prefix="omnigent.conversation_store",
         )
+        # Never joins an ambient ``shared_read_scope``: for batched reads whose
+        # chunks must each end their own transaction.
+        self._chunk_read_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.conversation_store",
+            reuse_shared_reads=False,
+        )
         # Immediate session: used for read-modify-write operations that must be
         # atomic. On SQLite, ``BEGIN IMMEDIATE`` acquires the write lock before
         # the first read, preventing ``SQLITE_BUSY_SNAPSHOT`` under concurrent
@@ -2817,6 +2828,65 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             ).one_or_none()
         return (row.runner_id, row.runner_last_seen) if row is not None else None
+
+    def get_runner_liveness_many(
+        self, conversation_ids: Sequence[str]
+    ) -> dict[str, tuple[str | None, int | None]]:
+        """Read a batch of sessions' bound runners and heartbeats, 100 ids per transaction.
+
+        A subclass that overrides :meth:`get_runner_liveness` alone (to map
+        ids, say) keeps the per-id default, so the batch never skips its
+        override; one that overrides both gets the bulk query from ``super()``.
+
+        :raises RunnerLivenessReadsFailed: When any chunk's query failed. Every
+            chunk is still read, and the error carries the other chunks' answers
+            and each failed id's own exception.
+        """
+        if (
+            getattr(self.get_runner_liveness, "__func__", None)
+            is not SqlAlchemyConversationStore.get_runner_liveness
+            and getattr(self.get_runner_liveness_many, "__func__", None)
+            is SqlAlchemyConversationStore.get_runner_liveness_many
+        ):
+            return super().get_runner_liveness_many(conversation_ids)
+        found: dict[str, tuple[str | None, int | None]] = {}
+        errors: dict[str, Exception] = {}
+        # Rows come back as bare hex; answer each id in the spelling it was asked in
+        # (dashed, uppercase, legacy-prefixed), as the single read does.
+        spellings: dict[str, list[str]] = {}
+        for requested in dict.fromkeys(conversation_ids):
+            try:
+                key = uuid_to_bytes(requested).hex()
+            except InvalidUuidError as exc:
+                # Fails only this id, as its own single read would, not its chunk.
+                errors[requested] = exc
+                continue
+            spellings.setdefault(key, []).append(requested)
+        # One short transaction per chunk, so a large batch never holds a connection,
+        # even inside a caller's shared-read scope.
+        for chunk in batched(spellings, _RUNNER_LIVENESS_BATCH_SIZE):
+            try:
+                with self._chunk_read_session("get_runner_liveness_many") as session:
+                    rows = session.execute(
+                        select(
+                            SqlConversationMetadata.id,
+                            SqlConversationMetadata.runner_id,
+                            SqlConversationMetadata.runner_last_seen,
+                        ).where(
+                            SqlConversationMetadata.workspace_id == current_workspace_id(),
+                            SqlConversationMetadata.id.in_(chunk),
+                        )
+                    ).all()
+            except Exception as exc:  # noqa: BLE001 — fails only this chunk's ids, below
+                for key in chunk:
+                    errors.update(dict.fromkeys(spellings[key], exc))
+                continue
+            for row in rows:
+                liveness = (row.runner_id, row.runner_last_seen)
+                found.update(dict.fromkeys(spellings[row.id], liveness))
+        if errors:
+            raise RunnerLivenessReadsFailed(found, errors) from next(iter(errors.values()))
+        return found
 
     def get_session_connectivity(
         self, conversation_ids: list[str]
