@@ -12,8 +12,8 @@ import pytest
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlFile, current_workspace_id
+from omnigent.planes import image_admission
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
-from omnigent.server.routes.sessions import routes_resources
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_file_routes import PNG, _created, _ok, _upload
 from tests.server.routes.test_factory_file_routes import board as board
@@ -140,7 +140,7 @@ async def test_unfinished_image_save_leaves_gate_available(
     saved = _created(await _upload(client, url, "shot.png", PNG, "image/png"))
     headers = {**AS_ALICE, "If-Match": f'"{saved["revision"]}"'}
     gate = asyncio.Semaphore(1)
-    monkeypatch.setattr(routes_resources, "_image_compression_gate", gate)
+    monkeypatch.setattr(image_admission, "_image_compression_gate", gate)
     pending, finish = asyncio.Event(), asyncio.Event()
 
     async def body() -> AsyncIterator[bytes]:

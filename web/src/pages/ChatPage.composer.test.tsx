@@ -912,16 +912,17 @@ describe("Composer Escape interrupt", () => {
     },
   );
 
-  it.each([{ permissionLevel: 1 }, { readOnlyReason: "Session is read-only" }])(
-    "does not interrupt a read-only session: %j",
-    (overrides) => {
-      const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
-      render(<Composer {...props} />);
-      expect(screen.getByRole("button", { name: "Interrupt" })).toBeDisabled();
-      fireEvent.keyDown(textarea(), { key: "Escape" });
-      expect(props.onStop).not.toHaveBeenCalled();
-    },
-  );
+  it.each([
+    { permissionLevel: 1 },
+    { permissionLevel: 5 },
+    { readOnlyReason: "Session is read-only" },
+  ])("does not interrupt a read-only session: %j", (overrides) => {
+    const props = composerProps({ status: "streaming", isWorking: true, ...overrides });
+    render(<Composer {...props} />);
+    expect(screen.getByRole("button", { name: "Interrupt" })).toBeDisabled();
+    fireEvent.keyDown(textarea(), { key: "Escape" });
+    expect(props.onStop).not.toHaveBeenCalled();
+  });
 
   it("dismisses slash suggestions before interrupting", () => {
     const props = composerProps({ isWorking: true });
@@ -7567,6 +7568,19 @@ describe("Composer placeholder", () => {
     expect(input).toHaveValue("queue this next");
   });
 
+  it.each([
+    [1, "You have read-only access to this session"],
+    [5, "You have comment-only access to this session"],
+  ])("locks the composer for below-edit level %d", (permissionLevel, placeholder) => {
+    // Comment-only collaborators review files but must not message the agent.
+    const props = composerProps({ permissionLevel });
+    render(<Composer {...props} />);
+    expect(textarea().placeholder).toBe(placeholder);
+    fireEvent.change(textarea(), { target: { value: "hello agent" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(props.onSend).not.toHaveBeenCalled();
+  });
+
   it("a structural read-only reason wins over the normal placeholder", () => {
     // readOnlyReason captures a session that can't take input at all, so it
     // must not be overridden by the default prompt.
@@ -10642,11 +10656,13 @@ describe("Composer Factory question tray", () => {
     expect(screen.getByTestId("composer-subagent-tray").querySelector(".truncate")).not.toBeNull();
   });
 
-  it("pre-fills the suggested answer, marked, without saving it as a draft", () => {
+  it("pre-fills the suggested answer as normal editable text without saving it as a draft", () => {
     const props = renderLead();
     expect(textarea()).toHaveValue("Billing");
     expect(suggestionNote()).toBeVisible();
-    expect(composerCard()).toHaveClass(COMPOSER_SUGGESTION_TEXT_CLASS);
+    expect(composerCard()).toHaveClass("[&_.composer-input-text]:text-foreground");
+    expect(textarea()).toBeEnabled();
+    expect(textarea()).not.toHaveAttribute("readonly");
     expect(getSessionDraft("conv_test")).toBeUndefined();
 
     // Enter sends it as it is.
