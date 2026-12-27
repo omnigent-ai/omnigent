@@ -19,6 +19,8 @@ kind an approval references become proposal cards only the owner can accept.
   attribution in the session, and log only IDs, action and delivery outcome.
   Cross-replica answering needs host-routed transport, which is not enabled by
   the default production plane constructor. Unsupported transports fail closed.
+  Claude SDK question, MCP form and permission waiters belong to the harness scaffold;
+  router answers are refused with instructions to hand those prompts to a person.
   Delivery uses an absolute wall-clock deadline across the source, receiver and
   runner, with no skew correction. Keep clocks synchronized: skew plus transit
   and authorization time must fit the remaining 10 s admission budget. An ahead

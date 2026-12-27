@@ -1,24 +1,4 @@
-"""
-Unit tests for :mod:`omnigent.runtime.pending_elicitations`.
-
-The pending-elicitations index is a per-conversation set of
-outstanding elicitation ids that powers the sidebar's "needs
-attention" badge. Tests here pin its core invariants directly:
-
-* :func:`record_publish` only acts on
-  ``response.elicitation_request`` events and silently ignores
-  every other type — it sits on the hot SSE publish path.
-* :func:`resolve` removes ids, is idempotent, and cleans up
-  empty conversation sets so :func:`count_for` returns ``0``
-  cleanly.
-* :func:`counts_for` is a one-pass batch lookup that includes
-  every requested id (0 for untracked).
-
-The wire-up between :func:`omnigent.runtime.session_stream.publish`
-and the index lives in
-:file:`tests/runtime/test_session_stream.py`; this file tests the
-module in isolation.
-"""
+"""Guard pending prompt indexing, bounded publication and opening identity."""
 
 from __future__ import annotations
 
@@ -900,3 +880,84 @@ def test_count_callback_revision_is_scoped_and_monotonic_across_sessions() -> No
         assert pending_elicitations.count_notification_revision() == 0
     finally:
         pending_elicitations.set_count_persist_hook(None)
+
+
+@pytest.mark.parametrize("size", [128, 20000], ids=["bounded-schema", "large-schema"])
+@pytest.mark.parametrize("tracked", [False, True], ids=["factory-off", "tracked"])
+def test_publication_compares_only_bounded_tracked_params(tracked, size, record_property) -> None:
+    """Measure payload equality work without replacing the real index or publication path."""
+    import time
+
+    from omnigent.runtime import session_stream
+
+    comparisons = []
+
+    class MeasuredText(str):
+        def __eq__(self, other):
+            comparisons.append(pending_elicitations._lock.locked())
+            return super().__eq__(other)
+
+        def __ne__(self, other):
+            comparisons.append(pending_elicitations._lock.locked())
+            return super().__ne__(other)
+
+    def request():
+        return {
+            "type": "response.elicitation_request",
+            "elicitation_id": "elicit_large",
+            "params": {
+                "mode": "form",
+                "requestedSchema": {"enum": [MeasuredText(str(i)) for i in range(size)]},
+            },
+        }
+
+    original = request()
+    start = time.perf_counter()
+    session_stream.publish("conv_large", original)
+    record_property("first_publication_seconds", time.perf_counter() - start)
+    assert not comparisons
+    if tracked:
+        generation = pending_elicitations.snapshot_for("conv_large", include_generation=True)[0][
+            "generation"
+        ]
+    comparisons.clear()
+    replay = request()
+    start = time.perf_counter()
+    session_stream.publish("conv_large", replay)
+    elapsed = time.perf_counter() - start
+    record_property("publication_seconds", elapsed)
+    record_property("scalar_comparisons", len(comparisons))
+    assert not any(comparisons), "payload comparisons must run outside the registry lock"
+    assert len(comparisons) <= (512 if tracked else 0)
+    assert pending_elicitations.count_for("conv_large") == 1
+    if tracked:
+        assert pending_elicitations.generation_is_current(
+            "conv_large", "elicit_large", generation
+        ) is (size == 128)
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["same-opening", "changed-opening"])
+def test_republication_preserves_only_the_same_bounded_opening(changed) -> None:
+    """Replayed small prompts retain retry fences; changed prompts require a fresh generation."""
+    original = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_replayed",
+        "params": {"mode": "form", "message": "first"},
+    }
+    pending_elicitations.record_publish("conv_replayed", original)
+    generation = pending_elicitations.snapshot_for("conv_replayed", include_generation=True)[0][
+        "generation"
+    ]
+    assert pending_elicitations.begin_answer_attempt(
+        "conv_replayed", "elicit_replayed", generation
+    )
+    pending_elicitations.record_publish(
+        "conv_replayed",
+        {**original, "params": {"mode": "form", "message": "second" if changed else "first"}},
+    )
+    current = pending_elicitations.snapshot_for("conv_replayed", include_generation=True)[0][
+        "generation"
+    ]
+    assert (current != generation) is changed
+    with pending_elicitations.claim_answer("conv_replayed", "elicit_replayed", current) as claimed:
+        assert claimed is changed

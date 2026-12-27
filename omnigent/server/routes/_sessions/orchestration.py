@@ -3329,9 +3329,13 @@ async def _resolve_native_delivery(
     ancestor_ids: tuple[str, ...] | None = None,
     conversations: dict[str, Conversation] | None = None,
     on_accepted: Callable[[], None] | None = None,
+    expected_hook_future: asyncio.Future[ElicitationResult] | None = None,
+    expected_hook_event: dict[str, Any] | None = None,
 ) -> bool:
     """Accept one delivery attempt while keeping its card pending for the native receipt."""
-    if pending_event is None and on_accepted is not None:
+    if expected_hook_event is not None:
+        entry = (session_id, expected_hook_event)
+    elif pending_event is None and on_accepted is not None:
         entry = await to_thread_joined(
             pending_elicitations.lookup, elicitation_id, conversation_id=session_id
         )
@@ -3342,6 +3346,13 @@ async def _resolve_native_delivery(
             else pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
         )
     if entry is None:
+        return False
+    # The lookup may finish after this ID has been reattached to a different opening.
+    if expected_hook_future is not None and (
+        _harness_elicitation_registry.get(elicitation_id) is not expected_hook_future
+        or _harness_elicitation_owners.get(elicitation_id) != session_id
+        or expected_hook_future.done()
+    ):
         return False
     event = entry[1]
     params = event.get("params", {})
@@ -3372,7 +3383,7 @@ async def _resolve_native_delivery(
         )
     except ValidationError as err:
         raise OmnigentError("Invalid approval payload.", code=ErrorCode.INVALID_INPUT) from err
-    future = _harness_elicitation_registry.get(elicitation_id)
+    future = expected_hook_future or _harness_elicitation_registry.get(elicitation_id)
     if future is not None:
         if _harness_elicitation_owners.get(elicitation_id) != session_id or future.done():
             return True
@@ -3680,8 +3691,16 @@ async def _resolve_elicitation(
                 _harness_parked_elicitations.pop(elicitation_id, None)
                 retry.resolved_elsewhere.set()
                 _signal_harness_elicitation_resolved_by_id(session_id, elicitation_id)
-        elif before_send is not None and (refusal := await before_send()) is not None:
-            return refusal
+        else:
+            entry = await to_thread_joined(
+                pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+            )
+            if entry is None:
+                return "stale"
+            kwargs["expected_hook_event"] = entry[1]
+            # Complete the last index read before the final generation admission check.
+            if before_send is not None and (refusal := await before_send()) is not None:
+                return refusal
         # The runner acknowledged its waiter, or the hook has its own HTTP waiter.
         kwargs["runner_forwarded"] = True
         result = await _resolve_elicitation_impl(
@@ -3691,6 +3710,7 @@ async def _resolve_elicitation(
             conversation_store,
             allow_pre_resolution=False,
             on_accepted=committed,
+            expected_hook_future=future,
             **kwargs,
         )
         # A positive runner receipt survives a stale local projection/child-question claim.
@@ -3716,6 +3736,8 @@ async def _resolve_elicitation_impl(
     agents_by_id: Mapping[str, Agent] | None = None,
     allow_pre_resolution: bool = True,
     on_accepted: Callable[[], None] | None = None,
+    expected_hook_future: asyncio.Future[ElicitationResult] | None = None,
+    expected_hook_event: dict[str, Any] | None = None,
     forward_parent_answer: Callable[[], Awaitable[bool]] | None = None,
 ) -> Literal["stale", "not_delivered"] | None:
     """
@@ -3856,6 +3878,8 @@ async def _resolve_elicitation_impl(
             ancestor_ids=question_ancestor_ids,
             conversations=question_conversations,
             on_accepted=on_accepted,
+            expected_hook_future=expected_hook_future,
+            expected_hook_event=expected_hook_event,
         ):
             question_resolution_complete = True
             return None
@@ -3873,7 +3897,13 @@ async def _resolve_elicitation_impl(
                     )
                 question_resolution_complete = True
                 return "stale" if on_accepted is not None else None
-        harness_future = _harness_elicitation_registry.get(elicitation_id)
+        if expected_hook_future is not None and (
+            _harness_elicitation_registry.get(elicitation_id) is not expected_hook_future
+            or _harness_elicitation_owners.get(elicitation_id) != session_id
+            or expected_hook_future.done()
+        ):
+            return "stale"
+        harness_future = expected_hook_future or _harness_elicitation_registry.get(elicitation_id)
         harness_parked = _harness_parked_elicitations.get(elicitation_id)
         if harness_future is not None and not harness_future.done():
             # Only the session that owns this elicitation

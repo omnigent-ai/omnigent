@@ -200,6 +200,10 @@ def _schema_validation_is_bounded(schema: dict[str, Any], content: dict[str, Any
 
 
 def _verdict(answer: SessionPromptAnswer, params: dict[str, Any]) -> ElicitationResult:
+    if params.get("policy_name") == "claude_sdk_permission" or answer.elicitation_id.startswith(
+        "elicit_claude_mcp_"
+    ):
+        raise _refusal("This SDK prompt cannot be delivered by the router; hand it to a person")
     if answer.action != "accept":
         return ElicitationResult(action=answer.action)
     kind = prompt_answer_kind(params)

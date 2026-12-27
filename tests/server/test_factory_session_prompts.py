@@ -47,6 +47,7 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_registry,
     _harness_pre_resolved_elicitations,
 )
+from omnigent.server.auth import LEVEL_READ
 from omnigent.server.session_live_state import settle_pending_count_writes
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
@@ -249,11 +250,17 @@ async def test_authorization_grid(client_for, db_uri, actor):  # noqa: F811
         target = _agent_in(
             db_uri, other, parent_session_id=board.target if actor == "conflicting-child" else None
         )
+        if actor == "conflicting-child":
+            target = _agent_in(
+                db_uri, board.project, parent_session_id=target[ORCHESTRATION_SOURCE_HEADER]
+            )
         args["session_id"] = target[ORCHESTRATION_SOURCE_HEADER]
     elif actor == "capped":
         from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
-        store.set_labels(board.lead[ORCHESTRATION_SOURCE_HEADER], {TURN_LEVEL_CAP_LABEL: "0"})
+        store.set_labels(
+            board.lead[ORCHESTRATION_SOURCE_HEADER], {TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)}
+        )
     error, result = await _answer(board, args)
     expected = {
         "self": "The router cannot answer its own session prompts",
@@ -262,7 +269,7 @@ async def test_authorization_grid(client_for, db_uri, actor):  # noqa: F811
         "stale-router": "Only the project's router can answer its session prompts",
         "other-project": "The target session is outside this Factory project",
         "conflicting-child": "The target session is outside this Factory project",
-        "capped": "This session's access level can't be read, so it can't use the project's tools",
+        "capped": "Answering a prompt needs edit access to the project",
     }
     assert error and result == expected[actor], result
     assert not future.done()
@@ -343,6 +350,85 @@ async def test_minimal_accept_payloads(client_for, db_uri, kind, caplog):  # noq
             "session_id": board.lead[ORCHESTRATION_SOURCE_HEADER],
         },
     }
+
+
+@pytest.mark.parametrize("kind", ["question", "permission", "form"])
+async def test_scaffold_owned_sdk_prompt_refuses_router_and_stays_pending(
+    client_for,  # noqa: F811
+    db_uri,
+    kind,
+):
+    """A scaffold-owned waiter needs a person until strict delivery covers that boundary."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import ElicitationRequestEvent, ElicitationRequestParams
+
+    board = await _board(client_for, db_uri)
+    adapter = ExecutorAdapter(executor_factory=ClaudeSDKExecutor)
+    scaffold = adapter.build()
+    scaffold.state.conversation_id = board.target
+    queue = asyncio.Queue()
+    turn = TurnContext("sdk-response", queue, asyncio.Event(), board.target)
+    adapter._current_ctx = turn
+    adapter._in_flight[turn.response_id] = turn
+    waiting = asyncio.create_task(
+        adapter._stable_ask_question_handler(
+            {"questions": [{"question": "Color?", "options": [{"label": "Blue"}]}]}
+        )
+        if kind == "question"
+        else adapter._stable_form_elicitation_handler(
+            "elicit_claude_mcp_" + uuid.uuid4().hex,
+            ElicitationRequestParams.model_validate(QUESTION),
+        )
+        if kind == "form"
+        else adapter._stable_elicitation_handler("Bash", {"command": "true"})
+    )
+    content = (
+        {"Color?": "Blue"} if kind == "question" else {"value": "Blue"} if kind == "form" else None
+    )
+    try:
+        event = await asyncio.wait_for(queue.get(), 3)
+        assert isinstance(event, ElicitationRequestEvent)
+        session_stream.publish(board.target, event.model_dump())
+        args = {
+            "session_id": board.target,
+            "elicitation_id": event.elicitation_id,
+            "generation": pending_elicitations.snapshot_for(board.target, include_generation=True)[
+                0
+            ]["generation"],
+        }
+        async with _tunnel(board.client, board.worker):
+            error, result = await _answer(board, args, "accept", content=content)
+        assert (
+            error
+            and result == "This SDK prompt cannot be delivered by the router; hand it to a person"
+        ), result
+        assert not waiting.done()
+        assert pending_elicitations.lookup(event.elicitation_id, conversation_id=board.target)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=scaffold), base_url="http://scaffold"
+        ) as human:
+            response = await human.post(
+                f"/v1/sessions/{board.target}/events",
+                json={
+                    "type": "approval",
+                    "elicitation_id": event.elicitation_id,
+                    "action": "accept",
+                    "content": content,
+                },
+            )
+        assert response.status_code == 204, response.text
+        verdict = await asyncio.wait_for(waiting, 3)
+        if kind == "permission":
+            assert verdict is True
+        elif kind == "form":
+            assert verdict.action == "accept" and verdict.content == content
+        else:
+            assert verdict["answers"] == content
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
 
 
 @pytest.mark.parametrize("state", ["unknown-id", "unknown-generation", "answered", "expired"])
@@ -966,8 +1052,6 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
     if change == "source-labels":
         store.set_labels(body.source_session_id, {f"unrelated.{i}": "ignored" for i in range(256)})
     elif change == "source-owner-grants":
-        from omnigent.server.auth import LEVEL_READ
-
         root_id = store.get_conversation(body.source_session_id).root_conversation_id
         for index in range(101):
             board.app.state.permission_store.grant(
@@ -1009,7 +1093,7 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
     elif change == "cap":
         from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
-        store.set_labels(body.source_session_id, {TURN_LEVEL_CAP_LABEL: "0"})
+        store.set_labels(body.source_session_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)})
     elif change == "generation":
         body = body.model_copy(
             update={"answer": body.answer.model_copy(update={"generation": uuid.uuid4().hex})}
@@ -1068,6 +1152,12 @@ async def test_receiver_rechecks_authority(client_for, db_uri, change):  # noqa:
         assert (await future).action == "accept"
     elif change == "generation":
         assert response.status_code == 200 and response.json()["outcome"] == "stale"
+        assert not future.done()
+    elif change == "cap":
+        assert response.status_code == 403 and response.json() == {
+            "code": "forbidden",
+            "message": "Answering a prompt needs edit access to the project",
+        }, response.text
         assert not future.done()
     else:
         assert response.status_code == 403, response.text
@@ -1464,6 +1554,81 @@ async def test_non_router_cannot_probe_a_remote_target(client_for, db_uri, reque
         wait.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await wait
+
+
+@pytest.mark.parametrize("pause", ["lookup", "admission"])
+@pytest.mark.parametrize("native", [False, True], ids=["hook", "native-delivery"])
+async def test_reused_hook_during_delivery_lookup_cannot_take_an_old_answer(
+    client_for,  # noqa: F811
+    db_uri,
+    native,
+    pause,
+):
+    """The last off-loop lookup cannot redirect an authorized verdict to a replacement hook."""
+    board = await _board(client_for, db_uri)
+    args, first = _park(board)
+    if native:
+        session_stream.publish(
+            board.target,
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": args["elicitation_id"],
+                "params": {**PERMISSION, "native_delivery": {"state": "pending"}},
+            },
+        )
+        args["generation"] = pending_elicitations.snapshot_for(
+            board.target, include_generation=True
+        )[0]["generation"]
+    entered, release = threading.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    previous = loop._default_executor
+    generation_checked = threading.Event()
+
+    class LookupExecutor(ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            operation = fn.args[0] if isinstance(fn, partial) else fn
+
+            def run():
+                result = fn(*args, **kwargs)
+                name = getattr(operation, "__name__", "")
+                checked = generation_checked.is_set()
+                if name == "generation_is_current":
+                    generation_checked.set()
+                if (
+                    checked
+                    and name == ("lookup" if pause == "lookup" else "generation_is_current")
+                    and not entered.is_set()
+                ):
+                    entered.set()
+                    assert release.wait(10), "delivery lookup was not released"
+                return result
+
+            return super().submit(run)
+
+    executor = LookupExecutor(max_workers=4)
+    loop.set_default_executor(executor)
+    task = asyncio.create_task(_answer(board, args, "accept"))
+    replacement = None
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        _, replacement = _park(board, "mcp", elicitation_id=args["elicitation_id"])
+        release.set()
+        error, result = await task
+        assert not replacement.done(), result
+        assert not first.done()
+        assert error and result == {"outcome": "stale"}, result
+        assert not any(
+            item.type == "resource_event"
+            for item in board.app.state.factory.conversation_store.list_items(board.target).data
+        )
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        first.cancel()
+        if replacement is not None:
+            replacement.cancel()
+        loop.set_default_executor(previous)
+        executor.shutdown(wait=True)
 
 
 @pytest.mark.parametrize("delivered", [True, False], ids=["runner-accepts", "connect-error"])

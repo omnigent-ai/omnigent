@@ -165,6 +165,48 @@ def _notify_count_hook(conversation_id: str, count: int, revision: int) -> None:
             _count_notification_revision.reset(token)
 
 
+def _same_bounded_params(left: Any, right: Any) -> bool:
+    """Treat unprovable equality as a new opening, without walking unrestricted payloads."""
+    pending = [(left, right, 0)]
+    nodes, text = 512, 8192
+    while pending:
+        first, second, depth = pending.pop()
+        nodes -= 1
+        if nodes < 0 or depth > 16 or type(first) is not type(second):
+            return False
+        if first is second:
+            continue
+        if isinstance(first, dict):
+            if len(first) != len(second) or 2 * len(first) + len(pending) > nodes:
+                return False
+            nodes -= len(first)
+            for key, value in first.items():
+                if not isinstance(key, str) or len(key) > text:
+                    return False
+                text -= len(key)
+                if key not in second:
+                    return False
+                pending.append((value, second[key], depth + 1))
+        elif isinstance(first, list):
+            if len(first) != len(second) or len(first) + len(pending) > nodes:
+                return False
+            pending.extend((a, b, depth + 1) for a, b in zip(first, second, strict=True))
+        elif isinstance(first, str):
+            if len(first) != len(second) or len(first) > text:
+                return False
+            text -= len(first)
+            if first != second:
+                return False
+        elif first is None or isinstance(first, (bool, int, float)):
+            if isinstance(first, int) and first.bit_length() > 1024:
+                return False
+            if first != second:
+                return False
+        else:
+            return False
+    return True
+
+
 def record_publish(
     conversation_id: str,
     event: dict[str, Any],
@@ -214,13 +256,23 @@ def record_publish(
         elicitation_id = event.get("elicitation_id")
         if not isinstance(elicitation_id, str) or not elicitation_id:
             return True
+        key = (conversation_id, elicitation_id)
+        with _lock:
+            previous = _pending.get(conversation_id, {}).get(elicitation_id)
+            tracked = key in _answer_generations or key in _answer_attempts
+        # Ordinary publication pays no payload-comparison cost, including with Factory off.
+        same_opening = (
+            tracked
+            and previous is not None
+            and _same_bounded_params(previous.get("params"), event.get("params"))
+        )
         with _lock:
             current = _pending.get(conversation_id, {}).get(elicitation_id)
             if condition is not None and not condition(current):
                 return False
-            if current is None or current.get("params") != event.get("params"):
-                # Changed parameters describe a new opening; an old answer or fence
-                # must not apply to it.
+            if not same_opening or current is not previous:
+                # Changed or unbounded parameters require a fresh router read; an old answer
+                # must not carry into an opening that cannot be proved identical.
                 _answer_generations.pop((conversation_id, elicitation_id), None)
                 _answer_attempts.pop((conversation_id, elicitation_id), None)
             ids = _pending.setdefault(conversation_id, {})
