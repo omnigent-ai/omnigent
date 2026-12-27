@@ -215,8 +215,6 @@ if TYPE_CHECKING:
 FORK_SOURCE_LABEL_KEY = "omnigent.fork.source_id"
 PROJECT_CLEANUP_MEMBER_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.member.v1"
 PROJECT_CLEANUP_COMPLETED_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v2"
-# Cleanup's archive copies the archive time it writes, telling its archive from an owner's.
-PROJECT_CLEANUP_ARCHIVED_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.archived.v1"
 
 # One-shot fork directive: the SOURCE session's runtime-native session id
 # (e.g. the source claude-native Claude Code session uuid), stamped on the
@@ -397,6 +395,9 @@ def muted_labels(user_id: str | None) -> dict[str, str]:
 ARCHIVED_AT_LABEL_KEY = "omnigent.archived_at"
 # A role restart can withdraw a create even when a concurrent attach already failed.
 ROLE_LAUNCH_WITHDRAWN_LABEL_KEY = "omnigent.sandbox.role_launch_withdrawn"
+# Cleanup's archive withdraws launches under the same key; every unarchive deletes it,
+# so an owner's later archive never carries it. Readers of "1" ignore this value.
+PROJECT_CLEANUP_LAUNCH_WITHDRAWN = "project_cleanup"
 
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"

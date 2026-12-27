@@ -456,7 +456,10 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                     _MEMBER_TEARDOWN_LABEL,
                     _member_teardown_value,
                 )
-                from omnigent.stores.conversation_store import PROJECT_CLEANUP_ARCHIVED_LABEL_KEY
+                from omnigent.stores.conversation_store import (
+                    PROJECT_CLEANUP_LAUNCH_WITHDRAWN,
+                    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+                )
                 from omnigent.stores.permission_store.sqlalchemy_store import (
                     SqlAlchemyPermissionStore,
                 )
@@ -469,20 +472,23 @@ async def test_cleanup_rechecks_descendants_after_archive_write(
                     workspace="/tmp/example",
                     git_branch="feature/example",
                 )
-                # The source's cleanup proofs and archive stamp are not the continuation's.
+                # The source's cleanup proofs and launch withdrawal are not the continuation's.
+                withdrawal = {ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: PROJECT_CLEANUP_LAUNCH_WITHDRAWN}
                 cleanup_labels = {
                     _MEMBER_TEARDOWN_LABEL: _member_teardown_value(source),
                     _COMPLETION_CERTIFICATE_LABEL: "1",
-                    PROJECT_CLEANUP_ARCHIVED_LABEL_KEY: "1",
+                    **withdrawal,
                 }
                 store.set_labels(source.id, cleanup_labels)
                 for fenced in (False, True):
                     store.set_conversation_project(source.id, project)
+                    # The continuation route re-adds the source's sandbox labels.
                     fork = store.fork_conversation(
                         source.id,
                         project_id=project if fenced else None,
                         continue_source=True,
                         fence_project=fenced,
+                        extra_labels=withdrawal,
                     )
                     assert not cleanup_labels.keys() & fork.labels.keys()
                     SqlAlchemyPermissionStore(db_uri).grant(ALICE, fork.id, LEVEL_OWNER)

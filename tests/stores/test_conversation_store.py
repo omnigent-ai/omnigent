@@ -44,11 +44,15 @@ from omnigent.session_import import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, record_expired_automatic
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
+    FACTORY_STOPPED_BY_LABEL_KEY,
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
+    PROJECT_CLEANUP_LAUNCH_WITHDRAWN,
     PROJECT_IDENTITY_LABEL_KEY,
     RETIRED_PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_FAILURE_LABEL_PREFIX,
@@ -14778,3 +14782,34 @@ def test_sqlite_project_cleanup_holds_archive_lock_until_metadata_commit(tmp_pat
     # Undo remains valid after the cleanup transaction releases its archive lock.
     restored = store.update_conversation(session.id, archived=False)
     assert restored is not None and not restored.archived
+
+
+def test_unarchive_clears_cleanup_withdrawal_with_mains_label_delete(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Every unarchive runs main's label delete, which also drops cleanup's withdrawal."""
+    SqlAlchemyProjectStore(conversation_store.storage_location).create("a" * 32, "Board", None)
+    session = conversation_store.create_conversation(project_id="a" * 32)
+    assert conversation_store.archive_conversation_if_project(
+        session.id, expected_project_id="a" * 32
+    )
+    archived = conversation_store.get_conversation(session.id)
+    assert archived.labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == PROJECT_CLEANUP_LAUNCH_WITHDRAWN
+    deleted_keys: list[list[str]] = []
+
+    def capture(_connection, _cursor, statement, parameters, *_args):
+        if statement.startswith("DELETE FROM conversation_labels"):
+            values = parameters.values() if isinstance(parameters, dict) else parameters
+            deleted_keys.append([value for value in values if str(value).startswith("omnigent.")])
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        conversation_store.update_conversation(session.id, archived=False)
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    # Main's keys exactly: a cleanup key here would change every Factory-off unarchive.
+    assert deleted_keys == [
+        [ARCHIVED_AT_LABEL_KEY, FACTORY_STOPPED_BY_LABEL_KEY, ROLE_LAUNCH_WITHDRAWN_LABEL_KEY]
+    ]
+    restored = conversation_store.get_conversation(session.id)
+    assert not restored.archived and ROLE_LAUNCH_WITHDRAWN_LABEL_KEY not in restored.labels

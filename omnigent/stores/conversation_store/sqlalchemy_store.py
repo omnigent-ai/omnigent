@@ -157,9 +157,9 @@ from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
-    PROJECT_CLEANUP_ARCHIVED_LABEL_KEY,
     PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+    PROJECT_CLEANUP_LAUNCH_WITHDRAWN,
     PROJECT_CLEANUP_MEMBER_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -900,12 +900,12 @@ def _receipt_withdrawn(value: str | None) -> bool:
 def _receipt_labels(
     session: Session, conversation_id: str, *, archived: bool, archived_since: bool = False
 ) -> dict[str, str]:
-    """The receipt label, plus cleanup's certificate or archive stamp for an archived session."""
+    """The receipt label, plus cleanup's certificate or withdrawal for an archived session."""
     keys = (PROJECT_CLEANUP_CLEARED_LABEL_KEY,)
     if archived:
         keys = (*keys, PROJECT_CLEANUP_COMPLETED_LABEL_KEY)
     if archived_since:
-        keys = (*keys, PROJECT_CLEANUP_ARCHIVED_LABEL_KEY, ARCHIVED_AT_LABEL_KEY)
+        keys = (*keys, ROLE_LAUNCH_WITHDRAWN_LABEL_KEY)
     return _fetch_labels(session, conversation_id, keys=keys)
 
 
@@ -928,10 +928,9 @@ def _factory_bind_refusal(
         session, conversation_id, archived=resumed, archived_since=row.archived and not resumed
     )
     receipt = labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
-    stamp = labels.get(PROJECT_CLEANUP_ARCHIVED_LABEL_KEY)
     # An owner's archive binds as on main; cleanup's archive or certificate refuses it.
     if (resumed and PROJECT_CLEANUP_COMPLETED_LABEL_KEY in labels) or (
-        stamp is not None and stamp == labels.get(ARCHIVED_AT_LABEL_KEY)
+        labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY) == PROJECT_CLEANUP_LAUNCH_WITHDRAWN
     ):
         return _BIND_CLEANUP_ARCHIVED, receipt
     if is_live_cleared_runner_receipt(receipt):
@@ -8667,7 +8666,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                                     ARCHIVED_AT_LABEL_KEY,
                                     FACTORY_STOPPED_BY_LABEL_KEY,
                                     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
-                                    PROJECT_CLEANUP_ARCHIVED_LABEL_KEY,
                                 )
                             ),
                         )
@@ -8821,13 +8819,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     return None
                 transitioned = not row.archived
                 if transitioned:
-                    archived_at = str(now)
                     _upsert_labels(
                         session,
                         conversation_id,
                         {
-                            ARCHIVED_AT_LABEL_KEY: archived_at,
-                            PROJECT_CLEANUP_ARCHIVED_LABEL_KEY: archived_at,
+                            ARCHIVED_AT_LABEL_KEY: str(now),
+                            ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: PROJECT_CLEANUP_LAUNCH_WITHDRAWN,
                         },
                         now,
                     )
@@ -11991,7 +11988,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             # A continuation can retain placement, but it needs its own teardown proof.
             fork_labels.pop(PROJECT_CLEANUP_MEMBER_LABEL_KEY, None)
             fork_labels.pop(PROJECT_CLEANUP_COMPLETED_LABEL_KEY, None)
-            fork_labels.pop(PROJECT_CLEANUP_ARCHIVED_LABEL_KEY, None)
+            # A continuation's copied sandbox labels must not carry cleanup's withdrawal.
+            if (
+                fork_labels.get(ROLE_LAUNCH_WITHDRAWN_LABEL_KEY)
+                == PROJECT_CLEANUP_LAUNCH_WITHDRAWN
+            ):
+                del fork_labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY]
 
         def insert_ap(session: Session) -> SqlConversation:
             if (
