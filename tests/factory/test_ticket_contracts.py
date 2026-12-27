@@ -179,7 +179,10 @@ def test_service_permissions(db_uri: str) -> None:
                 if user is not None and level >= required:
                     action(factory, reader, **args)
                     continue
-                with recorded_statements(engines=[factory.tickets._engine]) as statements:
+                # Usage from earlier calls is written on a background thread; count only this call.
+                with recorded_statements(
+                    engines=[factory.tickets._engine], own_work_only=True
+                ) as statements:
                     with pytest.raises(OmnigentError) as error:
                         action(factory, reader, **args)
                 assert error.value.code == ErrorCode.FORBIDDEN
