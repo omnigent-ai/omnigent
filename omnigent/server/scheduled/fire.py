@@ -124,6 +124,7 @@ from omnigent.server.managed_hosts import (
     parse_repo_workspace,
     read_managed_repo_workspaces,
     read_provider_recovery_hint,
+    sandbox_route_host_id,
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
@@ -4284,6 +4285,7 @@ class _ClaimedRunRecorder:
         self._task = task
         self._lease = lease
         self._registration_timeout_s = registration_timeout_s
+        self.follows_hand_back = lease.run.follows_hand_back
 
     @property
     def run_id(self) -> str:
@@ -4305,9 +4307,11 @@ class _ClaimedRunRecorder:
             # A timer's wake is never retried, so its ticks skip this write.
             await self._lease.begin_dispatch()
 
-    async def hand_back_timer_firing(self, host_id: str) -> None:
+    async def hand_back_timer_firing(
+        self, host_id: str | None, *, due_at: int | None = None
+    ) -> None:
         """Return a timer's firing unsent, for the replica that owns *host_id* to claim."""
-        await self._lease.hand_back_timer_firing(host_id)
+        await self._lease.hand_back_timer_firing(host_id, due_at=due_at)
 
     async def defer_timer_firing(
         self, retry_at: int, *, deadline: int, error: str, error_code: str
@@ -4623,6 +4627,63 @@ def _timer_identity_deadline(task: ScheduledTask) -> int:
     return task.created_at + timer_interval(task.rrule) + DEFERRED_START_DEADLINE_S
 
 
+# How long a firing handed back to the workspace's default route waits before it is claimed.
+# A replica without this route hands it back to the session's host, so the wait bounds that.
+WORKSPACE_ROUTE_HAND_BACK_DELAY_S = 30
+
+
+def timer_route_host_id(host_store: Any | None, conv: Conversation) -> str | None:
+    """The host a timer for *conv* is saved and claimed under; see ``sandbox_route_host_id``.
+
+    The session's host row is read only on a host-sharded deployment, where it can decide
+    the route. A session without a host has no route to choose.
+
+    :param host_store: The host store, or ``None`` when the deployment has none.
+    :param conv: The timer's session.
+    :returns: The host id, or ``None`` for the workspace's default route.
+    """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if conv.host_id is None or host_store is None or not _deployment_is_sharded():
+        return conv.host_id
+    return sandbox_route_host_id(
+        conv.labels, conv.host_id, host_store.get_host(conv.host_id), sharded=True
+    )
+
+
+def timer_fire_route_host_id(
+    host_store: Any | None, host_registry: Any | None, conv: Conversation, claimed: str | None
+) -> str | None:
+    """The route a firing of *conv*'s timer, claimed under *claimed*, runs from.
+
+    An unkeyed sandbox's tunnel usually connects to the workspace's default route, but a
+    wake routed by the host's id moves it to the host's own route. So while the host is
+    live, the firing follows its tunnel: it stays on a replica that holds it and otherwise
+    goes to the sandbox's other route. An offline sandbox wakes from the default route.
+
+    :param host_store: The host store, or ``None`` when the deployment has none.
+    :param host_registry: This replica's connected hosts, or ``None`` when not wired.
+    :param conv: The timer's session.
+    :param claimed: The route the firing was claimed under.
+    :returns: The host id, or ``None`` for the workspace's default route.
+    """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+    from omnigent.stores.host_store import host_is_live
+
+    if conv.host_id is None or host_store is None or not _deployment_is_sharded():
+        return conv.host_id
+    # One read of the host row serves both the route and the liveness check.
+    host = host_store.get_host(conv.host_id)
+    route = sandbox_route_host_id(conv.labels, conv.host_id, host, sharded=True)
+    if route is not None or claimed not in (None, conv.host_id):
+        return route
+    if host_registry is not None and host_registry.get(conv.host_id) is not None:
+        return claimed
+    if host is not None and host_is_live(host):
+        return conv.host_id if claimed is None else None
+    return None
+
+
 class TimerWakeRefused(Exception):
     """The session's input policies refused a timer's wake; the message is the reason."""
 
@@ -4679,8 +4740,9 @@ async def _fire_timer(
     longer send to, stops the timer instead: it is never woken or recreated. So does a
     ``/loop`` timer the session no longer names as its running loop, or whose
     session another has superseded: nothing else can reach it, so it retires. A session
-    that moved to another host gets the firing back unsent, for the replica that owns
-    that host to claim at its next poll. The session's input policies check the wake as
+    whose timer route moved gets the firing back unsent, for the replica that owns the
+    new route to claim at its next poll; one handed back already waits for its next
+    occurrence instead. The session's input policies check the wake as
     they would a message. A cancel stops later firings; one already on its way may still
     arrive.
     """
@@ -4707,12 +4769,38 @@ async def _fire_timer(
         )
         await asyncio.to_thread(deps.scheduled_task_store.delete, task.id)
         return
-    # Firings are claimed by the replica that owns the timer's saved host, which may no
+    # Firings are claimed by the replica that owns the timer's saved route, which may no
     # longer serve the session; a session without a host keeps the saved one.
-    if conv.host_id is not None and conv.host_id != task.host_id:
-        _logger.info("scheduled fire: timer %s follows its session to %s", task.id, conv.host_id)
-        await recorder.hand_back_timer_firing(conv.host_id)
-        return
+    if conv.host_id is not None:
+        route = await asyncio.to_thread(
+            timer_fire_route_host_id, deps.host_store, deps.host_registry, conv, task.host_id
+        )
+        if route != task.host_id and recorder.follows_hand_back:
+            # Its tunnel is on neither route's replica, so wait for the next occurrence
+            # rather than pass the firing back and forth.
+            _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
+            await recorder.finish(
+                "skipped",
+                conversation_id=conv.id,
+                error="the timer's session is on neither of its routes",
+                error_code="timer_route_bounced",
+            )
+            return
+        if route != task.host_id:
+            _logger.info(
+                "scheduled fire: timer %s follows its session to %s",
+                task.id,
+                route or "the workspace's default route",
+            )
+            # The workspace route waits a while: an older replica hands a firing back to the
+            # session's host at once, and the wait bounds that bounce.
+            due_at = (
+                None
+                if route is not None
+                else math.ceil(time.time()) + WORKSPACE_ROUTE_HAND_BACK_DELAY_S
+            )
+            await recorder.hand_back_timer_firing(route, due_at=due_at)
+            return
     try:
         await dispatch(conv, task)
     except TimerWakeRefused as refused:
@@ -4798,7 +4886,10 @@ class ClaimedRunExecutor:
                         retry_at,
                         deadline=_timer_identity_deadline(task),
                         error="Could not act as the timer's owner; the firing tries again.",
-                        error_code="owner_identity_unavailable",
+                        # Its own code keeps a hand-back's mark for the retry's claim.
+                        error_code="owner_identity_unavailable_after_move"
+                        if recorder.follows_hand_back
+                        else "owner_identity_unavailable",
                     ):
                         return
                 await recorder.finish(
