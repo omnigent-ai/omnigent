@@ -928,16 +928,17 @@ class _RollbackDatabase:
         (command.downgrade if below_every_head else command.upgrade)(config, revision)
 
 
-def _retry_rollback_setup(operation: Callable[[], Engine]) -> Engine:
+def _retry_serialization_failure[OperationResult](
+    operation: Callable[[], OperationResult],
+) -> OperationResult:
     try:
         return operation()
     except DBAPIError as exc:
         if not _is_serialization_failure(exc):
             raise
         logging.getLogger(__name__).warning(
-            "Retrying rollback setup after a serialization failure", exc_info=True
+            "Retrying operation after a serialization failure", exc_info=True
         )
-    # lend() discards a failed scratch database, including any internally committed DDL.
     return operation()
 
 
@@ -1022,12 +1023,12 @@ def test_rollback_setup_retries_only_one_serialization_failure(
     sa.event.listen(Engine, "commit", fail_commit)
     try:
         if failures < expected_attempts:
-            engine = _retry_rollback_setup(operation)
+            engine = _retry_serialization_failure(operation)
             with engine.connect() as connection:
                 assert MigrationContext.configure(connection).get_current_heads() == (revision,)
         else:
             with pytest.raises(DBAPIError) as caught:
-                _retry_rollback_setup(operation)
+                _retry_serialization_failure(operation)
             assert caught.value.orig.sqlstate == error_code
             assert database._engine is None
             assert not database._sqlite_path.exists()
@@ -1143,7 +1144,8 @@ def dispatch_migration_engine(
     The starting revision defaults to the dispatch revision; tests choose another
     one with indirect parametrization.
     """
-    engine = _retry_rollback_setup(
+    # lend() discards a failed scratch database, including any internally committed DDL.
+    engine = _retry_serialization_failure(
         lambda: _rollback_database.lend(getattr(request, "param", _DISPATCH_REVISION)),
     )
     try:
@@ -1157,9 +1159,18 @@ def test_dispatch_migration_preserves_history_and_round_trips(
 ) -> None:
     engine = dispatch_migration_engine
     config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
-    with engine.begin() as conn:
-        config.attributes["connection"] = conn
-        command.downgrade(config, _DISPATCH_PREVIOUS)
+
+    def downgrade() -> None:
+        with engine.begin() as conn:
+            config.attributes["connection"] = conn
+            command.downgrade(config, _DISPATCH_PREVIOUS)
+
+    def upgrade() -> None:
+        with engine.begin() as conn:
+            config.attributes["connection"] = conn
+            command.upgrade(config, _DISPATCH_REVISION)
+
+    _retry_serialization_failure(downgrade)
     if engine.dialect.name == "cockroachdb":
         with engine.begin() as conn:
             # Existing databases may have been created with default_int_size=4.
@@ -1204,8 +1215,7 @@ def test_dispatch_migration_preserves_history_and_round_trips(
                 for run_id in (b"1" * 16, b"2" * 16)
             ],
         )
-        config.attributes["connection"] = conn
-        command.upgrade(config, _DISPATCH_REVISION)
+    _retry_serialization_failure(upgrade)
     new_tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
     new_runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
     for table, columns in (
@@ -1267,8 +1277,7 @@ def test_dispatch_migration_preserves_history_and_round_trips(
                 new_runs.c.lease_expires_at,
             ).where(new_runs.c.id == b"1" * 16)
         ).one() == (b"h" * 16, "schedule:100", 2**31 + 120)
-        config.attributes["connection"] = conn
-        command.downgrade(config, _DISPATCH_PREVIOUS)
+    _retry_serialization_failure(downgrade)
     assert {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")} == set(
         tasks.c.keys()
     )
@@ -1287,8 +1296,7 @@ def test_dispatch_migration_preserves_history_and_round_trips(
         assert conn.execute(sa.select(tasks.c.created_at)).scalar_one() == 2**31 - 1
         assert conn.execute(sa.select(runs.c.scheduled_at)).scalars().all() == [2**31 - 1] * 3
         assert conn.execute(sa.select(runs.c.status)).scalars().all() == [3, 3, 3]
-        config.attributes["connection"] = conn
-        command.upgrade(config, _DISPATCH_REVISION)
+    _retry_serialization_failure(upgrade)
 
 
 @pytest.mark.parametrize("timestamp", [-(2**31) - 1, 2**31])

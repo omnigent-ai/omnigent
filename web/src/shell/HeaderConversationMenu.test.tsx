@@ -10,6 +10,12 @@ import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type * as ScheduledTasksApiModule from "@/lib/scheduledTasksApi";
 import { deleteScheduledTask } from "@/lib/scheduledTasksApi";
 import type { ServerInfo } from "@/lib/capabilities";
+import {
+  factoryKeys,
+  LEAD_IDENTITY_ID,
+  type IdentityPage,
+  type ProjectIdentity,
+} from "@/lib/factoryApi";
 import { setOmnigentHostConfig } from "@/lib/host";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -119,6 +125,15 @@ const SECOND_CONVERSATION: Conversation = {
   git_branch: "feature/release-planning",
 };
 
+const LEAD_LABEL = "00000000000000000000000000000001";
+
+/** A cached roster whose one role, found by its session label, has *active* as its session. */
+function rosterOf(roleLabel: string, active: string): IdentityPage {
+  const id = roleLabel === LEAD_LABEL ? LEAD_IDENTITY_ID : roleLabel;
+  const role = { id, active_session_id: active } as ProjectIdentity;
+  return { data: [role], next_cursor: null, router_identity_id: null };
+}
+
 function LocationProbe() {
   const location = useLocation();
   return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
@@ -184,6 +199,33 @@ it.each([false, true])("keeps a Factory role's project fixed on mobile=%s", (mob
   expect(
     screen.queryByRole("textbox", { name: "Search or create project" }),
   ).not.toBeInTheDocument();
+});
+
+it.each([
+  { session: "the Lead's", roleLabel: LEAD_LABEL, shown: false },
+  { session: "the Lead's replaced", roleLabel: LEAD_LABEL, active: "conv-2", shown: true },
+  { session: "another role's", roleLabel: "reviewer-role", shown: false },
+  { session: "an ordinary", shown: true },
+  { session: "a replaced role's", roleLabel: "reviewer-role", active: "conv-2", shown: true },
+  { session: "a Factory-off role's", roleLabel: "reviewer-role", factoryOff: true, shown: true },
+])("offers Pin and Archive in the menu and ⌘K on $session session: $shown", (row) => {
+  const { roleLabel, active, factoryOff = false, shown } = row;
+  mocks.factoryAvailable = !factoryOff;
+  const client = new QueryClient();
+  if (roleLabel && active)
+    client.setQueryData(factoryKeys.identities("project-1"), rosterOf(roleLabel, active));
+  const labels: Record<string, string> = roleLabel
+    ? { "omnigent.project_identity_id": roleLabel }
+    : {};
+  renderMenu({ conversation: { ...CONVERSATION, project_id: "project-1", labels } }, client);
+  openMenu();
+  expect(!!screen.queryByTestId("header-pin-conversation")).toBe(shown);
+  expect(!!screen.queryByTestId("header-archive-conversation")).toBe(shown);
+  const paletteIds = Object.values(usePaletteCommandsStore.getState().groups).flatMap((group) =>
+    group.commands.map((command) => command.id),
+  );
+  expect(paletteIds.includes("open-session:conv-1:pin")).toBe(shown);
+  expect(paletteIds.includes("open-session:conv-1:archive")).toBe(shown);
 });
 
 it("restores a labelled session's project action when Factory turns off live", () => {
@@ -1073,6 +1115,23 @@ describe("HeaderConversationMenu desktop menu commands", () => {
     mocks.togglePinned.mockClear();
     act(() => sendCommand({ command: "toggle-pin-session", browserViewId: null }));
     expect(mocks.togglePinned).not.toHaveBeenCalled();
+  });
+
+  it("leaves Session → Pin and Archive disabled for a Factory role's current session", async () => {
+    mocks.factoryAvailable = true;
+    const labels = { "omnigent.project_identity_id": "reviewer-role" };
+    renderMenu({ conversation: { ...CONVERSATION, project_id: "project-1", labels } });
+    await waitFor(() =>
+      expect(setDesktopCommandState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ commands: ["fork-session"] }),
+      ),
+    );
+    act(() => sendCommand({ command: "toggle-pin-session", browserViewId: null }));
+    act(() => sendCommand({ command: "archive-session", browserViewId: null }));
+    expect(mocks.togglePinned).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "No, archive only" })).not.toBeInTheDocument();
+    expect(mocks.archive).not.toHaveBeenCalled();
+    expect(mocks.toastError).not.toHaveBeenCalled();
   });
 
   it("disables Session → Pin while a pin write is pending", async () => {
