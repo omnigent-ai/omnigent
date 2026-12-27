@@ -67,7 +67,8 @@ import {
   fileContentToBlob,
   type useFileContent,
 } from "@/hooks/useFileContent";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment, useCanEdit } from "@/hooks/usePermissions";
+import { canCommentLevel, isEditorLevel } from "@/lib/permissionsApi";
 import { cn } from "@/lib/utils";
 import { WorkspaceFileLink } from "@/components/blocks/ChatMarkdown";
 import { MarkdownRichTextViewer } from "./MarkdownRichTextViewer";
@@ -730,8 +731,13 @@ function chartDownloadName(path: string): string {
 
 export function CodeViewer(props: CodeViewerProps) {
   const projectFile = useProjectFileScope(props.conversationId);
+  // Project files carry their level in the scope; a session lookup would miss them.
   return projectFile ? (
-    <CodeViewerBody {...props} canEdit={projectFile.level >= 2} />
+    <CodeViewerBody
+      {...props}
+      canEdit={isEditorLevel(projectFile.level)}
+      canComment={canCommentLevel(projectFile.level)}
+    />
   ) : (
     <SessionCodeViewer {...props} />
   );
@@ -739,11 +745,13 @@ export function CodeViewer(props: CodeViewerProps) {
 
 function SessionCodeViewer(props: CodeViewerProps) {
   const canEdit = useCanEdit(props.conversationId);
-  return <CodeViewerBody {...props} canEdit={canEdit} />;
+  const canComment = useCanComment(props.conversationId);
+  return <CodeViewerBody {...props} canEdit={canEdit} canComment={canComment} />;
 }
 
 function CodeViewerBody({
   canEdit,
+  canComment,
   onPdfTextLayerReady,
   position,
   conversationId,
@@ -771,7 +779,7 @@ function CodeViewerBody({
   onTocToggle,
   onRequestEditMode,
   attachToAgent = false,
-}: CodeViewerProps & { canEdit: boolean }) {
+}: CodeViewerProps & { canEdit: boolean; canComment: boolean }) {
   const projectFile = useProjectFileScope(conversationId);
   const projectPdf = useMemo(
     () =>
@@ -836,10 +844,13 @@ function CodeViewerBody({
   useEffect(() => {
     onSetActiveSelectionRef.current = onSetActiveSelection;
   }, [onSetActiveSelection]);
-  const canEditRef = useRef(canEdit);
+  const canCommentRef = useRef(canComment);
   useEffect(() => {
-    canEditRef.current = canEdit;
-  }, [canEdit]);
+    canCommentRef.current = canComment;
+  }, [canComment]);
+  useEffect(() => {
+    if (!canComment) setSelectionAnchor(null);
+  }, [canComment]);
 
   const content = fileQuery.data?.content ?? "";
   // Server returns only a prefix for very large files. Editing + saving a
@@ -912,10 +923,11 @@ function CodeViewerBody({
   // "Attach to agent" delivers a "[Attached: path:start-end]" marker the
   // composer reads - FileViewer passes ``attachToAgent`` only for sessions
   // whose agent opens that path (same gate as the "@"-mention feature).
+  // Attaching feeds the agent, so comment-only collaborators don't get it.
   // ``!!path`` mirrors the Monaco hook's guard: without it an empty path would
   // emit a malformed ``[Attached: :start-end]`` marker. ``path`` is typed
   // non-optional here, but the guard keeps the two surfaces in lockstep.
-  const canAttachToAgent = !!path && attachToAgent;
+  const canAttachToAgent = canEdit && !!path && attachToAgent;
 
   // Kick off Shiki highlighting whenever content or language changes.
   useEffect(() => {
@@ -1076,7 +1088,7 @@ function CodeViewerBody({
       }
 
       // Non-collapsed selection — show the "Add Comment" button.
-      if (!canEditRef.current) return;
+      if (!canCommentRef.current) return;
       if (!container.contains(range.commonAncestorContainer)) return;
       const anchor_content = sel.toString();
       if (!anchor_content.trim()) return;
@@ -1219,10 +1231,10 @@ function CodeViewerBody({
             data={projectPdf}
             selectionActionContainer={projectFile?.portalContainer}
             onTextLayerReady={onPdfTextLayerReady}
-            canComment={canEdit}
+            canComment={canComment}
             comments={previewComments}
             activeSelection={activeSelection}
-            onSetActiveSelection={canEdit ? onSetActiveSelection : undefined}
+            onSetActiveSelection={canComment ? onSetActiveSelection : undefined}
           />
         ) : (
           <PdfViewer

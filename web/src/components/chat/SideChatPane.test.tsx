@@ -1349,8 +1349,16 @@ describe("side-chat selection reply", () => {
 
   it("does not offer Reply in a read-only side chat", () => {
     renderPane(<SideChatPane childId={childId} readOnly />);
-    selectText(screen.getByText("This side chat has ended and can’t be continued."));
+    selectText(screen.getByText("This session is read-only."));
     expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+  });
+
+  it("tells a viewer who can't send to an open side chat that the session is read-only", () => {
+    renderPane(<SideChatPane childId={childId} readOnly />);
+
+    expect(screen.getByText("This session is read-only.")).toBeInTheDocument();
+    expect(screen.queryByText("This side chat has ended and can’t be continued.")).toBeNull();
+    expect(screen.queryByTestId("side-chat-input")).toBeNull();
   });
 
   it("does not offer Reply while a side chat is starting", () => {

@@ -1471,7 +1471,9 @@ Content-Type: application/json
 {
   "sandbox_provider": "modal",                          // optional
   "host_id": "0123456789abcdef0123456789abcdef",        // optional
-  "workspace": "https://github.com/org/repo#main"       // optional
+  "workspace": "https://github.com/org/repo#main",      // optional
+  "sandbox_profile_id": "build",                        // optional
+  "sandbox_profile_revision": "2026.10"                 // optional
 }
 
 Request body matches `SessionManagedHostRequest`. Each field means what
@@ -1492,13 +1494,21 @@ it does on a `host_type: "managed"` fork:
     sandbox as the session's working directory; null gives the
     session an empty sandbox.
 
+  sandbox_profile_id / sandbox_profile_revision (string | null, optional)
+    Sandbox profile for a session with no host and no saved profile,
+    such as an import, sent only when `GET /v1/info` reports
+    `managed_host_sandbox_profile`. Saved like a create-time
+    selection; null takes the provider's default. A session that
+    already has a profile keeps it.
+
 202 Accepted — body matches `SessionResponse`, with `host_id` and
   `workspace` null and `sandbox_status` reporting the launch.
 
 400 Bad Request — the session is a sub-agent or side chat, has no
   agent binding, already runs in a sandbox, or asks for a sandbox
   this server has not configured or whose provider manages sandbox
-  profiles
+  profiles; or names a sandbox profile for a session that has a host
+  or a different saved profile
 403 / 404 — the caller does not own the session, or (403) the server's
   nested-agent destination policy keeps this session off new sandboxes
 409 Conflict — a runner is still bound, the session has no host to
