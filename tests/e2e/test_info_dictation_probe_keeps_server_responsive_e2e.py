@@ -1,6 +1,6 @@
 """E2E: a slow module lookup in ``GET /v1/info`` doesn't freeze the server.
 
-``/v1/info`` reports whether server dictation can serve. The probe looks up the
+``/v1/info`` reports whether server dictation can serve. The Sherpa probe looks up the
 optional speech extra's module (``importlib.util.find_spec("sherpa_onnx")``) and,
 when it is installed, stats the model files, on every call: models may appear
 later without a restart. ``find_spec`` walks the import path on the filesystem,
@@ -112,6 +112,7 @@ def test_info_with_a_slow_extra_lookup_keeps_other_requests_fast(tmp_path: Path)
             tmp_path / "stack",
             server_bootstrap=_SLOW_EXTRA_LOOKUP_BOOTSTRAP,
             server_env={
+                "OMNIGENT_DICTATION_ENGINE": "sherpa",
                 "E2E_SLOW_LOOKUP_DELAY_FILE": str(delay),
                 "E2E_SLOW_LOOKUP_HITS_FILE": str(hits),
             },
