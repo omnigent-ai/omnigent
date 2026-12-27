@@ -432,7 +432,6 @@ from omnigent.stores.conversation_store import (
     STARTUP_SETTLED_BY_LABEL,
     ConversationNotFoundError,
     NameAlreadyExistsError,
-    SessionConnectivity,
     muted_label_key,
     runner_seen_is_fresh,
 )
@@ -1591,14 +1590,11 @@ def _with_bound_device(redacted: str, device: str) -> str | None:
 _shared_sse_encodings = _SharedSseEncodings(max_entries=256, max_chars=64 * 1024 * 1024)
 
 
-def tunnel_is_local(
-    conv: Conversation | SessionConnectivity, host_registry: HostRegistry | None
-) -> bool:
+def tunnel_is_local(conv: Conversation, host_registry: HostRegistry | None) -> bool:
     """
     Whether this replica holds the session's runner or host tunnel.
 
-    :param conv: The session, e.g. one listed by ``GET /v1/sessions``, or just
-        its connectivity fields.
+    :param conv: The session, e.g. one listed by ``GET /v1/sessions``.
     :param host_registry: This replica's host registry, or ``None``.
     :returns: ``True`` when the session's runner is online here or its host is
         registered here.
