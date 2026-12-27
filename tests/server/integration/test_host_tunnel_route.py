@@ -1623,10 +1623,12 @@ async def test_registry_failure_marks_persisted_host_offline(
 async def test_stalled_failed_connect_cleanup_cannot_retire_reconnect(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A stalled offline write still lets the host retry, and cannot land after it reconnects."""
     from omnigent.server.routes import host_tunnel
 
+    caplog.set_level(logging.WARNING, logger="omnigent.server.routes.host_tunnel")
     app, registry, store = host_app
     register = registry.register
     failed_sockets: list[object] = []
@@ -1640,12 +1642,16 @@ async def test_stalled_failed_connect_cleanup_cannot_retire_reconnect(
     monkeypatch.setattr(registry, "register", _fail_first_register)
     offline_release = threading.Event()
     offline_finished = threading.Event()
+    offline_errors: list[Exception] = []
     set_offline = store.set_offline
 
     def _stalled_set_offline(host_id: str, **kwargs: Any) -> None:
         try:
             assert offline_release.wait(timeout=budget(5.0))
             set_offline(host_id, **kwargs)
+        except Exception as exc:
+            offline_errors.append(exc)
+            raise
         finally:
             offline_finished.set()
 
@@ -1665,10 +1671,12 @@ async def test_stalled_failed_connect_cleanup_cannot_retire_reconnect(
         await _send_hello_and_wait(reconnected, registry)
         offline_release.set()
         assert await asyncio.to_thread(offline_finished.wait, budget(2.0))
+        assert not offline_errors, f"Offline worker failed: {offline_errors}"
         await failed.wait(timeout=budget(5.0))
         host = store.get_host(_HOST_ID)
         assert host is not None
         assert host.status == "online", "A timed-out write must not retire the reconnect"
+        assert f"Timed out marking host {_HOST_ID} offline after failed connect" in caplog.text
     finally:
         offline_release.set()
         if reconnected is not None:

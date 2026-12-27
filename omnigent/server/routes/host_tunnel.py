@@ -857,13 +857,16 @@ def create_host_tunnel_router(
             close_reason = "duplicate host name" if name_conflict else "host connection failed"
             # The host reconnects once it sees the error or close, so this connection's
             # offline write must commit (or be fenced) first or it can overwrite the reconnect.
+            offline_timed_out = False
             if conn is not None:
                 conn.close_requested_code = close_code
                 conn.close_requested_reason = close_reason
                 if host_registry.deregister(host_id, conn=conn):
-                    await _mark_host_offline(host_store, host_id)
+                    offline_timed_out = await _mark_host_offline(host_store, host_id)
             elif host_persisted:
-                await _mark_host_offline(host_store, host_id)
+                offline_timed_out = await _mark_host_offline(host_store, host_id)
+            if offline_timed_out:
+                _logger.warning("Timed out marking host %s offline after failed connect", host_id)
             await _send_connection_error(
                 ws,
                 stage=stage,
