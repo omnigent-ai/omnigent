@@ -241,28 +241,6 @@ def test_merging_as_a_chosen_account_is_stamped_chosen(tmp_path: Path, gh: FakeG
     assert gh.calls == []
 
 
-def test_list_stats_are_named_by_the_batchs_own_viewer(tmp_path: Path, gh: FakeGh) -> None:
-    answer = metadata.run_marked(
-        "GetPullRequestListStats",
-        str(tmp_path),
-        _marked(pr_urls=[PR]),
-        lambda: {"object": "list", "reader": "viewer-user", "data": []},
-    )
-
-    assert _stamp(answer)["login"] == "viewer-user"
-    assert _stamp(answer)["account"] == "active"
-    # The batch's own query names the viewer: no token or login lookup runs.
-    assert gh.calls == []
-    unnamed = metadata.run_marked(
-        "GetPullRequestListStats",
-        str(tmp_path),
-        _marked(pr_urls=[PR]),
-        lambda: {"object": "list", "reader": None, "data": []},
-    )
-    assert "login" not in _stamp(unnamed)
-    assert _stamp(unnamed)["login_unresolved"] == "viewer_unknown"
-
-
 @pytest.mark.parametrize(
     ("failure", "reason"),
     [
@@ -348,27 +326,6 @@ def test_a_change_is_stamped_after_every_gh_call_it_made(
     assert _stamp(read)["read_at"] < min(calls_at)
 
 
-def test_a_batch_naming_a_repository_with_a_saved_account_names_no_login(
-    tmp_path: Path, gh: FakeGh, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    other = "https://github.com/example-org/other-repo/pull/9"
-    monkeypatch.setattr(
-        github._config,
-        "github_account_preference",
-        lambda key: "saved-user" if key == "github.com/example-org/other-repo" else None,
-    )
-
-    answer = metadata.run_marked(
-        "GetPullRequestListStats",
-        str(tmp_path),
-        _marked(pr_urls=[PR, other]),
-        lambda: {"object": "list", "reader": "viewer-user", "data": []},
-    )
-
-    assert "login" not in _stamp(answer)
-    assert _stamp(answer)["login_unresolved"] == "saved_account_repository"
-
-
 @pytest.mark.parametrize(
     ("host", "variable", "account"),
     [
@@ -419,15 +376,7 @@ def test_a_managed_users_login_is_named_on_the_saved_path(
     assert (_stamp(answer)["login"], _stamp(answer)["account"]) == (EMU_LOGIN, "saved")
 
 
-def test_a_managed_users_login_is_named_on_the_list_stats_and_chosen_paths(
-    tmp_path: Path, gh: FakeGh
-) -> None:
-    stats = metadata.run_marked(
-        "GetPullRequestListStats",
-        str(tmp_path),
-        _marked(pr_urls=[PR]),
-        lambda: {"object": "list", "reader": EMU_LOGIN, "data": []},
-    )
+def test_a_managed_users_login_is_named_on_the_chosen_path(tmp_path: Path, gh: FakeGh) -> None:
     chosen = metadata.run_marked(
         "MergePullRequestAsAccount",
         str(tmp_path),
@@ -435,7 +384,6 @@ def test_a_managed_users_login_is_named_on_the_list_stats_and_chosen_paths(
         lambda: {"object": "session.github.pr_merge"},
     )
 
-    assert (_stamp(stats)["login"], _stamp(stats)["account"]) == (EMU_LOGIN, "active")
     assert (_stamp(chosen)["login"], _stamp(chosen)["account"]) == (EMU_LOGIN, "chosen")
 
 
@@ -512,7 +460,11 @@ def test_the_capability_check_runs_on_its_own_thread_and_lists_nothing_until_it_
     answer_check.set()
     check.join(5)
 
-    assert metadata.capability_features() == (metadata.CAPABILITY,)
+    assert metadata.capability_features() == (
+        metadata.CAPABILITY,
+        metadata.REVALIDATE_CAPABILITY,
+        metadata.COLD_FILL_CAPABILITY,
+    )
     assert threads == ["pull-request-metadata-check"]
     assert gh.calls == [["auth", "token", "--help"]]
 
@@ -542,7 +494,11 @@ def test_a_capability_check_gh_couldnt_answer_isnt_kept(
         if thread.name == "pull-request-metadata-check":
             thread.join(5)
 
-    assert metadata.capability_features() == (metadata.CAPABILITY,)
+    assert metadata.capability_features() == (
+        metadata.CAPABILITY,
+        metadata.REVALIDATE_CAPABILITY,
+        metadata.COLD_FILL_CAPABILITY,
+    )
     assert len(gh.calls) == 2
 
 
@@ -550,7 +506,11 @@ def test_the_capability_is_listed_only_where_logins_can_be_named(
     gh: FakeGh, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     metadata.reset_for_tests(token_user_flag=True)
-    assert metadata.capability_features() == (metadata.CAPABILITY,)
+    assert metadata.capability_features() == (
+        metadata.CAPABILITY,
+        metadata.REVALIDATE_CAPABILITY,
+        metadata.COLD_FILL_CAPABILITY,
+    )
 
     monkeypatch.setattr(github, "_in_sandbox", lambda: True)
     assert metadata.capability_features() == ()

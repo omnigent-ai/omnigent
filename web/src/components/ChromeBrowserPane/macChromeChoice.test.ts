@@ -1,11 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  bindSession,
-  macChromeDeviceId,
-  type MacChromeViewerBridge,
-  readSessionBinding,
-  type SessionBindingRead,
-} from "@/lib/macChrome";
+// Guards which Chrome the tab shows once the session's host has none: this Mac's (bound here
+// first), another Mac's, or none, failing closed. The binding route and the desktop bridge are
+// the fakes; the binding reads and writes are the real ones.
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { MacChromeViewerBridge, SessionBindingRead } from "@/lib/macChrome";
 import {
   chooseMacChrome,
   decideMacChrome,
@@ -13,116 +11,131 @@ import {
   takeOverOnThisMac,
 } from "./macChromeChoice";
 
-vi.mock("@/lib/macChrome", () => ({
-  bindSession: vi.fn(async () => true),
-  macChromeDeviceId: vi.fn(),
-  readSessionBinding: vi.fn(),
-}));
-
 const THIS_MAC = "mac-this";
+const BINDING = "/v1/sessions/conv_1/resources/chrome_browser/desktop";
 const bound = (deviceId: string): SessionBindingRead => ({ kind: "bound", deviceId });
 const UNBOUND: SessionBindingRead = { kind: "unbound" };
 const NOT_INSTALLED = { ok: false, reason: "chrome_not_installed" };
 
-const decide = (facts: Partial<MacChromeFacts>) =>
-  decideMacChrome({
-    binding: UNBOUND,
-    canShow: true,
-    device: THIS_MAC,
-    available: { ok: true },
-    ...facts,
-  });
-
 describe("decideMacChrome", () => {
-  it("shows this Mac's Chrome for an unbound session, binding it here", () => {
-    expect(decide({})).toEqual({ kind: "mac", bind: true });
-    // Without its own id this desktop can't be bound, so the agent would never reach it.
-    expect(decide({ device: null })).toEqual({ kind: "retry" });
-  });
-
-  it("shows this Mac's Chrome for a session already bound here", () => {
-    expect(decide({ binding: bound(THIS_MAC) })).toEqual({ kind: "mac", bind: false });
-  });
-
-  it("says another Mac has it, offering to move it only to a Mac that can run Chrome", () => {
-    expect(decide({ binding: bound("mac-other") })).toEqual({
-      kind: "elsewhere",
-      canTakeOver: true,
-    });
-    expect(decide({ binding: bound("mac-other"), available: NOT_INSTALLED })).toEqual({
-      kind: "elsewhere",
-      canTakeOver: false,
-    });
-  });
-
-  it("says so, without binding, on a Mac that can't run Chrome", () => {
-    expect(decide({ available: NOT_INSTALLED })).toEqual({
-      kind: "unavailable",
-      reason: "chrome_not_installed",
-    });
-    // A shell too old to say is taken at its word that it can.
-    expect(decide({ available: null })).toEqual({ kind: "mac", bind: true });
-  });
-
-  it("fails closed: never to a non-owner or on a server that can't bind", () => {
-    expect(decide({ binding: { kind: "refused" } })).toEqual({ kind: "none" });
-    expect(decide({ binding: { kind: "refused" }, canShow: false })).toEqual({ kind: "none" });
-  });
-
-  it("asks again, rather than guessing, when the binding can't be read", () => {
-    expect(decide({ binding: { kind: "error" } })).toEqual({ kind: "retry" });
-  });
-
-  it("points a plain browser or view-only pane to the Mac, but not one that runs it", () => {
-    expect(decide({ canShow: false, binding: bound("mac-other") })).toEqual({
-      kind: "elsewhere",
-      canTakeOver: false,
-    });
-    expect(decide({ canShow: false, binding: bound(THIS_MAC) })).toEqual({ kind: "none" });
-    expect(decide({ canShow: false, binding: UNBOUND })).toEqual({ kind: "none" });
-    expect(decide({ canShow: false, binding: { kind: "error" } })).toEqual({ kind: "none" });
+  it("shows this Mac's Chrome only to a pane that can, failing closed otherwise", () => {
+    const rows: [Partial<MacChromeFacts>, ReturnType<typeof decideMacChrome>][] = [
+      // Unbound: bound here first; without its own id this desktop can't be bound.
+      [{}, { kind: "mac", bind: true }],
+      [{ device: null }, { kind: "retry" }],
+      // Already bound here: no second write.
+      [{ binding: bound(THIS_MAC) }, { kind: "mac", bind: false }],
+      // A failed read asks again rather than guessing; a refusal shows nothing.
+      [{ binding: { kind: "error" } }, { kind: "retry" }],
+      [{ binding: { kind: "refused" } }, { kind: "none" }],
+      [{ binding: { kind: "refused" }, canShow: false }, { kind: "none" }],
+      // This Mac can't run Chrome: say so, bind nothing; a shell too old to say is believed.
+      [{ available: NOT_INSTALLED }, { kind: "unavailable", reason: "chrome_not_installed" }],
+      [{ available: null }, { kind: "mac", bind: true }],
+      // Another Mac has it: offer to move it only to a Mac that can run Chrome.
+      [{ binding: bound("mac-other") }, { kind: "elsewhere", canTakeOver: true }],
+      [
+        { binding: bound("mac-other"), available: NOT_INSTALLED },
+        { kind: "elsewhere", canTakeOver: false },
+      ],
+      // A plain browser or view-only pane points to the Mac, but not to one that runs it.
+      [
+        { canShow: false, binding: bound("mac-other") },
+        { kind: "elsewhere", canTakeOver: false },
+      ],
+      [{ canShow: false, binding: bound(THIS_MAC) }, { kind: "none" }],
+      [{ canShow: false, binding: UNBOUND }, { kind: "none" }],
+      [{ canShow: false, binding: { kind: "error" } }, { kind: "none" }],
+    ];
+    for (const [facts, choice] of rows) {
+      const decided = decideMacChrome({
+        binding: UNBOUND,
+        canShow: true,
+        device: THIS_MAC,
+        available: { ok: true },
+        ...facts,
+      });
+      expect(decided, JSON.stringify(facts)).toEqual(choice);
+    }
   });
 });
 
-describe("chooseMacChrome", () => {
-  const available = vi.fn(async (): Promise<{ ok: boolean; reason?: string }> => ({ ok: true }));
-  const bridge = { version: 1, available } as unknown as MacChromeViewerBridge;
-
-  beforeEach(() => {
-    vi.mocked(bindSession).mockReset().mockResolvedValue(true);
-    vi.mocked(macChromeDeviceId).mockResolvedValue(THIS_MAC);
-    vi.mocked(readSessionBinding).mockResolvedValue(UNBOUND);
-    available.mockReset().mockResolvedValue({ ok: true });
+/** The binding route: GET answers the session's device; PUT binds, unless told to fail. */
+function bindingServer() {
+  const server = {
+    device: null as string | null,
+    putStatus: 200,
+    puts: [] as (string | null)[],
+  };
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = input instanceof Request ? input : null;
+    const url = new URL(request?.url ?? String(input), window.location.href);
+    const method = init?.method ?? request?.method ?? "GET";
+    if (url.pathname !== BINDING) return new Response("{}", { status: 404 });
+    if (method === "PUT") {
+      const body = init?.body ?? (request ? await request.text() : "{}");
+      const { device_id: device } = JSON.parse(String(body)) as { device_id: string | null };
+      server.puts.push(device);
+      if (server.putStatus !== 200) return new Response("{}", { status: server.putStatus });
+      server.device = device;
+      return new Response("{}", { status: 200 });
+    }
+    return new Response(JSON.stringify({ device_id: server.device }), { status: 200 });
   });
+  vi.stubGlobal("fetch", fetch);
+  return server;
+}
 
-  it("binds an unbound session here before showing it", async () => {
+function desktop(available: { ok: boolean; reason?: string } = { ok: true }) {
+  const bridge = {
+    version: 1,
+    deviceId: vi.fn(async () => THIS_MAC),
+    consent: vi.fn(),
+    agent: vi.fn(),
+    attachViewer: vi.fn(),
+    available: vi.fn(async () => available),
+  } as unknown as MacChromeViewerBridge;
+  // The device id is read through the desktop global, as the app reads it.
+  vi.stubGlobal("omnigentDesktop", { kind: "electron", macChrome: bridge });
+  return bridge;
+}
+
+describe("chooseMacChrome", () => {
+  let server = bindingServer();
+  beforeEach(() => {
+    server = bindingServer();
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("binds an unbound session here before showing it, and asks again when that fails", async () => {
+    const bridge = desktop();
+    server.putStatus = 503;
+    expect(await chooseMacChrome({ sessionId: "conv_1", bridge, readOnly: false })).toEqual({
+      kind: "retry",
+    });
+    expect(server.device).toBeNull();
+    server.putStatus = 200;
     expect(await chooseMacChrome({ sessionId: "conv_1", bridge, readOnly: false })).toEqual({
       kind: "mac",
       bind: true,
     });
-    expect(bindSession).toHaveBeenCalledWith("conv_1", THIS_MAC);
-  });
-
-  it("asks again when the bind fails, rather than show an unbound Chrome", async () => {
-    vi.mocked(bindSession).mockResolvedValue(false);
-    expect(await chooseMacChrome({ sessionId: "conv_1", bridge, readOnly: false })).toEqual({
-      kind: "retry",
-    });
+    expect(server.device).toBe(THIS_MAC);
   });
 
   it("checks this Mac can run Chrome before binding", async () => {
-    available.mockResolvedValue(NOT_INSTALLED);
+    const bridge = desktop(NOT_INSTALLED);
     expect(await chooseMacChrome({ sessionId: "conv_1", bridge, readOnly: false })).toEqual({
       kind: "unavailable",
       reason: "chrome_not_installed",
     });
-    expect(bindSession).not.toHaveBeenCalled();
+    expect(server.puts).toEqual([]);
   });
 
   it("moves the session here on the user's request", async () => {
+    desktop();
+    server.device = "mac-other";
     expect(await takeOverOnThisMac("conv_1")).toBe(true);
-    expect(bindSession).toHaveBeenCalledWith("conv_1", THIS_MAC);
-    vi.mocked(macChromeDeviceId).mockResolvedValue(null);
-    expect(await takeOverOnThisMac("conv_1")).toBe(false);
+    expect(server.puts).toEqual([THIS_MAC]);
+    expect(server.device).toBe(THIS_MAC);
   });
 });

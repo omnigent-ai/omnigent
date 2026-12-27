@@ -9,6 +9,7 @@ import type {
   UserMessageBlock,
 } from "@/lib/blocks";
 import type { ConversationItem } from "@/lib/conversationItems";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { getSessionSlim, INITIAL_WINDOW_ITEMS, OLDER_HISTORY_PAGE_ITEMS } from "@/lib/sessionsApi";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
@@ -1140,6 +1141,25 @@ describe("chatStore — switchTo", () => {
     expect(reconciled[0]!.status).toBe("responded");
     expect(reconciled[0]!.response).toEqual({ action: "auto_resolved" });
     expect(getAskUserQuestionDraft("elic_vis", regionSignature)).toBeDefined();
+  });
+
+  it("runs a live stream's tab-focus reconcile as a focus_refresh host task", async () => {
+    seedSession("conv_vis_host", []);
+    await useChatStore.getState().switchTo("conv_vis_host");
+    const kinds: string[] = [];
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        kinds.push(kind);
+        task();
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
+
+    document.dispatchEvent(new Event("visibilitychange"));
+    await tick();
+
+    expect(kinds.length).toBeGreaterThan(0);
+    expect(new Set(kinds)).toEqual(new Set(["focus_refresh"]));
   });
 
   it("does not abort a conversation's stream when switching away", async () => {

@@ -161,8 +161,27 @@ function createMacChromeConsent({
   return { ask, generation, get, holds, revoke, use };
 }
 
-/** The consent dialog, as Electron's `dialog.showMessageBox` shows it. */
-function macChromeConsentDialog(dialog) {
+/**
+ * Bring the asking window (or the app) to the front: an agent's first action can come while
+ * the window is hidden, minimized, in another Space or behind Stage Manager, and a sheet there
+ * goes unseen. The Dock icon bounces until the question is answered; its id is returned.
+ */
+function bringForward(window, app) {
+  try {
+    if (window && !window.isDestroyed?.()) {
+      if (window.isMinimized?.()) window.restore();
+      window.show?.();
+      window.focus?.();
+    }
+    app?.focus?.({ steal: true });
+    return app?.dock?.bounce?.("critical");
+  } catch {
+    return undefined;
+  }
+}
+
+/** The consent dialog, as Electron's `dialog.showMessageBox` shows it, on a window in front. */
+function macChromeConsentDialog(dialog, { app } = {}) {
   return async ({ window, server, sessionId, sessionTitle }) => {
     const options = {
       type: "question",
@@ -174,12 +193,17 @@ function macChromeConsentDialog(dialog) {
         // The page names its title, so the session's id is shown too: that is what's allowed.
         `${sessionTitle ? `"${sessionTitle}" (session ${sessionId})` : `Session ${sessionId}`} on ${server} wants its agent to browse in ` +
         "Omnigent's Chrome on this Mac, signed in as you on the sites you signed in to there. " +
-        "As in the app's own browser, it can open this Mac's localhost only when the session runs on this Mac or on a host you allowed, and never other private network addresses. A session you share with others always uses the app's own browser. You can change this from the session's Chrome browser tab menu.",
+        "It can open this Mac's localhost, whichever host the session runs on, but never other private network addresses. A session you share with others always uses the app's own browser. You can change this from the session's Chrome browser tab menu.",
     };
-    const { response } = window
-      ? await dialog.showMessageBox(window, options)
-      : await dialog.showMessageBox(options);
-    return response === 0;
+    const bounce = bringForward(window, app);
+    try {
+      const { response } = window
+        ? await dialog.showMessageBox(window, options)
+        : await dialog.showMessageBox(options);
+      return response === 0;
+    } finally {
+      if (bounce !== undefined) app?.dock?.cancelBounce?.(bounce);
+    }
   };
 }
 

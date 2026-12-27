@@ -698,8 +698,14 @@ def _deliver_answer_as_message(
             ).hex
             for delay_s in _ANSWER_REDELIVERY_DELAYS_S:
                 generation = pending_approvals.current_server_generation()
+                # the answer is posted as whoever
+                # gave it, never defaulted to the session owner.
                 if await _deliver_subagent_wake_post(
-                    server_client, conversation_id, notice, stable_id=stable_id
+                    server_client,
+                    conversation_id,
+                    notice,
+                    created_by=verdict.resolved_by,
+                    stable_id=stable_id,
                 ):
                     return
                 with contextlib.suppress(TimeoutError):
@@ -707,7 +713,11 @@ def _deliver_answer_as_message(
                         generation, timeout_seconds=delay_s
                     )
             if not await _deliver_subagent_wake_post(
-                server_client, conversation_id, notice, stable_id=stable_id
+                server_client,
+                conversation_id,
+                notice,
+                created_by=verdict.resolved_by,
+                stable_id=stable_id,
             ):
                 _logger.warning(
                     "could not deliver the answer to workflow question %s",

@@ -51,7 +51,14 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
+from omnigent.stores.project_store import (
+    APPROVAL_MEMBERSHIP,
+    FACTORY_CONFIG_KEY,
+    ProjectAdmissionError,
+    ProjectOrderPreference,
+    ProjectStore,
+    require_project_admission,
+)
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 from omnigent.stores.project_store.factory_seal import (
     plain_config_length,
@@ -415,11 +422,45 @@ def decode_config(raw: str | None) -> dict[str, Any]:
     return decoded if isinstance(decoded, dict) else {}
 
 
+def lock_project(session: Session, project_id: str) -> SqlProject | None:
+    """Serialize membership admission and deletion on the same parent row."""
+    return session.get(
+        SqlProject,
+        (current_workspace_id(), project_id),
+        with_for_update=True,
+        populate_existing=True,
+    )
+
+
+def require_project_for_filing(
+    session: Session,
+    project_id: str | None,
+    *,
+    fence_project: bool | Callable[[str | None], bool] = True,
+    inherited: bool = False,
+) -> None:
+    """Refuse new membership after deletion starts, holding its fence until commit."""
+    if project_id is None:
+        return
+    row = lock_project(session, project_id)
+    if row is None:
+        # Inherited placement permits missing projects; existing rows still take the fence.
+        if inherited:
+            return
+        raise ProjectAdmissionError("Project not found", code=ErrorCode.NOT_FOUND)
+    if callable(fence_project) and not fence_project(row.user_id):
+        return
+    require_project_admission(decode_config(row.config))
+
+
+_FACTORY_KEYS = (FACTORY_CONFIG_KEY, APPROVAL_MEMBERSHIP)
+
+
 def _without_factory(config: dict[str, Any] | None) -> dict[str, Any] | None:
     """*config* without the reserved Factory namespace, which only the Factory module writes."""
-    if not config or FACTORY_CONFIG_KEY not in config:
+    if not config:
         return config
-    return {key: value for key, value in config.items() if key != FACTORY_CONFIG_KEY}
+    return {key: value for key, value in config.items() if key not in _FACTORY_KEYS}
 
 
 def owner_page_statement(
@@ -888,12 +929,10 @@ class SqlAlchemyProjectStore(ProjectStore):
                 row.name = name
                 changed = True
             if client_config is not None:
-                stored_factory = stored_config.get(FACTORY_CONFIG_KEY)
-                full_config = (
-                    client_config
-                    if stored_factory is None
-                    else {**client_config, FACTORY_CONFIG_KEY: stored_factory}
-                )
+                full_config = {
+                    **client_config,
+                    **{key: stored_config[key] for key in _FACTORY_KEYS if key in stored_config},
+                }
                 encoded_config = encode_config(full_config, seal=False)
                 if row.config != encoded_config:
                     row.config = encoded_config

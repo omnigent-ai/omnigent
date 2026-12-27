@@ -72,6 +72,23 @@ afterEach(() => {
   setOmnigentHostConfig({});
 });
 
+describe("scheduled task ownership", () => {
+  it.each([
+    [undefined, undefined],
+    [null, null],
+    [{ kind: "unverified" }, { kind: "unverified" }],
+    [{ kind: "something_new", project_id: "proj_1" }, { kind: "unverified" }],
+    [{ kind: "slack_binding" }, { kind: "slack_binding" }],
+    [{ kind: "connection_rule" }, { kind: "connection_rule" }],
+  ])("normalizes ownership %j in lists and details", async (managedBy, expected) => {
+    const wire = { ...TASK_WIRE, managed_by: managedBy };
+    fetchMock.mockResolvedValueOnce(mockResponse({ scheduled_tasks: [wire] }));
+    expect((await listScheduledTasks())[0].managedBy).toEqual(expected);
+    fetchMock.mockResolvedValueOnce(mockResponse(wire));
+    expect((await getScheduledTask("st_1")).managedBy).toEqual(expected);
+  });
+});
+
 describe("runScheduledTaskNow", () => {
   it.each([
     [{ triggered: true, id: "st_1", run_id: "run_1" }, "run_1"],
@@ -541,6 +558,32 @@ describe("createScheduledTask", () => {
   });
 });
 
+describe("event triggers", () => {
+  const trigger = {
+    provider: "omnigent" as const,
+    events: ["turn.completed"],
+    agent_ids: ["ag_2"],
+  };
+
+  it("creates with a trigger_config in place of an rrule, and reads it back with its filters", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ ...TASK_WIRE, rrule: null, trigger_config: trigger }),
+    );
+    const created = await createScheduledTask({
+      name: "Watch turns",
+      prompt: "Summarize",
+      rrule: "FREQ=DAILY",
+      triggerConfig: trigger,
+      agentId: "ag_1",
+    });
+    const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+    // The server refuses an rrule beside a trigger; it keeps its own.
+    expect(body).not.toHaveProperty("rrule");
+    expect(body.trigger_config).toEqual(trigger);
+    expect(created.triggerConfig).toEqual(trigger);
+  });
+});
+
 describe("updateScheduledTask", () => {
   it("stops running a saved workflow with an explicit null, and leaves it when omitted", async () => {
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
@@ -572,6 +615,15 @@ describe("updateScheduledTask", () => {
     expect(init.method).toBe("PATCH");
     expect(JSON.parse(init.body)).toEqual({ state: "paused" });
     expect(updated.state).toBe("paused");
+    // An event trigger takes no rrule, and comes back on the task.
+    const trigger = { provider: "omnigent" as const, events: ["turn.failed"] };
+    fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, trigger_config: trigger }));
+    const triggered = await updateScheduledTask("st_1", {
+      triggerConfig: trigger,
+      rrule: "FREQ=DAILY",
+    });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ trigger_config: trigger });
+    expect(triggered.triggerConfig).toEqual(trigger);
   });
 
   it.each([

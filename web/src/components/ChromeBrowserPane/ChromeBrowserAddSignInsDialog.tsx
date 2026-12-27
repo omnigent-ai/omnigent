@@ -20,7 +20,7 @@ import {
   type SignInsPlace,
 } from "./ChromeBrowserCopyFromChrome";
 import { navigableStartUrl } from "./chromeBrowserProtocol";
-import type { CopySignInsResult } from "./chromeBrowserSetupApi";
+import type { CopySignInsResult, CopySites } from "./chromeBrowserSetupApi";
 
 const INVALID_START_PAGE = "Enter an http:// or https:// address.";
 // The choices and their fields scroll when the dialog is taller than the viewport.
@@ -58,8 +58,8 @@ interface SignInChoice {
 const SIGN_IN_CHOICES: readonly SignInChoice[] = [
   {
     method: "copy",
-    title: "Copy from my Chrome",
-    description: "Use the sites you're already signed in to.",
+    title: "Import from Chrome",
+    description: "Bring your sign-ins over from your everyday Chrome.",
     recommended: true,
   },
   {
@@ -82,6 +82,8 @@ export interface ChromeBrowserAddSignInsDialogProps {
   windowAvailable: boolean;
   /** Whether the host can copy cookies from the owner's everyday Chrome. */
   copyAvailable: boolean;
+  /** Import can take every site; an older host or shell takes chosen ones only. */
+  allSitesAvailable?: boolean;
   /** The choice picked when the dialog opens; the first offered when absent. */
   initialMethod?: SignInMethod;
   /** What a copy would use, or why it can't run; null while the host is asked. */
@@ -89,7 +91,7 @@ export interface ChromeBrowserAddSignInsDialogProps {
   /** Open the sign-in window at *startUrl*. */
   onOpenWindow: (startUrl: string) => void;
   /** Copy the cookies of *domains* from the owner's everyday Chrome. */
-  onCopy: (domains: string[]) => void;
+  onCopy: (sites: CopySites) => void;
   /** Where the sign-ins go: the host's Chrome, unless the tab shows the desktop's Mac Chrome. */
   place?: SignInsPlace;
 }
@@ -102,6 +104,7 @@ export function ChromeBrowserAddSignInsDialog({
   error,
   windowAvailable,
   copyAvailable,
+  allSitesAvailable = false,
   initialMethod,
   copyPreview,
   onOpenWindow,
@@ -126,6 +129,7 @@ export function ChromeBrowserAddSignInsDialog({
             busy={busy}
             error={error}
             copyPreview={copyPreview}
+            allSitesAvailable={allSitesAvailable}
             place={place}
             onCancel={() => onOpenChange(false)}
             onOpenWindow={onOpenWindow}
@@ -144,6 +148,7 @@ function AddSignInsForm({
   busy,
   error,
   copyPreview,
+  allSitesAvailable,
   place,
   onCancel,
   onOpenWindow,
@@ -155,10 +160,11 @@ function AddSignInsForm({
   busy: boolean;
   error: string | null;
   copyPreview: CopySignInsResult | null;
+  allSitesAvailable: boolean;
   place: SignInsPlace;
   onCancel: () => void;
   onOpenWindow: (startUrl: string) => void;
-  onCopy: (domains: string[]) => void;
+  onCopy: (sites: CopySites) => void;
 }) {
   const choiceId = useId();
   const fieldId = useId();
@@ -227,6 +233,7 @@ function AddSignInsForm({
         {method === "copy" && (
           <CopyFromChromeChoice
             preview={copyPreview}
+            allSitesAvailable={allSitesAvailable}
             place={place}
             currentUrl={currentUrl}
             onCancel={onCancel}

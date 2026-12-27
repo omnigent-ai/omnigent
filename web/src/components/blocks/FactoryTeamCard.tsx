@@ -1,12 +1,14 @@
+import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 // The "team is ready" card a Lead's `factory-team` block renders as. The block names roles by
 // id; their names, avatars, harnesses and state come from the project's current team.
 import { useQueries, useQuery } from "@tanstack/react-query";
-import { ChevronRightIcon, UsersIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { ChevronRightIcon, UsersIcon, XIcon } from "lucide-react";
+import { useId, type ReactNode } from "react";
+import { harnessDisplayName } from "@/lib/agentLabels";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Button } from "@/components/ui/button";
 import { sessionQueryOptions } from "@/hooks/useSession";
-import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
+import type { ProjectIdentity } from "@/lib/factoryApi";
 import type { TeamFence } from "@/lib/factoryFences";
 import { Link } from "@/lib/routing";
 import { getSessionSlim } from "@/lib/sessionsApi";
@@ -16,19 +18,21 @@ import { agentTeamsSearch } from "@/projectHome/FactoryProjectRules";
 import { teamAccess } from "@/projectHome/FactoryTeamDialog";
 import {
   PROJECT_ID_PARAM,
-  projectBoardSessionPanelSearch,
   projectHomePath,
+  teamEditorReturnState,
 } from "@/projectHome/projectHomeNavigation";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 import { useFenceCardProject } from "./useFenceCardProject";
 
 export const DEFAULT_TEAM_TITLE = "Your team is ready";
 
-/** The session's project as the card needs it; `canManage` shows each role's Edit. */
+/** The session's project as the card needs it; `canManage` lets each row edit its role. */
 export interface FactoryTeamCardProject {
   projectId: string;
   projectName: string;
   canManage: boolean;
+  /** The session of the chat that shows the card, which the team editor's Back returns to. */
+  chatSessionId?: string | null;
 }
 
 interface Row {
@@ -45,23 +49,40 @@ function projectLink(project: FactoryTeamCardProject, search: (base: URLSearchPa
  * The team card for a `factory-team` block in the shown role session's reply. With Factory
  * off, or outside a role's session, `useFenceCardProject` reads nothing and it stays code.
  */
-export function FactoryTeamCard({ fence, fallback }: { fence: TeamFence; fallback: ReactNode }) {
-  const project = useFenceCardProject();
+export function FactoryTeamCard({
+  fence,
+  fallback,
+  onUnpin,
+}: {
+  fence: TeamFence;
+  fallback: ReactNode;
+  /** Unpins the card from above the composer; only a pinned card has it. */
+  onUnpin?: () => void;
+}) {
+  const project = teamCardProject(useFenceCardProject());
+  return (
+    <FactoryTeamCardView fence={fence} project={project} fallback={fallback} onUnpin={onUnpin} />
+  );
+}
+
+/** The project a team card shows in, or `null` when it shows its block as code. */
+export function teamCardProject(
+  project: ReturnType<typeof useFenceCardProject>,
+): FactoryTeamCardProject | null | "loading" {
+  if (project.loading) return "loading";
   const settings = project.settings.data;
-  // Edit opens the Rules view's team editor, which only beta projects have.
-  const shown = project.loading
-    ? "loading"
-    : project.projectId !== null &&
-        project.projectName !== null &&
-        settings?.enabled === true &&
-        settings.beta_available === true
-      ? {
-          projectId: project.projectId,
-          projectName: project.projectName,
-          canManage: teamAccess(project.owner, settings.permission_level).canManage,
-        }
-      : null;
-  return <FactoryTeamCardView fence={fence} project={shown} fallback={fallback} />;
+  // Rows open the Rules view's team editor, which only beta projects have.
+  return project.projectId !== null &&
+    project.projectName !== null &&
+    settings?.enabled === true &&
+    settings.beta_available === true
+    ? {
+        projectId: project.projectId,
+        projectName: project.projectName,
+        canManage: teamAccess(project.owner, settings.permission_level).canManage,
+        chatSessionId: project.sessionId,
+      }
+    : null;
 }
 
 /**
@@ -72,16 +93,17 @@ export function FactoryTeamCardView({
   fence,
   project,
   fallback,
+  onUnpin,
 }: {
   fence: Pick<TeamFence, "title" | "roles">;
   project: FactoryTeamCardProject | null | "loading";
   fallback: ReactNode;
+  onUnpin?: () => void;
 }) {
   const ready = project !== null && project !== "loading" ? project : null;
   // The same roster query as the board and Team panel, so the card shows the current team.
   const team = useQuery({
-    queryKey: factoryKeys.identities(ready?.projectId ?? ""),
-    queryFn: () => listIdentities(ready!.projectId),
+    ...factoryIdentitiesOptions(ready?.projectId ?? ""),
     enabled: ready !== null,
   });
   const byId = new Map(team.data?.data.map((identity) => [identity.id, identity]));
@@ -109,7 +131,11 @@ export function FactoryTeamCardView({
   if (ready === null || team.data === undefined || rows.length !== fence.roles.length)
     return fallback;
   return (
-    <TeamCardFrame title={title} status={rows.length === 1 ? "1 role" : `${rows.length} roles`}>
+    <TeamCardFrame
+      title={title}
+      status={rows.length === 1 ? "1 role" : `${rows.length} roles`}
+      onUnpin={onUnpin}
+    >
       {/* Not ul/li: the chat's markdown list styles would indent each row. */}
       <div
         role="list"
@@ -140,10 +166,12 @@ export function FactoryTeamCardView({
 function TeamCardFrame({
   title,
   status,
+  onUnpin,
   children,
 }: {
   title: string;
   status: string;
+  onUnpin?: () => void;
   children?: ReactNode;
 }) {
   return (
@@ -160,10 +188,28 @@ function TeamCardFrame({
         <UsersIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
         <span className="font-medium">{title}</span>
         <span className="text-muted-foreground">· {status}</span>
+        {onUnpin && (
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            className="-my-1 ml-auto size-6 text-muted-foreground"
+            aria-label="Unpin the team card"
+            onClick={onUnpin}
+          >
+            <XIcon className="size-3.5" />
+          </Button>
+        )}
       </div>
       {children}
     </section>
   );
+}
+
+/** The note beside a row's name for a role with no live session. */
+function rowStatus(identity: ProjectIdentity): string | null {
+  if (identity.retired !== null) return "Retired";
+  if (identity.active_session_id === null) return "No session yet";
+  return null;
 }
 
 function TeamRow({
@@ -178,19 +224,16 @@ function TeamRow({
   project: FactoryTeamCardProject;
 }) {
   const retired = identity.retired !== null;
-  const sessionId = retired ? null : identity.active_session_id;
-  const chat =
-    sessionId !== null
-      ? projectLink(project, (base) => projectBoardSessionPanelSearch(base, sessionId))
-      : null;
+  const harnessName = harness ? harnessDisplayName(harness.harness, harness.name) : null;
+  const harnessId = useId();
+  const status = rowStatus(identity);
   const editor = projectLink(project, (base) => agentTeamsSearch(base, identity.id).toString());
+  // Viewers who can't manage the team get the editor's read-only view.
+  const action = project.canManage ? "Edit" : "View";
   return (
     <div
       role="listitem"
-      className={cn(
-        "relative flex items-center gap-3 px-3 py-2",
-        chat !== null && "hover:bg-muted/50",
-      )}
+      className="relative flex items-center gap-3 px-3 py-2 hover:bg-muted/50"
       data-testid="factory-team-row"
     >
       <span aria-hidden className="relative inline-flex shrink-0">
@@ -201,6 +244,7 @@ function TeamRow({
         />
         {harness && (
           <span
+            title={harnessName ?? undefined}
             data-testid="factory-team-harness"
             className="absolute -right-1 -bottom-1 grid size-4 place-items-center rounded-full border border-border/70 bg-background"
           >
@@ -209,51 +253,33 @@ function TeamRow({
         )}
       </span>
       <span className="flex min-w-0 flex-1 flex-col">
-        {chat !== null ? (
-          // The whole row opens the chat; Edit sits above this link.
+        {/* The status sits on the name's line, so the summary below keeps the row's width. */}
+        <span className="flex min-w-0 items-baseline gap-1.5">
+          {/* The whole row opens the role in the team editor. */}
           <Link
-            to={chat}
-            title="Open chat"
-            className="truncate text-sm font-medium text-foreground outline-none after:absolute after:inset-0 focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-ring"
+            to={editor}
+            state={project.chatSessionId ? teamEditorReturnState(project.chatSessionId) : null}
+            title={harnessName ? `${action} role · ${harnessName}` : `${action} role`}
+            aria-describedby={harnessName ? harnessId : undefined}
+            aria-label={`${action} ${identity.name}`}
+            className={cn(
+              "truncate text-sm font-medium outline-none after:absolute after:inset-0 focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-ring",
+              retired ? "text-muted-foreground" : "text-foreground",
+            )}
           >
             {identity.name}
           </Link>
-        ) : (
-          // The status sits on the name's line, so the summary below keeps the row's width.
-          <span className="flex min-w-0 items-baseline gap-1.5">
-            <span
-              className={cn(
-                "truncate text-sm font-medium",
-                retired ? "text-muted-foreground" : "text-foreground",
-              )}
-            >
-              {identity.name}
+          {harnessName && (
+            <span id={harnessId} className="sr-only">
+              {harnessName}
             </span>
-            <span className="shrink-0 text-xs text-muted-foreground">
-              · {retired ? "Retired" : "No session yet"}
-            </span>
-          </span>
-        )}
+          )}
+          {status && <span className="shrink-0 text-xs text-muted-foreground">· {status}</span>}
+        </span>
         {/* Wraps in full: the format's length cap keeps it to a few lines in the side panel. */}
         <span className="text-xs break-words text-muted-foreground">{summary}</span>
       </span>
-      {project.canManage && (
-        <Button
-          asChild
-          variant="ghost"
-          size="xs"
-          className="relative z-10 shrink-0 text-muted-foreground hover:text-foreground"
-        >
-          <Link to={editor} aria-label={`Edit ${identity.name}`}>
-            Edit
-          </Link>
-        </Button>
-      )}
-      {/* Kept as space when there's no chat, so every row's Edit lines up. */}
-      <ChevronRightIcon
-        aria-hidden
-        className={cn("size-4 shrink-0 text-muted-foreground", chat === null && "invisible")}
-      />
+      <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
     </div>
   );
 }

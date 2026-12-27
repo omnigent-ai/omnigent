@@ -55,8 +55,16 @@ from omnigent.factory.beta.slack_threads import (
 )
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
+from omnigent.factory.beta.work_rules_tools import SetWorkRules
+from omnigent.factory.beta.work_rules_tools import get_tool as get_work_rules_tool
+from omnigent.factory.beta.work_rules_tools import set_tool as set_work_rules_tool
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
+from omnigent.factory.memory_layout import (
+    PROJECT_MEMORY_ENTRY_CONVENTIONS,
+    PROJECT_MEMORY_FOLDERS,
+    PROJECT_MEMORY_LAYOUT_HELP,
+)
 from omnigent.factory.notifications import tool_turn
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
@@ -84,6 +92,7 @@ class BetaToolCall:
     project: Project
     arguments: dict[str, Any]
     actor: dict[str, str] | None
+    level: int | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +140,24 @@ TOOLS: dict[str, BetaTool] = {
         RecordLineStats.model_json_schema(),
         record_tool,
         min_level=LEVEL_EDIT,
+    ),
+    "work_rules_get": BetaTool(
+        "Read work rules and their revision before changing kinds or approvals. "
+        "Needs Viewer access.",
+        {"type": "object", "properties": {}, "additionalProperties": False},
+        get_work_rules_tool,
+    ),
+    "work_rules_set": BetaTool(
+        "Replace kinds and approvals. Only the current Lead may call; the asker is recorded. "
+        "Read work_rules_get first and pass its revision as base_revision. "
+        "Kinds without an id are new; kinds left out are removed. Adding kinds, custom approvals "
+        "without chosen approvers, or conditions applies directly. Other approval changes, "
+        "new built-in approvals or chosen approvers, and renaming, removing or reusing the "
+        "name of a kind an approval references become owner proposals and aren't applied. "
+        "Needs Manager access.",
+        SetWorkRules.model_json_schema(),
+        set_work_rules_tool,
+        min_level=LEVEL_MANAGE,
     ),
     "kpis_get": BetaTool(
         "Read this project's KPI definitions, or a role's with identity_id.",
@@ -196,7 +223,8 @@ def _telemetry(call: BetaToolCall) -> str:
 
 TOOLS["project_telemetry"] = BetaTool(
     "Read this project's approximate usage counts over 1 to 30 UTC days, including today. "
-    "Collection can drop events, and a scan limit can leave counts incomplete. "
+    "Collection can drop events; `dropped` counts only those this server process couldn't "
+    "queue since startup (busy lock or full queue). A scan limit can leave counts incomplete. "
     "Needs Viewer access.",
     TelemetryOptions.model_json_schema(),
     _telemetry,
@@ -269,7 +297,9 @@ class BetaToolProvider:
         if caller.level < tool.min_level:
             return _result("You need more access to the project for this tool", error=True)
         try:
-            output = tool.run(BetaToolCall(runtime, conversation, project, arguments, actor))
+            output = tool.run(
+                BetaToolCall(runtime, conversation, project, arguments, actor, caller.level)
+            )
         except OmnigentError as exc:
             return _result(f"Refused: {exc.message}", error=True)
         except MemorySizeError as exc:
@@ -342,10 +372,20 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
         raise BetaStoreError("Only the current session of a project role can change memory.")
     path = _memory_path(options.path, role)
     if writing:
+        if in_prefix(path, "/project") and role != "orchestrator":
+            raise BetaStoreError("Only the Lead writes shared memory; send it a suggestion.")
         if not any(in_prefix(path, area) for area in ("/project", f"/identities/{role}")):
-            raise BetaStoreError("A role writes only shared memory and its own role's memory")
+            raise BetaStoreError("A role cannot change another role's memory")
         if isinstance(options, MemoryWrite):
             memory.write(path, options.text)
+            if in_prefix(path, "/project") and not any(
+                in_prefix(path, f"/project/{folder}") for folder in PROJECT_MEMORY_FOLDERS
+            ):
+                return (
+                    "Memory saved.\nSuggested /project/ folders: "
+                    + ", ".join(PROJECT_MEMORY_FOLDERS)
+                    + ". Consider moving this entry to one of them."
+                )
             return "Memory saved."
         return "Memory deleted." if memory.delete(path) else "Memory entry not found."
     entry = memory.read(path)
@@ -353,9 +393,11 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
 
 
 _PATH_HELP = (
-    "Shared notes are under /project/, and each role's notes are under /identities/<role>/. "
+    "Only the Lead writes under /project/; other roles send the Lead a suggestion. "
+    "Each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
     " Save a checkpoint at working-state to restore it in your role's next session."
+    f" {PROJECT_MEMORY_LAYOUT_HELP} {PROJECT_MEMORY_ENTRY_CONVENTIONS}"
 )
 _PAGING_HELP = (
     "path_prefix must be an absolute path, such as /project for shared notes or "

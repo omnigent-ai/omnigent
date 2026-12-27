@@ -19,6 +19,7 @@ import {
   parseReactionList,
 } from "@/lib/pullRequestCommentReactions";
 import { type PullRequestRpc, writePullRequestRpc } from "@/lib/pullRequestRpc";
+import type { MarkedChange } from "@/lib/pullRequestMetadata/mutations";
 import { descriptionDigest } from "@/lib/pullRequestStacks/stackCompare";
 import { PullRequestMaybeSentError } from "@/lib/workspaceApi";
 import { hostChangeRoute } from "@/pullRequestPage/pullRequestPageRoute";
@@ -45,6 +46,8 @@ export async function hostWrite<T>(
   conversationId: string,
   rpc: PullRequestRpc,
   parse: (answer: unknown) => T | null,
+  /** Hears a marked change's answer, with when it was sent. */
+  marked?: MarkedChange<T>,
 ): Promise<T> {
   // Only along the signed-in user's own route, for a method it serves them: nothing is sent
   // after a sign-out, or for another user's methods.
@@ -52,6 +55,7 @@ export async function hostWrite<T>(
     throw new PullRequestWriteError("route_changed", HOST_ROUTE_GONE);
   }
   let answer: unknown;
+  const sentAt = Date.now();
   try {
     answer = await writePullRequestRpc<unknown>(conversationId, rpc);
   } catch (error) {
@@ -59,6 +63,7 @@ export async function hostWrite<T>(
   }
   const parsed = parse(answer);
   if (parsed === null) throw outcomeUnknown();
+  marked?.(parsed, answer, sentAt);
   return parsed;
 }
 
@@ -110,14 +115,20 @@ export function setPullRequestDraftOnHost(
   conversationId: string,
   prUrl: string,
   draft: boolean,
+  /** Where set, the call is marked for a stamped answer, which this hears. */
+  marked?: MarkedChange<{ pr_url: string; is_draft: boolean }>,
 ): Promise<{ pr_url: string; is_draft: boolean }> {
   return hostWrite(
     conversationId,
     {
       method: "setPullRequestDraft",
-      call: (client) => client.setPullRequestDraft({ prUrl, draft }),
+      call: (client) =>
+        client.setPullRequestDraft(
+          marked ? { prUrl, draft, pullRequestMetadataSdk: true } : { prUrl, draft },
+        ),
     },
     parsePullRequestDraftAnswer,
+    marked,
   );
 }
 

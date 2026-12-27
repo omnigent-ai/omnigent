@@ -4,7 +4,7 @@
 
 import type { Conversation } from "@/hooks/useConversations";
 import { SHARING_OFF_REASON } from "@/lib/capabilities";
-import { LEVEL_OWNER } from "@/lib/permissionsApi";
+import { LEVEL_OWNER, grantCovers } from "@/lib/permissionsApi";
 import {
   AVAILABLE,
   type CommandAvailability,
@@ -30,6 +30,8 @@ export interface SessionCommandFacts {
   indentedSibling: boolean;
   /** The operated row is a canonical role and Factory is currently available. */
   factoryRole: boolean;
+  /** It's a Factory role's current session, which offers no global Pin or Archive. */
+  factoryRoleCurrent: boolean;
   /** No pin slot is left, so pinning another session needs an unpin first. */
   atPinCapacity: boolean;
   /** A pin write is saving; pin writes don't overlap. */
@@ -145,7 +147,8 @@ export function sessionOwnership(
 ): "mine" | "theirs" | "unknown" {
   if (singleUser) return "mine";
   if (row.owner != null) return row.owner === viewerId ? "mine" : "theirs";
-  if (row.permission_level != null && row.permission_level >= LEVEL_OWNER) return "mine";
+  // A Comment grant's raw level is above Owner's, so rank levels rather than compare them.
+  if (row.permission_level != null && grantCovers(row.permission_level, LEVEL_OWNER)) return "mine";
   // No viewer yet, or a header-auth server that names none: nothing shows the row is theirs.
   return "unknown";
 }
@@ -184,8 +187,10 @@ export function sessionShareAvailability(facts: SessionShareFacts): CommandAvail
 }
 
 function pinAvailability(facts: SessionCommandFacts, pinning: boolean): CommandAvailability {
-  // Archiving outranks pinning, and a nested family member pins with its family.
-  if (facts.archived || facts.indentedSibling || facts.pinned === pinning) return HIDDEN;
+  // Archiving outranks pinning, a nested family member pins with its family, and a role's
+  // current session pins on its team.
+  if (facts.archived || facts.indentedSibling || facts.factoryRoleCurrent) return HIDDEN;
+  if (facts.pinned === pinning) return HIDDEN;
   if (facts.pinSaving) return unavailableBecause(PIN_SAVING_REASON);
   if (pinning && facts.atPinCapacity) return unavailableBecause(PIN_CAPACITY_REASON);
   return AVAILABLE;
@@ -259,10 +264,17 @@ function availabilityOf(id: SessionCommandId, facts: SessionCommandFacts): Comma
       return when(owner && facts.nestable && !facts.factoryRole, AVAILABLE);
     case "stop":
       return when(facts.stoppable, ownerOnly(facts, OWNER_ONLY_REASONS.stop));
+    // A role's current session pauses with Stop instead.
     case "archive":
-      return when(!facts.archived, ownerOnly(facts, OWNER_ONLY_REASONS.archive));
+      return when(
+        !facts.archived && !facts.factoryRoleCurrent,
+        ownerOnly(facts, OWNER_ONLY_REASONS.archive),
+      );
     case "unarchive":
-      return when(facts.archived, ownerOnly(facts, OWNER_ONLY_REASONS.unarchive));
+      return when(
+        facts.archived && !facts.factoryRoleCurrent,
+        ownerOnly(facts, OWNER_ONLY_REASONS.unarchive),
+      );
     // The owner deletes; anyone it's shared with leaves. One user only deletes.
     // Neither is offered on a guess at whose session it is.
     case "delete":

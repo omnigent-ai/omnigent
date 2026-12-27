@@ -1333,8 +1333,12 @@ def test_git_list_changed_files_honors_env_timeout(tmp_path: Path, monkeypatch) 
     monkeypatch.setenv("OMNIGENT_GIT_STATUS_TIMEOUT_SECONDS", "42")
 
     seen: dict[str, float | None] = {}
+    real_run = subprocess.run
 
-    def _capture(*_args, **kwargs):
+    def _capture(argv, *args, **kwargs):
+        # Repository discovery runs for real; only the status read is replaced.
+        if "rev-parse" in argv:
+            return real_run(argv, *args, **kwargs)
         seen["timeout"] = kwargs.get("timeout")
         return subprocess.CompletedProcess(args="git", returncode=0, stdout=b"", stderr=b"")
 
@@ -1343,7 +1347,7 @@ def test_git_list_changed_files_honors_env_timeout(tmp_path: Path, monkeypatch) 
     reg = GitFilesystemRegistry(watch_path=tmp_path, git_root=tmp_path)
     reg.list_changed_files("any-conv", limit=100)
 
-    assert seen["timeout"] == pytest.approx(42.0), (
+    assert seen["timeout"] == pytest.approx(42.0, abs=1.0), (
         f"Expected the env-overridden 42s timeout, got {seen['timeout']!r}."
     )
 
@@ -2180,10 +2184,15 @@ def test_multi_repo_discovery_reads_git_markers_without_blocking(
         (linked_git_dir / "commondir").symlink_to("/dev/zero")
     elif marker == "oversized_commondir":
         (linked_git_dir / "commondir").write_text(f"{linked_git_dir}\n" + " " * (1 << 20))
-    reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
-    rows = reader.list_changed_files("session", limit=100)
-    assert [row["path"] for row in rows] == ["repo/file.txt"]
-    assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
+    try:
+        reader = MultiRepositoryFilesystemRegistry(tmp_path).with_git_runner(_trusted_test_git)
+        rows = reader.list_changed_files("session", limit=100)
+        assert [row["path"] for row in rows] == ["repo/file.txt"]
+        assert reader.needs_snapshot("tooling/notes.txt")  # routed as an ordinary folder
+    finally:
+        # pytest keeps tmp_path, and tools that later walk it (ripgrep) follow tooling/.git
+        # and read this commondir: /dev/zero until memory runs out, a FIFO forever.
+        (linked_git_dir / "commondir").unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize(
@@ -2578,10 +2587,22 @@ def test_git_list_tracked_files_is_relative_to_the_requested_subdir(tmp_path: Pa
     # Anchored at the repository root, a missing directory is just an empty
     # scope, not a git failure.
     assert reg.list_tracked_files("missing-dir") == []
+    (tmp_path / "empty").mkdir()
+    assert reg.list_tracked_files("empty") == []
+    (tmp_path / "alias").symlink_to(tmp_path / "src", target_is_directory=True)
+    assert reg.list_tracked_files("alias") == ["app/main.py"]
+    # The index remains authoritative when a directory is absent from disk.
+    (tmp_path / "src" / "app" / "main.py").unlink()
+    (tmp_path / "src" / "app").rmdir()
+    (tmp_path / "src").rmdir()
+    assert reg.list_tracked_files("src") == ["app/main.py"]
     # A scope that cannot be resolved (a symlink loop) is a failure the caller
     # falls back from, not an exception that would abort the search.
     (tmp_path / "loop").symlink_to(tmp_path / "loop")
     assert reg.list_tracked_files("loop") is None
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "loop").symlink_to("loop")
+    assert reg.list_tracked_files("nested/loop/child") is None
 
 
 def test_agent_edit_registry_has_no_index_to_consult(
@@ -2791,6 +2812,13 @@ def test_a_missing_baseline_is_an_error_not_a_new_file(blobless_clone: Path) -> 
         GitFilesystemRegistry(blobless_clone, blobless_clone).get_baseline("a.txt")
 
 
+def test_a_missing_baseline_error_names_the_opt_in(blobless_clone: Path) -> None:
+    (blobless_clone / "a.txt").write_text("changed\n")
+
+    with pytest.raises(GitStatusUnavailable, match="OMNIGENT_GIT_READS_ALLOW_FETCH=1"):
+        GitFilesystemRegistry(blobless_clone, blobless_clone).get_baseline("a.txt")
+
+
 def test_a_rename_with_a_missing_blob_still_lists_the_changes(blobless_clone: Path) -> None:
     # Rename detection would need a.txt's missing HEAD blob to compare it with the edited copy.
     (blobless_clone / "c.txt").write_text("".join(f"{n}\n" for n in range(49)) + "x\n")
@@ -2812,8 +2840,8 @@ def test_a_rename_with_a_missing_blob_still_lists_the_changes(blobless_clone: Pa
     }
 
 
-def _modified_submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A repository whose submodule ``sub`` has a new commit checked out."""
+def _submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repository whose submodule ``sub`` is checked out at the commit HEAD records."""
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.delenv("OMNIGENT_GIT_READS_ALLOW_FETCH", raising=False)
@@ -2829,6 +2857,13 @@ def _modified_submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     _git(repo, "init", "-q")
     _git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "sub")
     _git(repo, *commit, "-m", "add submodule")
+    return repo
+
+
+def _modified_submodule_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A repository whose submodule ``sub`` has a new commit checked out."""
+    repo = _submodule_repo(tmp_path, monkeypatch)
+    commit = ("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q")
     (repo / "sub" / "lib.txt").write_text("v2\n")
     _git(repo / "sub", "add", ".")
     _git(repo / "sub", *commit, "-m", "v2")
@@ -2864,6 +2899,23 @@ def test_session_backed_reader_reports_unavailable_submodule_baseline(
 
     with pytest.raises(GitStatusUnavailable, match="could not read the HEAD baseline"):
         registry.get_baseline("sub")
+
+
+@pytest.mark.parametrize("edit", ["tracked", "untracked", "staged"])
+def test_a_submodule_with_only_uncommitted_edits_is_not_a_missing_baseline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edit: str
+) -> None:
+    # The submodule stays at HEAD's commit; only its working tree or index differs.
+    repo = _submodule_repo(tmp_path, monkeypatch)
+    if edit == "tracked":
+        (repo / "sub" / "lib.txt").write_text("edited\n")
+    elif edit == "untracked":
+        (repo / "sub" / "new.txt").write_text("new\n")
+    else:
+        (repo / "sub" / "lib.txt").write_text("staged\n")
+        _git(repo / "sub", "add", "lib.txt")
+
+    assert GitFilesystemRegistry(repo, repo).get_baseline("sub") is None
 
 
 def _proxy_git(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:

@@ -12,6 +12,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useIsMainSession } from "@/hooks/useMainSession";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
@@ -49,9 +50,12 @@ export function useShortcutPageContext(): ShortcutPageContext {
   const isMobileViewport = useIsMobileViewport();
   const preventsKeyboardSubmit = isMobileViewport;
   const serverInfo = useServerInfo();
-  const alwaysSteer = useAlwaysSteer();
+  const conversationId = useChatStore((state) => state.conversationId);
+  // The Main session sends a mid-turn message at once whatever the preference, as its composer does.
+  const steersInMain = useIsMainSession(conversationId);
+  const alwaysSteer = useAlwaysSteer() || steersInMain;
   // The open session's main area, which may show the classic Terminal view in the panes view's place.
-  const panesView = usePanesViewShown(useChatStore((state) => state.conversationId));
+  const panesView = usePanesViewShown(conversationId);
   return {
     native: isNativeShell(),
     electron: isElectronShell(),

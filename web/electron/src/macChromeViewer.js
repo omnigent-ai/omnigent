@@ -13,10 +13,14 @@
 
 const { EventEmitter } = require("node:events");
 const { outsideStep } = require("./macChromeStep");
+const { isOktaVerifyLink, signInWallsFor, wallCheckExpression } = require("./oktaVerify");
 
 const VIEWER_JPEG_QUALITY = 85;
 // A hidden or stalled pane must not stop Chrome painting for good.
 const ACK_TIMEOUT_MS = 1000;
+// How often the shown page is checked for a sign-in this profile can't finish, while it is on one
+// of their sites: the identity provider shows it without navigating.
+const SIGN_IN_WALL_POLL_MS = 2000;
 const MIN_VIEWPORT = 200;
 const MAX_VIEWPORT_WIDTH = 3840;
 const MAX_VIEWPORT_HEIGHT = 2160;
@@ -286,6 +290,9 @@ class MacChromeViewer extends EventEmitter {
     quality = VIEWER_JPEG_QUALITY,
     viewport = null,
     now = Date.now,
+    // Opens an Okta Verify link on this Mac (oktaVerify.js); absent, the link stays Chrome's.
+    openOktaVerify = null,
+    wallPollMs = SIGN_IN_WALL_POLL_MS,
   }) {
     super();
     this.connection = connection;
@@ -295,6 +302,12 @@ class MacChromeViewer extends EventEmitter {
     this.log = log;
     this.quality = quality;
     this.now = now;
+    this.openOktaVerify = openOktaVerify;
+    this.wallPollMs = wallPollMs;
+    // The shown page's address, and the sign-in wall it shows as last told to the pane.
+    this.pageUrl = "";
+    this.signInWall = null;
+    this.wallTimer = null;
 
     this.closed = false;
     this.page = null;
@@ -316,8 +329,11 @@ class MacChromeViewer extends EventEmitter {
     this.stateAgain = false;
     // Set while this viewer switches tabs, when the shown tab is about to change under it.
     this.showing = 0;
+    // The tab last asked for, which the shown one (`targetId`) catches up to as switches run.
+    this.requestedTarget = null;
+    this.shownFrames = new Set();
     this.replacing = null;
-    this.requests = { opened: new Map(), failed: new Set() };
+    this.requests = { opened: new Map(), failed: new Set(), pending: new Set() };
 
     this.onPageMessage = (_event, method, params) => this.pageEvent(method, params);
     this.onPageDetach = (_event, reason) => this.pageDetached(reason);
@@ -327,6 +343,8 @@ class MacChromeViewer extends EventEmitter {
       if (changedSessionId === this.sessionId) outsideStep(() => this.tabsChanged());
     };
     this.onConnectionClose = () => this.close(VIEWER_CLOSE.failed, "Mac Chrome exited");
+    this.onBrowserEvent = (method, params, eventSessionId) =>
+      this.browserEvent(method, params, eventSessionId);
     this.ackTimer = null;
   }
 
@@ -336,8 +354,11 @@ class MacChromeViewer extends EventEmitter {
     this.port.on("close", () => this.close());
     this.port.start();
     this.connection.on("close", this.onConnectionClose);
+    this.connection.on("event", this.onBrowserEvent);
     this.tabs.on?.("changed", this.onTabsChanged);
     this.ackTimer = setInterval(() => this.ackStale(), ACK_TIMEOUT_MS / 2);
+    this.wallTimer = setInterval(() => void this.checkSignInWall(), this.wallPollMs);
+    this.wallTimer.unref?.();
     // A viewer never keeps the app alive on its own.
     this.ackTimer.unref?.();
     // The tab the agent acts in (shown, else last used, else first), so opening the pane moves neither.
@@ -421,6 +442,8 @@ class MacChromeViewer extends EventEmitter {
     }
     this.page = null;
     this.targetId = targetId;
+    // The shown page's frames, its main frame (the target's id) and child frames, for downloads.
+    this.shownFrames = new Set([targetId]);
     const page = await this.connection.attachToTarget(targetId);
     if (this.closed || this.targetId !== targetId) {
       await page.detach().catch(() => {});
@@ -431,6 +454,9 @@ class MacChromeViewer extends EventEmitter {
     page.on("detach", this.onPageDetach);
     this.tabs.setShownTab?.(this.sessionId, targetId);
     await this.cdp("Page.enable");
+    // Frames already loaded; later ones are heard as they attach.
+    const tree = await this.cdp("Page.getFrameTree").catch(() => null);
+    this.noteFrames(tree?.frameTree);
     await this.connection.send("Target.activateTarget", { targetId }).catch(() => {});
     await this.applyViewport();
     await this.startScreencast();
@@ -514,6 +540,7 @@ class MacChromeViewer extends EventEmitter {
       const index = history?.currentIndex ?? 0;
       const shownInfo = infoById.get(this.targetId) ?? {};
       const current = entries[index] ?? {};
+      this.pageUrl = current.url ?? shownInfo.url ?? "";
       this.sendJson({
         type: "state",
         url: current.url ?? shownInfo.url ?? "",
@@ -541,8 +568,22 @@ class MacChromeViewer extends EventEmitter {
     }
   }
 
+  noteFrames(node) {
+    if (!node?.frame?.id) return;
+    this.shownFrames.add(node.frame.id);
+    for (const child of node.childFrames ?? []) this.noteFrames(child);
+  }
+
   pageEvent(method, params) {
     if (this.closed) return;
+    if (method === "Page.frameAttached" && typeof params?.frameId === "string") {
+      this.shownFrames.add(params.frameId);
+      return;
+    }
+    if (method === "Page.frameDetached" && params?.frameId !== this.targetId) {
+      this.shownFrames.delete(params?.frameId);
+      return;
+    }
     if (method === "Page.screencastFrame") {
       if (!this.screencasting) return;
       this.seq += 1;
@@ -573,6 +614,56 @@ class MacChromeViewer extends EventEmitter {
       void this.still();
     } else if (method === "Page.navigatedWithinDocument") {
       void this.sendState();
+    } else if (method === "Page.javascriptDialogOpening") {
+      this.answerDialog(params);
+    } else if (method === "Page.frameRequestedNavigation") {
+      void this.handOffAppLink(params?.url);
+    }
+  }
+
+  // Headless Chrome can't ask to open another app, so an Okta sign-in would wait for good:
+  // the shown page's Okta Verify link, and no other app link, opens on this Mac.
+  async handOffAppLink(url) {
+    if (!this.openOktaVerify || !isOktaVerifyLink(url)) return;
+    const opened = await this.openOktaVerify(url).catch(() => "failed");
+    if (opened === "opened") this.notice("Opening Okta Verify on this Mac…");
+  }
+
+  /** Tell the pane when the shown page refuses this Chrome profile, and when it stops. */
+  async checkSignInWall() {
+    if (this.closed || !this.page) return;
+    const walls = signInWallsFor(this.pageUrl);
+    let wall = null;
+    if (walls.length > 0) {
+      const result = await this.cdp("Runtime.evaluate", {
+        expression: wallCheckExpression(walls),
+        returnByValue: true,
+      }).catch(() => undefined);
+      if (result === undefined) return;
+      wall = typeof result?.result?.value === "string" ? result.result.value : null;
+    }
+    if (this.closed || wall === this.signInWall) return;
+    this.signInWall = wall;
+    this.sendJson({ type: "sign_in_wall", reason: wall });
+  }
+
+  // A screencast can't show a dialog and an open one stops the page, so it's answered as the
+  // runner's viewer does. In an agent's tab the agent's guard may answer first; that's the same.
+  answerDialog(params) {
+    const kind = typeof params?.type === "string" ? params.type : "dialog";
+    const accept = kind === "alert" || kind === "beforeunload";
+    this.cdp("Page.handleJavaScriptDialog", { accept }).catch(() => {});
+    this.notice(
+      `The page opened a dialog (${kind}), which was ${accept ? "accepted" : "dismissed"}.`,
+    );
+  }
+
+  // Chrome refuses every download (macChromeAgent.js); the agent hears of one in its own tabs,
+  // and the pane says so for the tab it shows, which the agent may never have used.
+  browserEvent(method, params, sessionId) {
+    if (this.closed || sessionId || method !== "Browser.downloadWillBegin") return;
+    if (this.shownFrames.has(params?.frameId)) {
+      this.notice("The page tried to download a file; the desktop blocked it.");
     }
   }
 
@@ -620,14 +711,17 @@ class MacChromeViewer extends EventEmitter {
   }
 
   switchTo(targetId) {
+    this.requestedTarget = targetId;
     // Counted from the moment it's queued, so an agent's pick seen meanwhile doesn't undo it.
     this.showing += 1;
-    return this.serially(`show:${targetId}`, () =>
+    return this.serially(`show:${targetId}`, () => {
+      // Asked for something else since: that switch, queued after this one, shows it.
+      if (this.requestedTarget !== targetId) return null;
       // A tab that can't be shown leaves nothing to stream: the pane reattaches.
-      this.show(targetId).catch((error) => {
+      return this.show(targetId).catch((error) => {
         this.close(VIEWER_CLOSE.failed, `Mac Chrome tab: ${error.message}`);
-      }),
-    ).finally(() => {
+      });
+    }).finally(() => {
       this.showing -= 1;
     });
   }
@@ -637,7 +731,8 @@ class MacChromeViewer extends EventEmitter {
       this.failTabAction("select_tab", typeof id === "string" ? id : null, "That tab is gone.");
       return;
     }
-    if (id !== this.targetId) await this.switchTo(id);
+    // Against the latest pick, not the shown tab: a switch still under way is about to change it.
+    if (id !== (this.requestedTarget ?? this.targetId)) await this.switchTo(id);
   }
 
   async newTab(message) {
@@ -645,25 +740,42 @@ class MacChromeViewer extends EventEmitter {
       typeof message.request_id === "string" && REQUEST_ID_RE.test(message.request_id)
         ? message.request_id
         : null;
-    // A request asked again on this connection opens no second tab.
-    if (requestId && (this.requests.opened.has(requestId) || this.requests.failed.has(requestId))) {
+    // A request asked again on this connection opens no second tab, even while the first opens.
+    const { opened, failed, pending } = this.requests;
+    if (requestId && (opened.has(requestId) || failed.has(requestId) || pending.has(requestId))) {
       void this.sendState();
       return;
     }
+    if (requestId) pending.add(requestId);
     const url = message.url === undefined ? BLANK_URL : viewerNavigableUrl(message.url);
     try {
       if (url === null) throw new Error("Only http and https pages open here.");
-      // Tabs open blank; the page is navigated once it's shown, like a typed address.
+      // Tabs open blank and then load the page, like a typed address. The load is the request's
+      // own: a later pick may show another tab first, and this one still gets its page.
       const targetId = await this.tabs.openTab(this.sessionId);
       if (requestId) this.remember(this.requests.opened, requestId, targetId);
       await this.switchTo(targetId);
-      if (url !== BLANK_URL && this.targetId === targetId) {
-        await this.cdp("Page.navigate", { url });
-      }
+      if (url !== BLANK_URL) await this.navigateTab(targetId, url);
     } catch (error) {
       if (requestId) this.remember(this.requests.failed, requestId);
       this.failTabAction("new_tab", null, `The tab couldn't open: ${error.message}`);
       void this.sendState();
+    } finally {
+      if (requestId) pending.delete(requestId);
+    }
+  }
+
+  /** Load `url` in the session's tab `targetId`, through the shown page or a session of its own. */
+  async navigateTab(targetId, url) {
+    if (this.targetId === targetId && this.page) {
+      await this.cdp("Page.navigate", { url });
+      return;
+    }
+    const page = await this.connection.attachToTarget(targetId);
+    try {
+      await page.sendCommand("Page.navigate", { url });
+    } finally {
+      await page.detach().catch(() => {});
     }
   }
 
@@ -690,7 +802,6 @@ class MacChromeViewer extends EventEmitter {
     else void this.sendState();
   }
 
-  /** The shown tab went away: show another of the session's tabs, or a fresh blank one. */
   /**
    * Show another tab in place of one that went. A close, the tab list's change and the page's
    * detach all ask for this; they share one switch rather than reattaching three times.
@@ -823,7 +934,9 @@ class MacChromeViewer extends EventEmitter {
     this.post({ macChromeClose: true, code, reason });
     this.closed = true;
     clearInterval(this.ackTimer);
+    clearInterval(this.wallTimer);
     this.connection.off("close", this.onConnectionClose);
+    this.connection.off("event", this.onBrowserEvent);
     this.tabs.off?.("changed", this.onTabsChanged);
     try {
       this.port.close();
