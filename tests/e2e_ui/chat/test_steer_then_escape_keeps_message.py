@@ -118,8 +118,10 @@ def test_codex_steer_sent_while_app_server_drains_reaches_codex(
         timeout_s=120.0,
     )
     expect(stopped_card).to_have_count(0)
-    poll_until(lambda: _model_requests_containing(mock_llm_server_url, steer), timeout_s=120.0)
-    expect(page.locator(_USER, has_text=steer)).to_have_count(1)
+    expect(page.locator(_ASSISTANT, has_text=f"answered-{token}")).to_be_visible(timeout=120_000)
+    steer_bubble = page.locator(_USER, has_text=steer)
+    expect(steer_bubble).to_have_count(1)
+    expect(steer_bubble).not_to_contain_text(_PENDING_STEER_HINT)
     assert _saved_user_messages_containing(base_url, session_id, steer) == 1
 
 
