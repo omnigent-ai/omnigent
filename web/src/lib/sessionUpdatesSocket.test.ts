@@ -313,6 +313,8 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
   it("sends no host key when host routing is off, even with a modal host known", async () => {
     vi.resetModules();
     vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "false");
+    // Workspace mode turns routing on too; the dev config sets it from a workspace server URL.
+    vi.stubEnv("VITE_DATABRICKS_WORKSPACE", "false");
     const { resolveModalHost, setSessionHost } = await import("./sessionHost");
     const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
     setSessionHost("sess_oss", "host_oss");
