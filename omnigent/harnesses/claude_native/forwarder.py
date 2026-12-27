@@ -37,11 +37,13 @@ from omnigent.harnesses.claude_native.bridge import (
     HookReadResult,
     PaneSignals,
     ResumeCostBaseline,
+    TranscriptCostTally,
     TranscriptReadResult,
     _display_text,
+    _JsonlReadResult,
+    _read_complete_jsonl_records,
     _transcript_items_from_entry,
     _transcript_timestamp,
-    compute_transcript_cumulative_cost,
     inject_interrupt,
     read_active_session_id,
     read_bridge_id,
@@ -57,6 +59,7 @@ from omnigent.harnesses.claude_native.bridge import (
     read_transcript_items_since_with_position,
     read_transcript_path,
     stop_hook_feedback_cancels,
+    tally_transcript_cost,
     transcript_has_forked_from_marker,
     transcript_has_recent_local_command,
     url_component,
@@ -1172,16 +1175,20 @@ class _TranscriptCostCacheEntry:
 
     The cost is recomputed only when the file's byte size changes, so the
     forwarder doesn't re-parse an unchanged transcript on every (0.25s)
-    poll. Append-only JSONL makes byte size a sound cache key.
+    poll. Growth prices only the appended records unless the bytes before
+    the tallied offset changed, as a compaction rewrite does.
 
     :param size: File size in bytes when ``cost_usd`` was computed,
         e.g. ``81920``.
     :param cost_usd: Cumulative USD cost computed from the transcript at
         that size, or ``None`` when nothing could be priced.
+    :param tally: Per-response costs priced so far, continued when the
+        transcript grows.
     """
 
     size: int
     cost_usd: float | None
+    tally: TranscriptCostTally | None = None
 
 
 @dataclass
@@ -3151,30 +3158,44 @@ def _tool_use_ids_in_transcript(
     transcript_path: Path,
     *,
     include_sidechains: bool,
-) -> set[str] | None:
-    """Return assistant tool-use ids from a Claude transcript.
+) -> tuple[frozenset[str], _JsonlReadResult] | None:
+    """Return assistant spawn tool-use ids from a Claude transcript's complete records.
 
-    A partial trailing record is ignored because Claude may still be writing it;
-    the next watcher poll reads the completed record.
+    Resumes after this path's spawn-id memo entry for the same sidechain mode,
+    which :func:`_spawn_tool_use_ids_cached` keeps only while the file has grown
+    since that scan; a rewrite caught by the resume check is read from the start.
+    A partial trailing record is left unread because Claude may still be writing
+    it; the next watcher poll reads the completed record.
 
     :param transcript_path: Claude JSONL transcript to inspect.
     :param include_sidechains: Whether records mirrored from child agents
         belong to this transcript owner.
-    :returns: Tool-use ids owned by this transcript, or ``None`` when the file
-        could not be read so the caller retries on the next poll.
+    :returns: Every spawn tool-use id in the transcript and the read's result,
+        or ``None`` when the file could not be read so the caller retries on
+        the next poll.
     """
+    with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+        previous = _SPAWN_TOOL_USE_ID_CACHE.get(transcript_path)
+    if previous is not None and previous.include_sidechains != include_sidechains:
+        previous = None
     try:
-        # ``errors="replace"`` tolerates a snapshot that ends mid-multibyte char
-        # while Claude is writing; the mangled tail line fails JSON parse below
-        # and is skipped, and the completed record is read on the next poll.
-        lines = transcript_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        read_result = _read_complete_jsonl_records(
+            transcript_path,
+            byte_offset=previous.byte_offset if previous is not None else 0,
+            start_line=0,
+            resume_check=previous.tail if previous is not None else b"",
+        )
     except OSError:
         return None
+    if read_result.os_error is not None:
+        return None
     tool_use_ids: set[str] = set()
-    for line in lines:
+    for jsonl_record in read_result.records:
+        if jsonl_record.text is None:
+            continue
         try:
-            record = json.loads(line)
-        except (json.JSONDecodeError, TypeError):
+            record = json.loads(jsonl_record.text)
+        except json.JSONDecodeError:
             continue
         if not isinstance(record, dict):
             continue
@@ -3197,17 +3218,25 @@ def _tool_use_ids_in_transcript(
             tool_use_id = block.get("id")
             if isinstance(tool_use_id, str) and tool_use_id:
                 tool_use_ids.add(tool_use_id)
-    return tool_use_ids
+    if previous is not None and not read_result.restarted:
+        return previous.tool_use_ids | tool_use_ids, read_result
+    return frozenset(tool_use_ids), read_result
 
 
 @dataclass(frozen=True)
 class _TranscriptSpawnIdCacheEntry:
-    """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode."""
+    """Spawn tool-use IDs cached for a transcript's size, mtime and sidechain mode.
+
+    ``byte_offset`` follows the last complete record scanned, where a grown
+    transcript's next scan resumes while ``tail`` still precedes it.
+    """
 
     size: int
     mtime_ns: int
     include_sidechains: bool
     tool_use_ids: frozenset[str]
+    byte_offset: int = 0
+    tail: bytes = b""
 
 
 # Spawn-id memo keyed by transcript path: an unregistered meta re-runs
@@ -3226,6 +3255,9 @@ def _spawn_tool_use_ids_cached(
     """
     :func:`_tool_use_ids_in_transcript`, rescanning only when the file changed.
 
+    A file that grew with the bytes before the previous scan's end unchanged
+    is scanned from there; any other change rescans it from the start.
+
     :param transcript_path: Claude JSONL transcript to inspect.
     :param include_sidechains: Forwarded to :func:`_tool_use_ids_in_transcript`.
     :returns: Spawn tool-use ids owned by this transcript; empty when it
@@ -3239,33 +3271,123 @@ def _spawn_tool_use_ids_cached(
         return frozenset()
     with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
         cached = _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
-        if (
-            cached is not None
-            and cached.size == stat.st_size
-            and cached.mtime_ns == stat.st_mtime_ns
-            and cached.include_sidechains == include_sidechains
-        ):
-            # Re-insert so the entry is the most recently used.
-            _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
-            return cached.tool_use_ids
+        if cached is not None and cached.include_sidechains == include_sidechains:
+            if cached.size == stat.st_size and cached.mtime_ns == stat.st_mtime_ns:
+                # Re-insert so the entry is the most recently used.
+                _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
+                return cached.tool_use_ids
+            if cached.size < stat.st_size:
+                # Kept so the scan resumes after it.
+                _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = cached
     # Stat before read: a write landing in between is filed under the older
-    # stat, so the next poll sees a changed file and rescans.
+    # stat, so the next poll sees a changed file and scans it.
     scanned = _tool_use_ids_in_transcript(transcript_path, include_sidechains=include_sidechains)
     if scanned is None:
         # A failed read is not an empty transcript; leave it uncached so the
         # next poll retries instead of trusting an empty result.
         return frozenset()
-    tool_use_ids = frozenset(scanned)
+    tool_use_ids, read_result = scanned
     with _SPAWN_TOOL_USE_ID_CACHE_LOCK:
+        _SPAWN_TOOL_USE_ID_CACHE.pop(transcript_path, None)
         _SPAWN_TOOL_USE_ID_CACHE[transcript_path] = _TranscriptSpawnIdCacheEntry(
             size=stat.st_size,
             mtime_ns=stat.st_mtime_ns,
             include_sidechains=include_sidechains,
             tool_use_ids=tool_use_ids,
+            byte_offset=read_result.byte_offset,
+            tail=read_result.tail,
         )
         while len(_SPAWN_TOOL_USE_ID_CACHE) > _SPAWN_TOOL_USE_ID_CACHE_MAX_ENTRIES:
             _SPAWN_TOOL_USE_ID_CACHE.pop(next(iter(_SPAWN_TOOL_USE_ID_CACHE)))
     return tool_use_ids
+
+
+@dataclass
+class _UnresolvedSubagentMeta:
+    """Failed resolve attempts for one unregistered sub-agent ``.meta.json``.
+
+    ``set_aside_inputs`` holds the resolve inputs seen when the attempt budget
+    ran out; the meta is retried only once they differ.
+    """
+
+    attempts: int = 0
+    set_aside_inputs: tuple[object, ...] | None = None
+
+
+# Resolve attempts keyed by meta path, kept per process like the spawn-id memo.
+_UNRESOLVED_SUBAGENT_METAS: dict[Path, _UnresolvedSubagentMeta] = {}
+_UNRESOLVED_SUBAGENT_METAS_LOCK = threading.Lock()
+_UNRESOLVED_SUBAGENT_METAS_MAX_ENTRIES = 1024
+_SUBAGENT_RESOLVE_ATTEMPTS = 8
+
+
+def _file_change_key(path: Path) -> tuple[str, int, int] | tuple[str]:
+    """Name, size and mtime of *path*, or just its name when it cannot be stat'd."""
+    try:
+        stat = path.stat()
+    except OSError:
+        return (path.name,)
+    return (path.name, stat.st_size, stat.st_mtime_ns)
+
+
+def _subagent_resolve_inputs(
+    transcript_path: Path,
+    subagents_dir: Path,
+    meta_paths: list[Path],
+) -> dict[Path, tuple[object, ...]]:
+    """Stat the files resolving each meta reads: the meta itself and every transcript."""
+    transcripts = tuple(
+        _file_change_key(path)
+        for path in [transcript_path, *sorted(subagents_dir.glob("agent-*.jsonl"))]
+    )
+    return {meta_path: (_file_change_key(meta_path), transcripts) for meta_path in meta_paths}
+
+
+def _subagent_meta_set_aside(meta_path: Path, inputs: tuple[object, ...]) -> bool:
+    """Whether *meta_path* used up its resolve attempts and nothing it reads has changed."""
+    with _UNRESOLVED_SUBAGENT_METAS_LOCK:
+        entry = _UNRESOLVED_SUBAGENT_METAS.get(meta_path)
+        return entry is not None and entry.set_aside_inputs == inputs
+
+
+def _record_unresolved_subagent_meta(
+    meta_path: Path,
+    inputs: tuple[object, ...],
+    *,
+    parent_session_id: str,
+    reason: str,
+) -> None:
+    """Count a failed resolve attempt, setting the meta aside with one WARNING at the budget."""
+    with _UNRESOLVED_SUBAGENT_METAS_LOCK:
+        entry = _UNRESOLVED_SUBAGENT_METAS.pop(meta_path, None) or _UnresolvedSubagentMeta()
+        entry.attempts += 1
+        if entry.attempts >= _SUBAGENT_RESOLVE_ATTEMPTS:
+            entry.set_aside_inputs = inputs
+        _UNRESOLVED_SUBAGENT_METAS[meta_path] = entry
+        while len(_UNRESOLVED_SUBAGENT_METAS) > _UNRESOLVED_SUBAGENT_METAS_MAX_ENTRIES:
+            _UNRESOLVED_SUBAGENT_METAS.pop(next(iter(_UNRESOLVED_SUBAGENT_METAS)))
+    if entry.attempts == _SUBAGENT_RESOLVE_ATTEMPTS:
+        subagent_id = _subagent_id_from_meta_path(meta_path)
+        _logger.warning(
+            "Setting aside claude-native sub-agent that did not resolve in %s polls; "
+            "it is retried when its meta or a transcript changes; parent_session=%s "
+            "subagent_id=%s reason=%s",
+            entry.attempts,
+            parent_session_id,
+            subagent_id,
+            reason,
+            extra={
+                "session_id": parent_session_id,
+                "event_name": "claude_subagent_set_aside",
+                "attributes": {"subagent_id": subagent_id, "reason": reason},
+            },
+        )
+
+
+def _forget_unresolved_subagent_meta(meta_path: Path) -> None:
+    """Drop the resolve attempts of a meta that resolved."""
+    with _UNRESOLVED_SUBAGENT_METAS_LOCK:
+        _UNRESOLVED_SUBAGENT_METAS.pop(meta_path, None)
 
 
 def _subagent_own_spawn_tool_use_id(agent_jsonl_path: Path) -> str | None:
@@ -3289,11 +3411,10 @@ def _subagent_parents_by_tool_use(
 ) -> dict[str, str | None]:
     """Correlate Claude spawn tool ids to their immediate transcript owner.
 
-    Scans the root transcript and every ``agent-*.jsonl``, re-reading a file
-    only when its size or mtime changed since the previous scan. The caller
-    only invokes this while unregistered meta files exist; an orphan meta whose
-    spawn record never lands therefore costs one ``stat`` per transcript per
-    poll rather than a full re-parse of every file.
+    Scans the root transcript and every ``agent-*.jsonl``, reading a file
+    only when its size or mtime changed since the previous scan, and a grown
+    file only from where that scan stopped. The caller only invokes this while
+    an unregistered meta is due for a resolve attempt.
     """
     owners: dict[str, str | None] = {}
     ambiguous: set[str] = set()
@@ -3396,6 +3517,29 @@ async def _forward_available_subagents(
         if (sid := _subagent_id_from_meta_path(path)) not in updated.subagents
         and start_retry_tracker.retry_delay_s(f"subagent_start:{sid}") is None
     ]
+    # Stat before reading, so a write landing during this pass makes the next one retry.
+    resolve_inputs = (
+        await asyncio.to_thread(
+            _subagent_resolve_inputs, transcript_path, subagents_dir, candidate_meta_paths
+        )
+        if candidate_meta_paths
+        else {}
+    )
+    registered_count = len(updated.subagents)
+    candidate_meta_paths = [
+        path
+        for path in candidate_meta_paths
+        if not _subagent_meta_set_aside(path, (*resolve_inputs[path], registered_count))
+    ]
+
+    def record_unresolved(meta_path: Path, reason: str) -> None:
+        _record_unresolved_subagent_meta(
+            meta_path,
+            (*resolve_inputs[meta_path], registered_count),
+            parent_session_id=parent_session_id,
+            reason=reason,
+        )
+
     parents_by_tool_use = (
         await asyncio.to_thread(
             _subagent_parents_by_tool_use,
@@ -3409,6 +3553,7 @@ async def _forward_available_subagents(
     for meta_path in candidate_meta_paths:
         meta = await asyncio.to_thread(_read_subagent_meta, meta_path)
         if meta is None:
+            record_unresolved(meta_path, "unreadable_meta")
             continue
         tool_use_id = meta.get("toolUseId")
         if "parentAgentId" in meta:
@@ -3429,6 +3574,7 @@ async def _forward_available_subagents(
                 _subagent_id_from_meta_path(meta_path),
                 tool_use_id,
             )
+            record_unresolved(meta_path, "spawn_not_found")
             continue
         pending.append((meta_path, meta, parent_subagent_id))
 
@@ -3592,8 +3738,15 @@ async def _forward_available_subagents(
                     parent_session_id,
                     [_subagent_id_from_meta_path(path) for path, _, _ in deferred],
                 )
+            for meta_path, _, parent_subagent_id in deferred:
+                # A parent awaiting its own start retry is still progressing.
+                if not start_retry_tracker.has_retry_state(f"subagent_start:{parent_subagent_id}"):
+                    record_unresolved(meta_path, "parent_not_registered")
             break
         pending = deferred
+    for meta_path in candidate_meta_paths:
+        if _subagent_id_from_meta_path(meta_path) in updated.subagents:
+            _forget_unresolved_subagent_meta(meta_path)
 
     checkpoint = _SubagentStateCheckpoint(bridge_dir, updated)
     semaphore = asyncio.Semaphore(_SUBAGENT_FORWARD_CONCURRENCY)
@@ -3765,16 +3918,15 @@ def _transcript_cost_size_cached(
     """
     Cumulative transcript cost, recomputed only when the file grows.
 
-    Wraps :func:`compute_transcript_cumulative_cost` with a per-process
-    size-keyed cache so an unchanged transcript isn't re-parsed every
-    poll. On a forwarder restart the cache starts empty and the first
-    call recomputes from the full file, so the estimate is correct across
-    restarts (unlike an in-memory running sum, which would lose the
-    pre-restart portion).
+    Wraps :func:`tally_transcript_cost` with a per-process size-keyed
+    cache so an unchanged transcript isn't re-parsed every poll, and a
+    grown one prices only its appended records unless it was rewritten.
+    On a forwarder restart the cache starts empty and the first call
+    prices the full file, so the estimate is correct across restarts.
 
     :param transcript_path: Transcript JSONL path.
     :param include_sidechains: Forwarded to
-        :func:`compute_transcript_cumulative_cost` — ``False`` for a
+        :func:`tally_transcript_cost` — ``False`` for a
         parent transcript (sub-agent records are sidechains counted
         elsewhere), ``True`` for a sub-agent's own transcript.
     :param cache: Per-session cache mapping transcript path to its last
@@ -3789,10 +3941,13 @@ def _transcript_cost_size_cached(
     cached = cache.get(transcript_path)
     if cached is not None and cached.size == size:
         return cached.cost_usd
-    cost = compute_transcript_cumulative_cost(
-        transcript_path, include_sidechains=include_sidechains
+    tally = tally_transcript_cost(
+        transcript_path,
+        include_sidechains=include_sidechains,
+        tally=cached.tally if cached is not None and size > cached.size else None,
     )
-    cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost)
+    cost = tally.cost_usd
+    cache[transcript_path] = _TranscriptCostCacheEntry(size=size, cost_usd=cost, tally=tally)
     return cost
 
 

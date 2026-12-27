@@ -30,6 +30,7 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -546,6 +547,13 @@ def _limit(limit: int) -> int:
     return min(limit, PAGE_MAX)
 
 
+def _metadata_changed(current: dict[str, Any], expected: dict[str, Any] | None) -> bool:
+    """Whether a locked document no longer holds the metadata its caller expected."""
+    return expected is not None and any(
+        current.get(name) != value for name, value in expected.items()
+    )
+
+
 def _require_version(payload: dict[str, Any]) -> None:
     if not isinstance(payload, dict) or type(payload.get("v")) is not int:
         raise BetaStoreError('a payload is a dict with an integer "v"')
@@ -741,6 +749,17 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
     return None if row is None else _readable(row[0], max_decoded_bytes=DECODED_LIMITS.get(row[1]))
 
 
+def require_decoded_limit(kind: str, payload: dict[str, Any], *, label: str) -> None:
+    """Refuse *payload* when its kind's readers would treat it as damaged.
+
+    :raises BetaStoreError: When its JSON is larger than the kind's decoded limit.
+    """
+    limit = DOC_KINDS[kind].max_decoded_bytes
+    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if limit is not None and len(text.encode("utf-8")) > limit:
+        raise BetaStoreError(f"{label} holds at most {limit} bytes")
+
+
 class SqlAlchemyBetaFactoryStore:
     """Beta Factory documents and events, through the shared database engine.
 
@@ -851,13 +870,15 @@ class SqlAlchemyBetaFactoryStore:
         *,
         insert_only: bool = False,
         lease: WorkerLease | None = None,
+        conflict_message: str | None = None,
     ) -> bool:
         """Write a document, replacing one with the same key; ``False`` when gated off.
 
         A new key counts toward its kind's cap and :data:`PROJECT_DOC_CAP`. A claim, or
         a kind that holds one, is refused; :meth:`put_with_claim` writes those.
 
-        With ``insert_only``, an existing key is left untouched and returns False.
+        With ``insert_only``, an existing key is left untouched and returns False, or
+        raises :class:`BetaRevisionConflictError` with *conflict_message*.
         A concurrent insert replays the transaction and checks the key again.
         A leased write raises if its project gate closes.
 
@@ -889,6 +910,8 @@ class SqlAlchemyBetaFactoryStore:
                 ).first()
                 is not None
             ):
+                if conflict_message is not None:
+                    raise BetaRevisionConflictError(conflict_message)
                 return False
             self._upsert(
                 session, workspace, project, spec, raw_key, now, payload, insert_only=insert_only
@@ -900,52 +923,6 @@ class SqlAlchemyBetaFactoryStore:
         except BetaCapError as exc:
             _logger.warning("Refused a beta document over its cap: %s", exc)
             raise
-
-    def put_connection_rule(
-        self,
-        project_id: str,
-        rule_id: str,
-        payload: dict[str, Any],
-        *,
-        expected_revision: int | None,
-        expected_version: int,
-    ) -> bool:
-        """Compare and replace a rule under its document counter's write lock."""
-        project = _project(project_id)
-        spec = _doc_kind("connection_rule", project)
-        raw_key = _key(spec, rule_id)
-        _require_version(payload)
-        if payload["v"] != expected_version:
-            raise BetaRevisionConflictError("The new connection rule has an unsupported version")
-        if payload.get("revision") != (1 if expected_revision is None else expected_revision + 1):
-            raise BetaRevisionConflictError("The next rule revision must advance by one")
-        if not self._gate(project):
-            return False
-        workspace, now = current_workspace_id(), int(self._clock())
-        self._take_write(workspace, project, "connection_rule", spec)
-
-        def write(session: Session) -> bool:
-            # The counter lock also serializes two first inserts of the same rule.
-            self._lock_kind(session, workspace, project, spec, now)
-            row = session.execute(
-                select(*_DOC_COLUMNS)
-                .where(*_doc_pk(workspace, project, spec.code, raw_key))
-                .with_for_update()
-            ).first()
-            current = self._doc(project, "connection_rule", row) if row is not None else None
-            if row is not None and current is None:
-                raise BetaRevisionConflictError("The current connection rule cannot be read")
-            if current is not None and current.payload["v"] != expected_version:
-                raise BetaRevisionConflictError(
-                    "The current connection rule has an unsupported version"
-                )
-            revision = current.payload.get("revision") if current is not None else None
-            if (row is not None and expected_revision is None) or revision != expected_revision:
-                raise BetaRevisionConflictError("The connection rule changed; read it again")
-            self._upsert(session, workspace, project, spec, raw_key, now, payload)
-            return True
-
-        return self._write("save_connection_rule", write)
 
     def append_kpi_revision(
         self,
@@ -1375,40 +1352,77 @@ class SqlAlchemyBetaFactoryStore:
         change: Callable[[dict[str, Any]], dict[str, Any] | None],
         *,
         matches: Callable[[dict[str, Any]], bool] | None = None,
+        renew: bool = False,
+        create: dict[str, Any] | None = None,
+        claim_kind: str | None = None,
+        take_quota: bool = True,
+        conflict_message: str | None = None,
     ) -> bool:
-        """Change an existing payload under its row lock, keeping its original expiry.
+        """Change an existing payload under its row lock, keeping its original expiry
+        unless ``renew`` restarts its kind's time to live from now.
 
         The callback may run again after a transaction retry and must have no other
         effect. None leaves the document alone. Missing or damaged documents are
-        left untouched. Returns whether it changed a document; False when gated off.
+        left untouched, unless ``create`` is written in their place in the same
+        transaction. Returns whether it wrote a document; False when gated off.
         ``matches`` compares the current payload under the same lock before changing it.
+        With *claim_kind*, *kind* holds that claim, and *change* must keep its key.
+        Without *take_quota*, the write doesn't spend a write token. With
+        *conflict_message*, a missing or damaged document, or one ``matches`` refuses,
+        raises :class:`BetaRevisionConflictError` under the lock instead of returning False.
+
+        :raises BetaCapError: When ``create`` would pass a cap. Don't retry it in a loop.
         """
         project = _project(project_id)
-        spec = _doc_kind(kind, project)
+        spec = (
+            _doc_kind(kind, project)
+            if claim_kind is None
+            else _pair(kind, project, claim_kind).holder
+        )
         raw_key = _key(spec, key)
-        _refuse_paired(kind)
+        if claim_kind is None:
+            _refuse_paired(kind)
+        if create is not None:
+            if matches is not None or claim_kind is not None:
+                raise BetaStoreError("create can't be combined with matches or claim_kind")
+            _require_version(create)
         if not self._gate(project):
             return False
         workspace, now = current_workspace_id(), int(self._clock())
-        self._take_write(workspace, project, kind, spec)
+        if take_quota:
+            self._take_write(workspace, project, kind, spec)
         pk = _doc_pk(workspace, project, spec.code, raw_key)
+
+        def refused() -> bool:
+            if conflict_message is not None:
+                raise BetaRevisionConflictError(conflict_message)
+            return False
 
         def write(session: Session) -> bool:
             current = _locked_payload(session, pk)
             if not current:
-                return False
+                if create is None:
+                    return refused()
+                # A concurrent insert of this key replays the transaction, which then
+                # finds that row and runs the change against it.
+                exists = current is not None
+                self._upsert(
+                    session, workspace, project, spec, raw_key, now, create, exists=exists
+                )
+                return True
             if matches is not None and not matches(current):
-                return False
+                return refused()
             changed = change(current)
             if changed is None:
                 return False
             _require_version(changed)
-            session.execute(
-                update(SqlBetaFactoryDoc).where(*pk).values(payload=changed, updated_at=now)
-            )
+            values: dict[str, Any] = {"payload": changed, "updated_at": now}
+            if renew and spec.ttl_days is not None:
+                values["expires_day"] = day_of(now) + spec.ttl_days
+            session.execute(update(SqlBetaFactoryDoc).where(*pk).values(**values))
             return True
 
-        return self._write("update_doc", write)
+        return self._write("update_claim_metadata" if claim_kind else "update_doc", write)
 
     # ── Documents that hold a workspace-wide claim ──────────────────────────
 
@@ -1430,7 +1444,7 @@ class SqlAlchemyBetaFactoryStore:
             metadata,
             claim_kind=claim_kind,
             expected_metadata=expected_metadata,
-            take_quota=True,
+            cleanup=False,
         )
 
     def cleanup_claim_metadata(
@@ -1448,8 +1462,6 @@ class SqlAlchemyBetaFactoryStore:
         Cleanup only changes an existing holder after checking its expected metadata.
         Like deleting a holder, it remains available when the write quota is exhausted.
         """
-        if not expected_metadata:
-            raise BetaStoreError("Claim cleanup requires expected metadata")
         return self._update_claim_metadata(
             project_id,
             kind,
@@ -1457,7 +1469,7 @@ class SqlAlchemyBetaFactoryStore:
             metadata,
             claim_kind=claim_kind,
             expected_metadata=expected_metadata,
-            take_quota=False,
+            cleanup=True,
         )
 
     def _update_claim_metadata(
@@ -1469,36 +1481,22 @@ class SqlAlchemyBetaFactoryStore:
         *,
         claim_kind: str,
         expected_metadata: dict[str, Any] | None,
-        take_quota: bool,
+        cleanup: bool,
     ) -> bool:
-        project = _project(project_id)
-        pair = _pair(kind, project, claim_kind)
-        if pair.key_field in metadata or "v" in metadata:
+        if cleanup and not expected_metadata:
+            raise BetaStoreError("Claim cleanup requires expected metadata")
+        if _pair(kind, _project(project_id), claim_kind).key_field in metadata or "v" in metadata:
             raise BetaStoreError("Claim metadata cannot change its key or version")
-        raw_key = _key(pair.holder, key)
-        if not self._gate(project):
-            return False
-        workspace, now = current_workspace_id(), int(self._clock())
-        if take_quota:
-            self._take_write(workspace, project, kind, pair.holder)
-        pk = _doc_pk(workspace, project, pair.holder.code, raw_key)
 
-        def write(session: Session) -> bool:
-            current = _locked_payload(session, pk)
-            if current is None or current.get("v") != 1:
-                return False
-            if expected_metadata is not None and any(
-                current.get(key) != value for key, value in expected_metadata.items()
-            ):
-                return False
-            changed = {**current, **metadata}
-            _require_version(changed)
-            session.execute(
-                update(SqlBetaFactoryDoc).where(*pk).values(payload=changed, updated_at=now)
-            )
-            return True
+        # A mismatch returns False, not a conflict, so the transaction still commits.
+        def change(current: dict[str, Any]) -> dict[str, Any] | None:
+            if current.get("v") != 1 or _metadata_changed(current, expected_metadata):
+                return None
+            return {**current, **metadata}
 
-        return self._write("update_claim_metadata", write)
+        return self.update_doc(
+            project_id, kind, key, change, claim_kind=claim_kind, take_quota=not cleanup
+        )
 
     def put_with_claim(
         self, project_id: str, kind: str, key: str, payload: dict[str, Any], *, claim_kind: str
@@ -1619,9 +1617,7 @@ class SqlAlchemyBetaFactoryStore:
             current = _locked_payload(session, pk)
             if current is None:
                 return None
-            if expected_metadata is not None and any(
-                current.get(name) != value for name, value in expected_metadata.items()
-            ):
+            if _metadata_changed(current, expected_metadata):
                 raise BetaRevisionConflictError("The document changed before deletion")
             self._release(
                 session, workspace, (project, key), pair, current.get(pair.key_field), now
@@ -2332,8 +2328,8 @@ class SqlAlchemyBetaFactoryStore:
     def purge_steps(self, after: Any = None) -> list[Callable[[], int | PurgeBatch]]:
         """The purge's steps; each call deletes up to :data:`DELETE_BATCH` expired rows.
 
-        Expired documents first, then each registered stream's events past its TTL,
-        one stream per step, then all events past the longest retention period, then
+        Expired documents first, then each registered stream's events past a TTL shorter
+        than the longest, one stream per step, then all events past the longest, then
         abandoned worker leases. Runs across workspaces; callers must hold the global
         purge lease, which sits in ``DEFAULT_WORKSPACE_ID`` (0) so that every pod
         contends for the same one.
@@ -2351,6 +2347,8 @@ class SqlAlchemyBetaFactoryStore:
             *(
                 partial(self._purge_events, stream.code, stream.ttl_days)
                 for stream in EVENT_STREAMS.values()
+                # The catch-all step below already purges a stream kept as long as the longest.
+                if stream.ttl_days < longest
             ),
             partial(self._purge_events, None, longest),
             self._purge_worker_leases,
