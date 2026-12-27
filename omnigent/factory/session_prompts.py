@@ -576,11 +576,12 @@ async def _receive_prompt_answer(
     with factory.bounded_session_reads(_ANSWER_AUTHORIZATION_LABEL_KEYS):
         caller, answer, target, client, parents, ancestry = await asyncio.to_thread(authorize)
 
+    identity = pending_elicitations.AnswerEventIdentity()
     found = await to_thread_joined(
         pending_elicitations.lookup,
         answer.elicitation_id,
         conversation_id=target.id,
-        condition=pending_elicitations.require_bounded_answer_event,
+        condition=identity.capture,
     )
     router = app.state.runner_router
     if found is None:
@@ -630,6 +631,7 @@ async def _receive_prompt_answer(
             factory.conversation_store,
             generation=answer.generation,
             pending_event=found[1],
+            pending_condition=identity.matches,
             before_send=before_send,
             deadline_epoch=deadline,
             runner_client=client,

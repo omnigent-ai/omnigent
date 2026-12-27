@@ -743,6 +743,21 @@ def require_bounded_answer_event(event: dict[str, Any]) -> bool:
     return True
 
 
+@dataclass
+class AnswerEventIdentity:
+    """Bind a bounded snapshot to the exact index entry checked before its copy."""
+
+    _event: dict[str, Any] | None = field(default=None, init=False, repr=False)
+
+    def capture(self, event: dict[str, Any]) -> bool:
+        require_bounded_answer_event(event)
+        self._event = event
+        return True
+
+    def matches(self, current: dict[str, Any] | None) -> bool:
+        return self._event is not None and current is self._event
+
+
 def lookup(
     elicitation_id: str,
     *,

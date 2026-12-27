@@ -1640,6 +1640,194 @@ async def test_non_router_cannot_probe_a_remote_target(client_for, db_uri, reque
             await wait
 
 
+@pytest.mark.parametrize("delivery", ["runner", "hook"])
+@pytest.mark.parametrize("change", ["replaced", "resolved"])
+async def test_native_sending_cannot_restore_an_old_opening(
+    client_for,  # noqa: F811
+    db_uri,
+    delivery,
+    change,
+):
+    """A confirmed verdict cannot overwrite a newer or resolved child card while publishing."""
+    from omnigent.server.routes._sessions.helpers import (
+        _publish_elicitation_request_to_ancestors,
+        _publish_elicitation_resolved_to_ancestors,
+    )
+    from omnigent.server.routes._sessions.orchestration import (
+        _publish_and_wait_for_harness_elicitation,
+    )
+    from omnigent.server.schemas import ElicitationRequestParams
+
+    board = await _board(client_for, db_uri)
+    store = board.app.state.factory.conversation_store
+    child = _agent_in(db_uri, None, parent_session_id=board.target, sub_agent_name="worker")
+    sid, eid = child[ORCHESTRATION_SOURCE_HEADER], "elicit_" + uuid.uuid4().hex
+    params = {
+        **PERMISSION,
+        "message": "Original request",
+        "native_delivery": {"state": "pending", "attempt": "original"},
+    }
+    post_started, resume_post = asyncio.Event(), asyncio.Event()
+    publish_started, resume_publish = asyncio.Event(), threading.Event()
+    loop = asyncio.get_running_loop()
+    previous_executor = loop._default_executor
+    executor = None
+    answer = waiter = None
+    observed = []
+    previous_observer = None
+
+    class PublishExecutor(ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            operation = fn.args[0] if isinstance(fn, partial) else fn
+            values = fn.args if isinstance(fn, partial) else args
+            sending = operation is session_stream.publish and any(
+                isinstance(value, dict)
+                and value.get("elicitation_id") == eid
+                and value.get("params", {}).get("native_delivery", {}).get("state") == "sending"
+                for value in values
+            )
+
+            def run():
+                if sending:
+                    loop.call_soon_threadsafe(publish_started.set)
+                    assert resume_publish.wait(10), "The actual sending publish must be released"
+                return fn(*args, **kwargs)
+
+            return super().submit(run)
+
+    async with contextlib.AsyncExitStack() as stack:
+        if delivery == "runner":
+            await stack.enter_async_context(
+                _tunnel(board.client, child, request_gate=("/resolve", post_started, resume_post))
+            )
+            waiter = asyncio.create_task(
+                pending_approvals.wait_for_user_verdict(
+                    elicitation_id=eid,
+                    conversation_id=sid,
+                    publish_event=lambda *_: None,
+                )
+            )
+            await poll_until_async(lambda: pending_approvals.has_pending(sid))
+            session_stream.publish(
+                sid,
+                {"type": "response.elicitation_request", "elicitation_id": eid, "params": params},
+            )
+        else:
+            waiter = asyncio.create_task(
+                _publish_and_wait_for_harness_elicitation(
+                    Request({"type": "http"}, receive=asyncio.Queue().get),
+                    session_id=sid,
+                    params=ElicitationRequestParams.model_validate(params),
+                    timeout_s=30,
+                    elicitation_id=eid,
+                )
+            )
+            await poll_until_async(lambda: eid in _harness_elicitation_registry)
+        event = pending_elicitations.lookup(eid, conversation_id=sid)[1]
+        await asyncio.to_thread(
+            _publish_elicitation_request_to_ancestors,
+            store,
+            sid,
+            event,
+            ancestor_ids=(board.target,),
+        )
+        args = {
+            "session_id": sid,
+            "elicitation_id": eid,
+            "generation": pending_elicitations.snapshot_for(sid, include_generation=True)[0][
+                "generation"
+            ],
+        }
+
+        def observe(session_id, event):
+            if previous_observer is not None:
+                previous_observer(session_id, event)
+            if session_id in (sid, board.target) and event.get("elicitation_id") == eid:
+                observed.append((session_id, event))
+
+        previous_observer = pending_elicitations.set_elicitation_observer(observe)
+        if delivery == "hook":
+            executor = PublishExecutor(max_workers=4)
+            loop.set_default_executor(executor)
+        private = create_session_plane_app(board.app, auth=SharedTokenAuth(TOKEN))
+        plane = await stack.enter_async_context(
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=private), base_url="http://plane")
+        )
+        try:
+            answer = asyncio.create_task(
+                plane.post(
+                    SESSION_PROMPT_ANSWER_PATH,
+                    headers={PLANE_TOKEN_HEADER: TOKEN},
+                    json=_plane_body(board, args).model_dump(),
+                )
+            )
+            await asyncio.wait_for(
+                (post_started if delivery == "runner" else publish_started).wait(), 5
+            )
+            if change == "replaced":
+                later = {
+                    **event,
+                    "params": {
+                        **event["params"],
+                        "message": "Newer request",
+                        "native_delivery": {"state": "pending", "attempt": "replacement"},
+                    },
+                }
+                session_stream.publish(sid, later)
+                await asyncio.to_thread(
+                    _publish_elicitation_request_to_ancestors,
+                    store,
+                    sid,
+                    later,
+                    ancestor_ids=(board.target,),
+                )
+            else:
+                session_stream.publish(
+                    sid,
+                    {
+                        "type": "response.elicitation_resolved",
+                        "elicitation_id": eid,
+                    },
+                )
+                await asyncio.to_thread(
+                    _publish_elicitation_resolved_to_ancestors,
+                    store,
+                    sid,
+                    eid,
+                    ancestor_ids=(board.target,),
+                )
+            expected = {
+                target: pending_elicitations.snapshot_for(target, include_generation=True)
+                for target in (sid, board.target)
+            }
+            observed.clear()
+            resume_post.set()
+            resume_publish.set()
+            response = await answer
+            assert response.status_code == 200 and response.json() == {"outcome": "accepted"}, (
+                response.text
+            )
+            verdict = await waiter
+            assert verdict.approved if delivery == "runner" else verdict.action == "accept"
+            for target in (sid, board.target):
+                assert (
+                    pending_elicitations.snapshot_for(target, include_generation=True)
+                    == expected[target]
+                )
+            assert observed == []
+        finally:
+            resume_post.set()
+            resume_publish.set()
+            if answer is not None:
+                await asyncio.gather(answer, return_exceptions=True)
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+            if executor is not None:
+                loop.set_default_executor(previous_executor)
+                executor.shutdown(wait=True)
+            pending_elicitations.set_elicitation_observer(previous_observer)
+
+
 @pytest.mark.parametrize("pause", ["lookup", "admission"])
 @pytest.mark.parametrize("native", [False, True], ids=["hook", "native-delivery"])
 async def test_reused_hook_during_delivery_lookup_cannot_take_an_old_answer(
@@ -2277,9 +2465,11 @@ async def test_oversized_pending_params_never_copy_or_deliver(
     entry,
     action,
     record_property,
+    caplog,
 ):
     """Router verdicts refuse oversized stored input before copying it under the index lock."""
     board = await _board(client_for, db_uri)
+    caplog.set_level(logging.INFO, logger="omnigent.factory.session_prompts")
     args, future = _park(board, "mcp")
     armed = False
     copied = []
@@ -2347,6 +2537,26 @@ async def test_oversized_pending_params_never_copy_or_deliver(
             assert not isinstance(reply, BaseException), repr(reply)
             error, result = reply
             assert error and "exceeds the router validation budget; answer it in person" in result
+            logs = [
+                record for record in caplog.records if record.message == "Router prompt answer"
+            ]
+            assert len(logs) == 1
+            record = logs[0]
+            assert record.levelno == logging.INFO
+            assert (
+                record.project_id,
+                record.session_id,
+                record.elicitation_id,
+                record.action,
+                record.outcome,
+            ) == (
+                board.project,
+                board.target,
+                args["elicitation_id"],
+                action,
+                "refused",
+            )
+            assert not {"content", "params", "prompt"} & record.__dict__.keys()
         else:
             assert isinstance(reply, httpx.Response), repr(reply)
             assert reply.status_code == 403 and "answer it in person" in reply.text, reply.text
@@ -2387,7 +2597,7 @@ async def test_answer_reuses_its_pending_snapshot(
     expected_copies,
     record_property,
 ):
-    """Router hops copy bounded data once; contention checks need only opening identity."""
+    """Load guard: bound copies under the index lock to one per router hop, none for humans."""
     board = await _board(client_for, db_uri)
     target = board.target
     if entry == "receiver-native-ancestor":

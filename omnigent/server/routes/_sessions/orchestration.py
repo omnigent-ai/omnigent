@@ -3331,17 +3331,20 @@ async def _resolve_native_delivery(
     on_accepted: Callable[[], None] | None = None,
     expected_hook_future: asyncio.Future[ElicitationResult] | None = None,
     expected_hook_event: dict[str, Any] | None = None,
+    pending_condition: Callable[[dict[str, Any] | None], bool] | None = None,
 ) -> bool:
     """Accept one delivery attempt while keeping its card pending for the native receipt."""
     if expected_hook_event is not None:
         entry = (session_id, expected_hook_event)
     elif pending_event is None and on_accepted is not None:
+        identity = pending_elicitations.AnswerEventIdentity()
         entry = await to_thread_joined(
             pending_elicitations.lookup,
             elicitation_id,
             conversation_id=session_id,
-            condition=pending_elicitations.require_bounded_answer_event,
+            condition=identity.capture,
         )
+        pending_condition = identity.matches
     else:
         event = (
             pending_event
@@ -3418,16 +3421,29 @@ async def _resolve_native_delivery(
     else:
         from omnigent.server.child_questions import question_publication_condition
 
+        question_condition = (
+            question_publication_condition(session_id, elicitation_id)
+            if pending_event is not None
+            else None
+        )
+        applied = False
+
+        def publish_if_current(current: dict[str, Any] | None) -> bool:
+            nonlocal applied
+            applied = (pending_condition is None or pending_condition(current)) and (
+                question_condition is None or question_condition(current)
+            )
+            return applied
+
         await to_thread_joined(
             session_stream.publish,
             session_id,
             waiting,
-            pending_condition=(
-                question_publication_condition(session_id, elicitation_id)
-                if pending_event is not None
-                else None
-            ),
+            pending_condition=publish_if_current,
         )
+        if not applied:
+            # A receipt or replacement owns both the child card and its ancestor mirrors.
+            return True
     if conversation_store is not None:
         publication = asyncio.to_thread(
             _publish_elicitation_request_to_ancestors,
@@ -3452,6 +3468,7 @@ async def _resolve_elicitation(
     *,
     generation: str | None = None,
     pending_event: dict[str, Any] | None = None,
+    pending_condition: Callable[[dict[str, Any] | None], bool] | None = None,
     before_send: Callable[[], Awaitable[str | None]] | None = None,
     deadline_epoch: float | None = None,
     runner_client: httpx.AsyncClient | None = None,
@@ -3623,16 +3640,19 @@ async def _resolve_elicitation(
         ):
             return "stale"
         if pending_event is None:
+            identity = pending_elicitations.AnswerEventIdentity()
             entry = await to_thread_joined(
                 pending_elicitations.lookup,
                 elicitation_id,
                 conversation_id=session_id,
-                condition=pending_elicitations.require_bounded_answer_event,
+                condition=identity.capture,
             )
             if entry is None:
                 return "stale"
             pending_event = entry[1]
+            pending_condition = identity.matches
         kwargs["expected_hook_event"] = pending_event
+        kwargs["pending_condition"] = pending_condition
         accepted = False
 
         def committed() -> None:
@@ -3764,6 +3784,7 @@ async def _resolve_elicitation_impl(
     on_accepted: Callable[[], None] | None = None,
     expected_hook_future: asyncio.Future[ElicitationResult] | None = None,
     expected_hook_event: dict[str, Any] | None = None,
+    pending_condition: Callable[[dict[str, Any] | None], bool] | None = None,
     forward_parent_answer: Callable[[], Awaitable[bool]] | None = None,
 ) -> Literal["stale", "not_delivered"] | None:
     """
@@ -3906,6 +3927,7 @@ async def _resolve_elicitation_impl(
             on_accepted=on_accepted,
             expected_hook_future=expected_hook_future,
             expected_hook_event=expected_hook_event,
+            pending_condition=pending_condition,
         ):
             question_resolution_complete = True
             return None
