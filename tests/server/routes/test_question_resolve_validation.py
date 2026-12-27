@@ -51,7 +51,9 @@ def resolved(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     """Record what reaches the shared resolver instead of resolving anything."""
     calls: list[dict[str, Any]] = []
 
-    async def _resolve(_session: str, data: dict[str, Any], *_args: object) -> None:
+    async def _resolve(
+        _session: str, data: dict[str, Any], *_args: object, **_kwargs: object
+    ) -> None:
         calls.append(data)
 
     async def _no_writes(*_args: object) -> None:
