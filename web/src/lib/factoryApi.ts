@@ -387,6 +387,7 @@ export interface TicketEvent {
 export interface TicketSession {
   session_id: string;
   involvement: string | null;
+  state?: string;
 }
 
 /**
@@ -1364,7 +1365,9 @@ export function listTicketSessions(
   ticketId: string,
   after: string | null = null,
 ): Promise<Page<TicketSession>> {
-  return request(ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE })}`));
+  return request(
+    ticketPath(projectId, ticketId, `/sessions${query({ after, limit: PAGE, names: "true" })}`),
+  );
 }
 
 export interface TicketSignOffs {

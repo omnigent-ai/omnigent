@@ -229,12 +229,14 @@ function statusText(
 function SessionCard({
   card,
   askStatus,
+  linkedState,
   returnFocus,
   onFocusReturned,
 }: {
   card: TicketRoleCard & { sessionId: string };
   /** Shown when the card's session raised the ticket's open question and has no other status. */
   askStatus: string | null;
+  linkedState?: string;
   /** Its chat just closed, so focus comes back here once. */
   returnFocus: boolean;
   onFocusReturned?: () => void;
@@ -257,9 +259,16 @@ function SessionCard({
   const respond = live && state?.kind === "awaiting";
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
   const sessionStatus = statusText(unavailable, session ?? undefined, state?.kind);
+  const promptWaiting =
+    respond &&
+    state?.kind === "awaiting" &&
+    state.count > 0 &&
+    linkedState === "waiting on a prompt";
   const status =
     respond && state?.kind === "awaiting"
-      ? awaitingStateCopy(state).label
+      ? promptWaiting
+        ? "Waiting on a prompt"
+        : awaitingStateCopy(state).label
       : live && askStatus && !sessionStatus
         ? askStatus
         : sessionStatus;
@@ -372,6 +381,7 @@ export function FactoryTicketRoles({
     else void sessions.refetch();
   }
   const links = sessions.data?.pages.flatMap((page) => page.data) ?? [];
+  const linkedStates = new Map(links.map((link) => [link.session_id, link.state]));
   // Only a question raised by a session marks that session's card.
   const askSessionId = ask?.reason === "question" ? (ask.raised_by_session_id ?? null) : null;
   const cards = ticketRoleCards({ identities: identities.data, links, labels, askSessionId });
@@ -411,6 +421,7 @@ export function FactoryTicketRoles({
               <SessionCard
                 card={{ ...card, sessionId: card.sessionId }}
                 askStatus={card.sessionId === askSessionId ? askStatus : null}
+                linkedState={linkedStates.get(card.sessionId)}
                 returnFocus={card.sessionId === returnFocusSessionId}
                 onFocusReturned={onFocusReturned}
               />
