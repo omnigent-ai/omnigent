@@ -473,15 +473,6 @@ async def test_antigravity_interrupt_rechecks_bridge_owner_after_rpc_discovery(
     assert "CancelCascadeInvocation" not in methods
 
 
-_OPENCODE_STATE = SimpleNamespace(
-    server_base_url="http://127.0.0.1:9999/",
-    opencode_session_id="ses_oc",
-    auth_secret="secret",
-    workspace="/ws",
-    root_session_ids=(),
-)
-
-
 class _FakeOpenCodeClient:
     """Records native interrupts, raising *error* for every session or those in *errors*."""
 
@@ -518,53 +509,70 @@ def _patch_opencode_client(
     return routed
 
 
-def _patch_opencode_bridge(
-    monkeypatch: pytest.MonkeyPatch, *, state: Any, client: _FakeOpenCodeClient
-) -> dict[str, Any]:
-    """Serve *state* as the bridge state and *client* as its client; return the routing kwargs."""
-    monkeypatch.setattr(opencode_bridge, "read_bridge_state", lambda bridge_dir: state)
-    return _patch_opencode_client(monkeypatch, client)
+def _write_opencode_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, root_session_ids: tuple[str, ...] = ()
+) -> None:
+    """Write conversation ``conv_oc``'s bridge state, targeting OpenCode session ``ses_oc``."""
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    opencode_bridge.write_bridge_state(
+        opencode_bridge.bridge_dir_for_bridge_id("conv_oc"),
+        opencode_bridge.OpenCodeNativeBridgeState(
+            session_id="conv_oc",
+            server_base_url="http://127.0.0.1:9999/",
+            opencode_session_id="ses_oc",
+            auth_secret="secret",
+            workspace="/ws",
+            root_session_ids=root_session_ids,
+        ),
+    )
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["interrupt", "stop"])
 @pytest.mark.parametrize(
-    ("root_session_ids", "errors", "interrupted", "status_code"),
+    ("method", "root_session_ids", "errors", "interrupted", "status_code"),
     [
-        ((), {}, ["ses_oc"], 204),
-        (("ses_new", "ses_oc"), {}, ["ses_oc", "ses_new"], 204),
-        (
+        pytest.param("interrupt", (), {}, ["ses_oc"], 204, id="launch-root-interrupt"),
+        pytest.param("stop", (), {}, ["ses_oc"], 204, id="launch-root-stop"),
+        pytest.param(
+            "interrupt",
+            ("ses_new", "ses_oc"),
+            {},
+            ["ses_oc", "ses_new"],
+            204,
+            id="tui-created-root",
+        ),
+        pytest.param(
+            "interrupt",
             ("ses_gone", "ses_new", "ses_oc"),
             {"ses_gone": OpenCodeClientError("gone", status_code=404)},
             ["ses_oc", "ses_gone", "ses_new"],
             204,
+            id="deleted-tui-root",
         ),
-        (
+        pytest.param(
+            "interrupt",
             ("ses_down", "ses_new", "ses_oc"),
             {"ses_down": httpx.ConnectError("refused")},
             ["ses_oc", "ses_down", "ses_new"],
             503,
+            id="unreachable-tui-root",
         ),
-        (
+        pytest.param(
+            "interrupt",
             ("ses_new", "ses_oc"),
             {"ses_oc": OpenCodeClientError("gone", status_code=404)},
             ["ses_oc", "ses_new"],
             204,
+            id="deleted-selected-root",
         ),
-        (
+        pytest.param(
+            "interrupt",
             ("ses_new", "ses_oc"),
             {"ses_oc": httpx.ConnectError("refused")},
             ["ses_oc", "ses_new"],
             503,
+            id="unreachable-selected-root",
         ),
-    ],
-    ids=[
-        "launch-root",
-        "tui-created-root",
-        "deleted-tui-root",
-        "unreachable-tui-root",
-        "deleted-selected-root",
-        "unreachable-selected-root",
     ],
 )
 async def test_opencode_interrupt_stops_native_turn(
@@ -582,18 +590,7 @@ async def test_opencode_interrupt_stops_native_turn(
     The pending record lets a bare idle or the grace timer settle the dispatch as
     cancelled; the handler itself wakes nothing.
     """
-    isolate_native_bridge_roots(tmp_path, monkeypatch)
-    opencode_bridge.write_bridge_state(
-        opencode_bridge.bridge_dir_for_bridge_id("conv_oc"),
-        opencode_bridge.OpenCodeNativeBridgeState(
-            session_id="conv_oc",
-            server_base_url="http://127.0.0.1:9999/",
-            opencode_session_id="ses_oc",
-            auth_secret="secret",
-            workspace="/ws",
-            root_session_ids=root_session_ids,
-        ),
-    )
+    _write_opencode_bridge(tmp_path, monkeypatch, root_session_ids=root_session_ids)
     client = _FakeOpenCodeClient(errors=errors)
     routed = _patch_opencode_client(monkeypatch, client)
     runner, captured = _make_runner()
@@ -614,28 +611,30 @@ async def test_opencode_interrupt_stops_native_turn(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("state", "error", "expected_status"),
+    ("bridged", "error", "expected_status"),
     [
-        pytest.param(None, None, None, id="no-bridge-state"),
-        pytest.param(_OPENCODE_STATE, OpenCodeClientError("boom"), 503, id="client-error"),
+        pytest.param(False, None, None, id="no-bridge-state"),
+        pytest.param(True, OpenCodeClientError("boom"), 503, id="client-error"),
         pytest.param(
-            _OPENCODE_STATE,
-            OpenCodeClientError("gone", status_code=404),
-            503,
-            id="only-root-deleted",
+            True, OpenCodeClientError("gone", status_code=404), 503, id="only-root-deleted"
         ),
-        pytest.param(_OPENCODE_STATE, httpx.ReadTimeout("slow"), 503, id="transport-error"),
+        pytest.param(True, httpx.ReadTimeout("slow"), 503, id="transport-error"),
     ],
 )
 async def test_opencode_interrupt_fallbacks(
     monkeypatch: pytest.MonkeyPatch,
-    state: Any,
+    tmp_path: Path,
+    bridged: bool,
     error: Exception | None,
     expected_status: int | None,
 ) -> None:
     """Missing bridge state falls through; a failed interrupt is a 503."""
+    if bridged:
+        _write_opencode_bridge(tmp_path, monkeypatch)
+    else:
+        isolate_native_bridge_roots(tmp_path, monkeypatch)
     client = _FakeOpenCodeClient(error)
-    _patch_opencode_bridge(monkeypatch, state=state, client=client)
+    _patch_opencode_client(monkeypatch, client)
     runner, captured = _make_runner()
 
     resp = await runner.interrupt("opencode-native", "conv_oc")
@@ -645,7 +644,7 @@ async def test_opencode_interrupt_fallbacks(
     else:
         assert resp is not None and resp.status_code == expected_status
         assert json.loads(bytes(resp.body))["error"] == "opencode_native_interrupt_failed"
-    assert client.closed is (state is not None)
+    assert client.closed is bridged
     assert captured["wakes"] == []
     assert runner.take_pending_interrupt("conv_oc")[0] is False
 

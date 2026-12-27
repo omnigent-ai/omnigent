@@ -11,6 +11,7 @@ import sys
 import textwrap
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -154,16 +155,19 @@ def test_concurrent_target_and_model_updates_both_persist(
     }
     first_read_done = threading.Event()
     release_first_update = threading.Event()
-    real_read_bridge_state = bridge.read_bridge_state
+    real_read_text = Path.read_text
     errors: list[BaseException] = []
 
-    def _pause_first_update_after_read(path: Path) -> OpenCodeNativeBridgeState | None:
-        state = real_read_bridge_state(path)
-        if threading.current_thread().name == first_update:
+    def _pause_first_update_after_read(path: Path, *args: Any, **kwargs: Any) -> str:
+        text = real_read_text(path, *args, **kwargs)
+        if (
+            path == bridge.state_path(bridge_dir)
+            and threading.current_thread().name == first_update
+        ):
             first_read_done.set()
             if not release_first_update.wait(timeout=5.0):
                 raise TimeoutError("test did not release the first update")
-        return state
+        return text
 
     def _run_update(name: str) -> None:
         try:
@@ -171,7 +175,7 @@ def test_concurrent_target_and_model_updates_both_persist(
         except BaseException as exc:
             errors.append(exc)
 
-    monkeypatch.setattr(bridge, "read_bridge_state", _pause_first_update_after_read)
+    monkeypatch.setattr(Path, "read_text", _pause_first_update_after_read)
     second_update = "target" if first_update == "model" else "model"
     first_thread = threading.Thread(target=_run_update, args=(first_update,), name=first_update)
     second_thread = threading.Thread(target=_run_update, args=(second_update,), name=second_update)

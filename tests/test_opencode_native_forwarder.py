@@ -1156,6 +1156,21 @@ async def test_shutdown_interrupt_posts_interrupted_then_idle(
     assert _status_edges(server.posts)[-1] == {"status": "idle", "response_id": "msg_1"}
 
 
+async def test_child_shutdown_after_several_steps_names_the_turn_its_edges_carry() -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    await fwd.handle_event(_child_created("ses_child"))
+    await fwd.handle_event(_event("session.execution.started", sessionID="ses_child"))
+    for message_id in ("msg_1", "msg_2"):
+        await fwd.handle_event(_step_started(message_id, sessionID="ses_child"))
+    await fwd.handle_event(_event(_SHUTDOWN[0], sessionID="ses_child", **_SHUTDOWN[1]))
+    assert _datas(server.posts, "external_session_interrupted") == [{"response_id": "msg_1"}]
+    assert _status_edges(server.posts) == [
+        {"status": "running", "response_id": "msg_1"},
+        {"status": "idle", "response_id": "msg_1"},
+    ]
+
+
 @pytest.mark.parametrize("reason", ["user", "shutdown"])
 @pytest.mark.parametrize("session_id", [_SESSION, "ses_child"])
 async def test_interrupt_persists_partial_streamed_text(

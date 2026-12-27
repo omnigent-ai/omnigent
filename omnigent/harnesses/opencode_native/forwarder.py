@@ -140,7 +140,7 @@ class _SessionTurn:
     assistant_message_id: str | None = None
     # Id the turn's ``running`` edge went out with; stamped on every item.
     running_response_id: str | None = None
-    # History message a reconnect found this turn's unfinished execution at.
+    # History message where a reconnect opened this turn's missed execution.
     replay_start_id: str | None = None
     # Model of the step in flight, ``provider/id``.
     step_model: str | None = None
@@ -1003,7 +1003,7 @@ class OpenCodeNativeForwarder:
         if extra:
             merged.update(extra)
         if root and self._root_turn_interrupted:
-            await self._post_interrupted(turn, response_id)
+            await self._post_interrupted(turn)
         if self._bridge_dir is not None and root:
             try:
                 await asyncio.to_thread(
@@ -1569,14 +1569,14 @@ class OpenCodeNativeForwarder:
             if self._is_root(turn):
                 self._root_turn_interrupted = True
             else:
-                await self._post_interrupted(turn, turn.assistant_message_id)
+                await self._post_interrupted(turn)
         await self._end_turn(turn)
 
-    async def _post_interrupted(self, turn: _SessionTurn, response_id: str | None) -> None:
-        """Mark the turn stamped *response_id* as cut short in the web."""
+    async def _post_interrupted(self, turn: _SessionTurn) -> None:
+        """Mark *turn* as cut short in the web, by the id its status edges carry."""
         await self._post_event(
             _EXTERNAL_SESSION_INTERRUPTED,
-            {"response_id": response_id},
+            {"response_id": self._edge_response_id(turn, turn.assistant_message_id)},
             conversation_id=turn.conversation_id,
         )
 
@@ -2111,7 +2111,7 @@ class OpenCodeNativeForwarder:
         # An execution unfinished at startup may be a shutdown leftover; only live events open it.
         in_flight = _in_flight_message_id(listed)
         if in_flight is not None:
-            self.state.mark(self._key("in-flight", in_flight))
+            self.state.mark(self._key("execution", in_flight))
         settled_prefix = True
         for message in listed:
             self._mark_history_message(message)
@@ -2177,8 +2177,9 @@ class OpenCodeNativeForwarder:
         and feeds unseen content through the normal post paths; dedupe keys
         suppress anything already posted. Roots replay together in message id
         (creation) order, so overlapping turns end as they did live, and the
-        newest prompt sent during the gap moves the web target. A root whose
-        newest execution has no ``idle`` yet is running, even with no content.
+        newest prompt sent during the gap moves the web target. A root's turn
+        opens at a prompt delivered during the gap, or at the start of its newest
+        execution when that has no ``idle`` yet, even before any reply content.
         """
         replays: list[_RootHistoryReplay] = []
         for session_id in [sid for sid in self._turns if sid in self._root_session_ids]:
@@ -2191,17 +2192,21 @@ class OpenCodeNativeForwarder:
             key=lambda entry: _str_field(entry[1], "id") or "",
         ):
             message_id = _str_field(message, "id")
-            if (
-                message.get("type") == "user"
-                and message_id is not None
-                and self._key("user", message_id) not in self.state.seen
-            ):
-                newest_prompt_root = replay.turn.session_id
-            if message_id is not None and message_id == replay.in_flight_id:
-                # Keep the cursor before the running execution so its ``idle`` ends it later.
-                replay.settled_prefix = False
-                if self.state.mark(self._key("in-flight", message_id)):
-                    await self._open_in_flight_turn(replay.turn, message)
+            if message_id is not None:
+                missed_prompt = (
+                    message.get("type") == "user"
+                    and self._key("user", message_id) not in self.state.seen
+                )
+                if missed_prompt:
+                    newest_prompt_root = replay.turn.session_id
+                in_flight = message_id == replay.in_flight_id
+                if in_flight:
+                    # Keep the cursor before the running execution so its ``idle`` ends it later.
+                    replay.settled_prefix = False
+                if (missed_prompt or in_flight) and self.state.mark(
+                    self._key("execution", message_id)
+                ):
+                    await self._open_missed_execution(replay.turn, message)
             await self._replay_history_message(replay.turn, message, since_idle=replay.since_idle)
             if (
                 replay.settled_prefix
@@ -2311,8 +2316,8 @@ class OpenCodeNativeForwarder:
             output = opencode_tool_content_text(state.get("content"), error=state.get("error"))
             await self._post_tool_output(turn, call_id, output, message_id=message_id)
 
-    async def _open_in_flight_turn(self, turn: _SessionTurn, message: Mapping[str, Any]) -> None:
-        """Open a root's turn whose execution started while the stream was down."""
+    async def _open_missed_execution(self, turn: _SessionTurn, message: Mapping[str, Any]) -> None:
+        """Open a root's turn at a history message of an execution the stream missed."""
         message_id = _str_field(message, "id")
         if turn.replay_start_id is None:
             turn.replay_start_id = message_id

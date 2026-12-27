@@ -213,14 +213,17 @@ async def test_run_catches_up_on_reconnect_posts_gap_content() -> None:
 
 async def test_catch_up_passes_cursor_as_after_id() -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
-    opencode.messages = [
+    seeded = [
         {"id": "msg_u", "type": "user", "text": "hi", "time": {"created": 1}},
         _assistant("msg_1", _text("answer")),
         _idle("msg_idle"),
     ]
+    opencode.message_snapshots = [seeded, [*seeded, _assistant("msg_2", _text("missed"))]]
+    opencode._event_batches = [[], []]
     fwd = _forwarder(server, opencode)
     await _run(fwd, max_reconnects=1)
     assert opencode.after_ids == [None, "msg_idle"]
+    assert _assistant_texts(server) == ["missed"]
 
 
 async def test_catch_up_called_on_reconnect_not_initial_connect() -> None:
@@ -586,6 +589,27 @@ async def test_catch_up_keeps_a_root_failure_while_a_root_started_in_the_outage_
         body["data"] for _u, body in server.posts if body["type"] == "external_session_status"
     ]
     assert statuses[-1]["output"] == "OpenCode session ended with an error."
+
+
+async def test_catch_up_keeps_a_root_failure_while_a_root_runs_in_the_outage() -> None:
+    """A root prompted and finished in the outage keeps the turn another root failed open."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    await fwd.seed_dedupe_from_history()
+    for event in [
+        _ev("session.created", sessionID="ses_new"),
+        *_live_text_turn("msg_1", "first")[:2],
+    ]:
+        await fwd.handle_event(event)
+    opencode.messages_by_session = {
+        _SESSION: [_assistant("msg_1", _text("first")), _idle("msg_3", outcome="failed")],
+        "ses_new": [_user("msg_2", "next"), _assistant("msg_4", _text("second")), _idle("msg_5")],
+    }
+
+    await fwd.catch_up_from_history()
+
+    assert _status_edges(server) == [("running", "msg_1")] * 2 + [("failed", "msg_1")]
+    assert _assistant_texts(server) == ["first", "second"]
 
 
 async def test_newest_prompt_sent_during_an_outage_moves_the_web_target(tmp_path: Path) -> None:
