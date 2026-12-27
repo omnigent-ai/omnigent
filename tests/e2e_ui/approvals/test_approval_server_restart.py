@@ -13,10 +13,11 @@ import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Response, expect
 
 from tests._helpers.polling import poll_until
 from tests.e2e_ui.conftest import (
@@ -430,12 +431,27 @@ def test_inbox_badge_clears_when_runner_dies_before_server_restart(
         expect(inbox_items.first.or_(empty_state)).to_be_visible(timeout=60_000)
 
         timeline: list[tuple[float, bool, bool, int, bool]] = []
+        list_reads: list[float] = []
         started = time.monotonic()
+
+        def record_list_read(response: Response) -> None:
+            url = urlparse(response.url)
+            if (
+                response.request.method == "GET"
+                and url.path == "/v1/sessions"
+                and "pinned" not in parse_qs(url.query)
+                and response.ok
+            ):
+                list_reads.append(round(time.monotonic() - started, 1))
+
+        page.on("response", record_list_read)
         mismatch_since: float | None = None
+        rename_started_at: float | None = None
         renamed_at: float | None = None
         while time.monotonic() - started < 150.0:
             # The sidebar re-reads the list only on a stream frame a minute after its last read.
             if renamed_at is None and time.monotonic() - started >= 65.0:
+                rename_started_at = round(time.monotonic() - started, 1)
                 other_row.hover()
                 other_row.get_by_test_id("conversation-actions").click()
                 page.get_by_test_id("rename-conversation").click()
@@ -465,6 +481,14 @@ def test_inbox_badge_clears_when_runner_dies_before_server_restart(
             else:
                 mismatch_since = None
             page.wait_for_timeout(500)
+        assert rename_started_at is not None
+        assert any(read > rename_started_at for read in list_reads), (
+            f"the sidebar did not re-read the session list after the rename: {list_reads!r}"
+        )
+        expect(empty_state).to_be_visible()
+        expect(inbox_items).to_have_count(0)
+        expect(badge).to_be_hidden()
+        expect(needs_response_tag).to_be_hidden()
     finally:
         # End any recording on the observed state rather than on cleanup.
         page.close()
