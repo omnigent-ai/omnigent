@@ -232,7 +232,6 @@ _CLAUDE_TERMINAL_SCROLLBACK_LINES = 100_000
 _TERMINAL_NAME = "claude"
 _TERMINAL_SESSION_KEY = "main"
 _UCODE_CLAUDE_AGENT_NAME = "claude"
-_UCODE_CLAUDE_BASE_URL_ENV = "ANTHROPIC_BASE_URL"
 _ANTHROPIC_BASE_URL_ENV = "ANTHROPIC_BASE_URL"
 _ANTHROPIC_MODEL_ENV = "ANTHROPIC_MODEL"
 _ANTHROPIC_API_KEY_ENV = "ANTHROPIC_API_KEY"
@@ -551,7 +550,7 @@ def _serves_canonical_anthropic_ids(claude_config: ClaudeNativeUcodeConfig) -> b
     """
     if claude_config.env.get(_ANTHROPIC_BEDROCK_BASE_URL_ENV):
         return False
-    base_url = claude_config.env.get(_UCODE_CLAUDE_BASE_URL_ENV)
+    base_url = claude_config.env.get(_ANTHROPIC_BASE_URL_ENV)
     if not base_url:
         return True
     host = (urlparse(base_url).hostname or "").lower()
@@ -860,7 +859,7 @@ def claude_launch_endpoint_label(claude_config: ClaudeNativeUcodeConfig | None) 
         bedrock_url = claude_config.env.get(_ANTHROPIC_BEDROCK_BASE_URL_ENV)
         if bedrock_url:
             return f"the Bedrock endpoint at {_endpoint_origin(bedrock_url)}"
-        base_url = claude_config.env.get(_UCODE_CLAUDE_BASE_URL_ENV)
+        base_url = claude_config.env.get(_ANTHROPIC_BASE_URL_ENV)
         if base_url:
             return f"the gateway at {_endpoint_origin(base_url)}"
     return "Claude Code's own login"
@@ -1129,7 +1128,7 @@ class ClaudeAmbientTransport:
             for name in _CLAUDE_TRANSPORT_FLAGS
         ):
             return True
-        base_url = env.get(_UCODE_CLAUDE_BASE_URL_ENV)
+        base_url = env.get(_ANTHROPIC_BASE_URL_ENV)
         if not base_url:
             return False
         host = (urlparse(base_url).hostname or "").lower()
@@ -1153,7 +1152,7 @@ def claude_ambient_transport() -> ClaudeAmbientTransport:
         layers.append(env if isinstance(env, dict) else {})
     layers.append(os.environ)
     effective: list[tuple[str, str]] = []
-    for name in (_UCODE_CLAUDE_BASE_URL_ENV, *_CLAUDE_TRANSPORT_FLAGS):
+    for name in (_ANTHROPIC_BASE_URL_ENV, *_CLAUDE_TRANSPORT_FLAGS):
         values = (str(layer.get(name) or "").strip() for layer in layers)
         value = next((value for value in values if value), None)
         if value is not None:
@@ -1962,9 +1961,9 @@ def build_native_claude_terminal_env(
         terminal_env[_CLAUDE_CODE_DISABLE_AGENT_VIEW_ENV] = "1"
         terminal_env[_CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY_ENV] = "1"
     configured_base_url = (
-        claude_config.env.get(_UCODE_CLAUDE_BASE_URL_ENV) if claude_config is not None else None
+        claude_config.env.get(_ANTHROPIC_BASE_URL_ENV) if claude_config is not None else None
     )
-    base_url = configured_base_url or os.environ.get(_UCODE_CLAUDE_BASE_URL_ENV, "")
+    base_url = configured_base_url or os.environ.get(_ANTHROPIC_BASE_URL_ENV, "")
     if is_databricks_ai_gateway_url(base_url):
         terminal_env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
             terminal_env.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV)
@@ -3725,13 +3724,13 @@ def _ucode_config_for_profile(
             f"Run `{cli_invocation()} setup --internal-beta` to refresh ucode configuration."
         )
 
-    base_url = agent_state.env.get(_UCODE_CLAUDE_BASE_URL_ENV) or agent_state.base_url
+    base_url = agent_state.env.get(_ANTHROPIC_BASE_URL_ENV) or agent_state.base_url
     if base_url is None:
         base_url = agent_state.base_urls.get(_UCODE_CLAUDE_AGENT_NAME)
     if not base_url:
         raise click.ClickException(
             f"ucode state for profile {profile!r} is missing Claude base URL "
-            f"({_UCODE_CLAUDE_BASE_URL_ENV} / base_url). "
+            f"({_ANTHROPIC_BASE_URL_ENV} / base_url). "
             f"Run `{cli_invocation()} setup --internal-beta` to refresh ucode configuration."
         )
     if not agent_state.auth_command:
@@ -3779,7 +3778,7 @@ def _ucode_config_for_profile(
             claude_models = live_models
 
     env: dict[str, str] = {
-        _UCODE_CLAUDE_BASE_URL_ENV: base_url,
+        _ANTHROPIC_BASE_URL_ENV: base_url,
         _CLAUDE_CODE_API_KEY_HELPER_TTL_ENV: str(refresh_interval_ms),
         # This path always launches in gateway mode (CLAUDE_CODE_USE_GATEWAY=1),
         # in which Claude Code negotiates the anthropic-beta set with the gateway
@@ -3993,7 +3992,7 @@ def _provider_config_for_native_claude(entry: ProviderEntry) -> ClaudeNativeUcod
         )
     return ClaudeNativeUcodeConfig(
         env={
-            _UCODE_CLAUDE_BASE_URL_ENV: family.base_url,
+            _ANTHROPIC_BASE_URL_ENV: family.base_url,
             **pin_env,
             **gateway_env,
             # Disable beta flags gateways reject (400 "invalid beta flag");
@@ -4193,7 +4192,7 @@ _DATABRICKS_GATEWAY_MODEL_ENV = "OMNIGENT_DATABRICKS_GATEWAY_MODEL"
 # override the helper) — and arbitrary process env.
 _CONNECT_BROKER_UCODE_ENV_ALLOWLIST = frozenset(
     {
-        _UCODE_CLAUDE_BASE_URL_ENV,
+        _ANTHROPIC_BASE_URL_ENV,
         _CLAUDE_CODE_USE_GATEWAY_ENV,
         _CLAUDE_CODE_CUSTOM_HEADERS_ENV,
         _ANTHROPIC_MODEL_ENV,
@@ -4262,7 +4261,7 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
     # hand-built config when ucode wrote nothing usable (configure still running,
     # skipped, or absent).
     env = {
-        _UCODE_CLAUDE_BASE_URL_ENV: f"{workspace_host}/ai-gateway/anthropic",
+        _ANTHROPIC_BASE_URL_ENV: f"{workspace_host}/ai-gateway/anthropic",
         _CLAUDE_CODE_USE_GATEWAY_ENV: "1",
         _CLAUDE_CODE_DISABLE_ADVISOR_TOOL_ENV: "1",
         _CLAUDE_CODE_CUSTOM_HEADERS_ENV: _DATABRICKS_CODING_AGENT_HEADER,
@@ -4275,13 +4274,13 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
     workspace_state = read_ucode_state(workspace_host)
     agent_state = workspace_state.agent(_UCODE_CLAUDE_AGENT_NAME) if workspace_state else None
     if agent_state is not None:
-        ucode_base_url = agent_state.env.get(_UCODE_CLAUDE_BASE_URL_ENV) or agent_state.base_url
+        state_base_url = agent_state.env.get(_ANTHROPIC_BASE_URL_ENV) or agent_state.base_url
         # Security: state.json is writable, and the broker bearer (apiKeyHelper)
         # is presented to whatever ANTHROPIC_BASE_URL resolves to. Only adopt
         # ucode's env/model when its base URL is HTTPS on the connected workspace
         # host (mirrors the opencode guard); otherwise keep the profile-derived
         # route rather than forwarding the bearer to an unverified origin.
-        if ucode_base_url and https_url_on_workspace_host(ucode_base_url, workspace_host):
+        if state_base_url and https_url_on_workspace_host(state_base_url, workspace_host):
             # Adopt only the explicit routing/model keys from the writable
             # state.json — never credential keys or arbitrary process env — then
             # re-pin the base URL to the guarded value.
@@ -4290,18 +4289,18 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
                 for k, v in agent_state.env.items()
                 if k in _CONNECT_BROKER_UCODE_ENV_ALLOWLIST
             }
-            env = {**env, **allowed, _UCODE_CLAUDE_BASE_URL_ENV: ucode_base_url}
+            env = {**env, **allowed, _ANTHROPIC_BASE_URL_ENV: state_base_url}
             adopted_ug_route = True
             # Adopt the served model only alongside a trusted base URL.
             if agent_state.model:
                 model = agent_state.model
-        elif ucode_base_url:
+        elif state_base_url:
             _logger.warning(
                 "native-claude connect: ignoring ucode state base URL (not HTTPS on the "
                 "connected workspace host) — using the profile-derived gateway route.",
             )
 
-    if is_databricks_ai_gateway_url(env[_UCODE_CLAUDE_BASE_URL_ENV]):
+    if is_databricks_ai_gateway_url(env[_ANTHROPIC_BASE_URL_ENV]):
         env[_CLAUDE_CODE_CUSTOM_HEADERS_ENV] = with_gateway_attribution_lines(
             env.get(_CLAUDE_CODE_CUSTOM_HEADERS_ENV),
             CLAUDE_CODE_AGENT,

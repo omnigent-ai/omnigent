@@ -40,6 +40,7 @@ from websockets.frames import Close
 from omnigent._runner_startup import RunnerStartupProgress
 from omnigent._startup_profile import StartupProfiler
 from omnigent._terminal_picker_theme import PICKER_ACCENT, PICKER_MUTED
+from omnigent.databricks_ai_gateway import DATABRICKS_TRUSTED_HOST_SUFFIXES
 from omnigent.harnesses.claude_native import main as claude_native
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
@@ -14913,10 +14914,10 @@ async def test_claude_model_catalog_filters_canonical_ids_for_ambient_gateway(
         )
 
     monkeypatch.setattr(claude_native, "probe_claude_model_options", _fake_probe)
-    monkeypatch.setattr(
-        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    monkeypatch.setenv(
+        "ANTHROPIC_BASE_URL",
+        f"https://workspace{DATABRICKS_TRUSTED_HOST_SUFFIXES[0]}/ai-gateway/anthropic",
     )
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://workspace.example.test/ai-gateway/anthropic")
 
     rows = await claude_native.claude_model_catalog(None)
 

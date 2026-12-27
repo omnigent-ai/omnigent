@@ -1,16 +1,7 @@
-"""E2E: the New Chat Claude Code picker behind an ambient Anthropic passthrough gateway.
+"""E2E: New Chat's Claude Code picker follows an ambient passthrough gateway.
 
-A host whose Claude Code reaches a passthrough gateway (LiteLLM: ``claude-*`` ->
-``anthropic/claude-*``) only through the ambient ``ANTHROPIC_BASE_URL`` — the
-standard way to point Claude Code at a proxy, with **no** anthropic
-``providers:`` entry in omnigent's config — must still offer the models Claude
-Code's own ``/model`` picker offers under that environment.
-
-The rig attaches a real ``omnigent host`` (isolated HOME, the real ``claude``
-CLI, fake gateway credentials, a LiteLLM-shaped listing double as the gateway)
-to the suite's server and drives the real SPA's New Chat landing. A no-gateway
-control runs the same host, CLI and assertions with ``ANTHROPIC_BASE_URL``
-unset, so a failure in the gateway case is attributable to that variable alone.
+A real host reaches a LiteLLM-shaped gateway double only through ``ANTHROPIC_BASE_URL``,
+with no anthropic ``providers:`` entry. The no-gateway control runs the same rig without it.
 """
 
 from __future__ import annotations

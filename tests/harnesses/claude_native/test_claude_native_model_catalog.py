@@ -18,6 +18,7 @@ import httpx
 import psutil
 import pytest
 
+from omnigent.databricks_ai_gateway import DATABRICKS_TRUSTED_HOST_SUFFIXES
 from omnigent.harnesses.claude_native import main as claude_native
 from omnigent.inner import _proc
 from omnigent.models import model_catalog_store
@@ -619,7 +620,9 @@ _PASSTHROUGH_PICKER: list[dict[str, Any]] = [
 ]
 _PASSTHROUGH_ROWS = ["opus[1m]", "sonnet", "haiku"]
 _LITELLM_URL = "http://litellm.litellm.svc.cluster.local"
-_DATABRICKS_GATEWAY_URL = "https://workspace.ai-gateway.example.test/anthropic"
+_DATABRICKS_GATEWAY_URL = (
+    f"https://workspace.ai-gateway{DATABRICKS_TRUSTED_HOST_SUFFIXES[0]}/anthropic"
+)
 _LITELLM_CREDENTIAL = {
     "ANTHROPIC_AUTH_TOKEN": "sk-ant-oat01-subscription",
     "ANTHROPIC_CUSTOM_HEADERS": "x-litellm-api-key: sk-litellm-virtual",
@@ -786,9 +789,6 @@ async def test_catalog_lets_the_ambient_gateway_decide_the_clis_bare_rows(
     unreadable listing keeps them (Claude Code's own picker beats an empty one)
     except on a Databricks Unity Gateway, which routes only its own ids.
     """
-    monkeypatch.setattr(
-        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
-    )
     requests = _ambient_gateway(monkeypatch, respond, url=url, env=env)
     _stub_picker(monkeypatch, _PASSTHROUGH_PICKER, default="claude-opus-5-5[1m]")
 
