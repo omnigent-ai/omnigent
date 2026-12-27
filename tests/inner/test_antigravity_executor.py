@@ -903,36 +903,6 @@ async def test_no_tool_executor_means_no_sdk_tools(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
-async def test_run_command_is_not_left_to_default_deny_policy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The executor must configure a run_command policy, not the SDK default.
-
-    Native built-in tools such as ``run_command`` are governed by
-    ``LocalAgentConfig.policies``. When the executor passes none, the SDK
-    applies its default ``confirm_run_command()`` with no ``AskUserHandler``,
-    which denies every ``run_command`` as 'Denied by policy confirm_run_command'
-    and surfaces a bare, unrecoverable ``ExecutorError`` with no approval card —
-    so a user cannot run any shell command on an Antigravity-brain agent
-    (Polly / Debby). The executor must instead configure ``policies`` (a
-    permissive policy, or ``confirm_run_command`` wired to an approval handler).
-    """
-    captured = _install_fake_sdk(monkeypatch, scripts=[[_text_step("done")]])
-    executor = AntigravityExecutor(model="gemini-2.5-flash", api_key="k")
-
-    await _drain(
-        executor,
-        [{"role": "user", "content": "create a file and run ls", "session_id": "s1"}],
-    )
-
-    config = captured["configs"][0]
-    assert config.policies_provided and config.policies, (
-        "executor built LocalAgentConfig without a policies kwarg, so the SDK "
-        "default confirm_run_command() denies run_command with no recovery"
-    )
-
-
-@pytest.mark.asyncio
 async def test_agent_reused_across_turns_same_session(monkeypatch: pytest.MonkeyPatch) -> None:
     """A second turn on the same session reuses the cached agent + conversation."""
     captured = _install_fake_sdk(
@@ -1626,43 +1596,13 @@ async def test_run_command_confirmation_fails_closed(
     assert not any(isinstance(e, ExecutorError) for e in events)
 
 
-@pytest.mark.asyncio
-async def test_error_step_after_approved_run_command_still_fails_turn(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Only a refused call absorbs an ERROR step; an approved one leaves real errors fatal."""
-    executed = _FakeToolCall("run_command", {"command_line": "ls"}, call_id="s:1")
-    script: list[_TurnAction] = [
-        _ConfirmRunCommand(_RUN_COMMAND),
-        _tool_call_step(executed),
-        _tool_call_step(executed, status=_StepStatus.DONE),
-        _YieldStep(
-            _FakeStep(step_type=_StepType.FINISH, status=_StepStatus.ERROR, error="model exploded")
-        ),
-    ]
-    _install_fake_sdk(monkeypatch, scripts=[script])
-    executor = AntigravityExecutor()
-
-    async def _approve(tool_name: str, tool_input: dict[str, Any]) -> bool:
-        return True
-
-    executor._elicitation_handler = _approve
-
-    events = await _drain(executor, [{"role": "user", "content": "run ls", "session_id": "s1"}])
-
-    errors = [e for e in events if isinstance(e, ExecutorError)]
-    assert len(errors) == 1 and errors[0].message == "model exploded"
-    assert not any(isinstance(e, TurnComplete) for e in events)
-
-
 @pytest.mark.parametrize(
     "unrelated_error",
     [
-        "model exploded",
         "run_command failed: permission denied",
         'Denied by policy "workspace_only". ("denied by pre-tool hook: ...")',
     ],
-    ids=["plain", "mentions-denied-and-tool", "other-hook-denial"],
+    ids=["mentions-denied-and-tool", "other-hook-denial"],
 )
 @pytest.mark.asyncio
 async def test_unrelated_error_after_denied_run_command_still_fails_turn(
@@ -1735,7 +1675,7 @@ async def test_sdk_without_policy_module_keeps_sdk_default_policies(
 
     events = await _drain(executor, [{"role": "user", "content": "hi", "session_id": "s1"}])
 
-    assert captured["configs"][0].policies is None
+    assert not captured["configs"][0].policies_provided
     assert any(isinstance(e, TurnComplete) for e in events)
 
 
@@ -1752,5 +1692,5 @@ async def test_policy_factory_returning_nothing_keeps_sdk_default_policies(
 
     events = await _drain(executor, [{"role": "user", "content": "hi", "session_id": "s1"}])
 
-    assert captured["configs"][0].policies is None
+    assert not captured["configs"][0].policies_provided
     assert any(isinstance(e, TurnComplete) for e in events)

@@ -7,16 +7,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib.metadata
-import importlib.util
 import json
 import os
 import re
 import shutil
-import subprocess
-import sys
 import tempfile
 import threading
-import time
 import uuid
 from collections.abc import Coroutine, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +23,10 @@ import httpx
 import pytest
 from playwright.async_api import async_playwright, expect
 
-_REPO_ROOT = Path(__file__).resolve().parents[3]
+from omnigent.onboarding.antigravity_auth import antigravity_sdk_installed
+from tests._helpers.compat import runner_executable
+from tests._helpers.host import isolated_host
+from tests._helpers.polling import poll_until
 
 _POLLY_AGENT_NAME = "polly"
 _PROMPT = "create a file and run ls, then delete it"
@@ -38,6 +37,7 @@ _FAKE_GEMINI_KEY = "AIzaSyOmnigentE2eFakeKey00000000000000000"
 _HOST_ONLINE_TIMEOUT_S = 180.0
 _SESSION_URL_TIMEOUT_MS = 90_000
 _TURN_OUTCOME_TIMEOUT_MS = 240_000
+_TURN_SETTLED_TIMEOUT_S = 120.0
 _VIEWPORT = {"width": 1280, "height": 720}
 
 _APPROVAL_CARD = '[data-testid="approval-card"]'
@@ -47,7 +47,7 @@ _ERROR_PILL = '[data-testid="error-pill"]'
 _ASSISTANT_BUBBLE = '[data-testid="message-bubble"][data-role="assistant"]'
 
 pytestmark = pytest.mark.skipif(
-    importlib.util.find_spec("google.antigravity") is None,
+    not antigravity_sdk_installed(),
     reason="google-antigravity is not installed (pip install 'omnigent[antigravity]')",
 )
 
@@ -163,93 +163,56 @@ class _MockGemini:
         self._httpd.server_close()
 
 
-def _fetch_host_row(base_url: str, host_name: str) -> dict[str, Any] | None:
-    try:
-        hosts = httpx.get(f"{base_url}/v1/hosts", timeout=10.0).json().get("hosts", [])
-    except (httpx.HTTPError, ValueError):
-        return None  # not reachable yet; the caller keeps polling until its deadline
-    return next(
-        (h for h in hosts if h.get("name") == host_name and h.get("status") == "online"),
-        None,
-    )
-
-
 @pytest.fixture(scope="module")
 def antigravity_sdk_host(
     live_server: str,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> Iterator[dict[str, Any]]:
     """A real ``omnigent host`` whose Antigravity SDK talks to the local mock Gemini."""
-    tmp = tmp_path_factory.mktemp("antigravity_sdk_host")
-    host_home = tmp / "home"
-    host_home.mkdir()
     # The SDK's harness rejects a workspace under a hidden (dotted) directory.
     workspace = Path(tempfile.mkdtemp(prefix="omnigent-agy-sdk-workspace-"))
     mock = _MockGemini(str(workspace))
-    host_name = f"agy-sdk-{uuid.uuid4().hex[:8]}"
-
-    # The checkout under test goes first so the host, runner and harness import
-    # this tree's omnigent even when the ambient PYTHONPATH names another checkout.
-    pythonpath = [
-        str(_REPO_ROOT),
-        str(_REPO_ROOT / "sdks" / "python-client"),
-        str(_REPO_ROOT / "sdks" / "ui"),
-    ]
-    pythonpath += [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
-    env = {
+    base_env = {
         "PATH": os.environ["PATH"],
-        "HOME": str(host_home),
-        "PYTHONPATH": os.pathsep.join(dict.fromkeys(pythonpath)),
         "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
         "LANG": os.environ.get("LANG", "C.UTF-8"),
-        "OMNIGENT_HOST_NAME": host_name,
-        "OMNIGENT_HOST_ID": uuid.uuid4().hex,
-        "GEMINI_API_KEY": _FAKE_GEMINI_KEY,
-        "GOOGLE_GEMINI_BASE_URL": mock.url,
-        # The host forwards only allowlisted vars to its runner; name the endpoint override.
-        "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "GOOGLE_GEMINI_BASE_URL",
     }
-    log_path = tmp / "host.log"
-    with log_path.open("w") as log_handle:
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "omnigent",
-                "host",
-                "--server",
-                live_server,
-                "--non-interactive",
-            ],
-            env=env,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-        )
     try:
-        deadline = time.monotonic() + _HOST_ONLINE_TIMEOUT_S
-        row: dict[str, Any] | None = None
-        while time.monotonic() < deadline:
-            row = _fetch_host_row(live_server, host_name)
-            if row is not None:
-                break
-            if proc.poll() is not None:
-                raise RuntimeError(
-                    f"omnigent host exited early ({proc.returncode}):\n"
-                    f"{log_path.read_text()[-2000:]}"
-                )
-            time.sleep(1.0)
-        if row is None:
-            raise RuntimeError(f"host never came online:\n{log_path.read_text()[-2000:]}")
-        yield {**row, "workspace": str(workspace), "mock": mock, "log_path": log_path}
+        with (
+            httpx.Client(base_url=live_server, trust_env=False, timeout=30.0) as client,
+            isolated_host(
+                tmp_path_factory.mktemp("antigravity_sdk_host"),
+                live_server,
+                env={"GEMINI_API_KEY": _FAKE_GEMINI_KEY, "GOOGLE_GEMINI_BASE_URL": mock.url},
+                base_env=base_env,
+                name=f"agy-sdk-{uuid.uuid4().hex[:8]}",
+                command=[
+                    runner_executable(),
+                    "-m",
+                    "omnigent",
+                    "host",
+                    "--server",
+                    live_server,
+                    "--non-interactive",
+                ],
+            ) as host,
+        ):
+            host.wait_online(client, timeout=_HOST_ONLINE_TIMEOUT_S, poll_interval=1)
+            yield {
+                "host_id": host.host_id,
+                "workspace": str(workspace),
+                "mock": mock,
+                "log_path": host.log_path,
+            }
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=10)
         mock.close()
         shutil.rmtree(workspace, ignore_errors=True)
+
+
+def _session_status(base_url: str, session_id: str) -> str | None:
+    response = httpx.get(f"{base_url}/v1/sessions/{session_id}", timeout=10.0)
+    response.raise_for_status()
+    return response.json().get("status")
 
 
 def _builtin_polly_id(base_url: str) -> str:
@@ -299,6 +262,7 @@ async def _drive(
     host: dict[str, Any],
     agent_id: str,
     decision: str,
+    marker: str,
     result: dict[str, Any],
 ) -> None:
     """Start a Polly-on-Antigravity session, send the prompt, answer the card with *decision*."""
@@ -355,6 +319,7 @@ async def _drive(
 
             card = pending.first
             result["card_text"] = (await card.inner_text()).strip()
+            result["marker_before_decision"] = (Path(host["workspace"]) / marker).exists()
             await card.get_by_role("button", name=decision.capitalize()).click()
             responded = page.locator(_RESPONDED_CARD).first
             await responded.wait_for(state="visible", timeout=30_000)
@@ -366,10 +331,15 @@ async def _drive(
                     state="visible", timeout=_TURN_OUTCOME_TIMEOUT_MS
                 )
                 result["reply_visible"] = await reply.count() > 0
-            # Give a (wrongly) executed command time to show up on disk before we look.
-            await page.wait_for_timeout(5_000)
+            # A (wrongly) executed command has hit the disk once the turn stops running.
+            session_id = result["session_id"]
+            await asyncio.to_thread(
+                poll_until,
+                lambda: _session_status(base_url, session_id) in {"idle", "failed"},
+                timeout_s=_TURN_SETTLED_TIMEOUT_S,
+            )
+            result["settled_status"] = _session_status(base_url, session_id)
             result["error_pill"] = await _read_error_pill(page)
-            await page.wait_for_timeout(1_500)
         finally:
             await page.close()
             await context.close()
@@ -385,7 +355,7 @@ def _run_journey(
     agent_id = _builtin_polly_id(live_server)
     result: dict[str, Any] = {}
     try:
-        _run_in_fresh_loop(_drive(live_server, host, agent_id, decision, result))
+        _run_in_fresh_loop(_drive(live_server, host, agent_id, decision, marker, result))
     finally:
         session_id = result.get("session_id")
         transcript_errors: list[str] = []
@@ -432,6 +402,7 @@ def _run_journey(
     card_text = result["card_text"]
     assert "run_command" in card_text, card_text
     assert f"touch {marker} && ls" in card_text and host["workspace"] in card_text, card_text
+    assert not result["marker_before_decision"], "run_command ran before the card was answered"
     return result
 
 
