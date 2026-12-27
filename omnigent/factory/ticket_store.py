@@ -385,7 +385,12 @@ def public_event_payload(event: TicketEvent) -> dict[str, Any]:
     return {
         key: value
         for key, value in event.payload.items()
-        if key not in (HANDOFF_PAYLOAD_KEY, BATCH_PAYLOAD_KEY, ACTOR_LEVEL_CAP_PAYLOAD_KEY)
+        if key
+        not in (
+            HANDOFF_PAYLOAD_KEY,
+            BATCH_PAYLOAD_KEY,
+            ACTOR_LEVEL_CAP_PAYLOAD_KEY,
+        )
     }
 
 
@@ -3396,7 +3401,10 @@ class SqlAlchemyProjectTicketStore:
         return Page([_ticket_session(row, self._session_ids) for row in page], next_cursor)
 
     def linked_ticket_sessions(
-        self, project_id: str, ticket_id: str, session_ids: Sequence[str]
+        self,
+        project_id: str,
+        ticket_id: str,
+        session_ids: Sequence[str],
     ) -> set[str]:
         """Return the linked IDs from a bounded set of candidates, using complete keys."""
         if len(session_ids) > SESSION_PAGE_MAX:
@@ -3405,11 +3413,11 @@ class SqlAlchemyProjectTicketStore:
         if key is None or not session_ids:
             return set()
         ids = {_stored_session(self._session_ids, value, "session") for value in session_ids}
-        with self._session("select_linked_ticket_sessions") as session:
+        with self._session("select_linked_ticket_sessions") as read:
             return set(
                 map(
                     self._session_ids.to_public,
-                    session.scalars(
+                    read.scalars(
                         select(SqlProjectTicketSession.session_id)
                         .prefix_with(
                             f"/*+ MAX_EXECUTION_TIME({SESSION_LOOKUP_MAX_EXECUTION_MS}) */",

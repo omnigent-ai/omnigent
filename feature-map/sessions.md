@@ -9,6 +9,19 @@ the header menu), and each place is a separate entry point.
 
 ## Sub-features
 
+- `competing-answers`: human submissions wait up to five seconds for another
+  answer to finish, then deliver if it failed or return the existing 202 response
+  if it succeeded. A claim still held at the cap returns retryable 409. The REPL
+  reopens human prompts for up to three attempts, with a short delay, and stops
+  automatic answers after one conflict with a neutral note. Chat, Inbox and the
+  approval page keep the card pending when another answer is being delivered,
+  refresh the pending list, and show an in-flight delivery notice:
+  “Another answer to this prompt is being delivered. Reload if it's still pending.”
+  A losing UI submission cannot apply deferred policy writes. The winning
+  verdict alone settles the prompt, including when Factory is off. The router's
+  `session_prompt_answer` tool does not check consent; projects state any
+  owner-approval rule in their router's instructions.
+
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
   same sidebar family. Its composer follows the server's Add Agent destination
   policy and offers only the clicked member's ephemeral host among existing

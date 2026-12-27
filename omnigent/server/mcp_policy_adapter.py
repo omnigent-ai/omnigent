@@ -8,7 +8,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request, Response
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, Project
 from omnigent.entities.conversation import MessageData
 from omnigent.errors import OmnigentError
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
@@ -51,6 +51,8 @@ class McpPolicyContext:
     #: Caller whose Edit access was approved by authorize for this request.
     authorized_caller: str | None = None
     ancestry: dict[str, Conversation | None] = field(default_factory=dict)
+    #: Project loaded while authorizing this Factory request.
+    factory_project: Project | None = None
 
 
 class McpPolicyAdapter:
@@ -193,11 +195,13 @@ class McpPolicyAdapter:
         actor = mcp_policy_actor(request, conv, caller)
         tool_error = await factory.preflight_tool_request(request, conv, actor)
         forwarded_cap = False
+        project = None
         if tool_error is None:
             owner = await asyncio.to_thread(
                 session_owner_id, self.conversation_store, self.permission_store, conv
             )
-            if not await asyncio.to_thread(factory.session_active, conv, owner):
+            project = await asyncio.to_thread(factory.session_events_project, conv.project_id)
+            if project is None:
                 raise HTTPException(403, "Factory isn't on for this session")
             request.state.factory_credential_owner = owner
             from omnigent.errors import OmnigentError
@@ -222,6 +226,7 @@ class McpPolicyAdapter:
             actor,
             tool_error,
             forwarded_cap,
+            factory_project=project,
         )
 
     async def list_tools(
@@ -262,6 +267,24 @@ class McpPolicyAdapter:
                     "isError": True,
                 },
             )
+        if context.service is None and params["name"] == "session_prompt_answer":
+            from omnigent.factory.tools import FactoryTools
+
+            tool_error = await FactoryTools(request.app.state.factory).preflight_prompt_answer(
+                context.conversation,
+                params.get("arguments", {}),
+                context.policy_actor,
+                request,
+                project=context.factory_project,
+            )
+            if tool_error is not None:
+                return _mcp_ok_response(
+                    rpc_id,
+                    {
+                        "content": [{"type": "text", "text": tool_error}],
+                        "isError": True,
+                    },
+                )
         name = f"{context.config.name}__{params['name']}"
         actor = context.policy_actor
         turn_id = request.headers.get("X-Omnigent-Turn-Id")

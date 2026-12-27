@@ -2279,6 +2279,7 @@ def _publish_elicitation_request_to_ancestors(
     event: dict[str, Any],
     *,
     conversations: dict[str, Conversation] | None = None,
+    ancestor_ids: tuple[str, ...] | None = None,
 ) -> list[str]:
     """
     Mirror a child elicitation request into each ancestor stream.
@@ -2288,33 +2289,40 @@ def _publish_elicitation_request_to_ancestors(
         e.g. ``"conv_child123"``.
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
-    :param conversations: Receives the rows loaded while finding ancestors.
+    :param conversations: Receives loaded rows, or supplies their roots with *ancestor_ids*.
+    :param ancestor_ids: Reuse a validated parent-only chain instead of discovering it again.
     :returns: Ancestors that received the card, reused for assignment updates.
     """
     roots: dict[str, str] = {}
-    ancestor_ids = _ancestor_session_ids(
-        conv_store, session_id, roots=roots, conversations=conversations
-    )
+    if ancestor_ids is None:
+        ancestors = _ancestor_session_ids(
+            conv_store, session_id, roots=roots, conversations=conversations
+        )
+    else:
+        # Reuse parent links and root IDs already validated for this answer.
+        ancestors = list(ancestor_ids)
+        if conversations is not None:
+            roots = {key: conv.root_conversation_id for key, conv in conversations.items()}
     # A recorded root lets snapshots of other trees skip a pending session unread.
     if session_id in roots:
         pending_elicitations.record_root(session_id, roots[session_id])
-    if not ancestor_ids:
+    if not ancestors:
         return []
     elicitation_id = event.get("elicitation_id")
     with _ancestor_elicitation_mirror_lock:
         if isinstance(elicitation_id, str) and elicitation_id:
             # Mirror the child's current entry: a newer delivery state or a
             # resolution may have landed while this mirror waited for a thread.
-            current = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
+            current = pending_elicitations.identity_for(session_id, elicitation_id)
             if current is None:
                 return []
-            event = current[1]
+            event = current
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
-        for ancestor_id in ancestor_ids:
+        for ancestor_id in ancestors:
             session_stream.publish(ancestor_id, mirrored)
             if ancestor_id in roots:
                 pending_elicitations.record_root(ancestor_id, roots[ancestor_id])
-    return ancestor_ids
+    return ancestors
 
 
 def _publish_elicitation_resolved_to_ancestors(
@@ -2343,7 +2351,7 @@ def _publish_elicitation_resolved_to_ancestors(
         _ancestor_session_ids(conv_store, session_id) if ancestor_ids is None else ancestor_ids
     )
     with _ancestor_elicitation_mirror_lock:
-        if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None:
+        if pending_elicitations.identity_for(session_id, elicitation_id) is not None:
             return  # The child re-asked under this id; its request mirror owns the card.
         for ancestor_id in ancestors:
             _publish_elicitation_resolved(
@@ -2354,6 +2362,8 @@ def _publish_elicitation_resolved_to_ancestors(
 def _pending_elicitation_snapshot_for_session(
     conv_store: ConversationStore,
     conv: Conversation,
+    *,
+    include_generation: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Return pending elicitation events visible from a session snapshot.
@@ -2375,7 +2385,7 @@ def _pending_elicitation_snapshot_for_session(
     :returns: Pending elicitation event dicts suitable for
         :class:`SessionResponse.pending_elicitations`.
     """
-    events = pending_elicitations.snapshot_for(conv.id)
+    events = pending_elicitations.snapshot_for(conv.id, include_generation=include_generation)
     other_pending = [
         session_id
         for session_id in pending_elicitations.pending_session_ids()
@@ -2397,7 +2407,9 @@ def _pending_elicitation_snapshot_for_session(
         if isinstance(event.get("elicitation_id"), str)
     }
     for child_id in _pending_descendant_session_ids(conv_store, conv, other_pending):
-        for event in pending_elicitations.snapshot_for(child_id):
+        for event in pending_elicitations.snapshot_for(
+            child_id, include_generation=include_generation
+        ):
             elicitation_id = event.get("elicitation_id")
             if isinstance(elicitation_id, str) and elicitation_id in seen:
                 continue
@@ -4232,6 +4244,50 @@ def deferred_wake_actor_enforced() -> bool:
     return os.environ.get(_DEFERRED_WAKE_ACTOR_ENV_VAR, "1").strip() != "0"
 
 
+async def _forward_pending_approval_to_runner(
+    session_id: str,
+    data: dict[str, Any],
+    *,
+    resolved_by: str | None,
+    before_send: Callable[[], Awaitable[str | None]] | None = None,
+    deadline_epoch: float | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> str:
+    """Send once to a runner endpoint that acknowledges a live waiter, never a legacy event."""
+    if client is None:
+        return "not_delivered"
+    if before_send is not None and (refusal := await before_send()) is not None:
+        return refusal
+    try:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{data['elicitation_id']}/resolve",
+            json={
+                "result": {k: v for k, v in data.items() if k != "elicitation_id"},
+                "resolved_by": resolved_by,
+                "deadline_epoch": deadline_epoch,
+            },
+            timeout=10.0,
+        )
+        if response.status_code in (404, 405, 501):
+            return "unsupported"
+        if response.status_code in (401, 403, 422):
+            return "not_delivered"
+        if response.status_code == 503:
+            refusal = response.json()
+            if isinstance(refusal, dict) and refusal.get("delivery_refused") is True:
+                return "not_delivered"
+        if response.status_code == 200:
+            receipt = response.json()
+            outcome = receipt.get("outcome") if isinstance(receipt, dict) else None
+            if outcome in ("accepted", "stale", "expired", "unsupported", "not_delivered"):
+                return outcome
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        return "not_delivered"
+    except (httpx.HTTPError, ConnectionError, ValueError):
+        pass
+    return "delivery_unknown"
+
+
 async def _forward_approval_to_runner(
     session_id: str,
     data: dict[str, Any],
@@ -4240,6 +4296,7 @@ async def _forward_approval_to_runner(
     resolved_by: str | None = None,
     conversation: Conversation | None = None,
     agents_by_id: Mapping[str, Agent] | None = None,
+    on_not_delivered: Callable[[], None] | None = None,
 ) -> bool:
     """
     Forward an approval verdict to the session's bound runner.
@@ -4294,7 +4351,11 @@ async def _forward_approval_to_runner(
             timeout=10.0,
         )
         return 200 <= response.status_code < 300
-    except (httpx.HTTPError, ConnectionError):
+    except (httpx.HTTPError, ConnectionError) as exc:
+        if on_not_delivered is not None and isinstance(
+            exc, (httpx.ConnectError, httpx.ConnectTimeout)
+        ):
+            on_not_delivered()
         _logger.exception(
             "Approval forward failed for %r",
             session_id,
