@@ -12,6 +12,7 @@ from omnigent.factory.beta.kinds import (
     payload_with_extensions,
 )
 from omnigent.factory.beta.store import (
+    BetaRevisionConflictError,
     BetaStoreError,
     BetaUnreadableDocumentError,
     Page,
@@ -175,19 +176,36 @@ class ConnectionRuleStore:
             ) from error
 
     def put(self, rule: ConnectionRule, *, expected_revision: int | None) -> bool:
-        """Insert with no expected revision, or replace exactly the revision read."""
+        """Insert with no expected revision, or replace exactly the revision read.
+
+        Returns False only when the project's gate is closed; any other refusal raises.
+        """
         _require_field_types(rule)
         payload = asdict(rule)
         for name in ("account_ref", "destination"):
             payload[name] = payload_with_extensions(payload[name])
         stored = payload_with_extensions(payload, version=1)
         require_decoded_limit("connection_rule", stored, label="A connection rule")
-        return self._store.put_connection_rule(
+        if stored.get("revision") != (1 if expected_revision is None else expected_revision + 1):
+            raise BetaRevisionConflictError("The next rule revision must advance by one")
+        if expected_revision is None:
+            return self._store.put_doc(
+                rule.project_id,
+                "connection_rule",
+                rule.id,
+                stored,
+                insert_only=True,
+                conflict_message="The connection rule changed; read it again",
+            )
+        return self._store.update_doc(
             rule.project_id,
+            "connection_rule",
             rule.id,
-            stored,
-            expected_revision=expected_revision,
-            expected_version=1,
+            lambda _current: stored,
+            matches=lambda current: (
+                current.get("v") == 1 and current.get("revision") == expected_revision
+            ),
+            conflict_message="The connection rule changed; read it again",
         )
 
     def list_by_project(
