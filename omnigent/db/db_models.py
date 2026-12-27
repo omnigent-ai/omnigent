@@ -934,6 +934,7 @@ class SqlConversationMetadata(OmnigentBase):
             "OR typeof(background_work_reported_at) = 'integer'",
             name="ck_conversation_metadata_reported_at_integer",
         ).ddl_if(callable_=_on_sqlite_family),
+        *sqlite_value_checks("conversation_metadata", integers=("pending_elicitation_since",)),
         # Supports list_conversations_by_runner_id and get_runner_ids.
         Index("ix_conversation_metadata_runner_id", "workspace_id", "runner_id", "id"),
         Index("ix_conversation_metadata_host_id", "workspace_id", "host_id", "id"),

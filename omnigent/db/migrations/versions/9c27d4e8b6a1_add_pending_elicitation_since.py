@@ -3,9 +3,11 @@
 Revision ID: 9c27d4e8b6a1
 Revises: 3fd1939f09ed
 
-Ship before the application writer. Existing rows remain NULL until observed;
-older writers can ignore the column. Roll back application readers and writers
-before downgrading the schema, which discards the observed period starts.
+Ship before the application writer. Existing rows remain NULL until observed.
+Older writers can ignore the column, but an older binary may refuse startup
+when its revision check does not recognize this schema.
+Roll back application readers and writers before downgrading the schema, which
+discards the observed period starts.
 Each direction inspects the column so committed, unstamped DDL can be retried.
 """
 
@@ -23,6 +25,8 @@ depends_on: str | Sequence[str] | None = None
 
 _TABLE = "omnigent_conversation_metadata"
 _COLUMN = "pending_elicitation_since"
+_INTEGER_CHECK = "ck_conversation_metadata_pending_elicitation_since_integer"
+_SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
 
 
 def _has_column() -> bool:
@@ -34,8 +38,14 @@ def _has_column() -> bool:
 def upgrade() -> None:
     if _has_column():
         return
-    with op.batch_alter_table(_TABLE) as batch_op:
-        batch_op.add_column(sa.Column(_COLUMN, sa.Integer(), nullable=True))
+    if op.get_bind().dialect.name in _SQLITE_FAMILY:
+        op.execute(
+            f"ALTER TABLE {_TABLE} ADD COLUMN {_COLUMN} INTEGER "
+            f"CONSTRAINT {_INTEGER_CHECK} "
+            f"CHECK ({_COLUMN} IS NULL OR typeof({_COLUMN}) = 'integer')"
+        )
+    else:
+        op.add_column(_TABLE, sa.Column(_COLUMN, sa.Integer(), nullable=True))
 
 
 def downgrade() -> None:
@@ -48,4 +58,6 @@ def downgrade() -> None:
         # Keep the batch table rebuild and the version stamp in one transaction.
         bind.exec_driver_sql("BEGIN")
     with op.batch_alter_table(_TABLE) as batch_op:
+        if bind.dialect.name in _SQLITE_FAMILY:
+            batch_op.drop_constraint(_INTEGER_CHECK, type_="check")
         batch_op.drop_column(_COLUMN)

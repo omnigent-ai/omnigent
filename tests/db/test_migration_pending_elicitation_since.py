@@ -16,6 +16,7 @@ _PREVIOUS = "3fd1939f09ed"
 _REVISION = "9c27d4e8b6a1"
 _TABLE = "omnigent_conversation_metadata"
 _COLUMN = "pending_elicitation_since"
+_INTEGER_CHECK = "ck_conversation_metadata_pending_elicitation_since_integer"
 
 
 @pytest.fixture
@@ -36,6 +37,7 @@ def engine(db_uri: str) -> Iterator[sa.Engine]:
 def test_column_round_trip_and_explicit_model_access(engine: sa.Engine) -> None:
     before = sa.inspect(engine).get_columns(_TABLE)
     indexes = sa.inspect(engine).get_indexes(_TABLE)
+    checks = {check["name"] for check in sa.inspect(engine).get_check_constraints(_TABLE)}
     _migrate_on_one_connection(engine, _REVISION)
     after = sa.inspect(engine).get_columns(_TABLE)
     assert [column["name"] for column in after] == [column["name"] for column in before] + [
@@ -68,6 +70,38 @@ def test_column_round_trip_and_explicit_model_access(engine: sa.Engine) -> None:
     assert [column["name"] for column in sa.inspect(engine).get_columns(_TABLE)] == [
         column["name"] for column in before
     ]
+    assert {check["name"] for check in sa.inspect(engine).get_check_constraints(_TABLE)} == checks
+
+
+@pytest.mark.parametrize("schema", ["migration", "metadata"])
+@pytest.mark.parametrize("storage_type", ["text", "blob"])
+@pytest.mark.parametrize("size", [16_384, 65_536])
+def test_sqlite_rejects_non_integer_periods(
+    engine: sa.Engine, schema: str, storage_type: str, size: int
+) -> None:
+    if engine.dialect.name not in {"sqlite", "cloudflare_d1"}:
+        pytest.skip("SQLite-specific type enforcement")
+    if schema == "migration":
+        _migrate_on_one_connection(engine, _REVISION)
+    else:
+        SqlConversationMetadata.__table__.drop(engine)
+        SqlConversationMetadata.__table__.create(engine)
+    statement = sa.text(
+        f"INSERT INTO {_TABLE} (workspace_id, id, kind, {_COLUMN}) VALUES (0, :id, 1, :value)"
+    )
+    for row_id, value in enumerate((None, 42), start=1):
+        with engine.begin() as connection:
+            connection.execute(statement, {"id": row_id.to_bytes(16, "big"), "value": value})
+            assert (
+                connection.execute(
+                    sa.text(f"SELECT {_COLUMN} FROM {_TABLE} WHERE id = :id"),
+                    {"id": row_id.to_bytes(16, "big")},
+                ).scalar_one()
+                == value
+            )
+    invalid = "a" * size if storage_type == "text" else b"\x00" * size
+    with pytest.raises(sa.exc.IntegrityError, match=_INTEGER_CHECK), engine.begin() as connection:
+        connection.execute(statement, {"id": (3).to_bytes(16, "big"), "value": invalid})
 
 
 @pytest.mark.parametrize("direction", ["upgrade", "downgrade"])
