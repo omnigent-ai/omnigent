@@ -150,6 +150,9 @@ describe("pullRequestReviewStatus", () => {
     expect(
       pullRequestReviewStatus([approval, reviewer("bo", "PENDING")], "CHANGES_REQUESTED"),
     ).toBe("changes_requested");
+    // GitHub still requests changes even when the host read no reviewers.
+    expect(pullRequestReviewStatus([], "CHANGES_REQUESTED")).toBe("changes_requested");
+    expect(pullRequestReviewStatus(undefined, "CHANGES_REQUESTED")).toBe("changes_requested");
     // No review rule applies, or the host predates the decision.
     expect(pullRequestReviewStatus([approval], null)).toBe("approved");
   });
@@ -191,6 +194,23 @@ describe("needsViewer", () => {
     expect(
       needsViewer(pullRequest({ checks: { ...NO_CHECKS, failing: 1, total: 1 } }), "ada"),
     ).toBe(true);
+    // The reviewer who requested changes was asked again, and GitHub still requests changes.
+    expect(
+      needsViewer(
+        pullRequest({
+          reviewers: [reviewer("cy", "APPROVED"), reviewer("bo", "PENDING")],
+          review_decision: "CHANGES_REQUESTED",
+        }),
+        "ada",
+      ),
+    ).toBe(true);
+    // Reviews still required alone waits on reviewers, not on the author.
+    expect(
+      needsViewer(
+        pullRequest({ reviewers: [reviewer("bo", "PENDING")], review_decision: "REVIEW_REQUIRED" }),
+        "ada",
+      ),
+    ).toBe(false);
   });
 
   it("lets known merge readiness decide the author's part", () => {

@@ -103,16 +103,17 @@ def test_session_changes_refetch_only_the_folders_they_touch(
             assert folder_fetches == []
             checked_windows += 1
 
-        # A move refetches the folder it left and the one it joined, not the third.
+        # A move refetches the folder it left. The folder it joined gets the row from
+        # the session stream, so it isn't refetched, and the third isn't either.
         moved = members[a][1]
         folder_fetches.clear()
         patch_session(base_url, moved, project_id=project_ids[b], labels={"omni_project": ""})
         expect(_folder_link(page, b, moved)).to_be_visible(timeout=15_000)
         expect(_folder_link(page, a, moved)).to_have_count(0)
         page.wait_for_timeout(SETTLE_MS)
-        # Retries may repeat a fetch; both folders must be re-read, and only them.
+        # Retries may repeat a fetch; the folder it left must be re-read, and only it.
         if not _full_reconcile(folder_fetches, names):
-            assert set(folder_fetches) == {a, b}
+            assert set(folder_fetches) == {a}
             checked_windows += 1
 
         # An archive drops the row and refetches only its own folder.

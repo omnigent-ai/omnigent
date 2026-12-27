@@ -78,6 +78,7 @@ from tests.server.routes.test_factory_identity_sessions import (
     HEADERS,
     IDENTITY_AGENT_ID,
     NATIVE_AGENT_ID,
+    NATIVE_PARENT_AGENT_ID,
     PROJECT_AGENT_ID,
     SDK_BYPASS_AGENT_ID,
     _agent_in,
@@ -187,6 +188,119 @@ async def test_tool_names_fit_native_harnesses_and_leave_owner_actions_out() -> 
             assert "project-specific instructions" in text.lower(), tool.name
 
 
+@pytest.mark.parametrize("grant_count", [100, 101])
+async def test_gateway_owner_read_uses_one_bounded_select(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    grant_count: int,
+) -> None:
+    """A returned-row limit alone must not leave the owner's input scan unbounded."""
+    import sqlalchemy as sa
+    from fastapi import Request
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    session_id, _ = _session_of(agent)
+    app = client._transport.app
+    for index in range(grant_count - 1):
+        app.state.permission_store.grant(f"reader-{index:03}@example.test", session_id, LEVEL_READ)
+    store = app.state.factory.conversation_store
+    source = store.get_conversation(session_id)
+    assert source is not None
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b'{"method":"tools/list"}'}
+
+    request = Request(
+        {
+            "type": "http",
+            "app": app,
+            "headers": [(key.lower(), value) for key, value in httpx.Headers(agent).raw],
+        },
+        receive=receive,
+    )
+    adapter = McpPolicyAdapter(
+        store,
+        app.state.agent_store,
+        None,
+        app.state.permission_store,
+    )
+    bounds: list[tuple[int, int]] = []
+
+    def record_bound(_connection, _cursor, statement, parameters, *_args):
+        if "FROM session_permissions" in statement and "deleted_at" in statement:
+            limit_index = statement[: statement.index("LIMIT ? OFFSET ?")].count("?")
+            bounds.append(tuple(parameters[limit_index : limit_index + 2]))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_bound)
+    try:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            if grant_count > 100:
+                with pytest.raises(OmnigentError, match="within the grant limit") as refused:
+                    await adapter._authorize_factory(request, source, ALICE)
+                assert refused.value.code == ErrorCode.FORBIDDEN
+            else:
+                context = await adapter._authorize_factory(request, source, ALICE)
+                assert context.tool_error is None
+                assert request.state.factory_credential_owner == ALICE
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_bound)
+
+    selects = [sql for sql in statements if sql.lstrip().startswith("SELECT")]
+    owner_reads = [sql for sql in selects if "FROM session_permissions" in sql]
+    assert len(owner_reads) == 1, statements
+    assert "FROM (SELECT session_permissions.user_id AS user_id" in owner_reads[0]
+    assert "ORDER BY session_permissions.user_id" in owner_reads[0]
+    assert "LIMIT ? OFFSET ?" in owner_reads[0]
+    assert "CASE" not in owner_reads[0]
+    assert bounds == [(101, 0)]
+    if grant_count > 100:
+        assert len(selects) == 1, statements
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/factory/mcp", f"/v1/mcp/{FACTORY_MCP_SERVICE}"])
+async def test_gateway_denies_a_child_when_its_root_exceeds_the_owner_grant_limit(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    endpoint: str,
+) -> None:
+    """Both MCP routes must refuse oversized root grants before a child can write."""
+    from tests._helpers.statements import is_write_statement
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    parent = _agent_in(db_uri, project_id)
+    root_id, _ = _session_of(parent)
+    child = _agent_in(db_uri, project_id, parent_session_id=root_id, sub_agent_name="worker")
+    permissions = client._transport.app.state.permission_store
+    for index in range(100):
+        permissions.grant(f"reader-{index:03}@example.test", root_id, LEVEL_READ)
+
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await _rpc(
+            client,
+            child,
+            "tools/call",
+            {"name": "ticket_create", "arguments": {"title": "Must be refused"}},
+            endpoint=endpoint,
+        )
+    assert response.status_code == 403, response.text
+    assert response.json() == {
+        "error": {
+            "code": "forbidden",
+            "message": "The session owner cannot be resolved within the grant limit",
+        },
+    }
+    assert not any(map(is_write_statement, statements)), statements
+
+
 @pytest.mark.parametrize(
     ("features", "factory_on"),
     [("", True), ("factory", False)],
@@ -219,6 +333,7 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             ("file_view", {"file_id": "0" * 32}),
             ("file_comments", {"action": "list", "file_id": "0" * 32}),
             ("home_space_set", {"space_id": "overview_1"}),
+            ("home_space_suggest", {"space_id": "overview_1"}),
         ):
             called = await _rpc(
                 client, agent, "tools/call", {"name": name, "arguments": arguments}
@@ -321,6 +436,8 @@ async def test_tools_call_the_board_in_process_as_the_session(
         "slack_thread_reply_slot",
         "slack_thread_reply_record",
         "line_stats_record",
+        "work_rules_get",
+        "work_rules_set",
         "kpis_get",
         "kpi_values_get",
         "spend_attribution_get",
@@ -1569,6 +1686,8 @@ async def test_restart_preserves_work_and_owner_before_archiving(
         "automatic-copy",
         "managed-automatic",
         "legacy-wrapper",
+        "own-claude-codex-project",
+        "own-claude-saved-codex",
     ],
 )
 async def test_restart_uses_current_model(
@@ -1582,7 +1701,8 @@ async def test_restart_uses_current_model(
             IDENTITY_AGENT_ID,
             (CLAUDE_NATIVE_AGENT_NAME, "harness: claude-sdk\n    permission_mode: default"),
         )
-    if model_source == "automatic-copy":
+    own_claude = model_source.startswith("own-claude")
+    if model_source == "automatic-copy" or own_claude:
         codex_agent_id = uuid.uuid4().hex
         monkeypatch.setitem(
             AGENT_SPECS,
@@ -1598,16 +1718,37 @@ async def test_restart_uses_current_model(
     async with restart_case(
         model="example-model-b" if model_source.startswith("role") else None,
         harness="claude-native" if model_source == "harness-change" else None,
+        agent_id=NATIVE_PARENT_AGENT_ID if own_claude else None,
         automatic_copy=model_source == "automatic-copy" or managed,
         host_harnesses={"claude-native": False, "codex-native": True} if managed else None,
     ) as case:
         if model_source.startswith("role"):
             assert case.store.get_conversation(case.source).model_override == "example-model-b"
+        unset_source_model = model_source in {"role-null", "own-claude-codex-project"}
         case.store.update_conversation(
             case.source,
-            model_override="example-model-b" if model_source != "role-null" else None,
-            _unset_model_override=model_source == "role-null",
+            model_override=None if unset_source_model else "example-model-b",
+            _unset_model_override=unset_source_model,
         )
+        if own_claude:
+            project = case.app.state.factory.project(case.project)
+            response = await case.client.patch(
+                f"/v1/projects/{case.project}",
+                json={
+                    "config": {
+                        **project.config,
+                        "agent_id": codex_agent_id,
+                        "model": "example-project-model",
+                        **(
+                            {"harness": "codex-native"}
+                            if model_source == "own-claude-saved-codex"
+                            else {}
+                        ),
+                    }
+                },
+                headers=HEADERS,
+            )
+            assert response.status_code == 200, response.text
         if model_source == "legacy-wrapper":
             source = case.store.get_conversation(case.source)
             assert source.harness_override is None
@@ -1673,7 +1814,11 @@ async def test_restart_uses_current_model(
                     "model": "example-codex-model",
                 },
             )
-        elif model_source.startswith("role") or model_source == "legacy-wrapper" or managed:
+        elif (
+            model_source.startswith("role")
+            or model_source in {"legacy-wrapper", "own-claude-saved-codex"}
+            or managed
+        ):
             identity = case.app.state.factory.identities.get_identity(case.project, case.role)
             response = await case.client.patch(
                 f"/v1/projects/{case.project}/identities/{case.role}",
@@ -1740,7 +1885,9 @@ async def test_restart_uses_current_model(
         assert not failed, result
         successor = case.store.get_conversation(result["session_id"])
         expected_model = (
-            "example-model-b"
+            None
+            if model_source == "own-claude-codex-project"
+            else "example-model-b"
             if model_source in {"inherit", "harness-change", "automatic-copy"}
             else "example-model-c"
         )
