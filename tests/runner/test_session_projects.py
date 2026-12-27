@@ -24,6 +24,8 @@ SUB_AGENT = "d" * 32
 PARENT = "e" * 32
 PROJECT_ID = "f" * 32
 READ_SHARED = "0" * 32
+# A comment grant is stored as 5, numerically above owner (4).
+COMMENT_SHARED = "5" * 32
 MISSING = "1" * 31 + "2"
 CHECKED_INFO = {"session_move_source_checks": True}
 
@@ -76,7 +78,7 @@ async def test_update_refuses_a_server_without_source_checks_before_any_write(in
         result = json.loads(
             await execute_session_update({"session_id": SOURCE, "project": "Q3"}, client, SOURCE)
         )
-    assert "cannot check the calling session's sharing" in result["error"]
+    assert "cannot check the calling session's runner binding and ownership" in result["error"]
     assert [(r.method, r.url.path) for r in requests] == [("GET", "/v1/info")]
 
 
@@ -99,6 +101,9 @@ def _session_server(requests: list[httpx.Request], *, snapshot: dict | None = No
             # Already in the target project, so only the owner check keeps it from "unchanged".
             shared = {"id": READ_SHARED, "project_id": PROJECT_ID, "permission_level": 1}
             return httpx.Response(200, json=shared)
+        if request.method == "GET" and path.endswith(COMMENT_SHARED):
+            shared = {"id": COMMENT_SHARED, "project_id": PROJECT_ID, "permission_level": 5}
+            return httpx.Response(200, json=shared)
         if request.method == "GET" and path.endswith(MISSING):
             return httpx.Response(404, json={"detail": "Session not found"})
         if request.method == "GET":
@@ -117,6 +122,7 @@ def _session_server(requests: list[httpx.Request], *, snapshot: dict | None = No
         (SUB_AGENT, f"sub-agent sessions follow their parent's project; update {PARENT} instead"),
         (FAMILY_MEMBER, f"this session shares its family's project; update {PARENT} instead"),
         (READ_SHARED, "only the session's owner can change its project"),
+        (COMMENT_SHARED, "only the session's owner can change its project"),
         (MISSING, "session not found or not visible to you (Session not found)"),
     ],
 )
@@ -284,7 +290,7 @@ async def test_organizing_writes_need_the_organize_source_check(execute, args):
 
     async with _client(handler) as client:
         result = json.loads(await execute(args, client, SOURCE))
-    assert "cannot check the calling session's sharing" in result["error"]
+    assert "cannot check the calling session's runner binding and ownership" in result["error"]
     assert [(r.method, r.url.path) for r in requests] == [("GET", "/v1/info")]
 
 

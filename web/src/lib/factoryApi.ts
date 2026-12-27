@@ -6,7 +6,7 @@ import { managerSetupFetch } from "./managerRouting";
 import { getApiBasePath, withBasePath } from "./basePath";
 import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
-import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
+import { grantCovers, LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
 import { observeFactoryRoleResource } from "./factoryRoleAccess";
@@ -17,7 +17,8 @@ import { partitionProposals } from "./mandateProposals";
  * Editors and Managers, including the project owner, may edit the board.
  */
 export function canEditBoard(level: number): boolean {
-  return level >= LEVEL_EDIT;
+  // Ranked, so a Comment grant (raw value 5) does not count as edit.
+  return grantCovers(level, LEVEL_EDIT);
 }
 
 /** An end stage's outcome: done counts as delivered, cancelled is finished without delivering. */
@@ -120,6 +121,10 @@ export interface FactorySettings {
   board_readers?: string[];
   /** Returned only to the project owner; null or omitted when no Home space is linked. */
   home_space_id?: string | null;
+  /** The Space the Lead built for Home, offered to the owner; owner only, and older servers omit it. */
+  home_space_suggestion_id?: string | null;
+  /** Whether the owner hid the Home space suggestion for good; owner only, and older servers omit it. */
+  home_space_suggestion_dismissed?: boolean;
   /** Whether this server offers indexed ticket filters; older servers omit it. */
   ticket_filters?: boolean;
   ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
@@ -413,6 +418,9 @@ export type TicketPullRequestRead =
 /** Read markers retained independently of disposable ticket pages, indexed by source cursor. */
 export type TicketReadPages = Record<string, TicketReadState[]>;
 
+/** The latest seen position the server acknowledged for each ticket the viewer read. */
+export type TicketSeenAcknowledgements = Record<string, number>;
+
 export interface TicketReadState {
   ticket_id: string;
   last_position: number;
@@ -552,6 +560,16 @@ export const factoryKeys = {
       projectId,
       "board",
       "read-state",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
+  boardSeenAcknowledgements: (projectId: string, viewer: string | null) =>
+    [
+      "factory",
+      projectId,
+      "board",
+      "seen-acknowledgements",
       getOmnigentServerIdentity(),
       getApiBasePath(),
       viewer,
@@ -1362,7 +1380,8 @@ export interface FactorySharesPage extends Page<FactoryShare> {
 
 /** Only a Manager, the owner included, may list, grant or revoke a project's shares. */
 export function canManageShares(level: number): boolean {
-  return level >= LEVEL_MANAGE;
+  // Ranked, so a Comment grant (raw value 5) does not count as Manager.
+  return grantCovers(level, LEVEL_MANAGE);
 }
 
 /** A project's shares, apart from `factoryKeys` so a share change refreshes only them. */
@@ -1422,6 +1441,10 @@ export interface ProjectIdentity {
     pending_elicitations_count: number;
     blocked_on: string | null;
     updated_at: number;
+    host_id?: string | null;
+    harness?: string | null;
+    sandbox_status?: "starting" | "failed" | null;
+    is_sandbox?: boolean;
   } | null;
   session_started_by?: string;
   session_stopped_by?: string;
@@ -1799,6 +1822,13 @@ export function setReviewStage(projectId: string, stageId: string): Promise<Fact
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
 }
 
+/** Hide the project's Home space suggestion for good (the owner, in person). */
+export function dismissHomeSpaceSuggestion(projectId: string): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    home_space_suggestion_dismissed: true,
+  });
+}
+
 /** Link or unlink the Space shown in the project's Home tab (the owner, in person). */
 export async function setHomeSpace(
   projectId: string,
@@ -1825,6 +1855,20 @@ export async function setHomeSpace(
   }
   if (!res.ok) throw await apiErrorFromResponse(res);
   return normalizeFactoryResponse((await res.json()) as FactorySettings);
+}
+
+/**
+ * Link *spaceId* as Home only while none is linked (the owner, in person). A server that can't
+ * check that refuses the request, and it isn't retried, so an existing Home is never replaced.
+ */
+export function linkHomeSpaceIfEmpty(projectId: string, spaceId: string): Promise<FactorySettings> {
+  return send(
+    projectPath(projectId, "/factory/settings"),
+    "PATCH",
+    { home_space_id: spaceId, require_no_home_space: true },
+    false,
+    { retryRateLimited: true, replaces: `factory-project:${projectId}:home_space` },
+  );
 }
 
 /** Older servers reject the conditional unlink field before applying any changes. */
@@ -2033,4 +2077,51 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
   const response = await authenticatedFetch(url, { signal });
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.blob();
+}
+
+/** A Lead edit keeps current kind ids and leaves new ones for the server to assign. */
+export interface RoleWorkRules {
+  format: 3;
+  kinds: { id?: string | null; name: string; start?: { instructions?: string } }[];
+  approvals: ApprovalRule[];
+}
+
+export type WorkRulesProposalStatus =
+  | {
+      id: string;
+      state: "pending";
+      rules: RoleWorkRules;
+      reasons: string[];
+      changes?: string[];
+      base_revision: string;
+      stale: boolean;
+    }
+  | { id: string; state: "accepted" }
+  | { id: string; state: "dismissed" }
+  | { id: string; state: "replaced" };
+
+function workRulesProposalPath(projectId: string, proposalId: string): string {
+  return projectPath(projectId, `/factory/work-rules-proposals/${encodeURIComponent(proposalId)}`);
+}
+
+export function getWorkRulesProposalState(
+  projectId: string,
+  proposalId: string,
+): Promise<WorkRulesProposalStatus> {
+  return request(workRulesProposalPath(projectId, proposalId));
+}
+
+/** Only the project owner, in person, can accept an approval change. */
+export function acceptWorkRulesProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ accepted: boolean }> {
+  return request(`${workRulesProposalPath(projectId, proposalId)}/accept`, { method: "POST" });
+}
+
+export function dismissWorkRulesProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ dismissed: boolean }> {
+  return request(`${workRulesProposalPath(projectId, proposalId)}/dismiss`, { method: "POST" });
 }

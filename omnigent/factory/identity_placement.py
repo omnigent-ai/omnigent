@@ -18,7 +18,7 @@ from omnigent.factory.agent_rules import (
     require_agent_keeps_approval,
     usable_by_identities,
 )
-from omnigent.factory.identities import _RoleAgents
+from omnigent.factory.identities import _RoleAgents, agent_is_role_copy
 from omnigent.factory.identity_sessions import default_project_agent
 from omnigent.factory.identity_store import (
     IDENTITY_MAX_COUNT,
@@ -291,6 +291,13 @@ class PlacementChoices:
             label = f"{label} (server default)"
         if agent is not None and usable_by_identities(agent, self.project):
             try:
+                spec = _RoleAgents(self.factory, self.project, self.request).spec(
+                    agent, quiet=True
+                )
+                effective = self.effective(
+                    self.identity.session_overrides,
+                    agent_harness=resolve_launch_harness(agent, None, spec),
+                )
                 _validate_model(
                     self.factory,
                     agent,
@@ -317,9 +324,39 @@ class PlacementChoices:
             "can_edit": [] if self.caller.source_session_id else ["placement", "agent"],
         }
 
-    def effective(self, overrides: dict[str, Any]) -> dict[str, Any]:
+    def effective(
+        self,
+        overrides: dict[str, Any],
+        *,
+        agent_harness: str | None = None,
+        has_own_agent: bool | None = None,
+    ) -> dict[str, Any]:
         managed = uses_sandbox_placement(overrides, self.project.config)
-        config = with_project_defaults(overrides, self.project.config, managed=managed)
+        project_agent = (
+            getattr(self, "project_agent", None) if self.project.config.get("agent_id") else None
+        )
+        project_spec = (
+            self.factory.agent_cache.peek_spec(project_agent.id, project_agent.bundle_location)
+            if project_agent is not None and self.factory.agent_cache is not None
+            else None
+        )
+        config = with_project_defaults(
+            overrides,
+            self.project.config,
+            managed=managed,
+            has_own_agent=(
+                self.identity.agent_id is not None
+                and not agent_is_role_copy(self.project, self.identity)
+                if has_own_agent is None
+                else has_own_agent
+            ),
+            agent_harness=agent_harness,
+            project_agent_harness=(
+                resolve_launch_harness(project_agent, None, project_spec)
+                if project_agent is not None
+                else None
+            ),
+        )
         if overrides.get("host_id"):
             config.pop("host_type", None)
         elif managed:
@@ -410,10 +447,20 @@ class PlacementChoices:
                     ),
                 ) from exc
             role_agents = _RoleAgents(self.factory, self.project, self.request)
+            agent_harness = resolve_launch_harness(agent, None, role_agents.spec(agent))
+            has_own_agent = (
+                changes["agent_id"] is not None
+                if agent_changed
+                else self.identity.agent_id is not None
+                and not agent_is_role_copy(self.project, self.identity)
+            )
+            effective = self.effective(
+                overrides,
+                agent_harness=agent_harness,
+                has_own_agent=has_own_agent,
+            )
             if agent_changed and changes["agent_id"] is not None:
-                native = native_coding_agent_for_harness(
-                    resolve_launch_harness(agent, None, role_agents.spec(agent))
-                )
+                native = native_coding_agent_for_harness(agent_harness)
                 project_harness = canonicalize_harness(self.project.config.get("harness"))
                 if (
                     native is not None
@@ -434,7 +481,9 @@ class PlacementChoices:
             except OmnigentError as exc:
                 raise HTTPException(status_code=422, detail=exc.message) from exc
             if agent_changed and (mode := overrides.get("permission_mode")) is not None:
-                harness, _ = role_agents.launch(agent.id, overrides, self.identity.name)
+                harness, _ = role_agents.launch(
+                    agent.id, overrides, self.identity.name, has_own_agent=has_own_agent
+                )
                 if harness is not None:
                     try:
                         role_create_permission_args(harness, mode)

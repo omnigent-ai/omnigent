@@ -14,6 +14,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -376,6 +377,42 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
         "host_online": None,
         "host_version": None,
     }
+
+
+@pytest.mark.asyncio
+async def test_health_polls_share_connectivity_reads_until_the_ttl(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import health_liveness_cache
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(
+        health_liveness_cache, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    wired = _build_liveness_app(db_uri, tmp_path)
+    conversation = wired.conversation_store.create_conversation(runner_id="runner_live")
+    transport = httpx.ASGITransport(app=wired.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        with recorded_statements(db_uri) as statements:
+            first = await client.get("/health", params={"session_ids": conversation.id})
+            _register_live_runner(wired.app, "runner_live")
+            clock.now += 1.9
+            second = await client.get("/health", params={"session_ids": conversation.id})
+        connectivity_reads = [
+            sql for sql in statements if "omnigent_conversation_metadata.runner_last_seen" in sql
+        ]
+        assert len(connectivity_reads) == 1
+        assert first.status_code == second.status_code == 200
+        assert first.json()["sessions"][conversation.id]["runner_online"] is False
+        assert second.json()["sessions"][conversation.id]["runner_online"] is True
+        clock.now += 0.1
+        with recorded_statements(db_uri) as statements:
+            third = await client.get("/health", params={"session_ids": conversation.id})
+        assert third.status_code == 200
+        assert (
+            sum("omnigent_conversation_metadata.runner_last_seen" in sql for sql in statements)
+            == 1
+        )
 
 
 @pytest.mark.asyncio
