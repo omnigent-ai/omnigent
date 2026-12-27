@@ -80,13 +80,20 @@ import {
   writeErrorMessage,
   type TicketActions,
   type FactoryStage,
+  type FactoryWorkRules,
   type StageCount,
   type Ticket,
   type TicketGroup,
   type TicketReadState,
   type TicketReadPages,
+  type TicketSeenAcknowledgements,
 } from "@/lib/factoryApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
+import {
+  registerRateLimitRecovery,
+  rateLimitRefusalCount,
+  rateLimitRemainingMs,
+} from "@/lib/throttleWindow";
 import { createStoredPreference } from "@/lib/storedChoicePreference";
 import { ApiError } from "@/lib/sessionsApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
@@ -1101,6 +1108,7 @@ function FactoryProjectHome({
             <FactoryTicketBoard
               projectId={projectId}
               projectName={projectName}
+              kinds={settings.data.work_rules?.kinds}
               // With the Lead's chat open, the prompt moves into it, so one shows at a time.
               setupPrompt={
                 mandateNotice ? (
@@ -1446,6 +1454,7 @@ export function FactoryTicketBoard({
   rulesView,
   projectId,
   projectName,
+  kinds,
   stages,
   initialStageId,
   canEdit,
@@ -1469,6 +1478,8 @@ export function FactoryTicketBoard({
   initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
+  /** Names each kind label by its id in the work rules. */
+  kinds?: FactoryWorkRules["kinds"];
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -1980,6 +1991,7 @@ export function FactoryTicketBoard({
                 // Read markers page by stage only, so filtered cells show none, as search does.
                 unread={[]}
                 cancelled={stageOutcome(stages, stage) === "cancelled"}
+                kinds={kinds}
                 selectedTicketId={selectedTicketId}
                 emptyLabel={emptyLabel}
               />
@@ -2083,6 +2095,7 @@ export function FactoryTicketBoard({
                       stage={stage}
                       countLabel={undefined}
                       cancelled={stageOutcome(stages, stage) === "cancelled"}
+                      kinds={kinds}
                       emptyLabel={emptyLaneLabel(stage, initialStageId)}
                       emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
                       selectedTicketId={selectedTicketId}
@@ -2105,6 +2118,7 @@ export function FactoryTicketBoard({
                     stage={stage}
                     countLabel={count && formatTicketCount(count)}
                     cancelled={cancelled}
+                    kinds={kinds}
                     emptyLabel={emptyLaneLabel(stage, initialStageId)}
                     emptyAction={stage.id === initialStageId ? firstLaneAction : undefined}
                     onFold={fold.foldControlFor(stage)}
@@ -2131,6 +2145,7 @@ export function FactoryTicketBoard({
                   unread={false}
                   cancelled={false}
                   selected={false}
+                  kinds={kinds}
                   desktopPresentation
                   dragPreview
                 />
@@ -2176,6 +2191,31 @@ function FinishedStrip({
   );
 }
 
+/**
+ * Markers read before a ticket was marked seen, with the seen positions acknowledged
+ * while the read was in flight, so a late answer can't bring back a cleared dot.
+ */
+function withSeenAcknowledgedSince(
+  markers: TicketReadState[],
+  before: TicketSeenAcknowledgements | undefined,
+  after: TicketSeenAcknowledgements | undefined,
+): TicketReadState[] {
+  if (after === undefined || after === before) return markers;
+  return markers.map((marker) => {
+    const acknowledged = after[marker.ticket_id];
+    if (acknowledged === undefined || acknowledged === before?.[marker.ticket_id]) return marker;
+    const seen = Math.max(marker.seen_position ?? -1, acknowledged);
+    return { ...marker, seen_position: seen, unread: marker.last_position > seen };
+  });
+}
+
+/** A page's markers, and `publish` to call once they are cached with their tickets. */
+interface PageMarkers {
+  data: TicketReadState[];
+  deferred: boolean;
+  publish?: () => void;
+}
+
 function TicketLane({
   actions,
   viewerId,
@@ -2191,6 +2231,7 @@ function TicketLane({
   draggable = false,
   dragHeld = false,
   suppressClick,
+  kinds,
   inTab = false,
   scrollPaused = false,
   selectedTicketId,
@@ -2214,6 +2255,7 @@ function TicketLane({
   /** Dragging waits, as for a move still in flight. */
   dragHeld?: boolean;
   suppressClick?: () => boolean;
+  kinds?: FactoryWorkRules["kinds"];
   /** Fills a phone's lane tab, whose trigger already names it. */
   inTab?: boolean;
   scrollPaused?: boolean;
@@ -2221,36 +2263,159 @@ function TicketLane({
   overlayClearance?: string;
 }) {
   const queryClient = useQueryClient();
-  const readKey = [...factoryKeys.boardReadState(projectId, viewerId), stage.id];
+  const readKey = useMemo(
+    () => [...factoryKeys.boardReadState(projectId, viewerId), stage.id],
+    [projectId, viewerId, stage.id],
+  );
   // Keep the small marker snapshots through view switches, with normal inactive retention.
   // Ticket pages still expire immediately so their cursors and cards always restart.
   useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
-  const laneKey = [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id];
+  const seenKey = useMemo(
+    () => factoryKeys.boardSeenAcknowledgements(projectId, viewerId),
+    [projectId, viewerId],
+  );
+  // Kept while the lane shows, so a recovery read can't outlive the acknowledgements it checks.
+  useQuery<TicketSeenAcknowledgements>({
+    queryKey: seenKey,
+    queryFn: skipToken,
+    notifyOnChangeProps: [],
+  });
+  // The lane's view as text: `actions` is a new object each render, but its key is not.
+  const laneKeyText = JSON.stringify([
+    ...factoryKeys.boardView(projectId, viewerId, actions),
+    "lane",
+    stage.id,
+  ]);
+  const laneKey = useMemo<unknown[]>(() => JSON.parse(laneKeyText), [laneKeyText]);
+  // Pages whose markers were not read during a rate-limit window: [lane view, cursor], as text.
+  const unreadPages = useRef(new Set<string>());
+  // Bumped when an ordinary read's markers are cached, so an older recovery read of that page
+  // is dropped instead of overwriting them. A failed read or ticket list keeps the page queued.
+  const markerReadGenerations = useRef(new Map<string, number>());
+  const bumpMarkerReadGeneration = (pending: string) =>
+    markerReadGenerations.current.set(
+      pending,
+      (markerReadGenerations.current.get(pending) ?? 0) + 1,
+    );
+  // A page's markers: cached ones stay during a rate-limit window, and uncached ones are
+  // deferred until the window's end (the recovery below) rather than sent now.
+  const readMarkers = (
+    cursor: string | null,
+    cached: TicketReadState[] | undefined,
+  ): Promise<PageMarkers> => {
+    const pending = JSON.stringify([laneKeyText, cursor]);
+    if (rateLimitRemainingMs() > 0) {
+      // Cached markers can go stale during the window, so the recovery reads them again,
+      // and the page takes whatever is cached once its tickets load.
+      unreadPages.current.add(pending);
+      return Promise.resolve({ data: cached ?? [], deferred: true });
+    }
+    return getReadState(projectId, stage.id, cursor).then(
+      (page) => ({
+        data: page.data,
+        deferred: false,
+        publish: () => {
+          unreadPages.current.delete(pending);
+          bumpMarkerReadGeneration(pending);
+        },
+      }),
+      () => {
+        unreadPages.current.add(pending);
+        return { data: [], deferred: true };
+      },
+    );
+  };
+  useEffect(() => {
+    // Cleared when the lane changes view or unmounts, so a late read patches nothing.
+    let current = true;
+    const unregister = registerRateLimitRecovery(async () => {
+      for (const pending of [...unreadPages.current]) {
+        // An early success can lift the page before its window ends, and another request
+        // can open a new one between reads; the reads wait for the end.
+        if (rateLimitRemainingMs() > 0) return false;
+        const [view, cursor] = JSON.parse(pending) as [string, string | null];
+        // Pages recorded for another project or filter are not this view's to read.
+        if (view !== laneKeyText) {
+          unreadPages.current.delete(pending);
+          continue;
+        }
+        const refusalsBefore = rateLimitRefusalCount();
+        const acknowledgedBefore = queryClient.getQueryData<TicketSeenAcknowledgements>(seenKey);
+        const generationBefore = markerReadGenerations.current.get(pending);
+        // Sequential by design: stop at the first read the server refuses again.
+        // oxlint-disable-next-line no-await-in-loop
+        const page = await getReadState(projectId, stage.id, cursor).catch(() => null);
+        if (!current) return false;
+        if (page === null) {
+          if (rateLimitRefusalCount() > refusalsBefore) return true;
+          continue;
+        }
+        // A newer ordinary read of this page succeeded meanwhile; its markers win.
+        if (markerReadGenerations.current.get(pending) !== generationBefore) continue;
+        unreadPages.current.delete(pending);
+        const markers = withSeenAcknowledgedSince(
+          page.data,
+          acknowledgedBefore,
+          queryClient.getQueryData<TicketSeenAcknowledgements>(seenKey),
+        );
+        queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
+          ...previous,
+          [JSON.stringify(cursor)]: markers,
+        }));
+        queryClient.setQueryData<InfiniteData<LanePage>>(
+          laneKey,
+          (lanes) =>
+            lanes && {
+              ...lanes,
+              pages: lanes.pages.map((lanePage, index) =>
+                lanes.pageParams[index] === cursor
+                  ? {
+                      ...lanePage,
+                      readState: markers,
+                      unread: markers.filter((read) => read.unread).map((read) => read.ticket_id),
+                    }
+                  : lanePage,
+              ),
+            },
+        );
+      }
+      return false;
+    });
+    return () => {
+      current = false;
+      unregister();
+    };
+  }, [queryClient, projectId, stage.id, readKey, seenKey, laneKey, laneKeyText]);
   const lane = useInfiniteQuery({
     queryKey: laneKey,
     gcTime: 0,
     queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
+      const cursorKey = JSON.stringify(pageParam);
+      const cachedReads = queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey];
       const [tickets, reads] = await Promise.all([
         listTickets(projectId, stage.id, pageParam, actions, signal),
         actions.needs || actions.owner !== undefined
-          ? Promise.resolve({ data: [], next_cursor: null })
-          : getReadState(projectId, stage.id, pageParam).catch(() => ({
-              data: [],
-              next_cursor: null,
-            })),
+          ? Promise.resolve<PageMarkers>({ data: [], deferred: false })
+          : readMarkers(pageParam, cachedReads),
       ]);
       signal.throwIfAborted();
-      if (reads.data.length > 0) {
+      // A deferred read takes what the window-end recovery stored while the tickets loaded.
+      const markers = reads.deferred
+        ? (queryClient.getQueryData<TicketReadPages>(readKey)?.[cursorKey] ?? cachedReads ?? [])
+        : reads.data;
+      if (!reads.deferred && reads.data.length > 0 && reads.data !== cachedReads) {
         queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
           ...previous,
-          [JSON.stringify(pageParam)]: reads.data,
+          [cursorKey]: reads.data,
         }));
       }
+      // Only once the markers are cached does a recovery read of this page yield to them.
+      reads.publish?.();
       return {
         tickets: tickets.data,
-        readState: reads.data,
-        unread: reads.data.filter((read) => read.unread).map((read) => read.ticket_id),
+        readState: markers,
+        unread: markers.filter((read) => read.unread).map((read) => read.ticket_id),
         next_cursor: tickets.next_cursor,
       };
     },
@@ -2269,6 +2434,7 @@ function TicketLane({
       draggable={draggable}
       dragHeld={dragHeld}
       suppressClick={suppressClick}
+      kinds={kinds}
       selectedTicketId={selectedTicketId}
       emptyLabel={emptyLabel}
       emptyAction={emptyAction}
