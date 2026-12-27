@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   FolderIcon,
   LightbulbIcon,
@@ -164,13 +165,19 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
   }, [open, measure]);
   // iOS places the file picker at the tap, so a touch keeps the tapped row up until it closes.
   const attachPointerTypeRef = useRef<string | null>(null);
+  const keepFocusOnCloseRef = useRef(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   useEffect(() => {
     if (!pickerOpen) return;
     const closeWithPicker = (event: Event) => {
       if (!(event.target instanceof HTMLInputElement) || event.target.type !== "file") return;
-      setPickerOpen(false);
-      setOpen(false);
+      // A picked file moves focus to the composer, so closing mustn't pull it back to +.
+      keepFocusOnCloseRef.current = event.type === "change";
+      // Close before the input's own handler runs, so the menu's focus trap is already gone.
+      flushSync(() => {
+        setPickerOpen(false);
+        setOpen(false);
+      });
     };
     document.addEventListener("change", closeWithPicker, true);
     document.addEventListener("cancel", closeWithPicker, true);
@@ -188,6 +195,7 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
           measure();
           onOpen?.();
         } else {
+          attachPointerTypeRef.current = null;
           setPickerOpen(false);
           setShowProjects(false);
           setShowWorkflows(false);
@@ -217,7 +225,11 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
-        onCloseAutoFocus={() => {
+        onCloseAutoFocus={(event) => {
+          if (keepFocusOnCloseRef.current) {
+            keepFocusOnCloseRef.current = false;
+            event.preventDefault();
+          }
           const action = pendingActionRef.current;
           pendingActionRef.current = null;
           if (action !== null) {
@@ -276,6 +288,13 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
                 className="mobile-touch-target"
                 onPointerDown={(event) => {
                   attachPointerTypeRef.current = event.pointerType;
+                }}
+                // A touch that turns into a scroll, or a later key press, isn't a tap.
+                onPointerCancel={() => {
+                  attachPointerTypeRef.current = null;
+                }}
+                onKeyDown={() => {
+                  attachPointerTypeRef.current = null;
                 }}
                 onSelect={(event) => {
                   if (attachPointerTypeRef.current === "touch") {
