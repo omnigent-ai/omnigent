@@ -49,26 +49,36 @@ from ._subprocess_lifecycle import await_cleanup_task
 from .agent_env import strip_desktop_session_env
 from .claude_gateway_shim import gateway_body_transform
 from .claude_model_access import ClaudeModelAccess
-from .datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
+from .credential_proxy import prepare_credential_proxy_runtime
+from .datamodel import EgressRuleEntry, OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from .egress import EgressProxyHandle, apply_egress_env, start_egress_proxy
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .os_env import (
     OSEnvironment,
+    _build_credential_proxy_parent_env,
     _copy_tree,
+    _write_credential_proxy_files,
     build_helper_env,
     create_os_environment,
 )
 from .sandbox import (
     SandboxPolicy,
     cleanup_private_tmpdir,
+    containment_prefix,
     create_exec_launcher,
     create_private_tmpdir,
+    has_unresolved_symlink,
     resolve_sandbox,
     with_additional_read_roots,
     with_additional_write_roots,
     with_denied_unix_sockets,
 )
-from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_broker
+from .tcp_egress import (
+    TcpEgressBroker,
+    apply_tcp_egress_env,
+    attach_tcp_egress_to_policy,
+    start_tcp_egress_broker,
+)
 from .terminal_clipboard import TerminalClipboardBridge
 from .terminal_lifecycle import (
     TERMINAL_INSTANCE_ID_ENV,
@@ -90,6 +100,10 @@ logger = logging.getLogger(__name__)
 
 _TMUX_CONFIG_PATH = os.devnull
 _TMUX_CONVERSATION_LINK_OPTION = "@omnigent-conversation-link"
+# Holds the launch directory: ``new-session -c`` would expand a format in the
+# path (e.g. ``#(cmd)``) as a tmux job outside the sandbox, while an option's
+# value is substituted without a second expansion.
+_TMUX_START_DIR_OPTION = "@omnigent-start-dir"
 
 _TMUX_START_ON_ATTACH_CHANNEL = "omnigent-start-on-attach"
 # Each terminal instance lives in a private tmpdir with this prefix
@@ -394,9 +408,35 @@ async def _communicate_or_kill(proc: asyncio.subprocess.Process) -> tuple[bytes,
             await proc.wait()
 
 
+# When this process was last refused a new process for lack of process or thread
+# slots (EAGAIN), on the monotonic clock. Host-wide evidence: the limit is shared
+# by everything the user runs, so a terminal that dies soon after likely hit it too.
+_process_start_refused_at: float | None = None
+
+
+def note_process_start_refusal(exc: OSError) -> None:
+    """Remember an ``EAGAIN`` refusal to start a process, the host's process limit.
+
+    :param exc: The error a process launch raised.
+    """
+    global _process_start_refused_at
+    if exc.errno == errno.EAGAIN:
+        _process_start_refused_at = time.monotonic()
+
+
+def process_start_refused_recently(within_s: float = 300.0) -> bool:
+    """Whether a process launch here was refused with ``EAGAIN`` in the last *within_s* seconds.
+
+    :param within_s: How far back a refusal still counts, e.g. ``300.0``.
+    """
+    refused_at = _process_start_refused_at
+    return refused_at is not None and time.monotonic() - refused_at <= within_s
+
+
 def _tmux_process_start_error(cmd: list[str], exc: OSError) -> RuntimeError:
     """Classify a tmux launch failure without masking permanent errors."""
     detail = f"tmux command could not start: {' '.join(cmd)}: {exc}"
+    note_process_start_refusal(exc)
     if _is_transient_tmux_process_start_error(exc):
         return _TmuxProcessStartError(detail)
     return RuntimeError(detail)
@@ -505,6 +545,21 @@ _SEND_KEYS_LITERAL_CHARS_PER_CALL = 1024
 # The same cap covers the whole launch invocation, setup options included, so a
 # shell-quoted pane command above this size runs from a private script instead.
 _TMUX_INLINE_COMMAND_BYTES = 8192
+
+
+def _tmux_literal_arg(value: str) -> str:
+    """Return *value* so tmux passes it to ``send-keys`` as one operand, unchanged.
+
+    When tmux parses its own argv into commands, an argument that ends in ``;``
+    ends the command and starts another one; tmux strips one backslash from a
+    trailing ``\\;`` instead. So a trailing ``;`` gets a backslash in front.
+    Callers also pass ``--`` before the operands, so a value starting with ``-``
+    is not read as an option.
+    """
+    if value.endswith(";"):
+        return value[:-1] + "\\;"
+    return value
+
 
 # Idle poll backoff: after _IDLE_POLL_BACKOFF_AFTER_SECONDS of quiet the watcher
 # grows its poll interval toward a ceiling (any pane change, wake, or kill switch
@@ -1088,6 +1143,147 @@ def reap_orphaned_terminals() -> int:
     return reaped
 
 
+class CwdOverrideRefused(ValueError):
+    """A terminal cwd override was refused; the message is safe to show the caller."""
+
+
+def resolve_cwd_override_path(base_cwd: str, cwd_override: str) -> tuple[str, str]:
+    """
+    Resolve *base_cwd* and a caller-supplied cwd override, each exactly once.
+
+    A result that still contains a symlink (resolution gave up at a loop) is
+    refused, because a later open or bind would follow that link. Callers that
+    need containment pass the returned pair to :func:`require_cwd_within`, which
+    compares these same strings without resolving again, so the path that is
+    checked is the path that is used.
+
+    :param base_cwd: The terminal's cwd before any override, e.g. ``"/work/repo"``.
+    :param cwd_override: The requested cwd, absolute or relative to *base_cwd*.
+    :returns: ``(root, resolved)``: the canonical root and the canonical override.
+    :raises CwdOverrideRefused: When either path cannot be resolved.
+    """
+    root = os.path.realpath(os.path.expanduser(base_cwd))
+    if has_unresolved_symlink(root):
+        raise CwdOverrideRefused(f"terminal cwd root {root} could not be resolved")
+    expanded = os.path.expanduser(cwd_override)
+    candidate = expanded if os.path.isabs(expanded) else os.path.join(root, expanded)
+    resolved = os.path.realpath(candidate)
+    if has_unresolved_symlink(resolved):
+        raise CwdOverrideRefused(
+            f"cwd override {cwd_override!r} could not be resolved: "
+            "its path goes through a symlink loop."
+        )
+    return root, resolved
+
+
+def require_cwd_within(
+    root: str, resolved: str, cwd_override: str, *, sandboxed: bool = False
+) -> None:
+    """
+    Refuse *resolved* unless it is *root* or under it.
+
+    A pure string comparison on the canonical paths from
+    :func:`resolve_cwd_override_path`; nothing is resolved again here.
+
+    :param root: Canonical root, e.g. ``"/work/repo"``.
+    :param resolved: Canonical override, e.g. ``"/work/repo/sub"``.
+    :param cwd_override: The override as the caller gave it, for the message.
+    :param sandboxed: The terminal runs sandboxed, so the refusal says why the
+        root matters. Set it only when the launch decision says so.
+    :raises CwdOverrideRefused: When *resolved* is outside *root*.
+    """
+    probe = resolved if resolved.endswith(os.sep) else resolved + os.sep
+    if probe.startswith(containment_prefix(root)):
+        return
+    if sandboxed:
+        reason = (
+            "This terminal runs sandboxed, so an escaping path would become the "
+            "sandbox's workspace root; the override must stay under the root."
+        )
+    else:
+        # The builder check's original wording, kept verbatim.
+        reason = (
+            "A terminal cwd override must point at the spec's cwd or a subdirectory "
+            "of it; pointing elsewhere would escape the sandbox's filesystem and "
+            "dotfile-masking anchors."
+        )
+    raise CwdOverrideRefused(
+        f"cwd override {cwd_override!r} resolves to {resolved} which is outside the "
+        f"allowed root {root}. {reason}"
+    )
+
+
+def resolve_cwd_override(
+    base_cwd: str,
+    cwd_override: str,
+    *,
+    contain: bool = True,
+    sandboxed: bool = False,
+) -> str:
+    """
+    Resolve a caller-supplied cwd override against *base_cwd*.
+
+    The override is resolved once (see :func:`resolve_cwd_override_path`). With
+    *contain*, that same resolved path must be *base_cwd* or under it. Callers
+    pass ``contain`` when the terminal will run sandboxed, since then an
+    escaping path could become the sandbox's workspace root.
+
+    :param base_cwd: The terminal's cwd before any override, e.g. ``"/work/repo"``.
+    :param cwd_override: The requested cwd, absolute or relative to *base_cwd*.
+    :param contain: Refuse a result outside *base_cwd*.
+    :param sandboxed: Passed to :func:`require_cwd_within` for the message.
+    :returns: The resolved absolute path to start the terminal in.
+    :raises CwdOverrideRefused: When the override cannot be resolved, or escapes
+        *base_cwd* while *contain* is set.
+    """
+    root, resolved = resolve_cwd_override_path(base_cwd, cwd_override)
+    if contain:
+        require_cwd_within(root, resolved, cwd_override, sandboxed=sandboxed)
+    return resolved
+
+
+def sdk_default_sandbox_applies(environment_spec: OSEnvSpec, *, sdk_model_access: bool) -> bool:
+    """
+    Whether a terminal with no ``sandbox:`` block gets the platform default sandbox.
+
+    Only SDK-owned terminals (launched with Claude model access) inherit implicit
+    containment. Every other pane starts unwrapped. The registry's launch and the
+    cwd-override containment decision both call this, so the two cannot drift.
+
+    :param environment_spec: The effective :class:`OSEnvSpec` of the launch.
+    :param sdk_model_access: Whether the launch has Claude model access.
+    :returns: ``True`` when the platform default sandbox should be used.
+    """
+    return environment_spec.sandbox is None and sdk_model_access
+
+
+def launch_sandbox_active(
+    environment_spec: OSEnvSpec,
+    *,
+    sdk_model_access: bool,
+    cwd: Path,
+) -> bool:
+    """
+    Whether a terminal built from *environment_spec* runs inside an active sandbox.
+
+    Mirrors the launch: ``type: none`` is unsandboxed, an omitted block is sandboxed
+    only when :func:`sdk_default_sandbox_applies`, and any other block is decided by
+    :func:`resolve_sandbox`. Errors from that decision propagate to the caller.
+
+    :param environment_spec: The effective :class:`OSEnvSpec` of the launch.
+    :param sdk_model_access: Whether the launch has Claude model access.
+    :param cwd: The directory the sandbox would be resolved against.
+    :returns: ``True`` when the launch runs sandboxed.
+    """
+    sandbox = environment_spec.sandbox
+    if sandbox is None:
+        if not sdk_default_sandbox_applies(environment_spec, sdk_model_access=sdk_model_access):
+            return False
+    elif sandbox.type == "none":
+        return False
+    return resolve_sandbox(environment_spec, cwd).active
+
+
 def build_terminal_os_env_spec(
     spec: TerminalEnvSpec,
     *,
@@ -1112,46 +1308,24 @@ def build_terminal_os_env_spec(
 
     if cwd_override is not None:
         if not spec.allow_cwd_override:
-            raise ValueError("This terminal does not allow cwd overrides")
-        # Containment check: the LLM-supplied cwd must resolve to the
-        # spec's cwd or a subdirectory of it. Without this guard, an
-        # LLM with ``allow_cwd_override: true`` could repoint the
-        # terminal anchor anywhere — e.g. ``/``, ``~/.ssh``, ``/etc`` —
-        # which would:
-        #
-        # - On bwrap: bind-mount that location as the workspace root
-        #   (escapes the project sandbox).
-        # - On seatbelt: anchor the dotfile/credential masker at the
-        #   wrong root so e.g. ``~/.ssh/id_rsa`` is no longer a
-        #   "hidden" path under the new cwd.
-        # - Resolve ``write_paths: ["."]`` to the new root, granting
-        #   writes anywhere the LLM picks.
+            raise CwdOverrideRefused("This terminal does not allow cwd overrides")
+        # Containment check, for every launch through this builder (REST
+        # included): the cwd override must resolve to the spec's cwd or a
+        # subdirectory of it. Without this guard, an override with
+        # ``allow_cwd_override: true`` could repoint the terminal anchor
+        # anywhere (``/``, ``~/.ssh``, ``/etc``), which would move the
+        # sandbox's bind root or the dotfile-masking anchor, and grant
+        # writes via ``write_paths: ["."]``.
         #
         # Relative overrides are interpreted against the spec's cwd
         # (not the supervisor's ``os.getcwd()``) so the LLM can say
         # ``cd .worktrees/foo`` without depending on where the
-        # supervisor was launched from. Absolute overrides are
-        # checked literally; they must still be under the spec cwd.
-        if effective_os_env_spec.cwd:
-            allowed_root = Path(effective_os_env_spec.cwd).expanduser().resolve(strict=False)
-        else:
-            allowed_root = Path(os.getcwd()).resolve(strict=False)
-        override_path = Path(cwd_override).expanduser()
-        if override_path.is_absolute():
-            resolved_override = override_path.resolve(strict=False)
-        else:
-            resolved_override = (allowed_root / override_path).resolve(strict=False)
-        try:
-            resolved_override.relative_to(allowed_root)
-        except ValueError as exc:
-            raise ValueError(
-                f"cwd override {cwd_override!r} resolves to {resolved_override} "
-                f"which is outside the allowed root {allowed_root}. A terminal "
-                "cwd override must point at the spec's cwd or a subdirectory "
-                "of it; pointing elsewhere would escape the sandbox's "
-                "filesystem and dotfile-masking anchors."
-            ) from exc
-        effective_os_env_spec.cwd = str(resolved_override)
+        # supervisor was launched from. Both forms are fully resolved
+        # (symlinks included) before the check, and a result that
+        # still contains a link is refused.
+        effective_os_env_spec.cwd = resolve_cwd_override(
+            effective_os_env_spec.cwd or os.getcwd(), cwd_override, contain=True
+        )
 
     if sandbox_override is not None:
         if not spec.allow_sandbox_override:
@@ -1207,6 +1381,10 @@ class TerminalInstance:
         the first tmux client attaches to the session.
     :param running: Whether the tmux server is currently expected to
         be alive.
+    :param agent_accessible: Whether the model-facing ``sys_terminal_*``
+        tools may reach this terminal. Only terminals the agent launched or
+        that a client created from the agent spec's declarations are; runner
+        panes such as the REPL are not.
     """
 
     name: str
@@ -1232,11 +1410,12 @@ class TerminalInstance:
     # ``SandboxPolicy.egress_relay_port`` / ``egress_socket_path``
     # fields are populated from the proxy handle before encoding
     # the policy into the launcher script.
-    egress_rules: list[str] | None = None
+    egress_rules: list[EgressRuleEntry] | None = None
     egress_allow_private_destinations: bool = False
     model_access: ClaudeModelAccess | None = field(default=None, repr=False)
     scrollback: int = 10000
     tmux_allow_passthrough: bool = False
+    agent_accessible: bool = False
     tmux_start_on_attach: bool = False
     # Keep the private tmux server alive after the pane's inner process exits
     # (``remain-on-exit`` / ``exit-empty off``). Opt-in per terminal because it
@@ -1975,6 +2154,13 @@ class TerminalInstance:
                 _TMUX_CONVERSATION_LINK_OPTION,
                 self.conversation_link or _TMUX_EMPTY_OPTION_VALUE,
             ],
+            # A trailing ``;`` would end the tmux command, so it is escaped.
+            [
+                "set-option",
+                "-g",
+                _TMUX_START_DIR_OPTION,
+                f"{host_cwd[:-1]}\\;" if host_cwd.endswith(";") else host_cwd,
+            ],
         ]
         if self.tmux_start_on_attach:
             option_commands.append(
@@ -2013,7 +2199,7 @@ class TerminalInstance:
                         "-y",
                         "24",
                         "-c",
-                        host_cwd,
+                        f"#{{{_TMUX_START_DIR_OPTION}}}",
                         inner_str,
                     ],
                     *pane_died_hook,
@@ -2108,14 +2294,17 @@ class TerminalInstance:
                         "-l",
                         "-t",
                         self.tmux_target,
-                        text[start : start + _SEND_KEYS_LITERAL_CHARS_PER_CALL],
+                        "--",
+                        _tmux_literal_arg(text[start : start + _SEND_KEYS_LITERAL_CHARS_PER_CALL]),
                     )
 
             if keys:
                 if text:
                     await asyncio.sleep(0.05)
                 for key in keys.split():
-                    await self._tmux("send-keys", "-t", self.tmux_target, key)
+                    await self._tmux(
+                        "send-keys", "-t", self.tmux_target, "--", _tmux_literal_arg(key)
+                    )
         except (_TmuxProcessStartError, _TmuxCommandFailedError) as exc:
             return {"error": str(exc)}
         except RuntimeError:
@@ -2197,33 +2386,57 @@ class TerminalInstance:
         """
         assert self.egress_rules or self.model_access is not None
         self._egress_tmpdir = create_private_tmpdir()
+        launch_cwd = Path(self.launch_cwd or os.getcwd())
         if self.model_access is not None:
-            sandbox = self.model_access.protect_sources(
-                sandbox, Path(self.launch_cwd or os.getcwd())
-            )
+            sandbox = self.model_access.protect_sources(sandbox, launch_cwd)
             home = self._egress_tmpdir / "home"
             (home / ".claude").mkdir(parents=True)
             self.model_access.worker_environment(env, home)
+        credential_runtime = None
+        if sandbox.credential_proxy is not None:
+            credential_parent_env = _build_credential_proxy_parent_env(
+                helper_env=env,
+                parent_env=os.environ,
+                spec=sandbox.credential_proxy,
+            )
+            credential_runtime = prepare_credential_proxy_runtime(
+                sandbox.credential_proxy,
+                parent_env=credential_parent_env,
+                sandbox=sandbox,
+                cwd=launch_cwd,
+            )
+            env.update(credential_runtime.helper_env_updates)
+            source_env_names = {
+                entry.source.env
+                for entry in sandbox.credential_proxy.entries
+                if entry.source.kind == "env" and entry.source.env
+            } - credential_runtime.helper_env_updates.keys()
+            for name in source_env_names:
+                env.pop(name, None)
+            _write_credential_proxy_files(
+                env, credential_runtime.sandbox_files, self._egress_tmpdir
+            )
         # Add the scratch tmpdir to write_roots BEFORE encoding the
         # policy into the launcher. Without this, bwrap won't bind
         # the tmpdir into the namespace and the CA bundle /
         # egress socket the launcher needs at activate time would
         # be invisible.
         sandbox = with_additional_write_roots(sandbox, [self._egress_tmpdir])
+        rewrites = credential_runtime.rewrites if credential_runtime is not None else None
+        mtls_identities = (
+            credential_runtime.mtls_identities if credential_runtime is not None else None
+        )
+        require_auth = bool(rewrites or mtls_identities)
         self._egress_handle = start_egress_proxy(
             rules=self.egress_rules or [],
             tmpdir=self._egress_tmpdir,
             allow_private_destinations=self.egress_allow_private_destinations,
-            # Terminal path uses ``require_auth=False``: tmux closes
-            # inherited FDs before exec, so we have no out-of-band
-            # channel for a Proxy-Authorization token. Embedding the
-            # token in HTTP_PROXY (the alternative) would leak it via
-            # ``ps -E`` on every shell child anyway. The relay's
-            # other defenses (random ephemeral port, default-deny on
-            # private destinations, allow-list per :attr:`egress_rules`)
-            # still apply; see the controller's docstring for the
-            # full trade-off discussion.
-            require_auth=False,
+            # Credential rewrites and mTLS identities require proxy auth. Because tmux
+            # closes inherited FDs before exec, the token is placed in the pane spawn
+            # env (visible to same-UID ps -E); credential-free terminals stay tokenless.
+            require_auth=require_auth,
+            credential_rewrites=rewrites,
+            mtls_identities=mtls_identities,
             model_access=self.model_access,
             request_body_transform=gateway_body_transform(self.model_access.base_url)
             if self.model_access is not None
@@ -2233,7 +2446,7 @@ class TerminalInstance:
             env,
             relay_port=self._egress_handle.relay_port,
             ca_bundle_path=self._egress_handle.ca_bundle_path,
-            auth_token=None,
+            auth_token=self._egress_handle.auth_token if require_auth else None,
         )
         return replace(
             sandbox,
@@ -2276,7 +2489,7 @@ class TerminalInstance:
         sandbox = with_additional_write_roots(sandbox, [self._tcp_egress_tmpdir])
         self._tcp_egress_broker = start_tcp_egress_broker(routes, self._tcp_egress_tmpdir)
         apply_tcp_egress_env(env, self._tcp_egress_broker)
-        return replace(sandbox, tcp_egress_socket_path=str(self._tcp_egress_broker.socket_path))
+        return attach_tcp_egress_to_policy(sandbox, self._tcp_egress_broker)
 
     def _stop_tcp_egress(self) -> None:
         if self._tcp_egress_broker is not None:
@@ -3108,6 +3321,7 @@ class TerminalInstance:
                 stderr=asyncio.subprocess.PIPE,
             )
         except OSError as exc:
+            note_process_start_refusal(exc)
             if _is_transient_tmux_process_start_error(exc):
                 logger.warning(
                     "tmux liveness probe could not start for terminal %s:%s; "
@@ -3410,7 +3624,7 @@ def create_terminal_instance(
 
         # Resolve sandbox policy for the terminal process.
         sandbox: SandboxPolicy | None = None
-        egress_rules: list[str] | None = None
+        egress_rules: list[EgressRuleEntry] | None = None
         egress_allow_private: bool = False
         if effective_os_env_spec.sandbox is not None:
             sandbox_spec = effective_os_env_spec.sandbox

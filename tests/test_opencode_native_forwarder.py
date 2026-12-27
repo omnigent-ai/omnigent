@@ -839,6 +839,77 @@ async def test_usage_updated_overrides_cumulative_totals() -> None:
     assert usage["context_tokens"] == 100  # latest step, not the totals
 
 
+@pytest.mark.parametrize("history_size", [0, 1, 1024])
+async def test_authoritative_usage_does_not_rescan_step_history(
+    history_size: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    for index in range(history_size):
+        fwd._record_step_usage(
+            f"msg_{index}",
+            {
+                "cost": 0.01,
+                "tokens": {
+                    "input": 1000 + index,
+                    "output": 50,
+                    "cache": {"read": 20, "write": 3},
+                },
+            },
+            None,
+        )
+    token_reads = 0
+    original_int_or_zero = fwd_mod._int_or_zero
+
+    def count_token_read(value: object) -> int:
+        nonlocal token_reads
+        token_reads += 1
+        return original_int_or_zero(value)
+
+    monkeypatch.setattr(fwd_mod, "_int_or_zero", count_token_read)
+    await fwd.handle_event(
+        _event(
+            "session.usage.updated",
+            cost=0.05,
+            tokens={"input": 900, "output": 40, "cache": {"read": 30}},
+        )
+    )
+    usage = _datas(server.posts, "external_session_usage")[-1]
+    assert usage == {
+        "cumulative_cost_usd": 0.05,
+        "cumulative_input_tokens": 900,
+        "cumulative_output_tokens": 40,
+        "cumulative_cache_read_input_tokens": 30,
+        **({"context_tokens": 1023 + history_size - 1} if history_size else {}),
+    }
+    # Only authoritative totals and the latest step contribute to this report.
+    assert token_reads == (6 if history_size else 3)
+
+
+async def test_usage_keeps_latest_inserted_step_when_an_older_step_changes() -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    for message_id, input_tokens in [("msg_first", 10), ("msg_last", 20), ("msg_first", 30)]:
+        fwd._record_step_usage(
+            message_id,
+            {"cost": 0.01, "tokens": {"input": input_tokens, "output": 1}},
+            None,
+        )
+    await fwd._post_session_usage()
+    fallback = _datas(server.posts, "external_session_usage")[-1]
+    assert fallback["cumulative_input_tokens"] == 50
+    assert fallback["cumulative_cost_usd"] == 0.02
+    assert fallback["context_tokens"] == 20
+
+    await fwd.handle_event(
+        _event("session.usage.updated", cost=0.05, tokens={"input": 900, "output": 40})
+    )
+    authoritative = _datas(server.posts, "external_session_usage")[-1]
+    assert authoritative["cumulative_input_tokens"] == 900
+    assert authoritative["cumulative_cost_usd"] == 0.05
+    assert authoritative["context_tokens"] == 20
+
+
 @pytest.mark.parametrize(
     "first_delivery",
     ["accepted", "transport-error", "401", "503", "302", "timeout", "retry-timeout"],
@@ -1619,6 +1690,56 @@ def test_form_multiselect_maps_labels_to_values() -> None:
     }
 
 
+def test_form_blank_option_labels_get_unique_display_labels() -> None:
+    """Blank labels show a description's first line, else the position, unique as displayed."""
+    long_prefix = "x" * 79
+    fields = [
+        {
+            "key": "q0",
+            "type": "multiselect",
+            "options": [
+                {"value": "a", "label": ""},
+                {"value": "b", "label": " ", "description": "Red"},
+                {"value": "Red", "label": "Red"},
+                {"value": "c", "label": "", "description": "Use the default\nfor every file"},
+                {"value": "Run tests ", "label": "Run tests "},
+                {"value": "d", "label": "", "description": "Run  tests"},
+                {"value": "e", "label": "", "description": "Run tests"},
+                {"value": "f", "label": "", "description": f"{long_prefix} truncated"},
+                {"value": "other", "label": f"{long_prefix} "},
+            ],
+            "custom": True,
+        }
+    ]
+    questions = fwd_mod.form_questions(fields)
+    assert questions is not None
+    assert questions[0].question["options"] == [
+        {"label": "Option 1"},
+        {"label": "Red (2)", "description": "Red"},
+        {"label": "Red"},
+        {"label": "Use the default", "description": "Use the default\nfor every file"},
+        {"label": "Run tests "},
+        {"label": "Run tests (2)", "description": "Run  tests"},
+        {"label": "Run tests (3)", "description": "Run tests"},
+        {"label": f"{long_prefix} (2)", "description": f"{long_prefix} truncated"},
+        {"label": f"{long_prefix} "},
+    ]
+    content = {
+        "q0": [
+            "Option 1",
+            "Red (2)",
+            "Use the default",
+            "Red",
+            "Run tests (3)",
+            f"{long_prefix} (2)",
+            f"{long_prefix} ",
+        ]
+    }
+    assert fwd_mod.form_answer(questions, fields, content) == {
+        "q0": ["a", "b", "c", "Red", "e", "f", "other"]
+    }
+
+
 def test_form_boolean_number_and_integer_fields() -> None:
     fields = [
         {"key": "ok", "type": "boolean", "title": "Proceed?"},
@@ -1767,6 +1888,36 @@ async def test_unrenderable_form_cancels_without_hook() -> None:
     await _drain(fwd)
     assert _hook_post(server) is None
     assert opencode.form_cancels == [(_SESSION, "frm_1")]
+
+
+async def test_blank_label_question_parks_card_and_replies_original_value() -> None:
+    """OpenCode's question tool allows a blank option label; the card must still render it."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    server.hook_response = {"action": "accept", "content": {"q0": "unnamed option"}}
+    fwd = _forwarder(server, opencode)
+    fields = [
+        {
+            "key": "q0",
+            "title": "Color",
+            "description": "Which color?",
+            "type": "string",
+            "options": [
+                {"value": "", "label": "", "description": "unnamed option"},
+                {"value": "Blue", "label": "Blue", "description": "the color blue"},
+            ],
+            "custom": True,
+        }
+    ]
+    await fwd.handle_event(_form_event("frm_1", fields))
+    await _drain(fwd)
+    hook = _hook_post(server)
+    assert hook is not None
+    assert hook["ask_user_question"]["questions"][0]["options"] == [
+        {"label": "unnamed option"},
+        {"label": "Blue", "description": "the color blue"},
+    ]
+    assert opencode.form_replies == [(_SESSION, "frm_1", {"q0": ""})]
+    assert opencode.form_cancels == []
 
 
 async def test_all_hidden_form_replies_empty_answer_without_hook() -> None:

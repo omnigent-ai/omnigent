@@ -266,64 +266,74 @@ class WindowsJobObjectSandboxBackend(SandboxBackend):
             not be established.
         """
         del policy
-        kernel32 = _kernel32()
+        return assign_pid_to_kill_on_close_job(pid)
 
-        job = kernel32.CreateJobObjectW(None, None)
-        if not job:
-            _LOGGER.warning(
-                "windows_jobobject: CreateJobObject failed (err=%d); helper pid "
-                "%d runs without Job Object containment.",
-                _get_last_error(),
-                pid,
-            )
-            return None
 
-        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-        if not kernel32.SetInformationJobObject(
-            wintypes.HANDLE(job),
-            _JobObjectExtendedLimitInformation,
-            ctypes.byref(info),
-            ctypes.sizeof(info),
+def assign_pid_to_kill_on_close_job(pid: int) -> ContainmentHandle | None:
+    """Assign *pid* to an anonymous Windows Job Object with KILL_ON_JOB_CLOSE.
+
+    Every descendant inherits the job even after *pid* exits; closing the
+    returned handle terminates the entire process tree. Returns ``None`` if the
+    Win32 calls fail (for example in a non-nestable container job).
+    """
+    kernel32 = _kernel32()
+
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        _LOGGER.warning(
+            "windows_jobobject: CreateJobObject failed (err=%d); helper pid "
+            "%d runs without Job Object containment.",
+            _get_last_error(),
+            pid,
+        )
+        return None
+
+    info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel32.SetInformationJobObject(
+        wintypes.HANDLE(job),
+        _JobObjectExtendedLimitInformation,
+        ctypes.byref(info),
+        ctypes.sizeof(info),
+    ):
+        _LOGGER.warning(
+            "windows_jobobject: SetInformationJobObject failed (err=%d); "
+            "closing job and continuing uncontained.",
+            _get_last_error(),
+        )
+        kernel32.CloseHandle(wintypes.HANDLE(job))
+        return None
+
+    proc_handle = kernel32.OpenProcess(
+        _PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, wintypes.DWORD(pid)
+    )
+    if not proc_handle:
+        _LOGGER.warning(
+            "windows_jobobject: OpenProcess(pid=%d) failed (err=%d); continuing uncontained.",
+            pid,
+            _get_last_error(),
+        )
+        kernel32.CloseHandle(wintypes.HANDLE(job))
+        return None
+
+    try:
+        if not kernel32.AssignProcessToJobObject(
+            wintypes.HANDLE(job), wintypes.HANDLE(proc_handle)
         ):
             _LOGGER.warning(
-                "windows_jobobject: SetInformationJobObject failed (err=%d); "
-                "closing job and continuing uncontained.",
-                _get_last_error(),
-            )
-            kernel32.CloseHandle(wintypes.HANDLE(job))
-            return None
-
-        proc_handle = kernel32.OpenProcess(
-            _PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, wintypes.DWORD(pid)
-        )
-        if not proc_handle:
-            _LOGGER.warning(
-                "windows_jobobject: OpenProcess(pid=%d) failed (err=%d); continuing uncontained.",
+                "windows_jobobject: AssignProcessToJobObject(pid=%d) failed "
+                "(err=%d) — process may already be in a non-nestable job. "
+                "Continuing without Job Object containment.",
                 pid,
                 _get_last_error(),
             )
             kernel32.CloseHandle(wintypes.HANDLE(job))
             return None
+    finally:
+        kernel32.CloseHandle(wintypes.HANDLE(proc_handle))
 
-        try:
-            if not kernel32.AssignProcessToJobObject(
-                wintypes.HANDLE(job), wintypes.HANDLE(proc_handle)
-            ):
-                _LOGGER.warning(
-                    "windows_jobobject: AssignProcessToJobObject(pid=%d) failed "
-                    "(err=%d) — process may already be in a non-nestable job. "
-                    "Continuing without Job Object containment.",
-                    pid,
-                    _get_last_error(),
-                )
-                kernel32.CloseHandle(wintypes.HANDLE(job))
-                return None
-        finally:
-            kernel32.CloseHandle(wintypes.HANDLE(proc_handle))
-
-        _LOGGER.debug("windows_jobobject: assigned helper pid %d to job", pid)
-        return _JobHandle(job)
+    _LOGGER.debug("windows_jobobject: assigned helper pid %d to job", pid)
+    return _JobHandle(job)
 
 
 def os_name() -> str:

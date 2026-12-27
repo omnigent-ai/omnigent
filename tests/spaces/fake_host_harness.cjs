@@ -101,6 +101,8 @@ async function main() {
       host.release({ keepHolding: true });
     } else if (step.control === 'cancel') {
       port.postMessage({ v: 1, kind: 'cancel', id: requests[step.request].id });
+    } else if (step.control === 'hidden') {
+      host.configure({ hidden: step.hidden });
     } else if (step.control === 'theme') {
       host.configure({ theme: step.theme });
     } else if (step.control === 'wait') {

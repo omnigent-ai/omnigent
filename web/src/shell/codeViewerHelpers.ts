@@ -4,7 +4,10 @@
 import type { Element as HastElement, ElementContent, Root } from "hast";
 import type { BundledLanguage } from "shiki";
 import type { ResolvedThemeMode } from "@/components/theme/themeMode";
+import { isVegaLitePath } from "@/components/charts/vegaLiteSpec";
 import { isVideoFile } from "@/lib/video";
+
+import { isDataTablePath, isSpreadsheetPath } from "./dataTable";
 
 // ---------------------------------------------------------------------------
 // Shared selection type
@@ -296,22 +299,26 @@ export function isPdfFile(path: string, contentType?: string | null): boolean {
 }
 
 // 3D model formats we render in an interactive WebGL preview (three.js). Scoped
-// deliberately to the three loaders we ship — STL, 3MF, OBJ — and nothing else.
-export type ModelFormat = "stl" | "3mf" | "obj";
+// deliberately to the four loaders we ship — STL, 3MF, OBJ, glTF/GLB — and
+// nothing else.
+export type ModelFormat = "stl" | "3mf" | "obj" | "gltf";
 
-// Model file extensions → the loader format they select.
+// Model file extensions → the loader format they select. The GLTF loader sniffs
+// the container (JSON vs binary), so .gltf and .glb share one format.
 const MODEL_EXTENSION_FORMATS: Record<string, ModelFormat> = {
   stl: "stl",
   "3mf": "3mf",
   obj: "obj",
+  gltf: "gltf",
+  glb: "gltf",
 };
 
 // MIME types servers commonly report for these formats → the loader format.
 // Extension-driven `guess_type` and some toolchains disagree on the canonical
 // value (STL in particular has several historical types), so match a small
-// explicit set rather than a `model/` prefix — `model/gltf+json` etc. are NOT
-// in scope. Generic types (`application/octet-stream`, `text/plain`) are
-// deliberately absent so they fall through to the extension.
+// explicit set rather than a `model/` prefix. Generic types
+// (`application/octet-stream`, `text/plain`) are deliberately absent so they
+// fall through to the extension.
 const MODEL_CONTENT_TYPE_FORMATS: Record<string, ModelFormat> = {
   "model/stl": "stl",
   "application/sla": "stl",
@@ -319,6 +326,8 @@ const MODEL_CONTENT_TYPE_FORMATS: Record<string, ModelFormat> = {
   "model/3mf": "3mf",
   "application/vnd.ms-package.3dmanufacturing-3dmodel+xml": "3mf",
   "model/obj": "obj",
+  "model/gltf+json": "gltf",
+  "model/gltf-binary": "gltf",
 };
 
 /**
@@ -355,12 +364,48 @@ export function isModelFile(path: string, contentType?: string | null): boolean 
   return getModelFormat(path, contentType) !== null;
 }
 
+/** Options for the preview predicates; Vega-Lite charts preview only while `vega_lite_charts` is on. */
+export interface RichPreviewOptions {
+  chartsEnabled: boolean;
+}
+
+/** HTML, notebooks, delimited tables and Vega-Lite charts: a preview with a Preview/Source toggle. */
+export function hasPreviewSourceToggle(
+  path: string,
+  { chartsEnabled }: RichPreviewOptions,
+): boolean {
+  return (
+    detectLang(path) === "html" ||
+    isNotebookPath(path) ||
+    isDataTablePath(path) ||
+    (chartsEnabled && isVegaLitePath(path))
+  );
+}
+
+/** Whether the app's file viewer shows `path` as something other than plain source text. */
+export function hasRichPreview(
+  path: string,
+  contentType: string | null | undefined,
+  options: RichPreviewOptions,
+): boolean {
+  return (
+    detectLang(path) === "markdown" ||
+    hasPreviewSourceToggle(path, options) ||
+    isImageFile(path, contentType) ||
+    isPdfFile(path, contentType) ||
+    isVideoFile(path, contentType) ||
+    isModelFile(path, contentType) ||
+    isSpreadsheetPath(path) ||
+    isBinaryPath(path)
+  );
+}
+
 /**
  * Theme-derived appearance for the 3D model preview, keyed by the app's
  * resolved light/dark mode.
  *
  * Mirrors `resolvedThemeToMonaco`: one pure map from the concrete theme mode to
- * the values the viewer needs, so STL/3MF/OBJ all share a single source of
+ * the values the viewer needs, so every model format shares a single source of
  * theme truth instead of hardcoding a neutral scene. WebGL wants numeric colors
  * (`0xRRGGBB`), and the values track the app's `--background`/`--foreground`
  * tokens so the canvas sits flush with the surrounding panel in both modes.
@@ -472,6 +517,8 @@ export const LANGUAGE_BY_EXTENSION: Readonly<Record<string, BundledLanguage>> = 
   cfg: "ini",
   md: "markdown",
   markdown: "markdown",
+  // MDX opens in the Markdown views, which show its JSX as inert text.
+  mdx: "markdown",
   tex: "latex",
   sh: "bash",
   bash: "bash",

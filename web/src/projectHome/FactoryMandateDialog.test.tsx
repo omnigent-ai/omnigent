@@ -56,7 +56,7 @@ interface Proposal {
 
 /**
  * Serves a project whose mandate saves change what later reads return. With beta on, it
- * also keeps the mandate proposals that agents post and people accept or dismiss.
+ * also keeps the mandate proposals that agents post and people accept or reject.
  */
 function serve({
   mandate,
@@ -422,7 +422,7 @@ describe("mandate proposals", () => {
     });
   }
 
-  it("shows an agent's proposal as a diff; accepting makes it the mandate and dismissing leaves it", async () => {
+  it("shows an agent's proposal as a diff; accepting makes it the mandate and rejecting leaves it", async () => {
     const server = serve({
       mandate: "Keep payments safe.\nShip weekly.",
       level: LEVEL_MANAGE,
@@ -480,7 +480,7 @@ describe("mandate proposals", () => {
       "Proposed before the change you just accepted. Accepting it would undo that change.",
     );
     expect(within(remaining).getByRole("button", { name: "Accept" })).toBeDisabled();
-    fireEvent.click(within(remaining).getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(within(remaining).getByRole("button", { name: "Reject" }));
     await waitFor(() =>
       expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull(),
     );
@@ -505,6 +505,27 @@ describe("mandate proposals", () => {
     ]);
   });
 
+  it("lists only waiting proposals, leaving out one an older server lists replaced", async () => {
+    const server = serve({
+      mandate: "Keep payments safe.",
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+    });
+    await propose("Keep payments fast.");
+    await propose("Keep payments fast and safe.");
+    // The same session proposed again, which this server would have resolved.
+    server.proposals[1]!.updated_at = 2;
+    renderHeader();
+    const { dialog } = await openMandateEditor();
+    const [newer, ...others] = await within(dialog).findAllByRole("group", {
+      name: "Proposed mandate",
+    });
+    expect(others).toEqual([]);
+    expect(newer).toHaveTextContent("Keep payments fast and safe.");
+    expect(within(newer!).getByRole("button", { name: "Accept" })).toBeEnabled();
+    expect(within(dialog).queryByText(/Replaced by a newer proposal/)).toBeNull();
+  });
+
   it("waits for unsaved edits before accepting a replacement", async () => {
     serve({ mandate: "Keep payments safe.", level: LEVEL_MANAGE, betaAvailable: true });
     await propose("Keep payments fast.");
@@ -516,10 +537,10 @@ describe("mandate proposals", () => {
     expect(within(dialog).getByRole("region", { name: "Proposed changes" })).toHaveTextContent(
       "Save or cancel your edits before accepting a replacement.",
     );
-    expect(within(card).getByRole("button", { name: "Dismiss" })).toBeEnabled();
+    expect(within(card).getByRole("button", { name: "Reject" })).toBeEnabled();
   });
 
-  it("shows proposals without Accept or Dismiss to a shared Editor", async () => {
+  it("shows proposals without Accept or Reject to a shared Editor", async () => {
     ownership.owned = false;
     const server = serve({
       mandate: "Keep payments safe.",
@@ -602,7 +623,7 @@ describe("mandate proposals", () => {
     expect(field).toHaveAttribute("readonly");
     expect(form.getByRole("button", { name: "Save" })).toBeDisabled();
     expect(form.getByRole("button", { name: "Close" })).toBeDisabled();
-    expect(within(section).getByRole("button", { name: "Dismiss" })).toBeDisabled();
+    expect(within(section).getByRole("button", { name: "Reject" })).toBeDisabled();
     fireEvent.keyDown(dialog, { key: "Escape" });
     expect(screen.getByRole("dialog", { name: "Mandate" })).toBe(dialog);
     // Another proposal lands, and the list refreshes, before the Accept settles.
@@ -672,15 +693,15 @@ describe("mandate proposals", () => {
     expect(server.mandate).toBe("Ship weekly.");
   });
 
-  it("keeps a failed Dismiss's error even when the proposal is already gone", async () => {
+  it("keeps a failed Reject's error even when the proposal is already gone", async () => {
     const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
     await propose("Ship daily.");
     renderHeader();
     const { dialog } = await openMandateEditor();
     const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
-    // Someone else resolved it meanwhile, so the Dismiss misses and the list comes back empty.
+    // Someone else resolved it meanwhile, so the Reject misses and the list comes back empty.
     server.proposals = [];
-    fireEvent.click(within(card).getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(within(card).getByRole("button", { name: "Reject" }));
     await waitFor(() =>
       expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull(),
     );

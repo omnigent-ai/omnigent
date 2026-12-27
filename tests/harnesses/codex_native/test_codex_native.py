@@ -8591,7 +8591,9 @@ def test_local_run_prints_resume_hint_after_attach(
         """
         del kwargs
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 23456)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (23456, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -8708,7 +8710,9 @@ def test_local_run_resume_hint_follows_native_new_rotation(
             ),
         )
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 23456)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (23456, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -8802,7 +8806,9 @@ def test_local_resume_does_not_print_redundant_resume_hint(
         """
         del kwargs
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 23457)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (23457, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -8861,6 +8867,7 @@ def test_run_codex_native_does_not_require_local_codex_binary(
         model: str | None,
         prompt: str | None,
         auto_open_conversation: bool,
+        project_id: str | None,
     ) -> None:
         """
         Record that the remote daemon path was selected.
@@ -8877,6 +8884,7 @@ def test_run_codex_native_does_not_require_local_codex_binary(
             model,
             prompt,
             auto_open_conversation,
+            project_id,
         )
         remote_called = True
 
@@ -9197,7 +9205,9 @@ def test_run_with_local_server_records_fresh_session_before_attach(
         """
         order.append("attach")
 
-    monkeypatch.setattr(chat_mod, "_find_free_port", lambda: 9876)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (9876, None)
+    )
     monkeypatch.setattr(chat_mod, "_start_local_server", lambda *_args, **_kwargs: _FakeServer())
     monkeypatch.setattr(chat_mod, "_wait_for_server", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(chat_mod, "_stop_local_server", lambda _server: None)
@@ -9450,7 +9460,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_fres
         captured.update(kwargs)
         raise _Sentinel
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12401)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12401, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -9518,7 +9530,9 @@ def test_run_with_local_server_threads_raw_instructions_to_prepare_terminal_resu
         captured.update(kwargs)
         raise _Sentinel
 
-    monkeypatch.setattr("omnigent.chat._find_free_port", lambda: 12402)
+    monkeypatch.setattr(
+        "omnigent.host.local_server.reserve_local_server_port", lambda: (12402, None)
+    )
     monkeypatch.setattr("omnigent.chat._start_local_server", fake_start_server)
     monkeypatch.setattr("omnigent.chat._stop_local_server", lambda server: None)
     monkeypatch.setattr("omnigent.chat._wait_for_server", lambda *a, **k: None)
@@ -9740,9 +9754,10 @@ async def test_prepare_codex_terminal_via_daemon_overlaps_create_and_host_wait(
         *,
         bridge_id: str | None,
         terminal_launch_args: list[str] | None = None,
+        project_id: str | None = None,
     ) -> str:
         """Record the create window, yielding so a concurrent wait can start."""
-        del client, bundle, bridge_id, terminal_launch_args
+        del client, bundle, bridge_id, terminal_launch_args, project_id
         order.append("create:start")
         await asyncio.sleep(0)
         order.append("create:end")

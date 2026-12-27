@@ -118,14 +118,8 @@ The change that routes the sidebar to v2 adds one server feature flag,
 default and listed in `/v1/info`; `OMNIGENT_FEATURES=workspace_sidebar_v2`
 turns it on. With it off, the sidebar is unchanged.
 
-Sidebar v2 shows sharp pane corners. `floating_panes` is off by default and
-doesn't follow sidebar v2: `OMNIGENT_FEATURES=floating_panes` turns floating
-panes on for a deployment, and **Pane corners** in Settings → Appearance turns
-them on or off on one device. Either way only the styling changes; the
-controls stay the same. With floating panes, a session's chat and the
-workspace sidebar are rounded cards on the left sidebar's color, below one top
-row, from 48rem wide in a browser and the desktop app alike. Grids, touch
-clients and narrower windows keep the edge-to-edge layout.
+Sidebar v2 shows a session's chat and workspace sidebar edge to edge, with sharp
+corners.
 
 ## Data
 

@@ -300,6 +300,9 @@ class BatchResult:
 
     value: Any = None
     error: Exception | None = None
+    #: The bytes *value* was decoded from, when the store gives them (see
+    #: :meth:`SpaceFiles.read_json_raw`).
+    raw: bytes | None = None
 
 
 class SpaceFiles(ABC):
@@ -343,6 +346,14 @@ class SpaceFiles(ABC):
         :raises CorruptData: When its content is not a JSON object within
             :data:`MAX_FILE_BYTES`.
         """
+
+    def read_json_raw(self, path: str) -> tuple[dict, bytes | None]:
+        """Read one JSON object as :meth:`read_json` does, with the bytes it was decoded from.
+
+        The owner cache holds those bytes rather than encode the object again. The default has
+        no bytes to give (``None``), and the cache then reads such a file through uncached.
+        """
+        return self.read_json(path), None
 
     @abstractmethod
     def create_json(self, path: str, value: dict) -> None:
@@ -392,7 +403,8 @@ class SpaceFiles(ABC):
         results: list[BatchResult] = []
         for path in paths:
             try:
-                results.append(BatchResult(value=self.read_json(path)))
+                value, raw = self.read_json_raw(path)
+                results.append(BatchResult(value=value, raw=raw))
             except Exception as error:  # noqa: BLE001 - reported per path
                 results.append(BatchResult(error=error))
         return results
@@ -430,7 +442,12 @@ class PrefixedFiles(SpaceFiles):
         self._inner = inner
         self._prefix = prefix
         self.supports_delete = inner.supports_delete
-        self.batches_reads = inner.batches_reads
+
+    @property
+    def batches_reads(self) -> bool:  # type: ignore[override]
+        # Asked only when a list reads in bulk, so the inner store decides then,
+        # not on every access.
+        return self._inner.batches_reads
 
     def _path(self, path: str) -> str:
         validate_relative_path(path)
@@ -447,6 +464,9 @@ class PrefixedFiles(SpaceFiles):
 
     def read_json(self, path: str) -> dict:
         return self._inner.read_json(self._path(path))
+
+    def read_json_raw(self, path: str) -> tuple[dict, bytes | None]:
+        return self._inner.read_json_raw(self._path(path))
 
     def create_json(self, path: str, value: dict) -> None:
         self._inner.create_json(self._path(path), value)
@@ -501,6 +521,12 @@ class SpaceStore(ABC):
     Implementations are synchronous and thread-safe; the routes call them from
     worker threads. Access control is not the store's: callers authorize first.
     """
+
+    #: Whether every write this store makes checks the write fence
+    #: (:func:`~omnigent.stores.space_store.deadline.check_write_fence`) before each mutation
+    #: and right before each commit. The owner cache serves cached reads only over a store
+    #: that does, whatever the ownership provider attests; ``False`` by default.
+    runs_write_fence: bool = False
 
     def __init__(self, storage_location: str) -> None:
         """
@@ -598,7 +624,8 @@ class SpaceStore(ABC):
 
     @abstractmethod
     def rename(self, space_id: str, name: str) -> Space | None:
-        """Rename a space; ``None`` when it does not exist."""
+        """Rename a space; ``None`` when it does not exist. A rename to the name the store holds
+        changes nothing and answers the space as stored."""
 
     @abstractmethod
     def delete(self, space_id: str) -> bool:

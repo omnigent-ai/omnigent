@@ -77,7 +77,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.budgets import Deadline, budget
 from tests.debug_log_helpers import capture_debug_rows
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import RecordingObserver, create_test_agent, observe_activity
 from tests.server.helpers import websocket_scope as _websocket_scope
 
 pytestmark = pytest.mark.asyncio
@@ -88,6 +88,18 @@ _RUNNER_NOT_AVAILABLE = (
     "The runner for this session is not available — it may have failed to start. "
     "See the host logs."
 )
+
+
+def _assert_persisted_as_failure(observer: RecordingObserver, session_id: str) -> None:
+    """Check the send's one log is its input, consumed as a failed turn."""
+    (logged,) = observer.logs
+    assert (logged.name, logged.session_id, logged.http_status) == (
+        "session.input",
+        session_id,
+        202,
+    )
+    assert logged.attributes == {"outcome": "persisted_as_failure", "policy_verdict": "allow"}
+    assert logged.body.type == "message"
 
 
 def _host_offline_message() -> str:
@@ -2040,6 +2052,54 @@ async def test_stopped_host_session_message_relaunches_runner(
     )
 
 
+async def test_server_written_turn_relaunches_an_idle_sessions_runner_on_its_host(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that comes back doesn't relaunch an idle session's runner, so a Factory
+    turn for that session must be saved and sent through the message route, which
+    launches one. Mutation check: count only managed hosts in ``drains_here`` and the
+    turn is neither accepted nor saved."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.startup_inputs import deliver_turn
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    app = _host_app(db_uri, tmp_path, project_store=SqlAlchemyProjectStore(db_uri))
+    inputs = app.state.session_inputs
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        comm = await _connect_host(app)
+        try:
+            session = await _inline_launch_session(client, comm)
+            # The launched runner never connects: the session is bound to a connected,
+            # self-registered host and has no runner, as after the host restarts.
+            set_runner_client(None)
+            store = SqlAlchemyConversationStore(db_uri)
+            conv = store.get_conversation(session["id"])
+            assert conv is not None
+            assert not app.state.host_registry.get(_HOST_ID).registered_with_managed_token
+
+            assert await deliver_turn(
+                app, inputs, conv, "A ticket was created", user_id=None, stable_id="a" * 32
+            )
+            launch_frame = await _wait_for_launch(comm, budget_s=budget(5.0))
+            assert launch_frame is not None, "the saved turn didn't relaunch the runner"
+            assert launch_frame.workspace == _WORKSPACE
+            saved = store.get_item(session["id"], "a" * 32)
+            assert saved is not None and "A ticket was created" in json.dumps(
+                saved.model_dump(mode="json")
+            )
+        finally:
+            await inputs.shutdown()
+            await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+            with contextlib.suppress(Exception):
+                await comm.wait(timeout=budget(5.0))
+
+
 @pytest.mark.parametrize("wrapper", ["claude-code-native-ui", "codex-native-ui"])
 @pytest.mark.parametrize("liveness_source", ["missing", "local", "sibling"])
 async def test_message_relaunch_classifies_replacement_runner_liveness(
@@ -2930,10 +2990,16 @@ async def test_message_relaunch_pre_connect_exit_withholds_log_tail_from_non_own
         owner: str | None,
         *,
         had_connected: bool | None = None,
+        workspace_id: int | None = None,
     ) -> None:
         del owner
         real_record(
-            self, runner_id, error, owner="host-owner@example.com", had_connected=had_connected
+            self,
+            runner_id,
+            error,
+            owner="host-owner@example.com",
+            had_connected=had_connected,
+            workspace_id=workspace_id,
         )
 
     monkeypatch.setattr(RunnerExitReports, "record", _record_as_host_owner)
@@ -4238,6 +4304,7 @@ async def test_message_relaunch_workspace_missing_persists_error_turn(
     await create_responder
     assert create_resp.status_code == 201, create_resp.text
     session_id = create_resp.json()["id"]
+    observer = observe_activity()
 
     set_runner_client(None)
     relaunch_responder = asyncio.create_task(
@@ -4263,6 +4330,8 @@ async def test_message_relaunch_workspace_missing_persists_error_turn(
     assert msg_resp.status_code == 202, (
         f"expected 202, got {msg_resp.status_code}: {msg_resp.text}"
     )
+    assert msg_resp.json()["rejected"] is True
+    _assert_persisted_as_failure(observer, session_id)
 
     items = await client.get(f"/v1/sessions/{session_id}/items")
     assert items.status_code == 200, items.text
@@ -5736,6 +5805,7 @@ async def test_side_chat_message_source_refusal_persists_error_turn(
     comm, runners, source, side_chat_id = await _side_chat_with_exited_source_runner(
         client, app, db_uri, monkeypatch, "claude-native"
     )
+    observer = observe_activity()
     responder = asyncio.create_task(
         _serve_one_launch(
             comm,
@@ -5755,6 +5825,7 @@ async def test_side_chat_message_source_refusal_persists_error_turn(
         f"expected the message to be consumed, got {response.status_code}: {response.text}"
     )
     assert response.json()["rejected"] is True
+    _assert_persisted_as_failure(observer, side_chat_id)
     assert response.json()["reason"] == expected_message
     items = await client.get(f"/v1/sessions/{side_chat_id}/items")
     assert items.status_code == 200, items.text

@@ -192,6 +192,9 @@ _DELIVERY_STAGES = frozenset(
         "unknown",
     }
 )
+# Stages at which the native agent has accepted an input into a turn. A started
+# runner turn may still be waiting to deliver it (startup, a running shell command).
+_HANDED_OFF_STAGES = frozenset({"native_turn_accepted", "native_turn_completed"})
 _DISPOSITION_CODE_RE = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 _DISPOSITION_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,256}")
 
@@ -920,6 +923,29 @@ def mark_interrupted(conversation_id: str, ids: Iterable[str]) -> None:
             entry = entries.get(pending_id)
             if entry is not None and not entry.held:
                 entry.interrupted = True
+
+
+def mark_handed_off_interrupted(conversation_id: str) -> list[str]:
+    """
+    Flag queued entries the agent had taken when it reported its turn interrupted.
+
+    An interrupt that does not come from the web Stop button (a declined
+    approval, Esc in the terminal) still cancels the input the agent queued
+    for that turn; Codex discards it. Entries not yet handed to the agent stay
+    live, since they still reach a later turn.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :returns: Ids of the entries flagged, oldest first, e.g. ``["pending_a1b2c3"]``.
+    """
+    with _lock:
+        now = _now()
+        _evict_stale_locked(conversation_id, now)
+        marked: list[str] = []
+        for pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now):
+            if not entry.held and entry.last_delivery_stage in _HANDED_OFF_STAGES:
+                entry.interrupted = True
+                marked.append(pending_id)
+        return marked
 
 
 def restore(conversation_id: str, drained: DrainedInput) -> None:

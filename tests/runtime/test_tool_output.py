@@ -68,6 +68,42 @@ def test_cap_tool_output_truncates_on_a_character_boundary() -> None:
     assert len(kept.encode("utf-8")) > MAX_TOOL_OUTPUT_BYTES - 3
 
 
+@pytest.mark.parametrize("length", [1024, MAX_TOOL_OUTPUT_BYTES, 8 * MAX_TOOL_OUTPUT_BYTES])
+def test_ascii_tool_output_does_not_allocate_an_encoded_copy(length: int) -> None:
+    encoded_characters = 0
+
+    class CountingText(str):
+        def encode(self, encoding: str = "utf-8", errors: str = "strict") -> bytes:
+            nonlocal encoded_characters
+            encoded_characters += len(self)
+            return super().encode(encoding, errors)
+
+    output = CountingText("x" * length)
+    expected = "x" * min(length, MAX_TOOL_OUTPUT_BYTES)
+    if length > MAX_TOOL_OUTPUT_BYTES:
+        expected += (
+            f"\n\n[output truncated by omnigent: {length - MAX_TOOL_OUTPUT_BYTES} "
+            f"of {length} bytes omitted]"
+        )
+
+    assert cap_tool_output(output) == expected
+    assert encoded_characters == 0
+
+
+@pytest.mark.parametrize("output", ["", "x\x00\nxyz", "caf\u00e9", "x\u20ac\U0001f642end"])
+@pytest.mark.parametrize("max_bytes", [-1, 0, 1, 2, 3, 4, 7, 16])
+def test_plain_tool_output_preserves_exact_utf8_cap(output: str, max_bytes: int) -> None:
+    encoded = output.encode("utf-8")
+    expected = output
+    if len(encoded) > max_bytes:
+        expected = encoded[:max_bytes].decode("utf-8", errors="ignore") + (
+            f"\n\n[output truncated by omnigent: {len(encoded) - max_bytes} "
+            f"of {len(encoded)} bytes omitted]"
+        )
+
+    assert cap_tool_output(output, max_bytes=max_bytes) == expected
+
+
 @pytest.mark.parametrize("is_error", [False, True])
 def test_cap_image_history_preserves_text_after_oversized_image(is_error: bool) -> None:
     output = encode_mcp_image_result(

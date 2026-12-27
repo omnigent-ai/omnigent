@@ -2003,6 +2003,8 @@ describe("resolveChatFilePath", () => {
     // [text, root, home, expected, why]
     ["src/app.ts", ROOT, HOME, rel("src/app.ts"), "plain relative path → unchanged"],
     ["foo.md", ROOT, HOME, rel("foo.md"), "bare relative basename → unchanged"],
+    ["./foo.html", ROOT, HOME, rel("foo.html"), "leading ./ names the same relative file"],
+    ["././src/app.ts", ROOT, HOME, rel("src/app.ts"), "repeated leading ./ → relative"],
     ["~/ws/foo.md", ROOT, HOME, abs("foo.md"), "tilde under root → root-level relative"],
     ["~/ws/src/app.ts", ROOT, HOME, abs("src/app.ts"), "tilde under root → nested relative"],
     ["/home/u/ws/src/app.ts", ROOT, HOME, abs("src/app.ts"), "absolute under root → relative"],
@@ -2036,6 +2038,11 @@ describe("resolveChatFilePath", () => {
     ["/etc/ssl/", ROOT, HOME, null, "outside path with trailing slash → a directory form"],
     ["~/ws/../secret.md", ROOT, HOME, null, "tilde with interior .. → unresolvable"],
     ["a/../b.md", ROOT, HOME, null, "relative with '..' segment → unresolvable"],
+    ["./../b.md", ROOT, HOME, null, "leading ./ before '..' → unresolvable"],
+    ["./a/./b.md", ROOT, HOME, null, "leading ./ before an interior '.' → unresolvable"],
+    ["./", ROOT, HOME, null, "the working folder itself, not a file"],
+    ["./~/secret.md", ROOT, HOME, null, "leading ./ before '~' → unresolvable"],
+    [".//etc/hosts", ROOT, HOME, null, "leading ./ before an absolute path → unresolvable"],
     // URLs / query / fragment can't name a workspace file — rejected up-front
     // so a trusted absolute path doesn't strip to a non-matching candidate.
     ["/home/u/ws/foo.md#L12", ROOT, HOME, null, "absolute with #fragment → unresolvable"],
@@ -2145,6 +2152,61 @@ describe("useWorkspaceFileExists", () => {
       },
     );
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps a verified file through unavailable answers, until a completed listing drops it", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 0 } } });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    );
+    const listing = (paths: string[]) =>
+      jsonResponse({ object: "list", data: paths.map((path) => dirEntry(path)), has_more: false });
+    const relist = () =>
+      act(() => client.refetchQueries({ queryKey: ["workspace-dir-listing", "conv_1"] }));
+    fetchMock.mockResolvedValueOnce(listing(["docs/a.md"]));
+    const { result, rerender } = renderHook(
+      () => ({
+        cited: useWorkspaceFileExists("conv_1", "docs/a.md"),
+        sibling: useWorkspaceFileExists("conv_1", "docs/gone.md"),
+      }),
+      { wrapper },
+    );
+    await waitFor(() =>
+      expect(result.current.cited).toMatchObject({ exists: true, settled: true }),
+    );
+    expect(result.current.sibling).toMatchObject({ exists: false, settled: true });
+
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await relist();
+    expect(result.current.cited.exists).toBe(true);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: { code: "runner_unavailable" } }, 503));
+    await relist();
+    // The kept listing no longer proves a miss absent.
+    await waitFor(() =>
+      expect(result.current.sibling).toMatchObject({ exists: false, settled: false }),
+    );
+    expect(result.current.cited).toMatchObject({ exists: true, settled: true });
+    // A host known down disables the check, which leaves the answer standing.
+    onlineMock.mockReturnValue(false);
+    hostOnlineMock.mockReturnValue(false);
+    rerender();
+    expect(result.current.cited.exists).toBe(true);
+    // With the runner still away the kept listing stays fresh, so the host's return re-lists nothing.
+    hostOnlineMock.mockReturnValue(true);
+    rerender();
+    await act(async () => {});
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    hostOnlineMock.mockReturnValue(false);
+    rerender();
+
+    // The kept listing isn't fresh once the runner is back, so the check re-lists at once.
+    fetchMock.mockResolvedValueOnce(listing(["docs/b.md"]));
+    onlineMock.mockReturnValue(true);
+    rerender();
+    await waitFor(() =>
+      expect(result.current.cited).toMatchObject({ exists: false, settled: true }),
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
   it("lists the parent directory and reports an existing file as present", async () => {

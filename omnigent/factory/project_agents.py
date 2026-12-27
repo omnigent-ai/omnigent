@@ -78,6 +78,9 @@ def fork_agent(
         location,
         owner=agent_owner(project),
         project_id=project.id,
+        # A fork copies its source's description, as it copies its bundle: the
+        # copy is a project agent, out of the owner's personal list until
+        # promoted, with no marker to strip or keep.
         description=source.description,
     )
     return _agent_view(agent)

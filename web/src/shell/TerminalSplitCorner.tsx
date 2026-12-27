@@ -17,11 +17,8 @@ export function TerminalSplitCorner({
   onDrag,
   onCommit,
   onAbort,
-  inGap = false,
 }: {
   corner: DividerCorner;
-  /** Sits in the gap between cards, where the dividers draw no line: it draws no dot either. */
-  inGap?: boolean;
   containerRef: RefObject<HTMLElement | null>;
   /** The drag took this corner: it stays the one dragged, whatever meets there, until release. */
   onStart: (corner: DividerCorner) => void;
@@ -78,12 +75,10 @@ export function TerminalSplitCorner({
           }}
         />
       ))}
-      {inGap ? null : (
-        <div
-          data-testid="terminal-split-corner-dot"
-          className="pointer-events-none relative size-[5px] rounded-full bg-transparent group-hover:bg-ring"
-        />
-      )}
+      <div
+        data-testid="terminal-split-corner-dot"
+        className="pointer-events-none relative size-[5px] rounded-full bg-transparent group-hover:bg-ring"
+      />
     </div>
   );
 }

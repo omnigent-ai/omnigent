@@ -23,6 +23,7 @@ const {
   dialog,
   globalShortcut,
   ipcMain,
+  MessageChannelMain,
   nativeImage,
   nativeTheme,
   net,
@@ -96,6 +97,13 @@ const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
 const { routeFindShortcut, pageFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
+const { createMacChromeHost } = require("./macChromeHost");
+const { macChromeConsentDialog } = require("./macChromeConsent");
+const { registerMacChromeAgentIpc } = require("./macChromeAgentIpc");
+const { registerMacChromeViewerIpc } = require("./macChromeViewerIpc");
+
+// The desktop's own Chrome on the Mac, for agents of the user's sessions (macChromeHost.js).
+let macChromeHost = null;
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
 const {
   addTrustedRemoteHost,
@@ -110,6 +118,8 @@ const { normalizedServerTarget } = require("./hostStatusIdentity");
 const { arcaTarget, createArcaIdentityStore, isArcaAgentContext } = require("./arcaIdentity");
 const {
   createHostThisMachineChecker,
+  createOmnigentPortsReader,
+  createOwnAddressesReader,
   isHostThisMachine: isHostThisMachineNow,
   SESSION_HOST_PROTOCOL,
   SSH_PREVIEW_PROTOCOL,
@@ -1650,6 +1660,16 @@ function applyDockIcon() {
  * @type {Map<BrowserWindow, WindowState>}
  */
 const windows = new Map();
+// Agent browser views could load the desktop's own Omnigent servers over loopback. Loopback URLs
+// on those servers' ports are refused under each loopback name in embedded views; other loopback ports stay open.
+const omnigentPorts = createOmnigentPortsReader({
+  // Only windows pinned to a server; one sent back to setup no longer holds its URLs.
+  serverUrls: () =>
+    [...windows.values()].filter((state) => state?.origin).map((state) => state.serverUrl),
+  readPidfile: () => omnigentCli.readLocalServerPidfile(),
+});
+// This machine's non-loopback interface addresses, which agent browser views refuse like internal ones.
+const ownAddresses = createOwnAddressesReader();
 
 /**
  * Live OAuth popup child windows (see hardenOauthPopup). Tracked apart
@@ -3515,6 +3535,8 @@ const MAX_SPELL_SUGGESTIONS = 5;
  *   - spelling suggestions + "Add to Dictionary" over a misspelled word
  *     (`spellcheck: true` is set on the window's webPreferences),
  *   - Copy Link Address over a link,
+ *   - Copy Image over an image (e.g. a previewed PNG — the shell menu is the
+ *     only copy affordance for it; there is no browser-native fallback),
  *   - Cut / Copy / Paste / Select All in editable fields, Copy over a
  *     text selection — each enabled per Chromium's `editFlags`.
  * Right-clicking dead space shows nothing (no popup) rather than a menu
@@ -3545,6 +3567,14 @@ function attachContextMenu(win) {
       template.push({
         label: "Copy Link Address",
         click: () => clipboard.writeText(params.linkURL),
+      });
+      template.push({ type: "separator" });
+    }
+
+    if (params.mediaType === "image" && params.hasImageContents) {
+      template.push({
+        label: "Copy Image",
+        click: () => win.webContents.copyImageAt(params.x, params.y),
       });
       template.push({ type: "separator" });
     }
@@ -4937,6 +4967,10 @@ function createBrowserRegistryForWindow(win) {
       if (suppressed) browserPermissionPrompt.dismiss(win);
       sharedDesignTools().visibilityChanged(win);
     },
+    omnigentPorts,
+    ownAddresses,
+    onRefusedOmnigentPort: (port, source) =>
+      console.log(`[omnigent] browser view refused loopback port ${port} (${source})`),
     allowsLocalhost: (context) => {
       if (context?.revoked || win.isDestroyed() || !pinnedOrigin(win)) return false;
       const target = windowArcaServerUrl(win);
@@ -6042,9 +6076,9 @@ function registerIpc() {
       throw new Error("get-cli-status is only available to the setup page");
     }
     // Concurrent: the setup page holds its first paint on this.
-    const [status, localUrl] = await Promise.all([
+    const [status, localServerRunning] = await Promise.all([
       omnigentCli.getCliStatus(loadSettings().omnigent_path),
-      omnigentCli.localServerHealthy(),
+      omnigentCli.localServerRunningForSetup(resolvedCliPath()),
     ]);
     return {
       ...status,
@@ -6053,7 +6087,7 @@ function registerIpc() {
       // through an install step on platforms where it can't run.
       installSupported: process.platform === "darwin",
       // start-local's own reuse test, so "Open" vs "Start Omnigent" matches it.
-      localServerRunning: localUrl !== null,
+      localServerRunning,
     };
   });
 
@@ -6655,18 +6689,8 @@ function registerIpc() {
       (state.serverUrl && normalizeSavedServerUrl(state.serverUrl).replace(/\/+$/, "")) ||
       state.origin,
   });
-  registerBrowserIpc({
-    ipcMain,
-    isPinnedOriginSender,
-    getRegistryForEvent: browserRegistryForSender,
-    getWindowForEvent: (event) => BrowserWindow.fromWebContents(event.sender),
-    showsServerForEvent: (event) => {
-      const win = BrowserWindow.fromWebContents(event.sender);
-      return !!win && windowShowsServer(win);
-    },
-    routeViewForEvent: browserTabs.route, // a tab's one page, in its window
-    whileOpeningView: browserTabs.whileOpening,
-    refuseCloseForEvent: browserTabs.refuseClose,
+  // Who an agent's page may reach, and how a refused localhost preview recovers.
+  const browserAgentHooks = {
     getAgentContextForEvent: (event, opts) => {
       const win = BrowserWindow.fromWebContents(event.sender);
       const sourceHostId = typeof opts?.sourceHostId === "string" ? opts.sourceHostId : null;
@@ -6830,6 +6854,49 @@ function registerIpc() {
       }
       return "Omnigent couldn't restore the Arca connection details. Retry the preview to reconnect.";
     },
+  };
+  if (process.platform === "darwin") {
+    const macChromeLog = (message) => console.log(`[omnigent] ${message}`);
+    macChromeHost = createMacChromeHost({
+      userDataPath: app.getPath("userData"),
+      showConsentDialog: macChromeConsentDialog(dialog, { app }),
+      isServerSender: isPinnedOriginSender,
+      log: macChromeLog,
+    });
+    registerMacChromeAgentIpc(macChromeHost, {
+      ipcMain,
+      BrowserWindow,
+      // Electron's own Chromium resolver and proxy settings: the same Mac network and system
+      // proxy as Mac Chrome uses, though not Chrome's own resolver or its cache.
+      resolveHost: async (hostname) => {
+        const { endpoints } = await session.defaultSession.resolveHost(hostname);
+        return endpoints.map((endpoint) => endpoint.address);
+      },
+      resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+      log: macChromeLog,
+    });
+    registerMacChromeViewerIpc(macChromeHost, {
+      ipcMain,
+      MessageChannelMain,
+      dialog,
+      BrowserWindow,
+      log: macChromeLog,
+      openExternal: (url) => shell.openExternal(url),
+    });
+  }
+  registerBrowserIpc({
+    ipcMain,
+    isPinnedOriginSender,
+    getRegistryForEvent: browserRegistryForSender,
+    getWindowForEvent: (event) => BrowserWindow.fromWebContents(event.sender),
+    showsServerForEvent: (event) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      return !!win && windowShowsServer(win);
+    },
+    routeViewForEvent: browserTabs.route, // a tab's one page, in its window
+    whileOpeningView: browserTabs.whileOpening,
+    refuseCloseForEvent: browserTabs.refuseClose,
+    ...browserAgentHooks,
   });
 }
 
@@ -7572,7 +7639,8 @@ if (!gotLock) {
     // SIGKILL'd within 4s and `omnigent server stop` has its own exec timeout.
     (async () => {
       const cliPath = resolvedCliPath();
-      await serverManager.shutdown(cliPath);
+      // Mac Chrome exits with its pipe anyway; Browser.close first lets it flush the profile.
+      await Promise.all([serverManager.shutdown(cliPath), macChromeHost?.quitAll()]);
     })()
       .catch(() => {})
       .finally(() => {

@@ -2,6 +2,7 @@ import { createElement, type ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { useShowSpaceInSession } from "@/spaces/ui/spaceQueries";
+import { setSpaceSession } from "@/spaces/api/spaceApi";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { resetSpaceComposerDock, useSpaceComposerDock } from "@/lib/spaceComposerDock";
 import { landingDrafts } from "@/shell/landingDrafts";
@@ -34,7 +35,9 @@ import {
 // The message posted to the session, the side panel and composer requests, and the requests to
 // the space routes are the observables, so only those transports are replaced.
 const sendUserMessage = vi.fn((_sessionId: string, _text: string) => Promise.resolve({}));
-const queueSpaceComposerQuote = vi.fn((_sessionId: string, _kind: string, _text: string) => {});
+const queueSpaceComposerQuote = vi.fn(
+  (_sessionId: string, _kind: string, _text: string, _destination?: string) => {},
+);
 const requestSpaceRailTab = vi.fn(
   (_sessionId: string, _key: string, _options?: { maximize?: boolean }) => {},
 );
@@ -48,8 +51,8 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   sendUserMessage: (sessionId: string, text: string) => sendUserMessage(sessionId, text),
 }));
 vi.mock("@/lib/spaceComposerQuotes", () => ({
-  queueSpaceComposerQuote: (sessionId: string, kind: string, text: string) =>
-    queueSpaceComposerQuote(sessionId, kind, text),
+  queueSpaceComposerQuote: (...args: [string, string, string, string?]) =>
+    queueSpaceComposerQuote(...args),
 }));
 vi.mock("@/lib/spaceRailTabs", () => ({
   SPACE_FULL_SCREEN_PARAM: "space",
@@ -347,6 +350,76 @@ describe("space session", () => {
     expect(knownSpaceSession("app-1")).toBeNull();
   });
 
+  it("does not relink a stale session while Home registers its router", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    await openSpaceFullScreen(EDITOR, navigate);
+    expect(knownSpaceSession("app-1")).toBe("s_1");
+    fakeServer.reset();
+    let answerSession: () => void = () => {};
+    let answerRegistration: () => void = () => {};
+    server.use(
+      rest.get(
+        `${API}/app-1/session`,
+        (_req, res, ctx) =>
+          new Promise<MockResult>((resolve) => {
+            answerSession = () => resolve(res(ctx.json({ session_id: "s_1", version: "v" })));
+          }),
+      ),
+      rest.put(
+        `${API}/app-1/session`,
+        (_req, res) =>
+          new Promise<MockResult>((resolve) => {
+            answerRegistration = () => resolve(res());
+          }),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    const checked = openSpaceAtKnownSession(EDITOR, "s_1", navigate);
+    const registration = setSpaceSession("app-1", "s_router");
+    await waitForRequest("put", `${API}/app-1/session`);
+    expect(knownSpaceSession("app-1")).toBeNull();
+    answerSession();
+    await checked;
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
+    answerRegistration();
+    await registration;
+  });
+
+  it("ignores a stale reopen when Home re-registers the session already known", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_router", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_router`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    await openSpaceFullScreen(EDITOR, navigate);
+    expect(knownSpaceSession("app-1")).toBe("s_router");
+    fakeServer.reset();
+    let answerSession: () => void = () => {};
+    server.use(
+      rest.get(
+        `${API}/app-1/session`,
+        (_req, res, ctx) =>
+          new Promise<MockResult>((resolve) => {
+            answerSession = () => resolve(res(ctx.json({ session_id: "s_1", version: "v" })));
+          }),
+      ),
+      rest.put(`${API}/app-1/session`, (_req, res) => res()),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    const checked = openSpaceAtKnownSession(EDITOR, "s_router", navigate);
+    await setSpaceSession("app-1", "s_router");
+    answerSession();
+    await checked;
+    expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(0);
+    expect(knownSpaceSession("app-1")).toBe("s_router");
+  });
+
   it("moves the viewer on to the space's current session when the one it knew is no longer the space's", async () => {
     server.use(
       rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
@@ -414,6 +487,74 @@ describe("space session", () => {
     expect(navigateInBrowser).toHaveBeenCalledTimes(1);
     expect(fakeServer.requests("put", `${API}/app-1/sessions/s_2`)).toHaveLength(0);
     expect(knownSpaceSession("app-1")).toBeNull();
+  });
+
+  it.each([
+    ["names another session", "s_2"],
+    ["names the same session", "s_1"],
+  ])(
+    "changes nothing once the open is no longer wanted, when the server %s",
+    async (_, sessionNow) => {
+      server.use(
+        rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+          res(ctx.json({ session_id: "s_1", version: "v" })),
+        ),
+        rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+      );
+      await openSpaceFullScreen(EDITOR, navigateInBrowser);
+      fakeServer.reset();
+      let answerSession: () => void = () => {};
+      server.use(
+        rest.get(
+          `${API}/app-1/session`,
+          (_req, res, ctx) =>
+            new Promise<MockResult>((resolve) => {
+              answerSession = () =>
+                resolve(res(ctx.json({ session_id: sessionNow, version: "v" })));
+            }),
+        ),
+        rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
+          res(ctx.json({ items: [] })),
+        ),
+      );
+      navigateInBrowser.mockClear();
+      requestSpaceRailTab.mockClear();
+
+      let wanted = true;
+      const checked = openSpaceAtKnownSession(EDITOR, "s_1", navigateInBrowser, {
+        wanted: () => wanted,
+      });
+      await waitForRequest("get", `${API}/app-1/session`);
+      // A newer open takes over before the server answers.
+      wanted = false;
+      answerSession();
+      await checked;
+
+      // Only the move it made at once: no link, no tab and no move after the answer.
+      expect(navigateInBrowser).toHaveBeenCalledTimes(1);
+      expect(requestSpaceRailTab).toHaveBeenCalledTimes(1);
+      expect(fakeServer.requests("put", `${API}/app-1/sessions/${sessionNow}`)).toHaveLength(0);
+    },
+  );
+
+  it("does nothing at all for an open that is already unwanted when it starts", async () => {
+    server.use(
+      rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+        res(ctx.json({ session_id: "s_1", version: "v" })),
+      ),
+      rest.put(`${API}/app-1/sessions/s_1`, (_req, res, ctx) => res(ctx.json({ items: [] }))),
+    );
+    await openSpaceFullScreen(EDITOR, navigateInBrowser);
+    fakeServer.reset();
+    navigateInBrowser.mockClear();
+    requestSpaceRailTab.mockClear();
+
+    await openSpaceAtKnownSession(EDITOR, "s_1", navigateInBrowser, { wanted: () => false });
+
+    // No tab is picked that a later visit to the session could take up, and nothing is sent.
+    expect(requestSpaceRailTab).not.toHaveBeenCalled();
+    expect(navigateInBrowser).not.toHaveBeenCalled();
+    expect(fakeServer.requests("get", `${API}/app-1/session`)).toHaveLength(0);
   });
 
   // Opens the space beside s_1 so the next open knows it, then serves `session` for the space's
@@ -897,6 +1038,120 @@ describe("space session", () => {
       spaceId: "app-1",
       open: true,
       anchor: rect,
+    });
+  });
+
+  describe("a Reply on a page that shows the space outside a session", () => {
+    const rect = { x: 10, y: 20, width: 30, height: 12 };
+    const serveSession = (sessionId: string | null, linkStatus = 200) =>
+      server.use(
+        rest.get(`${API}/app-1/session`, (_req, res, ctx) =>
+          res(ctx.json({ session_id: sessionId, version: "v" })),
+        ),
+        rest.put(`${API}/app-1/sessions/:sessionId`, (_req, res, ctx) =>
+          linkStatus === 200 ? res(ctx.json({ items: [] })) : res(ctx.status(linkStatus)),
+        ),
+      );
+
+    it.each([
+      ["it links the space there", 200],
+      ["the link fails", 403],
+    ])(
+      "stays on the page with the session's composer by the selection when %s",
+      async (_, status) => {
+        serveSession("s_1", status);
+        await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, undefined, rect, {
+          replyInPlace: true,
+        });
+
+        // For the composer this page opens, not the session page's.
+        expect(queueSpaceComposerQuote).toHaveBeenCalledWith(
+          "s_1",
+          "reply",
+          "Card A",
+          "session_panel",
+        );
+        // The session shows the space too, as a Reply from the space's page leaves it.
+        await waitFor(() =>
+          expect(fakeServer.requests("put", `${API}/app-1/sessions/s_1`)).toHaveLength(1),
+        );
+        expect(navigate).not.toHaveBeenCalled();
+        expect(requestSpaceRailTab).not.toHaveBeenCalled();
+        expect(useSpaceComposerDock.getState()).toMatchObject({
+          sessionId: "s_1",
+          spaceId: "app-1",
+          open: true,
+          anchor: rect,
+        });
+      },
+    );
+
+    it("opens the composer without waiting on the link, and nothing once the page has gone", async () => {
+      let answerLink: () => void = () => {};
+      let answerLookup: () => void = () => {};
+      server.use(
+        rest.get(
+          `${API}/app-1/session`,
+          (_req, res, ctx) =>
+            new Promise<MockResult>((resolve) => {
+              answerLookup = () => resolve(res(ctx.json({ session_id: "s_1", version: "v" })));
+            }),
+        ),
+        rest.put(
+          `${API}/app-1/sessions/:sessionId`,
+          (_req, res, ctx) =>
+            new Promise<MockResult>((resolve) => {
+              answerLink = () => resolve(res(ctx.json({ items: [] })));
+            }),
+        ),
+      );
+      let shown = true;
+      const replied = quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, undefined, rect, {
+        replyInPlace: true,
+        wanted: () => shown,
+      });
+      await fakeServer.waitForRequest("get", `${API}/app-1/session`);
+      answerLookup();
+      await replied;
+      // Open while its link is still on the way.
+      expect(useSpaceComposerDock.getState().open).toBe(true);
+      answerLink();
+
+      // A second Reply whose page goes while the space's session is looked up opens nothing.
+      act(() => resetSpaceComposerDock());
+      queueSpaceComposerQuote.mockClear();
+      const late = quoteInSpaceSession(EDITOR, "reply", "Card B", navigate, undefined, rect, {
+        replyInPlace: true,
+        wanted: () => shown,
+      });
+      await waitFor(() =>
+        expect(fakeServer.requests("get", `${API}/app-1/session`)).toHaveLength(2),
+      );
+      shown = false;
+      answerLookup();
+      await late;
+      expect(useSpaceComposerDock.getState().open).toBe(false);
+      expect(queueSpaceComposerQuote).not.toHaveBeenCalled();
+    });
+
+    it("still opens the session for Ask in side chat", async () => {
+      serveSession("s_1");
+      await quoteInSpaceSession(EDITOR, "side_chat", "Card A", navigate, undefined, rect, {
+        replyInPlace: true,
+      });
+      expect(parse(navigate.mock.calls[0][0]).pathname).toBe("/c/s_1");
+      expect(useSpaceComposerDock.getState().open).toBe(false);
+    });
+
+    it("still opens New session for a space with no session", async () => {
+      serveSession(null);
+      await quoteInSpaceSession(EDITOR, "reply", "Card A", navigate, undefined, rect, {
+        replyInPlace: true,
+      });
+      const opened = parse(navigate.mock.calls[0][0]);
+      expect(opened.searchParams.get("space_start")).toBe("app-1");
+      expect(opened.searchParams.get("prompt")).toContain("> Card A");
+      expect(useSpaceComposerDock.getState().open).toBe(false);
     });
   });
 

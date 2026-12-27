@@ -32,6 +32,7 @@ from omnigent.runner.background_titles.service import (
     background_title_model,
     build_background_title_instructions,
 )
+from omnigent.runner.identity import RUNNER_AUTH_SECRET_ENV_VARS
 from omnigent.runtime.harnesses.process_manager import _build_harness_spawn_env
 from tests.runner.helpers import NullServerClient
 
@@ -545,6 +546,8 @@ async def test_claude_native_title_uses_tool_free_print_mode(
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient-key")
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-token")
+    for name in RUNNER_AUTH_SECRET_ENV_VARS:
+        monkeypatch.setenv(name, "runner-secret")
     captured: dict[str, Any] = {}
     claude_config = ClaudeNativeUcodeConfig(
         env={"ANTHROPIC_BASE_URL": "https://gateway.example/anthropic"},
@@ -622,10 +625,18 @@ async def test_claude_native_title_uses_tool_free_print_mode(
         },
     }
     assert "--no-session-persistence" in args
-    assert captured["kwargs"]["cwd"] == str(tmp_path)
+    # The helper runs outside the session sandbox, in a fresh temp directory.
+    title_cwd = Path(captured["kwargs"]["cwd"])
+    assert title_cwd.name.startswith("omnigent-claude-title-")
+    assert title_cwd.resolve() != tmp_path.resolve()
+    assert tmp_path.resolve() not in title_cwd.resolve().parents
+    # Project and local settings never load: only the user's.
+    assert args[args.index("--setting-sources") + 1] == "user"
     assert "CLAUDECODE" not in captured["kwargs"]["env"]
     assert "ANTHROPIC_API_KEY" not in captured["kwargs"]["env"]
     assert "ANTHROPIC_AUTH_TOKEN" not in captured["kwargs"]["env"]
+    # The helper is not the runner: its control-plane credentials stay out of it.
+    assert RUNNER_AUTH_SECRET_ENV_VARS.isdisjoint(captured["kwargs"]["env"])
 
 
 @pytest.mark.asyncio
@@ -1347,8 +1358,14 @@ async def test_background_title_dispatch_leaves_unmapped_harness_on_session_mode
     assert context.title_model is None
 
 
+@pytest.mark.parametrize(
+    ("title_model", "expected"),
+    [("gpt-5.6-luna", "gpt-5.6-luna"), (None, "provider/session-model")],
+)
 @pytest.mark.asyncio
-async def test_sdk_title_event_carries_title_model_as_model_override() -> None:
+async def test_sdk_title_event_uses_title_model_then_session_override(
+    title_model: str | None, expected: str
+) -> None:
     harness_client = _FakeHarnessClient()
     process_manager = _FakeProcessManager(harness_client)
 
@@ -1358,13 +1375,14 @@ async def test_sdk_title_event_carries_title_model_as_model_override() -> None:
             harness="codex",
             spawn_env={},
             process_manager=process_manager,  # type: ignore[arg-type]
-            title_model="gpt-5.6-luna",
+            title_model=title_model,
+            model_override="provider/session-model",
         )
     )
 
     assert title == "Debug authentication timeout"
     [(_url, body)] = harness_client.requests
-    assert body["model_override"] == "gpt-5.6-luna"
+    assert body["model_override"] == expected
     assert body["model"] == "session-title"
 
 

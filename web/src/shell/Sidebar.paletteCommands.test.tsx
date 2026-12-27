@@ -95,7 +95,7 @@ const chooseView = (setting: string, value: string) =>
 describe("the session list's view in ⌘K", () => {
   it("shows owner and archive settings, and changing Archived updates the menu", async () => {
     renderSidebar({ features: QUICK_PICK });
-    await waitFor(() => expect(settingValues(viewCommands())["Sidebar: Owner"]).toBe("Me"));
+    await waitFor(() => expect(settingValues(viewCommands())["Sidebar: Owner"]).toBe("Mine"));
 
     chooseView("Session List: Archived", "On");
     await waitFor(() => expect(settingValues(viewCommands())["Session List: Archived"]).toBe("On"));
@@ -115,7 +115,7 @@ describe("the session list's view in ⌘K", () => {
       current: "Default",
       choices: ["Default", "Status", "Harness", "Created", "Updated"],
     });
-    expectSetting(viewCommands(), "Sidebar: Owner", { current: "Me" });
+    expectSetting(viewCommands(), "Sidebar: Owner", { current: "Mine" });
     expectSetting(viewCommands(), "Session List: Sort by", {
       choices: ["Updated", "Created", "Custom"],
     });

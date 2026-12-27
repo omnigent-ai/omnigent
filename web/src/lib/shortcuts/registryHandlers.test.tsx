@@ -206,7 +206,7 @@ function quickPickHostCase(
 }
 
 /** The open session's header command `command`, which its chord runs through the host. */
-function openSessionCase(command: "pin" | "archive" | "fork", mac: boolean): HandlerCase {
+function openSessionCase(command: "pin" | "fork", mac: boolean): HandlerCase {
   const run = vi.fn();
   const hosted = quickPickHostCase(() => run.mock.calls.length > 0, { mac });
   return {
@@ -292,7 +292,11 @@ const HANDLERS: Partial<Record<ShortcutId, HandlerCase>> = {
   ),
   "shortcuts.show": {
     mount: () => {
-      render(<KeyboardShortcutsDialog />);
+      render(
+        <QueryClientProvider client={new QueryClient()}>
+          <KeyboardShortcutsDialog />
+        </QueryClientProvider>,
+      );
       return () => screen.queryByRole("dialog") !== null;
     },
   },
@@ -437,7 +441,6 @@ const HANDLERS: Partial<Record<ShortcutId, HandlerCase>> = {
   "session.next": quickPickHostCase(navigatedTo("/c/c")),
   "session.previous": quickPickHostCase(navigatedTo("/c/a")),
   "session.pin": openSessionCase("pin", true),
-  "session.archive": openSessionCase("archive", false),
   "session.fork": openSessionCase("fork", true),
   "session.recent": recentSwitchCase(1),
   "session.recentReverse": recentSwitchCase(-1),

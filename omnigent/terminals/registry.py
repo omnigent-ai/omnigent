@@ -56,6 +56,7 @@ from omnigent.inner.terminal import (
     TerminalInstance,
     build_terminal_os_env_spec,
     create_terminal_instance,
+    sdk_default_sandbox_applies,
 )
 
 logger = logging.getLogger(__name__)
@@ -269,6 +270,7 @@ class TerminalRegistry:
         program_status_app: str | None = None,
         prepare_terminal: Callable[[TerminalInstance], Awaitable[None]] | None = None,
         model_access_factory: Callable[[], ClaudeModelAccess | None] | None = None,
+        agent_accessible: bool = False,
     ) -> TerminalInstance:
         """Launch a terminal session, or return the existing one.
 
@@ -303,6 +305,10 @@ class TerminalRegistry:
             ``allow_cwd_override`` flag.
         :param sandbox_override: Optional sandbox override, already
             vetted against ``allow_sandbox_override``.
+        :param agent_accessible: Whether a new instance is reachable through the
+            model-facing ``sys_terminal_*`` tools (see
+            :attr:`TerminalInstance.agent_accessible`). Launch sites that do not
+            opt in stay hidden from the agent.
         :returns: The (possibly newly created) :class:`TerminalInstance`.
         :raises RuntimeError: If tmux isn't on PATH or the launch
             fails. Inner code surfaces a clear error; the caller
@@ -338,8 +344,9 @@ class TerminalRegistry:
                 )
             elif model_access_factory is not None:
                 model_access = await asyncio.to_thread(model_access_factory)
-        if model_access is not None and environment_spec.sandbox is None:
-            # Only SDK-owned terminals inherit implicit process containment.
+        if sdk_default_sandbox_applies(
+            environment_spec, sdk_model_access=model_access is not None
+        ):
             environment_spec.sandbox = _default_sandbox_for_platform()
             spec = replace(spec, os_env=environment_spec)
             # The effective environment already contains the cwd override.
@@ -394,6 +401,7 @@ class TerminalRegistry:
         stage = "terminal_model_access"
         try:
             created.instance.program_status_app = program_status_app
+            created.instance.agent_accessible = agent_accessible
             created.instance.lifecycle_trace.transfer_session(conversation_id)
             policy = created.instance.sandbox_policy
             if policy is not None and policy.active:

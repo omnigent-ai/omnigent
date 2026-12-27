@@ -1,5 +1,6 @@
-// The /model argument list's keys and highlight: nothing highlighted without an exact
-// match, ↑/↓ and Ctrl-N/P to move with wrap, ↵ to choose, ⇥ to fill, Esc until edited.
+// The /model argument list's keys and highlight: a typed query auto-highlights the first
+// match, no query highlights nothing, ↑/↓ and Ctrl-N/P to move with wrap, ↵ to choose,
+// ⇥ to fill, Esc until edited.
 
 import { act, renderHook } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
@@ -122,14 +123,17 @@ it("stays closed when the filter matches no row", () => {
   expect(onChoose).not.toHaveBeenCalled();
 });
 
-it("auto-highlights an exact id or label, case-insensitively", () => {
-  const { view } = stage("/model ");
+it("auto-highlights the first match for an exact or partial query, case-insensitively", () => {
+  const { view, onChoose } = stage("/model ");
   view.rerender({ text: "/model sonnet", draftKey: "a" });
   expect(view.result.current.index).toBe(0);
   view.rerender({ text: "/model SONNET", draftKey: "a" });
   expect(view.result.current.index).toBe(0);
+  // A partial query highlights the best-ranked row, not only an exact match.
   view.rerender({ text: "/model son", draftKey: "a" });
-  expect(view.result.current.index).toBe(-1);
+  expect(view.result.current.index).toBe(0);
+  expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
+  expect(onChoose).toHaveBeenCalledWith("sonnet");
   // An exact display label whose id differs also auto-highlights.
   view.rerender({ text: "/model FABLE", draftKey: "a" });
   expect(view.result.current.index).toBe(0);
@@ -152,18 +156,18 @@ it("arrows and Ctrl-N/P move the highlight with wrap; modified arrows fall throu
   }
 });
 
-it("Enter chooses the highlighted row and falls through with nothing highlighted", () => {
-  const { view, onChoose } = stage("/model s");
+it("Enter falls through with no query until the arrows highlight a row", () => {
+  const { view, onChoose } = stage("/model ");
+  expect(view.result.current.index).toBe(-1);
   expect(view.result.current.handleKey(key("Enter"), intent)).toBe(false);
   expect(onChoose).not.toHaveBeenCalled();
   act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
   expect(view.result.current.handleKey(key("Enter"), intent)).toBe(true);
-  expect(onChoose).toHaveBeenCalledWith("sonnet");
+  expect(onChoose).toHaveBeenCalledWith("opus");
 });
 
 it("Tab fills the draft with the row's id without choosing", () => {
   const { view, onChoose, setText } = stage("/model s");
-  act(() => void view.result.current.handleKey(key("ArrowDown"), intent));
   expect(view.result.current.handleKey(key("Tab"), intent)).toBe(true);
   expect(setText).toHaveBeenCalledWith("/model sonnet");
   expect(onChoose).not.toHaveBeenCalled();

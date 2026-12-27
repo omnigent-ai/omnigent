@@ -10,13 +10,14 @@ import json
 import logging
 import re
 import shlex
+import textwrap
 import urllib.error
 import urllib.request
 import weakref
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Iterator
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -38,6 +39,8 @@ from omnigent.harnesses.codex_native.app_server import (
     CodexMessage,
     client_for_transport,
     codex_rejects_request_method,
+    is_stale_active_turn_error,
+    read_turn_user_message_client_ids,
 )
 from omnigent.harnesses.codex_native.bridge import (
     CODEX_NATIVE_BRIDGE_ID_LABEL_KEY,
@@ -45,6 +48,7 @@ from omnigent.harnesses.codex_native.bridge import (
     MCP_STARTUP_STARTING,
     MCP_STARTUP_STATES,
     CodexNativeBridgeState,
+    CodexSteeredInput,
     DeveloperInstructionsReadState,
     clear_active_turn_id_if_matches,
     clear_certificate_failure,
@@ -59,8 +63,11 @@ from omnigent.harnesses.codex_native.bridge import (
     read_codex_config_effort,
     read_codex_config_model,
     read_mcp_startup,
+    record_acknowledged_turn_id,
     record_child_usage_baseline,
+    record_steered_input,
     settle_pending_mcp_startup,
+    take_steered_inputs,
     update_active_turn_id,
     update_mcp_server_startup,
     update_thread_id,
@@ -124,6 +131,9 @@ _UNLOADED_SUBAGENT_FRAGMENT = "cannot resume an unloaded multi-agent v2 sub-agen
 _POST_MAX_ATTEMPTS = 3
 _POST_RETRY_DELAY_SECONDS = 0.1
 _POST_RETRY_MAX_DELAY_SECONDS = 30.0
+# Each timed-out attempt doubles the next deadline up to this cap; a fixed
+# deadline below the server's latency would never be acknowledged.
+_POST_RETRY_MAX_TIMEOUT_SECONDS = 60.0
 _POST_RETRY_STATUS_CODES = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 _DURABLE_ITEM_POST_TIMEOUT_SECONDS = 5.0
 _SOURCE_ID_MAX_CHARS = 256
@@ -370,6 +380,7 @@ _CODEX_ERROR_KIND_SAFETY = "safety"
 # Codex reports provider safety refusals only as message text.
 _CODEX_SAFETY_BLOCK_FRAGMENT = "blocked by our safety systems"
 _CODEX_SAFETY_DROP_TIMEOUT_SECONDS = 10.0
+_STEER_REDELIVERY_TIMEOUT_SECONDS = 10.0
 _CODEX_REAUTH_HINT = "If this looks like an auth issue, running `codex login` may help."
 _CODEX_OUTPUT_LIMIT_ERROR = "Incomplete response returned, reason: max_output_tokens"
 _CODEX_OUTPUT_LIMIT_HINT = (
@@ -744,12 +755,15 @@ class _CodexForwarderState:
 
     model: str | None = None
     posted_model: str | None = None
-    # The running thread's authoritative model, from a live
-    # ``thread/settings/updated``; beats a stale config.toml re-read.
+    # The running thread's authoritative model, from ``thread/resume``, a live
+    # ``thread/settings/updated`` or a config.toml rewrite; beats a stale re-read.
     settings_model: str | None = None
     # The config.toml model as of the last _refresh_model_from_config read,
     # so the refresh can tell an unchanged file from a rewritten one.
     last_config_model: str | None = None
+    # Whether _refresh_model_from_config has read config.toml yet; its first read
+    # is the launch's baseline, not a rewrite.
+    config_model_read: bool = False
     developer_instructions: str | None = None
     developer_instructions_known: bool = False
     effort: str | None = None
@@ -768,6 +782,10 @@ class _CodexForwarderState:
     parent_session_id: str | None = None
     codex_client: CodexAppServerClient | None = None
     subagents_by_thread: dict[str, str] = field(default_factory=dict)
+    # Child threads verified to be side chats of this parent at registration
+    # (fork announcement, resume label validation or reattach lineage), so the
+    # relay can attribute their messages without re-reading session metadata.
+    side_chat_threads: set[str] = field(default_factory=set)
     pending_child_threads: dict[str, str | None] = field(default_factory=dict)
     subscribed_child_threads: set[str] = field(default_factory=set)
     child_turn_status_by_thread: dict[str, str] = field(default_factory=dict)
@@ -906,6 +924,12 @@ class _CodexForwarderState:
             return
         self._note_model_fields(result)
         self._note_approval_mode_fields(result)
+        # The thread runs this model. A launch that pinned none keeps the user's
+        # copied config.toml line, which Codex may not run (one its catalog does
+        # not list), so only a later rewrite of that file outranks it.
+        model = result.get("model")
+        if isinstance(model, str) and model:
+            self.settings_model = model
         # Do NOT seed ``posted_model`` here. Omnigent must learn the session's
         # ACTUAL model — including the spawn default — because the cost-budget
         # gate resolves the model as ``conv.model_override or spec.llm.model``,
@@ -1009,6 +1033,33 @@ class _CodexForwarderState:
         """
         self.subagents_by_thread[thread_id] = session_id
         self.pending_child_threads.pop(thread_id, None)
+
+    def note_side_chat_thread(self, thread_id: str) -> None:
+        """
+        Record a child thread as a verified side chat of this parent.
+
+        Only callers that verified the side-chat classification (a fork
+        announcement of this parent, resume's stored-label validation, or a
+        reattached ephemeral fork) may call this; the relay attributes a
+        mapped thread's ``sys_session_message`` to the side chat only when it
+        is recorded here.
+
+        :param thread_id: Codex child thread id, e.g. ``"thread_side"``.
+        :returns: None.
+        """
+        self.side_chat_threads.add(thread_id)
+
+    def side_chat_session_for_thread(self, thread_id: str) -> str | None:
+        """
+        Return the verified side-chat session running *thread_id*.
+
+        :param thread_id: Codex child thread id, e.g. ``"thread_side"``.
+        :returns: Omnigent child session id, e.g. ``"conv_side"``, or ``None``
+            when the thread is unknown or not a verified side chat.
+        """
+        if thread_id not in self.side_chat_threads:
+            return None
+        return self.subagents_by_thread.get(thread_id)
 
     def note_child_model(
         self, thread_id: str, model: object, *, source: _ChildModelSource
@@ -3731,10 +3782,9 @@ async def _finish_subscription(
     """
     if forwarder_state is not None:
         forwarder_state.note_resume_response(response)
-        # Source of truth for the cost policy is config.toml's model (what
-        # /model writes). Read it now so model_override reflects it from
-        # the first tool call, not a turn later. Falls back to the resume
-        # response's model when config.toml has none.
+        # Settle the model now so model_override reflects it from the first
+        # tool call, not a turn later: a config.toml /model rewrite since the
+        # last read wins, otherwise the resume response's model does.
         _refresh_model_from_config(bridge_dir, forwarder_state)
         _refresh_developer_instructions_from_config(bridge_dir, forwarder_state)
         _refresh_effort_from_config(bridge_dir, forwarder_state)
@@ -4601,12 +4651,15 @@ def _refresh_model_from_config(bridge_dir: Path, forwarder_state: _CodexForwarde
 
     Precedence: a config.toml value that CHANGED since the last read wins
     (an in-TUI ``/model`` or the executor's mirror write — the freshest
-    signal). An unchanged config defers to the last live
-    ``thread/settings/updated`` model when one was seen: an
+    signal), and becomes the thread's model, so later unchanged reads keep
+    it. The first read is the baseline, not a change. An unchanged
+    config defers to the thread's own model when one was seen, from
+    ``thread/resume`` or a live ``thread/settings/updated``: an
     Omnigent-initiated ``thread/settings/update`` switches the running
     thread without touching config.toml, so re-adopting the stale file
-    would revert a routed model one turn after it applied. No-op when
-    nothing is known, leaving the prior value.
+    would revert a routed model one turn after it applied, and a launch
+    that pinned no model keeps the user's copied line, which Codex may not
+    run. No-op when nothing is known, leaving the prior value.
 
     :param bridge_dir: The session's native-Codex bridge directory.
     :param forwarder_state: Mutable forwarder state whose ``model`` is
@@ -4614,11 +4667,18 @@ def _refresh_model_from_config(bridge_dir: Path, forwarder_state: _CodexForwarde
     :returns: None.
     """
     config_model = read_codex_config_model(bridge_dir)
-    config_changed = bool(config_model) and config_model != forwarder_state.last_config_model
+    config_changed = (
+        forwarder_state.config_model_read
+        and bool(config_model)
+        and config_model != forwarder_state.last_config_model
+    )
+    forwarder_state.config_model_read = True
     if config_model:
         forwarder_state.last_config_model = config_model
     if config_changed:
         forwarder_state.model = config_model
+        # The rewrite switched the thread, so later unchanged reads keep it.
+        forwarder_state.settings_model = config_model
     elif forwarder_state.settings_model:
         forwarder_state.model = forwarder_state.settings_model
     elif config_model:
@@ -5897,6 +5957,178 @@ async def _handle_terminal_turn_boundary_inner(
         )
     if handled:
         await usage_coalescer.flush()
+    if bridge_dir is not None and codex_client is not None:
+        await _redeliver_interrupted_steers(
+            client, session_id, codex_client, bridge_dir=bridge_dir, params=params
+        )
+
+
+async def _redeliver_interrupted_steers(
+    client: httpx.AsyncClient,
+    session_id: str,
+    codex_client: CodexAppServerClient,
+    *,
+    bridge_dir: Path,
+    params: _JsonObject,
+) -> None:
+    """
+    Re-send steers an interrupted turn dropped before Codex read them.
+
+    Codex discards accepted ``turn/steer`` input it has not consumed when its turn
+    is interrupted. Each such steer starts the next turn, or joins the one already
+    running, with its original client id, so the message is processed rather than
+    lost. A steer that may not have been delivered gets a visible notice instead.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param codex_client: Connected Codex app-server client.
+    :param bridge_dir: Native Codex bridge directory.
+    :param params: Codex terminal turn params.
+    :returns: None.
+    """
+    turn_id = _terminal_turn_id_from_params(params)
+    if turn_id is None:
+        return
+    interrupted = _turn_status_is_interrupted(_turn_status_from_params(params))
+    steers = take_steered_inputs(bridge_dir, turn_id, interrupted=interrupted)
+    if not steers or not interrupted:
+        return
+    thread_id = _thread_id_from_params(params)
+    steers = [steer for steer in steers if steer.turn_start_params.get("threadId") == thread_id]
+    state = read_bridge_state(bridge_dir)
+    read_client_ids: set[str] | None = None
+    if thread_id is not None and state is not None and state.thread_id == thread_id:
+        try:
+            async with asyncio.timeout(_STEER_REDELIVERY_TIMEOUT_SECONDS):
+                read_client_ids = await read_turn_user_message_client_ids(
+                    codex_client, thread_id=thread_id, turn_id=turn_id
+                )
+        except Exception:  # the interrupted turn's outcome is already published.
+            _logger.warning(
+                "Codex forwarder could not read interrupted turn %s", turn_id, exc_info=True
+            )
+    for steer in steers:
+        if read_client_ids is not None and steer.client_message_id in read_client_ids:
+            continue
+        # Without the turn's items a re-send could duplicate a message Codex read.
+        if (
+            thread_id is None
+            or read_client_ids is None
+            or not await _redeliver_steer(codex_client, bridge_dir, steer, thread_id=thread_id)
+        ):
+            await _post_undelivered_steer_notice(client, session_id, steer)
+
+
+async def _redeliver_steer(
+    codex_client: CodexAppServerClient,
+    bridge_dir: Path,
+    steer: CodexSteeredInput,
+    *,
+    thread_id: str,
+) -> bool:
+    """
+    Deliver one dropped steer again and record it for the turn that receives it.
+
+    A steer rejected because the bridge's active turn just ended is retried once.
+
+    :param codex_client: Connected Codex app-server client.
+    :param bridge_dir: Native Codex bridge directory.
+    :param steer: The steer to deliver.
+    :param thread_id: Thread the steer belongs to, e.g. ``"thread_abc123"``.
+    :returns: Whether Codex acknowledged the steer.
+    """
+    for _attempt in range(2):
+        sent_state = read_bridge_state(bridge_dir)
+        if sent_state is None or sent_state.thread_id != thread_id:
+            return False
+        try:
+            async with asyncio.timeout(_STEER_REDELIVERY_TIMEOUT_SECONDS):
+                acknowledged_turn_id = await _resend_steer(codex_client, steer, sent_state)
+        except CodexAppServerResponseError as error:
+            if sent_state.active_turn_id is not None and is_stale_active_turn_error(error):
+                clear_active_turn_id_if_matches(bridge_dir, sent_state.active_turn_id)
+                continue
+            _logger.warning("Codex rejected a re-sent steer", exc_info=True)
+            return False
+        except Exception:  # a lost reply may have delivered it, so it is not sent again.
+            _logger.warning("Codex forwarder could not re-send a steer", exc_info=True)
+            return False
+        if acknowledged_turn_id is None:
+            return False
+        owner_turn_id = acknowledged_turn_id
+        if not record_acknowledged_turn_id(bridge_dir, sent_state, acknowledged_turn_id):
+            # A turn/start that raced another turn may return an id that never starts.
+            current_state = read_bridge_state(bridge_dir)
+            if current_state is not None and current_state.active_turn_id is not None:
+                owner_turn_id = current_state.active_turn_id
+        # A later turn may be interrupted before reading this input too.
+        record_steered_input(bridge_dir, replace(steer, turn_id=owner_turn_id))
+        _logger.info("Codex forwarder re-sent a dropped steer: turn_id=%s", owner_turn_id)
+        return True
+    return False
+
+
+async def _post_undelivered_steer_notice(
+    client: httpx.AsyncClient, session_id: str, steer: CodexSteeredInput
+) -> None:
+    """
+    Tell the user a steer dropped by an interrupted turn may not have reached Codex.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param steer: The steer that was not delivered again.
+    :returns: None.
+    """
+    input_items = steer.turn_start_params.get("input")
+    texts = [
+        item["text"]
+        for item in (input_items if isinstance(input_items, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("text"), str)
+    ]
+    preview = textwrap.shorten(" ".join(texts), width=80, placeholder="…")
+    message = f'Your message "{preview}"' if preview else "A message you sent"
+    await _post_assistant_notice(
+        client,
+        session_id,
+        marker=f"steer-undelivered-{steer.client_message_id}",
+        text=f"{message} may not have reached Codex after the turn was stopped. "
+        "Send it again if it isn't answered.",
+    )
+
+
+async def _resend_steer(
+    codex_client: CodexAppServerClient,
+    steer: CodexSteeredInput,
+    state: CodexNativeBridgeState,
+) -> str | None:
+    """
+    Deliver a dropped steer again, as a new turn or into the turn already running.
+
+    :param codex_client: Connected Codex app-server client.
+    :param steer: The steer to deliver.
+    :param state: Current bridge state; its active turn receives the steer.
+    :returns: The turn id Codex acknowledged, or ``None`` when the response had none.
+    """
+    if state.active_turn_id is None:
+        response = await codex_client.request("turn/start", steer.turn_start_params)
+        result = response.get("result")
+        turn = result.get("turn") if isinstance(result, dict) else None
+        acknowledged_turn_id = turn.get("id") if isinstance(turn, dict) else None
+    else:
+        response = await codex_client.request(
+            "turn/steer",
+            {
+                "threadId": state.thread_id,
+                "expectedTurnId": state.active_turn_id,
+                "input": steer.turn_start_params.get("input"),
+                "clientUserMessageId": steer.client_message_id,
+            },
+        )
+        result = response.get("result")
+        acknowledged_turn_id = result.get("turnId") if isinstance(result, dict) else None
+    if isinstance(acknowledged_turn_id, str) and acknowledged_turn_id:
+        return acknowledged_turn_id
+    return None
 
 
 async def _maybe_drop_safety_blocked_turn(
@@ -8187,6 +8419,10 @@ async def _reattach_descendant_thread(
     # mirrored any other thread's, and replaying it inline would stall the parent.
     announced = thread_id in forwarder_state.pending_child_threads
     forwarder_state.note_child_thread(thread_id, child_session_id)
+    if thread.get("ephemeral") is True and thread.get("forkedFromId") == expected_thread_id:
+        # An ephemeral fork of this parent's thread is a side chat whose
+        # registration this connection missed (e.g. after a relaunch).
+        forwarder_state.note_side_chat_thread(thread_id)
     forwarder_state.note_child_model(thread_id, thread.get("model"), source="snapshot")
     _queue_child_model_sync(client, forwarder_state, thread_id)
     if not announced:
@@ -10892,6 +11128,8 @@ async def _post_session_event_inner(
     :param timeout: Optional per-request timeout in seconds overriding the
         client default, e.g. ``5.0``. Replay passes a short value so a hung
         server fails fast instead of stalling resume on the 30s client default.
+        A retry after a timed-out attempt doubles it, up to
+        :data:`_POST_RETRY_MAX_TIMEOUT_SECONDS`.
     :returns: A :class:`_PostResult` carrying the final response, or — for a
         legacy conversation item without ``source_id`` — whether the POST was
         abandoned after an ambiguous transport failure versus a proven-
@@ -10976,6 +11214,8 @@ async def _post_session_event_inner(
             if _is_final_post_attempt(attempt, max_attempts):
                 _log_post_transport_failure(event_type, exc, max_attempts)
                 return _PostResult(response=None, transport_error=type(exc).__name__)
+            if timeout is not None and isinstance(exc, httpx.TimeoutException):
+                timeout = max(timeout, min(timeout * 2, _POST_RETRY_MAX_TIMEOUT_SECONDS))
             _log_unbounded_post_retry(event_type, session_id, attempt, exc=exc)
             await _sleep(_post_retry_delay(attempt))
             continue

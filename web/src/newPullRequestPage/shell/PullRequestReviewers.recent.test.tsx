@@ -3,6 +3,7 @@
 // other PRs it has read. It reads the repository's candidates once for all its PRs.
 
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import type * as HostModule from "@/lib/host";
@@ -286,4 +287,103 @@ it.each([
   openPicker();
   expect(await screen.findByRole("option", { name: /^alice/ })).toBeVisible();
   expect(reads).toHaveBeenCalledTimes(2);
+});
+
+it("removes someone from Recent with its X, for good, without requesting or withdrawing", async () => {
+  const user = userEvent.setup();
+  recordRequestedReviewers(PR_URL, [{ login: "kim", kind: "user" }], requestedReviewersOwner());
+  stubFetch(() => json({ object: "list", data: [alice], has_more: false }));
+  const client = newClient();
+  // Asked on the author's other PR, as a bot or an agent might.
+  client.setQueryData(
+    ["pr-page-github-info", "conv_2", OTHER_PR],
+    overview(OTHER_PR, "dev", [{ login: "review-bot", kind: "user", state: "PENDING" }]),
+  );
+  const first = renderReviewers(client);
+  openPicker();
+  const recent = await screen.findByRole("group", { name: "Recent" });
+  expect(
+    within(recent)
+      .getAllByRole("option")
+      .map((option) => option.textContent),
+  ).toEqual(["kim", "review-bot"]);
+  // Only Recent rows offer the X.
+  const people = await screen.findByRole("group", { name: "People" });
+  expect(within(people).getByRole("option", { name: /^alice/ })).toBeVisible();
+  expect(within(people).queryByRole("button", { name: /from recent$/ })).toBeNull();
+
+  // From the filter, Tab reaches each X; Space presses one and Enter the other, not the row.
+  const filter = screen.getByRole("combobox", { name: "Filter reviewers" });
+  filter.focus();
+  await user.tab();
+  expect(within(recent).getByRole("button", { name: "Remove kim from recent" })).toHaveFocus();
+  await user.keyboard(" ");
+  expect(
+    within(recent)
+      .getAllByRole("option")
+      .map((option) => option.textContent),
+  ).toEqual(["review-bot"]);
+  expect(filter).toHaveFocus();
+  await user.tab();
+  expect(
+    within(recent).getByRole("button", { name: "Remove review-bot from recent" }),
+  ).toHaveFocus();
+  await user.keyboard("{Enter}");
+  expect(screen.queryByRole("group", { name: "Recent" })).toBeNull();
+  expect(filter).toHaveFocus();
+  // Nothing was checked, so closing sends nothing.
+  expect(screen.queryByText(/to request/)).toBeNull();
+  closePicker();
+  await act(async () => {});
+  expect(
+    vi.mocked(fetch).mock.calls.filter(([, init]) => (init as RequestInit)?.method === "POST"),
+  ).toEqual([]);
+  first.unmount();
+
+  // Still gone on the organization's next PR.
+  renderReviewers(client, "https://github.com/acme/web/pull/3", "conv_4");
+  openPicker();
+  expect(await screen.findByRole("option", { name: /^alice/ })).toBeVisible();
+  expect(screen.queryByRole("group", { name: "Recent" })).toBeNull();
+});
+
+it("removes the highlighted Recent row with Delete, and only a Recent row", async () => {
+  const owner = requestedReviewersOwner();
+  recordRequestedReviewers(PR_URL, [{ login: "kim", kind: "user" }], owner);
+  recordRequestedReviewers(PR_URL, [{ login: "lee", kind: "user" }], owner);
+  stubFetch(() => json({ object: "list", data: [alice], has_more: false }));
+  renderReviewers(newClient());
+  openPicker();
+  const recent = await screen.findByRole("group", { name: "Recent" });
+  const lee = within(recent).getByRole("option", { name: /^lee/ });
+  expect(lee).toHaveAttribute("aria-keyshortcuts", "Delete");
+  const people = await screen.findByRole("group", { name: "People" });
+  const aliceRow = within(people).getByRole("option", { name: /^alice/ });
+  expect(aliceRow).not.toHaveAttribute("aria-keyshortcuts");
+  const filter = screen.getByRole("combobox", { name: "Filter reviewers" });
+
+  // The list opens with its first row, lee, highlighted.
+  await waitFor(() => expect(lee).toHaveAttribute("data-selected", "true"));
+  // With kim's X focused, Delete takes kim, not the highlighted row, and refocuses the filter.
+  const removeKim = within(recent).getByRole("button", { name: "Remove kim from recent" });
+  removeKim.focus();
+  fireEvent.keyDown(removeKim, { key: "Delete" });
+  expect(
+    within(recent)
+      .getAllByRole("option")
+      .map((option) => option.textContent),
+  ).toEqual(["lee"]);
+  expect(filter).toHaveFocus();
+
+  // From the filter, Delete takes the highlighted row, and only a Recent one.
+  fireEvent.keyDown(filter, { key: "ArrowDown" });
+  expect(aliceRow).toHaveAttribute("data-selected", "true");
+  fireEvent.keyDown(filter, { key: "Delete" });
+  expect(within(recent).getByRole("option", { name: /^lee/ })).toBeVisible();
+  fireEvent.keyDown(filter, { key: "ArrowUp" });
+  fireEvent.keyDown(filter, { key: "Delete" });
+  expect(screen.queryByRole("group", { name: "Recent" })).toBeNull();
+  expect(filter).toHaveFocus();
+  // Nothing was checked, so nothing will be sent.
+  expect(screen.queryByText(/to request/)).toBeNull();
 });

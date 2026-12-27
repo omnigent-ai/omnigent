@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from omnigent.spaces.documents import (
     ImmutableDocumentStore,
     StoreLimits,
     WriteOutcome,
+    compute_envelope_digest,
 )
 from omnigent.stores.space_store import (
     BatchResult,
@@ -26,7 +28,8 @@ from omnigent.stores.space_store import (
     NotFound,
     SpaceFiles,
 )
-from omnigent.stores.space_store.local import LocalSpaceStore
+from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
+from tests.spaces.conftest import OperationHistory
 
 ACTOR = "alice@example.com"
 SMALL = StoreLimits(
@@ -1437,3 +1440,241 @@ def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra
     # The look-ahead past where the page stops is the only extra reading.
     assert sequential_reads <= files.reads <= sequential_reads + _LIST_BULK_WINDOW
     assert len(files.full_listings) == sequential_listings
+
+
+# ---------------------------------------------------------------------------
+# Recent operations listed on each revision (the space_operation_history flag)
+
+_REVISION_FILE = re.compile(r"data/cards/c1/(?:s[0-9]{8}/)?([0-9]{8})\.json")
+
+
+@pytest.fixture
+def revision_reads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The numbers of record ``cards/c1``'s revision files read, at the storage boundary."""
+    reads: list[int] = []
+    original = LocalSpaceFiles.read_json
+
+    def counting(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if (match := _REVISION_FILE.fullmatch(path)) is not None:
+            reads.append(int(match.group(1)))
+        return original(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting)
+    return reads
+
+
+def _history(reads: list[int], head: int) -> list[int]:
+    """Reads of revisions older than the head, in order. Loading the head reads revision 1
+    (its segment's first) and the head's predecessor before anything else."""
+    return [number for number in reads if number < head]
+
+
+def _walked(head: int) -> list[int]:
+    """:func:`_history` of a write that walks the window of 16 back from *head*."""
+    return [1, head - 1, *range(head - 2, max(head - 16, 0), -1)]
+
+
+def _raw(env: Env, number: int) -> dict:
+    return json.loads((env.root / "cards" / "c1" / f"{number:08d}.json").read_text())
+
+
+def _rewrite(env: Env, number: int, envelope: dict) -> None:
+    """Store *envelope* as revision *number* with a digest that matches it."""
+    envelope = {key: value for key, value in envelope.items() if key != "digest"}
+    envelope["digest"] = compute_envelope_digest(envelope)
+    (env.root / "cards" / "c1" / f"{number:08d}.json").write_text(json.dumps(envelope))
+
+
+def test_a_new_write_checks_for_a_retry_from_the_newest_revision_alone(
+    tmp_path: Path, operation_history: OperationHistory, revision_reads: list[int]
+) -> None:
+    env = Env(tmp_path, StoreLimits())
+    version = env.write("c1", 20)
+    revision_reads.clear()
+
+    version = env.docs.replace("cards", "c1", {"n": 21}, version, "c1-21", ACTOR).version
+
+    assert _history(revision_reads, 20) == [1, 19]
+    newest = _raw(env, 21)["recent_operations"]
+    assert newest["complete"] is True
+    assert [entry[0] for entry in newest["operations"]] == [f"c1-{n}" for n in range(20, 5, -1)]
+    assert env.docs.verify_record("cards", "c1").revisions == 21  # type: ignore[union-attr]
+    # A server with the flag off still trusts the list it reads, and writes none.
+    operation_history.on = False
+    revision_reads.clear()
+    env.docs.replace("cards", "c1", {"n": 22}, version, "c1-22", ACTOR)
+    assert _history(revision_reads, 21) == [1, 20]
+    assert "recent_operations" not in _raw(env, 22)
+
+
+def test_with_the_flag_off_a_write_walks_the_window_and_stores_what_it_did_before(
+    tmp_path: Path, operation_history: OperationHistory, revision_reads: list[int]
+) -> None:
+    operation_history.on = False
+    env = Env(tmp_path, StoreLimits())
+    version = env.write("c1", 20)
+    revision_reads.clear()
+
+    env.docs.replace("cards", "c1", {"n": 21}, version, "c1-21", ACTOR)
+
+    assert _history(revision_reads, 20) == _walked(20) == [1, 19, *range(18, 4, -1)]
+    record = env.root / "cards" / "c1"
+    assert all(b"recent_operations" not in path.read_bytes() for path in record.iterdir())
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["from_the_list", "by_walking"])
+def test_a_retry_in_the_window_is_answered_and_one_older_is_not(
+    tmp_path: Path, operation_history: OperationHistory, revision_reads: list[int], listed: bool
+) -> None:
+    operation_history.on = listed
+    env = Env(tmp_path, StoreLimits())
+    env.write("c1", 20)
+    eleventh = env.docs.get_version("cards", "c1", _version(env, 11))
+    assert eleventh is not None
+    revision_reads.clear()
+
+    again = env.docs.replace("cards", "c1", {"n": 12}, eleventh.version, "c1-12", ACTOR)
+
+    # From the list only the listed revision is read; walking reads every one down to it.
+    assert _history(revision_reads, 20) == [1, 19, *([12] if listed else range(18, 11, -1))]
+    assert again.version == _version(env, 12) and again.value == {"n": 12}
+    assert env.docs.revision_count("cards", "c1") == 20
+    with pytest.raises(Conflict) as reused:
+        env.docs.replace("cards", "c1", {"n": 99}, eleventh.version, "c1-12", ACTOR)
+    assert reused.value.reason == "operation_reuse"
+    # Revision 3 is past the window of 16: a new request, refused as stale.
+    with pytest.raises(Conflict) as stale:
+        env.docs.replace("cards", "c1", {"n": 3}, _version(env, 2), "c1-3", ACTOR)
+    assert stale.value.reason == "version_mismatch"
+
+
+def _version(env: Env, number: int) -> str:
+    ref = env.docs._ref("cards", "c1")
+    return env.docs._version_of(ref, env.docs._read_revision(ref, number))
+
+
+@pytest.mark.parametrize("earlier_on", [True, False], ids=["on_off_on", "old_format_then_on"])
+def test_a_revision_without_a_list_makes_writes_walk_until_a_new_list_is_complete(
+    tmp_path: Path,
+    operation_history: OperationHistory,
+    revision_reads: list[int],
+    earlier_on: bool,
+) -> None:
+    env = Env(tmp_path, StoreLimits())
+    operation_history.on = earlier_on
+    version = env.write("c1", 20)
+    operation_history.on = False
+    version = env.docs.replace("cards", "c1", {"n": 21}, version, "c1-21", ACTOR).version
+    operation_history.on = True
+    revision_reads.clear()
+
+    version = env.docs.replace("cards", "c1", {"n": 22}, version, "c1-22", ACTOR).version
+
+    # Revision 21 lists nothing, so the write walked, and its list starts over from 21
+    # rather than carrying revision 20's.
+    assert _history(revision_reads, 21) == _walked(21)
+    assert _raw(env, 22)["recent_operations"] == {
+        "complete": False,
+        "operations": [["c1-21", _raw(env, 21)["digest"]]],
+    }
+    # A retry from before the gap is still answered, by walking.
+    replay = env.docs.replace("cards", "c1", {"n": 16}, _version(env, 15), "c1-16", ACTOR)
+    assert replay.version == _version(env, 16)
+    # The list grows by one a write and is trusted once it holds the window's 15.
+    for n in range(23, 37):
+        revision_reads.clear()
+        version = env.docs.replace("cards", "c1", {"n": n}, version, f"c1-{n}", ACTOR).version
+        assert _history(revision_reads, n - 1) == _walked(n - 1)
+    assert _raw(env, 35)["recent_operations"]["complete"] is False
+    assert _raw(env, 36)["recent_operations"]["complete"] is True
+    revision_reads.clear()
+    env.docs.replace("cards", "c1", {"n": 37}, version, "c1-37", ACTOR)
+    assert _history(revision_reads, 36) == [1, 35]
+    assert env.docs.verify_record("cards", "c1").revisions == 37  # type: ignore[union-attr]
+
+
+def test_a_revision_with_a_valid_operation_list_reads_like_one_without(
+    tmp_path: Path, operation_history: OperationHistory
+) -> None:
+    operation_history.on = False
+    env = Env(tmp_path, StoreLimits())
+    env.write("c1", 20)
+    head = _raw(env, 20)
+    _rewrite(
+        env,
+        20,
+        {
+            **head,
+            "recent_operations": {
+                "complete": False,
+                "operations": [["c1-19", head["prev_digest"]]],
+            },
+        },
+    )
+
+    current = env.docs.get("cards", "c1")
+
+    assert current is not None and current.value == {"n": 20}
+    assert env.docs.verify_record("cards", "c1").revisions == 20  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "too_long",
+        "bad_operation_id",
+        "no_coverage_marker",
+        "not_from_the_predecessor",
+        "incomplete_back_to_the_first",
+    ],
+)
+def test_a_malformed_operation_list_reads_as_none_so_writes_walk_and_verify_reports_it(
+    tmp_path: Path, operation_history: OperationHistory, revision_reads: list[int], damage: str
+) -> None:
+    # Written by another build (a wider window, say) or damaged: the record stays readable
+    # and writable, as though its newest revision listed nothing.
+    revisions = 10 if damage == "incomplete_back_to_the_first" else 20
+    env = Env(tmp_path, StoreLimits())
+    env.write("c1", revisions)
+    head = _raw(env, revisions)
+    listed = head["recent_operations"]
+    operations = listed["operations"]
+    head["recent_operations"] = {
+        "too_long": {**listed, "operations": [*operations, operations[-1]]},
+        "bad_operation_id": {**listed, "operations": [["not an id", operations[0][1]]]},
+        "no_coverage_marker": {"operations": operations},
+        "not_from_the_predecessor": {**listed, "operations": operations[1:]},
+        "incomplete_back_to_the_first": {**listed, "complete": False},
+    }[damage]
+    _rewrite(env, revisions, head)
+
+    current = env.docs.get("cards", "c1")
+
+    assert current is not None and current.value == {"n": revisions}
+    with pytest.raises(CorruptData, match=f"revision {revisions} has an invalid operation list"):
+        env.docs.verify_record("cards", "c1")
+    revision_reads.clear()
+    env.docs.replace("cards", "c1", {"n": 0}, current.version, "c1-next", ACTOR)
+    assert _history(revision_reads, revisions) == _walked(revisions)
+    # The next revision starts a new list, as after a revision without one.
+    assert _raw(env, revisions + 1)["recent_operations"] == {
+        "complete": False,
+        "operations": [[f"c1-{revisions}", _raw(env, revisions)["digest"]]],
+    }
+    # A retry from before the malformed list is answered by walking.
+    earlier = revisions - 3
+    replay = env.docs.replace(
+        "cards", "c1", {"n": earlier}, _version(env, earlier - 1), f"c1-{earlier}", ACTOR
+    )
+    assert replay.version == _version(env, earlier)
+
+
+def test_a_revision_with_another_new_field_is_corrupt(
+    tmp_path: Path, operation_history: OperationHistory
+) -> None:
+    env = Env(tmp_path, StoreLimits())
+    env.write("c1", 20)
+    _rewrite(env, 20, {**_raw(env, 20), "recent_writers": []})
+
+    with pytest.raises(CorruptData, match="unexpected or missing fields"):
+        env.docs.get("cards", "c1")

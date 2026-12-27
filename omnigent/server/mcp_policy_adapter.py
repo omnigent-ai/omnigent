@@ -8,16 +8,16 @@ from typing import Any
 
 from fastapi import HTTPException, Request, Response
 
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, Project
 from omnigent.entities.conversation import MessageData
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.mcp_gateway import gateway_backend
 from omnigent.server.mcp_identity import mcp_policy_actor, runner_authorized
 from omnigent.server.mcp_registry import McpRegistry, McpService
 from omnigent.server.mcp_validation import validate_rpc_header, validate_tool_call
-from omnigent.server.permissions import check_session_access, session_owner_id
+from omnigent.server.permissions import check_session_access
 from omnigent.server.registry_gateway import execute_registry_tool, registry_user
 from omnigent.server.routes._auth_helpers import require_access, require_user
 from omnigent.server.routes._sessions.common import (
@@ -51,6 +51,8 @@ class McpPolicyContext:
     #: Caller whose Edit access was approved by authorize for this request.
     authorized_caller: str | None = None
     ancestry: dict[str, Conversation | None] = field(default_factory=dict)
+    #: Project loaded while authorizing this Factory request.
+    factory_project: Project | None = None
 
 
 class McpPolicyAdapter:
@@ -193,14 +195,23 @@ class McpPolicyAdapter:
         actor = mcp_policy_actor(request, conv, caller)
         tool_error = await factory.preflight_tool_request(request, conv, actor)
         forwarded_cap = False
+        project = None
         if tool_error is None:
-            owner = await asyncio.to_thread(
-                session_owner_id, self.conversation_store, self.permission_store, conv
-            )
-            if not await asyncio.to_thread(factory.session_active, conv, owner):
+            owner = None
+            if self.permission_store is not None:
+                bounded_owner = await asyncio.to_thread(
+                    self.conversation_store.get_session_owner_bounded, conv.root_conversation_id
+                )
+                if not bounded_owner.complete:
+                    raise OmnigentError(
+                        "The session owner cannot be resolved within the grant limit",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+                owner = bounded_owner.user_id
+            project = await asyncio.to_thread(factory.session_events_project, conv.project_id)
+            if project is None:
                 raise HTTPException(403, "Factory isn't on for this session")
             request.state.factory_credential_owner = owner
-            from omnigent.errors import OmnigentError
             from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
             from omnigent.server.factory_turn_cap import effective_level_cap, enabled
             from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
@@ -222,6 +233,7 @@ class McpPolicyAdapter:
             actor,
             tool_error,
             forwarded_cap,
+            factory_project=project,
         )
 
     async def list_tools(
@@ -231,12 +243,8 @@ class McpPolicyAdapter:
             return request.app.state.factory.tool_schemas()
         backend = gateway_backend(request.app.state.mcp_registry, request.app.state)
         tools = await backend.list_tools(context.service, context.credential_user)
-        return [
-            t.model_dump(by_alias=True, exclude_none=True)
-            for t in tools
-            if t.name in context.service.tools
-            and (context.config.tools is None or t.name in context.config.tools)
-        ]
+        allowed = context.service.allowed_tool_names(context.config.tools)
+        return [t.model_dump(by_alias=True, exclude_none=True) for t in tools if t.name in allowed]
 
     async def call_tool(
         self,
@@ -244,6 +252,8 @@ class McpPolicyAdapter:
         context: McpPolicyContext,
         rpc_id: int | str | None,
         params: dict[str, Any],
+        *,
+        required_policies: tuple[str, ...] = (),
     ) -> Response:
         tool_error = context.tool_error
         if (
@@ -264,6 +274,24 @@ class McpPolicyAdapter:
                     "isError": True,
                 },
             )
+        if context.service is None and params["name"] == "session_prompt_answer":
+            from omnigent.factory.tools import FactoryTools
+
+            tool_error = await FactoryTools(request.app.state.factory).preflight_prompt_answer(
+                context.conversation,
+                params.get("arguments", {}),
+                context.policy_actor,
+                request,
+                project=context.factory_project,
+            )
+            if tool_error is not None:
+                return _mcp_ok_response(
+                    rpc_id,
+                    {
+                        "content": [{"type": "text", "text": tool_error}],
+                        "isError": True,
+                    },
+                )
         name = f"{context.config.name}__{params['name']}"
         actor = context.policy_actor
         turn_id = request.headers.get("X-Omnigent-Turn-Id")
@@ -288,10 +316,14 @@ class McpPolicyAdapter:
                 "link_update",
                 "file_comments",
                 "session_interrupt",
+                "reviewer_set",
+                "home_space_set",
+                "stages_set",
                 "slack_thread_reply_slot",
                 "slack_thread_reply_record",
                 "line_stats_record",
                 "kpis_set",
+                "work_rules_set",
                 "mandate_propose",
                 "memory_write",
                 "memory_delete",
@@ -305,7 +337,10 @@ class McpPolicyAdapter:
             and _session_response_opener_cache.get(context.conversation.id) == (turn_id, item_id)
         ):
             item = await asyncio.to_thread(
-                self.conversation_store.get_item, context.conversation.id, item_id
+                self.conversation_store.get_item,
+                context.conversation.id,
+                item_id,
+                reject_ambiguous=True,
             )
             if (
                 item is not None
@@ -338,14 +373,27 @@ class McpPolicyAdapter:
                     == (turn_id, item_id)
                 ):
                     actor = {**(actor or {}), "run_as": item.created_by}
+                    if params["name"] in {
+                        "home_space_set",
+                        "ticket_create",
+                        "ticket_update",
+                        "ticket_comment",
+                        "project_ticket_file",
+                    }:
+                        # Preserve verified opener attribution across a changed turn label.
+                        from omnigent.factory.notifications import OPENER_PROOF_ACTOR_KEY
 
-        async def execute(arguments: dict[str, Any]) -> dict[str, Any]:
+                        actor[OPENER_PROOF_ACTOR_KEY] = item.created_by
+
+        async def execute(
+            arguments: dict[str, Any], execution_actor: dict[str, str] | None
+        ) -> dict[str, Any]:
             if context.service is None:
                 result = await request.app.state.factory.call_tool(
                     context.conversation,
                     params["name"],
                     arguments,
-                    actor,
+                    execution_actor,
                     request=request,
                 )
                 if context.forwarded_cap and result.get("isError"):
@@ -375,4 +423,7 @@ class McpPolicyAdapter:
             credential_user=context.credential_user,
             request=request,
             execute_tool=execute,
+            ancestry=context.ancestry,
+            authorized_caller=context.authorized_caller,
+            required_policies=required_policies,
         )

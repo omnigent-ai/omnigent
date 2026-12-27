@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+from collections.abc import Callable
+from contextvars import ContextVar
 from typing import TypeVar
 
 import pytest
@@ -14,6 +17,7 @@ from httpx import ASGITransport, AsyncClient
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_CHROME_BROWSER_CONFIG,
+    CAP_CHROME_COPY_ALL_SIGN_INS,
     CAP_CHROME_COPY_SIGN_INS,
     CAP_CHROME_MANUAL_SIGN_IN,
     CAP_CHROME_PROFILE_SETUP,
@@ -39,7 +43,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
-from omnigent.server.feature_flags import Feature, FeatureFlags
+from omnigent.server.feature_flags import DeploymentGate, Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import _host_launch
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
@@ -55,6 +59,32 @@ _FrameT = TypeVar("_FrameT")
 _OWNER = {"x-test-user": "owner@example.com"}
 _VIEWER = {"x-test-user": "viewer@example.com"}
 _ADMIN = {"x-test-user": "admin@example.com"}
+
+
+def _blocking_gate(
+    workspace: ContextVar[str],
+) -> tuple[Callable[[], bool], threading.Event, threading.Event]:
+    entered, release = threading.Event(), threading.Event()
+
+    def enabled() -> bool:
+        current = workspace.get()
+        if current == "slow":
+            entered.set()
+            if not release.wait(timeout=budget(5)):
+                raise TimeoutError("gate wasn't released while another request completed")
+        return current in {"slow", "fast"}
+
+    return enabled, entered, release
+
+
+def _add_workspace_middleware(app: FastAPI, workspace: ContextVar[str]) -> None:
+    @app.middleware("http")
+    async def workspace_context(request: Request, call_next):
+        token = workspace.set(request.headers["x-workspace"])
+        try:
+            return await call_next(request)
+        finally:
+            workspace.reset(token)
 
 
 class _HostOwnerAuth:
@@ -73,6 +103,7 @@ def _app(
     routes_registry: HostRegistry | None = None,
     host_owner: str = _OWNER["x-test-user"],
     deployment: ChromeBrowserProfileSetup | None = None,
+    deployment_enabled: DeploymentGate = True,
 ) -> tuple[FastAPI, HostRegistry, str]:
     """The tunnel and setup routes; *routes_registry* puts the routes on another replica."""
     registry = HostRegistry()
@@ -93,6 +124,7 @@ def _app(
             auth_provider=_StubAuthProvider(),
             permission_store=permissions,
             deployment_profile_setup=deployment,
+            chrome_browser_profile_setup_enabled=deployment_enabled,
         ),
         prefix="/v1",
     )
@@ -492,6 +524,29 @@ async def test_a_deployment_setting_is_read_only_and_old_hosts_are_not_supported
     assert (response.status_code, response.json()["status"]) == (409, "not_supported")
 
 
+_DEPLOYMENT_PROFILE_SETUP_PATH = "/v1/chrome_browser/profile_setup"
+
+
+@pytest.mark.parametrize(
+    "deployment",
+    [None, ChromeBrowserProfileSetup(copy_sign_in_domains=["example.com"])],
+)
+async def test_any_signed_in_user_reads_the_deployment_setting_without_a_host(
+    db_uri: str, deployment: ChromeBrowserProfileSetup | None
+) -> None:
+    app, _registry, _session_id = _app(db_uri, deployment=deployment)
+    expected = deployment.to_json_object() if deployment is not None else None
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for user in (_OWNER, _VIEWER):
+            read = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers=user)
+            assert (read.status_code, read.json()) == (200, {"deployment": expected})
+        unauthenticated = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH)
+        assert unauthenticated.status_code == 401
+        app.state.feature_flags = FeatureFlags()
+        turned_off = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers=_OWNER)
+        assert turned_off.status_code == 404
+
+
 _HOST_CHROME_PATH = f"/v1/hosts/{_HOST_ID}/chrome_browser/host_chrome"
 
 
@@ -728,6 +783,41 @@ async def test_owner_copies_sign_ins_for_chosen_sites(db_uri: str) -> None:
         assert refused_copy.json()["reason"] == "keychain_denied"
 
 
+async def test_every_site_goes_only_to_a_host_that_copies_them_all(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(
+        app, registry, capabilities=[*_COPY_HOST, CAP_CHROME_COPY_ALL_SIGN_INS]
+    )
+    path = f"/v1/sessions/{session_id}/resources/chrome_browser/copy_sign_ins"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        copy = asyncio.create_task(client.post(path, json={"all_sites": True}, headers=_OWNER))
+        sent = await _next_frame(host, HostChromeCopySignInsFrame)
+        assert (sent.all_sites, sent.domains) == (True, None)
+        await _reply(
+            host,
+            HostChromeCopySignInsResultFrame(
+                request_id=sent.request_id,
+                status="ok",
+                copied=12,
+                domains=["a.example", "b.example"],
+                domains_copied=["a.example", "b.example"],
+            ),
+        )
+        answer = await copy
+        assert (answer.status_code, answer.json()["copied"]) == (200, 12)
+
+    # A host from before it would read the missing sites as its setting's few: refused here.
+    old_app, old_registry, old_session = _app(db_uri)
+    old_host = await _connect_host(old_app, old_registry, capabilities=_COPY_HOST)
+    old_path = f"/v1/sessions/{old_session}/resources/chrome_browser/copy_sign_ins"
+    async with AsyncClient(transport=ASGITransport(app=old_app), base_url="http://test") as client:
+        refused = await client.post(old_path, json={"all_sites": True}, headers=_OWNER)
+    assert refused.status_code == 409
+    assert refused.json()["reason"] == "all_sites_unsupported"
+    conn = old_registry.get(_HOST_ID)
+    assert old_host is not None and conn is not None and not conn.pending_chrome_copy_sign_ins
+
+
 async def test_a_host_without_the_copy_offers_none_and_gets_no_frame(db_uri: str) -> None:
     app, registry, session_id = _app(db_uri)
     host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
@@ -769,3 +859,106 @@ async def test_a_deployment_setting_of_one_part_leaves_the_other_to_the_host(
         )
         answer = (await save).json()
     assert (answer["status"], answer["deployment"]) == ("ok", deployment.to_json_object())
+
+
+async def test_slow_profile_setup_gate_keeps_other_requests_responsive(db_uri: str) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    profile_setup_enabled, entered, release = _blocking_gate(workspace)
+    setting = ChromeBrowserProfileSetup(setup_start_url="https://sso.example.com/start")
+
+    app, _registry, _session_id = _app(
+        db_uri, deployment=setting, deployment_enabled=profile_setup_enabled
+    )
+
+    _add_workspace_middleware(app, workspace)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        slow = asyncio.create_task(
+            client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers={**_OWNER, "x-workspace": "slow"})
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, budget(2))
+            fast = await asyncio.wait_for(
+                client.get(
+                    _DEPLOYMENT_PROFILE_SETUP_PATH, headers={**_OWNER, "x-workspace": "fast"}
+                ),
+                timeout=budget(2),
+            )
+            assert fast.status_code == 200
+            assert fast.json() == {"deployment": setting.to_json_object()}
+            assert not slow.done()
+        finally:
+            release.set()
+            completed = await slow
+        assert completed.status_code == 200
+        assert completed.json() == {"deployment": setting.to_json_object()}
+
+
+async def test_profile_setup_routes_gate_each_request_in_the_workspace(db_uri: str) -> None:
+    workspace = ContextVar("workspace", default="outside-request")
+    setting = ChromeBrowserProfileSetup(
+        setup_start_url="https://sso.example.com/start",
+        copy_sign_in_domains=["example.com"],
+        needs_setup_patterns=[f"login-{index}" for index in range(65)],
+    )
+    settings = {"enabled": True, "disabled": False}
+    calls: list[str] = []
+
+    def profile_setup_enabled() -> bool:
+        current = workspace.get()
+        calls.append(current)
+        if current == "error":
+            raise RuntimeError("flag unavailable")
+        return settings[current]
+
+    prepared = setting.to_json_object()
+    app, registry, _session_id = _app(
+        db_uri, deployment=setting, deployment_enabled=profile_setup_enabled
+    )
+    setting.needs_setup_patterns.append("added-after-construction")
+    assert calls == []
+
+    _add_workspace_middleware(app, workspace)
+
+    host = await _connect_host(app, registry, capabilities=_CONFIG_HOST)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for current, enabled, expected in (
+            ("enabled", True, prepared),
+            ("disabled", False, None),
+            ("enabled", False, None),
+            ("error", False, None),
+            ("enabled", True, prepared),
+        ):
+            settings[current] = enabled
+            headers = {**_OWNER, "x-workspace": current}
+            for method in ("GET", "PUT"):
+                before = len(calls)
+                pending = asyncio.create_task(
+                    client.request(
+                        method, _PROFILE_SETUP_PATH, headers=headers, json={"profile_setup": None}
+                    )
+                )
+                if method == "PUT" and expected is not None:
+                    refused = await pending
+                    assert (refused.status_code, refused.json()["status"]) == (
+                        409,
+                        "set_by_deployment",
+                    )
+                else:
+                    frame = await _next_frame(host, HostChromeProfileSetupConfigFrame)
+                    assert frame.save == (method == "PUT")
+                    await _reply(
+                        host,
+                        HostChromeProfileSetupConfigResultFrame(
+                            request_id=frame.request_id, status="ok"
+                        ),
+                    )
+                    response = await pending
+                    assert response.status_code == 200
+                    assert response.json()["deployment"] == expected
+                assert calls[before:] == [current]
+            # The host-independent read follows the same gate, once per request.
+            before = len(calls)
+            independent = await client.get(_DEPLOYMENT_PROFILE_SETUP_PATH, headers=headers)
+            assert (independent.status_code, independent.json()) == (200, {"deployment": expected})
+            assert calls[before:] == [current]

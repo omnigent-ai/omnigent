@@ -20,7 +20,11 @@ import { highlightCode } from "@/components/ai-elements/code-block";
 
 // ── Module mocks ──────────────────────────────────────────────────────────────
 
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn() }));
+vi.mock("@/hooks/usePermissions", () => {
+  const useCanEdit = vi.fn();
+  // A read-only viewer can't comment either; comment-only tests override this.
+  return { useCanEdit, useCanComment: vi.fn((id: string) => useCanEdit(id)) };
+});
 const slugRuns = vi.hoisted(() => ({ count: 0 }));
 vi.mock("rehype-slug", async (importOriginal) => {
   const actual = await importOriginal<typeof rehypeSlugModule>();
@@ -79,8 +83,8 @@ vi.mock("./PdfViewer", () => ({
 // (which has no WebGL); its presence in the DOM is the signal that a model file
 // was routed to the 3D preview instead of the binary-rejection placeholder.
 vi.mock("./ModelViewer", () => ({
-  ModelViewer: ({ path }: { path: string }) => (
-    <div data-testid="model-viewer-stub" data-path={path} />
+  ModelViewer: ({ path, conversationId }: { path: string; conversationId: string }) => (
+    <div data-testid="model-viewer-stub" data-path={path} data-conversation-id={conversationId} />
   ),
 }));
 
@@ -159,6 +163,8 @@ interface ViewerOptions {
   setSearchOpen?: (open: boolean) => void;
   ownsFindShortcut?: () => boolean;
   tocOpen?: boolean;
+  /** Whether the session's agent opens attached workspace paths. */
+  attachToAgent?: boolean;
 }
 
 function renderViewer(
@@ -195,6 +201,7 @@ function viewerElement(content: string, panelOpen: boolean, path: string, opts: 
       viewMode={opts.viewMode ?? "source"}
       tocOpen={opts.tocOpen}
       onRequestEditMode={opts.onRequestEditMode}
+      attachToAgent={opts.attachToAgent}
     />
   );
 }
@@ -260,6 +267,7 @@ function fireCopyEvent(): ReturnType<typeof vi.fn> {
 
 beforeEach(() => {
   vi.mocked(permissions.useCanEdit).mockReturnValue(true);
+  vi.mocked(permissions.useCanComment).mockImplementation((id) => permissions.useCanEdit(id));
 });
 
 afterEach(() => {
@@ -627,6 +635,13 @@ describe("CodeViewer large markdown preview comment hint", () => {
     expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
   });
 
+  it("shows the hint to comment-only collaborators, who can comment but not edit", () => {
+    vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    vi.mocked(permissions.useCanComment).mockReturnValue(true);
+    renderViewer("# doc", true, "notes.md", { ...large, onRequestEditMode: () => {} });
+    expect(screen.getByRole("button", { name: /switch to edit mode/i })).toBeInTheDocument();
+  });
+
   it("shows no hint when the editor isn't reachable (no callback)", () => {
     renderViewer("# doc", true, "notes.md", large);
     expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
@@ -639,6 +654,64 @@ describe("CodeViewer large markdown preview comment hint", () => {
       onRequestEditMode: () => {},
     });
     expect(screen.queryByRole("button", { name: /switch to edit mode/i })).toBeNull();
+  });
+});
+
+describe("CodeViewer selection actions", () => {
+  // jsdom has no layout, so Range rects are missing; the buttons position
+  // themselves from the selection's first client rect.
+  const rect = { left: 10, top: 10, right: 50, bottom: 20, width: 40, height: 10, x: 10, y: 10 };
+  const originalGetClientRects = Range.prototype.getClientRects;
+  const originalGetBoundingClientRect = Range.prototype.getBoundingClientRect;
+
+  beforeEach(() => {
+    Range.prototype.getClientRects = () => [rect] as unknown as DOMRectList;
+    Range.prototype.getBoundingClientRect = () => rect as DOMRect;
+  });
+
+  afterEach(() => {
+    window.getSelection()?.removeAllRanges();
+    Range.prototype.getClientRects = originalGetClientRects;
+    Range.prototype.getBoundingClientRect = originalGetBoundingClientRect;
+  });
+
+  function selectFirstLine(container: HTMLElement) {
+    const line = container.querySelector<HTMLElement>('[data-line="1"]');
+    if (!line) throw new Error("line 1 not rendered");
+    const range = document.createRange();
+    range.selectNodeContents(line);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    fireEvent.mouseUp(line);
+  }
+
+  it("offers editors Attach to agent beside Add comment", () => {
+    const { container } = renderViewer("hello world", true, "notes.md", { attachToAgent: true });
+    selectFirstLine(container);
+    expect(screen.getByRole("button", { name: /add comment/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /attach to agent/i })).toBeInTheDocument();
+  });
+
+  it("lets a comment-only collaborator comment without attaching to the agent", () => {
+    // WHY: comment access must never become a path to message the agent.
+    vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    vi.mocked(permissions.useCanComment).mockReturnValue(true);
+    const { container } = renderViewer("hello world", true, "notes.md", { attachToAgent: true });
+    selectFirstLine(container);
+    expect(screen.getByRole("button", { name: /add comment/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /attach to agent/i })).toBeNull();
+  });
+
+  it("drops an open Add comment button when comment access is revoked", () => {
+    vi.mocked(permissions.useCanEdit).mockReturnValue(false);
+    vi.mocked(permissions.useCanComment).mockReturnValue(true);
+    const { container, rerender } = renderViewer("hello world");
+    selectFirstLine(container);
+    expect(screen.getByRole("button", { name: /add comment/i })).toBeInTheDocument();
+
+    vi.mocked(permissions.useCanComment).mockReturnValue(false);
+    rerender(viewerElement("hello world", true, "notes.md", {}));
+    expect(screen.queryByRole("button", { name: /add comment/i })).toBeNull();
   });
 });
 
@@ -1241,6 +1314,26 @@ describe("CodeViewer 3D model routing", () => {
     renderModel("download", "base64", "model/3mf");
     expect(await screen.findByTestId("model-viewer-stub")).toBeDefined();
     expect(screen.queryByText(/binary file/i)).toBeNull();
+  });
+
+  it("routes a .glb to the 3D model viewer", async () => {
+    renderModel("scene.glb", "base64", "application/octet-stream");
+    expect(await screen.findByTestId("model-viewer-stub")).toBeDefined();
+    expect(screen.queryByText(/binary file/i)).toBeNull();
+  });
+
+  it("routes a utf-8 .gltf to the 3D model viewer, not raw source", async () => {
+    renderModel("scene.gltf", "utf-8", "text/plain");
+    expect(await screen.findByTestId("model-viewer-stub")).toBeDefined();
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+  });
+
+  it("threads the conversation id to the model viewer", async () => {
+    renderModel("parts/widget.stl", "base64", "application/octet-stream");
+    expect(await screen.findByTestId("model-viewer-stub")).toHaveAttribute(
+      "data-conversation-id",
+      "conv_1",
+    );
   });
 });
 

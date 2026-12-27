@@ -56,6 +56,7 @@ import {
   useReviewersSeenNear,
 } from "../../shell/ReviewerPickerList";
 import { usePickerDraft } from "@/hooks/usePickerDraft";
+import { removeRecentReviewer } from "@/lib/requestedReviewers";
 import { pickerDraftSummary, pickerDraftTargets } from "@/lib/pickerDraft";
 
 const REVIEWER_DRAFT_WORDS = {
@@ -287,6 +288,7 @@ function PullRequestReviewerPicker({
           onToggle={onToggle}
           pending={source.pending}
           notes={source.notes}
+          onRemoveRecent={(target) => removeRecentReviewer(prUrl, target)}
         />
       </PopoverContent>
     </Popover>

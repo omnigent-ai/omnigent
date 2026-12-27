@@ -15,6 +15,7 @@ import { requestFileFinder, useFileFinderAvailable } from "@/store/fileFinder";
 import { useShowIgnoredFiles, writeShowIgnoredFiles } from "@/lib/filesTreeIgnoredPreferences";
 import type { ChangedSort } from "@/lib/changedSort";
 import type { CommentSelectionRequest } from "@/shell/commentSelectionHandoff";
+import { rememberBrowseLocation } from "@/shell/filesPane/browseLocations";
 import { useFilesTreePageCommands } from "@/shell/fileTree/useFilesTreePageCommands";
 import { useFilesTreeShowRequests } from "@/shell/fileTree/treeRoot";
 import { isFilePositionPending } from "@/shell/filePositionState";
@@ -105,7 +106,8 @@ export interface WorkspacePlaceViewProps {
   /** Whether app-wide shortcuts and ⌘K rows act here, as the panel's keyboard target. */
   keyboardTarget?: boolean;
   /** Move this tab to `place`: a step in its history, or a correction with `replace`. */
-  onNavigate: (place: WorkspacePlace, options: { replace: boolean }) => void;
+  /** Resolves whether the tab moved there; unsaved edits the reader keeps hold it where it is. */
+  onNavigate: (place: WorkspacePlace, options: { replace: boolean }) => Promise<boolean>;
   /** Open a place elsewhere through the tab store's open rules. */
   onOpen: (link: WorkspaceLink, options: OpenOptions) => void;
   /** Open a file to start a comment on a selection made here, such as in the Changes review. */
@@ -113,6 +115,8 @@ export interface WorkspacePlaceViewProps {
   files: PlaceViewFileSettings;
   /** A citation's position for a file, which the tab's request gives; else the place's line. */
   position?: FilePosition;
+  /** A selection, from the tab's request, to start a comment on in its file. */
+  commentSelection?: CommentSelectionRequest;
   /** Registers the question the tab asks before it leaves a file's unsaved edits. */
   registerLeaveGuard?: (guard: FilesPageLeaveGuard) => () => void;
 }
@@ -279,6 +283,7 @@ function FilesPlaceView({
   onOpen,
   files,
   position,
+  commentSelection,
   registerLeaveGuard,
   filesTab,
   keyboardTarget = true,
@@ -325,6 +330,13 @@ function FilesPlaceView({
         ? treeFileChosen(path, { newTab: options?.newTab, tabId })
         : fileTabFileChosen(place, path),
     );
+  // In the Files tab, the path's root closes the file for the list of every file, from the
+  // working folder, once it leaves; a reader may keep the unsaved edits it would leave instead.
+  const showAllFiles = async () => {
+    if (await onNavigate({ kind: "files" }, { replace: false })) {
+      rememberBrowseLocation(conversationId, null);
+    }
+  };
   return (
     <WorkspaceSidebarLayout
       data-testid="workspace-files-place"
@@ -386,6 +398,7 @@ function FilesPlaceView({
           conversationId={conversationId}
           path={place.path}
           position={shownPosition}
+          commentSelection={commentSelection}
           active={active}
           toolbarTrailing={treeToggle}
           registerLeaveGuard={registerLeaveGuard}
@@ -395,6 +408,7 @@ function FilesPlaceView({
             onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
           }
           onOpenFile={(path) => openPickedFile(path)}
+          onShowAllFiles={filesTab ? showAllFiles : undefined}
           // A Files tab closes its file back to the tree; another file tab goes to the Files tab
           // used last.
           onClose={() =>
