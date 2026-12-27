@@ -515,6 +515,44 @@ def test_a_stored_home_space_id_selects_the_keep_current_text() -> None:
     assert OFFERED_TEXT not in linked
 
 
+def test_a_recorded_or_hidden_suggestion_stops_the_lead_offering_another() -> None:
+    assert "record it with `omnigent_factory__home_space_suggest` instead" in OFFERED_TEXT
+    assert "built an overview for this project earlier" in OFFERED_TEXT
+    suggested = for_session(
+        LEAD,
+        router_id=None,
+        settings={"home_space_suggestion_id": "project-overview"},
+        spaces_on=True,
+    )
+    assert "Space `project-overview` is recorded as its suggested Home" in suggested
+    assert "don't build or suggest another unless the owner asks" in suggested
+    assert OFFERED_TEXT not in suggested
+    hidden = for_session(
+        LEAD,
+        router_id=None,
+        settings={
+            "home_space_suggestion_id": "project-overview",
+            "home_space_suggestion_dismissed": True,
+        },
+        spaces_on=True,
+    )
+    assert "the owner hid the suggested one" in hidden
+    assert "Don't build or suggest a Home space unless the owner asks" in hidden
+    assert "project-overview" not in hidden and OFFERED_TEXT not in hidden
+    # A linked Home wins over both.
+    linked = for_session(
+        LEAD,
+        router_id=None,
+        settings={
+            "home_space_id": "linked-home",
+            "home_space_suggestion_id": "project-overview",
+            "home_space_suggestion_dismissed": True,
+        },
+        spaces_on=True,
+    )
+    assert linked.startswith(f"{LEAD_SKILL}\n\n{home_space_section('linked-home')}")
+
+
 @pytest.mark.parametrize("invalid", ["Bad Id!", "x" * 65, "", None, 7])
 def test_an_invalid_stored_home_space_id_counts_as_unset(invalid: object) -> None:
     text = for_session(
