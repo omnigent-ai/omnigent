@@ -120,6 +120,10 @@ from omnigent.server import (
     spaces,
     workflows,
 )
+from omnigent.server.activity_logging import (
+    ServerActivityObserver,
+    install_server_activity_observer,
+)
 from omnigent.server.auth import (
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
@@ -150,6 +154,7 @@ from omnigent.server.feature_flags import (
     serve_feature_flags,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
+from omnigent.server.health_liveness_cache import HealthLivenessReads
 from omnigent.server.known_errors import known_exception_error
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
@@ -2729,6 +2734,7 @@ def create_app(
     proactive_agent: DeploymentGate | None = None,
     main_session: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
+    runner_inputs_recovery: bool = True,
     host_liveness_ttl_s: float | Callable[[], float] | None = None,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
@@ -2751,6 +2757,7 @@ def create_app(
     chrome_browser_profile_setup_enabled: DeploymentGate = True,
     mount_factory_gateway: bool = False,
     import_save_concurrency: int | Callable[[], int] | None = None,
+    activity_observer: ServerActivityObserver | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2871,6 +2878,9 @@ def create_app(
         ``inbox_items_available`` false.
     :param host_session_recovery: Live permission for explicitly opted-in hosts
         to continue interrupted tasks. Embedded deployments default to disabled.
+    :param runner_inputs_recovery: Whether a runner that connects starts a paged
+        scan of its sessions for saved inputs to deliver. ``False`` skips the scan,
+        and its store reads, on every runner connection. Defaults to on.
     :param proactive_agent: Whether the deployment offers the proactive agent to
         this request's caller. A static bool or a zero-arg callable resolved per
         request; ``None`` follows the ``proactive_agent`` release feature (off by
@@ -3039,6 +3049,8 @@ def create_app(
         ``wrong_replica``; otherwise it returns 409 "host is offline". The
         400 names the slice key to resend with, or says to resend without it
         when the request was already keyed to the host.
+    :param activity_observer: Receives a log of each operation
+        :mod:`omnigent.server.activity_logging` lists. ``None`` logs nothing.
     :returns: A fully configured :class:`FastAPI` application.
     :raises ValueError: If ``permission_store`` is provided
         without an ``auth_provider``.
@@ -3232,6 +3244,7 @@ def create_app(
     _mcp_pool = ServerMcpPool()
     server_metrics = ServerPerformanceMetrics()
     server_metrics_otel = ServerMetricsOtelPublisher()
+    install_server_activity_observer(activity_observer)
 
     def factory_background_open() -> bool:
         """Read live at each pass; the Factory loops of every plane do no work while it is off."""
@@ -3323,6 +3336,10 @@ def create_app(
             batch_writes_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
+            ),
+            agent_role_mentions_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
+                "factory_agent_role_mentions",
             ),
             # Merge checks read GitHub as the project owner's connected account.
             github_credential=lambda user_id: github_pr_status.viewer_credential(
@@ -3930,7 +3947,9 @@ def create_app(
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
     startup_inputs = (
-        ManagedStartupInputs(conversation_store, host_registry)
+        ManagedStartupInputs(
+            conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
+        )
         if sandbox_config is not None and sandbox_config.managed_launch_supported
         else None
     )
@@ -3940,7 +3959,9 @@ def create_app(
     factory_inputs = (
         startup_inputs
         if startup_inputs is not None or project_store is None
-        else ManagedStartupInputs(conversation_store, host_registry)
+        else ManagedStartupInputs(
+            conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
+        )
     )
 
     app.state.session_inputs = factory_inputs
@@ -4238,6 +4259,10 @@ def create_app(
             batch_writes_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
+            ),
+            agent_role_mentions_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
+                "factory_agent_role_mentions",
             ),
             background_enabled=lambda: deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"
@@ -5155,7 +5180,12 @@ def create_app(
         )
 
     @shared_read_scope()
-    def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
+    def _bulk_session_liveness(
+        ids: list[str],
+        *,
+        read_connectivity: Callable[[list[str]], dict[str, SessionConnectivity]] | None = None,
+        read_hosts_online: Callable[[list[str]], set[str]] | None = None,
+    ) -> dict[str, SessionLiveness]:
         """
         Bulk strict-liveness check with a fixed, small number of SQL
         queries.
@@ -5194,13 +5224,15 @@ def create_app(
 
         :param ids: Session/conversation ids to check, e.g.
             ``["conv_abc123", "conv_def456"]``.
+        :param read_connectivity: Optional connectivity read for the polled health route.
+        :param read_hosts_online: Optional host status read for the polled health route.
         :returns: Mapping ``session_id -> SessionLiveness``. Ids with
             no conversation row default to
             ``SessionLiveness(runner_online=True, host_online=None)``
             (mirrors the legacy single-session path, which treated a
             missing row as reachable).
         """
-        connectivity = conversation_store.get_session_connectivity(ids)
+        connectivity = (read_connectivity or conversation_store.get_session_connectivity)(ids)
         # One consistent clock for the whole batch's freshness checks.
         liveness_now = int(time.time())
 
@@ -5216,7 +5248,7 @@ def create_app(
         host_ids_to_check = {
             conn.host_id for conn in connectivity.values() if conn.host_id is not None
         }
-        online_hosts = _bulk_hosts_online(list(host_ids_to_check))
+        online_hosts = (read_hosts_online or _bulk_hosts_online)(list(host_ids_to_check))
         host_versions = _bulk_host_versions(list(host_ids_to_check))
         result: dict[str, SessionLiveness] = {}
         for sid in ids:
@@ -5251,6 +5283,8 @@ def create_app(
                 host_version=host_version,
             )
         return result
+
+    health_liveness_reads = HealthLivenessReads()
 
     @app.get("/health")
     async def health(
@@ -5297,7 +5331,21 @@ def create_app(
         # them (a trivial conversation load queued for seconds). See
         # ``_bulk_session_liveness`` for the query-count reduction.
         all_ids = ([session_id] if session_id is not None else []) + batch_ids
-        liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids) if all_ids else {}
+        liveness = (
+            await asyncio.to_thread(
+                _bulk_session_liveness,
+                all_ids,
+                read_connectivity=partial(
+                    health_liveness_reads.connectivity,
+                    read=conversation_store.get_session_connectivity,
+                ),
+                read_hosts_online=partial(
+                    health_liveness_reads.hosts_online, read=_bulk_hosts_online
+                ),
+            )
+            if all_ids
+            else {}
+        )
         # Missing ids default to reachable / no-host, matching the bulk
         # lookup's own missing-row terminal.
         _missing = SessionLiveness(runner_online=True, host_online=None)

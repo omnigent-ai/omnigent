@@ -1559,6 +1559,15 @@ class ElicitationResult(BaseModel):
         return data
 
 
+class PendingElicitationAnswer(BaseModel):
+    """A one-shot server verdict delivered only to an existing runner waiter."""
+
+    model_config = ConfigDict(extra="forbid")
+    result: ElicitationResult
+    resolved_by: str | None = None
+    deadline_epoch: float | None = Field(default=None, allow_inf_nan=False)
+
+
 # ── Sessions (/v1/sessions) ────────────────────────────────────
 
 
@@ -4277,7 +4286,7 @@ class SessionPageBoundary(BaseModel):
 
 
 class SessionList(BaseModel):
-    """Paginated list of sessions; ``data`` is a page of ``SessionListItem``."""
+    """Session page. Cursors may be opaque; an empty page may still have more results."""
 
     object: Literal["list"] = "list"
     data: list[SessionListItem] = Field(default_factory=list)
