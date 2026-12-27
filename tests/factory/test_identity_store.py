@@ -6,6 +6,7 @@ import json
 import os
 import re
 import uuid
+from functools import partial
 from typing import Any
 
 import pytest
@@ -51,6 +52,7 @@ MANAGER_OVERRIDES: dict[str, Any] = {
     "effort": "high",
     "cost_control": {"max_usd": 5},
     "subagent_routing": {"default": "m1"},
+    "auto_compact_window": 180_000,
 }
 
 
@@ -324,7 +326,7 @@ def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_own
     assert cleared is not None and cleared.session_overrides == {}
 
 
-def test_only_model_effort_cost_and_routing_are_open_to_managers() -> None:
+def test_only_tuning_overrides_are_open_to_managers() -> None:
     assert set(MANAGER_OVERRIDES) == SESSION_OVERRIDE_KEYS - OWNER_ONLY_OVERRIDE_KEYS
     assert set(PLACEMENT_AND_TOOL_OVERRIDES) == OWNER_ONLY_OVERRIDE_KEYS
 
@@ -422,58 +424,65 @@ def test_a_manager_still_sets_model_effort_cost_and_routing(
     assert cleared is not None and cleared.session_overrides == {}
 
 
-def test_agents_edit_only_identities_an_agent_created(
-    store: SqlAlchemyProjectIdentityStore, project: str, db_uri: str
+@pytest.mark.parametrize("factory_on", [False, True], ids=["owner-in-person", "agent-lifecycle"])
+def test_identity_actor_authority_grid(
+    store: SqlAlchemyProjectIdentityStore, project: str, db_uri: str, factory_on: bool
 ) -> None:
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project, actor_user_id=OWNER, changes={"enabled": True}
-    )
+    """Store entry points distinguish people, agents, anonymous callers and local owners."""
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    if factory_on:
+        settings.update(project, actor_user_id=OWNER, changes={"enabled": True})
+    create = partial(store.create_identity, project)
+    update = partial(store.update_identity, project)
+    delete = partial(store.delete_identity, project)
     agent_session = uuid.uuid4().hex
-    made_by_agent = store.create_identity(
-        project, actor_user_id=OWNER, name="Helper", created_by_session_id=agent_session
-    )
-    made_by_owner = store.create_identity(project, actor_user_id=OWNER, name="Owner's")
-    assert made_by_agent.created_by_session_id == agent_session
-    edited = store.update_identity(
-        project, made_by_agent.id, actor_user_id=OWNER, by_agent=True, instructions="Help."
-    )
-    assert edited is not None and edited.instructions == "Help."
-    _refused(
-        ErrorCode.FORBIDDEN,
-        store.update_identity,
-        project,
-        made_by_owner.id,
-        actor_user_id=OWNER,
-        by_agent=True,
-        instructions="x",
-    )
-    # A person deletes, never an agent, even an identity an agent made.
-    for identity_id in (made_by_owner.id, made_by_agent.id):
+    if not factory_on:
+        for actor, name, overrides, creator in (
+            (None, "Anon", {}, None),
+            (OWNER, "Picked", {"harness": "codex"}, agent_session),
+        ):
+            _refused(
+                ErrorCode.FORBIDDEN,
+                create,
+                actor_user_id=actor,
+                name=name,
+                session_overrides=overrides,
+                created_by_session_id=creator,
+            )
+    made = create(actor_user_id=OWNER, name="Helper", created_by_session_id=agent_session)
+    if factory_on:
+        owned = create(actor_user_id=OWNER, name="Owner's")
+        assert made.created_by_session_id == agent_session
+        # Agents edit unprotected roles whoever created them.
+        for identity_id in (made.id, owned.id):
+            edited = update(identity_id, actor_user_id=OWNER, by_agent=True, instructions="Help.")
+            assert edited is not None and edited.instructions == "Help."
+        for identity_id in (owned.id, made.id):
+            _refused(ErrorCode.FORBIDDEN, delete, identity_id, actor_user_id=OWNER, by_agent=True)
+        _refused(ErrorCode.FORBIDDEN, delete, made.id, actor_user_id=None)
+        assert delete(made.id, actor_user_id=MANAGER)
+        assert not delete(made.id, actor_user_id=OWNER)
         _refused(
-            ErrorCode.FORBIDDEN,
-            store.delete_identity,
-            project,
-            identity_id,
+            ErrorCode.INVALID_INPUT,
+            create,
             actor_user_id=OWNER,
-            by_agent=True,
+            name="Bad",
+            created_by_session_id="not-a-session",
         )
-    _refused(
-        ErrorCode.FORBIDDEN,
-        store.delete_identity,
-        project,
-        made_by_agent.id,
-        actor_user_id=None,
-    )
-    assert store.delete_identity(project, made_by_agent.id, actor_user_id=MANAGER)
-    assert not store.delete_identity(project, made_by_agent.id, actor_user_id=OWNER)
-    _refused(
-        ErrorCode.INVALID_INPUT,
-        store.create_identity,
-        project,
-        actor_user_id=OWNER,
-        name="Bad",
-        created_by_session_id="not-a-session",
-    )
+    else:
+        for actor, changes in (
+            (OWNER, {"by_agent": True, "session_overrides": {"permission_mode": "plan"}}),
+            (None, {"name": "X"}),
+        ):
+            _refused(ErrorCode.FORBIDDEN, update, made.id, actor_user_id=actor, **changes)
+        solo = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(solo, "Solo", None)
+        assert store.create_identity(
+            solo, actor_user_id=None, name="Solo", session_overrides={"harness": "codex"}
+        )
+        settings.update(project, actor_user_id=OWNER, changes={"enabled": True})
+        lead = store.get_lead(project, actor_user_id=OWNER)
+        assert store.get_identity(project, identity_store.LEAD_IDENTITY_ID) == lead
 
 
 def test_listing_pages_by_creation_and_deletes_run_in_batches(
@@ -622,48 +631,6 @@ def test_every_read_names_a_key_or_carries_a_limit(
             re.search(rf"\b{table_name}\.{key}\s*=\s*", where, re.IGNORECASE) for key in keys
         ), statement
     assert statements
-
-
-def test_only_the_owner_in_person_sets_what_runs_as_the_owner(
-    store: SqlAlchemyProjectIdentityStore, project: str, db_uri: str
-) -> None:
-    agent_session = uuid.uuid4().hex
-    _refused(ErrorCode.FORBIDDEN, store.create_identity, project, actor_user_id=None, name="Anon")
-    _refused(
-        ErrorCode.FORBIDDEN,
-        store.create_identity,
-        project,
-        actor_user_id=OWNER,
-        name="Picked",
-        session_overrides={"harness": "codex"},
-        created_by_session_id=agent_session,
-    )
-    made = store.create_identity(
-        project, actor_user_id=OWNER, name="Helper", created_by_session_id=agent_session
-    )
-    _refused(
-        ErrorCode.FORBIDDEN,
-        store.update_identity,
-        project,
-        made.id,
-        actor_user_id=OWNER,
-        by_agent=True,
-        session_overrides={"permission_mode": "plan"},
-    )
-    _refused(
-        ErrorCode.FORBIDDEN, store.update_identity, project, made.id, actor_user_id=None, name="X"
-    )
-    # A single-user server's owner has no user id, and the Lead answers to its API id.
-    solo = uuid.uuid4().hex
-    SqlAlchemyProjectStore(db_uri).create(solo, "Solo", None)
-    assert store.create_identity(
-        solo, actor_user_id=None, name="Solo", session_overrides={"harness": "codex"}
-    )
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project, actor_user_id=OWNER, changes={"enabled": True}
-    )
-    lead = store.get_lead(project, actor_user_id=OWNER)
-    assert store.get_identity(project, identity_store.LEAD_IDENTITY_ID) == lead
 
 
 @pytest.mark.parametrize("by_agent", [False, True])

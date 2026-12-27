@@ -1197,9 +1197,12 @@ async def test_start_reports_a_removed_workspace_before_any_setup(
 # opens the --listen socket.
 _NEVER_READY_CODEX = """#!/bin/sh
 case "$1" in
-  --version) echo "codex-cli 0.158.0" ;;
-  app-server) echo $$ > "$(dirname "$0")/app-server.pid"; exec sleep 600 ;;
+  --version) echo "codex-cli 0.158.0"; exit 0 ;;
 esac
+# Omnigent's -c overrides precede the app-server subcommand, so scan for it.
+for arg in "$@"; do
+  if [ "$arg" = app-server ]; then echo $$ > "$(dirname "$0")/app-server.pid"; exec sleep 600; fi
+done
 """
 
 
@@ -1293,6 +1296,31 @@ async def test_session_app_server_launches_through_the_configured_wrapper(
         "--listen",
         "unix:///tmp/codex.sock",
     )
+
+    # An explicit limit in the configured wrapper stays effective, whatever its spelling:
+    # the Factory default is withheld, so no generated -c can replace it.
+    for configured in (
+        ("-c", "model_auto_compact_token_limit=90000"),
+        ("-cmodel_auto_compact_token_limit=90000",),
+        ("-c", "model_auto_compact_token_limit = 90000"),
+        # The complete wrapper tail, with its separator, as the launch passes it.
+        ("--", "-cmodel_auto_compact_token_limit=90000"),
+    ):
+        session_args = codex_native_app_server.codex_auto_compact_launch_args(
+            [], 250_000, configured_args=configured
+        )
+        spawned.clear()
+        server.app_server_command = ("env", "MODE=omni", "wrapper", "codex", *configured)
+        server.config_overrides = [
+            'model_provider="p"',
+            *codex_native_app_server.codex_model_window_overrides(session_args),
+        ]
+        await server._spawn_app_server_process("unix:///tmp/codex.sock")
+        if server.stderr_task is not None:
+            await server.stderr_task
+        argv = list(spawned["argv"])  # type: ignore[arg-type]
+        assert any("model_auto_compact_token_limit" in arg and "90000" in arg for arg in argv)
+        assert not any("250000" in arg for arg in argv), (configured, argv)
     # The terminal keeps attaching through Codex itself, not the wrapper.
     assert server.codex_path == sys.executable
 
@@ -1324,7 +1352,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 166, 0),
             ['model_provider="omnigent_databricks"', 'model="m"'],
             "Databricks",
-            ['model_provider="Databricks"', 'model="m"'],
+            ['model_provider="Databricks"', 'model="m"', "features.hooks=true"],
             1,
             False,
             id="managed_provider_wins",
@@ -1333,7 +1361,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             None,
             ['model_provider="omnigent_databricks"'],
             "Databricks",
-            ['model_provider="Databricks"'],
+            ['model_provider="Databricks"', "features.hooks=true"],
             1,
             False,
             id="unknown_version",
@@ -1342,7 +1370,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 166, 0),
             ['model_provider="omnigent_databricks"'],
             "omnigent_databricks",
-            ['model_provider="omnigent_databricks"'],
+            ['model_provider="omnigent_databricks"', "features.hooks=true"],
             1,
             False,
             id="pin_already_effective",
@@ -1351,7 +1379,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 166, 0),
             ['model_provider="omnigent_databricks"'],
             None,
-            ['model_provider="omnigent_databricks"'],
+            ['model_provider="omnigent_databricks"', "features.hooks=true"],
             1,
             False,
             id="read_fails",
@@ -1360,7 +1388,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 166, 0),
             ['model_provider="omnigent_databricks"'],
             None,
-            ['model_provider="omnigent_databricks"'],
+            ['model_provider="omnigent_databricks"', "features.hooks=true"],
             1,
             True,
             id="read_stalls",
@@ -1369,7 +1397,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 165, 0),
             ['model_provider="omnigent_databricks"'],
             "Databricks",
-            ['model_provider="omnigent_databricks"'],
+            ['model_provider="omnigent_databricks"', "features.hooks=true"],
             0,
             False,
             id="before_provider_check",
@@ -1378,7 +1406,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 166, 0),
             ['model="m"'],
             "Databricks",
-            ['model="m"'],
+            ['model="m"', "features.hooks=true"],
             0,
             False,
             id="no_pin",
@@ -1583,7 +1611,7 @@ async def test_disabled_mcp_launch_hook_uses_prepared_private_config(
             *baseline,
             *(f"mcp_servers.{name}.enabled=false" for name in sorted(denied_names)),
         )
-        assert tuple(server.config_overrides) == expected
+        assert tuple(server.config_overrides) == (*expected, "features.hooks=true")
     finally:
         await server.close()
 
@@ -1616,7 +1644,11 @@ async def test_disabled_mcp_early_exit_waits_for_returncode(tmp_path, monkeypatc
     harness.server.active_harnesses = ["codex"]
     try:
         await harness.server.start()
-        assert attempts[0] == (*attempts[1], "mcp_servers.fixture.enabled=false")
+        assert attempts[0] == (
+            *attempts[1][:-1],
+            "mcp_servers.fixture.enabled=false",
+            "features.hooks=true",
+        )
         assert len(harness.spawn_calls) == 2
         assert caplog.text.count(disabled.RELAUNCH_WITHOUT_OVERRIDES_EVENT) == 1
     finally:
@@ -1659,7 +1691,11 @@ async def test_disabled_mcp_early_exit_retries_once(
         await harness.server.start()
     try:
         assert len(harness.spawn_calls) == 2
-        assert attempts[0] == (*attempts[1], "mcp_servers.fixture.enabled=false")
+        assert attempts[0] == (
+            *attempts[1][:-1],
+            "mcp_servers.fixture.enabled=false",
+            "features.hooks=true",
+        )
         assert caplog.text.count(disabled.RELAUNCH_WITHOUT_OVERRIDES_EVENT) == 1
         assert "mcp_servers.fixture.enabled=false" not in harness.server.config_overrides
     finally:
@@ -1704,7 +1740,11 @@ async def test_disabled_mcp_retry_then_silent_respawn_keeps_fallback(
             with pytest.raises(RuntimeError):
                 await harness.server.start()
         assert len(attempts) == len(harness.spawn_calls) == 3
-        assert attempts[0] == (*attempts[1], "mcp_servers.fixture.enabled=false")
+        assert attempts[0] == (
+            *attempts[1][:-1],
+            "mcp_servers.fixture.enabled=false",
+            "features.hooks=true",
+        )
         assert attempts[1] == attempts[2]
         if mixed_switch:
             assert "mcp_servers.strict_fixture.enabled=false" in attempts[1]
@@ -1735,3 +1775,28 @@ async def test_disabled_mcp_live_initialize_failure_does_not_retry(
         await harness.server.start()
     assert len(harness.spawn_calls) == 1
     assert disabled.RELAUNCH_WITHOUT_OVERRIDES_EVENT not in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["discovery", "trust"])
+async def test_policy_hook_trust_failure_degrades_and_records_would_refuse(
+    tmp_path, monkeypatch, caplog, failure
+):
+    # Hook discovery (the hook missing from hooks/list) and trust both raise from
+    # _trust_policy_hooks; the launch degrades as before, and the refusal it would make is
+    # recorded with outcome would_refuse.
+    async def ready(server):
+        return _FakeStartupClient()
+
+    async def failing_trust(server, *, client=None):
+        if failure == "discovery":
+            raise RuntimeError("policy hook missing from the discovered hooks")
+        raise RuntimeError("policy hook remains untrusted after the trust write")
+
+    harness = _respawn_harness(tmp_path, monkeypatch, ready)
+    monkeypatch.setattr(CodexNativeAppServer, "_trust_policy_hooks", failing_trust)
+    try:
+        await harness.server.start()
+        assert "policy hook" in harness.server.policy_hook_disabled_reason
+        assert "outcome would_refuse" in caplog.text
+    finally:
+        await harness.server.close()

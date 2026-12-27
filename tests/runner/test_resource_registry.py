@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import errno
 import json
 import logging
 import os
@@ -25,7 +26,7 @@ from omnigent.entities import DEFAULT_ENVIRONMENT_ID
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.os_env import EditEntry, OpResult, OSEnvironment
-from omnigent.inner.terminal import TerminalInstance
+from omnigent.inner.terminal import TerminalInstance, note_process_start_refusal
 from omnigent.runner.resource_registry import (
     _TERMINAL_EXIT_OUTPUT_MAX_CHARS,
     _TERMINAL_EXIT_OUTPUT_MAX_LINES,
@@ -1827,7 +1828,12 @@ class _HiddenInputBoxSession:
         record |= {"status": status, "statusUpdatedAt": int(self._clock["now"] * 1000)}
         if waiting_for is not None:
             record["waitingFor"] = waiting_for
+        previous_mtime_ns = (
+            self._status_file.stat().st_mtime_ns if self._status_file.exists() else 0
+        )
         self._status_file.write_text(json.dumps(record), encoding="utf-8")
+        modified = max(previous_mtime_ns, self._status_file.stat().st_mtime_ns) + 1_000_000_000
+        os.utime(self._status_file, ns=(modified, modified))
 
     async def tick_at(self, now: float, pane: str, *, drain: bool = True) -> None:
         self._clock["now"] = now
@@ -2465,6 +2471,7 @@ async def test_failed_hook_does_not_republish_stale_running_status(
                 )
             )
         else:
+            previous_mtime_ns = status_file.stat().st_mtime_ns if status_file.exists() else 0
             status_file.write_text(
                 json.dumps(
                     {
@@ -2474,7 +2481,7 @@ async def test_failed_hook_does_not_republish_stale_running_status(
                     }
                 )
             )
-            modified = status_file.stat().st_mtime_ns + 1_000_000_000
+            modified = max(previous_mtime_ns, status_file.stat().st_mtime_ns) + 1_000_000_000
             os.utime(status_file, ns=(modified, modified))
 
     write_state("working")
@@ -2783,6 +2790,8 @@ async def test_required_terminal_exit_names_a_session_killed_outside_omnigent(
     on_activity()
     if omnigent_killed:
         claude_bridge.kill_session(bridge_dir)
+    # The host refused a process just before the exit.
+    note_process_start_refusal(OSError(errno.EAGAIN, "resource temporarily unavailable"))
     with caplog.at_level(logging.INFO):
         on_exit()
         await asyncio.wait_for(exit_published.wait(), timeout=1.0)
@@ -2790,6 +2799,8 @@ async def test_required_terminal_exit_names_a_session_killed_outside_omnigent(
     assert len(exits) == 1
     assert exits[0].expected_close is False
     assert exits[0].closed_outside_omnigent is closed_outside
+    # An outside close keeps its own diagnosis; only an exit Omnigent did not cause is affected.
+    assert exits[0].process_start_refused is (not closed_outside)
     record = next(
         record
         for record in caplog.records
@@ -3927,6 +3938,7 @@ async def test_claude_native_logs_input_ready_once_from_existing_snapshot(
     assert events[0].session_id == "child"
     assert events[0].attributes["harness"] == "claude-native"
     assert events[0].attributes["terminal_instance_id"] == instance.diagnostic_id
+    assert events[0].attributes["terminal_launch_id"] == instance.lifecycle_trace.launch_id
 
 
 _AUTO_MODE_BILLING_NOTICE_PANE = """────────────────────────────────────────

@@ -7,6 +7,8 @@ from playwright.sync_api import FrameLocator, Page, expect
 
 _DRAFT_TEXT = "half written thought"
 _UI_MS = 20_000
+# An idle page sees a published version on its change check, every 30 s (with jitter).
+_NOTICE_MS = 45_000
 
 
 def _page_html(version: str) -> str:
@@ -65,7 +67,7 @@ def test_publishing_a_newer_version_keeps_the_draft_until_the_viewer_reloads(
         current = client.get(f"/v1/spaces/{space_id}").json()
         _publish(client, space_id, _page_html("version two"), if_version=current["version"])
 
-    expect(page.get_by_text("New version available.")).to_be_visible(timeout=_UI_MS)
+    expect(page.get_by_text("New version available.")).to_be_visible(timeout=_NOTICE_MS)
     # The page keeps the version on screen, and the draft is still there after the notice.
     page.wait_for_timeout(3_000)
     expect(draft).to_have_value(_DRAFT_TEXT)

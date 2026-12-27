@@ -10,6 +10,8 @@ import { CheckIcon, ListFilterIcon, XIcon } from "lucide-react";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
@@ -28,10 +30,15 @@ import { cn } from "@/lib/utils";
 export interface FilterMenuOption {
   id: string;
   label: string;
+  /** Accessible disambiguation when several values share a display name. */
+  ariaLabel?: string;
   icon?: React.ReactNode;
   /** How many items it matches; omitted where nothing is counted. */
   count?: number;
   checked: boolean;
+  disabled?: boolean;
+  /** Extra classes for its label, such as the color the value is known by. */
+  labelClassName?: string;
 }
 
 /** A submenu of values, such as "Repository" or "Exclude repository". */
@@ -45,7 +52,7 @@ export interface FilterMenuCategory {
   /** Why the category can't be used here; its submenu shows disabled, with this as its reason. */
   disabledReason?: string;
   /** A quiet line under the values, such as how many items can't say yet. */
-  note?: string;
+  note?: React.ReactNode;
   /** Left out of the search across categories, as a second list of the same values is. */
   omitFromSearch?: boolean;
 }
@@ -95,11 +102,13 @@ function OptionItem({
       {...(marked ? MENU_FILTER_TARGET_PROPS : {})}
       className={cn(ITEM, marked && MENU_FILTER_TARGET_PROPS.className)}
       checked={option.checked}
+      disabled={option.disabled}
       onCheckedChange={onToggle}
       // Checking keeps the menu open, so several can be picked.
       onSelect={(event) => event.preventDefault()}
       textValue={prefix ? `${prefix} ${option.label}` : option.label}
-      aria-label={[prefix, option.label].filter(Boolean).join(" ")}
+      aria-label={[prefix, option.ariaLabel ?? option.label].filter(Boolean).join(" ")}
+      title={option.ariaLabel}
     >
       <span
         aria-hidden
@@ -115,7 +124,7 @@ function OptionItem({
         </DropdownMenuPrimitive.ItemIndicator>
       </span>
       {option.icon}
-      <span className="min-w-0 flex-1 truncate">
+      <span className={cn("min-w-0 flex-1 truncate", option.labelClassName)}>
         {prefix && <span className="mr-1.5 text-muted-foreground">{prefix}</span>}
         {option.label}
       </span>
@@ -210,6 +219,41 @@ function CategoryBody({
   );
 }
 
+/** A category that can't be used here: nothing to open, and why, as a disabled command says. */
+function DisabledCategory({ category }: { category: FilterMenuCategory }) {
+  return (
+    <DropdownMenuPrimitive.Item
+      className={ITEM}
+      disabled
+      textValue={category.label}
+      title={category.disabledReason}
+    >
+      {category.icon}
+      <span className="flex min-w-0 flex-1 flex-col">
+        <span className="truncate">{category.label}</span>
+        <span className="truncate text-xs text-muted-foreground">{category.disabledReason}</span>
+      </span>
+    </DropdownMenuPrimitive.Item>
+  );
+}
+
+/** A category's values in place under its name, for screens too narrow for a submenu. */
+function CategorySection({
+  category,
+  onToggle,
+}: {
+  category: FilterMenuCategory;
+  onToggle: FilterMenuToggle;
+}) {
+  if (category.disabledReason) return <DisabledCategory category={category} />;
+  return (
+    <DropdownMenuPrimitive.Group aria-label={category.label}>
+      <DropdownMenuLabel>{category.label}</DropdownMenuLabel>
+      <CategoryList category={category} onToggle={onToggle} filter={null} />
+    </DropdownMenuPrimitive.Group>
+  );
+}
+
 function CategorySubmenu({
   category,
   onToggle,
@@ -220,23 +264,7 @@ function CategorySubmenu({
   const filter = useMenuFilter(FILTER_MENU_SEARCH);
   const searchable = category.options.length > SEARCHABLE_OPTIONS;
   const checked = category.options.filter((option) => option.checked).length;
-  if (category.disabledReason) {
-    // Nothing to open: the item says why, as a disabled command does.
-    return (
-      <DropdownMenuPrimitive.Item
-        className={ITEM}
-        disabled
-        textValue={category.label}
-        title={category.disabledReason}
-      >
-        {category.icon}
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate">{category.label}</span>
-          <span className="truncate text-xs text-muted-foreground">{category.disabledReason}</span>
-        </span>
-      </DropdownMenuPrimitive.Item>
-    );
-  }
+  if (category.disabledReason) return <DisabledCategory category={category} />;
   return (
     <DropdownMenuSub>
       <DropdownMenuSubTrigger textValue={category.label}>
@@ -281,6 +309,8 @@ export function FilterMenu({
   placeholder = "Add filter…",
   shortcut,
   category: only,
+  onClear,
+  inline = false,
 }: {
   categories: readonly FilterMenuCategory[];
   onToggle: FilterMenuToggle;
@@ -289,6 +319,10 @@ export function FilterMenu({
   trigger: React.ReactElement<Record<string, unknown>>;
   placeholder?: string;
   shortcut?: string;
+  /** Unchecks every value; given, the menu ends with "Clear filters" while any is checked. */
+  onClear?: () => void;
+  /** Lists each category's values under its name, where a submenu beside the menu won't fit. */
+  inline?: boolean;
   /**
    * Opens on one category's values alone, by id, such as a command for one field: the same
    * menu on the same trigger, its search taking focus, and focus going back to the trigger.
@@ -335,9 +369,25 @@ export function FilterMenu({
                 {matches.length === 0 && <EmptyLine>No filters match “{query}”</EmptyLine>}
               </>
             ) : (
-              categories.map((category) => (
-                <CategorySubmenu key={category.id} category={category} onToggle={onToggle} />
-              ))
+              <>
+                {categories.map((category) =>
+                  inline ? (
+                    <CategorySection key={category.id} category={category} onToggle={onToggle} />
+                  ) : (
+                    <CategorySubmenu key={category.id} category={category} onToggle={onToggle} />
+                  ),
+                )}
+                {onClear &&
+                  categories.some(({ options }) => options.some(({ checked }) => checked)) && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <DropdownMenuPrimitive.Item className={ITEM} onSelect={onClear}>
+                        <XIcon aria-hidden />
+                        <span className="min-w-0 flex-1 truncate">Clear filters</span>
+                      </DropdownMenuPrimitive.Item>
+                    </>
+                  )}
+              </>
             )}
           </>
         )}

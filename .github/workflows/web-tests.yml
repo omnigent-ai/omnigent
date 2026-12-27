@@ -9,6 +9,7 @@ on:
     paths:
       - "web/**"
       - "tests/spaces/bug_burndown_guard_rules.json"
+      - "omnigent/resources/skills/setup-project/SKILL.md"
       - "editors/vscode/**"
       - "sdks/web-extension/**"
       - "examples/extensions/hello-page/web/**"
@@ -26,6 +27,7 @@ on:
     paths:
       - "web/**"
       - "tests/spaces/bug_burndown_guard_rules.json"
+      - "omnigent/resources/skills/setup-project/SKILL.md"
       - "editors/vscode/**"
       - "sdks/web-extension/**"
       - "examples/extensions/hello-page/web/**"

@@ -21,6 +21,7 @@ import enum
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -32,7 +33,6 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from omnigent.models import model_catalog
 from omnigent.util.threaded_auth import ThreadedAuth
 
 if TYPE_CHECKING:
@@ -312,6 +312,20 @@ def _databricks_sdk_token_command(host: str, profile: str | None) -> str:
     return f"python3 -m omnigent.inner.databricks_token {args}"
 
 
+def _sh_double_quote(value: str) -> str:
+    """Quote *value* as one literal POSIX-shell double-quoted word.
+
+    ``json.dumps`` quoting leaves ``$(...)``, backticks and ``$VAR`` live inside
+    the double quotes, so a profile name or host reaching ``sh -c`` could run
+    commands. Backslash-escaping ``\\``, ``"``, ``$`` and the backtick keeps the
+    word literal while leaving ordinary names (``"oss"``) unchanged.
+
+    :param value: A profile name or workspace host, e.g. ``"oss"``.
+    :returns: The double-quoted word, e.g. ``'"oss"'``.
+    """
+    return '"' + re.sub(r'(["\\$`])', r"\\\1", value) + '"'
+
+
 def databricks_bearer_token_command(
     host: str,
     profile: str | None = None,
@@ -393,7 +407,9 @@ def databricks_bearer_token_command(
     fallbacks.append(_databricks_sdk_token_command(host, profile))
 
     selector = (
-        f"--profile {json.dumps(profile)}" if profile else f"--host {json.dumps(host.rstrip('/'))}"
+        f"--profile {_sh_double_quote(profile)}"
+        if profile
+        else f"--host {_sh_double_quote(host.rstrip('/'))}"
     )
     mint = f"env -u DATABRICKS_CONFIG_PROFILE databricks auth token {selector}"
     fallback = "".join(
@@ -1796,6 +1812,10 @@ class DatabricksExecutor(Executor):
         cfg = config or ExecutorConfig()
         model = cfg.model
         if not model:
+            # Imported lazily: the catalog pulls in the spec parser and provider config,
+            # which most importers of this module never use.
+            from omnigent.models import model_catalog
+
             resolution = await run_sync_on_thread(
                 model_catalog.resolve_catalog_model,
                 "databricks",

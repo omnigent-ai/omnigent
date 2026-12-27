@@ -20,6 +20,11 @@ reattach when the session moves to another host.
   can use Claude inference automatically while parent credentials stay hidden.
 - `scrollback`: scroll back with the mouse wheel (including programs that track
   the mouse), by touch on phones, and by keyboard.
+- `find`: on macOS, ⌘F with focus in a terminal opens a find bar over it (⌘K
+  **Find…** opens it on every platform; elsewhere Ctrl+F stays the shell's). It
+  searches the scrollback newest match first, with case, whole-word and regular
+  expression toggles; Enter and Shift+Enter step, Esc closes and returns focus.
+  An older desktop app opens its own find bar instead, which can't see terminal text.
 - `reconnect`: after the terminal connection drops, the terminal shows that it
   is reconnecting and then reattaches without user action.
 - `host-switch-reattach`: after "Switch host…", both the terminal strip and the
@@ -70,9 +75,8 @@ Native subagents that share a parent's terminal show their work in chat and have
 no Chat/Terminal switcher. Open the parent session to use its terminal. Children
 with their own terminal retain the switcher.
 
-- Use the Chat/Terminal switcher in the session header. With `floating_panes` on, a
-  terminal-first session's chat card shows it in the card's top row instead. While a
-  split floats beside the chat as separate cards, it sits in the agent pane's row.
+- Use the Chat/Terminal switcher in the session header. While a split shows beside the
+  chat, it sits in the agent pane's row.
 - Press ⌘/Ctrl+Alt+\ to toggle between Chat and Terminal view. The chord is
   off while a rail-opened shell owns the main view.
 - On a phone, use the view mode choice in the header menu.
@@ -94,8 +98,7 @@ with their own terminal retain the switcher.
   ⌘/Ctrl+Alt+- splits down with the default shell, skipping the picker; the
   chords work only while those buttons show. ⌘/Ctrl+Alt+Shift+] / [ focus the
   next / previous pane. All of them work with focus inside a terminal.
-- On desktop with `workspace_sidebar_v2` on (and the `spaces` feature off: with it
-  on, sessions keep the classic sidebar), a session owner's Terminal view is
+- On desktop with `workspace_sidebar_v2` on, a session owner's Terminal view is
   the panes view: the agent's terminal is one pane, ⌘D splits it with a shell,
   ⌘⌥ plus an arrow key moves between panes, ⌘K lists the pane commands, and each
   pane's title strip has a menu with Close pane. While a split shows, Chat keeps
@@ -106,15 +109,19 @@ with their own terminal retain the switcher.
 - A split pane's title (its icon and name) is its drag grip: hovering it shows a pill with a
   move icon. A strip too narrow for its name keeps the icon as the grip; one too narrow for the
   icon too moves from anywhere. Move pane in the strip's menu and in ⌘K moves it from the keyboard.
-- With `floating_panes` on as well (off by default), a split's panes float as cards. Only the
-  title moves a pane, and a double-click elsewhere on the strip maximizes it; without floating
-  panes the whole strip does both. A pane whose shell exits closes at once, and the pane beside
-  it takes the keyboard.
+- With workspace sidebar v2 only the title moves a pane, and a double-click elsewhere on the
+  strip maximizes it; without it the whole strip does both. There too, a pane whose shell exits
+  closes at once, and the pane beside it takes the keyboard.
 
 **User shells:**
 
 - Open a new shell from the workspace rail on desktop, or from the header menu
-  on a phone.
+  on a phone. The Shells panel and the phone's Shells drawer offer **New shell**
+  only to the session owner, and not in a read-only sub-agent session (a Claude
+  Code sub-agent, or a closed sub-agent other than a Codex side chat); its shells
+  stay read-only there. The workspace rail's **+** menu offers a shell to editors
+  as well, but leaves it out below edit access and in a read-only sub-agent
+  session, where **Browser** stays.
 - In a sandboxed Claude SDK session, use that shell or an agent-launched
   terminal to run the Claude CLI; model access is available without entering a
   credential in the shell.
@@ -128,6 +135,10 @@ with their own terminal retain the switcher.
   In the Electron desktop app, Cmd/Ctrl+W also closes the selected visible
   workspace tab, using the same terminal confirmation. A read-only viewer's
   terminal stays open. Cmd/Ctrl+Shift+W closes the window.
+  Below edit access, and in a read-only sub-agent session even for its owner,
+  the workspace rail closes no shell: a shell's tab has no close button,
+  Cmd/Ctrl+W leaves it open, and Close other tabs or Close all tabs leave
+  shells open.
 - Closing a shell, from any of these places, first asks its runner what it runs. A shell
   idle at its prompt closes without asking; a busy one asks and names its job, such as "vim is
   running in zsh". When the runner can't answer within half a second, the server is too old to
@@ -140,7 +151,7 @@ with their own terminal retain the switcher.
   after one confirmation ("Close N shells?"). The batch's other tabs close
   right away, so cancelling keeps only the shells open.
   Closing the last open tab leaves the rail open on its page, such as Files.
-- Tabs sidebar: with `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop browser (not a
+- Tabs sidebar: with `workspace_sidebar_v2` on, in a desktop app or desktop browser (not a
   touch client), shells open as tabs in the workspace sidebar. The
   session-actions menu's **Shells** shows the session's selected or last shell tab,
   or a New tab to start one. A shell tab that can't show its terminal yet says why:
@@ -237,8 +248,7 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   and closes the split's strip entry whole; it checks the entry leaves the strip, not
   that the runner deleted both shells.
   `tests/e2e_ui/shells/test_sidebar_tab_as_pane.py` opens a sidebar shell as a pane from its
-  tab menu, and drags a shell's tab over a split and over a lone chat, where it previews and
-  opens beside them.
+  tab menu, and drags a shell's tab over a split, where it previews and opens beside it.
 - **`file-input`:** `tests/e2e_ui/shells/test_terminal_file_input.py` pastes a
   file with its name as text, pastes cells beside an image, and drops a file on a
   real shell with the flag on and off, and reads what the shell received: with

@@ -1,9 +1,10 @@
 """E2E: an unbuilt space is the viewer's draft, and leaving New session keeps it.
 
-Build from New space creates the space before its build message is sent. Leaving the composer
-in the app (the Spaces sidebar link) or reloading the page must keep that space: the space
-list shows it as a draft, and Discard asks first and removes it. Runs on a dedicated server
-with the spaces feature on; no LLM or host runs, so the build is never sent.
+A space described but not built yet (its session never started) stays in the space list as a
+draft. Resume building opens New session with its build message; leaving the composer in the
+app (the Spaces sidebar link) or reloading the page must keep that space, and Discard asks
+first and removes it. Runs on a dedicated server with the spaces feature on; no LLM or host
+runs, so the build is never sent.
 """
 
 from __future__ import annotations
@@ -30,17 +31,20 @@ def test_an_unbuilt_space_survives_leaving_and_reloading_until_it_is_discarded(
     page: Page, spaces_server: str
 ) -> None:
     base = spaces_server
-    page.goto(f"{base}/space")
-    page.get_by_test_id("new-space-button").click()
-    dialog = page.get_by_role("dialog", name="New space")
-    dialog.get_by_role("textbox", name="Describe the space").fill(_DESCRIPTION)
-    dialog.get_by_role("button", name="Build").click()
-    poll_until(lambda: any(item.get("draft") for item in _spaces(base)), timeout_s=30.0)
+    # A space described in New space whose session never started: the viewer's draft.
+    created = httpx.post(
+        f"{base}/v1/spaces",
+        json={"name": "Checkout errors", "description": _DESCRIPTION},
+        timeout=10.0,
+    )
+    created.raise_for_status()
     [space] = _spaces(base)
+    assert space["draft"]
     name = space["name"]
+    page.goto(f"{base}/space")
     row = page.get_by_test_id("spaces-list").get_by_test_id("space-row")
-    # Build opens New session only after its create returns, which can be after the
-    # server already lists the draft; leaving earlier is undone by that navigation.
+    page.get_by_role("button", name=f"Resume building {name}").click()
+    # New session holds its build message, with the space beside the composer.
     expect(page.get_by_test_id("space-new-session-panel")).to_be_visible(timeout=_UI_MS)
 
     # Leaving New session in the app keeps the space: it is still there, as a draft.

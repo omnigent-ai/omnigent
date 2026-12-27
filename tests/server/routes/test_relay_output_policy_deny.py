@@ -32,11 +32,12 @@ import pytest
 
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.server.routes._sessions.common import _llm_response_denied_turns
-from omnigent.server.routes._sessions.helpers import _flush_relay_text
+from omnigent.server.routes._sessions.helpers import _evaluate_output_policy, _flush_relay_text
 from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests.budgets import budget
 
 pytestmark = pytest.mark.asyncio
 
@@ -546,7 +547,8 @@ async def test_relay_consumes_deny_marker_and_persists_sentinel(db_uri: str) -> 
         )
         assert handle is not None
         release.set()
-        await asyncio.wait_for(handle.task, timeout=5.0)
+        # A hang guard: a stalled CI worker can freeze the relay's store writes for seconds.
+        await asyncio.wait_for(handle.task, timeout=budget(5.0))
 
         items = store.list_items(session_id).data
         messages = [item for item in items if item.type == "message"]
@@ -563,7 +565,7 @@ async def test_relay_consumes_deny_marker_and_persists_sentinel(db_uri: str) -> 
         _llm_response_denied_turns.pop(session_id, None)
         handle = sessions_module._runner_relay_tasks.get(session_id)
         if handle is not None:
-            await asyncio.wait_for(handle.task, timeout=1.0)
+            await asyncio.wait_for(handle.task, timeout=budget(1.0))
         sessions_module._runner_relay_tasks.clear()
         session_stream.close(session_id)
 
@@ -608,3 +610,42 @@ async def test_relay_teardown_clears_stranded_deny_marker(db_uri: str) -> None:
         _llm_response_denied_turns.pop(session_id, None)
         sessions_module._runner_relay_tasks.clear()
         session_stream.close(session_id)
+
+
+@pytest.mark.parametrize(("reason", "shown"), [("tripwire hit", "tripwire hit"), (7, "7")])
+async def test_output_policy_deny_names_the_deciding_policy(reason: object, shown: str) -> None:
+    """The output-policy verdict and sentinel body name the policy that denied."""
+    from types import SimpleNamespace
+
+    from omnigent.policies.types import PolicyAction, PolicyResult
+    from omnigent.server.routes._sessions import helpers
+    from omnigent.server.schemas import SessionEventInput
+
+    class _Engine:
+        async def evaluate(self, ctx: Any, **_kwargs: object) -> PolicyResult:
+            return PolicyResult(
+                action=PolicyAction.DENY,
+                reason=reason,  # type: ignore[arg-type]
+                deciding_policies=["output_gate"],
+            )
+
+        def apply_label_writes(self, labels: dict[str, str]) -> None:
+            raise AssertionError("no labels expected")
+
+    body = SessionEventInput(
+        type="message",
+        data={"role": "assistant", "content": [{"type": "output_text", "text": "secret"}]},
+    )
+    with (
+        patch.object(
+            helpers, "_load_agent_spec_for_session", lambda c, a: SimpleNamespace(guardrails=True)
+        ),
+        patch.object(helpers, "_build_policy_engine_from_spec", lambda *a: _Engine()),
+    ):
+        verdict = await _evaluate_output_policy("s1", None, body, None, None, None)  # type: ignore[arg-type]
+
+    assert verdict is not None
+    assert verdict["reason"] == f"Denied by policy 'output_gate': {shown}"
+    denied_body = str(verdict["_denied_body"])
+    assert f"[Denied by policy 'output_gate': {shown}]" in denied_body
+    assert "secret" not in denied_body  # the original output is not persisted

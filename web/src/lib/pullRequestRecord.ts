@@ -13,8 +13,7 @@ export type PullRequestReadFamily =
   | "pr-page-github-pr-commits"
   | "pr-page-github-pr-commit-diff"
   | "pr-page-github-review-threads"
-  | "pr-page-github-merge-options"
-  | "pr-page-github-reviewers";
+  | "pr-page-github-merge-options";
 
 export const PULL_REQUEST_READ_FAMILIES: readonly PullRequestReadFamily[] = [
   "pr-page-github-info",
@@ -24,7 +23,6 @@ export const PULL_REQUEST_READ_FAMILIES: readonly PullRequestReadFamily[] = [
   "pr-page-github-pr-commit-diff",
   "pr-page-github-review-threads",
   "pr-page-github-merge-options",
-  "pr-page-github-reviewers",
 ];
 
 /** Who a PR read belongs to: the session whose host reads it. */

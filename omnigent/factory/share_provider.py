@@ -12,7 +12,7 @@ owner-only access and turning it back on restores the grants.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from sqlalchemy import and_, delete, select
@@ -34,16 +34,16 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, parse_id
 from omnigent.factory.project_settings import (
     SqlAlchemyFactorySettingsStore,
-    factory_settings,
-    factory_turned_on,
+    factory_enabled,
 )
 from omnigent.factory.seen import seen_key
 from omnigent.factory.ticket_store import DELETE_BATCH
+from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
     LEVEL_MANAGE,
@@ -52,10 +52,21 @@ from omnigent.stores.project_store.access import (
     Page,
     session_level_via_project,
 )
-from omnigent.stores.project_store.sqlalchemy_store import decode_config
+from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
 
 SHARE_PAGE_MAX = 100
 _USER_ID_MAX_CHARS = 128
+
+
+def _membership_changed(row: SqlProject) -> None:
+    """Invalidate delegated decisions atomically without opening sealed policy or growing it."""
+    from uuid import uuid4
+
+    config = decode_config(row.config)
+    if APPROVAL_MEMBERSHIP in config:
+        config[APPROVAL_MEMBERSHIP] = uuid4().hex
+        row.config = encode_config(config, seal=False, enforce_limit=False)
+        row.updated_at = now_epoch()
 
 
 def _page_limit(limit: int) -> int:
@@ -161,8 +172,16 @@ class SqlProjectShareProvider:
     def level(self, project: Project, user_id: str | None) -> int | None:
         if project.user_id == user_id:
             return LEVEL_MANAGE
-        if user_id is None or not factory_turned_on(self._settings.snapshot(project)):
+        if (
+            user_id is None
+            or not factory_enabled(project.config)
+            or not self._settings.lead_exists(project.id)
+        ):
             return None
+        return self.cleanup_level(project, user_id)
+
+    def level_for_active_project(self, project: Project, user_id: str | None) -> int | None:
+        """Read the grant after the caller verified Factory opt-in and the Lead."""
         return self.cleanup_level(project, user_id)
 
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
@@ -182,7 +201,7 @@ class SqlProjectShareProvider:
             return LEVEL_MANAGE
         if (
             user_id is None
-            or factory_settings(project.config).get("enabled") is not True
+            or not factory_enabled(project.config)
             or session.get(
                 SqlProjectIdentity, (current_workspace_id(), project.id, LEAD_IDENTITY_UUID)
             )
@@ -343,6 +362,8 @@ class SqlProjectShareProvider:
                 raise OmnigentError(
                     "A different user ID already uses this share key", code=ErrorCode.CONFLICT
                 )
+            if share is None or share.level != level:
+                _membership_changed(row)
             if share is None:
                 session.add(
                     SqlProjectShare(
@@ -375,6 +396,7 @@ class SqlProjectShareProvider:
                 SqlProjectShare, (current_workspace_id(), row.id, user_id), with_for_update=True
             )
             if share is not None and share.user_id == user_id:
+                _membership_changed(row)
                 session.delete(share)
             key = seen_key(row.id)
             preference = session.get(
@@ -385,8 +407,15 @@ class SqlProjectShareProvider:
 
         run_write_transaction(self._session_immediate, "revoke_project_share", write)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         """Levels on sessions filed in projects that have turned Factory on."""
+        del sessions
         ids = _batch(session_ids)
         if not ids:
             return {}
@@ -444,7 +473,7 @@ class SqlProjectShareProvider:
         """Commit one batch of grant cleanup; ask the caller to retry a full batch."""
         cleanup = (
             _delete_exact_project_shares_batch
-            if factory_settings(project.config).get("enabled") is True
+            if factory_enabled(project.config)
             else delete_project_shares_batch
         )
         deleted = run_write_transaction(
@@ -490,7 +519,7 @@ class SqlProjectShareProvider:
             share is None
             or share.user_id != actor
             or share.level != LEVEL_MANAGE
-            or factory_settings(decode_config(row.config)).get("enabled") is not True
+            or not factory_enabled(decode_config(row.config))
             or session.get(
                 SqlProjectIdentity, (current_workspace_id(), project_id, LEAD_IDENTITY_UUID)
             )

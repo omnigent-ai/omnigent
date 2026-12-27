@@ -268,6 +268,56 @@ describe("QueuedMessagesStrip", () => {
     expect(onSteer).toHaveBeenCalledWith("q_2");
   });
 
+  it("offers Interrupt and send only while a turn runs, for the row it's on", () => {
+    const onInterruptAndSend = vi.fn();
+    const messages = [
+      msg("q_1", "first"),
+      msg("q_2", "second"),
+      { ...msg("q_3", "failed"), requiresRetry: true },
+    ];
+    const { rerender } = render(
+      <TooltipProvider>
+        <QueuedMessagesStrip messages={messages} onDelete={vi.fn()} onEdit={vi.fn()} />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByRole("button", { name: "Interrupt and send queued message" })).toBeNull();
+
+    rerender(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={messages}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onInterruptAndSend={onInterruptAndSend}
+        />
+      </TooltipProvider>,
+    );
+    const buttons = screen.getAllByRole("button", { name: "Interrupt and send queued message" });
+    expect(buttons).toHaveLength(3);
+    // A send that failed goes again by its Retry.
+    expect(buttons[2]).toBeDisabled();
+    fireEvent.click(buttons[1]!);
+    expect(onInterruptAndSend).toHaveBeenCalledExactlyOnceWith("q_2");
+
+    // An interrupt already on its way can't stop anything more.
+    rerender(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={messages}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onInterruptAndSend={onInterruptAndSend}
+          interruptPending
+        />
+      </TooltipProvider>,
+    );
+    for (const button of screen.getAllByRole("button", {
+      name: "Interrupt and send queued message",
+    })) {
+      expect(button).toBeDisabled();
+    }
+  });
+
   it("disables send-now on every row while a message waits for its host", () => {
     const onSteer = vi.fn();
     render(
@@ -276,22 +326,105 @@ describe("QueuedMessagesStrip", () => {
           messages={[
             msg("q_1", "before"),
             { ...msg("q_2", "held"), waitingForHost: true },
+            {
+              ...msg("q_sandbox", "sandbox"),
+              waitingForHost: true,
+              sandboxStartDeadline: Date.now() + 60_000,
+            },
             msg("q_3", "after"),
           ]}
           onDelete={vi.fn()}
           onEdit={vi.fn()}
           onSteer={onSteer}
+          onInterruptAndSend={vi.fn()}
         />
       </TooltipProvider>,
     );
-    const [before, held, after] = screen.getAllByRole("button", {
-      name: "Send queued message now",
-    });
-    expect(before).toBeDisabled();
-    expect(held).toBeDisabled();
-    expect(after).toBeDisabled();
-    fireEvent.click(before!);
+    const buttons = screen.getAllByRole("button", { name: "Send queued message now" });
+    expect(buttons).toHaveLength(4);
+    for (const button of buttons) {
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
     expect(onSteer).not.toHaveBeenCalled();
+    for (const button of screen.getAllByRole("button", {
+      name: "Interrupt and send queued message",
+    })) {
+      expect(button).toBeDisabled();
+    }
+    expect(screen.getAllByText(/^Waiting for (host|sandbox)$/).map((el) => el.textContent)).toEqual(
+      ["Waiting for host", "Waiting for sandbox"],
+    );
+  });
+
+  it("leaves a rate-limited send to the transcript and holds the queue behind it", () => {
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            {
+              ...msg("q_1", "held"),
+              rateLimit: { retries: 1, since: 1_000_000, resendAt: Date.now() + 5_000, order: 1 },
+            },
+            msg("q_2", "after"),
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByText("held")).toBeNull();
+    expect(screen.getByText("after")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send queued message now" })).toBeDisabled();
+  });
+
+  it.each([
+    ["after it", [0, 1]],
+    ["dragged above it", [1, 0]],
+  ])(
+    "keeps Send now blocked on a row %s a send waiting for its Retry",
+    (_where, [first, second]) => {
+      const rows = [
+        {
+          ...msg("q_a", "A"),
+          requiresRetry: true,
+          rateLimit: { retries: 4, since: 1, resendAt: null, order: 1 },
+        },
+        msg("q_b", "B"),
+      ];
+      render(
+        <TooltipProvider>
+          <QueuedMessagesStrip
+            messages={[rows[first!]!, rows[second!]!]}
+            onDelete={vi.fn()}
+            onEdit={vi.fn()}
+            onSteer={vi.fn()}
+          />
+        </TooltipProvider>,
+      );
+      expect(screen.queryByText("A")).toBeNull();
+      expect(screen.getByRole("button", { name: "Send queued message now" })).toBeDisabled();
+    },
+  );
+
+  it("shows nothing when only rate-limited sends are queued", () => {
+    render(
+      <TooltipProvider>
+        <QueuedMessagesStrip
+          messages={[
+            {
+              ...msg("q_1", "held"),
+              rateLimit: { retries: 1, since: 1, resendAt: null, order: 1 },
+            },
+          ]}
+          onDelete={vi.fn()}
+          onEdit={vi.fn()}
+          onSteer={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+    expect(screen.queryByTestId("composer-queued-strip")).toBeNull();
   });
 
   it("marks failed messages and offers an explicit retry", () => {

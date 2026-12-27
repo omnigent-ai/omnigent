@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -54,8 +56,24 @@ async def _complete_callback(
         )
 
 
-async def test_cli_ticket_requires_browser_consent_and_issues_grant(tmp_path: Path) -> None:
+async def test_cli_ticket_requires_browser_consent_and_issues_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = DeviceGrantStore(f"sqlite:///{tmp_path}/grants.db")
+    loop_thread = threading.get_ident()
+    grant_calls: list[tuple[int, bool]] = []
+    original_create_grant = store.create_redeemed_grant
+
+    def _recording_create_grant(*args: object, **kwargs: object) -> object:
+        try:
+            asyncio.get_running_loop()
+            on_loop = True
+        except RuntimeError:
+            on_loop = False
+        grant_calls.append((threading.get_ident(), on_loop))
+        return original_create_grant(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "create_redeemed_grant", _recording_create_grant)
     transport = _build_app(store)
     async with httpx.AsyncClient(
         transport=transport, base_url="http://test", follow_redirects=False
@@ -100,6 +118,9 @@ async def test_cli_ticket_requires_browser_consent_and_issues_grant(tmp_path: Pa
         assert "cli_login_ticket" not in payload
         assert body["user_id"] == "alice@example.com"
         assert body["refresh_token"]
+        assert len(grant_calls) == 1
+        assert grant_calls[0][0] != loop_thread
+        assert grant_calls[0][1] is False
 
 
 @pytest.mark.parametrize("proof,status", [(None, 400), ("b" * 64, 403)])
@@ -644,3 +665,71 @@ async def test_cli_consent_flow_under_base_path(decision: str) -> None:
         upgrade = await client.get(base_path + legacy.json()["login_url"])
         assert upgrade.status_code == 200
         assert "Update Omnigent to sign in" in upgrade.text
+
+
+async def test_cli_approve_keeps_poll_pending_and_blocks_concurrent_decisions_while_issuing_grant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While grant issuance runs off-loop, poll stays pending and duplicate decisions reject."""
+    store = DeviceGrantStore(f"sqlite:///{tmp_path}/grants.db")
+    entered = threading.Event()
+    release = threading.Event()
+    original_create_grant = store.create_redeemed_grant
+    grant_count = 0
+
+    def _blocking_create_grant(*args: object, **kwargs: object) -> object:
+        nonlocal grant_count
+        grant_count += 1
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return original_create_grant(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "create_redeemed_grant", _blocking_create_grant)
+    transport = _build_app(store)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", follow_redirects=False
+    ) as client:
+        ticket, verifier = await _create_ticket(client)
+        callback = await _complete_callback(client, ticket)
+        assert callback.status_code == 302
+
+        approve_task = asyncio.create_task(
+            client.post(
+                "/auth/cli-approve",
+                data={"ticket": ticket},
+                headers={"Origin": "http://test"},
+            )
+        )
+        try:
+            await asyncio.wait_for(asyncio.to_thread(entered.wait), timeout=5.0)
+
+            mid_poll = await client.get(f"/auth/cli-poll?ticket={ticket}&code_verifier={verifier}")
+            assert mid_poll.status_code == 202
+
+            dup_approve = await client.post(
+                "/auth/cli-approve",
+                data={"ticket": ticket},
+                headers={"Origin": "http://test"},
+            )
+            assert "invalid or has expired" in dup_approve.text
+
+            mid_deny = await client.post(
+                "/auth/cli-deny",
+                data={"ticket": ticket},
+                headers={"Origin": "http://test"},
+            )
+            assert "invalid or has expired" in mid_deny.text
+        finally:
+            release.set()
+
+        approved = await approve_task
+        assert approved.status_code == 200
+        assert "Approved" in approved.text
+
+        fulfilled = await client.get(f"/auth/cli-poll?ticket={ticket}&code_verifier={verifier}")
+        assert fulfilled.status_code == 200
+        body = fulfilled.json()
+        assert body["user_id"] == "alice@example.com"
+        assert body["token"]
+        assert body["refresh_token"]
+        assert grant_count == 1

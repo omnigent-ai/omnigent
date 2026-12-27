@@ -164,10 +164,9 @@ def test_deregister_fails_pending_import_streams() -> None:
 
     assert registry.deregister("host_imp") is True
 
-    kind, data = queue.get_nowait()
-    assert kind == "done"
-    assert data["status"] == "failed"
-    assert "disconnected mid-import" in str(data["error"])
+    # A terminal marker, not a failed "done": the import reports the disconnect.
+    kind, _data = queue.get_nowait()
+    assert kind == "disconnected"
     assert conn.pending_import_local == {}
 
 
@@ -181,9 +180,8 @@ def test_register_replacement_fails_stale_pending_import_streams() -> None:
 
     registry.register("host_imp2", FakeWebSocket(), _make_hello(), owner="bob")
 
-    kind, data = queue.get_nowait()
-    assert kind == "done"
-    assert data["status"] == "failed"
+    kind, _data = queue.get_nowait()
+    assert kind == "disconnected"
 
 
 async def test_deregister_fails_inventory_waiters_and_ignores_settled_futures() -> None:
@@ -417,15 +415,26 @@ def test_register_replaces_stale_connection() -> None:
 
 
 @pytest.mark.parametrize(
-    ("registered_version", "connecting_version", "connecting_owner", "silent_s", "refused"),
+    (
+        "registered_version",
+        "connecting_version",
+        "connecting_owner",
+        "liveness_window_s",
+        "silent_s",
+        "refused",
+    ),
     [
-        ("0.24.0", "0.3.0", "dave", 0.0, True),
-        ("0.24.0", "0.24.0.dev20261123", "dave", 0.0, True),
-        ("0.24.0", "0.24.0", "dave", 0.0, False),
-        ("0.3.0", "0.24.0", "dave", 0.0, False),
-        ("0.24.0", "0.3.0", "dave", 91.0, False),
-        ("0.24.0", "0.3.0", "erin", 0.0, False),
-        ("0.24.0", "not-a-version", "dave", 0.0, False),
+        ("0.24.0", "0.3.0", "dave", None, 0.0, True),
+        ("0.24.0", "0.24.0.dev20261123", "dave", None, 0.0, True),
+        ("0.24.0", "0.24.0", "dave", None, 0.0, False),
+        ("0.3.0", "0.24.0", "dave", None, 0.0, False),
+        ("0.24.0", "0.3.0", "dave", None, 91.0, False),
+        ("0.24.0", "0.3.0", "erin", None, 0.0, False),
+        ("0.24.0", "not-a-version", "dave", None, 0.0, False),
+        # The connection's own ping window, not the caller's current cadence, decides.
+        ("0.24.0", "0.3.0", "dave", 180.0, 100.0, True),
+        ("0.24.0", "0.3.0", "dave", 180.0, 181.0, False),
+        ("0.24.0", "0.3.0", "dave", 30.0, 60.0, False),
     ],
     ids=[
         "older-refused",
@@ -435,12 +444,16 @@ def test_register_replaces_stale_connection() -> None:
         "silent-incumbent-replaced",
         "other-owner-not-matched",
         "unparsable-version-replaces",
+        "own-window-outlasts-a-cadence-cut",
+        "own-window-past",
+        "own-narrower-window-decides",
     ],
 )
 def test_live_newer_duplicate_only_matches_live_newer_same_owner_host(
     registered_version: str,
     connecting_version: str,
     connecting_owner: str,
+    liveness_window_s: float | None,
     silent_s: float,
     refused: bool,
 ) -> None:
@@ -449,6 +462,7 @@ def test_live_newer_duplicate_only_matches_live_newer_same_owner_host(
     registered = registry.register(
         "host_ddd", FakeWebSocket(), _make_hello(version=registered_version), owner="dave"
     )
+    registered.liveness_window_s = liveness_window_s
     registered.last_frame_monotonic -= silent_s
 
     newer = registry.live_newer_duplicate(

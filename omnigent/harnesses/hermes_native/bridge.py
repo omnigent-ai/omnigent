@@ -76,6 +76,10 @@ class HermesInputNotSent(RuntimeError):
     """The terminal did not become ready before any message bytes were sent."""
 
 
+class HermesApprovalPendingError(HermesInputNotSent):
+    """Hermes is waiting on its Dangerous Command panel, so nothing may be typed into the pane."""
+
+
 class HermesDeliveryUnconfirmed(RuntimeError):
     """The paste was transferred, but Hermes has not confirmed transcript progress."""
 
@@ -507,10 +511,13 @@ def inject_compress_command(bridge_dir: Path, *, timeout_s: float = 5.0) -> None
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
     socket_path = info["socket_path"]
     target = info["tmux_target"]
+    _refuse_if_approval_pending(socket_path, target)
     # Clear any draft the user is mid-typing.
     _run_tmux(socket_path, "send-keys", "-t", target, "C-u")
     # Paste ``/compress`` literally.
     _run_tmux(socket_path, "send-keys", "-l", "-t", target, "/compress")
+    # A panel drawn since the check above would take the Enter as its answer.
+    _refuse_if_approval_pending(socket_path, target)
     # Submit.
     _run_tmux(socket_path, "send-keys", "-t", target, "Enter")
 
@@ -835,6 +842,35 @@ def _await_new_message(db_path: Path, baseline_id: int, timeout_s: float) -> boo
         time.sleep(_DELIVERY_POLL_INTERVAL_S)
 
 
+def _refuse_if_approval_pending(socket_path: str, tmux_target: str) -> None:
+    """Raise when Hermes's Dangerous Command panel is on screen.
+
+    The panel highlights "Allow once" and takes Enter as that choice, and the pane is still
+    and accepts keys while it waits. A message or ``/compress`` typed then would answer the
+    panel with "Allow once", so the
+    injectors check for the panel before they type and again before they press Enter.
+
+    :raises HermesApprovalPendingError: When the panel is visible, or the pane cannot be read.
+    """
+    # permissions imports this module, so the parser is imported here.
+    from omnigent.harnesses.hermes_native.permissions import (  # noqa: FlagLocalImports
+        parse_hermes_approval_prompt,
+    )
+
+    pane = _capture_pane(socket_path, tmux_target)
+    # A failed capture reads as "", which cannot show that the panel is absent.
+    if not pane.strip():
+        raise HermesApprovalPendingError(
+            "could not read the hermes terminal to rule out its Dangerous Command prompt; "
+            "nothing was submitted"
+        )
+    if parse_hermes_approval_prompt(pane) is not None:
+        raise HermesApprovalPendingError(
+            "hermes is waiting for an answer to its Dangerous Command prompt; "
+            "answer it before sending a message"
+        )
+
+
 def _deliver_once(
     socket_path: str,
     tmux_target: str,
@@ -855,6 +891,7 @@ def _deliver_once(
     try:
         _settle_pane(socket_path, tmux_target, timeout_s=settle_timeout_s)
         _await_input_ready(socket_path, tmux_target, timeout_s=settle_timeout_s)
+        _refuse_if_approval_pending(socket_path, tmux_target)
         # C-a/C-k clear the current line, not an arbitrary multiline terminal draft.
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-a")
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "C-k")
@@ -890,7 +927,16 @@ def _deliver_once(
                     break
                 time.sleep(_POLL_INTERVAL_S)
         time.sleep(_PASTE_SETTLE_S)
+        # A panel drawn since the check above would take the Enter as its answer.
+        _refuse_if_approval_pending(socket_path, tmux_target)
         _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
+    except HermesApprovalPendingError as exc:
+        if paste_started:
+            raise HermesDeliveryUnconfirmed(
+                "hermes opened its Dangerous Command prompt while the message was being "
+                "typed; the message was not submitted and was not resent"
+            ) from exc
+        raise
     except (RuntimeError, OSError) as exc:
         if paste_started:
             raise HermesDeliveryUnconfirmed(

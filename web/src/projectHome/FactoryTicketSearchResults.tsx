@@ -15,6 +15,7 @@ import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { StageBadge } from "./FactoryStageAppearance";
+import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
 import { factorySearchRanges } from "./factorySearchMatch";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
@@ -50,13 +51,17 @@ function SearchResult({
       to={projectTicketPanelSearch(ticket.id, searchParams)}
       aria-current={selected ? "true" : undefined}
       data-testid="factory-ticket-search-result"
+      data-ticket-id={ticket.id}
       className={cn(
         "flex flex-col gap-1.5 rounded-lg border bg-card p-3 text-left hover:border-muted-foreground/40",
         selected && "ring-2 ring-primary",
       )}
     >
-      <span className="break-words font-medium">
-        <SearchMatch text={ticket.title} query={query} />
+      <span className="flex flex-col gap-0.5">
+        <FactoryTicketNumberLabel number={ticket.number} />
+        <span className="break-words font-medium">
+          <SearchMatch text={ticket.title} query={query} />
+        </span>
       </span>
       {ticket.match.field === "description" && ticket.match.snippet && (
         <span className="line-clamp-2 text-sm break-words text-muted-foreground">

@@ -8,7 +8,9 @@ and the runner adds it to the session's own instructions when it launches.
 With no provider registered, nothing here reads anything, and the init message is
 exactly what it was before. A provider may also offer a cheap ``applies`` check,
 asked on the event loop; when no registered provider applies to a session, its init
-carries no text without a worker thread or a read.
+carries no text without a worker thread or a read. A provider may also offer a
+session some of Omnigent's own skills, such as ``setup-project``, which the runner
+offers that session alone.
 """
 
 from __future__ import annotations
@@ -18,20 +20,35 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Protocol
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from sqlalchemy.exc import DBAPIError, DisconnectionError
 
-from omnigent.runner.session_init_protocol import SESSION_INIT_PAYLOAD_KEY
+from omnigent.runner.session_init_protocol import (
+    SESSION_INIT_PAYLOAD_KEY,
+    LaunchWindowState,
+    SessionInitLaunch,
+    with_launch_window,
+)
 from omnigent.util.http_retry import jittered_retry_delay
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation
+    from omnigent.entities import Conversation, ConversationItem
 
 _logger = logging.getLogger(__name__)
 _clock = time.monotonic
+_Read = TypeVar("_Read")
+
+
+@dataclass
+class SessionInstructionsRead:
+    """The deferred notice from an instruction read, including its eligibility and reservation."""
+
+    failure_notice: Callable[[], list[ConversationItem]] | None = None
 
 
 def _pause(seconds: float, cancelled: threading.Event) -> None:
@@ -83,16 +100,16 @@ def _transient_store_error(error: Exception) -> bool:
 
 
 def _read_provider(
-    provider: SessionInstructionsProvider,
+    read: Callable[[Conversation], _Read],
     conversation: Conversation,
     deadline: float,
     cancelled: threading.Event,
-) -> str | None:
+) -> _Read:
     """Finish each store read before deciding whether there is time to retry it."""
     backoff = 0.1
     while True:
         try:
-            return provider.current_instructions(conversation)
+            return read(conversation)
         except Exception as error:
             if cancelled.is_set() or not _transient_store_error(error):
                 raise
@@ -113,6 +130,13 @@ class SessionInstructionsProvider(Protocol):
     text for the session at all. The server asks it on the event loop before any worker
     thread, so it must read nothing, only in-memory state such as a feature flag. A
     provider without it, or whose check raises, applies to every session.
+
+    It may also define ``current_skills(conversation) -> Iterable[str]``: the names of
+    Omnigent's own skills to offer the session, e.g. ``{"setup-project"}``, read on the
+    same worker thread as its text.
+
+    An optional ``on_read_failure(conversation)`` reserves and returns a notice writer.
+    Successful initialization runs that writer and broadcasts the saved items.
     """
 
     def current_instructions(self, conversation: Conversation) -> str | None:
@@ -125,6 +149,16 @@ class SessionInstructionsProvider(Protocol):
 
 
 _providers: list[SessionInstructionsProvider] = []
+
+
+# Set for the provider reads of one init, which run in a copied context of that worker.
+_init_launch: ContextVar[SessionInitLaunch | None]
+_init_launch = ContextVar("session_init_launch", default=None)
+
+
+def session_init_launch() -> SessionInitLaunch | None:
+    """The launch object of the init whose providers are being read, or ``None``."""
+    return _init_launch.get()
 
 
 def register_session_instructions_provider(
@@ -152,6 +186,32 @@ def current_session_instructions(conversation: Conversation) -> str | None:
     and skipped, so it can't stop the launch.
     """
     return _read_providers(conversation, _applying(conversation))[0]
+
+
+def current_session_skills(conversation: Conversation) -> frozenset[str]:
+    """The skills the applying providers offer *conversation*, for its skill menu.
+
+    Reads only the providers' skills. A provider that fails is logged and offers none.
+    """
+    names: set[str] = set()
+    for provider in _applying(conversation):
+        offered = getattr(provider, "current_skills", None)
+        if offered is None:
+            continue
+        try:
+            names.update(_skill_names(offered(conversation)))
+        except Exception:
+            _logger.warning(
+                "Session instructions provider %s couldn't list its skills; offering none",
+                type(provider).__name__,
+                exc_info=True,
+                extra={"session_id": conversation.id},
+            )
+    return frozenset(names)
+
+
+def _skill_names(names: Iterable[object]) -> set[str]:
+    return {name for name in names if isinstance(name, str) and name}
 
 
 def _applies(provider: SessionInstructionsProvider, conversation: Conversation) -> bool:
@@ -183,22 +243,30 @@ def _read_providers(
     *,
     retry_transient: bool = False,
     cancelled: threading.Event | None = None,
-) -> tuple[str | None, bool]:
-    """*providers*' joined text, or ``None``, and whether any provider failed."""
+    read: SessionInstructionsRead | None = None,
+) -> tuple[str | None, bool, frozenset[str] | None]:
+    """*providers*' joined text, or ``None``, whether any provider failed, and their skills.
+
+    The skills are ``None`` when a provider couldn't list them; its text still counts.
+    """
     texts: list[str] = []
+    skills: set[str] | None = set()
     failed = False
     deadline = _clock() + 5.0
     cancelled = cancelled or threading.Event()
     for provider in providers:
         if cancelled.is_set():
-            return None, True
+            return None, True, None
         try:
             text = (
-                _read_provider(provider, conversation, deadline, cancelled)
+                _read_provider(provider.current_instructions, conversation, deadline, cancelled)
                 if retry_transient
                 else provider.current_instructions(conversation)
             )
         except Exception:
+            notify = getattr(provider, "on_read_failure", None)
+            if read is not None and notify is not None:
+                read.failure_notice = notify(conversation)
             _logger.warning(
                 "Session instructions provider %s failed; "
                 "the session keeps its previous instructions, if any",
@@ -210,7 +278,75 @@ def _read_providers(
             continue
         if text and text.strip():
             texts.append(text.strip())
-    return "\n\n".join(texts) or None, failed
+        offered = getattr(provider, "current_skills", None)
+        if offered is None or skills is None:
+            continue
+        try:
+            skills.update(
+                _skill_names(
+                    _read_provider(offered, conversation, deadline, cancelled)
+                    if retry_transient
+                    else offered(conversation)
+                )
+            )
+        except Exception:
+            _logger.warning(
+                "Session instructions provider %s couldn't list its skills; "
+                "the session keeps the skills it was offered, if any",
+                type(provider).__name__,
+                exc_info=True,
+                extra={"session_id": conversation.id},
+            )
+            skills = None
+    return "\n\n".join(texts) or None, failed, None if skills is None else frozenset(skills)
+
+
+async def session_init_payload_with_window(
+    payload: dict[str, object],
+    conversation: Conversation,
+    *,
+    store_slots: asyncio.Semaphore | None = None,
+    read: SessionInstructionsRead | None = None,
+) -> dict[str, object]:
+    """*payload* with the providers' text and the session's current launch window.
+
+    Every session-init body goes through this, so the window is resolved in the
+    providers' read rather than taken from the label stored at start.
+    """
+    launch = SessionInitLaunch()
+    body = await with_session_instructions(
+        payload, conversation, store_slots=store_slots, launch=launch, read=read
+    )
+    return with_launch_window(body, launch)
+
+
+async def read_session_init_payload(
+    payload: dict[str, object],
+    conversation: Conversation,
+    *,
+    store_slots: asyncio.Semaphore | None = None,
+) -> tuple[dict[str, object], SessionInstructionsRead]:
+    """Return the launch payload and the read outcome for successful-init completion."""
+    read = SessionInstructionsRead()
+    body = await session_init_payload_with_window(
+        payload, conversation, store_slots=store_slots, read=read
+    )
+    return body, read
+
+
+async def session_init_launch_window(
+    conversation: Conversation,
+    *,
+    store_slots: asyncio.Semaphore | None = None,
+) -> SessionInitLaunch:
+    """The launch state of *conversation* now, read by the providers as its init is."""
+    launch = SessionInitLaunch()
+    await with_session_instructions(
+        {SESSION_INIT_PAYLOAD_KEY: {}}, conversation, store_slots=store_slots, launch=launch
+    )
+    if launch.permission_error is not None:
+        raise launch.permission_error
+    return launch
 
 
 async def with_session_instructions(
@@ -218,6 +354,8 @@ async def with_session_instructions(
     conversation: Conversation,
     *,
     store_slots: asyncio.Semaphore | None = None,
+    launch: SessionInitLaunch | None = None,
+    read: SessionInstructionsRead | None = None,
 ) -> dict[str, object]:
     """Add the providers' text for *conversation* to a session-init *payload*.
 
@@ -235,30 +373,45 @@ async def with_session_instructions(
         :func:`~omnigent.runner.session_init_protocol.build_runner_session_init_payload`.
     :param conversation: The session being initialized.
     :param store_slots: The caller's limit on concurrent store reads, if it has one.
-    :returns: *payload*, or a copy whose envelope carries ``session_instructions``.
+    :param launch: Filled by the providers during the same read, e.g. the window a
+        Factory session launches with. Not touched when no provider applies.
+    :returns: *payload*, or a copy whose envelope carries ``session_instructions`` and
+        ``session_skills``, the providers' offered skills, kept and cleared alike.
     """
     envelope = payload.get(SESSION_INIT_PAYLOAD_KEY)
     if not _providers or not isinstance(envelope, dict):
         return payload
     applying = _applying(conversation)
+    if launch is not None and not applying:
+        # No provider reads this session, so the Factory window is off for it.
+        launch.state = LaunchWindowState.DISABLED
     text: str | None = None
+    skills: frozenset[str] | None = frozenset()
     if applying:
         async with store_slots or nullcontext():
             cancelled = threading.Event()
+            token = _init_launch.set(launch)
             try:
-                text, failed = await asyncio.to_thread(
+                text, failed, skills = await asyncio.to_thread(
                     _read_providers,
                     conversation,
                     applying,
                     retry_transient=True,
                     cancelled=cancelled,
+                    read=read,
                 )
             finally:
+                _init_launch.reset(token)
                 cancelled.set()
         if failed:
             return payload
+    if launch is not None and launch.state is LaunchWindowState.UNREAD:
+        # The Factory provider didn't read this session, so its window is off.
+        launch.state = LaunchWindowState.DISABLED
     instructions = text or ""
+    # A failed skills read leaves only that field out, so the runner keeps its skills.
+    offered = {} if skills is None else {"session_skills": sorted(skills)}
     return {
         **payload,
-        SESSION_INIT_PAYLOAD_KEY: {**envelope, "session_instructions": instructions},
+        SESSION_INIT_PAYLOAD_KEY: {**envelope, "session_instructions": instructions, **offered},
     }

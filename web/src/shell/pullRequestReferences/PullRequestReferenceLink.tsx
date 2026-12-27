@@ -30,6 +30,7 @@ import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope"
 import {
   type ReferencedPullRequest,
   useReferencedPullRequest,
+  useReferencedPullRequestCard,
 } from "@/lib/pullRequestReferences/useReferencedPullRequest";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
@@ -122,6 +123,8 @@ function PullRequestReferenceCard({
   lookup: ReferencedPullRequest;
   action?: ReactNode;
 }) {
+  // An open card asks the catalog for more than the link's title and state, where it serves it.
+  useReferencedPullRequestCard(reference.target, usePullRequestReferenceScope());
   const pr = lookup.pr;
   const repository = pr?.repository ?? reference.target.repository;
   const number = pr?.number ?? reference.target.number;
@@ -220,6 +223,7 @@ export function PullRequestReferenceLink({
   plain,
   wrapTrigger = asWritten,
   cardAction,
+  settled = true,
 }: {
   reference: PullRequestReference;
   href: string;
@@ -228,15 +232,20 @@ export function PullRequestReferenceLink({
   plain?: PlainReferenceLook;
   wrapTrigger?: (trigger: ReactElement) => ReactElement;
   cardAction?: ReactNode;
+  /**
+   * False while the reference may still change, as in a reply streaming in: it reads nothing and
+   * keeps the plain look with no card, as the same element, so focus stays once it settles.
+   */
+  settled?: boolean;
 }) {
   const scope = usePullRequestReferenceScope();
   const anchor = useRef<HTMLAnchorElement>(null);
   const near = useHasBeenNearViewport(anchor);
-  const lookup = useReferencedPullRequest(reference.target, scope, near);
+  const lookup = useReferencedPullRequest(reference.target, scope, near && settled);
   const text = children ?? reference.label;
-  const pr = lookup.pr?.state ? lookup.pr : null;
+  const pr = settled && lookup.pr?.state ? lookup.pr : null;
   // While nothing is known or offered, there's no card to open.
-  const hasCard = pr !== null || Boolean(cardAction);
+  const hasCard = settled && (pr !== null || Boolean(cardAction));
   const visual = pr ? pullRequestLifecycleVisual(pr.state!, pr.is_draft) : null;
   // A PR the read hasn't described keeps the renderer's plain look; its card still offers the action.
   const trigger = visual ? (

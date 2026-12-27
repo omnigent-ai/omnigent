@@ -16,8 +16,11 @@ import pytest
 
 import omnigent.harnesses.claude_native.forwarder as forwarder
 from omnigent.harnesses.claude_native.bridge import record_hook_event
+from tests.budgets import budget
 from tests.harnesses.claude_native.forwarder._support import (
+    _get_recorded_request,
     _start_recording_server_with_responses,
+    _wait_for_json_state,
 )
 
 
@@ -89,8 +92,7 @@ async def test_subagent_output_item_before_idle_status_prevents_race(
     monkeypatch.setattr(forwarder, "_forward_available_items", mock_items)
 
     def recording_handler(body: Any) -> dict[str, Any]:
-        """Record POSTs."""
-        request_bodies.append(body)
+        """Acknowledge forwarded items and status edges."""
         if isinstance(body, dict):
             if body.get("type") == "external_conversation_item":
                 return {"queued": False, "item_id": body.get("data", {}).get("source_id")}
@@ -115,30 +117,48 @@ async def test_subagent_output_item_before_idle_status_prevents_race(
             )
         )
 
-        # Wait for item + idle to appear.
-        item_idx = None
-        idle_idx = None
-        for _ in range(200):
-            for i, b in enumerate(request_bodies):
+        # Wait for the completion edge; startup and disk I/O are not latency assertions.
+        async with asyncio.timeout(budget(10.0)):
+            while True:
+                request = await _get_recorded_request(server, timeout_s=budget(10.0))
+                body = request["body"]
+                request_bodies.append(body)
                 if (
-                    isinstance(b, dict)
-                    and b.get("type") == "external_conversation_item"
-                    and "VERIFIED_FINAL_VERDICT" in str(b)
+                    isinstance(body, dict)
+                    and body.get("type") == "external_session_status"
+                    and body.get("data", {}).get("status") == "idle"
                 ):
-                    item_idx = i
-                if (
-                    isinstance(b, dict)
-                    and b.get("type") == "external_session_status"
-                    and b.get("data", {}).get("status") == "idle"
-                ):
-                    idle_idx = i
-            if item_idx is not None and idle_idx is not None:
-                break
-            await asyncio.sleep(0.01)
+                    break
+            await _wait_for_json_state(
+                bridge_dir / "hook_forwarder.json",
+                lambda state: state.get("event_cursor") == 2,
+                timeout_s=budget(10.0),
+            )
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+        while not server.requests.empty():
+            request = server.requests.get_nowait()
+            if request["method"] == "POST":
+                request_bodies.append(request["body"])
+
+        item_idx = None
+        idle_idx = None
+        for i, body in enumerate(request_bodies):
+            if (
+                isinstance(body, dict)
+                and body.get("type") == "external_conversation_item"
+                and "VERIFIED_FINAL_VERDICT" in str(body)
+            ):
+                item_idx = i
+            if (
+                isinstance(body, dict)
+                and body.get("type") == "external_session_status"
+                and body.get("data", {}).get("status") == "idle"
+            ):
+                idle_idx = i
 
         assert item_idx is not None, (
             f"Item not posted; requests: {[str(b)[:80] for b in request_bodies[-5:]]}"

@@ -69,7 +69,9 @@ from omnigent.tools.builtins.scheduled_tasks import (
     SysScheduledTaskDeleteTool,
     SysScheduledTaskListTool,
     SysScheduledTaskUpdateTool,
+    SysTriggerSubscriptionUpdateTool,
 )
+from omnigent.tools.builtins.session_compact import SysSessionCompactTool
 from omnigent.tools.builtins.session_projects import (
     SysProjectListTool,
     SysProjectUpdateTool,
@@ -79,6 +81,7 @@ from omnigent.tools.builtins.session_projects import (
 from omnigent.tools.builtins.session_rename import SysSessionRenameTool
 from omnigent.tools.builtins.spaces import SPACE_TOOLS
 from omnigent.tools.builtins.spawn import (
+    SysSessionAnswerQuestionTool,
     SysSessionCloseTool,
     SysSessionCreateTool,
     SysSessionGetHistoryTool,
@@ -93,6 +96,10 @@ from omnigent.tools.builtins.timer import (
 )
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
 from omnigent.tools.builtins.user_inbox import SysUserInboxListTool, SysUserInboxPostTool
+from omnigent.tools.builtins.watch import (
+    SysWatchCancelTool,
+    SysWatchSetTool,
+)
 from omnigent.tools.builtins.web_read import WebReadTool
 from omnigent.tools.builtins.web_search import WebSearchTool
 
@@ -129,7 +136,9 @@ __all__ = [
     "SysScheduledTaskDeleteTool",
     "SysScheduledTaskListTool",
     "SysScheduledTaskUpdateTool",
+    "SysSessionAnswerQuestionTool",
     "SysSessionCloseTool",
+    "SysSessionCompactTool",
     "SysSessionCreateTool",
     "SysSessionGetHistoryTool",
     "SysSessionGetInfoTool",
@@ -141,8 +150,11 @@ __all__ = [
     "SysSessionUpdateTool",
     "SysTimerCancelTool",
     "SysTimerSetTool",
+    "SysTriggerSubscriptionUpdateTool",
     "SysUserInboxListTool",
     "SysUserInboxPostTool",
+    "SysWatchCancelTool",
+    "SysWatchSetTool",
     "UpdateCommentTool",
     "WebReadTool",
     "WebSearchTool",

@@ -165,16 +165,23 @@ for (const trustSource of trustSources) {
               profile: app.getPath("userData"),
             };
           });
-          const pageWindow = await desktopBrowserWindow(window);
           try {
-            const pageWebContentsId = await pageWindow.evaluate((win) => win.webContents.id);
+            const pageWindow = await desktopBrowserWindow(window);
+            try {
+              const pageWebContentsId = await pageWindow.evaluate((win) => win.webContents.id);
+              evidence.phases.push({
+                phase: `${phase}:before-browser-tab`,
+                ...details,
+                pageWebContentsId,
+              });
+            } finally {
+              await pageWindow.dispose();
+            }
+          } catch (error) {
             evidence.phases.push({
               phase: `${phase}:before-browser-tab`,
-              ...details,
-              pageWebContentsId,
+              error: error.message,
             });
-          } finally {
-            await pageWindow.dispose();
           }
           await openSessionBrowserTab(window, backend.serverUrl, backend.sessionId);
           evidence.phases.push({ phase, ...details });

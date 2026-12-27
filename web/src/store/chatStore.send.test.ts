@@ -5,6 +5,7 @@ import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import { latestActivityErrorState } from "@/lib/sessionError";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
+import { toast } from "sonner";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   committedItemProvesDelivery,
@@ -206,7 +207,7 @@ describe("chatStore — sendSlashCommand", () => {
     expect(state.sessionStatus).toBe("running");
   });
 
-  it("rolls back a denied slash command on the conversation that sent it", async () => {
+  it("rolls back a denied slash command and returns its quoted draft on the conversation that sent it", async () => {
     // The converse of the test above: settling must be routed, not skipped. The
     // denial has to land on the sending conversation even once it is
     // backgrounded, or its echo hangs there forever with nothing to pop it (a
@@ -225,7 +226,14 @@ describe("chatStore — sendSlashCommand", () => {
     });
 
     await useChatStore.getState().switchTo("conv_slash_bg");
-    const sending = useChatStore.getState().sendSlashCommand("grill-me", "", "agent_xyz");
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Context first", text: "Use the filler pattern" }],
+      text: "/grill-me review this",
+    };
+    const sending = useChatStore
+      .getState()
+      .sendSlashCommand("grill-me", "review this", "agent_xyz", { replyDraft });
     await tick();
     expect(conversationRegistry.peek("conv_slash_bg")!.getState().pendingUserMessages).toHaveLength(
       1,
@@ -240,11 +248,33 @@ describe("chatStore — sendSlashCommand", () => {
     expect(sender.pendingUserMessages).toEqual([]);
     expect(sender.status).toBe("idle");
     expect(sender.sessionStatus).toBe("idle");
+    // A denied skill never ran, so its quoted draft goes back to the sender's composer...
+    expect(sender.failedSendDraft).toEqual({
+      conversationId: "conv_slash_bg",
+      text: serializeReplyDraft(replyDraft),
+      files: [],
+      replyDraft,
+    });
     // ...without disturbing the conversation now on screen.
     expect(useChatStore.getState().conversationId).toBe("conv_slash_other");
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
   });
 
-  it("rolls back a failed slash command on the conversation that sent it", async () => {
+  it.each([
+    [
+      "returns its quoted draft when the server refuses it",
+      { error: { code: "invalid_request" } },
+      400,
+      true,
+    ],
+    [
+      "withholds its quoted draft when a lost runner may have run it",
+      { error: { code: "runner_unavailable" } },
+      503,
+      false,
+    ],
+    ["withholds its quoted draft when delivery is unknown", { error: "boom" }, 500, false],
+  ])("rolls back a failed slash command and %s", async (_case, errorBody, status, restored) => {
     // Same for a thrown POST: the old code skipped the rollback entirely once
     // the sender was backgrounded, stranding the echo and leaving `status`
     // pinned at "streaming" for that conversation.
@@ -255,14 +285,21 @@ describe("chatStore — sendSlashCommand", () => {
       const url = String(input);
       if (url.endsWith("/v1/sessions/conv_slash_fail/events")) {
         return new Promise<Response>((resolve) => {
-          rejectPost = () => resolve(mockResponse({ error: "boom" }, { ok: false, status: 500 }));
+          rejectPost = () => resolve(mockResponse(errorBody, { ok: false, status }));
         });
       }
       return defaultFetchHandler(input, init);
     });
 
     await useChatStore.getState().switchTo("conv_slash_fail");
-    const sending = useChatStore.getState().sendSlashCommand("deslop", "", "agent_xyz");
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Context first", text: "Use the filler pattern" }],
+      text: "/deslop tighten it",
+    };
+    const sending = useChatStore
+      .getState()
+      .sendSlashCommand("deslop", "tighten it", "agent_xyz", { replyDraft });
     await tick();
 
     await useChatStore.getState().switchTo("conv_slash_elsewhere");
@@ -272,6 +309,17 @@ describe("chatStore — sendSlashCommand", () => {
     const sender = conversationRegistry.peek("conv_slash_fail")!.getState();
     expect(sender.pendingUserMessages).toEqual([]);
     expect(sender.status).toBe("idle");
+    expect(sender.failedSendDraft).toEqual(
+      restored
+        ? {
+            conversationId: "conv_slash_fail",
+            text: serializeReplyDraft(replyDraft),
+            files: [],
+            replyDraft,
+          }
+        : null,
+    );
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
   });
 
   it("creates and binds a brand-new session before posting the slash_command", async () => {
@@ -325,6 +373,54 @@ describe("chatStore — sendSlashCommand", () => {
     expect(useChatStore.getState().status).toBe("idle");
     // And rolls back the optimistic echo — no receipt will ever pop it.
     expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("restores a quoted slash command when its stream rebind snapshot fails before posting", async () => {
+    seedSession("conv_slash_rebind", []);
+    await useChatStore.getState().switchTo("conv_slash_rebind");
+    const entry = conversationRegistry.peek("conv_slash_rebind")!;
+    // The stream dropped, so the send must rebind before it posts.
+    entry.getState().abortController?.abort();
+    entry.setState({ abortController: null });
+    let eventPosts = 0;
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith("/v1/sessions/conv_slash_rebind/events")) eventPosts += 1;
+      if (
+        url.split("?")[0] === "/v1/sessions/conv_slash_rebind" &&
+        (init?.method ?? "GET") === "GET"
+      ) {
+        return Promise.reject(new TypeError("Failed to fetch"));
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const replyDraft: StoredReplyDraft = {
+      version: 1,
+      quotes: [{ before: "Context first", text: "Use the filler pattern" }],
+      text: "/deslop tighten it",
+    };
+
+    // Fake timers skip the snapshot load's retry backoff (two retries, at most 1.5 s + 3 s).
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const sending = useChatStore
+      .getState()
+      .sendSlashCommand("deslop", "tighten it", "agent_xyz", { replyDraft });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await sending;
+
+    const state = entry.getState();
+    expect(eventPosts).toBe(0);
+    expect(state.failedSendDraft).toEqual({
+      conversationId: "conv_slash_rebind",
+      text: serializeReplyDraft(replyDraft),
+      files: [],
+      replyDraft,
+    });
+    expect(state.pendingUserMessages).toEqual([]);
+    expect(state.status).toBe("idle");
   });
 });
 
@@ -2358,7 +2454,7 @@ describe("chatStore — stop", () => {
     expect(controller.signal.aborted).toBe(false);
   });
 
-  it("clears local working state immediately while the interrupt ack is pending", () => {
+  it("keeps the turn stopping until the server takes the interrupt, then clears it", async () => {
     useChatStore.setState({
       conversationId: "conv_abc",
       pendingUserMessages: [
@@ -2375,6 +2471,14 @@ describe("chatStore — stop", () => {
 
     useChatStore.getState().stop();
 
+    // Until the server takes it, the agent is still working.
+    expect(useChatStore.getState()).toMatchObject({
+      stopRequested: true,
+      status: "streaming",
+      sessionStatus: "running",
+      activeResponse: { state: "streaming" },
+    });
+    await vi.waitFor(() => expect(useChatStore.getState().stopRequested).toBe(false));
     const state = useChatStore.getState();
     expect(state.pendingUserMessages).toEqual([]);
     expect(state.status).toBe("idle");
@@ -2387,7 +2491,7 @@ describe("chatStore — stop", () => {
     expect(readConversationRows()[0]?.status).toBe("idle");
   });
 
-  it("leaves a non-streaming activeResponse untouched on stop", () => {
+  it("leaves a non-streaming activeResponse untouched on stop", async () => {
     // Pins the `state === "streaming"` guard: stop() still clears the working
     // state, but must NOT overwrite a non-streaming activeResponse (dropping the
     // guard would clobber a completed response with a cancelled decoration).
@@ -2404,6 +2508,7 @@ describe("chatStore — stop", () => {
 
     useChatStore.getState().stop();
 
+    await vi.waitFor(() => expect(useChatStore.getState().stopRequested).toBe(false));
     const state = useChatStore.getState();
     expect(state.pendingUserMessages).toEqual([]);
     expect(state.status).toBe("idle");
@@ -2420,5 +2525,503 @@ describe("chatStore — stop", () => {
   it("no-op when no session is bound", () => {
     useChatStore.getState().stop();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  describe("when the interrupt doesn't land", () => {
+    function runningTurn() {
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+        status: "streaming",
+        sessionStatus: "running",
+      });
+    }
+
+    /** Answer the session's interrupt POSTs with *answer*, counting them. */
+    function answerInterrupts(answer: () => Response | Promise<Response>): { posts: number } {
+      const seen = { posts: 0 };
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).endsWith("/v1/sessions/conv_abc/events")) {
+          seen.posts += 1;
+          return Promise.resolve(answer());
+        }
+        return defaultFetchHandler(input, init);
+      });
+      return seen;
+    }
+
+    it("gives the turn back with a notice when the interrupt fails", async () => {
+      const shown = vi.spyOn(toast, "error");
+      onTestFinished(() => shown.mockRestore());
+      runningTurn();
+      answerInterrupts(() => mockResponse({}, { ok: false, status: 500 }));
+
+      useChatStore.getState().stop();
+
+      await vi.waitFor(() => expect(useChatStore.getState().stopRequested).toBe(false));
+      expect(useChatStore.getState()).toMatchObject({
+        status: "streaming",
+        sessionStatus: "running",
+        activeResponse: { state: "streaming" },
+      });
+      expect(shown).toHaveBeenCalledWith(
+        "The stop didn't reach the agent, so it's still working. Try again.",
+      );
+    });
+
+    it("says calmly that a rate-limited interrupt didn't reach the agent", async () => {
+      const shown = vi.spyOn(toast, "warning");
+      onTestFinished(() => shown.mockRestore());
+      runningTurn();
+      // A wait past the retry budget: the request layer gives up at once.
+      answerInterrupts(
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "120" },
+          }),
+      );
+
+      useChatStore.getState().stop();
+
+      await vi.waitFor(() => expect(useChatStore.getState().stopRequested).toBe(false));
+      expect(useChatStore.getState().sessionStatus).toBe("running");
+      expect(shown).toHaveBeenCalledWith(
+        "Rate limited: the stop didn't reach the agent, so it's still working. Try again shortly.",
+      );
+    });
+
+    it("sends one interrupt however often Stop is pressed while it waits", async () => {
+      runningTurn();
+      let accept = () => {};
+      const seen = answerInterrupts(
+        () =>
+          new Promise<Response>((resolve) => {
+            accept = () => resolve(mockResponse({ queued: false }));
+          }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      useChatStore.getState().stop();
+      await tick();
+
+      expect(seen.posts).toBe(1);
+      accept();
+      await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
+    });
+
+    it("resends a rate-limited stop on its own and stops once it lands", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      runningTurn();
+      const seen = answerInterrupts(() =>
+        seen.posts === 1
+          ? new Response(
+              JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }),
+              {
+                status: 429,
+                headers: { "Content-Type": "application/json", "Retry-After": "1" },
+              },
+            )
+          : mockResponse({ queued: false }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      expect(seen.posts).toBe(2);
+      expect(useChatStore.getState()).toMatchObject({
+        stopRequested: false,
+        sessionStatus: "idle",
+      });
+    });
+
+    it("gives up on a stop whose resend timer fired past its budget", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const warned = vi.spyOn(toast, "warning");
+      onTestFinished(() => warned.mockRestore());
+      runningTurn();
+      const seen = answerInterrupts(
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      // The refusal is handled and its resend scheduled (at least 1 s out).
+      await vi.advanceTimersByTimeAsync(100);
+      // A sleeping laptop: the clock moves past the budget before the timer runs.
+      const realNow = Date.now.bind(Date);
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + 61_000);
+      onTestFinished(() => clock.mockRestore());
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(seen.posts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(warned).toHaveBeenCalledTimes(1);
+    });
+
+    it("doesn't resend a refused interrupt once its turn has ended", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const warned = vi.spyOn(toast, "warning");
+      onTestFinished(() => warned.mockRestore());
+      runningTurn();
+      const seen = answerInterrupts(
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      // A resend now could only stop the next turn.
+      expect(seen.posts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(warned).not.toHaveBeenCalled();
+    });
+
+    it("keeps a refused stop through a parked turn's waiting edge", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      runningTurn();
+      const seen = answerInterrupts(
+        () =>
+          new Response(JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }), {
+            status: 429,
+            headers: { "Content-Type": "application/json", "Retry-After": "1" },
+          }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      // Parked on async work; it can resume, so the user's stop still stands.
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "waiting" });
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      expect(seen.posts).toBeGreaterThan(1);
+      expect(useChatStore.getState().stopRequested).toBe(true);
+    });
+
+    /** Refuse the session's interrupts with a 429 and accept its messages, counting both. */
+    function refuseInterrupts(): { interrupts: number; messages: number } {
+      const seen = { interrupts: 0, messages: 0 };
+      fetchMock.mockImplementation((input, init) => {
+        if (String(input).endsWith("/v1/sessions/conv_abc/events")) {
+          if (String(init?.body ?? "").includes('"interrupt"')) {
+            seen.interrupts += 1;
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({ error: { code: "rate_limited", message: "slow down" } }),
+                {
+                  status: 429,
+                  headers: { "Content-Type": "application/json", "Retry-After": "1" },
+                },
+              ),
+            );
+          }
+          seen.messages += 1;
+          return Promise.resolve(mockResponse({ queued: false }));
+        }
+        return defaultFetchHandler(input, init);
+      });
+      return seen;
+    }
+
+    it("drops a refused stop once the user starts the next turn from waiting", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      runningTurn();
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "waiting" });
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      await useChatStore.getState().send("next task", "agent_xyz");
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      // A resend now could only stop the turn the user just started.
+      expect(seen.messages).toBe(1);
+      expect(seen.interrupts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+    });
+
+    it("drops a refused stop once a later turn is running", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      runningTurn();
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_2",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(seen.interrupts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+    });
+
+    it("drops a stop sent before its turn's id once a later turn runs", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      // Just sent: the latch is on, but no response id has arrived yet.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: null,
+        status: "streaming",
+        sessionStatus: "idle",
+      });
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_1",
+      });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "waiting" });
+      // Another client starts the next turn.
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_2",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(seen.interrupts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+    });
+
+    it("drops a stop, saying so, when its turn comes back from waiting as one it can't confirm", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const noticed = vi.spyOn(toast, "info");
+      onTestFinished(() => noticed.mockRestore());
+      // A native turn whose status edges name no response.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: null,
+        status: "idle",
+        sessionStatus: "running",
+      });
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "waiting" });
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      // A bare running edge: the same turn resuming, or another client's next one.
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "running" });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(seen.interrupts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(noticed).toHaveBeenCalledWith(
+        "Couldn't confirm the stop reached the agent. If it's still working, press Interrupt again.",
+      );
+    });
+
+    it("keeps a stop through waiting when its own turn resumes", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: { responseId: "resp_1", state: "streaming", error: null },
+        status: "streaming",
+        sessionStatus: "running",
+      });
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "waiting",
+        responseId: "resp_1",
+      });
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_1",
+      });
+      await vi.advanceTimersByTimeAsync(3_000);
+
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      expect(seen.interrupts).toBeGreaterThanOrEqual(2);
+    });
+
+    it("ties a stop to the running turn, not a finished one still on screen", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      // Turn A finished and stays on screen; another client's turn B runs, its id not yet seen.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: { responseId: "resp_a", state: "completed", error: null },
+        status: "idle",
+        sessionStatus: "running",
+      });
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_b",
+      });
+      // B is the turn the stop was for: it keeps stopping and goes again.
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      expect(seen.interrupts).toBeGreaterThanOrEqual(2);
+      const sent = seen.interrupts;
+      // Only a later turn C ends it.
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_c",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(seen.interrupts).toBe(sent);
+    });
+
+    it("doesn't carry a stop pressed after its turn ended into another client's turn", async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      // Reopened after its turn ended: only background work is left, with no turn id.
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        activeResponse: null,
+        status: "idle",
+        sessionStatus: "waiting",
+        backgroundTaskCount: 1,
+      });
+      const seen = refuseInterrupts();
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.interrupts).toBe(1));
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      // Another client starts the next turn while the stop waits out its limit.
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_abc",
+        status: "running",
+        responseId: "resp_2",
+      });
+      await vi.advanceTimersByTimeAsync(10_000);
+
+      expect(seen.interrupts).toBe(1);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+    });
+
+    it("leaves a newer stop alone when an older interrupt fails late", async () => {
+      const failed = vi.spyOn(toast, "error");
+      onTestFinished(() => failed.mockRestore());
+      runningTurn();
+      const answers: ((response: Response) => void)[] = [];
+      const seen = answerInterrupts(
+        () =>
+          new Promise<Response>((resolve) => {
+            answers.push(resolve);
+          }),
+      );
+
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(1));
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      // The next turn starts, and the user stops it too.
+      useChatStore.setState({
+        status: "streaming",
+        sessionStatus: "running",
+        activeResponse: { responseId: "resp_2", state: "streaming", error: null },
+      });
+      useChatStore.getState().stop();
+      await vi.waitFor(() => expect(seen.posts).toBe(2));
+      answers[0]!(mockResponse({}, { ok: false, status: 500 }));
+      await tick();
+      await tick();
+
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      expect(failed).not.toHaveBeenCalled();
+      answers[1]!(mockResponse({ queued: false }));
+      await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
+    });
+
+    it("leaves a turn that ended on its own, and its next one, alone", async () => {
+      runningTurn();
+      let accept = () => {};
+      answerInterrupts(
+        () =>
+          new Promise<Response>((resolve) => {
+            accept = () => resolve(mockResponse({ queued: false }));
+          }),
+      );
+
+      useChatStore.getState().stop();
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "idle" });
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      // A new turn starts before the old interrupt's answer arrives.
+      useChatStore.setState({
+        status: "streaming",
+        sessionStatus: "running",
+        activeResponse: { responseId: "resp_2", state: "streaming", error: null },
+      });
+      accept();
+      await tick();
+      await tick();
+
+      expect(useChatStore.getState()).toMatchObject({
+        sessionStatus: "running",
+        activeResponse: { responseId: "resp_2", state: "streaming" },
+      });
+    });
   });
 });

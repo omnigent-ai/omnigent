@@ -51,6 +51,9 @@ function renderConsole(t, { scrollHeight }) {
     open() {}
     write() {}
   };
+  dom.window.ResizeObserver = class ResizeObserver {
+    observe() {}
+  };
   dom.window.FitAddon = {
     FitAddon: class FitAddon {
       fit() {}
@@ -289,22 +292,29 @@ it("counts down on success and dismisses the popup after ten seconds", (t) => {
   assert.equal(cleared, true);
 });
 
-it("retries from the error button and restores cancellation while connecting", (t) => {
+it("offers retry and cancel after a failure and cancellation while connecting", (t) => {
   const page = renderConsole(t, { scrollHeight: 320 });
   const { document, events } = page;
-  const button = document.getElementById("cancel");
+  const cancel = document.getElementById("cancel");
+  const retry = document.getElementById("confirm");
   events.Started({ login: false, command: "runner connect" });
   events.Done({ ok: false, error: "Connection timed out." });
-  assert.equal(button.textContent.trim(), "Retry");
-  assert.ok(button.querySelector("svg"));
-  button.click();
+  assert.equal(retry.hidden, false);
+  assert.equal(retry.textContent.trim(), "Retry");
+  assert.ok(retry.querySelector("svg"));
+  assert.equal(cancel.textContent, "Cancel");
+  retry.click();
   assert.equal(page.confirmations, 1);
   assert.equal(page.cancellations, 0);
   events.Started({ login: false, command: "runner connect" });
   assert.equal(document.body.dataset.result, undefined);
-  assert.equal(button.textContent, "Cancel connection");
-  button.click();
+  assert.equal(cancel.textContent, "Cancel connection");
+  cancel.click();
   assert.equal(page.cancellations, 1);
+  events.Done({ ok: false, error: "Connection timed out." });
+  cancel.click();
+  assert.equal(page.cancellations, 2);
+  assert.equal(page.confirmations, 1);
 });
 
 /** A fake Electron world: BrowserWindow + ipcMain + a controllable connect. */

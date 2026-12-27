@@ -15,7 +15,12 @@ from typing import Any
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import SqlProjectTicket, workspace_scope
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlProjectTicket,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import (
     EventActor,
@@ -26,6 +31,8 @@ from omnigent.factory.ticket_store import (
     TicketStoreError,
     ticket_filter,
 )
+from omnigent.factory.work_rules import software_template
+from omnigent.stores.project_store.sqlalchemy_store import encode_config
 from tests._helpers.statements import recorded_statements
 
 ACTOR = EventActor(user_id="filer@example.com")
@@ -52,6 +59,37 @@ def _default_workspace() -> Iterator[None]:
         yield
 
 
+def _ensure_project(
+    store: SqlAlchemyProjectTicketStore, project: str, *, with_kinds: bool = False
+) -> None:
+    workspace_id = current_workspace_id()
+    with store._engine.begin() as connection:
+        if (
+            connection.scalar(
+                sa.select(SqlProject.id).where(
+                    SqlProject.workspace_id == workspace_id,
+                    SqlProject.id == project,
+                )
+            )
+            is None
+        ):
+            connection.execute(
+                sa.insert(SqlProject).values(
+                    workspace_id=workspace_id,
+                    id=project,
+                    name=f"Filter reads {project[:8]}",
+                    user_id=None,
+                    created_at=0,
+                    updated_at=None,
+                    config=encode_config(
+                        {"factory": {"work_rules": software_template().document()}}
+                    )
+                    if with_kinds
+                    else None,
+                )
+            )
+
+
 def _seed(
     store: SqlAlchemyProjectTicketStore,
     project: str,
@@ -61,6 +99,7 @@ def _seed(
 ) -> list[tuple[Ticket, str | None]]:
     """Tickets in three stages, each block of three holding one owner in every stage, six
     to a timestamp so ties break on id; each with the owner it should project."""
+    _ensure_project(store, project, with_kinds=group == "kind")
     now = [0]
     seeded = []
     with monkeypatch.context() as patch:
@@ -115,9 +154,11 @@ def _by_id(statement: str) -> bool:
     return "project_tickets.id IN (" in statement
 
 
-@pytest.mark.parametrize("value", [PEOPLE[0], PEOPLE[1], ""])
+@pytest.mark.parametrize("value", [PEOPLE[0], PEOPLE[1], "", PEOPLE, (PEOPLE[0], "")])
 def test_filtered_pages_hold_every_match_once(
-    store: SqlAlchemyProjectTicketStore, monkeypatch: pytest.MonkeyPatch, value: str
+    store: SqlAlchemyProjectTicketStore,
+    monkeypatch: pytest.MonkeyPatch,
+    value: str | tuple[str, ...],
 ) -> None:
     project = uuid.uuid4().hex
     seeded = _seed(store, project, monkeypatch)
@@ -129,7 +170,7 @@ def test_filtered_pages_hold_every_match_once(
             [
                 ticket
                 for ticket, owner in seeded
-                if owner == wanted.value and stage in (None, ticket.stage_id)
+                if owner in (wanted.values or (wanted.value,)) and stage in (None, ticket.stage_id)
             ]
         )
 
@@ -341,6 +382,7 @@ def test_owners_are_exact_canonical_ids(
         assert store._dialect == "mysql" and store.filter_groups() == ("kind",)
         return
     project = uuid.uuid4().hex
+    _ensure_project(store, project)
     owners = ["BuildBot", "buildbot", "pat@example.com", "pát@example.com", "none", "NONE"]
     for owner in [*owners, None]:
         store.create_ticket(
@@ -481,7 +523,9 @@ def _filtered_reads(
                 project, stage_id="open", after=first.next_cursor, limit=1, **{group: lane}
             )
     store.list_tickets(project, stage_ids=STAGES[:2], limit=1, **{group: value})
-    store.filter_lanes(project, group)
+    lanes = store.filter_lanes(project, group)
+    if group == "kind":
+        assert set(lanes.values) == {"bug", "feature"} and lanes.has_none
     store.filter_counts(project, group, [value, ""], ["open"], cap=5)
 
 

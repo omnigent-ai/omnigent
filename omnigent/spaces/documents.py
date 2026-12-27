@@ -41,7 +41,9 @@ Guarantees
   absent, or the head still equals ``if_version``) holds, so a retry is never
   applied twice. Retries that arrive after other writers advanced the record are
   answered from the ``StoreLimits.idempotency_window`` most recent revisions;
-  older ones fail closed with :class:`Conflict`. Re-creating a tombstoned record also
+  older ones fail closed with :class:`Conflict`. A revision may list the operations of
+  the revisions before it (``recent_operations``); a complete list answers that check from
+  the newest revision alone. Re-creating a tombstoned record also
   checks an index of the record's creates (``.creates``), so a late retry of a create
   cannot bring a deleted record back, without reading its history. A create notes itself
   in that index after its revision commits; a writer that stopped in between leaves only
@@ -109,13 +111,15 @@ import math
 import posixpath
 import re
 import threading
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
+from omnigent.server.feature_flags import space_operation_history_enabled
 from omnigent.spaces.changes import ChangeLog
 from omnigent.stores.space_store import (
+    BatchResult,
     CapacityExceeded,
     Conflict,
     CorruptData,
@@ -124,6 +128,7 @@ from omnigent.stores.space_store import (
     SpaceFiles,
     StoreError,
 )
+from omnigent.stores.space_store.deadline import unfenced
 
 __all__ = [
     "DEFAULT_LIMITS",
@@ -176,6 +181,13 @@ _MAX_ROOT_PATH_LENGTH: Final = 1024
 _MAX_JSON_INTEGER: Final = 2**53 - 1
 # Bytes reserved for the page wrapper and a cursor when sizing a page.
 _PAGE_OVERHEAD_BYTES: Final = 320
+
+# Request kinds of a head read's steps (see ImmutableDocumentStore._head_steps):
+# a JSON file's content, or a directory's child names.
+_HEAD_READ: Final = "read"
+_HEAD_LIST: Final = "list"
+# Maximum order entries and their record heads read per bulk window.
+_LIST_BULK_WINDOW: Final = 8
 # Capacity slots one new record probes; enough that a collection fills nearly to its limit.
 _CAPACITY_PROBES: Final = 64
 # The characters a record ID starts with, in sort order; reclaim starts its search at one.
@@ -204,6 +216,11 @@ _ENVELOPE_KEYS: Final = frozenset(
         "digest",
     }
 )
+# Optional: the operations of the revisions before this one, newest first, as
+# ``{"complete": bool, "operations": [[operation_id, digest], ...]}``. Complete means it
+# lists every revision of the writer's window, so a retry check can trust it alone. A
+# malformed one is read as no list.
+_RECENT_OPERATIONS: Final = "recent_operations"
 
 
 # ---------------------------------------------------------------------------
@@ -263,10 +280,34 @@ DEFAULT_LIMITS: Final = StoreLimits()
 class WriteOutcome:
     """Set by a document write (``create`` or ``replace``) that wrote its revision.
 
-    A replay of an earlier identical request leaves it unset.
+    A replay of an earlier identical request leaves it unset. *on_created* runs on the writing
+    thread the moment the revision commits, before any bookkeeping after it can fail or stall.
     """
 
     created: bool = False
+    on_created: Callable[[], None] | None = None
+
+    def mark_created(self) -> None:
+        self.created = True
+        if self.on_created is not None:
+            self.on_created()
+
+
+@dataclass
+class OperationLookup:
+    """One write's search of a record's recent history for its operation ID.
+
+    :meth:`ImmutableDocumentStore.answer` fills it in; the write that follows passes it back
+    and skips the same search while the record's newest revision is still the one searched
+    from. Revisions are digest-chained, so the same newest revision means the same history.
+    """
+
+    directory: str | None = None
+    operation_id: str | None = None
+    head_number: int = 0
+    head_digest: str | None = None
+    depth: int = 0
+    found: _Revision | None = None
 
 
 @dataclass(frozen=True)
@@ -354,6 +395,11 @@ class _Revision:
     operation_id: str
     request_digest: str
     digest: str
+    # The (operation_id, digest) of the revisions before this one, newest first.
+    recent_operations: tuple[tuple[str, str], ...] | None = None
+    operations_complete: bool = False
+    # A list was stored but is malformed; reads ignore it and verify_record reports it.
+    operations_malformed: bool = False
 
 
 @dataclass(frozen=True)
@@ -375,6 +421,14 @@ class _Head:
 # The store defines a ``list`` method, which would shadow the builtin in class-level annotations.
 _IntList = list[int]
 _StrList = list[str]
+_AnyList = list[Any]
+
+# One record's head as file requests a driver answers (see
+# ImmutableDocumentStore._head_steps): each yielded (kind, path) is answered with
+# that read's BatchResult, and the generator returns the head, or raises what
+# reading it alone raises.
+_HeadStep = tuple[str, str]
+_HeadSteps = Generator[_HeadStep, BatchResult, Any]
 
 
 def _expect_document(result: Document | DeleteResult) -> Document:
@@ -492,13 +546,20 @@ class ImmutableDocumentStore:
         limits: StoreLimits = DEFAULT_LIMITS,
         clock: Callable[[], datetime] | None = None,
         track_changes: bool = False,
+        committed: Callable[[str, str, str, bool], None] | None = None,
     ) -> None:
+        """
+        :param committed: Called as ``committed(collection, record_id, version, deleted)`` after
+            each write that commits a revision. A replay of an earlier write commits nothing and
+            calls nothing.
+        """
         self._files = files
         self._root = _normalize_root(root_path)
         self._limits = limits
         self._clock = clock or (lambda: datetime.now(UTC))
         # Set for the roots a space's data is read and written through (see changes.py).
         self._changes = ChangeLog(files, self._root) if track_changes else None
+        self._committed = committed
 
     @property
     def limits(self) -> StoreLimits:
@@ -558,18 +619,33 @@ class ImmutableDocumentStore:
             raise InvalidInput("The requested version does not match its stored revision")
         return head.first_digest, revision.generation
 
-    def list(self, collection: str, limit: int = 100, cursor: str | None = None) -> DocumentPage:
+    def list(
+        self, collection: str, limit: int = 100, cursor: str | None = None, *, bulk: bool = False
+    ) -> DocumentPage:
         """One page of live documents in the order they were first created; not a snapshot.
 
         Walks the collection's order (``.order``), whose entries are addressed by number,
         so a page reads at most ``max_scan_per_list`` entries and their records however
         many records, or deleted ones, the collection holds, and never lists the
         collection's directory.
+
+        With ``bulk``, and only where the store declares native batching
+        (:attr:`~omnigent.stores.space_store.SpaceFiles.batches_reads`), the same
+        page is read through the files' batch hooks in windows capped by the
+        page's remaining item and scan budgets — a byte stop may leave one
+        window read ahead; a store without it reads exactly as it always has, so
+        ``bulk`` never costs one. See :class:`_BulkListReader` for what the
+        windows read ahead and what they never may.
         """
         _validate_identifier(collection, "collection")
         if type(limit) is not int or not 1 <= limit <= self._limits.max_list_limit:
             raise InvalidInput(f"limit must be an integer in 1..{self._limits.max_list_limit}")
         last = self._decode_cursor(cursor, collection) if cursor is not None else 0
+        reader = (
+            _BulkListReader(self, collection)
+            if bulk and self._files.batches_reads
+            else _SingleListReader(self)
+        )
         items: list[Document] = []
         page_bytes = _PAGE_OVERHEAD_BYTES
         more = True
@@ -577,13 +653,21 @@ class ImmutableDocumentStore:
         while len(items) < limit:
             if scanned >= self._limits.max_scan_per_list:
                 break
-            entry = self._order_entry(collection, last + 1)
+            # A window never reads past the page's remaining item and scan
+            # budgets, so its look-ahead grows with what the page can still use;
+            # a byte stop may leave this one window read ahead.
+            window = min(
+                _LIST_BULK_WINDOW,
+                limit - len(items),
+                self._limits.max_scan_per_list - scanned,
+            )
+            entry = reader.order_entry(collection, last + 1, window)
             if entry is None:
                 more = False
                 break
             scanned += 1
             ref = self._ref(collection, entry[0])
-            head = self._load_head(ref)
+            head = reader.head(last + 1, ref, window)
             if (
                 head is not None
                 and head.first_digest == entry[1]
@@ -618,6 +702,21 @@ class ImmutableDocumentStore:
             raw = self._files.read_json(self._order_path(collection, number))
         except NotFound:
             return None
+        return self._order_entry_of(collection, number, BatchResult(value=raw))
+
+    def _order_entry_of(
+        self, collection: str, number: int, outcome: BatchResult
+    ) -> tuple[str, str] | None:
+        """Entry *number* from its read's outcome: ``None`` when the entry is absent.
+
+        The bulk list page parses its batched order-entry reads with this, so a
+        damaged entry surfaces when the page reaches it, exactly as reading the
+        entry alone does."""
+        if outcome.error is not None:
+            if isinstance(outcome.error, NotFound):
+                return None
+            raise outcome.error
+        raw = outcome.value
         doc_id, first = raw.get("id"), raw.get("first")
         if (
             not isinstance(doc_id, str)
@@ -683,9 +782,26 @@ class ImmutableDocumentStore:
         if self._count_revisions(ref) != head.count:
             raise self._corrupt(ref, "revision numbering has a gap or duplicate")
         successor = head.latest
+        # Newer revisions whose operation lists may still name the ones read next.
+        listing: list[_Revision] = [head.latest]
+        if head.latest.operations_malformed:
+            raise self._corrupt(ref, f"revision {head.count} has an invalid operation list")
         for number in range(head.count - 1, 0, -1):
             revision = self._read_revision(ref, number)
             self._check_link(ref, revision, successor)
+            if revision.operations_malformed:
+                raise self._corrupt(ref, f"revision {number} has an invalid operation list")
+            for newer in listing:
+                listed = newer.recent_operations or ()
+                offset = newer.revision - 1 - number
+                if offset < len(listed) and listed[offset] != (
+                    revision.operation_id,
+                    revision.digest,
+                ):
+                    raise self._corrupt(
+                        ref, f"revision {newer.revision} lists revision {number} wrongly"
+                    )
+            listing = [*listing[-self._limits.idempotency_window :], revision]
             successor = revision
         return RecordSummary(
             revisions=head.count,
@@ -705,10 +821,12 @@ class ImmutableDocumentStore:
         actor: str,
         *,
         outcome: WriteOutcome | None = None,
+        lookup: OperationLookup | None = None,
     ) -> Document:
         """Create a document, or answer an identical earlier create.
 
         With *outcome*, its ``created`` is set only by the call that wrote the document.
+        *lookup* is the one :meth:`answer` filled in for this request.
         """
         ref = self._ref(collection, id)
         clean = self._validate_value(value)
@@ -737,12 +855,12 @@ class ImmutableDocumentStore:
         if head is None:
             claim = self._ensure_record_capacity(collection, id)
         else:
-            replay = self._find_operation(ref, head, operation_id, 2)
+            replay = self._find_operation(ref, head, operation_id, 2, lookup)
             if replay is not None:
                 return _expect_document(self._replay_create(ref, head, replay, digest))
             if head.latest.kind != _DELETE:
                 replay = self._find_operation(
-                    ref, head, operation_id, self._limits.idempotency_window
+                    ref, head, operation_id, self._limits.idempotency_window, lookup
                 )
                 if replay is not None:
                     return _expect_document(self._replay_create(ref, head, replay, digest))
@@ -754,7 +872,7 @@ class ImmutableDocumentStore:
             # Re-creating over a tombstone: the same operation may have created an earlier
             # generation, which the record's index of creates finds in one read.
             replay = self._find_operation(
-                ref, head, operation_id, self._limits.idempotency_window
+                ref, head, operation_id, self._limits.idempotency_window, lookup
             ) or self._indexed_create(ref, head, operation_id)
             if replay is not None:
                 return _expect_document(self._replay_create(ref, head, replay, digest))
@@ -782,6 +900,7 @@ class ImmutableDocumentStore:
         actor: str,
         *,
         outcome: WriteOutcome | None = None,
+        lookup: OperationLookup | None = None,
     ) -> Document:
         ref = self._ref(collection, id)
         clean = self._validate_value(value)
@@ -798,12 +917,19 @@ class ImmutableDocumentStore:
         )
         return _expect_document(
             self._mutate_existing(
-                ref, _REPLACE, clean, if_version, operation_id, actor, digest, outcome
+                ref, _REPLACE, clean, if_version, operation_id, actor, digest, outcome, lookup
             )
         )
 
     def delete(
-        self, collection: str, id: str, if_version: str, operation_id: str, actor: str
+        self,
+        collection: str,
+        id: str,
+        if_version: str,
+        operation_id: str,
+        actor: str,
+        *,
+        lookup: OperationLookup | None = None,
     ) -> DeleteResult:
         ref = self._ref(collection, id)
         _validate_operation_id(operation_id)
@@ -817,7 +943,9 @@ class ImmutableDocumentStore:
             value=None,
             has_value=False,
         )
-        result = self._mutate_existing(ref, _DELETE, None, if_version, operation_id, actor, digest)
+        result = self._mutate_existing(
+            ref, _DELETE, None, if_version, operation_id, actor, digest, lookup=lookup
+        )
         if not isinstance(result, DeleteResult):
             raise CorruptData(
                 "delete resolved to a non-delete revision", collection=collection, doc_id=id
@@ -833,13 +961,16 @@ class ImmutableDocumentStore:
         if_version: str | None,
         operation_id: str,
         actor: str,
+        *,
+        lookup: OperationLookup | None = None,
     ) -> Document | DeleteResult | None:
         """Answer a write without writing it: ``None`` when it would change the record.
 
         A retry of an earlier identical write gets that write's receipt, and a write that
         can't land gets the error it would get (``Conflict``, ``NotFound``). A caller that
         keeps derived state about records (rules) uses this to tell those apart from a
-        write that changes something, which it must plan for first.
+        write that changes something, which it must plan for first. *lookup* is filled in
+        with the history search, for the write that follows to pass back.
         """
         if kind not in (_CREATE, _REPLACE, _DELETE):
             raise InvalidInput(f"unknown write kind {kind!r}")
@@ -868,7 +999,9 @@ class ImmutableDocumentStore:
                         "document is being removed; retry shortly", reason="concurrent_write"
                     )
                 return None
-            replay = self._find_operation(ref, head, operation_id, self._limits.idempotency_window)
+            replay = self._find_operation(
+                ref, head, operation_id, self._limits.idempotency_window, lookup
+            )
             if replay is None and head.latest.kind == _DELETE:
                 replay = self._indexed_create(ref, head, operation_id)
             if replay is not None:
@@ -882,7 +1015,9 @@ class ImmutableDocumentStore:
             return None
         if head is None:
             raise NotFound("document does not exist")
-        replay = self._find_operation(ref, head, operation_id, self._limits.idempotency_window)
+        replay = self._find_operation(
+            ref, head, operation_id, self._limits.idempotency_window, lookup
+        )
         if replay is not None:
             return self._replay(ref, replay, digest)
         if head.latest.kind in _GONE:
@@ -937,12 +1072,15 @@ class ImmutableDocumentStore:
         actor: str,
         digest: str,
         outcome: WriteOutcome | None = None,
+        lookup: OperationLookup | None = None,
     ) -> Document | DeleteResult:
         head = self._check_version_token(if_version, ref, self._load_head(ref))
         # The whole replay window, even when the caller names the current version: an
         # operation ID used a few revisions ago for something else is reuse, refused, and
         # its first request keeps its replay.
-        replay = self._find_operation(ref, head, operation_id, self._limits.idempotency_window)
+        replay = self._find_operation(
+            ref, head, operation_id, self._limits.idempotency_window, lookup
+        )
         if replay is not None:
             return self._replay(ref, replay, digest)
         current = self._version_of(ref, head.latest)
@@ -1059,6 +1197,10 @@ class ImmutableDocumentStore:
         }
         if kind not in _GONE:
             body["value"] = copy.deepcopy(value)
+        if space_operation_history_enabled():
+            body[_RECENT_OPERATIONS] = self._recent_operations(
+                None if head is None else head.latest, number
+            )
         body["digest"] = compute_envelope_digest(body)
         if head is None:
             # Listed in the collection's order before it exists: an entry whose record never
@@ -1076,20 +1218,30 @@ class ImmutableDocumentStore:
             ) from None
         if outcome is not None:
             # Only the create-only write above can make the document; a replay never does.
-            outcome.created = True
-        if kind == _CREATE:
-            self._index_create(ref, operation_id, number)
-        if self._changes is not None and kind in _CHANGING:
-            # Noted once the revision is committed, so a reader never passes a note whose
-            # write is still pending. A crash in between is covered by the periodic re-read.
-            try:
-                self._changes.note(ref.collection)
-            except (StoreError, OSError):
-                # The write is committed; its change is left to the periodic re-read.
-                _log.warning(
-                    "could not note a committed change in %s", ref.collection, exc_info=True
-                )
-        return self._result(ref, self._parse_revision(ref, body, number))
+            outcome.mark_created()
+        revision = self._parse_revision(ref, body, number)
+        if self._committed is not None and kind in _CHANGING:
+            # Right after the commit, before the index write: a failure of that write must not
+            # hide a change that already committed.
+            self._committed(
+                ref.collection, ref.doc_id, self._version_of(ref, revision), kind in _GONE
+            )
+        # The write is committed: what follows is bookkeeping, run without the write's deadline
+        # and ownership fence, so a fence that ends now cannot fail a done write.
+        with unfenced():
+            if kind == _CREATE:
+                self._index_create(ref, operation_id, number)
+            if self._changes is not None and kind in _CHANGING:
+                # Noted once the revision is committed, so a reader never passes a note whose
+                # write is still pending. A crash in between is covered by the periodic re-read.
+                try:
+                    self._changes.note(ref.collection)
+                except (StoreError, OSError):
+                    # The write is committed; its change is left to the periodic re-read.
+                    _log.warning(
+                        "could not note a committed change in %s", ref.collection, exc_info=True
+                    )
+        return self._result(ref, revision)
 
     @contextlib.contextmanager
     def record_lock(self, collection: str, id: str) -> Iterator[bool]:
@@ -1159,9 +1311,40 @@ class ImmutableDocumentStore:
         )
 
     def _find_operation(
+        self,
+        ref: _Ref,
+        head: _Head,
+        operation_id: str,
+        depth: int,
+        lookup: OperationLookup | None = None,
+    ) -> _Revision | None:
+        """Newest revision written by ``operation_id`` among the last ``depth`` revisions.
+
+        A *lookup* made from this same newest revision answers without reading; otherwise
+        it is filled in with this search.
+        """
+        if (
+            lookup is not None
+            and lookup.directory == ref.directory
+            and lookup.operation_id == operation_id
+            and lookup.head_number == head.count
+            and lookup.head_digest == head.latest.digest
+            and lookup.depth >= depth
+        ):
+            found = lookup.found
+            return found if found is not None and found.revision > head.count - depth else None
+        found = self._walk_for_operation(ref, head, operation_id, depth)
+        if lookup is not None:
+            lookup.directory, lookup.operation_id = ref.directory, operation_id
+            lookup.head_number, lookup.head_digest = head.count, head.latest.digest
+            lookup.depth, lookup.found = depth, found
+        return found
+
+    def _walk_for_operation(
         self, ref: _Ref, head: _Head, operation_id: str, depth: int
     ) -> _Revision | None:
-        """Newest revision written by ``operation_id`` among the last ``depth`` revisions."""
+        if self._lists_window(head, depth):
+            return self._listed_operation(ref, head, operation_id, depth)
         known = {head.count: head.latest}
         if head.previous is not None:
             known[head.count - 1] = head.previous
@@ -1174,6 +1357,56 @@ class ImmutableDocumentStore:
                 return revision
             successor = revision
         return None
+
+    def _lists_window(self, head: _Head, depth: int) -> bool:
+        """Whether the newest revision's complete operation list covers the last *depth*."""
+        listed = head.latest.recent_operations
+        return (
+            listed is not None
+            and head.latest.operations_complete
+            and len(listed) >= min(depth - 1, head.count - 1)
+        )
+
+    def _listed_operation(
+        self, ref: _Ref, head: _Head, operation_id: str, depth: int
+    ) -> _Revision | None:
+        """:meth:`_find_operation` answered from the newest revision's list: a revision is
+        read only when the operation is listed, and must be the one listed."""
+        if head.latest.operation_id == operation_id:
+            return head.latest
+        listed = head.latest.recent_operations or ()
+        for offset, (listed_id, listed_digest) in enumerate(listed[: depth - 1]):
+            if listed_id != operation_id:
+                continue
+            number = head.count - 1 - offset
+            revision = (
+                head.previous
+                if offset == 0 and head.previous is not None
+                else self._read_revision(ref, number)
+            )
+            if revision.digest != listed_digest or revision.operation_id != operation_id:
+                raise self._corrupt(
+                    ref, f"revision {number} is not the one revision {head.count} lists"
+                )
+            return revision
+        return None
+
+    def _recent_operations(self, previous: _Revision | None, number: int) -> dict[str, Any]:
+        """The operation list revision *number* carries, built from the one before it.
+
+        A predecessor without a list (written with the flag off, or before lists existed)
+        starts a new one, marked incomplete until it reaches the window or revision 1.
+        """
+        cap = self._limits.idempotency_window - 1
+        if previous is None:
+            entries: list[tuple[str, str]] = []
+        else:
+            earlier = previous.recent_operations or ()
+            entries = [(previous.operation_id, previous.digest), *earlier][:cap]
+        return {
+            "complete": len(entries) == min(cap, number - 1),
+            "operations": [list(entry) for entry in entries],
+        }
 
     def _replay_create(
         self, ref: _Ref, head: _Head, revision: _Revision, digest: str
@@ -1246,20 +1479,27 @@ class ImmutableDocumentStore:
         Read without the record's lock, a writer adding a revision between the probes and
         the listing can make a sound record look damaged. A read that finds damage is
         therefore taken once more under the lock writers hold, and only damage seen there
-        is reported. A thread already holding a record lock reads again without it instead,
-        because the lock files are shared by several records.
+        is reported.
         """
         try:
             return self._read_head(ref)
         except CorruptData:
-            if getattr(_HELD_RECORD_LOCKS, "depth", 0):
-                return self._read_head(ref)
-            with self._record_lock(ref) as held:
-                if not held:
-                    raise Conflict(
-                        "document is busy; retry shortly", reason="concurrent_write"
-                    ) from None
-                return self._read_head(ref)
+            return self._retry_head_under_lock(ref)
+
+    def _retry_head_under_lock(self, ref: _Ref) -> _Head | None:
+        """Re-read a record whose optimistic read reported damage, under the lock its
+        writers hold, so a writer still changing it is waited out or reported busy.
+        A thread already holding a record lock reads again without it instead,
+        because the lock files are shared by several records.
+        """
+        if getattr(_HELD_RECORD_LOCKS, "depth", 0):
+            return self._read_head(ref)
+        with self._record_lock(ref) as held:
+            if not held:
+                raise Conflict(
+                    "document is busy; retry shortly", reason="concurrent_write"
+                ) from None
+            return self._read_head(ref)
 
     def _read_head(self, ref: _Ref) -> _Head | None:
         """The record's newest revision and the one before it, verified against each other.
@@ -1269,65 +1509,126 @@ class ImmutableDocumentStore:
         costs about ``2 * log2(segments)`` file reads and one listing of at most a segment
         however long the history grows. Checking every revision is :meth:`verify_record`'s
         job.
+
+        The reads are the steps of :meth:`_head_steps`, answered one at a time here;
+        :meth:`_load_heads` answers many records' steps together.
+        """
+        return self._drive_head(self._head_steps(ref))
+
+    def _drive_head(self, steps: _HeadSteps) -> _Head | None:
+        """Answer one record's head steps one request at a time, as reading it alone does."""
+        try:
+            kind, path = next(steps)  # a generator starts with send(None)
+        except StopIteration as finished:
+            return finished.value
+        while True:
+            if kind is _HEAD_READ:
+                try:
+                    answer = BatchResult(value=self._files.read_json(path))
+                except Exception as error:  # noqa: BLE001 - reported to the steps
+                    answer = BatchResult(error=error)
+            else:
+                try:
+                    answer = BatchResult(value=self._files.list_paths(path))
+                except Exception as error:  # noqa: BLE001 - reported to the steps
+                    answer = BatchResult(error=error)
+            try:
+                kind, path = steps.send(answer)
+            except StopIteration as finished:
+                return finished.value
+
+    def _head_steps(self, ref: _Ref) -> _HeadSteps:
+        """One record's head as a sequence of file requests a driver answers.
+
+        Each yielded ``(kind, path)`` asks the driver for one read — a JSON file
+        (:data:`_HEAD_READ`) or a directory's child names (:data:`_HEAD_LIST`) — and
+        the value sent back is that read's :class:`BatchResult`. The steps are the
+        ones :meth:`_read_head`'s docstring describes, in the same order, so a driver
+        that answers them one at a time reads exactly what reading the record alone
+        reads, and :meth:`_load_heads`, which answers many records' steps together,
+        changes only which reads are in flight at once, never a record's own reads.
         """
         seen: dict[int, Any] = {}
-        count = self._find_count(ref, seen)
+        count = yield from self._find_count_steps(ref, seen)
         if count == 0:
             return None
 
-        def revision(number: int) -> _Revision:
+        def revision(number: int) -> _HeadSteps:
             if number in seen:
                 return self._parse_revision(ref, seen[number], number)
-            return self._read_revision(ref, number)
+            raw = yield from self._read_revision_steps(ref, number)
+            return self._parse_revision(ref, raw, number)
 
-        latest = revision(count)
+        latest = yield from revision(count)
         previous = None
         if count > 1:
-            previous = revision(count - 1)
+            previous = yield from revision(count - 1)
             self._check_link(ref, previous, latest)
-        first = latest if count == 1 else revision(1)
+        first = latest if count == 1 else (yield from revision(1))
         return _Head(count=count, latest=latest, previous=previous, first_digest=first.digest)
 
-    def _revision_exists(self, ref: _Ref, number: int, seen: dict[int, Any] | None = None) -> bool:
-        try:
-            raw = self._files.read_json(self._revision_path(ref, number))
-        except NotFound:
-            return False
-        if seen is not None:
-            seen[number] = raw
+    def _read_revision_steps(self, ref: _Ref, number: int) -> _HeadSteps:
+        """One revision's raw JSON, with :meth:`_read_revision`'s rule for a file that
+        cannot be read."""
+        outcome = yield (_HEAD_READ, self._revision_path(ref, number))
+        if outcome.error is not None:
+            if isinstance(outcome.error, NotFound):
+                raise self._missing_revision(ref, number) from None
+            raise outcome.error
+        return outcome.value
+
+    def _revision_probe(self, ref: _Ref, number: int, seen: dict[int, Any]) -> _HeadSteps:
+        """Whether revision *number* exists, remembering the raw one it reads.
+
+        The probes that find a record's newest segment each read one revision and keep
+        it, so the head never reads a revision a probe already brought."""
+        outcome = yield (_HEAD_READ, self._revision_path(ref, number))
+        if outcome.error is not None:
+            if isinstance(outcome.error, NotFound):
+                return False
+            raise outcome.error
+        seen[number] = outcome.value
         return True
 
-    def _find_count(self, ref: _Ref, seen: dict[int, Any]) -> int:
+    def _list_steps(self, path: str) -> _HeadSteps:
+        """One directory's child names, raising its read's error."""
+        outcome = yield (_HEAD_LIST, path)
+        if outcome.error is not None:
+            raise outcome.error
+        return outcome.value
+
+    def _find_count_steps(self, ref: _Ref, seen: dict[int, Any]) -> _HeadSteps:
+        """How many revisions the record has, by :meth:`_read_head`'s segment probes."""
         per_segment = self._limits.revisions_per_segment
         most = self._limits.max_segments_per_record
 
-        def started(segment: int) -> bool:
-            return self._revision_exists(ref, (segment - 1) * per_segment + 1, seen)
+        def started(segment: int) -> _HeadSteps:
+            return (yield from self._revision_probe(ref, (segment - 1) * per_segment + 1, seen))
 
-        if not started(1):
+        if not (yield from started(1)):
             # Never written, or removed; anything else under the record is damage.
             try:
-                leftover = self._files.list_paths(ref.directory)
+                leftover = yield from self._list_steps(ref.directory)
             except NotFound:
                 return 0
             if leftover:
                 raise self._corrupt(ref, "record has revisions but not its first one")
             return 0
         low, high = 1, 2
-        while high <= most and started(high):
+        while high <= most and (yield from started(high)):
             low, high = high, high * 2
-        if high > most and started(most + 1):
+        if high > most and (yield from started(most + 1)):
             raise self._corrupt(ref, "record has more revisions than the store allows")
         high = min(high, most + 1)
         while high - low > 1:
             middle = (low + high) // 2
-            if started(middle):
+            if (yield from started(middle)):
                 low = middle
             else:
                 high = middle
-        return self._count_in_segment(ref, low, seen)
+        return (yield from self._count_in_segment_steps(ref, low, seen))
 
-    def _count_in_segment(self, ref: _Ref, last: int, seen: dict[int, Any]) -> int:
+    def _count_in_segment_steps(self, ref: _Ref, last: int, seen: dict[int, Any]) -> _HeadSteps:
         """Revisions up to the end of segment *last*, the newest one with a revision,
         checking that segment's numbering and that no later segment holds revisions."""
         per_segment = self._limits.revisions_per_segment
@@ -1336,7 +1637,7 @@ class ImmutableDocumentStore:
             # of which only an empty second one (a writer that stopped after creating it)
             # can be there now.
             try:
-                entries = self._files.list_paths(ref.directory)
+                entries = yield from self._list_steps(ref.directory)
             except NotFound:
                 return 0
             if len(entries) > per_segment + 1:
@@ -1347,7 +1648,7 @@ class ImmutableDocumentStore:
                 if (match := _REVISION_NAME_RE.fullmatch(name)) is not None:
                     numbers.add(int(match.group(1)))
                 elif _SEGMENT_NAME_RE.fullmatch(name) is not None:
-                    if int(name[1:]) != 2 or not self._segment_empty(ref, 2):
+                    if int(name[1:]) != 2 or not (yield from self._segment_empty_steps(ref, 2)):
                         raise self._corrupt(ref, "revision segments have a gap")
                 else:
                     raise self._corrupt(ref, "unexpected entry in record directory")
@@ -1356,7 +1657,7 @@ class ImmutableDocumentStore:
             return len(numbers)
         base = (last - 1) * per_segment
         try:
-            names = self._files.list_paths(self._segment_directory(ref, last))
+            names = yield from self._list_steps(self._segment_directory(ref, last))
         except NotFound:
             raise self._corrupt(ref, "revision segment cannot be read") from None
         later: set[int] = set()
@@ -1367,18 +1668,75 @@ class ImmutableDocumentStore:
             later.add(int(match.group(1)))
         if later != set(range(base + 1, base + len(later) + 1)) or len(later) > per_segment:
             raise self._corrupt(ref, "revision numbering has a gap or duplicate")
-        if not self._segment_empty(ref, last + 1):
+        if not (yield from self._segment_empty_steps(ref, last + 1)):
             raise self._corrupt(ref, "revision segments have a gap")
         # The segment before must be full: its last revision is there.
-        if not self._revision_exists(ref, base, seen):
+        if not (yield from self._revision_probe(ref, base, seen)):
             raise self._corrupt(ref, "revision segments have a gap")
         return base + len(later)
 
-    def _segment_empty(self, ref: _Ref, segment: int) -> bool:
+    def _segment_empty_steps(self, ref: _Ref, segment: int) -> _HeadSteps:
+        """Whether segment *segment* holds no revisions; a directory that is not there
+        is empty, as a writer that stopped before filling it left it."""
         try:
-            return not self._files.list_paths(self._segment_directory(ref, segment))
+            names = yield from self._list_steps(self._segment_directory(ref, segment))
         except NotFound:
             return True
+        return not names
+
+    def _load_heads(self, refs: Sequence[_Ref]) -> _AnyList:
+        """Each record's head, or the error reading it raised, in *refs* order.
+
+        Drives every record's :meth:`_head_steps` one step at a time and answers
+        each round's requests together through the files' batch hooks, so each
+        record keeps its own reads (see :meth:`_head_steps`). A record whose
+        steps raise keeps the error as its outcome, for its caller to raise
+        where the one-at-a-time read would; :class:`_BulkListReader` retries a
+        :class:`CorruptData` one under the record's lock
+        (:meth:`_retry_head_under_lock`).
+        """
+        steps: dict[int, _HeadSteps] = {}
+        requests: dict[int, _HeadStep] = {}
+        outcomes: _AnyList = [None] * len(refs)
+
+        def answered(index: int, result: BatchResult) -> None:
+            # Hand one record's read outcome back to its steps, keeping its next
+            # request or its outcome; the errors reading it alone raises stay here.
+            try:
+                requests[index] = steps[index].send(result)
+            except StopIteration as finished:
+                outcomes[index] = finished.value
+                del steps[index]
+            except Exception as error:  # noqa: BLE001 - kept per record
+                outcomes[index] = error
+                del steps[index]
+
+        for index, ref in enumerate(refs):
+            record = self._head_steps(ref)  # a head asks for at least one read
+            steps[index] = record
+            try:
+                requests[index] = next(record)  # a generator starts with send(None)
+            except StopIteration as finished:
+                outcomes[index] = finished.value
+                del steps[index]
+            except Exception as error:  # noqa: BLE001 - kept per record
+                outcomes[index] = error
+                del steps[index]
+        while steps:
+            reads: list[tuple[int, str]] = []
+            listings: list[tuple[int, str]] = []
+            for index in sorted(steps):
+                kind, path = requests.pop(index)
+                (reads if kind is _HEAD_READ else listings).append((index, path))
+            if reads:
+                results = self._files.read_json_batch([path for _, path in reads])
+                for (index, _), result in zip(reads, results, strict=True):
+                    answered(index, result)
+            if listings:
+                results = self._files.list_paths_batch([path for _, path in listings])
+                for (index, _), result in zip(listings, results, strict=True):
+                    answered(index, result)
+        return outcomes
 
     def _count_revisions(self, ref: _Ref) -> int:
         """The record's revision count from its directories, checking their numbering and
@@ -1432,8 +1790,11 @@ class ImmutableDocumentStore:
         try:
             raw = self._files.read_json(self._revision_path(ref, number))
         except NotFound:
-            raise self._corrupt(ref, f"revision {number} is listed but cannot be read") from None
+            raise self._missing_revision(ref, number) from None
         return self._parse_revision(ref, raw, number)
+
+    def _missing_revision(self, ref: _Ref, number: int) -> CorruptData:
+        return self._corrupt(ref, f"revision {number} is listed but cannot be read")
 
     def _parse_revision(self, ref: _Ref, raw: Any, number: int) -> _Revision:
         def bad(message: str) -> CorruptData:
@@ -1446,7 +1807,7 @@ class ImmutableDocumentStore:
         if not isinstance(kind, str) or kind not in _KINDS:
             raise bad("unknown kind")
         expected_keys = _ENVELOPE_KEYS if kind in _GONE else _ENVELOPE_KEYS | {"value"}
-        if set(raw) != expected_keys:
+        if set(raw) - {_RECENT_OPERATIONS} != expected_keys:
             raise bad("unexpected or missing fields")
 
         def text(key: str) -> str:
@@ -1497,6 +1858,9 @@ class ImmutableDocumentStore:
                 value = self._validate_value(raw["value"])
             except InvalidInput as error:
                 raise bad(f"stored value is invalid: {error}") from None
+        listed = None
+        if _RECENT_OPERATIONS in raw:
+            listed = self._parse_recent_operations(raw[_RECENT_OPERATIONS], number, prev_digest)
         if (
             _HEX64_RE.fullmatch(text("digest")) is None
             or compute_envelope_digest(raw) != raw["digest"]
@@ -1515,7 +1879,43 @@ class ImmutableDocumentStore:
             operation_id=raw["operation_id"],
             request_digest=raw["request_digest"],
             digest=raw["digest"],
+            recent_operations=None if listed is None else listed[0],
+            operations_complete=listed is not None and listed[1],
+            operations_malformed=_RECENT_OPERATIONS in raw and listed is None,
         )
+
+    def _parse_recent_operations(
+        self, found: Any, number: int, prev_digest: str | None
+    ) -> tuple[tuple[tuple[str, str], ...], bool] | None:
+        """A revision's operation list, or ``None`` when it is malformed: longer than the
+        writer's window or the revision's predecessors, not starting at the predecessor, or
+        incomplete yet reaching revision 1. A malformed list is ignored, so the retry check
+        walks; only :meth:`verify_record` reports it."""
+        if not isinstance(found, dict) or set(found) != {"complete", "operations"}:
+            return None
+        complete, operations = found["complete"], found["operations"]
+        if (
+            type(complete) is not bool
+            or not isinstance(operations, list)
+            or len(operations) > min(self._limits.idempotency_window - 1, number - 1)
+            or (not complete and not 0 < len(operations) < number - 1)
+        ):
+            return None
+        entries: list[tuple[str, str]] = []
+        for entry in operations:
+            if (
+                not isinstance(entry, list)
+                or len(entry) != 2
+                or not isinstance(entry[0], str)
+                or _OPERATION_ID_RE.fullmatch(entry[0]) is None
+                or not isinstance(entry[1], str)
+                or _HEX64_RE.fullmatch(entry[1]) is None
+            ):
+                return None
+            entries.append((entry[0], entry[1]))
+        if entries and entries[0][1] != prev_digest:
+            return None
+        return tuple(entries), complete
 
     def _check_link(self, ref: _Ref, previous: _Revision, current: _Revision) -> None:
         if current.revision != previous.revision + 1 or current.prev_digest != previous.digest:
@@ -1988,3 +2388,79 @@ class ImmutableDocumentStore:
                 raise InvalidInput("cursor belongs to a different collection")
             raise invalid
         return after
+
+
+class _SingleListReader:
+    """A list page's reads, one at a time: the order entry, then its record's head."""
+
+    def __init__(self, store: ImmutableDocumentStore) -> None:
+        self._store = store
+
+    def order_entry(self, collection: str, number: int, window: int) -> tuple[str, str] | None:  # noqa: ARG002
+        return self._store._order_entry(collection, number)
+
+    def head(self, number: int, ref: _Ref, window: int) -> _Head | None:  # noqa: ARG002
+        return self._store._load_head(ref)
+
+
+class _BulkListReader:
+    """A list page's reads in windows, through the files' batch hooks.
+
+    Each window reads order entries together, then the heads of the window's found
+    entries together (:meth:`ImmutableDocumentStore._load_heads`), and the page
+    consumes them in order exactly as the one-at-a-time loop does. An entry's
+    outcome — a damaged entry, an unreadable head, a record's damage — surfaces
+    only when the page reaches that entry, and the outcomes of entries past where
+    the page stops are dropped: one window of look-ahead, capped by the page's own
+    budgets, is the only extra reading a page does. A head whose window read ended
+    in :class:`CorruptData` takes the same locked retry a one-at-a-time page takes
+    (:meth:`ImmutableDocumentStore._retry_head_under_lock`).
+    """
+
+    def __init__(self, store: ImmutableDocumentStore, collection: str) -> None:
+        self._store = store
+        self._collection = collection
+        self._entries: dict[int, BatchResult] = {}
+        self._heads: dict[int, Any] = {}
+
+    def order_entry(self, collection: str, number: int, window: int) -> tuple[str, str] | None:
+        if number not in self._entries:
+            self._read_order_window(number, window)
+        return self._store._order_entry_of(collection, number, self._entries[number])
+
+    def head(self, number: int, ref: _Ref, window: int) -> _Head | None:
+        if number not in self._heads:
+            self._load_head_window(number, window)
+        outcome = self._heads[number]
+        if isinstance(outcome, Exception):
+            if isinstance(outcome, CorruptData):
+                return self._store._retry_head_under_lock(ref)
+            raise outcome
+        return outcome
+
+    def _read_order_window(self, start: int, window: int) -> None:
+        """Read the order entries of one window together."""
+        store = self._store
+        numbers = range(start, start + window)
+        outcomes = store._files.read_json_batch(
+            [store._order_path(self._collection, number) for number in numbers]
+        )
+        self._entries = dict(zip(numbers, outcomes, strict=True))
+
+    def _load_head_window(self, start: int, window: int) -> None:
+        """Read the heads of the entries of one window together."""
+        store = self._store
+        positions: list[int] = []
+        refs: list[_Ref] = []
+        for number in range(start, start + window):
+            if number not in self._entries:
+                break  # A later window's entry; this window ends before it.
+            try:
+                entry = store._order_entry_of(self._collection, number, self._entries[number])
+            except Exception:  # noqa: BLE001 - raised when the page reaches this entry
+                break
+            if entry is None:
+                break  # The order ends here; the page stops at this entry too.
+            positions.append(number)
+            refs.append(store._ref(self._collection, entry[0]))
+        self._heads = dict(zip(positions, store._load_heads(refs), strict=True))

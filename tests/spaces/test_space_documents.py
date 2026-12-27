@@ -3,16 +3,24 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 import omnigent.stores.space_store.local as local_module
-from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits, WriteOutcome
+from omnigent.spaces.documents import (
+    _LIST_BULK_WINDOW,
+    ImmutableDocumentStore,
+    StoreLimits,
+    WriteOutcome,
+    compute_envelope_digest,
+)
 from omnigent.stores.space_store import (
+    BatchResult,
     CapacityExceeded,
     Conflict,
     CorruptData,
@@ -20,7 +28,8 @@ from omnigent.stores.space_store import (
     NotFound,
     SpaceFiles,
 )
-from omnigent.stores.space_store.local import LocalSpaceStore
+from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
+from tests.spaces.conftest import OperationHistory
 
 ACTOR = "alice@example.com"
 SMALL = StoreLimits(
@@ -733,9 +742,12 @@ class CountingFiles(SpaceFiles):
     def __init__(self, inner: SpaceFiles) -> None:
         self.inner = inner
         self.supports_delete = inner.supports_delete
+        self.batches_reads = inner.batches_reads
         self.examined = 0
         self.reads = 0
         self.full_listings: list[str] = []
+        self.read_batches: list[int] = []
+        self.listing_batches: list[int] = []
 
     def exclusive(self, name: str):  # type: ignore[override]
         # The wrapped store's real lock, so tests exercise its exclusion.
@@ -745,6 +757,8 @@ class CountingFiles(SpaceFiles):
         self.examined = 0
         self.reads = 0
         self.full_listings = []
+        self.read_batches = []
+        self.listing_batches = []
 
     def read_json(self, path: str) -> dict:
         self.examined += 1
@@ -753,6 +767,16 @@ class CountingFiles(SpaceFiles):
 
     def create_json(self, path: str, value: dict) -> None:
         self.inner.create_json(path, value)
+
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        # The default reads each path through read_json, so per-path counts stay
+        # comparable; only the batch sizes are recorded here.
+        self.read_batches.append(len(paths))
+        return super().read_json_batch(paths)
+
+    def list_paths_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        self.listing_batches.append(len(paths))
+        return super().list_paths_batch(paths)
 
     def list_paths(self, path: str) -> list[str]:
         names = self.inner.list_paths(path)
@@ -991,3 +1015,666 @@ def test_only_the_write_that_lands_reports_it(env: Env, monkeypatch: pytest.Monk
 
     assert replayed.version == first.version
     assert (landed.created, lost.created) == (True, False)
+
+
+# -- list pages read in bulk ------------------------------------------------------
+
+
+def _batching(files: SpaceFiles) -> SpaceFiles:
+    """The local store has no native batching; declare it, so the bulk reader runs
+    over the same per-path hooks a native store would forward through."""
+    files.batches_reads = True
+    return files
+
+
+MIXED = StoreLimits(
+    max_revisions_per_record=12,
+    revisions_per_segment=3,
+    max_records_per_collection=43,
+    max_list_entries=48,
+    max_scan_per_list=12,
+    idempotency_window=2,
+    tombstone_retention_s=60,
+    purge_abandon_s=30,
+)
+
+
+def _mixed_collection(tmp_path: Path) -> Env:
+    """A collection shaped like a busy one: histories of several depths and segments,
+    a record deleted and created again, a tombstone, a record removed to give its
+    capacity back (its order entry stays, naming a record that is gone), and a run
+    of documents big enough to reach a page's byte bound."""
+    env = Env(tmp_path, MIXED)
+    docs = env.docs
+    docs.create("cards", "one-rev", {"n": 1}, "op-1", ACTOR)
+    env.write("two-revs", 2)
+    env.write("three-revs", 3)
+    env.write("two-segments", 4)
+    env.write("four-segments", 12)
+    tombstone = docs.create("cards", "tombstone", {"n": 1}, "op-t", ACTOR)
+    docs.delete("cards", "tombstone", tombstone.version, "del-t", ACTOR)
+    docs.create("cards", "twice", {"n": 1}, "op-w1", ACTOR)
+    first = docs.get("cards", "twice")
+    assert first is not None
+    docs.delete("cards", "twice", first.version, "del-w", ACTOR)
+    docs.create("cards", "twice", {"n": 2}, "op-w2", ACTOR)
+    removed = docs.create("cards", "removed", {"n": 1}, "op-r", ACTOR)
+    docs.delete("cards", "removed", removed.version, "del-r", ACTOR)
+    env.clock.advance(61)
+    # Filling the collection past its capacity reclaims the deleted records'
+    # history; their order entries stay, so pages skip records that are gone.
+    for index in range(33):
+        docs.create("cards", f"fill-{index:02d}", {"n": index}, f"op-f{index}", ACTOR)
+    for index in range(3):
+        docs.create(
+            "cards",
+            f"big-{index}",
+            {"text": "x" * 20_000, "n": index},
+            f"op-b{index}",
+            ACTOR,
+        )
+    return env
+
+
+def _pages(
+    docs: ImmutableDocumentStore,
+    collection: str,
+    limit: int,
+    cursor: str | None = None,
+    *,
+    bulk: bool = False,
+    recorder: _OrderRecorder | None = None,
+    scans: list | None = None,
+) -> list:
+    """Every page of a whole listing, cursors followed, with each page's documents
+    and its cursor; with a recorder, each page's furthest order entry lands in
+    *scans* beside its page, for the caller to bound."""
+    pages: list = []
+    while True:
+        if recorder is not None:
+            recorder.pages.append([])
+        page = docs.list(collection, limit, cursor, bulk=bulk)
+        if scans is not None:
+            started = 0 if cursor is None else docs._decode_cursor(cursor, collection)
+            scans.append((started, max(recorder.pages[-1], default=started)))
+        pages.append(
+            (
+                tuple((item.id, item.value, item.version) for item in page.items),
+                page.next_cursor,
+            )
+        )
+        if page.next_cursor is None:
+            return pages
+        cursor = page.next_cursor
+
+
+@pytest.mark.parametrize("limit", [1, 7, 8, 9, 12])
+def test_bulk_pages_read_what_the_one_at_a_time_pages_read(tmp_path: Path, limit: int) -> None:
+    env = _mixed_collection(tmp_path)
+    _batching(env.files)  # the page's two readers differ only in the batching
+    recorder = _OrderRecorder(env.files)
+    docs = ImmutableDocumentStore(recorder, "data", limits=MIXED, clock=env.clock)
+
+    # Whole documents — IDs, values and versions — and every cursor, page by
+    # page, with neither reader asking for an order entry past its scan budget.
+    scans: list = []
+    assert _pages(docs, "cards", limit, recorder=recorder, scans=scans) == _pages(
+        docs, "cards", limit, bulk=True, recorder=recorder, scans=scans
+    )
+    assert all(furthest <= started + docs.limits.max_scan_per_list for started, furthest in scans)
+    # And the pages really did walk everything live the collection holds.
+    assert _list_all(docs, "cards") == [
+        "one-rev",
+        "two-revs",
+        "three-revs",
+        "two-segments",
+        "four-segments",
+        "twice",
+        *[f"fill-{index:02d}" for index in range(33)],
+        *[f"big-{index}" for index in range(3)],
+    ]
+
+
+def test_a_bulk_list_of_a_store_without_native_batching_reads_as_it_always_has(
+    tmp_path: Path,
+) -> None:
+    env = _mixed_collection(tmp_path)
+    files = CountingFiles(env.files)
+    docs = ImmutableDocumentStore(files, "data", limits=MIXED, clock=env.clock)
+    # The local store does not declare batching, so a bulk page is read exactly
+    # as the one-at-a-time page is: the same paths, one at a time, with no window
+    # of look-ahead and no batch call at all.
+    sequential = docs.list("cards", 200)
+    one_at_a_time = files.reads
+    files.reset()
+
+    bulk = docs.list("cards", 200, bulk=True)
+
+    assert [(item.id, item.value, item.version) for item in bulk.items] == [
+        (item.id, item.value, item.version) for item in sequential.items
+    ]
+    assert bulk.next_cursor == sequential.next_cursor
+    assert files.reads == one_at_a_time
+    assert files.read_batches == []
+
+
+class _Forwarding(SpaceFiles):
+    """Another scope's files, unchanged: a scenario wrapper's delegation base."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        self.inner = inner
+        self.supports_delete = inner.supports_delete
+        self.batches_reads = inner.batches_reads
+
+    def exclusive(self, name: str):  # type: ignore[override]
+        return self.inner.exclusive(name)
+
+    def read_json(self, path: str) -> dict:
+        return self.inner.read_json(path)
+
+    def create_json(self, path: str, value: dict) -> None:
+        self.inner.create_json(path, value)
+
+    def list_paths(self, path: str) -> list[str]:
+        return self.inner.list_paths(path)
+
+    def list_page(self, path: str, *, after: str | None, limit: int) -> tuple[list[str], bool]:
+        return self.inner.list_page(path, after=after, limit=limit)
+
+    def mkdirs(self, path: str) -> None:
+        self.inner.mkdirs(path)
+
+    def delete_tree(self, path: str) -> None:
+        self.inner.delete_tree(path)
+
+
+class _OrderRecorder(_Forwarding):
+    """A scope that notes which order entries each read asks for, page by page."""
+
+    def __init__(self, inner: SpaceFiles) -> None:
+        super().__init__(inner)
+        self.pages: list[list[int]] = [[]]
+
+    def _note(self, path: str) -> None:
+        if "/.order/" in path:
+            self.pages[-1].append(int(path.rsplit("/", 1)[1].split(".")[0]))
+
+    def read_json(self, path: str) -> dict:
+        self._note(path)
+        return self.inner.read_json(path)
+
+
+def _damage_order_entry(env: Env, number: int) -> None:
+    (env.root / ".order" / "cards" / "s00000001" / f"{number:08d}.json").write_text(
+        json.dumps({"id": "not-an-id", "first": "no"})
+    )
+
+
+@pytest.mark.parametrize("damage", ["a damaged record", "a damaged order entry"])
+def test_a_bulk_page_raises_nothing_the_one_at_a_time_page_does_not(
+    tmp_path: Path, damage: str
+) -> None:
+    env = Env(tmp_path, MIXED)
+    for index in range(12):
+        env.docs.create("cards", f"big{index:02d}", {"text": "y" * 20_000}, f"op-b{index}", ACTOR)
+    # Two of these fill a page's byte bound, and the damage sits inside the
+    # window the page read ahead all the same — entry 5, never reached by the
+    # page that stops. A damaged record fails its head; a damaged order entry
+    # fails its parse, and neither may surface past the stop.
+    if damage == "a damaged record":
+        (env.root / "cards" / "big05" / "00000001.json").write_text(json.dumps({"tampered": True}))
+    else:
+        _damage_order_entry(env, 5)
+    limit = 200
+    _batching(env.files)
+
+    one_at_a_time = env.docs.list("cards", limit)
+    assert one_at_a_time.next_cursor is not None
+    # The page stops before the damage in both modes; neither raises.
+    assert env.docs.list("cards", limit, bulk=True).items == one_at_a_time.items
+
+    # The pages that follow the byte-bound stop answer the same records in both
+    # modes, until the one that reaches the damaged entry reports it.
+
+    def walk(bulk: bool) -> object:
+        try:
+            return _pages(env.docs, "cards", limit, one_at_a_time.next_cursor, bulk=bulk)
+        except CorruptData as error:
+            return f"damaged: {error}"
+
+    assert walk(bulk=False) == walk(bulk=True)
+    # The page that reaches the damaged entry reports it — entry 5's record or
+    # entry 5 itself — and both readers report the same damage.
+    assert str(walk(True)).startswith("damaged: cards/big05") or str(walk(True)).startswith(
+        "damaged: cards: damaged order entry 5"
+    )  # type: ignore[union-attr]
+
+
+class _WrittenWhileListing(_Forwarding):
+    """A scope where a record's next revision lands while a reader lists its directory."""
+
+    def __init__(self, inner: SpaceFiles, on_listing: Callable[[str], None]) -> None:
+        super().__init__(inner)
+        self.on_listing = on_listing
+
+    def list_paths(self, path: str) -> list[str]:
+        self.on_listing(path)
+        return self.inner.list_paths(path)
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_a_revision_landing_between_the_probes_and_the_listing_is_not_reported_damaged(
+    env: Env, bulk: bool
+) -> None:
+    env.write("c1", 3)
+    listed: list[str] = []
+
+    def append_now(path: str) -> None:
+        # The reader has just missed revision 4 in its probe; the write lands before
+        # the listing that counts the record's directory, so the two disagree once.
+        if not listed and path.rstrip("/").endswith("/cards/c1"):
+            listed.append(path)
+            current = env.docs.get("cards", "c1")
+            assert current is not None
+            env.docs.replace("cards", "c1", {"n": 4}, current.version, "c1-4", ACTOR)
+
+    files = _WrittenWhileListing(env.files, append_now)
+    docs = ImmutableDocumentStore(_batching(files), "data", limits=SMALL, clock=env.clock)
+    page = docs.list("cards", 10, bulk=bulk)
+    assert listed
+    assert [item.id for item in page.items] == ["c1"]
+    assert page.items[0].value == {"n": 4}
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_a_revision_landing_while_another_writer_holds_the_lock_reports_busy(
+    env: Env, monkeypatch: pytest.MonkeyPatch, bulk: bool
+) -> None:
+    monkeypatch.setattr(local_module, "_EXCLUSIVE_WAIT_S", 0.5)
+    env.write("c1", 3)
+    listed: list[str] = []
+    landed = threading.Event()
+    held = threading.Event()
+    release = threading.Event()
+
+    def append_now(path: str) -> None:
+        if not listed and path.rstrip("/").endswith("/cards/c1"):
+            listed.append(path)
+            current = env.docs.get("cards", "c1")
+            assert current is not None
+            env.docs.replace("cards", "c1", {"n": 4}, current.version, "c1-4", ACTOR)
+            landed.set()
+            # Only return once the lock is truly held, so the reader's recovery
+            # that follows cannot win it instead of waiting it out.
+            assert held.wait(10)
+
+    def hold_the_lock() -> None:
+        # The writer that landed revision 4 keeps the record's lock while the
+        # reader's damaged first read recovers under it.
+        assert landed.wait(10)
+        with env.files.exclusive("data/.removing/cards/c1") as acquired:
+            assert acquired
+            held.set()
+            assert release.wait(10)
+
+    holder = threading.Thread(target=hold_the_lock)
+    holder.start()
+    try:
+        files = _WrittenWhileListing(env.files, append_now)
+        docs = ImmutableDocumentStore(_batching(files), "data", limits=SMALL, clock=env.clock)
+        # Both readers wait the lock out and report the busy record rather than
+        # race its writer; the write is sound, only its lock is still held.
+        with pytest.raises(Conflict):
+            docs.list("cards", 10, bulk=bulk)
+    finally:
+        release.set()
+        holder.join(10)
+    assert not holder.is_alive()
+    # Once the lock is free the record reads whole, in both modes.
+    assert docs.get("cards", "c1").value == {"n": 4}  # type: ignore[union-attr]
+
+
+class _WrittenWhileReading(_Forwarding):
+    """A scope where a record lands while a bulk page is mid-read, through the
+    batch read it is about to make."""
+
+    def __init__(self, inner: SpaceFiles, on_batch: Callable[[Sequence[str]], None]) -> None:
+        super().__init__(inner)
+        self.on_batch = on_batch
+
+    def read_json_batch(self, paths: Sequence[str]) -> list[BatchResult]:
+        self.on_batch(paths)
+        return self.inner.read_json_batch(paths)
+
+
+def test_a_record_landing_while_a_bulk_page_reads_is_answered_when_the_page_reaches_it(
+    tmp_path: Path,
+) -> None:
+    env = Env(
+        tmp_path,
+        StoreLimits(max_records_per_collection=32, max_list_entries=32, max_scan_per_list=32),
+    )
+    for index in range(1, 11):
+        env.docs.create("cards", f"c{index:02d}", {"n": index}, f"op-{index}", ACTOR)
+    written: list[Sequence[str]] = []
+
+    def create_now(paths: Sequence[str]) -> None:
+        # A record lands while the page is reading its first window of order
+        # entries; the page's later windows answer it, its earlier ones don't.
+        if not written:
+            written.append(paths)
+            env.docs.create("cards", "late", {"n": 11}, "op-late", ACTOR)
+
+    files = _WrittenWhileReading(env.files, create_now)
+    docs = ImmutableDocumentStore(
+        _batching(files), "data", limits=env.docs.limits, clock=env.clock
+    )
+
+    page = docs.list("cards", 100, bulk=True)
+    assert written and written[0]  # the write landed during the page's own read
+    assert [item.id for item in page.items] == [f"c{index:02d}" for index in range(1, 11)] + [
+        "late"
+    ]
+    assert [item.value for item in page.items] == [{"n": index} for index in range(1, 12)]
+    assert page.next_cursor is None
+
+    # A page that stops before the late record leaves it to the pages that
+    # follow its cursor: a list is not a snapshot, only its pages must be sound.
+    assert _pages(docs, "cards", 5, bulk=True) == _pages(docs, "cards", 5)
+
+
+def test_a_bulk_listing_of_a_shaped_collection_reads_in_batches_and_little_extra(
+    tmp_path: Path,
+) -> None:
+    # Histories like a busy collection's: most records shallow, a few a segment deep.
+    files, docs, _clock = _counting(
+        tmp_path,
+        StoreLimits(
+            max_revisions_per_record=12,
+            revisions_per_segment=3,
+            max_records_per_collection=1000,
+            max_list_entries=1000,
+            max_scan_per_list=100,
+            idempotency_window=2,
+            tombstone_retention_s=60,
+            purge_abandon_s=30,
+        ),
+    )
+    _batching(files)
+    for index in range(25):
+        depth = 1 if index < 11 else 2 if index < 21 else 3 if index < 24 else 4
+        docs.create("cards", f"f{index:02d}", {"n": 1}, f"op-{index}", ACTOR)
+        for step in range(2, depth + 1):
+            current = docs.get("cards", f"f{index:02d}")
+            assert current is not None
+            docs.replace(
+                "cards",
+                f"f{index:02d}",
+                {"n": step},
+                current.version,
+                f"op-{index}-{step}",
+                ACTOR,
+            )
+
+    files.reset()
+    # A page of one answers one record, reading no wider than its own budget:
+    # every batch it made — order entries and heads alike — is one path wide.
+    one = docs.list("cards", 1, bulk=True)
+    assert [item.id for item in one.items] == ["f00"]
+    assert files.read_batches and max(files.read_batches) <= 1
+
+    files.reset()
+    sequential = _pages(docs, "cards", 100)
+    sequential_reads = files.reads
+    sequential_listings = len(files.full_listings)
+
+    files.reset()
+    bulk = _pages(docs, "cards", 100, bulk=True)
+    assert bulk == sequential
+    # Every read a bulk page makes rides a batch: the per-path count is the same
+    # work, gathered into multi-path calls a store can answer together, and no
+    # batch — reads or listings — is wider than the window.
+    assert files.read_batches and max(files.read_batches) >= _LIST_BULK_WINDOW
+    assert max([*files.read_batches, *files.listing_batches]) <= _LIST_BULK_WINDOW
+    assert files.reads == sum(files.read_batches)
+    # The look-ahead past where the page stops is the only extra reading.
+    assert sequential_reads <= files.reads <= sequential_reads + _LIST_BULK_WINDOW
+    assert len(files.full_listings) == sequential_listings
+
+
+# ---------------------------------------------------------------------------
+# Recent operations listed on each revision (the space_operation_history flag)
+
+_REVISION_FILE = re.compile(r"data/cards/c1/(?:s[0-9]{8}/)?([0-9]{8})\.json")
+
+
+@pytest.fixture
+def revision_reads(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The numbers of record ``cards/c1``'s revision files read, at the storage boundary."""
+    reads: list[int] = []
+    original = LocalSpaceFiles.read_json
+
+    def counting(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if (match := _REVISION_FILE.fullmatch(path)) is not None:
+            reads.append(int(match.group(1)))
+        return original(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting)
+    return reads
+
+
+def _history(reads: list[int], head: int) -> list[int]:
+    """Reads of revisions older than the head, in order. Loading the head reads revision 1
+    (its segment's first) and the head's predecessor before anything else."""
+    return [number for number in reads if number < head]
+
+
+def _walked(head: int) -> list[int]:
+    """:func:`_history` of a write that walks the window of 16 back from *head*."""
+    return [1, head - 1, *range(head - 2, max(head - 16, 0), -1)]
+
+
+def _raw(env: Env, number: int) -> dict:
+    return json.loads((env.root / "cards" / "c1" / f"{number:08d}.json").read_text())
+
+
+def _rewrite(env: Env, number: int, envelope: dict) -> None:
+    """Store *envelope* as revision *number* with a digest that matches it."""
+    envelope = {key: value for key, value in envelope.items() if key != "digest"}
+    envelope["digest"] = compute_envelope_digest(envelope)
+    (env.root / "cards" / "c1" / f"{number:08d}.json").write_text(json.dumps(envelope))
+
+
+def test_a_new_write_checks_for_a_retry_from_the_newest_revision_alone(
+    tmp_path: Path, operation_history: OperationHistory, revision_reads: list[int]
+) -> None:
+    env = Env(tmp_path, StoreLimits())
+    version = env.write("c1", 20)
+    revision_reads.clear()
+
+    version = env.docs.replace("cards", "c1", {"n": 21}, version, "c1-21", ACTOR).version
+
+    assert _history(revision_reads, 20) == [1, 19]
+    newest = _raw(env, 21)["recent_operations"]
+    assert newest["complete"] is True
+    assert [entry[0] for entry in newest["operations"]] == [f"c1-{n}" for n in range(20, 5, -1)]
+    assert env.docs.verify_record("cards", "c1").revisions == 21  # type: ignore[union-attr]
+    # A server with the flag off still trusts the list it reads, and writes none.
+    operation_history.on = False
+    revision_reads.clear()
+    env.docs.replace("cards", "c1", {"n": 22}, version, "c1-22", ACTOR)
+    assert _history(revision_reads, 21) == [1, 20]
+    assert "recent_operations" not in _raw(env, 22)
+
+
+def test_with_the_flag_off_a_write_walks_the_window_and_stores_what_it_did_before(
+    tmp_path: Path, operation_history: OperationHistory, revision_reads: list[int]
+) -> None:
+    operation_history.on = False
+    env = Env(tmp_path, StoreLimits())
+    version = env.write("c1", 20)
+    revision_reads.clear()
+
+    env.docs.replace("cards", "c1", {"n": 21}, version, "c1-21", ACTOR)
+
+    assert _history(revision_reads, 20) == _walked(20) == [1, 19, *range(18, 4, -1)]
+    record = env.root / "cards" / "c1"
+    assert all(b"recent_operations" not in path.read_bytes() for path in record.iterdir())
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["from_the_list", "by_walking"])
+def test_a_retry_in_the_window_is_answered_and_one_older_is_not(
+    tmp_path: Path, operation_history: OperationHistory, revision_reads: list[int], listed: bool
+) -> None:
+    operation_history.on = listed
+    env = Env(tmp_path, StoreLimits())
+    env.write("c1", 20)
+    eleventh = env.docs.get_version("cards", "c1", _version(env, 11))
+    assert eleventh is not None
+    revision_reads.clear()
+
+    again = env.docs.replace("cards", "c1", {"n": 12}, eleventh.version, "c1-12", ACTOR)
+
+    # From the list only the listed revision is read; walking reads every one down to it.
+    assert _history(revision_reads, 20) == [1, 19, *([12] if listed else range(18, 11, -1))]
+    assert again.version == _version(env, 12) and again.value == {"n": 12}
+    assert env.docs.revision_count("cards", "c1") == 20
+    with pytest.raises(Conflict) as reused:
+        env.docs.replace("cards", "c1", {"n": 99}, eleventh.version, "c1-12", ACTOR)
+    assert reused.value.reason == "operation_reuse"
+    # Revision 3 is past the window of 16: a new request, refused as stale.
+    with pytest.raises(Conflict) as stale:
+        env.docs.replace("cards", "c1", {"n": 3}, _version(env, 2), "c1-3", ACTOR)
+    assert stale.value.reason == "version_mismatch"
+
+
+def _version(env: Env, number: int) -> str:
+    ref = env.docs._ref("cards", "c1")
+    return env.docs._version_of(ref, env.docs._read_revision(ref, number))
+
+
+@pytest.mark.parametrize("earlier_on", [True, False], ids=["on_off_on", "old_format_then_on"])
+def test_a_revision_without_a_list_makes_writes_walk_until_a_new_list_is_complete(
+    tmp_path: Path,
+    operation_history: OperationHistory,
+    revision_reads: list[int],
+    earlier_on: bool,
+) -> None:
+    env = Env(tmp_path, StoreLimits())
+    operation_history.on = earlier_on
+    version = env.write("c1", 20)
+    operation_history.on = False
+    version = env.docs.replace("cards", "c1", {"n": 21}, version, "c1-21", ACTOR).version
+    operation_history.on = True
+    revision_reads.clear()
+
+    version = env.docs.replace("cards", "c1", {"n": 22}, version, "c1-22", ACTOR).version
+
+    # Revision 21 lists nothing, so the write walked, and its list starts over from 21
+    # rather than carrying revision 20's.
+    assert _history(revision_reads, 21) == _walked(21)
+    assert _raw(env, 22)["recent_operations"] == {
+        "complete": False,
+        "operations": [["c1-21", _raw(env, 21)["digest"]]],
+    }
+    # A retry from before the gap is still answered, by walking.
+    replay = env.docs.replace("cards", "c1", {"n": 16}, _version(env, 15), "c1-16", ACTOR)
+    assert replay.version == _version(env, 16)
+    # The list grows by one a write and is trusted once it holds the window's 15.
+    for n in range(23, 37):
+        revision_reads.clear()
+        version = env.docs.replace("cards", "c1", {"n": n}, version, f"c1-{n}", ACTOR).version
+        assert _history(revision_reads, n - 1) == _walked(n - 1)
+    assert _raw(env, 35)["recent_operations"]["complete"] is False
+    assert _raw(env, 36)["recent_operations"]["complete"] is True
+    revision_reads.clear()
+    env.docs.replace("cards", "c1", {"n": 37}, version, "c1-37", ACTOR)
+    assert _history(revision_reads, 36) == [1, 35]
+    assert env.docs.verify_record("cards", "c1").revisions == 37  # type: ignore[union-attr]
+
+
+def test_a_revision_with_a_valid_operation_list_reads_like_one_without(
+    tmp_path: Path, operation_history: OperationHistory
+) -> None:
+    operation_history.on = False
+    env = Env(tmp_path, StoreLimits())
+    env.write("c1", 20)
+    head = _raw(env, 20)
+    _rewrite(
+        env,
+        20,
+        {
+            **head,
+            "recent_operations": {
+                "complete": False,
+                "operations": [["c1-19", head["prev_digest"]]],
+            },
+        },
+    )
+
+    current = env.docs.get("cards", "c1")
+
+    assert current is not None and current.value == {"n": 20}
+    assert env.docs.verify_record("cards", "c1").revisions == 20  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "too_long",
+        "bad_operation_id",
+        "no_coverage_marker",
+        "not_from_the_predecessor",
+        "incomplete_back_to_the_first",
+    ],
+)
+def test_a_malformed_operation_list_reads_as_none_so_writes_walk_and_verify_reports_it(
+    tmp_path: Path, operation_history: OperationHistory, revision_reads: list[int], damage: str
+) -> None:
+    # Written by another build (a wider window, say) or damaged: the record stays readable
+    # and writable, as though its newest revision listed nothing.
+    revisions = 10 if damage == "incomplete_back_to_the_first" else 20
+    env = Env(tmp_path, StoreLimits())
+    env.write("c1", revisions)
+    head = _raw(env, revisions)
+    listed = head["recent_operations"]
+    operations = listed["operations"]
+    head["recent_operations"] = {
+        "too_long": {**listed, "operations": [*operations, operations[-1]]},
+        "bad_operation_id": {**listed, "operations": [["not an id", operations[0][1]]]},
+        "no_coverage_marker": {"operations": operations},
+        "not_from_the_predecessor": {**listed, "operations": operations[1:]},
+        "incomplete_back_to_the_first": {**listed, "complete": False},
+    }[damage]
+    _rewrite(env, revisions, head)
+
+    current = env.docs.get("cards", "c1")
+
+    assert current is not None and current.value == {"n": revisions}
+    with pytest.raises(CorruptData, match=f"revision {revisions} has an invalid operation list"):
+        env.docs.verify_record("cards", "c1")
+    revision_reads.clear()
+    env.docs.replace("cards", "c1", {"n": 0}, current.version, "c1-next", ACTOR)
+    assert _history(revision_reads, revisions) == _walked(revisions)
+    # The next revision starts a new list, as after a revision without one.
+    assert _raw(env, revisions + 1)["recent_operations"] == {
+        "complete": False,
+        "operations": [[f"c1-{revisions}", _raw(env, revisions)["digest"]]],
+    }
+    # A retry from before the malformed list is answered by walking.
+    earlier = revisions - 3
+    replay = env.docs.replace(
+        "cards", "c1", {"n": earlier}, _version(env, earlier - 1), f"c1-{earlier}", ACTOR
+    )
+    assert replay.version == _version(env, earlier)
+
+
+def test_a_revision_with_another_new_field_is_corrupt(
+    tmp_path: Path, operation_history: OperationHistory
+) -> None:
+    env = Env(tmp_path, StoreLimits())
+    env.write("c1", 20)
+    _rewrite(env, 20, {**_raw(env, 20), "recent_writers": []})
+
+    with pytest.raises(CorruptData, match="unexpected or missing fields"):
+        env.docs.get("cards", "c1")
