@@ -306,19 +306,6 @@ describe("resolveServerInfo comment_sharing_enabled", () => {
   });
 });
 
-describe("resolveServerInfo user_directory_available", () => {
-  it("keeps an explicit false", async () => {
-    const resolved = await probe({ user_directory_available: false });
-    expect(resolved.user_directory_available).toBe(false);
-  });
-
-  it("fails open when an older server omits the field", async () => {
-    // Older servers showed Members in every multi-user mode.
-    const resolved = await probe({ sharing_mode: "on" });
-    expect(resolved.user_directory_available).toBe(true);
-  });
-});
-
 describe("resolveServerInfo release features", () => {
   it("keeps boolean feature values and drops malformed entries", async () => {
     const parsed = await probe({
@@ -589,6 +576,19 @@ it.each([
   expect((await probe({ session_message_max_chars: advertised })).session_message_max_chars).toBe(
     expected,
   );
+});
+
+describe("resolveServerInfo user_directory_available", () => {
+  it("keeps an explicit false", async () => {
+    const resolved = await probe({ user_directory_available: false });
+    expect(resolved.user_directory_available).toBe(false);
+  });
+
+  it("fails open when an older server omits the field", async () => {
+    // Older servers showed Members in every multi-user mode.
+    const resolved = await probe({ sharing_mode: "on" });
+    expect(resolved.user_directory_available).toBe(true);
+  });
 });
 
 describe("resolveServerInfo scheduled_task_session_modes", () => {

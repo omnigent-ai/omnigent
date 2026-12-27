@@ -375,14 +375,14 @@ class ServerInfoResponse(BaseModel):
     accounts_enabled: bool
     single_user: bool
     login_url: str | None
-    # Whether this server mounts its built-in user directory (``GET /auth/users``
-    # and the routes beside it), which the web app's Members page reads.
-    user_directory_available: bool
     needs_setup: bool
     databricks_features: bool
     managed_sandboxes_enabled: bool
     factory_ticket_events_newest_first: bool = False
     durable_initial_input: bool = False
+    # Whether this server mounts its built-in user directory (``GET /auth/users``
+    # and the routes beside it), which the web app's Members page reads.
+    user_directory_available: bool
     ticket_activity_push: bool = False
     factory_project_updates: bool = False
     # Whether the per-project updates socket pushes ``settings_changed`` for ``changes``.
@@ -5638,7 +5638,6 @@ def create_app(
                 "accounts_enabled": accounts_enabled,
                 "single_user": single_user,
                 "login_url": login_url,
-                "user_directory_available": app.state.user_directory_available,
                 "needs_setup": needs_setup,
                 "databricks_features": databricks_features,
                 "managed_sandboxes_enabled": managed_sandboxes_enabled,
@@ -5646,6 +5645,7 @@ def create_app(
                 "factory_ticket_events_newest_first": app.state.factory is not None
                 and app.state.feature_flags.may_be_enabled(Feature.FACTORY),
                 "durable_initial_input": startup_inputs is not None,
+                "user_directory_available": app.state.user_directory_available,
                 "ticket_activity_push": (
                     app.state.factory is not None and app.state.factory.may_be_enabled()
                 ),

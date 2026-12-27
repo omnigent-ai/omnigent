@@ -1130,6 +1130,15 @@ export function getCachedServerInfo(): ServerInfo | null {
 }
 
 /**
+ * Whether Members can load here, because the server mounts its user directory.
+ * True while the probe loads and on an older server that omits the field, so
+ * Members never drops out on a server that serves it.
+ */
+export function userDirectoryAvailable(info: ServerInfo | "loading"): boolean {
+  return info === "loading" || info.user_directory_available !== false;
+}
+
+/**
  * Whether the server is an explicit single-user local runtime, per the
  * server's ``single_user`` signal (``OMNIGENT_LOCAL_SINGLE_USER=1``). This
  * is NOT the same as "no accounts / no login" — a multi-user header-auth
@@ -1140,15 +1149,6 @@ export function getCachedServerInfo(): ServerInfo | null {
  */
 export function isSingleUserMode(info: ServerInfo | "loading"): boolean {
   return info !== "loading" && info.single_user;
-}
-
-/**
- * Whether Members can load here, because the server mounts its user directory.
- * True while the probe loads and on an older server that omits the field, so
- * Members never drops out on a server that serves it.
- */
-export function userDirectoryAvailable(info: ServerInfo | "loading"): boolean {
-  return info === "loading" || info.user_directory_available !== false;
 }
 
 /** Why Share controls are disabled while the server turns sharing off. */
