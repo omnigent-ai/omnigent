@@ -631,14 +631,12 @@ class _IntegrationClient:
         present: list[str],
         env_only: list[str] | None = None,
         fail: str | None = None,
-        connect_error: Exception | None = None,
         list_error: Exception | None = None,
     ) -> None:
         self.present = present
         self.env_only = env_only or []
         self.connected: list[tuple[str, str, str | None, dict[str, object] | None]] = []
         self._fail = fail
-        self._connect_error = connect_error or RuntimeError("boom")
         self._list_error = list_error
 
     async def list_integrations(self) -> list[dict[str, object]]:
@@ -670,7 +668,7 @@ class _IntegrationClient:
             (provider_id, api_key, label, None if answer is None else dict(answer))
         )
         if provider_id == self._fail:
-            raise self._connect_error
+            raise OpenCodeClientError(f"rejected key {api_key}", status_code=400)
         return True
 
 
@@ -701,17 +699,22 @@ async def test_restore_user_api_keys_connects_only_missing_and_survives_failures
 async def test_restore_user_api_keys_failure_log_omits_the_key(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    error = OpenCodeClientError(
-        "POST /api/integration/openai/connect/key failed: 400 sk-secret-value", status_code=400
-    )
-    client = _IntegrationClient(present=[], fail="openai", connect_error=error)
+    """Neither the saved key nor its environment fallback can appear in logs."""
+    client = _IntegrationClient(present=[], fail="openai")
     with caplog.at_level(logging.DEBUG, logger=bridge.__name__):
         held = await bridge.restore_user_api_keys(
-            client, api_keys={"openai": OpenCodeApiKey("API key", "sk-secret-value")}
+            client, api_keys={"openai": OpenCodeApiKey("API key", "saved-value")}
         )
-    assert held == frozenset()
-    assert "openai (status 400)" in caplog.text
-    assert "sk-secret-value" not in caplog.text
+        assert held == frozenset()
+        connected = await bridge.connect_env_provider_keys(
+            client, stored=held, environ={"OPENAI_API_KEY": "fallback-value"}
+        )
+    assert connected == []
+    assert "saved-value" not in caplog.text
+    assert "fallback-value" not in caplog.text
+    assert "credential restore failed for openai (status 400)" in caplog.text
+    assert "env key connect failed for openai (status 400)" in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 async def test_restore_user_api_keys_without_integration_list_returns_none() -> None:

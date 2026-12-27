@@ -711,16 +711,15 @@ async def connect_env_provider_keys(
     stored: Iterable[str] = (),
     environ: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """
-    Store provider API keys from the environment in the per-session credential DB.
+    """Connect environment keys for providers without a stored credential.
 
-    Fallback for providers with no seeded credential: each provider whose API-key
-    env var is set is connected with ``POST /api/integration/{id}/connect/key``.
+    Args:
+        client: The per-session OpenCode client.
+        stored: Provider IDs that already have a credential.
+        environ: Environment to read. Defaults to ``os.environ``.
 
-    :param client: The per-session OpenCode client.
-    :param stored: Provider ids that already have a credential.
-    :param environ: Environment to read; ``None`` uses ``os.environ``.
-    :returns: Provider ids connected.
+    Returns:
+        The provider IDs connected through the integration API.
     """
     from omnigent.onboarding.opencode_auth import _ENV_PROVIDER_VARS, _NON_KEY_PROVIDER_VARS
 
@@ -736,8 +735,13 @@ async def connect_env_provider_keys(
         skip.add(provider_id)
         try:
             ok = await client.connect_provider_key(provider_id, key)
-        except Exception:
-            _logger.info("opencode env key connect failed for %s", provider_id, exc_info=True)
+        except Exception as exc:  # noqa: BLE001 - one failure must not stop the rest.
+            # The server can echo the submitted key in the exception text.
+            _logger.info(
+                "opencode env key connect failed for %s (status %s)",
+                provider_id,
+                getattr(exc, "status_code", None),
+            )
             continue
         if ok:
             connected.append(provider_id)
