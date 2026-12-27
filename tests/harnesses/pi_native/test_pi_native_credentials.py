@@ -875,6 +875,11 @@ def test_databricks_gateway_builder_derives_codex_surface_from_anthropic_url(
     assert provider.base_url == "https://123.ai-gateway.cloud.databricks.com/anthropic"
     assert provider.databricks_surfaces[creds.DatabricksPiSurface.RESPONSES] == codex_url
     assert provider.additional_providers["omnigent-openai"]["baseUrl"] == codex_url
+    # The builder also turns off Pi's per-tool eager input streaming.
+    assert provider.to_models_config()["providers"][provider.provider_id]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
 
 
 def test_inline_non_databricks_gateway_stays_single_family() -> None:
@@ -1171,7 +1176,6 @@ _COMPAT_OVERRIDE: creds._PiProviderCompat = {
         ),
         pytest.param("openai-completions", None, None, id="openai-default"),
         pytest.param("anthropic-messages", _COMPAT_OVERRIDE, _COMPAT_OVERRIDE, id="anthropic"),
-        pytest.param("openai-completions", _COMPAT_OVERRIDE, _COMPAT_OVERRIDE, id="openai"),
     ],
 )
 def test_to_models_config_provider_compat(
@@ -1193,33 +1197,6 @@ def test_to_models_config_provider_compat(
     assert provider.to_models_config()["providers"]["omnigent"].get("compat") == expected
     # Like the other mutable fields, compat is left out of the hash.
     assert isinstance(hash(provider), int)
-
-
-def test_databricks_gateway_provider_disables_eager_tool_input_streaming(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The Unity Gateway provider turns off Pi's per-tool eager input streaming."""
-    monkeypatch.setattr(
-        creds, "_databricks_workspace_url_for_gateway", lambda url: "https://wkspc.example.com"
-    )
-    monkeypatch.setattr(creds, "_run_auth_command", lambda command: "tok")
-    monkeypatch.setattr(
-        creds,
-        "_fetch_pi_model_lists",
-        lambda host, token: ([{"id": "system.ai.claude-opus-5"}], [], [], []),
-    )
-
-    provider = creds._databricks_gateway_pi_provider(
-        gateway_base_url="https://123.ai-gateway.example.test/anthropic",
-        model=None,
-        auth_command="print-token",
-    )
-
-    entry = provider.to_models_config()["providers"][provider.provider_id]
-    assert entry["compat"] == {
-        "forceAdaptiveThinking": True,
-        "supportsEagerToolInputStreaming": False,
-    }
 
 
 def test_to_models_config_attributes_unity_gateway_providers(

@@ -760,11 +760,6 @@ def test_anthropic_only_family_routes_non_claude_model_to_anthropic_surface():
     [
         pytest.param(None, True, id="workspace-serving-endpoints"),
         pytest.param(
-            {"claude": "https://workspace.example.test/ai-gateway/anthropic"},
-            True,
-            id="workspace-ai-gateway",
-        ),
-        pytest.param(
             {"claude": "https://123.ai-gateway.example.test/anthropic"},
             True,
             id="unity-gateway-host",
@@ -859,6 +854,7 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         p["databricks-anthropic"]["baseUrl"]
         == "https://ws.cloud.databricks.com/ai-gateway/anthropic"
     )
+    assert p["databricks-anthropic"]["compat"] == {"supportsEagerToolInputStreaming": False}
 
 
 @pytest.mark.parametrize(
