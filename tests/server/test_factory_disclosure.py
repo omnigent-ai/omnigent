@@ -220,8 +220,8 @@ FETCHED = {"none", "held", "repair"}
         ("delivered", BLANK, "skip", None),
         ("invalidated", BLANK, "skip", None),
         ("missing", BLANK, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("paused", BLANK, "defer", None),
-        # A paused rule waits before the account and owner checks.
+        # A paused rule waits before the authority and owner checks.
+        ("paused+project_moved", BLANK, "defer", None),
         ("paused+source_owner_changed", BLANK, "defer", None),
         ("principal", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("other_connection", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
