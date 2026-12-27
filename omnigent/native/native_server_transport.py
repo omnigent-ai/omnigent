@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, Protocol, runtime_checkable
+from typing import Protocol, runtime_checkable
 
 
 @dataclass(frozen=True)
@@ -67,9 +67,6 @@ class NativePrompt:
     :param attachments: Attachment descriptors (image/file blocks).
     :param system_prompt: Optional per-prompt system override.
     :param model: Optional per-prompt model id.
-    :param variant: Optional model-variant pin (e.g. OpenCode's top-level
-        prompt ``variant`` key); wins over a ``model#variant`` suffix on
-        :attr:`model` when both are set.
     :param metadata: Transport-specific extras.
     """
 
@@ -77,7 +74,6 @@ class NativePrompt:
     attachments: tuple[Mapping[str, object], ...] = ()
     system_prompt: str | None = None
     model: str | None = None
-    variant: str | None = None
     metadata: Mapping[str, object] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
@@ -102,29 +98,13 @@ class NativeEvent:
     raw: Mapping[str, object]
 
 
-@dataclass(frozen=True)
-class NativePermissionDecision:
-    """
-    A permission decision to relay to the native server.
-
-    :param request_id: Native permission request id.
-    :param decision: Normalized decision.
-    :param message: Optional human-readable note.
-    """
-
-    request_id: str
-    decision: Literal["allow_once", "allow_always", "reject"]
-    message: str | None = None
-
-
 @runtime_checkable
 class NativeServerTransport(Protocol):
     """
     Protocol every native-server transport implements.
 
     Implementations encapsulate all wire details (process launch, session
-    lifecycle, prompt injection, abort, event stream, fork, permission
-    replies, TUI attach). The shared
+    lifecycle, prompt injection, abort, event stream, fork). The shared
     :class:`~omnigent.native.native_server_harness.NativeServerHarness` calls only
     these methods.
     """
@@ -161,14 +141,4 @@ class NativeServerTransport(Protocol):
 
     async def fork(self, session_id: str, *, at_message_id: str | None = None) -> str:
         """Fork the native session; return the new session id."""
-        raise NotImplementedError
-
-    async def reply_permission(self, decision: NativePermissionDecision) -> None:
-        """Relay a permission decision to the native server."""
-        raise NotImplementedError
-
-    def build_tui_attach_command(
-        self, launch: NativeLaunchConfig, session_id: str
-    ) -> tuple[list[str], Mapping[str, str]]:
-        """Build the ``(argv, env)`` for a terminal TUI takeover."""
         raise NotImplementedError

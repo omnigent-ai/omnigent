@@ -28,6 +28,7 @@ cleared per test below.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import inspect
 import json
@@ -42,12 +43,16 @@ from omnigent.entities.conversation import (
     ConversationItem,
     FunctionCallData,
     FunctionCallOutputData,
+    NewConversationItem,
 )
 from omnigent.server._elicitation_registry import (
     _harness_parked_elicitations,
     _ParkedHarnessElicitation,
 )
 from omnigent.server.routes import sessions as sessions_route
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests._helpers.conversation_store import RequestScopedStore
+from tests.server.helpers import start_session_stream_collector
 
 SESSION = "conv_test"
 
@@ -97,6 +102,49 @@ async def test_deferred_clear_closes_coroutine_when_task_factory_rejects(
         loop.set_task_factory(original_factory)
         for coroutine in rejected:
             coroutine.close()
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["runs", "cancelled-before-first-step"])
+async def test_deferred_clear_keeps_its_request_state_until_it_ends(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, cancelled: bool
+) -> None:
+    """
+    The clear holds the state of the request that scheduled it, so it still reaches the
+    child's and the parent's streams after that request has ended. The state closes when
+    the clear ends, also when the clear is cancelled before its first step.
+    """
+    store = RequestScopedStore(db_uri)
+    parent = store.create_conversation()
+    child = store.create_conversation(parent_conversation_id=parent.id)
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0)
+    child_events = await start_session_stream_collector(child.id)
+    parent_events = await start_session_stream_collector(parent.id)
+    try:
+        before = set(sessions_route._deferred_elicitation_clear_tasks)
+        with store.request() as state:
+            sessions_route._schedule_deferred_elicitation_clear(child.id, "e_store", store)
+            [clear] = sessions_route._deferred_elicitation_clear_tasks - before
+            if cancelled:
+                clear.cancel()
+        assert state.holders == 1, "the request has ended; only the clear holds its state"
+
+        with contextlib.suppress(asyncio.CancelledError):
+            await clear
+        assert state.holders == 0
+        if cancelled:
+            await child_events.assert_no_event(within=0.2)
+            await parent_events.assert_no_event(within=0.2)
+        else:
+            resolved = {
+                "type": "response.elicitation_resolved",
+                "elicitation_id": "e_store",
+                "reason": "unanswered",
+            }
+            assert await child_events.next_event() == resolved
+            assert await parent_events.next_event() == resolved
+    finally:
+        await child_events.stop()
+        await parent_events.stop()
 
 
 @pytest.fixture(autouse=True)
@@ -314,3 +362,106 @@ def test_drive_output_without_known_call_id_is_noop() -> None:
     )
 
     assert not a.resolved_elsewhere.is_set()
+
+
+def _store_with_mirrored_call(
+    db_uri: str, call_id: str, name: str, tool_input: dict[str, Any]
+) -> tuple[SqlAlchemyConversationStore, str]:
+    """Persist a mirrored ``function_call`` as another replica would have."""
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation(kind="default").id
+    call = _function_call_item(call_id, name, tool_input)
+    store.append(
+        session_id,
+        [NewConversationItem(type="function_call", response_id="resp_test", data=call.data)],
+    )
+    return store, session_id
+
+
+async def test_store_fallback_resolves_prompt_whose_call_another_replica_mirrored(
+    db_uri: str,
+) -> None:
+    """
+    A result arriving on a replica that never cached its call (the session
+    moved replicas between the call and its result) still resolves the
+    prompt parked here, from the call persisted in the store.
+    """
+    store, session_id = _store_with_mirrored_call(
+        db_uri, "toolu_q", "AskUserQuestion", {"questions": [{"question": "Pick?"}]}
+    )
+    asked = _park(
+        "e_q", "AskUserQuestion", {"questions": [{"question": "Pick?"}]}, session_id=session_id
+    )
+    other = _park(
+        "e_other",
+        "AskUserQuestion",
+        {"questions": [{"question": "Other?"}]},
+        session_id=session_id,
+    )
+    output = _function_call_output_item("toolu_q")
+
+    # The per-process cache path recovers nothing on this replica.
+    sessions_route._drive_terminal_resolved_elicitation(session_id, output)
+    assert not asked.resolved_elsewhere.is_set()
+
+    await sessions_route._drive_terminal_resolved_elicitation_from_store(session_id, output, store)
+
+    assert asked.resolved_elsewhere.is_set()
+    assert not other.resolved_elsewhere.is_set()
+
+
+def _record_list_items(store: SqlAlchemyConversationStore) -> list[str]:
+    """Record the session id of every ``list_items`` call on ``store``."""
+    reads: list[str] = []
+    original = store.list_items
+
+    def recording_list_items(*args: Any, **kwargs: Any) -> Any:
+        reads.append(args[0])
+        return original(*args, **kwargs)
+
+    store.list_items = recording_list_items  # type: ignore[method-assign]
+    return reads
+
+
+async def test_store_fallback_skips_store_without_a_parked_prompt(db_uri: str) -> None:
+    """With nothing parked for the session, a cache miss reads nothing."""
+    store, session_id = _store_with_mirrored_call(db_uri, "toolu_q", "Bash", {"command": "ls"})
+    _park("e_elsewhere", "Bash", {"command": "ls"}, session_id="conv_other")
+    reads = _record_list_items(store)
+
+    await sessions_route._drive_terminal_resolved_elicitation_from_store(
+        session_id, _function_call_output_item("toolu_q"), store
+    )
+
+    assert reads == []
+
+
+async def test_store_fallback_skips_store_on_a_cache_hit(db_uri: str) -> None:
+    """A result whose call this replica cached resolves through the cache alone."""
+    store, session_id = _store_with_mirrored_call(db_uri, "toolu_q", "Bash", {"command": "ls"})
+    parked = _park("e_q", "Bash", {"command": "ls"}, session_id=session_id)
+    # Another prompt stays parked, so only the cache hit keeps the store unread.
+    _park("e_other", "Bash", {"command": "pwd"}, session_id=session_id)
+    reads = _record_list_items(store)
+    sessions_route._drive_terminal_resolved_elicitation(
+        session_id, _function_call_item("toolu_q", "Bash", {"command": "ls"})
+    )
+    output = _function_call_output_item("toolu_q")
+
+    sessions_route._drive_terminal_resolved_elicitation(session_id, output)
+    await sessions_route._drive_terminal_resolved_elicitation_from_store(session_id, output, store)
+
+    assert parked.resolved_elsewhere.is_set()
+    assert reads == []
+
+
+async def test_store_fallback_ignores_unknown_call_id(db_uri: str) -> None:
+    """A result whose call is not in the store resolves nothing."""
+    store, session_id = _store_with_mirrored_call(db_uri, "toolu_q", "Bash", {"command": "ls"})
+    parked = _park("e_q", "Bash", {"command": "ls"}, session_id=session_id)
+
+    await sessions_route._drive_terminal_resolved_elicitation_from_store(
+        session_id, _function_call_output_item("toolu_unknown"), store
+    )
+
+    assert not parked.resolved_elsewhere.is_set()

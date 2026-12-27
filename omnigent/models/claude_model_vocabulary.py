@@ -112,6 +112,64 @@ def prefix_folded_model_id(model: str) -> str:
     return bare
 
 
+def qualified_claude_namesake(model: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
+    """Return the unique cross-``system.ai`` namesake of *model* in *rows*.
+
+    A ``system.ai.<model>`` pick matches a listed ``<cat>.<sch>.<model>`` with the
+    same last segment, and the reverse; two other namespaces never match, since a
+    workspace can register its own service under a reused name. The result is the
+    matching wire ``model``, otherwise the matching picker ``id``. Suffixes such
+    as ``[1m]`` and ``-with-guardrails`` must match exactly. ``None`` when the pick
+    is not three-part, is itself listed, or has zero or several namesakes.
+
+    :param model: A saved pick, e.g. ``"system.ai.claude-haiku-5-5"``.
+    :param rows: Catalog rows, e.g. ``[{"id": "haiku", "model": "cat.sch.claude-haiku-5-5"}]``.
+    :returns: The namesake's launch spelling, or ``None``.
+    """
+    pick_parts = model.split(".")
+    if len(pick_parts) != 3 or not all(part.strip() for part in pick_parts):
+        return None
+    match: str | None = None
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        values = (row.get("id"), row.get("model"))
+        if model in values:
+            return None
+        # Wire model first: when both spellings match, ``--model`` takes the wire id.
+        matched = [
+            value
+            for value in (row.get("model"), row.get("id"))
+            if _is_eligible_namesake(value, model)
+        ]
+        if not matched:
+            continue
+        if match is not None:
+            return None
+        match = str(matched[0]).strip()
+    return match
+
+
+def _is_eligible_namesake(value: object, model: str) -> bool:
+    """Whether *value* is a namesake of the three-part *model* in the allowed direction.
+
+    The same last segment is required, and exactly one of the two names must sit
+    in the ``system.ai`` namespace (see :func:`qualified_claude_namesake`).
+    """
+    if not isinstance(value, str):
+        return False
+    parts = value.split(".")
+    model_parts = model.split(".")
+    if len(parts) != 3 or not all(part.strip() for part in parts) or parts[2] != model_parts[2]:
+        return False
+    value_is_system = parts[:2] == _SYSTEM_AI_NAMESPACE
+    pick_is_system = model_parts[:2] == _SYSTEM_AI_NAMESPACE
+    return value_is_system != pick_is_system
+
+
+_SYSTEM_AI_NAMESPACE = ["system", "ai"]
+
+
 def normalized_model_id(model: str) -> str:
     """Lower-case a model id, dropping catalog prefix and ``[1m]`` suffix.
 
@@ -119,6 +177,65 @@ def normalized_model_id(model: str) -> str:
     :returns: The comparable bare id, e.g. ``"claude-sonnet-5"``.
     """
     return prefix_folded_model_id(model).removesuffix("[1m]")
+
+
+#: Claude Code's client-side 1M-window marker: it reads 1M only when the model
+#: id carries this suffix (otherwise capping at 200K) and strips it before requests.
+LONG_CONTEXT_MARKER = "[1m]"
+
+#: Lowest version of each long-context family that Claude Code serves at 1M,
+#: tracking its baked-in catalog: Sonnet opts in at 4.0, Opus at 4.6.
+_MIN_LONG_CONTEXT_VERSION: dict[str, tuple[int, ...]] = {
+    "sonnet": (4,),
+    "opus": (4, 6),
+}
+
+
+def _supports_long_context(canonical: str) -> bool:
+    """Whether a canonical Claude id names a model Claude Code serves at 1M.
+
+    1M capability is per-model, not per-generation: Sonnet 3.7 and Opus 4.5 cap
+    at 200K while a later sibling serves 1M. Marking a 200K-only id ``[1m]``
+    would size the session past the model and overflow mid-session, so each
+    family opts in only from its own minimum version.
+    """
+    segments = _SEGMENT_RE.split(canonical)
+    for family, minimum in _MIN_LONG_CONTEXT_VERSION.items():
+        if family not in segments:
+            continue
+        # Collect the leading run of version digits, treating a 4+-digit run
+        # (a date like ``-20250514``) or a non-numeric vendor suffix (``-v1:0``)
+        # as the boundary — neither is a Claude version component.
+        version: list[int] = []
+        for segment in segments:
+            if segment.isdigit() and len(segment) < 4:
+                version.append(int(segment))
+            elif version:
+                break
+        return tuple(version) >= minimum
+    return False
+
+
+def model_id_with_1m_marker(model_id: str) -> str:
+    """Add the ``[1m]`` window marker to a 1M-capable Opus/Sonnet id, else return it unchanged.
+
+    Everything else passes through unchanged: non-Claude ids, bare family
+    aliases, Haiku and other families, 200K-only Opus/Sonnet versions (Opus
+    through 4.5, Sonnet through 3.7), and already-marked ids.
+    """
+    spelled = model_id.strip()
+    canonical = canonical_claude_id(spelled)
+    if (
+        canonical is None
+        or spelled.lower().endswith(LONG_CONTEXT_MARKER)
+        or spelled.partition(":")[0].lower().endswith(LONG_CONTEXT_MARKER)
+        or not _supports_long_context(canonical)
+    ):
+        return spelled
+    # Append to the stripped id so the marker sits flush against it; Claude
+    # Code strips the marker before requesting, and a stray space would leave
+    # the gateway a trailing-space model name it cannot route.
+    return f"{spelled}{LONG_CONTEXT_MARKER}"
 
 
 def alias_pins(env: Mapping[str, str] | None = None) -> dict[str, str]:

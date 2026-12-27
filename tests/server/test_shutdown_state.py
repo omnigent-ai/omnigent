@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
+from types import SimpleNamespace
 
 import pytest
 
@@ -63,6 +64,56 @@ def test_runner_handoff_clears_when_the_runner_reconnects_here() -> None:
     shutdown_state.mark_runner_handed_off("runner-a", reason="rebalance")
     shutdown_state.clear_runner_handoff("runner-a")
     assert shutdown_state.runner_handoff_reason("runner-a") is None
+
+
+@pytest.mark.parametrize("operation", ["handoff", "connect"])
+def test_handoff_bookkeeping_does_not_scan_fresh_unrelated_runners(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    comparisons = 0
+
+    class ObservedTimestamp(float):
+        def __rsub__(self, other: float) -> float:
+            nonlocal comparisons
+            comparisons += 1
+            return other - float(self)
+
+    monkeypatch.setattr(shutdown_state, "time", SimpleNamespace(monotonic=lambda: 1001.0))
+    for index in range(4096):
+        shutdown_state._handed_off[f"runner-{index}"] = (
+            ObservedTimestamp(1000.0),
+            "rebalance",
+        )
+    for _ in range(256):
+        if operation == "handoff":
+            shutdown_state.mark_runner_handed_off("runner-active", reason="rebalance")
+        else:
+            shutdown_state.clear_runner_handoff("runner-active")
+
+    assert shutdown_state.runner_handoff_reason("runner-0") == "rebalance"
+    assert comparisons <= 257, f"{operation} inspected {comparisons} fresh handoff marks"
+
+
+def test_refreshed_handoff_does_not_hide_expired_marks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1000.0
+    monkeypatch.setattr(shutdown_state, "time", SimpleNamespace(monotonic=lambda: now))
+    shutdown_state.mark_runner_handed_off("runner-a", reason="first")
+    now += 1
+    shutdown_state.mark_runner_handed_off("runner-b", reason="rebalance")
+    now += 1
+    shutdown_state.mark_runner_handed_off("runner-a", reason="refreshed")
+
+    now = 1001.0 + shutdown_state.SHUTDOWN_WINDOW_S
+    shutdown_state.clear_runner_handoff("runner-absent")
+    assert set(shutdown_state._handed_off) == {"runner-a"}
+    assert shutdown_state.runner_handoff_reason("runner-a") == "refreshed"
+    assert shutdown_state.runner_handoff_reason("runner-b") is None
+
+    now += 1
+    shutdown_state.mark_runner_handed_off("runner-c", reason="rebalance")
+    assert set(shutdown_state._handed_off) == {"runner-c"}
 
 
 def test_retired_tunnel_marks_a_handoff_without_replacing_an_explicit_reason() -> None:

@@ -1,4 +1,4 @@
-"""Sub-agent lifecycle notices reveal the child chat and Agents panel."""
+"""Sub-agent lifecycle notices open the child chat on both layouts."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ _CHILD_REPLY = "Omnigent supports CLI, desktop, mobile, and web workflows."
 @pytest.mark.min_server_version("0.17.0")
 @pytest.mark.workspace_panel_product_default
 @pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])
-def test_subagent_notices_link_to_child_and_reveal_agents(
+def test_subagent_notices_open_child_chat(
     page: Page,
     seeded_session: tuple[str, str],
     mobile: bool,
@@ -79,7 +79,7 @@ def test_subagent_notices_link_to_child_and_reveal_agents(
         page.reload()
         expect(notices).to_have_count(2, timeout=30_000)
 
-        child_path = f"/c/{child_id}?panel=agents"
+        child_path = f"/c/{child_id}?" + ("view=chat" if mobile else "panel=agents")
         for notice in notices.all():
             expect(notice.get_by_role("link", name=_CHILD_TITLE, exact=True)).to_have_attribute(
                 "href", child_path
@@ -88,20 +88,17 @@ def test_subagent_notices_link_to_child_and_reveal_agents(
         expect(page).to_have_url(re.compile(re.escape(child_path) + "$"))
         if mobile:
             panel = page.get_by_test_id("subagents-panel-drawer")
-            expect(panel).to_have_attribute("data-state", "open")
+            expect(panel).to_have_attribute("data-state", "closed")
+            expect(panel).not_to_be_in_viewport()
         else:
             panel = page.get_by_role("complementary", name="Workspace")
             expect(panel).to_be_visible()
             expect(panel.get_by_role("tab", name=re.compile("^Agents"))).to_have_attribute(
                 "data-state", "active"
             )
-        expect(panel.locator(f'[data-child-session-id="{child_id}"]')).to_be_visible(
-            timeout=30_000
-        )
-        if mobile:
-            panel.locator(f'[data-child-session-id="{child_id}"]').click()
-            expect(panel).to_have_attribute("data-state", "closed")
-            expect(panel).not_to_be_in_viewport()
+            expect(panel.locator(f'[data-child-session-id="{child_id}"]')).to_be_visible(
+                timeout=30_000
+            )
         expect(
             page.get_by_test_id("assistant-text-section").get_by_text(_CHILD_REPLY, exact=True)
         ).to_be_visible(timeout=30_000)

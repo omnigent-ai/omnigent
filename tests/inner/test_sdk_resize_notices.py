@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -42,7 +43,7 @@ async def test_runner_upload_notices_reach_sdk_on_fresh_and_reused_sessions(
     class Client:
         fail_query = False
 
-        def __init__(self, options):
+        def __init__(self, options, transport=None):
             self.options = options
             clients.append(self)
 
@@ -159,3 +160,40 @@ async def test_runner_upload_notices_reach_sdk_on_fresh_and_reused_sessions(
                 assert executor._pending_framework_context == {}
     finally:
         await executor.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_notice_reaches_sdk_after_assistant_and_tool_history(
+    tmp_path: Path,
+) -> None:
+    from omnigent.inner.claude_sdk_executor import _current_turn_framework_context
+    from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
+    from omnigent.runtime.host_restart import HOST_UNKNOWN_NOTICE, HostRestartNotices
+
+    notices = HostRestartNotices(tmp_path, host_id=None, boot_id="boot-now")
+    await notices.initialized("example-session", harness="claude-sdk", has_prior_turns=True)
+    completed = {"type": "response.completed", "response": {"status": "completed"}}
+    await notices.observe("example-session", "claude-sdk", completed)
+    assert json.loads(next(tmp_path.glob("*.json")).read_text())["pending"] == "unknown"
+    history = [
+        {"type": "message", "role": "user", "content": "Continue the task"},
+        {"type": "message", "role": "assistant", "content": "Checking the saved state"},
+        {"type": "function_call", "name": "read", "call_id": "call_1", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "saved result"},
+    ]
+    body, carried_notice = await notices.apply(
+        "example-session", "claude-sdk", {"content": history}
+    )
+    executor = ClaudeSDKExecutor()
+    messages = _translate_input_to_messages(
+        body["content"], include_tool_history=executor.replays_tool_history()
+    )
+    assert _current_turn_framework_context(messages).text == HOST_UNKNOWN_NOTICE
+    prompt = executor._build_prompt(messages, resume_session=False)
+    assert "saved result" in str(prompt) and HOST_UNKNOWN_NOTICE not in str(prompt)
+    assert notices.instructions("example-session") == (HOST_UNKNOWN_NOTICE,)
+    await notices.observe(
+        "example-session", "claude-sdk", completed, carried_notice=carried_notice
+    )
+    assert "pending" not in json.loads(next(tmp_path.glob("*.json")).read_text())
+    assert (await notices.apply("example-session", "claude-sdk", {"content": history}))[1] is None

@@ -27,6 +27,8 @@ import threading
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
+from omnigent.util.session_lifecycle import title_without_closed_marker
+
 if TYPE_CHECKING:
     from omnigent.entities.conversation import Conversation
     from omnigent.stores import ConversationStore
@@ -149,7 +151,8 @@ class SubagentBlockNotifier:
         resolution notice; a ``request`` event arms the debounce and schedules
         :meth:`handle_request` onto the captured loop for the off-hot-path
         grace + parent lookup. Arm and clear both happen here, so they order
-        deterministically. Other event types are ignored.
+        deterministically. Other event types, and requests marked
+        ``is_blocking: false`` that the child keeps working past, are ignored.
 
         :param conversation_id: Session the event was published on,
             e.g. ``"conv_child123"``.
@@ -178,7 +181,10 @@ class SubagentBlockNotifier:
                 with contextlib.suppress(RuntimeError):
                     self._loop.call_soon_threadsafe(signal.set)
             return
-        if event_type != _REQUEST_TYPE:
+        params = event.get("params")
+        if event_type != _REQUEST_TYPE or (
+            isinstance(params, dict) and params.get("is_blocking") is False
+        ):
             return
         with self._lock:
             if key in self._notified:
@@ -504,10 +510,9 @@ def _child_label(child: Conversation) -> str:
     :param child: The child :class:`Conversation`.
     :returns: A label like ``"codex/auth-refactor"``.
     """
-    title = child.title or ""
+    title = title_without_closed_marker(child.title, conversation_id=child.id) or ""
     if ":" in title:
-        agent, _, remainder = title.partition(":")
-        sa_title = remainder.partition(":closed:")[0]
+        agent, _, sa_title = title.partition(":")
         return f"{agent}/{sa_title}" if sa_title else agent
     return title or child.id
 

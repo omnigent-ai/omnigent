@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { userEvent, within } from "storybook/test";
+import { writeCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { writeTerminalThemeMode } from "@/lib/terminalThemePreferences";
 import { StoryQueryRouter } from "@/storybook/StoryProviders";
 import { ToolCard } from "./ToolCard";
@@ -147,7 +148,7 @@ export const McpJsonResultExpanded: Story = {
   play: async ({ canvasElement }) => expand(canvasElement),
 };
 
-// A failure the tool reported reads in red on the collapsed row.
+// A failure stays out of the collapsed row; expand to inspect its result.
 export const McpFailureCollapsed: Story = {
   args: {
     name: "mcp__github__create_pull_request",
@@ -167,7 +168,7 @@ export const McpFailureCollapsed: Story = {
   },
 };
 
-// A Claude edit: its line counts on the result line, its diff when expanded.
+// A Claude edit: its line counts after the title, its diff when expanded.
 export const EditExpanded: Story = {
   args: {
     name: "Edit",
@@ -182,6 +183,22 @@ export const EditExpanded: Story = {
     state: "output-available",
     startedAt: null,
     duration: 0.009,
+  },
+  play: async ({ canvasElement }) => expand(canvasElement),
+};
+
+// A Claude write that created its file: counted and diffed like an edit.
+export const WriteNewFileExpanded: Story = {
+  args: {
+    name: "Write",
+    arguments: {
+      file_path: "/repo/src/farewell.py",
+      content: "def farewell(name):\n    print(f'Bye {name}')\n    return name\n",
+    },
+    output: "File created successfully at: /repo/src/farewell.py",
+    state: "output-available",
+    startedAt: null,
+    duration: 0.006,
   },
   play: async ({ canvasElement }) => expand(canvasElement),
 };
@@ -311,6 +328,11 @@ export const ShellLongLinesWrapped: Story = {
 
 export const ShellLongLinesScrolling: Story = {
   args: ShellLongLinesWrapped.args,
+  // The toggle persists for every code block, so start wrapped and restore it.
+  beforeEach: () => {
+    writeCodeBlockWordWrap(true);
+    return () => writeCodeBlockWordWrap(true);
+  },
   play: async ({ canvasElement }) => {
     await expand(canvasElement);
     const wrapToggle = within(canvasElement).getByRole("button", { name: "Disable word wrap" });

@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type SessionWorkspaceState,
   readSessionWorkspaceState,
   resetSessionWorkspaceTabSelections,
+  saveSessionWorkspaceState,
   unpinSessionWorkspaceTabs,
   writeSessionWorkspaceState,
 } from "./sessionWorkspaceState";
@@ -13,6 +14,7 @@ const STORAGE_KEY = "omnigent:session-workspace-state";
 const MAX_SESSIONS = 100;
 
 afterEach(() => {
+  vi.restoreAllMocks();
   localStorage.clear();
 });
 
@@ -34,6 +36,132 @@ describe("sessionWorkspaceState", () => {
       widthPx: 480,
       rightRailTab: "subagents",
     });
+  });
+
+  it("remembers a selected space tab", () => {
+    writeSessionWorkspaceState("conv_space", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+    });
+    expect(readSessionWorkspaceState("conv_space")).toEqual({
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
+    });
+    resetSessionWorkspaceTabSelections();
+    expect(readSessionWorkspaceState("conv_space")).toEqual({});
+  });
+
+  it("remembers the Chrome tabs the host listed, dropping malformed entries", () => {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        {
+          id: "conv_chrome",
+          state: {
+            chromeBrowserOpen: true,
+            chromeBrowserTabs: [
+              { id: "t1", title: "Docs", url: "https://example.com/" },
+              { id: "t1", title: "Duplicate", url: "https://example.com/again" },
+              { id: "", title: "No id" },
+              { id: "t2", title: 7 },
+              "not a tab",
+            ],
+            shownChromeBrowserTab: "t2",
+            closingChromeBrowserTabs: ["t3", 4, "t3"],
+          },
+        },
+      ]),
+    );
+
+    expect(readSessionWorkspaceState("conv_chrome")).toEqual({
+      chromeBrowserOpen: true,
+      chromeBrowserTabs: [
+        { id: "t1", title: "Docs", url: "https://example.com/" },
+        { id: "t2", title: "", url: "" },
+      ],
+      shownChromeBrowserTab: "t2",
+      closingChromeBrowserTabs: ["t3"],
+    });
+  });
+
+  it("keeps no Chrome tab address that may carry a credential, on write as on read", () => {
+    const field = "chromeBrowserTabs";
+    writeSessionWorkspaceState("conv_chrome_write", {
+      [field]: [
+        { id: "t1", title: "Docs", url: "https://example.com/docs" },
+        { id: "t2", title: "Signed in", url: "https://example.com/callback?access_token=x" },
+        { id: "t3", title: "Session", url: "https://example.com/app;jsessionid=abc" },
+        {
+          id: "t5",
+          title: "https://example.com/callback?code=synthetic",
+          url: "https://example.com/callback?code=synthetic",
+        },
+        { id: "t6", title: "https://example.org/plain", url: "https://example.org/plain" },
+        // An ordinary title with a colon, and a credential-bearing address as the title of a
+        // page whose own address is kept.
+        { id: "t8", title: "Re: meeting notes", url: "https://example.org/mail" },
+        { id: "t9", title: "example.com/cb?access_token=x", url: "https://example.org/safe" },
+        // A scheme-less address as the title of a page whose address isn't kept.
+        {
+          id: "t7",
+          title: "example.com/cb?access_token=x",
+          url: "https://example.com/cb?access_token=x",
+        },
+        { id: "t4", title: "about:blank", url: "about:blank" },
+        // A web address with spaces, as Chrome shows a query's, is checked all the same.
+        {
+          id: "t10",
+          title: "https://example.com/cb?q=a b&access_token=x",
+          url: "https://example.org/safe",
+        },
+        ...Array.from({ length: 120 }, (_, index) => ({
+          id: `extra-${index}`,
+          title: "",
+          url: "https://example.org/",
+        })),
+      ],
+    });
+
+    const tabs = readSessionWorkspaceState("conv_chrome_write")[field] ?? [];
+    const saved = (id: string) => {
+      const tab = tabs.find((each) => each.id === id);
+      return tab && [tab.title, tab.url];
+    };
+    expect(["t1", "t2", "t3", "t5", "t6", "t7", "t4"].map(saved)).toEqual([
+      ["Docs", "https://example.com/docs"],
+      ["", ""],
+      ["", ""],
+      // Chrome titles an untitled page with its address; such a title is kept only if safe.
+      ["", ""],
+      ["https://example.org/plain", "https://example.org/plain"],
+      ["", ""],
+      ["", ""],
+    ]);
+    expect(saved("t8")).toEqual(["Re: meeting notes", "https://example.org/mail"]);
+    expect(saved("t9")).toEqual(["", "https://example.org/safe"]);
+    expect(saved("t10")).toEqual(["", "https://example.org/safe"]);
+    expect(tabs).toHaveLength(100);
+    const stored = localStorage.getItem(STORAGE_KEY) ?? "";
+    // An unsafe address already in storage is dropped on read too.
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        {
+          id: "conv_chrome_seeded",
+          state: {
+            [field]: [
+              { id: "s1", title: "Callback", url: "https://example.com/cb?access_token=x" },
+            ],
+          },
+        },
+      ]),
+    );
+    expect(readSessionWorkspaceState("conv_chrome_seeded")[field]).toEqual([
+      { id: "s1", title: "", url: "" },
+    ]);
+    expect(stored).not.toContain("access_token");
+    expect(stored).not.toContain("jsessionid");
+    expect(stored).not.toContain("code=synthetic");
   });
 
   it("remembers a selected GitHub tab", () => {
@@ -159,6 +287,90 @@ describe("sessionWorkspaceState", () => {
     expect(stored).toEqual(Array.from({ length: 20 }, (_, i) => `browser:b${i + 5}`));
   });
 
+  it("caps the persisted sub-agent tabs at 20, keeping the most recent", () => {
+    const tabs = Array.from({ length: 25 }, (_, i) => `subagent:conv_${i}`);
+    writeSessionWorkspaceState("conv_parent", { openSubagentTabs: tabs });
+
+    expect(readSessionWorkspaceState("conv_parent").openSubagentTabs).toEqual(tabs.slice(5));
+  });
+
+  it("reports whether storage accepted a save", () => {
+    expect(saveSessionWorkspaceState("conv_a", { open: true })).toBe(true);
+
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+    expect(saveSessionWorkspaceState("conv_a", { open: false })).toBe(false);
+    expect(() => writeSessionWorkspaceState("conv_a", { open: false })).not.toThrow();
+    expect(readSessionWorkspaceState("conv_a")).toEqual({ open: true });
+  });
+
+  it("discards saved pages when they prevent workspace settings from persisting", () => {
+    for (const id of ["conv_a", "conv_b"]) {
+      writeSessionWorkspaceState(id, {
+        open: true,
+        openBrowsers: ["tab"],
+        browserPages: { tab: { url: "https://docs.example/", owner: "user-a" } },
+      });
+    }
+    // Chrome tab lists are page metadata too.
+    const chromePage = { id: "c1", title: "Docs", url: "https://docs.example/" };
+    writeSessionWorkspaceState("conv_c", {
+      open: true,
+      chromeBrowserTabs: [chromePage],
+    });
+    const setItem = Storage.prototype.setItem;
+    // Simulate a quota that fits the workspace settings, but not the page metadata.
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (value.length > 200) throw new DOMException("Quota exceeded", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+
+    expect(saveSessionWorkspaceState("conv_a", { widthPx: 480 })).toBe(true);
+    expect(readSessionWorkspaceState("conv_a")).toEqual({
+      open: true,
+      openBrowsers: ["tab"],
+      widthPx: 480,
+    });
+    expect(readSessionWorkspaceState("conv_b")).toEqual({ open: true, openBrowsers: ["tab"] });
+    expect(readSessionWorkspaceState("conv_c")).toEqual({ open: true });
+  });
+
+  it("discards saved Chrome tabs alone when they prevent workspace settings from persisting", () => {
+    const chromePage = { id: "c1", title: "Docs", url: "https://docs.example/" };
+    writeSessionWorkspaceState("conv_c", {
+      open: true,
+      chromeBrowserTabs: [chromePage],
+    });
+    const setItem = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (value.length > 80) throw new DOMException("Quota exceeded", "QuotaExceededError");
+      setItem.call(this, key, value);
+    });
+
+    expect(saveSessionWorkspaceState("conv_c", { widthPx: 480 })).toBe(true);
+    expect(readSessionWorkspaceState("conv_c")).toEqual({ open: true, widthPx: 480 });
+  });
+
+  it.each(["QuotaExceededError", "SecurityError"])(
+    "preserves stored pages when saving still fails with %s",
+    (name) => {
+      const chromePage = { id: "c1", title: "Docs", url: "https://docs.example/" };
+      const state = {
+        open: true,
+        browserPages: { tab: { url: "https://docs.example/", owner: "user-a" } },
+        chromeBrowserTabs: [chromePage],
+      };
+      writeSessionWorkspaceState("conv_a", state);
+      vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+        throw new DOMException("Storage unavailable", name);
+      });
+
+      expect(saveSessionWorkspaceState("conv_a", { open: false })).toBe(false);
+      expect(readSessionWorkspaceState("conv_a")).toEqual(state);
+    },
+  );
+
   it("prunes the least-recently-touched session past the cap (numeric ids)", () => {
     // Seed exactly MAX_SESSIONS sessions with purely numeric ids ("1".."100").
     // Numeric-string keys are the case a plain object store gets wrong: V8
@@ -200,5 +412,42 @@ describe("sessionWorkspaceState", () => {
       JSON.stringify([{ id: "conv_b", state: { open: true, widthPx: -5, rightRailTab: "bogus" } }]),
     );
     expect(readSessionWorkspaceState("conv_b")).toEqual({ open: true });
+
+    // Tab id lists keep each non-empty string once, in order.
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify([
+        {
+          id: "conv_c",
+          state: { openSubagentTabs: ["subagent:a", "", 7, "subagent:a", "subagent:b"] },
+        },
+      ]),
+    );
+    expect(readSessionWorkspaceState("conv_c")).toEqual({
+      openSubagentTabs: ["subagent:a", "subagent:b"],
+    });
+
+    // Stored browser pages are validated again when read.
+    localStorage.setItem(
+      STORAGE_KEY,
+      `[{"id":"conv_d","state":{"browserPages":{
+        "tab-1":{"url":"https://docs.example/#/guide?section=2","title":7,"owner":"user-a"},
+        "tab-2":{"url":"javascript:alert(1)","owner":"user-a"},
+        "tab-3":"https://bare.example/",
+        "tab-4":{"url":"https://unowned.example/"},
+        "tab-5":{"url":"https://app.example/?PHPSESSID=synthetic","owner":"user-a"},
+        "tab-6":{"url":"https://app.example/report;jsessionid=synthetic","owner":"user-a"},
+        "tab-7":{"url":"https://app.example/#/callback;code=synthetic","owner":"user-a"},
+        "tab-8":{"url":"https://app.example/?sid=synthetic","owner":"user-a"},
+        "tab-9":{"url":"https://app.example/report;sid=synthetic","owner":"user-a"},
+        "__proto__":{"url":"https://proto.example/","owner":"user-a"}
+      }}}]`,
+    );
+    const pages = readSessionWorkspaceState("conv_d").browserPages;
+    expect(Object.entries(pages ?? {})).toEqual([
+      ["tab-1", { url: "https://docs.example/#/guide?section=2", owner: "user-a" }],
+      ["__proto__", { url: "https://proto.example/", owner: "user-a" }],
+    ]);
+    expect(pages?.url).toBeUndefined();
   });
 });

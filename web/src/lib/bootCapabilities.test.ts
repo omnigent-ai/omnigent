@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ServerInfo } from "./capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "./capabilities";
 import {
   createBootServerInfo,
   SERVER_INFO_OFFLINE_FALLBACK,
+  isBootFallbackInfo,
   withBootTimeout,
 } from "./bootCapabilities";
 
@@ -28,6 +29,8 @@ describe("createBootServerInfo", () => {
 
     await vi.advanceTimersByTimeAsync(1500);
     expect(initialResult).toHaveBeenCalledWith(SERVER_INFO_OFFLINE_FALLBACK);
+    // The stand-in is not the deployment's answer, so curation stays pending.
+    expect(isBootFallbackInfo(initialResult.mock.calls[0][0])).toBe(true);
 
     const branded = {
       ...SERVER_INFO_OFFLINE_FALLBACK,
@@ -41,6 +44,19 @@ describe("createBootServerInfo", () => {
     probe.resolve(branded);
 
     await expect(boot.settled).resolves.toEqual(branded);
+    expect(isBootFallbackInfo(await boot.settled)).toBe(false);
+  });
+});
+
+describe("isBootFallbackInfo", () => {
+  it.each([
+    ["a stalled probe's offline stand-in as the fallback", SERVER_INFO_OFFLINE_FALLBACK, true],
+    // A probe that failed outright is final: its unrestricted picker applies.
+    ["a failed probe as an answer", FALLBACK_SERVER_INFO, false],
+    // An older server reports no picker; its response is still an answer.
+    ["an older server's response as an answer", { ...SERVER_INFO_OFFLINE_FALLBACK }, false],
+  ])("reports %s", (_case, info, fallback) => {
+    expect(isBootFallbackInfo(info)).toBe(fallback);
   });
 });
 
@@ -72,5 +88,82 @@ describe("withBootTimeout", () => {
     // A live timer here would keep the fallback armed (and hold the event
     // loop open) long after boot resolved.
     expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
+describe("followServerInfo", () => {
+  function throttled(): Response {
+    return {
+      ok: false,
+      status: 429,
+      statusText: "",
+      headers: new Headers({ "Retry-After": "0" }),
+      json: async () => ({ error: { code: "rate_limited", message: "Too many requests" } }),
+    } as unknown as Response;
+  }
+
+  function answered(): Response {
+    return {
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      json: async () => ({ features: { workflows: true } }),
+    } as unknown as Response;
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  async function freshProbe() {
+    vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValueOnce(throttled()).mockResolvedValueOnce(answered()),
+    );
+    vi.resetModules();
+    const capabilities = await import("./capabilities");
+    const boot = await import("./bootCapabilities");
+    return { ...capabilities, ...boot, settled: capabilities.resolveServerInfo() };
+  }
+
+  it("applies a retry that answered before it started following", async () => {
+    const {
+      BOOT_FALLBACK_SERVER_INFO: freshFallback,
+      followServerInfo,
+      getCachedServerInfo,
+      settled,
+    } = await freshProbe();
+    expect(await settled).toBe(freshFallback);
+    // Past the first retry's wait: a 1 s backoff jittered to at most 1.5 s, which the
+    // page's rate-limit wait stretches by up to a quarter.
+    await vi.advanceTimersByTimeAsync(1_875);
+    const recovered = getCachedServerInfo();
+    expect(recovered).not.toBe(freshFallback);
+
+    const setInfo = vi.fn();
+    followServerInfo(settled, setInfo);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(setInfo).toHaveBeenLastCalledWith(recovered);
+    expect(setInfo).not.toHaveBeenCalledWith(freshFallback);
+  });
+
+  it("follows the fallback with the retry's answer, and stops when asked", async () => {
+    const {
+      BOOT_FALLBACK_SERVER_INFO: freshFallback,
+      followServerInfo,
+      getCachedServerInfo,
+      settled,
+    } = await freshProbe();
+    const setInfo = vi.fn();
+    const stop = followServerInfo(settled, setInfo);
+    await settled;
+    expect(setInfo).toHaveBeenLastCalledWith(freshFallback);
+
+    await vi.advanceTimersByTimeAsync(1_875);
+    expect(setInfo).toHaveBeenLastCalledWith(getCachedServerInfo());
+    expect(getCachedServerInfo()).not.toBe(freshFallback);
+    stop();
   });
 });

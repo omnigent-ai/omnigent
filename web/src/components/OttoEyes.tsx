@@ -1,5 +1,6 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { OttoIcon } from "@/components/icons/OttoIcon";
+import { createTextFieldMirror } from "@/lib/textFieldMirror";
 
 // Eye geometry in the SVG's own viewBox coordinate system (0 0 1024 1024).
 // Each of Otto's eyes is a fixed near-circular white with a concentric pupil
@@ -7,20 +8,20 @@ import { OttoIcon } from "@/components/icons/OttoIcon";
 // the white, i.e. up to (whiteRadius - pupilRadius) away from the eye center.
 const VIEWBOX_W = 1024;
 const VIEWBOX_H = 1024;
-// Radii measured off the main-eye paths in OttoIcon.tsx.
-const WHITE_RADIUS = 71.3;
-const PUPIL_RADIUS = 55.9;
+// Main-eye radii in OttoIcon.tsx.
+const WHITE_RADIUS = 71.174;
+const PUPIL_RADIUS = 55.8;
 // How far a pupil may travel before its edge touches the white rim. Capped
-// well below that geometric max (~15.4) to keep the same travel-to-eye-size
+// below that geometric max (~15.4) to keep the same travel-to-eye-size
 // ratio (~13% of the white radius) as the previous mascots.
 const MAX_OFFSET = Math.min(9.3, WHITE_RADIUS - PUPIL_RADIUS);
 
 // Centers of Otto's two eyes in `g.otto-pupil` document order — right eye
-// first, then left, matching OttoIcon.tsx. The buddy starfish has no pupil
-// groups, so its eyes stay still.
+// first, then left, including the artwork's (72, 92) translation in OttoIcon.
+// The buddy starfish has no pupil groups, so its eyes stay still.
 const EYE_CENTERS = [
-  { cx: 619.1, cy: 520.6 },
-  { cx: 413.8, cy: 520.6 },
+  { cx: 626.701, cy: 524.547 },
+  { cx: 416.353, cy: 524.547 },
 ];
 
 interface ScreenPoint {
@@ -53,17 +54,9 @@ function isTrackedTextField(node: EventTarget | null): node is HTMLElement {
 
 // Screen-space point of the caret inside a <textarea>/<input>. There is no
 // native caret-rect API, so a hidden <div> mirrors the field's text layout and
-// a DOM Range measures the real character before the caret. Two details make
-// the mirror wrap *identically* to the field (earlier bugs made it wrap a word
-// early, so Otto glanced a line too low):
-//   - the font is copied via the `font` SHORTHAND; copying individual longhand
-//     properties lets an inherited font-stretch/variation widen the mirror's
-//     text and wrap it early;
-//   - getComputedStyle().width is the content-box width, so the mirror uses
-//     box-sizing:content-box with width = clientWidth - horizontal padding and
-//     zero padding/border, rather than copying width onto a border-box element.
-// Only the direction to the caret matters (the pupil is normalized onto the eye
-// rim), so sub-pixel differences are invisible.
+// a DOM Range measures the real character before the caret. Only the direction
+// to the caret matters (the pupil is normalized onto the eye rim), so sub-pixel
+// differences are invisible.
 function textFieldCaretPoint(el: TextField): ScreenPoint | null {
   const doc = el.ownerDocument;
   const win = doc.defaultView;
@@ -71,34 +64,11 @@ function textFieldCaretPoint(el: TextField): ScreenPoint | null {
 
   const cs = win.getComputedStyle(el);
   const padLeft = parseFloat(cs.paddingLeft) || 0;
-  const padRight = parseFloat(cs.paddingRight) || 0;
   const padTop = parseFloat(cs.paddingTop) || 0;
   const borderLeft = parseFloat(cs.borderLeftWidth) || 0;
   const borderTop = parseFloat(cs.borderTopWidth) || 0;
-  const contentWidth = el.clientWidth - padLeft - padRight;
 
-  const mirror = doc.createElement("div");
-  // The `font` shorthand carries family/size/weight/style/line-height together
-  // and resets the rest, so the mirror's glyph metrics match the field exactly.
-  mirror.style.font = cs.font;
-  mirror.style.letterSpacing = cs.letterSpacing;
-  mirror.style.wordSpacing = cs.wordSpacing;
-  mirror.style.textTransform = cs.textTransform;
-  mirror.style.textIndent = cs.textIndent;
-  mirror.style.tabSize = cs.tabSize;
-  mirror.style.direction = cs.direction;
-  mirror.style.position = "absolute";
-  mirror.style.top = "0";
-  mirror.style.left = "0";
-  mirror.style.boxSizing = "content-box";
-  mirror.style.width = `${contentWidth}px`;
-  mirror.style.height = "auto";
-  mirror.style.padding = "0";
-  mirror.style.border = "0";
-  mirror.style.visibility = "hidden";
-  mirror.style.whiteSpace = el instanceof HTMLInputElement ? "pre" : "pre-wrap";
-  mirror.style.wordWrap = "break-word";
-  mirror.style.overflowWrap = "break-word";
+  const mirror = createTextFieldMirror(el, cs);
   mirror.textContent = el.value;
 
   // Default to the content box's top-left (caret at the very start, empty
@@ -205,7 +175,7 @@ function caretPointFor(field: HTMLElement): ScreenPoint | null {
  * nodes, so tracking never re-renders React. Respects
  * `prefers-reduced-motion` by leaving the pupils centered.
  */
-export function OttoEyes({ className }: { className?: string }) {
+export const OttoEyes = memo(function OttoEyes({ className }: { className?: string }) {
   const svgRef = useRef<SVGSVGElement>(null);
 
   useEffect(() => {
@@ -391,4 +361,4 @@ export function OttoEyes({ className }: { className?: string }) {
       aria-hidden={false}
     />
   );
-}
+});

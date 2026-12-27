@@ -21,11 +21,18 @@ pin every server-side building block it relies on.
 
 from __future__ import annotations
 
+import asyncio
 import secrets
+import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
+from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
 
+import httpx
+import jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -223,6 +230,7 @@ def oidc_invite_client(tmp_path: Path, db_uri: str) -> Iterator[tuple[TestClient
         create_auth_router(provider, perm_store, admin_list, account_store),
         prefix="/auth",
     )
+    app.state.account_store = account_store
     admin_jwt = mint_session_cookie(
         user_id="admin@example.com",
         cookie_secret=config.cookie_secret,
@@ -235,14 +243,29 @@ def oidc_invite_client(tmp_path: Path, db_uri: str) -> Iterator[tuple[TestClient
 
 def test_invite_route_admin_mints_link(
     oidc_invite_client: tuple[TestClient, str, AdminList],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An admin gets a usable invite URL pointing at /auth/login?invite=."""
+    """An admin gets a usable invite URL pointing at /auth/login?invite=, off the loop."""
     client, admin_jwt, _ = oidc_invite_client
+    account_store: SqlAlchemyAccountStore = cast(FastAPI, client.app).state.account_store
+    original_create = account_store.create_token
+    on_loop_calls: list[bool] = []
+
+    def _recording_create(*args: object, **kwargs: object) -> object:
+        try:
+            asyncio.get_running_loop()
+            on_loop_calls.append(True)
+        except RuntimeError:
+            on_loop_calls.append(False)
+        return original_create(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(account_store, "create_token", _recording_create)
     resp = client.post("/auth/invite", headers={"Authorization": f"Bearer {admin_jwt}"})
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["invite_url"].startswith("http://localhost:8000/auth/login?invite=")
     assert body["token"] in body["invite_url"]
+    assert on_loop_calls == [False]
 
 
 def test_invite_route_requires_auth(
@@ -292,3 +315,94 @@ def test_invite_route_absent_when_disabled(tmp_path: Path, db_uri: str) -> None:
     with TestClient(app) as client:
         resp = client.post("/auth/invite", headers={"Authorization": f"Bearer {admin_jwt}"})
     assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_callback_redeems_invite_and_checks_admission_off_event_loop(
+    tmp_path: Path, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``/auth/callback`` runs invite redemption and admission checks on worker threads."""
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    account_store = SqlAlchemyAccountStore(db_uri)
+    admins = tmp_path / "admins"
+    admins.write_text("")
+    token_id = _mint_invite(account_store, now=int(time.time()))
+
+    config = OIDCConfig(
+        issuer="https://github.com",
+        client_id="cid",
+        client_secret="secret",
+        redirect_uri="http://localhost:8000/auth/callback",
+        cookie_secret=_TEST_SECRET,
+        scopes="read:user user:email",
+        session_ttl_hours=8,
+        logout_redirect_uri=None,
+        allowed_domains=frozenset({"example.com"}),
+        provider_type="github",
+        authorization_endpoint="https://github.com/login/oauth/authorize",
+        token_endpoint="https://github.com/login/oauth/access_token",
+        jwks_uri=None,
+        userinfo_endpoint="https://api.github.com/user",
+        allow_invites=True,
+    )
+    provider = UnifiedAuthProvider(source="oidc", oidc_config=config)
+    app = FastAPI()
+    app.include_router(
+        create_auth_router(provider, perm_store, AdminList(admins), account_store),
+        prefix="/auth",
+    )
+
+    loop_thread = threading.get_ident()
+    recorded: list[tuple[str, int, bool]] = []
+
+    def _spy(name: str, original: object) -> object:
+        def _wrapped(*args: object, **kwargs: object) -> object:
+            try:
+                asyncio.get_running_loop()
+                on_loop = True
+            except RuntimeError:
+                on_loop = False
+            recorded.append((name, threading.get_ident(), on_loop))
+            return original(*args, **kwargs)  # type: ignore[operator]
+
+        return _wrapped
+
+    monkeypatch.setattr(
+        account_store, "redeem_oidc_invite", _spy("redeem", account_store.redeem_oidc_invite)
+    )
+    monkeypatch.setattr(
+        account_store, "is_email_invited", _spy("is_invited", account_store.is_email_invited)
+    )
+
+    token_resp = MagicMock(status_code=200, text="{}")
+    token_resp.json.return_value = {"access_token": "gho_test", "token_type": "bearer"}
+    emails_resp = MagicMock(status_code=200)
+    emails_resp.json.return_value = [
+        {"email": "guest@external.com", "primary": True, "verified": True}
+    ]
+    idp_client = AsyncMock()
+    idp_client.post = AsyncMock(return_value=token_resp)
+    idp_client.get = AsyncMock(return_value=emails_resp)
+    idp_cm = AsyncMock()
+    idp_cm.__aenter__ = AsyncMock(return_value=idp_client)
+    idp_cm.__aexit__ = AsyncMock(return_value=False)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://localhost:8000", follow_redirects=False
+    ) as client:
+        login = await client.get(f"/auth/login?invite={token_id}")
+        assert login.status_code == 302
+        state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+        with patch("omnigent.server.routes.auth.httpx.AsyncClient", return_value=idp_cm):
+            callback = await client.get("/auth/callback", params={"code": "ok", "state": state})
+
+    assert callback.status_code == 302
+    assert "ap_session" in callback.cookies
+    session_claims = jwt.decode(callback.cookies["ap_session"], _TEST_SECRET, algorithms=["HS256"])
+    assert session_claims["sub"] == "guest@external.com"
+    assert [name for name, _, _ in recorded] == ["redeem", "is_invited"]
+    for name, tid, on_loop in recorded:
+        assert tid != loop_thread, f"{name} ran on the event-loop thread"
+        assert not on_loop, f"{name} saw a running event loop"
+    assert account_store.is_email_invited("guest@external.com") is True

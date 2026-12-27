@@ -19,6 +19,7 @@ from omnigent.extensions import (
     PageContribution,
     PrimaryNavigationContribution,
 )
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.auth import AuthProvider, UnifiedAuthProvider
@@ -393,7 +394,9 @@ def test_extension_routes_are_mounted_before_spa_fallback(
     (web_dist / "index.html").write_text("<html></html>", encoding="utf-8")
     monkeypatch.setattr(app_module, "_WEB_UI_DIST", web_dist)
     app = _build_app(db_uri, tmp_path, extension_state=_state())
-    paths = [route.path for route in app.routes if hasattr(route, "path")]
+    # Flatten fastapi 0.162's included-router markers: order still decides whether
+    # the extension routes match before the SPA fallback.
+    paths = [route.path for route in iter_effective_routes(app.routes)]
 
     expected = {
         "/v1/extensions",

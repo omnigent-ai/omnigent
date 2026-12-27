@@ -391,6 +391,45 @@ def get_runner_id() -> str | None:
     return _globals._runner_id
 
 
+def set_remote_routing_available(available: bool) -> None:
+    """Record the attached server's routing availability, creating caps lazily.
+
+    Runners never call :func:`init`, which would replace the caps object.
+
+    :param available: The server's answer from the session-init envelope.
+    """
+    get_caps().remote_routing_available = available
+
+
+def set_remote_child_questions_available(available: object) -> None:
+    """Record the authoritative server stamp; absent values disable the tool."""
+    get_caps().remote_child_questions_available = available is True
+
+
+def child_questions_stamp() -> bool:
+    """Read the live server answer in process, or its latest runner stamp."""
+    from omnigent.server.feature_flags import child_questions_to_parent_stamp
+
+    stamp = child_questions_to_parent_stamp()
+    if stamp is not None:
+        return stamp
+    return getattr(get_caps(), "remote_child_questions_available", False) is True
+
+
+def routing_stamp() -> bool:
+    """Whether this process can route, read the same way by every tool surface.
+
+    Each runner-side consumer that caches or pins a tool list, grant set, or
+    relay advertisement records this value and re-reads it on use, so a change
+    from a session-init envelope reaches all of them through one read.
+
+    :returns: ``True`` when this process's caps can route, locally or via the server.
+    """
+    from omnigent.server.routing_backend import routing_available
+
+    return routing_available(get_caps())
+
+
 def set_harness_process_manager(manager: HarnessProcessManager | None) -> None:
     """
     Set the AP-wide :class:`HarnessProcessManager` singleton.

@@ -15,7 +15,11 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
 from tests.server.helpers import create_test_agent
+from tests.server.routes.test_factory_identity_sessions import (
+    client_for as factory_client_for,  # noqa: F401
+)
 
 pytestmark = pytest.mark.asyncio
 
@@ -35,12 +39,7 @@ class _CaptureClient:
         self._captured["body"] = json
         self._captured.setdefault("posts", []).append((path, json))
 
-        class _Resp:
-            status_code = 202
-            headers: dict[str, str] = {}
-            text = ""
-
-        return _Resp()
+        return httpx.Response(202, json={}, request=httpx.Request("POST", f"http://runner{path}"))
 
     async def get(self, *_: Any, **__: Any) -> Any:
         raise NotImplementedError
@@ -121,6 +120,50 @@ async def test_create_with_harness_override_persists_and_snapshot_reflects(
     assert next(item for item in listed if item["id"] == body["id"])["harness"] == override
 
 
+@pytest.mark.parametrize(
+    "named,override,permission_mode",
+    [
+        (False, "codex-native", None),
+        (False, "claude-native", None),
+        (False, "claude-native", "plan"),
+        (True, "codex-native", None),
+        (True, "claude-native", None),
+    ],
+)
+async def test_spec_permission_args_require_matching_effective_harness(
+    client: httpx.AsyncClient, named: bool, override: str, permission_mode: str | None
+) -> None:
+    executor = {"config": {"harness": "codex-native", "permission_mode": "approve-for-me"}}
+    agent = await create_test_agent(
+        client,
+        executor=executor,
+        sub_agents=[{"name": "worker", "executor": executor}] if named else None,
+    )
+    body: dict[str, Any] = {"agent_id": agent["id"], "harness_override": override}
+    if named:
+        body.update(parent_session_id=agent["_session_id"], sub_agent_name="worker")
+    if permission_mode is not None:
+        body["permission_mode"] = permission_mode
+    created = await client.post("/v1/sessions", json=body)
+    assert created.status_code == 201, created.text
+    expected = None
+    if override == "codex-native":
+        expected = [
+            "--sandbox",
+            "workspace-write",
+            "--ask-for-approval",
+            "on-request",
+            "-c",
+            'approvals_reviewer="auto_review"',
+        ]
+    elif permission_mode is not None:
+        expected = ["--permission-mode", "plan"]
+    snapshot = await client.get(f"/v1/sessions/{created.json()['id']}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["harness"] == override
+    assert snapshot.json()["terminal_launch_args"] == expected
+
+
 async def test_create_without_harness_override_reports_spec_default(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -159,6 +202,7 @@ async def test_create_without_harness_override_reports_spec_default(
         raise httpx.ConnectError("Artifact service unavailable")
 
     monkeypatch.setattr(AgentCache, "load", unavailable_bundle)
+    monkeypatch.setattr(AgentCache, "load_spec", unavailable_bundle)
     response = await client.get("/v1/sessions")
     assert response.status_code == 200
     listed_by_id = {item["id"]: item for item in response.json()["data"]}
@@ -280,9 +324,11 @@ async def test_runner_first_event_forwards_harness_override(
     )
 
 
-@pytest.mark.parametrize("override", ["pi", "acp:goose"])
+@pytest.mark.parametrize("override", ["pi", "acp:goose", "claude-native"])
 async def test_create_session_init_carries_harness_override(
     client: httpx.AsyncClient,
+    factory_client_for,  # noqa: F811
+    db_uri: str,
     override: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -292,9 +338,48 @@ async def test_create_session_init_carries_harness_override(
     notification lands. A notification that omits the session-init envelope
     leaves the runner resolving the harness from the spec, so init evicts the
     override harness the kickoff turn is already streaming through.
+    A native Factory kickoff must record its trusted creator before forwarding.
     """
     from omnigent.server.routes import sessions as sessions_mod
 
+    fields: dict[str, Any] = {}
+    forwarded: list[str] = []
+    if override.endswith("-native"):
+        from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+        from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+        from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+        from tests.server.routes.test_factory_identity_sessions import (
+            ALICE,
+            HEADERS,
+            PROJECT_AGENT_ID,
+            _agent_in,
+            _project_with_identity,
+        )
+
+        client = factory_client_for("factory")
+        client.headers.update(HEADERS)
+        project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+        parent_headers = _agent_in(db_uri, project_id, agent_id=PROJECT_AGENT_ID)
+        parent_id = parent_headers[ORCHESTRATION_SOURCE_HEADER]
+        conversations = SqlAlchemyConversationStore(db_uri)
+        parent = conversations.get_conversation(parent_id)
+        assert parent is not None and parent.runner_id is not None
+        fields = {"project_id": project_id, "parent_session_id": parent_id}
+        agent = {"id": PROJECT_AGENT_ID}
+        original_post = _CaptureClient.post
+
+        async def observe_initial_forward(runner, path, *, json, **kwargs):
+            if path.endswith("/events"):
+                session = conversations.get_conversation(path.split("/")[-2])
+                assert session is not None
+                assert session.runner_id == parent.runner_id
+                assert session.labels.get(_TURN_ACTOR_LABEL) == ALICE
+                forwarded.append(session.id)
+            return await original_post(runner, path, json=json, **kwargs)
+
+        monkeypatch.setattr(_CaptureClient, "post", observe_initial_forward)
+    else:
+        agent = await create_test_agent(client)
     captured = _stub_runner_client(monkeypatch)
 
     async def _skip_relay_readiness(*_: Any, **__: Any) -> None:
@@ -302,10 +387,10 @@ async def test_create_session_init_carries_harness_override(
 
     monkeypatch.setattr(sessions_mod, "_ensure_runner_relay_ready", _skip_relay_readiness)
 
-    agent = await create_test_agent(client)
     resp = await client.post(
         "/v1/sessions",
         json={
+            **fields,
             "agent_id": agent["id"],
             "harness_override": override,
             "initial_items": [
@@ -320,6 +405,8 @@ async def test_create_session_init_carries_harness_override(
         },
     )
     assert resp.status_code == 201, resp.text
+    if override.endswith("-native"):
+        assert forwarded == [resp.json()["id"]]
 
     init_posts = [body for path, body in captured.get("posts", []) if path == "/v1/sessions"]
     assert init_posts, (
@@ -428,6 +515,9 @@ async def test_patch_bind_side_chat_init_suppresses_recovery_turn(
     assert init_posts[-1].get("session_init", {}).get("suppress_recovery_turn") is True, (
         f"The side-chat bind init must suppress the recovery turn; got {init_posts[-1]!r}."
     )
+    # The Claude launch reads this label to mark the copied history as reference only.
+    labels = init_posts[-1]["session_init"]["snapshot"]["labels"]
+    assert labels.get(SIDE_CHAT_LABEL_KEY) == "1", init_posts[-1]
 
 
 async def test_runner_body_omits_harness_override_when_unset(

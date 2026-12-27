@@ -29,7 +29,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import subprocess
+import sys
 import threading
+from pathlib import Path
 
 import httpx
 import pytest
@@ -143,6 +147,104 @@ def test_ask_user_question_form_renders_and_submits(
         ]
 
     poll_until(lambda: not _pending_elicitations(base_url, session_id))
+
+
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("surface", ["chat", "inbox"])
+def test_devin_question_hook_round_trip_survives_reload(
+    page: Page,
+    seeded_session: tuple[str, str],
+    surface: str,
+) -> None:
+    """A native Devin hook collects a web answer and returns it in Devin's input shape."""
+    base_url, session_id = seeded_session
+    question = "Which color should the browser demo use?"
+    tool_input = {
+        "questions": [
+            {
+                "question": question,
+                "header": "Color",
+                "multi_select": False,
+                "options": [
+                    {"label": "Blue", "description": "A calm primary color"},
+                    {"label": "Green", "description": "A fresh primary color"},
+                ],
+            }
+        ]
+    }
+    payload = {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "ask_user_question",
+        "tool_input": tool_input,
+        "tool_use_id": "question-web-round-trip",
+        "prompt_id": "prompt-web-round-trip",
+    }
+    repo_root = Path(__file__).resolve().parents[3]
+    hook = subprocess.Popen(
+        [sys.executable, "-m", "omnigent.harnesses.devin_native.hook"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=repo_root,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(repo_root),
+            "_OMNIGENT_SERVER_URL": base_url,
+            "_OMNIGENT_SESSION_ID": session_id,
+            "_OMNIGENT_AUTH_HEADERS": "{}",
+        },
+    )
+    try:
+        assert hook.stdin is not None
+        hook.stdin.write(json.dumps(payload))
+        hook.stdin.close()
+        page.goto(f"{base_url}/c/{session_id}" if surface == "chat" else f"{base_url}/inbox")
+
+        card = page.locator(f'{_APPROVAL_CARD}[data-state="pending"]').filter(has_text=question)
+        expect(card.locator(_FORM)).to_be_visible(timeout=_MOCK_ELICITATION_TIMEOUT_MS)
+        expect(card.get_by_text("Devin needs your input")).to_be_visible()
+        expect(card.get_by_text(question, exact=True)).to_be_visible()
+        row = page.locator("li").filter(has=page.locator(f'a[href="/c/{session_id}"]'))
+        awaiting = row.locator('[data-testid="session-state-badge"][data-state="awaiting"]')
+        expect(awaiting).to_be_visible()
+        pending = _pending_elicitations(base_url, session_id)
+        assert len(pending) == 1
+
+        page.reload()
+        expect(card.locator(_FORM)).to_be_visible(timeout=_MOCK_ELICITATION_TIMEOUT_MS)
+        assert (
+            _pending_elicitations(base_url, session_id)[0]["elicitation_id"]
+            == pending[0]["elicitation_id"]
+        )
+        card.get_by_role("radio", name="Green", exact=False).check()
+        card.locator(_SUBMIT).click()
+
+        if surface == "chat":
+            answered = page.locator(f'{_APPROVAL_CARD}[data-state="responded"]').first
+            expect(answered).to_contain_text("Green")
+        else:
+            expect(card).to_have_count(0)
+        hook.wait(timeout=20)
+        assert hook.stdout is not None and hook.stderr is not None
+        stdout, stderr = hook.stdout.read(), hook.stderr.read()
+        assert hook.returncode == 0, stderr
+        verdict = json.loads(stdout)["hookSpecificOutput"]
+        assert verdict["hookEventName"] == "PreToolUse"
+        assert verdict["permissionDecision"] == "allow"
+        assert verdict["updatedInput"] == {
+            **tool_input,
+            "answers": {question: {"selected": ["Green"]}},
+        }
+        poll_until(lambda: not _pending_elicitations(base_url, session_id))
+        expect(awaiting).to_have_count(0)
+    finally:
+        if hook.poll() is None:
+            hook.kill()
+            hook.wait(timeout=5)
+        for pipe in (hook.stdin, hook.stdout, hook.stderr):
+            if pipe is not None:
+                pipe.close()
 
 
 @pytest.mark.timeout(180)
@@ -334,3 +436,101 @@ def test_answered_question_survives_a_reload(
     # and the card itself is never inside a fold.
     expect(page.locator(_WORKED_FOLD)).to_have_count(2)
     expect(page.locator(f"{_WORKED_FOLD} {_APPROVAL_CARD}")).to_have_count(0)
+
+
+@pytest.mark.timeout(90)
+def test_page_keys_and_escape_in_the_custom_answer_do_not_answer_the_question(
+    page: Page,
+    seeded_session: tuple[str, str],
+) -> None:
+    """Keys pressed on the page leave the question pending, and Escape keeps the typed answer."""
+    base_url, session_id = seeded_session
+    result_holder: dict = {}
+    hook_thread = _post_ask_user_question(base_url, session_id, result_holder)
+    # Let the server park the elicitation before the SPA renders it.
+    page.wait_for_timeout(500)
+
+    page.goto(f"{base_url}/c/{session_id}")
+    card = (
+        page.locator(f'{_APPROVAL_CARD}[data-state="pending"]')
+        .filter(has=page.locator(_FORM))
+        .first
+    )
+    expect(card).to_be_visible(timeout=_MOCK_ELICITATION_TIMEOUT_MS)
+    form = card.locator(_FORM)
+    # Move focus off anything the page focused on load, so the keys land on the page body.
+    page.evaluate("() => document.activeElement && document.activeElement.blur()")
+
+    page.keyboard.press("Enter")
+    page.keyboard.press("Escape")
+    page.keyboard.press("2")
+    # A key that answered would reach the hook within milliseconds; the window lets it land first.
+    page.wait_for_timeout(1000)  # custom-lint: disable=sleep-then-assert -- absence is checked
+    assert "response" not in result_holder and "error" not in result_holder, (
+        "a page key answered the question"
+    )
+    assert _pending_elicitations(base_url, session_id), "the server dropped the pending question"
+    expect(form.get_by_role("radio", name=_OPTION_TWO)).not_to_be_checked()
+
+    custom = form.locator('[data-testid="ask-user-question-custom-input"]')
+    custom.click()
+    page.keyboard.type("Charlie")
+    page.keyboard.press("Escape")
+    expect(custom).to_have_value("Charlie")
+
+    # Submit sends the typed answer. Had Escape declined, the hook would have returned already.
+    form.locator(_SUBMIT).click()
+    hook_thread.join(timeout=30)
+    if "error" in result_holder:
+        raise AssertionError(f"hook thread failed: {result_holder['error']}") from result_holder[
+            "error"
+        ]
+    answers = result_holder["response"]["hookSpecificOutput"]["decision"]["updatedInput"][
+        "answers"
+    ]
+    assert answers == {"Which option do you prefer?": "Charlie"}, answers
+
+
+@pytest.mark.timeout(90)
+def test_offline_answer_says_not_sent_and_retry_delivers_it(
+    page: Page,
+    seeded_session: tuple[str, str],
+) -> None:
+    """An answer sent while offline reads "Not sent"; Retry after reconnecting delivers it."""
+    base_url, session_id = seeded_session
+    result_holder: dict = {}
+    hook_thread = _post_ask_user_question(base_url, session_id, result_holder)
+    # Let the server park the elicitation before the SPA renders it.
+    page.wait_for_timeout(500)
+
+    page.goto(f"{base_url}/c/{session_id}")
+    card = (
+        page.locator(f'{_APPROVAL_CARD}[data-state="pending"]')
+        .filter(has=page.locator(_FORM))
+        .first
+    )
+    expect(card).to_be_visible(timeout=_MOCK_ELICITATION_TIMEOUT_MS)
+    form = card.locator(_FORM)
+    form.get_by_role("radio", name=_OPTION_TWO).check()
+
+    page.context.set_offline(True)
+    form.locator(_SUBMIT).click()
+    notice = card.locator('[data-testid="approval-send-failure"]')
+    expect(notice).to_contain_text(
+        "Not sent. You're offline.", timeout=_MOCK_ELICITATION_TIMEOUT_MS
+    )
+    # The selection stays, and the server still holds the question.
+    expect(form.get_by_role("radio", name=_OPTION_TWO)).to_be_checked()
+    assert hook_thread.is_alive(), "the answer reached the hook while offline"
+
+    page.context.set_offline(False)
+    card.get_by_role("button", name="Retry").click()
+    hook_thread.join(timeout=30)
+    if "error" in result_holder:
+        raise AssertionError(f"hook thread failed: {result_holder['error']}") from result_holder[
+            "error"
+        ]
+    answers = result_holder["response"]["hookSpecificOutput"]["decision"]["updatedInput"][
+        "answers"
+    ]
+    assert answers == {"Which option do you prefer?": _OPTION_TWO}, answers
