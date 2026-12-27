@@ -11447,6 +11447,62 @@ def test_list_conversations_archived_only_returns_only_archived(
     assert active.id not in ids
 
 
+@pytest.mark.parametrize("old_count", [0, None])
+def test_pending_count_period_uses_one_update(
+    conversation_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    old_count: int | None,
+) -> None:
+    """A reopened period must replace a stale age and preserve overlapping waits in one write."""
+    from sqlalchemy import update
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    store = conversation_store
+    engine = get_or_create_engine(db_uri)
+    store.factory_pending_periods_enabled = lambda: True
+    session_id = store.create_conversation().id
+    start = int(clock())
+    with engine.begin() as connection:
+        connection.execute(
+            update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == session_id)
+            .values(pending_elicitation_count=old_count, pending_elicitation_since=start - 3600)
+        )
+    for count, expected in (
+        (1, start),
+        (2, start),
+        (1, start),
+        (0, None),
+        (1, start + 4),
+    ):
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            store.set_pending_elicitation_count(session_id, count)
+        setup = (
+            {"PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000", "BEGIN IMMEDIATE"}
+            if engine.dialect.name in {"sqlite", "cloudflare_d1"}
+            else set()
+        )
+        queries = [sql for sql in statements if sql not in setup]
+        assert len(queries) == 1 and queries[0].lstrip().upper().startswith("UPDATE "), queries
+        saved = store.get_conversation(session_id, factory_pending_period=True)
+        assert saved is not None
+        assert saved.pending_elicitation_count == count
+        assert saved.pending_elicitation_since == expected
+        set_clause = re.split(r"\b(?:SET|WHERE)\b", queries[0], flags=re.IGNORECASE)[1]
+        columns = re.findall(r"(?:^|,)\s*([^\s=,]+)\s*=", set_clause)
+        assert [
+            engine.dialect.identifier_preparer.unformat_identifiers(column)[-1]
+            for column in columns
+        ] == ["pending_elicitation_since", "pending_elicitation_count"]
+        clock.now += 1
+
+
 def test_live_state_columns_round_trip_without_bumping_updated_at(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

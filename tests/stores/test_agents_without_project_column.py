@@ -204,6 +204,10 @@ def test_conversation_store_agent_rows_never_name_project_id(
             created_by="alice@example.com",
         )
         assert fork.agent_id == clone_id
+        conversations.set_pending_elicitation_count(created.conversation.id, 1)
+        assert (
+            conversations.get_conversation(created.conversation.id).pending_elicitation_count == 1
+        )
         assert agents.get(created.agent.id) == created.agent
         assert conversations.count_sessions_for_agent(created.agent.id, 10) == 1
         listed = conversations.list_conversations(agent_name="uploaded", limit=10)

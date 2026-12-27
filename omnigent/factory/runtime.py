@@ -590,6 +590,8 @@ class FactoryRuntime:
         self.project_ownership = ProjectOwnership()
         self._access_provider = access_provider
         self._sessions = conversation_store
+        if conversation_store is not None:
+            conversation_store.factory_pending_periods_enabled = self.may_be_enabled
         self.permission_store = permission_store
         self._session_owner = session_owner
         self.authenticated = authenticated
@@ -845,7 +847,11 @@ class FactoryRuntime:
             _SESSION_READS.reset(token)
 
     def session_conversation(
-        self, session_id: str, *, label_keys: tuple[str, ...] | None = None
+        self,
+        session_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+        factory_pending_period: bool = False,
     ) -> Conversation | None:
         """Read a session, honoring an operation's optional bounded projection."""
         if self._sessions is None:
@@ -853,6 +859,10 @@ class FactoryRuntime:
         reads = _SESSION_READS.get()
         if label_keys is None and reads is not None and reads.runtime is self:
             label_keys = reads.label_keys
+        if factory_pending_period:
+            return self._sessions.get_conversation(
+                session_id, label_keys=label_keys, factory_pending_period=True
+            )
         if label_keys is None:
             return self._sessions.get_conversation(session_id)
         return self._sessions.get_conversation(session_id, label_keys=label_keys)
@@ -1668,18 +1678,20 @@ class FactoryRuntime:
         session_id: str | None,
         *,
         label_keys: tuple[str, ...] | None = None,
+        factory_pending_period: bool = False,
     ) -> Conversation | None:
         """*session_id* when it may receive *project*'s ticket deliveries: an open session
         filed in the project and owned by the project's owner. Otherwise ``None``, and a
         session outside the project or its owner's sessions is logged."""
         if session_id is None or self._sessions is None:
             return None
-        if label_keys is None:
-            session = self.session_conversation(session_id)
-        else:
-            session = self.session_conversation(
-                session_id, label_keys=tuple(sorted({CLOSED_LABEL_KEY, *label_keys}))
-            )
+        session = self.session_conversation(
+            session_id,
+            label_keys=None
+            if label_keys is None
+            else tuple(sorted({CLOSED_LABEL_KEY, *label_keys})),
+            factory_pending_period=factory_pending_period,
+        )
         return self.eligible_project_session(project, session)
 
     def eligible_project_session(

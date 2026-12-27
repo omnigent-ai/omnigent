@@ -1733,6 +1733,49 @@ def test_card_wait_interpretation(reason, waiting, kind, until):
 
 
 @pytest.mark.parametrize(
+    "age,count,expected,can_respond",
+    [
+        (1799, 1, "waiting for approval", True),
+        (1800, 1, "waiting on a prompt", True),
+        (None, 1, "waiting for approval", True),
+        (1800, 0, "unknown", False),
+    ],
+)
+def test_card_pending_period_boundary(
+    service, db_uri, monkeypatch, age, count, expected, can_respond
+):
+    """Aged hints must retain response eligibility without introducing hydration queries."""
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory.ticket_card_status import _agent, _stall_claimable
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.factory._beta_helpers import FakeClock
+
+    clock = FakeClock()
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: int(clock()))
+    factory, caller = service
+    sessions = factory.conversation_store
+    session_id = sessions.create_conversation(project_id=caller.project.id).id
+    sessions.set_pending_elicitation_count(session_id, count)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == session_id)
+            .values(pending_elicitation_since=None if age is None else int(clock()) - age)
+        )
+    saved = sessions.get_conversation(session_id, factory_pending_period=True)
+    assert saved is not None
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        agent = _agent(session_id, {session_id: saved}, {session_id}, {}, {}, None, int(clock()))
+    assert statements == []
+    assert agent["state"] == expected and agent["can_respond"] is can_respond
+    if count:
+        assert not _stall_claimable(
+            "ticket", [agent], {"ticket": 1}, {"ticket": [session_id]}, {session_id: saved}
+        )
+
+
+@pytest.mark.parametrize(
     (
         "status",
         "age",

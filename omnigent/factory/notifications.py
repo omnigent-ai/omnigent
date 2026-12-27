@@ -644,6 +644,7 @@ class FactoryNotifications:
             delivery=board_scan_delivery,
             github_credential=github_credential,
             scan_interval=scan_interval,
+            prompt_notice=self._send_prompt_notice,
         )
         self._cursor: str | None = None
         self._lane_cursors: dict[int, str | None] = {}
@@ -878,6 +879,30 @@ class FactoryNotifications:
                     _log_push_failure(project_id, error)
                 finally:
                     self._pass_roles.pop((workspace_id, project.id), None)
+
+    async def _send_prompt_notice(
+        self, project: Project, router: Conversation, text: str, stable_id: str
+    ) -> None:
+        actor = TurnActor(project.user_id)
+        if await asyncio.to_thread(turn_level, self._runtime, project, actor) is None:
+            return
+        if self._board_scan_delivery is not None:
+            await self._board_scan_delivery.deliver(
+                project,
+                (router.id,),
+                TurnDeliveryRequest(
+                    workspace_id=current_workspace_id(),
+                    project_id=project.id,
+                    stable_id=stable_id,
+                    text=text,
+                    user_id=project.user_id,
+                    automatic="ticket_update",
+                ),
+            )
+            return
+        await self._deliver_bounded(
+            None, router, text, actor=actor, stable_id=stable_id, automatic="ticket_update"
+        )
 
     async def _deliver_bounded(
         self, event: TicketEvent | None, session: Conversation, text: str, **options: Any
@@ -2800,9 +2825,8 @@ class FactoryNotifications:
         :raises SessionLookupUnavailableError: If the lookup couldn't read the session, so
             the event stays pending until its delivery backoff allows another attempt.
         """
-        keys = {} if label_keys is None else {"label_keys": label_keys}  # As upstream calls it.
         if self._resolve_sessions is None or session_id is None:
-            return self._runtime.project_session(project, session_id, **keys)
+            return self._runtime.project_session(project, session_id, label_keys=label_keys)
         session = self._lookup_session(project, session_id, label_keys=label_keys or ())
         return self._runtime.eligible_project_session(project, session)
 

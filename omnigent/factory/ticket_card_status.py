@@ -118,6 +118,12 @@ def _agent_state(session: Conversation, now: int) -> str:
     """The roster's state words, from persisted approval, turn and error observations."""
     if session.archived:
         return "archived"
+    if (
+        (session.pending_elicitation_count or 0) > 0
+        and session.pending_elicitation_since is not None
+        and session.pending_elicitation_since <= now - 1800
+    ):
+        return "waiting on a prompt"
     if (session.pending_elicitation_count or 0) > 0 or (
         session.live_status == "running" and session.blocked_on
     ):
@@ -171,7 +177,8 @@ def _agent(
         "last_update": session.updated_at,
         "raised_ask": raised_ask,
         # This is a session-state hint, not the viewer's permission to submit a response.
-        "can_respond": not session.archived and (raised_ask or state == "waiting for approval"),
+        "can_respond": not session.archived
+        and (raised_ask or state in ("waiting for approval", "waiting on a prompt")),
     }
 
 
@@ -200,7 +207,9 @@ def _named_sessions(
 ) -> _NamedSessions:
     """Read the sessions, which of them the caller can read, and those ones' names."""
     sessions = access.conversation_store.get_conversations(
-        session_ids, label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+        session_ids,
+        label_keys=(LATEST_ACTIVITY_ERROR_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY),
+        factory_pending_period=True,
     )
     eligible = [
         session
@@ -256,6 +265,7 @@ def name_linked_sessions(
         if rows
         else _NamedSessions()
     )
+    now = now_epoch()
     for row in rows:
         session_id = row["session_id"]
         readable = session_id in named.readable
@@ -264,6 +274,7 @@ def name_linked_sessions(
         )
         row["identity_id"] = named.roles.get(session_id) if readable else None
         row["redacted"] = not readable
+        row["state"] = _agent_state(named.sessions[session_id], now) if readable else "unknown"
     return page
 
 
@@ -278,7 +289,9 @@ def _stored_labels(labels: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any
 
 
 # Sessions in these states may still be working, or the card can't tell that they aren't.
-_WORKING_OR_UNKNOWN = frozenset({"running", "waiting", "waiting for approval", "unknown"})
+_WORKING_OR_UNKNOWN = frozenset(
+    {"running", "waiting", "waiting for approval", "waiting on a prompt", "unknown"}
+)
 
 
 def _stall_claimable(

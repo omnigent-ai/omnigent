@@ -12,7 +12,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 import httpx
@@ -53,11 +53,12 @@ from omnigent.factory.ticket_outputs import linked_pull_requests
 from omnigent.factory.ticket_store import EventActor, PendingNotification, ScanEvent, Ticket
 from omnigent.planes.api import TurnDeliveryRequest
 from omnigent.server import github_pr_status
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.stores.conversation_store import PENDING_PERIOD_PAGE_SIZE, PROJECT_IDENTITY_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 SCAN_SECONDS = 60
 REMINDERS_PER_PASS = 10
+PROMPT_WAIT_SECONDS = 30 * 60
 SCAN_LEASE = "factory-board-stall-scan"
 SYSTEM_ACTOR = uuid.uuid5(uuid.NAMESPACE_URL, "omnigent:board-stall-scanner").hex
 #: The most linked pull requests whose state one tick reads per project.
@@ -252,6 +253,7 @@ class BoardScan:
         github_transport: httpx.AsyncBaseTransport | None = None,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
         scan_interval: Callable[[], float] | None = None,
+        prompt_notice: Callable[[Project, Conversation, str, str], Awaitable[None]] | None = None,
     ) -> None:
         self._runtime = runtime
         self._owner_scope = owner_scope
@@ -261,6 +263,7 @@ class BoardScan:
         self._enabled = enabled
         self._owned_projects = owned_projects
         self._delivery = delivery
+        self._prompt_notice = prompt_notice
         self._clock = clock
         runtime.backlog.enabled = self._open
         self._monotonic = monotonic
@@ -279,6 +282,8 @@ class BoardScan:
         )
         # Each project's own rotation through its active tickets.
         self._merge_cursor: dict[tuple[int, str], str | None] = {}
+        self._prompt_after: dict[tuple[int, str], str | None] = {}
+        self._prompt_attempted: LRUCache[tuple[int, str, str, int], bool] = LRUCache(4096)
 
     async def _seconds_between_scans(self) -> float | None:
         """The scan interval, read off the event loop: ``None`` is off, a failed read is 60 s."""
@@ -380,6 +385,72 @@ class BoardScan:
                 extra=debug_event("factory_stall_scan_unavailable"),
             )
 
+    async def _prompt_period_notice(
+        self, workspace: int, project: Project, deadline: float, budget: _ReminderBudget
+    ) -> None:
+        store = self._runtime.conversation_store
+        if store is None or self._prompt_notice is None or not budget.remaining:
+            return
+        scope = (workspace, project.id)
+        page = await asyncio.to_thread(
+            store.list_project_pending_periods_page,
+            project.id,
+            after=self._prompt_after.get(scope),
+        )
+        self._prompt_after[scope] = (
+            page[-1].session_id if len(page) == PENDING_PERIOD_PAGE_SIZE else None
+        )
+        aged = [
+            row
+            for row in page
+            if (row.count or 0) > 0
+            and row.since is not None
+            and row.since <= self._clock() - PROMPT_WAIT_SECONDS
+            and not self._prompt_attempted.get(
+                (workspace, project.id, row.session_id, row.since), False
+            )
+        ]
+        period = aged[0] if aged else None
+        if period is None or period.since is None:
+            return
+        if len(aged) > 1:
+            self._prompt_after[scope] = period.session_id
+        router = await asyncio.to_thread(self._router, project)
+        if router is None:
+            return
+        source = await asyncio.to_thread(
+            self._runtime.project_session,
+            project,
+            period.session_id,
+            label_keys=(),
+            factory_pending_period=True,
+        )
+        if (
+            source is None
+            or source.pending_elicitation_count != period.count
+            or source.pending_elicitation_since != period.since
+            or self._monotonic() >= deadline
+            or not await asyncio.to_thread(self._open)
+        ):
+            # A stale candidate must not keep hiding later members of its page.
+            self._prompt_after[scope] = period.session_id
+            return
+        stable_id = uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"factory-prompt-wait-v1:{workspace}:{project.id}:{source.id}:{period.since}",
+        ).hex
+        started = datetime.fromtimestamp(period.since, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+        # This is a session period, not an individual prompt. Admission owns durable deduplication.
+        text = f"Session {source.id} has been waiting on a prompt since {started}."
+        budget.remaining -= 1
+        self._prompt_attempted[(workspace, project.id, source.id, period.since)] = True
+        try:
+            await self._prompt_notice(project, router, text, stable_id)
+        except Exception as error:  # noqa: BLE001 - Other reminders must still run.
+            _logger.warning(
+                "Prompt wait notice failed for session %s (%s)", source.id, type(error).__name__
+            )
+
     async def _project(
         self, workspace: int, project_id: str, deadline: float, budget: _ReminderBudget
     ) -> None:
@@ -387,12 +458,14 @@ class BoardScan:
         if project is None:
             self._cycles.pop((workspace, project_id), None)
             self._finished_after.pop((workspace, project_id), None)
+            self._prompt_after.pop((workspace, project_id), None)
             return
         # The owner hook if supplied, else the owner's tickets-store generation, as the outbox.
         scope = await project_owner_scope(self._runtime, project, self._owner_scope)
         with scope:
             if not await asyncio.to_thread(self._runtime.project_active, project):
                 return
+            await self._prompt_period_notice(workspace, project, deadline, budget)
             raw = project.config.get("reliability")
             settings = raw if isinstance(raw, dict) else {}
             if settings.get("enabled") is False:

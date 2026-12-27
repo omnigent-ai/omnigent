@@ -2454,6 +2454,21 @@ async def test_list_card_session_facts_follow_live_read_access(
         # Browser freshness calculations need the server's observation time, not the session's age.
         assert listed["card_status"]["observed_at"] >= now
         assert listed["card_status"]["agents"][0]["state"] == expected
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    # The API paths must share the already-hydrated, aged session facts.
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == 0, SqlConversationMetadata.id == session.id
+            )
+            .values(pending_elicitation_count=1, pending_elicitation_since=now - 1800)
+        )
+    aged = (await board.request("GET", user=AS_BOB))["data"][0]["card_status"]["agents"][0]
+    named = await board.request("GET", f"/{ticket['id']}/sessions?names=true", user=AS_BOB)
+    assert aged["state"] == named["data"][0]["state"] == "waiting on a prompt"
+    assert aged["can_respond"] is True
     sessions.set_pending_elicitation_count(session.id, 0)
     sessions.set_session_live_status(session.id, "running")
     sessions.set_labels(session.id, {"omnigent.latest_activity_error": ""}, updated_at=now - 3600)
