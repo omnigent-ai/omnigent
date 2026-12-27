@@ -1127,6 +1127,11 @@ class FactoryNotifications:
     async def _project_events(
         self, workspace_id: int, project_id: str, events: Sequence[PendingNotification]
     ) -> bool:
+        if all(
+            event.notification_state == NOTIFICATION_DIGEST_PENDING and not self._digest_due(event)
+            for event in events
+        ):
+            return True
         try:
             async with project_background_scope(
                 self._runtime, workspace_id, project_id, owner_scope=self._project_owner_scope
@@ -1351,14 +1356,14 @@ class FactoryNotifications:
         return router
 
     @staticmethod
-    def _digest_window(event: TicketEvent) -> tuple[int, bool]:
+    def _digest_window(event: TicketEvent | PendingNotification) -> tuple[int, bool]:
         """The grouping window and whether the event can be delivered immediately."""
         person = event.actor.session_id is None and event.actor.agent_id is None
         if person:
             return PERSON_UPDATE_SECONDS, event.kind == "created"
         return BACKGROUND_DIGEST_SECONDS, False
 
-    def _digest_due(self, event: TicketEvent) -> bool:
+    def _digest_due(self, event: TicketEvent | PendingNotification) -> bool:
         window, immediate = self._digest_window(event)
         return immediate or self._clock() >= (event.created_at // window + 1) * window
 

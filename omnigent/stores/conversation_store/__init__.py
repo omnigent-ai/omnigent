@@ -886,6 +886,13 @@ class ProjectTextRefreshPage:
     next_after: str | None
 
 
+ProjectFence = bool | Callable[[str | None], bool]
+
+
+class ProjectFenceOptions(TypedDict, total=False):
+    fence_project: ProjectFence
+
+
 class ConversationStore(ABC):
     """
     Abstract base for conversation persistence.
@@ -1166,6 +1173,8 @@ class ConversationStore(ABC):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -2384,7 +2393,13 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        fence_project: ProjectFence = False,
     ) -> None:
         """Join the source's family, detaching its oldest archived workers if full."""
         raise NotImplementedError
@@ -2399,7 +2414,12 @@ class ConversationStore(ABC):
         del source_id
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        fence_project: ProjectFence = False,
     ) -> None:
         """Move one independent session into a nest, or detach it with ``None``."""
         raise NotImplementedError
@@ -2421,6 +2441,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -3314,6 +3336,7 @@ class ConversationStore(ABC):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        fence_project: ProjectFence = False,
     ) -> CreatedSession:
         """
         Atomically create a session and its session-scoped agent.
@@ -3403,6 +3426,7 @@ class ConversationStore(ABC):
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
         max_copied_items: int | None = None,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
