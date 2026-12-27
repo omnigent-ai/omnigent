@@ -33,6 +33,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_bridge_state,
     read_codex_config_effort,
     read_codex_config_model,
+    record_app_server_stopped,
     take_steered_inputs,
     update_active_turn_id,
     write_bridge_startup_error,
@@ -799,24 +800,93 @@ def test_accepted_steer_keeps_unchanged_state_when_disk_is_full(
     assert read_bridge_state(tmp_path) == before
 
 
+@pytest.mark.parametrize("stage", ["initialize", "delivery"])
 @pytest.mark.parametrize("active_turn_id", [None, "turn_existing"], ids=["start", "steer"])
-def test_persistent_draining_delivery_is_bounded_and_keeps_input_undelivered(
-    draining_client, active_turn_id: str | None, tmp_path: Path
+def test_draining_app_server_that_stops_unreplaced_keeps_input_undelivered(
+    draining_client,
+    stage: str,
+    active_turn_id: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     _seed_bridge(tmp_path, active_turn_id=active_turn_id)
-    draining_client.delivery_errors *= 3
+    monkeypatch.setattr(codex_native_executor, "_CODEX_DRAIN_REPLACEMENT_WAIT_SECONDS", 0.0)
+    drain = draining_client.delivery_errors[0]
+    if stage == "initialize":
+        draining_client.delivery_errors = []
+        draining_client.connect_errors = [drain, ConnectionRefusedError()]
+    else:
+        draining_client.delivery_errors = [drain, drain]
+        draining_client.connect_errors = [None, None, ConnectionRefusedError()]
+    record_app_server_stopped(tmp_path)
 
-    [failure] = _collect_turn_events(CodexNativeExecutor(bridge_dir=tmp_path), "keep this input")
+    *held, failure = _collect_turn_events(
+        CodexNativeExecutor(bridge_dir=tmp_path), "keep this input"
+    )
 
+    assert all(isinstance(event, ExecutorWait) for event in held)
     assert isinstance(failure, ExecutorError)
     assert failure.undelivered is True
     assert failure.code == CODEX_APP_SERVER_STOPPED.code
     assert draining_client.accepted_inputs == []
-    assert draining_client.connections == 2
-    assert len(draining_client.requests) == 2
+    assert len(draining_client.requests) == (0 if stage == "initialize" else 2)
     state = read_bridge_state(tmp_path)
     assert state is not None
     assert state.active_turn_id == active_turn_id
+
+
+@pytest.mark.parametrize("replacement", ["accepts", "refuses"])
+@pytest.mark.parametrize("stage", ["initialize", "delivery"])
+@pytest.mark.parametrize("active_turn_id", [None, "turn_existing"], ids=["start", "steer"])
+async def test_draining_refusal_holds_input_for_the_replacement_app_server(
+    draining_client,
+    replacement: str,
+    stage: str,
+    active_turn_id: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    _seed_bridge(tmp_path, active_turn_id=active_turn_id)
+    drained = read_bridge_state(tmp_path)
+    assert drained is not None
+    drain = draining_client.delivery_errors[0]
+    monkeypatch.setattr(codex_native_executor, "_BRIDGE_STATE_SLOW_POLL_SECONDS", 0.01)
+    if stage == "initialize":
+        draining_client.delivery_errors = []
+        draining_client.connect_errors = [drain]
+    else:
+        draining_client.delivery_errors = [drain, drain]
+    if replacement == "refuses":
+        draining_client.delivery_errors += [drain, drain]
+    replacement_socket = str(tmp_path / "replacement.sock")
+    executor = CodexNativeExecutor(bridge_dir=tmp_path)
+
+    events = []
+    async for event in executor.run_turn(
+        [{"role": "user", "content": [{"type": "input_text", "text": "keep this input"}]}], [], ""
+    ):
+        if len(events) == 2:
+            # Codex finished its active turn and exited; the runner relaunched it.
+            record_app_server_stopped(tmp_path)
+        if len(events) == 4:
+            write_bridge_state(
+                tmp_path, replace(drained, socket_path=replacement_socket, active_turn_id=None)
+            )
+        events.append(event)
+
+    *held, outcome = events
+    assert len(held) > 4
+    assert all(isinstance(event, ExecutorWait) for event in held)
+    assert draining_client.created[-1][0] == Path(replacement_socket)
+    assert draining_client.requests[-1][0] == "turn/start"
+    if replacement == "accepts":
+        assert isinstance(outcome, TurnComplete)
+        assert draining_client.accepted_inputs == [[{"type": "text", "text": "keep this input"}]]
+    else:
+        assert isinstance(outcome, ExecutorError)
+        assert outcome.undelivered is True
+        assert outcome.code == CODEX_APP_SERVER_STOPPED.code
+        assert draining_client.accepted_inputs == []
 
 
 _PROJECT_CONFIG_REFUSAL = (
@@ -1152,25 +1222,14 @@ def test_draining_reconnect_does_not_resend_after_bridge_change(
     assert draining_client.accepted_inputs == []
 
 
-@pytest.mark.parametrize(
-    ("active_turn_id", "live_injection"),
-    [(None, False), ("turn_existing", False), ("turn_existing", True)],
-    ids=["start", "steer", "live-steer"],
-)
-def test_initialize_draining_preserves_input_without_sending_a_turn(
-    draining_client, active_turn_id: str | None, live_injection: bool, tmp_path: Path
+def test_initialize_draining_returns_live_steer_to_the_runner(
+    draining_client, tmp_path: Path
 ) -> None:
-    _seed_bridge(tmp_path, active_turn_id=active_turn_id)
+    _seed_bridge(tmp_path, active_turn_id="turn_existing")
     draining_client.connect_errors = [draining_client.delivery_errors[0]]
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
-    if live_injection:
-        assert asyncio.run(executor.enqueue_session_message("main", "keep this input")) is False
-    else:
-        [failure] = _collect_turn_events(executor, "keep this input")
-        assert isinstance(failure, ExecutorError)
-        assert failure.undelivered is True
-        assert failure.code == CODEX_APP_SERVER_STOPPED.code
+    assert asyncio.run(executor.enqueue_session_message("main", "keep this input")) is False
     assert draining_client.connections == 1
     assert draining_client.closes == 1
     assert draining_client.requests == []
@@ -1665,18 +1724,22 @@ def test_goal_draining_refusal_retains_restart_remediation(
         "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _GoalDrainingClient
     )
     _seed_bridge(tmp_path, active_turn_id=active_turn_id)
+    monkeypatch.setattr(codex_native_executor, "_CODEX_DRAIN_REPLACEMENT_WAIT_SECONDS", 0.0)
+    record_app_server_stopped(tmp_path)
     executor = CodexNativeExecutor(bridge_dir=tmp_path)
 
-    [failure] = _collect_turn_events(executor, "/goal Finish tests")
+    *held, failure = _collect_turn_events(executor, "/goal Finish tests")
 
+    assert all(isinstance(event, ExecutorWait) for event in held)
     assert isinstance(failure, ExecutorError)
     assert failure.code == CODEX_APP_SERVER_STOPPED.code
     assert failure.remediation == CODEX_APP_SERVER_STOPPED.remediation
     assert failure.undelivered is True
     assert failure.preserve_session is (active_turn_id is not None)
-    assert _GoalDrainingClient.requests == [
-        ("thread/goal/set", {"threadId": "thread_123", "objective": "Finish tests"})
-    ]
+    assert (
+        _GoalDrainingClient.requests
+        == [("thread/goal/set", {"threadId": "thread_123", "objective": "Finish tests"})] * 2
+    )
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import weakref
@@ -169,6 +170,92 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
     held, plain = [event for event in published if event["type"] == "response.heartbeat"]
     assert {key: held.get(key) for key in identity} == identity
     assert not set(identity) & set(plain)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness", "app_server_stopped", "replaced"),
+    [("codex-native", True, True), ("codex-native", False, False), ("omnigent", True, False)],
+    ids=["codex-stopped", "codex-draining", "omnigent"],
+)
+async def test_held_codex_input_replaces_a_stopped_app_server(
+    harness: str,
+    app_server_stopped: bool,
+    replaced: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import omnigent.runner.app as runner_app
+    from omnigent.harnesses.codex_native.bridge import record_app_server_stopped
+
+    if app_server_stopped:
+        record_app_server_stopped(tmp_path)
+    monkeypatch.setattr(
+        runner_app._native_runtime, "codex_native_bridge_dir", lambda session_id: tmp_path
+    )
+    ensured: list[tuple[str, str | None]] = []
+    register_resource_routes = runner_app.register_resource_routes
+
+    def register_recording_ensures(*args: Any, **kwargs: Any) -> Any:
+        routes = register_resource_routes(*args, **kwargs)
+
+        async def ensure(conv_id: str, harness_name: str | None) -> None:
+            ensured.append((conv_id, harness_name))
+            await routes.ensure_native_terminal_for_turn(conv_id, harness_name)
+
+        return dataclasses.replace(routes, ensure_native_terminal_for_turn=ensure)
+
+    monkeypatch.setattr(runner_app, "register_resource_routes", register_recording_ensures)
+    hc = _ScriptedHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.heartbeat", "input_held": True}),
+            _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
+        ]
+    )
+    spec = AgentSpec(
+        spec_version=1,
+        name="t",
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+    )
+
+    async def resolve_spec(agent_id: str, session_id: str | None = None) -> AgentSpec:
+        del agent_id, session_id
+        return spec
+
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(hc),  # type: ignore[arg-type]
+        spec_resolver=resolve_spec,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    session_id = "a" * 32
+    async with _runner_client(app) as client:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "held-agent",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "held input"}],
+            },
+        )
+        assert response.status_code == 202
+        await poll_until_async(
+            lambda: bool(hc.posted_bodies) and not app.state.active_turns,
+            timeout_s=budget(5),
+        )
+        await poll_until_async(
+            lambda: (
+                not any(
+                    task.get_name().startswith("codex-app-server-replacement:")
+                    for task in asyncio.all_tasks()
+                )
+            ),
+            timeout_s=budget(5),
+        )
+    # The turn's own pre-turn ensure runs first; a replacement adds one more.
+    assert ensured == [(session_id, harness)] * (2 if replaced else 1)
 
 
 def _build_blocking_app(
