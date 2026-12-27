@@ -57,13 +57,42 @@ export function ticketPullRequestPills(status: TicketPullRequestStatus): Pill[] 
     pills.push({ label: "Merge conflicts", className: RED, Icon: GitCompareArrowsIcon });
   const checks = checksPill(status);
   if (checks) pills.push(checks);
+  if (status.pipeline !== undefined) {
+    const state = status.pipeline?.status;
+    pills.push({
+      label: !state
+        ? "No pipeline available"
+        : state === "unknown"
+          ? "Pipeline status unavailable"
+          : `Pipeline ${state.replaceAll("_", " ")}`,
+      className: state === "success" ? GREEN : state === "failed" ? RED : NEUTRAL,
+      Icon: null,
+    });
+  }
   return pills;
 }
 
-export function TicketPullRequestPills({ status }: { status: TicketPullRequestStatus }) {
+export function TicketPullRequestPills({
+  status,
+  unavailableHost,
+}: {
+  status?: TicketPullRequestStatus;
+  unavailableHost?: string;
+}) {
+  const pills = status
+    ? ticketPullRequestPills(status)
+    : [{ ...pullRequestStatusPresentation("unknown"), Icon: null }];
   return (
-    <span data-testid="pr-status-pills" className="flex min-w-0 flex-wrap items-center gap-1.5">
-      {ticketPullRequestPills(status).map(({ label, className, Icon }) => (
+    <span
+      data-testid="pr-status-pills"
+      className="flex min-w-0 flex-wrap items-center gap-1.5"
+      title={
+        unavailableHost
+          ? `Factory can't read status for pull requests on ${unavailableHost}`
+          : undefined
+      }
+    >
+      {pills.map(({ label, className, Icon }) => (
         <span
           key={label}
           className={cn(

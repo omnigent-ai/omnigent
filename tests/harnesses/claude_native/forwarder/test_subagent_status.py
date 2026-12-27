@@ -19,11 +19,20 @@ from omnigent.harnesses.claude_native.bridge import (
     ClaudeHookRecord,
     record_hook_event,
 )
+from omnigent.util.http_retry import RateLimitGate
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _seed_subagent_on_disk,
     _start_recording_server,
 )
+
+
+async def _get_status_request(server: Any, **kwargs: Any) -> dict[str, Any]:
+    """Ignore unrelated permission observations in status-only tests."""
+    while True:
+        request = await _get_recorded_request(server, **kwargs)
+        if request["body"].get("type") != "external_permission_mode_change":
+            return request
 
 
 @pytest.mark.asyncio
@@ -282,9 +291,9 @@ async def test_forwarder_ignores_subagent_stop_failure_hook(
         # Exactly one status POST: the parent's failed. The subagent
         # StopFailure (recorded first) must be skipped, so no second
         # status POST ever arrives — the bounded wait below must time out.
-        first = await _get_recorded_request(server)
+        first = await _get_status_request(server)
         with pytest.raises(AssertionError):
-            await _get_recorded_request(server, timeout_s=0.5)
+            await _get_status_request(server, timeout_s=0.5)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -390,9 +399,9 @@ async def test_forwarder_ignores_subagent_stop_failure_without_subagents_path(
         )
     )
     try:
-        first = await _get_recorded_request(server)
+        first = await _get_status_request(server)
         with pytest.raises(AssertionError):
-            await _get_recorded_request(server, timeout_s=0.5)
+            await _get_status_request(server, timeout_s=0.5)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -451,9 +460,9 @@ async def test_forwarder_parent_stop_failure_not_affected_by_background_session_
         )
     )
     try:
-        first = await _get_recorded_request(server)
+        first = await _get_status_request(server)
         with pytest.raises(AssertionError):
-            await _get_recorded_request(server, timeout_s=0.5)
+            await _get_status_request(server, timeout_s=0.5)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -598,9 +607,9 @@ async def test_forwarder_ignores_subagent_stop_hook(
         # Exactly one status POST: the parent's idle. The subagent ``Stop``
         # (recorded first) must be skipped, so no second status POST arrives —
         # the bounded wait below must time out.
-        first = await _get_recorded_request(server)
+        first = await _get_status_request(server)
         with pytest.raises(AssertionError):
-            await _get_recorded_request(server, timeout_s=0.5)
+            await _get_status_request(server, timeout_s=0.5)
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -828,14 +837,24 @@ async def test_subagent_idle_observation_waits_out_an_open_turn(
         assert statuses == ["running", "idle", "running", "idle", "running", "idle"]
 
 
-async def test_subagent_idle_unsupported_cache_covers_other_children(tmp_path: Path) -> None:
-    """One old-server rejection suppresses other children's idle events, not failures."""
+async def test_subagent_idle_unsupported_cache_covers_other_children(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One old-server rejection suppresses other children's idle events, not failures.
+
+    Neither the rejected idle event nor a skipped one is a delivery, so neither resets the
+    session's rate-limit backoff; the delivered failure does.
+    """
     transcript_path = tmp_path / "session.jsonl"
     transcript_path.touch()
     bridge_dir = tmp_path / "bridge"
     capability = forwarder._SubagentStatusCapability()
     state = forwarder.SubagentForwardState(subagents={})
     events: list[dict[str, Any]] = []
+    gate = RateLimitGate()
+    resets: list[str] = []
+    monkeypatch.setattr(gate, "reset", lambda: resets.append(child_id))
+    status_retries = forwarder._PostRetryTracker(rate_limit_gate=gate)
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
@@ -879,13 +898,14 @@ async def test_subagent_idle_unsupported_cache_covers_other_children(tmp_path: P
                 agent_name="claude-native-ui",
                 start_retry_tracker=forwarder._PostRetryTracker(),
                 item_retry_tracker=forwarder._PostRetryTracker(),
-                status_retry_tracker=forwarder._PostRetryTracker(),
+                status_retry_tracker=status_retries,
                 status_capability=capability,
             )
     assert events == [
         {"type": "subagent.status", "data": {"idle": True}},
         {"type": "external_session_status", "data": {"status": "failed", "output": "lost output"}},
     ]
+    assert resets == ["failed"]
 
 
 @pytest.mark.parametrize(

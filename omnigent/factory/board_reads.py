@@ -14,7 +14,8 @@ from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import not_found
 from omnigent.factory.identities import router_identity
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.project_settings import factory_enabled, factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX, Ticket, parse_id
@@ -64,9 +65,22 @@ def require_open(factory: FactoryRuntime) -> None:
         raise not_found()
 
 
-def require_reader(own: Project, target: Project) -> None:
-    """Require the target owner's explicit permission for this source project."""
+#: A filing refusal the caller can act on, given once its user already has access to both projects.
+NOT_A_BOARD_READER = (
+    "The target project doesn't list this project in its board readers, so this project "
+    "can't file there. The target project's owner can add it in Config, under Ownership & access."
+)
+
+
+def require_reader(own: Project, target: Project, *, explain: bool = False) -> None:
+    """Require the target owner's explicit permission for this source project.
+
+    *explain* names the missing link instead of reporting the project as not found. Pass
+    it only once the caller's access to *target* is established, so it reveals nothing new.
+    """
     if own.id not in (factory_settings(target.config).get("board_readers") or []):
+        if explain:
+            raise OmnigentError(NOT_A_BOARD_READER, code=ErrorCode.NOT_FOUND)
         raise not_found()
 
 
@@ -78,18 +92,27 @@ def core_project(factory: FactoryRuntime, project_id: str | None) -> Project:
     if (
         project is None
         or not factory.enabled_for(project.user_id)
-        or factory_settings(project.config).get("enabled") is not True
+        or not factory_enabled(project.config)
     ):
         raise not_found()
     return project
 
 
 def preflight(
-    factory: FactoryRuntime, source: Conversation, target_id: str
+    factory: FactoryRuntime,
+    source: Conversation,
+    target_id: str,
+    *,
+    projects: tuple[Project, Project] | None = None,
 ) -> tuple[Project, Project]:
     """Resolve both core gates before checking either project's active witness."""
-    own = core_project(factory, source.project_id)
-    target = core_project(factory, target_id)
+    if projects is None:
+        own = core_project(factory, source.project_id)
+        target = core_project(factory, target_id)
+    else:
+        own, target = projects
+        if own.id != parse_id(source.project_id) or target.id != parse_id(target_id):
+            raise not_found()
     if target.id == own.id:
         raise not_found()
     return own, target
@@ -97,7 +120,7 @@ def preflight(
 
 def _refused() -> OmnigentError:
     return OmnigentError(
-        "Only the project's active Lead may read another board", code=ErrorCode.FORBIDDEN
+        "Only the project's active Lead may act across projects", code=ErrorCode.FORBIDDEN
     )
 
 
@@ -106,13 +129,20 @@ def _has_level_cap(source: Conversation) -> bool:
     return "omnigent.turn_level_cap" in (source.labels or {})
 
 
-def _authorize(
-    factory: FactoryRuntime, source: Conversation, actor: dict[str, str] | None, target_id: str
+def authorize_lead(
+    factory: FactoryRuntime,
+    source: Conversation,
+    actor: dict[str, str] | None,
+    target_id: str,
+    *,
+    reading: bool = True,
+    projects: tuple[Project, Project] | None = None,
 ) -> tuple[Project, Project, str | None]:
-    own, target = preflight(factory, source, target_id)
+    """Check the live router for reads or the live Lead for filing, with current grants."""
+    own, target = preflight(factory, source, target_id, projects=projects)
     # Re-read the session: a cached tool conversation may predate a role rollover.
     store = factory.conversation_store
-    current = store.get_conversation(source.id) if store is not None else None
+    current = factory.session_conversation(source.id) if store is not None else None
     if current is None or current.project_id != own.id or current.archived:
         raise _refused()
     user_id = (actor or {}).get("run_as") or None
@@ -121,15 +151,19 @@ def _authorize(
     for project in (own, target):
         if not factory.project_active(project):
             raise not_found()
-        if (factory.project_level(project, user_id) or 0) < LEVEL_READ:
+        if (factory.project_level(project, own.user_id) or 0) < LEVEL_READ:
             raise not_found()
-    require_reader(own, target)
-    factory.require_coordination(source.id, "Reading another project's board")
-    router = router_identity(factory, own)
-    role = factory.identities.get_identity(own.id, router) if router else None
+    # Both projects' access is checked above, so a filing can say what's missing.
+    require_reader(own, target, explain=not reading)
+    factory.require_coordination(
+        source.id,
+        "Reading another project's board" if reading else "Filing in another project",
+    )
+    identity_id = router_identity(factory, own) if reading else LEAD_IDENTITY_UUID
+    role = factory.identities.get_identity(own.id, identity_id) if identity_id else None
     if (
         role is None
-        or factory.session_identity(source.id, own.id) != router
+        or factory.session_identity(source.id, own.id) != identity_id
         or factory.project_session(own, source.id) is None
         or factory.live_identity_session(own, role) is None
     ):
@@ -201,7 +235,7 @@ def read_board(
     arguments: BoardRead,
 ) -> dict[str, Any]:
     """Authorize, audit and return one allowlisted page of foreign board data."""
-    own, target, user_id = _authorize(factory, source, actor, arguments.project_id)
+    own, target, user_id = authorize_lead(factory, source, actor, arguments.project_id)
     from omnigent.factory.beta.store import BetaRateLimitError
 
     try:

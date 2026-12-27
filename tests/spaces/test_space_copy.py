@@ -7,9 +7,11 @@ import pytest
 
 from omnigent.spaces import service as service_module
 from omnigent.spaces.constraints import ConstraintViolation
+from omnigent.spaces.service import SpaceError
 from omnigent.stores.space_store import CapacityExceeded, InvalidInput, NotFound
 from tests.spaces.conftest import READ, Fixture, person
 from tests.spaces.test_space_service import (
+    CARDS,
     WIP_LIMIT,
     card,
     publish_board,
@@ -21,6 +23,81 @@ from tests.spaces.test_space_service import (
 def _records(service, app: dict) -> list[tuple[str, dict]]:
     page = rpc(service, app, "list", limit=100)
     return [(item["id"], item["value"]) for item in page["items"]]
+
+
+def _republished(owner, capabilities: list[str]) -> dict:
+    """A space with one card, published with *capabilities*: the card is written while the
+    space approves data.write, then the space is published again with *capabilities*."""
+    source = publish_board(owner)
+    rpc(owner, source, "create", id="t1", value={"title": "Owner's task"}, operation_id="o1")
+    revision = owner.create_revision(
+        source["id"],
+        {
+            "html": "<main>Synthetic app fixture</main>",
+            "sdk_version": 1,
+            "capabilities": capabilities,
+            "collections": CARDS,
+        },
+    )
+    return owner.publish(
+        source["id"], {"revision_id": revision["id"], "if_version": source["version"]}
+    )
+
+
+@pytest.mark.parametrize("capabilities", [["data.write"], []], ids=["write-only", "not-approved"])
+def test_a_copy_with_data_is_refused_without_the_data_read_approval(
+    spaces: Fixture, capabilities: list[str]
+) -> None:
+    owner = spaces.service(1)
+    source = _republished(owner, capabilities)
+    spaces.access.share(source, 2, READ)
+    reader = spaces.service(2)
+
+    with pytest.raises(SpaceError) as refused:
+        reader.copy(source["id"], {"include_data": True})
+
+    assert refused.value.code == "PERMISSION_DENIED"
+    assert refused.value.status == 403
+    assert [item["id"] for item in reader.list_owned()["items"]] == []
+    # The same space still copies without its data.
+    copied = reader.copy(source["id"], {})
+    assert [item["id"] for item in reader.list_owned()["items"]] == [copied["id"]]
+
+
+def test_a_copy_with_data_is_refused_when_a_declared_data_read_is_not_approved(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = spaces.service(1)
+    # Published while this server does not approve data.read, so the revision declares it
+    # but the publication does not approve it.
+    monkeypatch.setattr(service_module, "_SUPPORTED_CAPABILITIES", frozenset({"data.write"}))
+    source = publish_board(owner)
+    # This server approves data.read again: only the publication's approval is refused.
+    monkeypatch.setattr(
+        service_module,
+        "_SUPPORTED_CAPABILITIES",
+        frozenset({"data.read", "data.write", "sessions.read"}),
+    )
+    spaces.access.share(source, 2, READ)
+    reader = spaces.service(2)
+
+    with pytest.raises(SpaceError) as refused:
+        reader.copy(source["id"], {"include_data": True})
+
+    assert refused.value.code == "PERMISSION_DENIED"
+    assert refused.value.status == 403
+    assert [item["id"] for item in reader.list_owned()["items"]] == []
+
+
+def test_a_copy_with_data_is_made_when_the_data_read_approval_is_given(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    source = _republished(owner, ["data.read"])
+    spaces.access.share(source, 2, READ)
+    reader = spaces.service(2)
+
+    copied = reader.copy(source["id"], {"include_data": True})
+
+    assert _records(reader, copied) == [("t1", {"title": "Owner's task"})]
 
 
 def test_a_reader_copies_the_published_code_without_the_data(spaces: Fixture) -> None:

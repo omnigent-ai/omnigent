@@ -25,15 +25,22 @@ def test_carries_explicit_omnigent_tool_approvals(args: list[str]) -> None:
     assert codex_mcp_tool_approval_overrides(args) == [f'{_TOOL}="approve"']
 
 
-def test_carries_only_recognized_omnigent_sys_tool_approvals() -> None:
-    """Other MCP servers, non-sys tools, and modes Codex rejects are ignored."""
+def test_carries_only_recognized_omnigent_tool_approvals() -> None:
+    """Other MCP servers, other non-sys tools, and modes Codex rejects are ignored.
+
+    A non-sys tool the session runs unprompted is carried, so a ``prompt`` for it holds.
+    """
     args = [
         "-c",
         'mcp_servers.omnigent.tools.sys_read_inbox.approval_mode="approve"',
         "-c",
+        'mcp_servers.omnigent.tools.load_skill.approval_mode="prompt"',
+        "-c",
         'mcp_servers.omnigent.tools.sys_os_shell.approval_mode="deny"',
         "-c",
         'mcp_servers.omnigent.tools.not_system.approval_mode="approve"',
+        "-c",
+        'mcp_servers.omnigent.tools.browser_click.approval_mode="approve"',
         "-c",
         'mcp_servers.other.tools.sys_session_send.approval_mode="approve"',
         "-c",
@@ -45,6 +52,7 @@ def test_carries_only_recognized_omnigent_sys_tool_approvals() -> None:
     ]
     assert codex_mcp_tool_approval_overrides(args) == [
         'mcp_servers.omnigent.tools.sys_read_inbox.approval_mode="approve"',
+        'mcp_servers.omnigent.tools.load_skill.approval_mode="prompt"',
     ]
 
 

@@ -48,6 +48,8 @@ export interface AppCommandOptions {
   onToggleRightSidebar: () => void;
   /** False on grid routes, where ⌘⌥] belongs to the grid's own workspace. */
   rightSidebarShortcutEnabled: boolean;
+  /** Hide a transient left sidebar (phone drawer or peek card) on jumping to Inbox or Automations. */
+  onDismissTransientSidebar?: () => void;
 }
 
 /** Commands available everywhere, in the order the palette lists them. */
@@ -55,6 +57,7 @@ export function useAppCommands({
   onToggleLeftSidebar,
   onToggleRightSidebar,
   rightSidebarShortcutEnabled,
+  onDismissTransientSidebar,
 }: AppCommandOptions): ActionCommand[] {
   const navigate = useNavigate();
   const { inSettings } = useSettingsRoute();
@@ -77,14 +80,20 @@ export function useAppCommands({
         label: "Go to Inbox",
         icon: InboxIcon,
         keywords: ["notifications", "comments", "needs response"],
-        run: () => navigate("/inbox"),
+        run: () => {
+          onDismissTransientSidebar?.();
+          navigate("/inbox");
+        },
       },
       {
         id: "go-tasks",
         label: "Go to Automations",
         icon: CalendarClockIcon,
         keywords: ["scheduled", "recurring", "cron", "automation", "schedule"],
-        run: () => navigate("/tasks"),
+        run: () => {
+          onDismissTransientSidebar?.();
+          navigate("/tasks");
+        },
       },
       {
         id: "go-settings",
@@ -149,6 +158,7 @@ export function useAppCommands({
       onToggleRightSidebar,
       rightSidebarShortcutEnabled,
       canEnableQuickPick,
+      onDismissTransientSidebar,
     ],
   );
 }

@@ -6,18 +6,21 @@ import builtins
 import json
 from typing import Any
 
-from sqlalchemy import Engine, asc, desc, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import Engine, asc, desc, func, select
+from sqlalchemy.orm import Session, load_only
+from sqlalchemy.sql.elements import ColumnElement
 
 from omnigent.db.db_models import SqlFile, Uuid16, current_workspace_id, normalize_uuid
 from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
+    SchemaPolicy,
     generate_file_id,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import PagedList, StoredFile
 from omnigent.stores.file_store import FileStore
@@ -116,7 +119,7 @@ class SqlAlchemyFileStore(FileStore):
     SQLAlchemy ORM.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         Initialize the SQLAlchemy file store.
 
@@ -124,7 +127,7 @@ class SqlAlchemyFileStore(FileStore):
             e.g. ``"sqlite:///files.db"``.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.file_store",
@@ -257,7 +260,10 @@ class SqlAlchemyFileStore(FileStore):
         List a session's files with cursor-based pagination.
 
         Always scoped to ``session_id`` — the query filters on it, so
-        it is served by ``ix_files_session_id_created_at``.
+        it is served by ``ix_files_session_id_created_at``. With
+        ``include_unscoped`` the session's files and the global ones are read
+        as two index-ordered pages and merged, since an ``OR`` of the two
+        index ranges would have to sort every match before the limit.
 
         :param session_id: Owning session whose files to list.
         :param limit: Maximum number of files to return.
@@ -271,20 +277,18 @@ class SqlAlchemyFileStore(FileStore):
         with self._session("list_files") as session:
             is_desc = order == "desc"
             sort_fn = desc if is_desc else asc
-            stmt = select(SqlFile).where(SqlFile.workspace_id == current_workspace_id())
-            if include_unscoped:
-                stmt = stmt.where(
-                    or_(SqlFile.session_id == session_id, SqlFile.session_id.is_(None))
-                )
-            else:
-                stmt = stmt.where(SqlFile.session_id == session_id)
+            cursor_predicates: builtins.list[ColumnElement[bool]] = []
             for cursor_id, descending in ((after, is_desc), (before, not is_desc)):
                 if not cursor_id:
                     continue
-                cursor = session.get(SqlFile, (current_workspace_id(), cursor_id))
+                cursor = session.get(
+                    SqlFile,
+                    (current_workspace_id(), cursor_id),
+                    options=[load_only(SqlFile.id, SqlFile.created_at)],
+                )
                 if cursor is None:
                     return PagedList(data=[], first_id=None, last_id=None, has_more=False)
-                stmt = stmt.where(
+                cursor_predicates.append(
                     keyset_after(
                         self._engine.dialect.name,
                         (SqlFile.created_at, SqlFile.id),
@@ -292,15 +296,26 @@ class SqlAlchemyFileStore(FileStore):
                         descending=descending,
                     )
                 )
-            stmt = stmt.order_by(
-                sort_fn(SqlFile.created_at),
-                sort_fn(SqlFile.id),
-            ).limit(limit + 1)
-            rows = list(session.execute(stmt).scalars().all())
+            owner_predicates = [SqlFile.session_id == session_id]
+            if include_unscoped:
+                owner_predicates.append(SqlFile.session_id.is_(None))
+            rows: builtins.list[SqlFile] = []
+            for owner_predicate in owner_predicates:
+                stmt = (
+                    select(SqlFile)
+                    .where(
+                        SqlFile.workspace_id == current_workspace_id(),
+                        owner_predicate,
+                        *cursor_predicates,
+                    )
+                    .order_by(sort_fn(SqlFile.created_at), sort_fn(SqlFile.id))
+                    .limit(limit + 1)
+                )
+                rows.extend(session.execute(stmt).scalars().all())
+            # ids are unique lowercase hex, so this matches the SQL byte order.
+            rows.sort(key=lambda row: (row.created_at, row.id), reverse=is_desc)
             has_more = len(rows) > limit
-            if has_more:
-                rows = rows[:limit]
-            entities = [_to_entity(r) for r in rows]
+            entities = [_to_entity(r) for r in rows[:limit]]
             return PagedList(
                 data=entities,
                 first_id=entities[0].id if entities else None,

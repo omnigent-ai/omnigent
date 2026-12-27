@@ -10,10 +10,12 @@ import {
   GitMergeIcon,
   GitPullRequestIcon,
   GlobeIcon,
+  LayoutGridIcon,
   ListChecksIcon,
   MaximizeIcon,
   MessagesSquareIcon,
   MinimizeIcon,
+  MonitorPlayIcon,
   PanelRightIcon,
   PinIcon,
   PlusIcon,
@@ -43,6 +45,7 @@ const TAB_ACTION_ICONS: Record<WorkspaceTabAction, LucideIcon> = {
   "close-tab": XIcon,
   reopen: RotateCcwIcon,
   "close-others": XIcon,
+  "switch-app": LayoutGridIcon,
   "move-left": ArrowLeftIcon,
   "move-right": ArrowRightIcon,
   "toggle-pin": PinIcon,
@@ -61,6 +64,8 @@ export function workspaceCommandIcon(command: WorkspaceCommand): LucideIcon {
       return PANEL_ICONS[command.tab];
     case "browser":
       return GlobeIcon;
+    case "chrome-browser":
+      return MonitorPlayIcon;
     case "side-chat":
       return MessagesSquareIcon;
     case "shell":

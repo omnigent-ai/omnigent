@@ -4,6 +4,7 @@
 import type { Conversation } from "@/hooks/useConversations";
 import type { InboxItem } from "@/lib/inbox";
 import type { ElicitationRequest } from "@/lib/events";
+import { UNTITLED_CONVERSATION_LABEL, conversationDisplayLabel } from "@/shell/sidebarNav";
 
 import type { SpacePendingInputItem, SpacePendingInputKind } from "../sdk/spaceProtocol";
 
@@ -87,4 +88,11 @@ export function spacePendingInputItems(
       since: since.get(target.rowId) ?? 0,
     }))
     .sort((a, b) => b.since - a.since);
+}
+
+/** A waiting session's name in its answer UI. Untitled sessions are not called "New session", the composer's name. */
+export function pendingInputSessionTitle(row: Conversation): string {
+  if (row.title) return row.title;
+  const label = conversationDisplayLabel(row);
+  return label === UNTITLED_CONVERSATION_LABEL ? "Untitled session" : label;
 }

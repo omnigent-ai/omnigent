@@ -3,8 +3,8 @@
 Feeds the status pills on a Factory ticket's pull request links. Reads use the
 viewer's own connected GitHub account when they have one, then GitHub's public API
 without credentials, and each account's results are cached apart, so nobody sees
-a status read with someone else's credentials. A PR GitHub won't show (no network,
-rate limit, private repo) has no status, and its link stays plain.
+a status read with someone else's credentials. Unreadable PRs carry an unavailable
+marker rather than disappearing from a partial answer.
 """
 
 from __future__ import annotations
@@ -14,13 +14,21 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
+from weakref import WeakValueDictionary
 
 import httpx
 from cachetools import LRUCache
 
-from omnigent.db.utils import now_epoch
+from omnigent.connections import usable_token
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.server import provider_reads
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.provider_reads import (
+    READ_DEADLINE_S,
+    Answer,
+    ProviderReadError,
+    rate_limit_pause_s,
+)
 
 #: How long an account's read is reused: a glance, not a feed.
 CACHE_TTL_S = 60.0
@@ -28,11 +36,10 @@ CACHE_TTL_S = 60.0
 PUBLIC_CACHE_TTL_S = 300.0
 #: Cache scope of reads made without credentials, which every viewer may share.
 PUBLIC_SCOPE = "public"
-_FETCH_TIMEOUT_S = 6.0
-#: Longest a whole batch reads; the PRs read in time keep their status.
-STATUS_DEADLINE_S = 15.0
 _CONCURRENT_READS = 4
-_API_BASE = "https://api.github.com/"
+API_BASE = "https://api.github.com/"
+#: The media type GitHub's REST API answers in.
+ACCEPT = "application/vnd.github+json"
 # GitHub's owner and repository names; a dot-only name would leave the repository's path.
 _PR_URL = re.compile(
     r"^https://github\.com/(?P<owner>[A-Za-z0-9][A-Za-z0-9-]*)/(?P<repo>(?!\.+/)[A-Za-z0-9_.-]+)"
@@ -44,23 +51,32 @@ _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _FAILED_STATES = frozenset({"failure", "error"})
 _NO_CHECKS = {"failing": 0, "pending": 0, "total": 0, "partial": False}
 # Reads a token may not see are retried without one; errors and rate limits aren't.
-_RETRY_PUBLIC = frozenset({401, 403, 404})
-#: Longest pause GitHub's rate-limit headers may set.
-_PAUSE_MAX_S = 3600.0
+_INACCESSIBLE = frozenset({"denied", "not_found"})
 
 _cache: WorkspaceScopedCache[tuple[str, str], tuple[float, dict[str, Any] | None]] = (
     WorkspaceScopedCache(lambda: LRUCache(maxsize=4096))
+)
+_status_locks: WorkspaceScopedCache[tuple[asyncio.AbstractEventLoop, str, str], asyncio.Lock] = (
+    WorkspaceScopedCache(WeakValueDictionary)
+)
+#: How long an account's merge-check reads stop after GitHub refuses its token.
+ACCOUNT_PAUSE_S = 900.0
+#: Settled PRs remembered so merge checks never read them again; about 100 bytes each.
+SETTLED_MAX = 4096
+# Until when each account's merge-check reads are paused, on the caller's clock.
+_account_paused_until: WorkspaceScopedCache[str, float] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=4096)
+)
+# PRs closed unmerged or merged long ago, whose state a merge check no longer needs.
+_settled: WorkspaceScopedCache[str, bool] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=SETTLED_MAX)
 )
 # Until when GitHub has refused the server's reads without credentials, in epoch seconds.
 # The allowance is the server's own, whichever workspace spent it.
 _public_paused_until = 0.0
 
-#: Reads one GitHub REST path, raising :class:`GitHubReadError` when it can't.
+#: Reads one GitHub REST path, raising :class:`ProviderReadError` when it can't.
 Fetch = Callable[[str], Awaitable[Any]]
-
-
-class GitHubReadError(Exception):
-    """GitHub didn't answer a read."""
 
 
 def is_github_pull_request(url: str) -> bool:
@@ -82,79 +98,102 @@ async def viewer_credential(app_state: Any, user_id: str | None) -> tuple[str, s
         return PUBLIC_SCOPE, None
     user = user_id if user_id is not None else RESERVED_USER_LOCAL
     connection = await asyncio.to_thread(store.get, user, with_tokens=True)
-    if connection is None or not connection.access_token:
+    if connection is None:
         return PUBLIC_SCOPE, None
-    expires_at = connection.token_expires_at
-    if expires_at is not None and expires_at <= now_epoch():
-        return PUBLIC_SCOPE, None
-    # Reconnecting another GitHub account starts a new scope, never reading the last one's.
-    return f"user:{user}:github:{connection.github_user_id}", connection.access_token
-
-
-def _rate_limited(response: httpx.Response) -> bool:
-    """A primary (no requests left) or secondary (``retry-after``) rate limit."""
-    if response.status_code not in (403, 429):
-        return False
-    headers = response.headers
-    return (
-        response.status_code == 429
-        or headers.get("x-ratelimit-remaining") == "0"
-        or "retry-after" in headers
+    usable = usable_token(
+        connection, user_id=user, provider="github", account_id=connection.github_user_id
     )
+    return usable if isinstance(usable, tuple) else (PUBLIC_SCOPE, None)
 
 
-def _pause_public(response: httpx.Response) -> None:
+def _pause_public(headers: httpx.Headers) -> None:
     global _public_paused_until
     now = time.time()
-    try:
-        if "retry-after" in response.headers:
-            until = now + float(response.headers["retry-after"])
-        else:
-            until = float(response.headers.get("x-ratelimit-reset", ""))
-    except ValueError:
-        until = now + PUBLIC_CACHE_TTL_S
-    _public_paused_until = max(_public_paused_until, min(until, now + _PAUSE_MAX_S))
+    pause = rate_limit_pause_s(headers, epoch_now=now, fallback_s=PUBLIC_CACHE_TTL_S)
+    _public_paused_until = max(_public_paused_until, now + pause)
 
 
-def _client_fetch(client: httpx.AsyncClient, token: str | None) -> Fetch:
-    """Read paths as *token*'s account, then without credentials when it can't see them."""
-    accept = {"Accept": "application/vnd.github+json"}
+def account_paused(scope: str, now: float) -> bool:
+    """Whether merge checks for *scope*'s account are paused at *now*."""
+    return now < _account_paused_until.get(scope, float("-inf"))
+
+
+def _pause_account(scope: str, headers: httpx.Headers, now: float) -> None:
+    pause = rate_limit_pause_s(headers, epoch_now=time.time(), fallback_s=ACCOUNT_PAUSE_S)
+    pause = max(pause, ACCOUNT_PAUSE_S)  # The headers may lengthen the pause, never shorten it.
+    _account_paused_until[scope] = max(_account_paused_until.get(scope, now), now + pause)
+
+
+def is_settled(url: str) -> bool:
+    """Whether *url* last read as closed unmerged or merged long ago."""
+    return _settled.get(url, False)
+
+
+def mark_settled(url: str) -> None:
+    """Remember that a merge check never needs to read *url* again."""
+    _settled[url] = True
+
+
+def _client_fetch(
+    client: httpx.AsyncClient,
+    token: str | None,
+    *,
+    scope: str,
+    public_fallback: bool = True,
+    paused_scope: str | None = None,
+    now: Callable[[], float] = time.monotonic,
+) -> Fetch:
+    """Read paths as *token*'s account, then without credentials when it can't see them.
+
+    Rate limits pause authenticated reads under *scope* across batches.
+    With *public_fallback* off, it never reads without credentials. With *paused_scope*,
+    a 403 or 429 on the token pauses that account's reads for :data:`ACCOUNT_PAUSE_S`,
+    or longer when the answer's rate-limit headers ask for it.
+    """
+    accept = {"Accept": ACCEPT}
     reads = asyncio.Semaphore(_CONCURRENT_READS)
 
-    async def get(path: str, headers: dict[str, str], *, public: bool) -> httpx.Response | None:
+    async def get(path: str, headers: dict[str, str], *, public: bool) -> Answer | None:
         async with reads:
             # Checked as each read starts, so reads queued behind a refused one don't go out.
             if public and time.time() < _public_paused_until:
-                return None
-            try:
-                response = await client.get(path, headers=headers)
-            except httpx.HTTPError:
-                return None
-        if public and _rate_limited(response):
-            _pause_public(response)
-        return response
+                raise ProviderReadError(path, reason="rate_limited")
+            if not public and paused_scope is not None and account_paused(paused_scope, now()):
+                raise ProviderReadError(path, reason="rate_limited")
+            answer = await provider_reads.send(
+                client, path, headers=headers, scope=None if public else scope, now=now
+            )
+        if answer is None:
+            return None
+        if public and answer.outcome == "rate_limited":
+            _pause_public(answer.headers)
+        if not public and paused_scope is not None and answer.status in (403, 429):
+            _pause_account(paused_scope, answer.headers, now())
+        return answer
 
     async def fetch(path: str) -> Any:
         if token:
             authorized = {**accept, "Authorization": f"Bearer {token}"}
-            response = await get(path, authorized, public=False)
+            answer = await get(path, authorized, public=False)
             # Not seeing it, unlike a rate limit or error, is worth a read without credentials.
-            if response is None or response.status_code not in _RETRY_PUBLIC:
-                return _json(response, path)
-            if _rate_limited(response):
-                return _json(response, path)
+            if answer is None or answer.outcome not in _INACCESSIBLE or not public_fallback:
+                return _json(answer, path)
+        elif not public_fallback:
+            raise ProviderReadError(path, reason="inaccessible")
         return _json(await get(path, accept, public=True), path)
 
     return fetch
 
 
-def _json(response: httpx.Response | None, path: str) -> Any:
-    if response is None or response.status_code != 200:
-        raise GitHubReadError(path)
-    try:
-        return response.json()
-    except ValueError as exc:
-        raise GitHubReadError(path) from exc
+def _json(answer: Answer | None, path: str) -> Any:
+    if answer is None or answer.outcome != "ok":
+        reason = "provider_error"
+        if answer is not None and answer.outcome == "rate_limited":
+            reason = "rate_limited"
+        elif answer is not None and answer.outcome in _INACCESSIBLE:
+            reason = "inaccessible"
+        raise ProviderReadError(path, reason=reason)
+    return answer.body
 
 
 async def _checks(owner: str, repo: str, sha: str, fetch: Fetch) -> tuple[dict[str, Any], bool]:
@@ -179,7 +218,7 @@ async def _checks(owner: str, repo: str, sha: str, fetch: Fetch) -> tuple[dict[s
                 pending += 1
             elif run.get("conclusion") not in _PASSING_CONCLUSIONS:
                 failing += 1
-    except (GitHubReadError, AttributeError, TypeError, ValueError):
+    except (ProviderReadError, AttributeError, TypeError, ValueError):
         partial = True
     try:
         if isinstance(combined, BaseException):
@@ -205,7 +244,7 @@ async def _checks(owner: str, repo: str, sha: str, fetch: Fetch) -> tuple[dict[s
             or (overall == "pending" and not status_pending)
         ):
             partial = True
-    except (GitHubReadError, AttributeError, TypeError, ValueError):
+    except (ProviderReadError, AttributeError, TypeError, ValueError):
         partial = True
     checks = {"failing": failing, "pending": pending, "total": total, "partial": partial}
     return checks, read_any
@@ -219,32 +258,40 @@ def _merge_state(pr: dict[str, Any]) -> str | None:
     return mergeable.upper() if isinstance(mergeable, str) else None
 
 
-async def _read_status(url: str, fetch: Fetch) -> dict[str, Any] | None:
+async def _read_status(url: str, fetch: Fetch, *, checks: bool = True) -> dict[str, Any] | None:
     match = _PR_URL.match(url)
     if match is None:
         return None
     owner, repo, number = match["owner"], match["repo"], match["number"]
     try:
         pr = await fetch(f"repos/{owner}/{repo}/pulls/{number}")
-    except GitHubReadError:
-        return None
+    except ProviderReadError as exc:
+        return {"url": url, "availability": "unavailable", "reason": exc.reason}
     if not isinstance(pr, dict) or pr.get("state") not in ("open", "closed"):
-        return None
+        return {"url": url, "availability": "unavailable", "reason": "provider_error"}
     state = "MERGED" if pr.get("merged_at") else "OPEN" if pr["state"] == "open" else "CLOSED"
     head = pr.get("head")
     sha = head.get("sha") if isinstance(head, dict) else None
-    if state == "OPEN" and isinstance(sha, str) and _SHA.match(sha):
-        checks, supported = await _checks(owner, repo, sha, fetch)
+    if checks and state == "OPEN" and isinstance(sha, str) and _SHA.match(sha):
+        found, supported = await _checks(owner, repo, sha, fetch)
     else:
-        checks, supported = dict(_NO_CHECKS), state != "OPEN"
-    return {
+        found, supported = dict(_NO_CHECKS), state != "OPEN"
+    status = {
         "url": url,
         "state": state,
         "is_draft": pr.get("draft") is True,
         "merge_state_status": _merge_state(pr),
         "checks_supported": supported,
-        "checks": checks,
+        "checks": found,
     }
+    if not checks:
+        merged_at = pr.get("merged_at")
+        status["merged_at"] = merged_at if isinstance(merged_at, str) else None
+        # Public only when GitHub says so; a missing field counts as private.
+        base = pr.get("base")
+        repo = base.get("repo") if isinstance(base, dict) else None
+        status["public"] = isinstance(repo, dict) and repo.get("private") is False
+    return status
 
 
 async def _status(
@@ -253,18 +300,25 @@ async def _status(
     cached = _cache.get((scope, url))
     if cached is not None and cached[0] > now():
         return cached[1]
-    # A few PRs at a time, each through its CI, so the first ones finish before the deadline.
-    async with slots:
-        status = await _read_status(url, fetch)
-    current = now()
-    # Drop expired entries so the cache holds only PRs viewed in the last few minutes.
-    for key, (expires, _) in _cache.items():
-        if expires <= current:
-            _cache.pop(key, None)
-    # Failures are cached too, so an unreachable GitHub isn't asked again on every view.
-    ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
-    _cache[(scope, url)] = (current + ttl, status)
-    return status
+    lock_key = (asyncio.get_running_loop(), scope, url)
+    async with _status_locks.setdefault(lock_key, asyncio.Lock()):
+        cached = _cache.get((scope, url))
+        if cached is not None and cached[0] > now():
+            return cached[1]
+        # A few PRs at a time, each through its CI, so the first ones finish before the deadline.
+        async with slots:
+            status = await _read_status(url, fetch)
+        current = now()
+        # Drop expired entries so the cache holds only PRs viewed in the last few minutes.
+        for key, (expires, _) in _cache.items():
+            if expires <= current:
+                _cache.pop(key, None)
+        if status is not None and (
+            status.get("availability") != "unavailable" or status.get("reason") == "inaccessible"
+        ):
+            ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
+            _cache[(scope, url)] = (current + ttl, status)
+        return status
 
 
 async def pull_request_statuses(
@@ -275,13 +329,21 @@ async def pull_request_statuses(
     fetch: Fetch | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     now: Callable[[], float] = time.monotonic,
-    deadline_s: float = STATUS_DEADLINE_S,
+    deadline_s: float = READ_DEADLINE_S,
+    checks: bool = True,
+    public_fallback: bool = True,
+    pause_account: bool = False,
 ) -> list[dict[str, Any]]:
-    """The live status of each PR at *urls* that GitHub shows, in order; others are left out.
+    """The live status or unavailability of each GitHub PR at *urls*, in order.
 
-    Each status is cached under *scope*: :data:`CACHE_TTL_S` for an account's reads,
-    :data:`PUBLIC_CACHE_TTL_S` for reads without credentials. Reads still going at
-    *deadline_s* stop uncached, so those links have no status until a later view.
+    With *checks* off, each PR costs one read, reports no CI, and bypasses the cache
+    so the ticket page never sees a status without its checks.
+
+    Successful and inaccessible statuses are cached under *scope*:
+    :data:`CACHE_TTL_S` for an account's reads, :data:`PUBLIC_CACHE_TTL_S` for reads
+    without credentials. Concurrent misses share a cache fill; transient failures
+    remain uncached. Reads still going at *deadline_s* stop uncached and report that
+    they timed out.
 
     :param urls: Canonical ``https://github.com/<owner>/<repo>/pull/<n>`` URLs; others
         have no status.
@@ -291,25 +353,43 @@ async def pull_request_statuses(
         without credentials.
     :param transport: The GitHub API's HTTP transport (tests); ``None`` uses the network.
     :param deadline_s: Longest the whole batch reads, in seconds.
+    :param public_fallback: Whether the default fetch may retry without credentials.
+    :param pause_account: Whether a 403 or 429 on *token* pauses *scope*'s reads, on
+        the *now* clock; see :func:`account_paused`.
     """
     if not urls:
         return []
     if fetch is None:
-        async with httpx.AsyncClient(
-            base_url=_API_BASE, timeout=_FETCH_TIMEOUT_S, transport=transport
-        ) as client:
+        async with provider_reads.client(API_BASE, transport=transport) as client:
             return await pull_request_statuses(
                 urls,
                 scope=scope,
-                fetch=_client_fetch(client, token),
+                fetch=_client_fetch(
+                    client,
+                    token,
+                    scope=scope,
+                    public_fallback=public_fallback,
+                    paused_scope=scope if pause_account else None,
+                    now=now,
+                ),
                 now=now,
                 deadline_s=deadline_s,
+                checks=checks,
             )
-    statuses: list[dict[str, Any] | None] = [None] * len(urls)
+    statuses: list[dict[str, Any] | None] = [
+        {"url": url, "availability": "unavailable", "reason": "timeout"}
+        if is_github_pull_request(url)
+        else None
+        for url in urls
+    ]
     slots = asyncio.Semaphore(_CONCURRENT_READS)
 
     async def read(index: int, url: str) -> None:
-        statuses[index] = await _status(url, scope, fetch, now, slots)
+        if checks:
+            statuses[index] = await _status(url, scope, fetch, now, slots)
+            return
+        async with slots:
+            statuses[index] = await _read_status(url, fetch, checks=False)
 
     deadline = asyncio.timeout(deadline_s)
     try:
@@ -317,8 +397,6 @@ async def pull_request_statuses(
             for index, url in enumerate(urls):
                 reads.create_task(read(index, url))
     except TimeoutError:
-        # Reads still going were cancelled, so their links have no status this time. A read's
-        # own failure arrives as an ExceptionGroup, which this doesn't catch.
         if not deadline.expired():
             raise
     return [status for status in statuses if status is not None]
@@ -328,4 +406,8 @@ def clear_cache() -> None:
     """Forget cached statuses and any rate-limit pause (tests)."""
     global _public_paused_until
     _cache.clear()
+    _status_locks.clear()
+    _account_paused_until.clear()
+    provider_reads.clear_pauses()
+    _settled.clear()
     _public_paused_until = 0.0

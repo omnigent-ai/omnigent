@@ -36,11 +36,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from omnigent._platform import stable_user_id
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -65,6 +67,14 @@ _EVENTS_FILE = "qwen_out.ndjson"
 _TMUX_READY_TIMEOUT_S = 30.0
 _TMUX_SEND_TIMEOUT_S = 10.0
 _POLL_INTERVAL_S = 0.2
+#: Max seconds :func:`wait_for_ready` waits for qwen's boot signal. On expiry the
+#: caller fails the turn rather than append a line qwen's watcher would skip.
+READY_TIMEOUT_S = 30.0
+
+
+class QwenInputNotReady(RuntimeError):
+    """qwen's input watcher was not up in time, so nothing was written to its input file."""
+
 
 #: Token config the shared Omnigent MCP relay (``serve-mcp``) reads from the
 #: bridge dir. Mirrors cursor-/claude-native (``cursor_native_bridge.py``).
@@ -84,6 +94,16 @@ _QWEN_SYNTH_VERSION = "0.18.2"
 #: ``contextWindowSize`` stamped on synthesized assistant records. Informational
 #: only — the live resume uses the resolved model's real window.
 _QWEN_SYNTH_CONTEXT_WINDOW = 131072
+
+#: Env var Qwen Code reads for its *System*-scope settings file, whose values
+#: have the highest merge precedence (above the user's ``~/.qwen`` and workspace).
+QWEN_SYSTEM_SETTINGS_ENV_VAR = "QWEN_CODE_SYSTEM_SETTINGS_PATH"
+#: Env var for Qwen Code's System-scope defaults file; unset, Qwen reads
+#: ``system-defaults.json`` beside the System settings file.
+QWEN_SYSTEM_DEFAULTS_ENV_VAR = "QWEN_CODE_SYSTEM_DEFAULTS_PATH"
+#: Per-session Qwen Code system-settings file. Lives in the bridge dir, like the
+#: MCP config, so Omnigent never touches the user's ``~/.qwen`` or the workspace.
+_QWEN_SETTINGS_FILE = "qwen_system_settings.json"
 
 
 def bridge_dir_for_session_id(session_id: str) -> Path:
@@ -575,6 +595,90 @@ def write_mcp_config(
     return path
 
 
+def qwen_system_settings_path(bridge_dir: Path) -> Path:
+    """Return the per-session Qwen Code system-settings file path in the bridge dir."""
+    return bridge_dir / _QWEN_SETTINGS_FILE
+
+
+def _platform_system_settings_path() -> Path:
+    if sys.platform == "darwin":
+        return Path("/Library/Application Support/QwenCode/settings.json")
+    if sys.platform == "win32":
+        return Path("C:\\ProgramData\\qwen-code\\settings.json")
+    return Path("/etc/qwen-code/settings.json")
+
+
+#: The System settings file Qwen Code reads when no env var names one.
+_DEFAULT_SYSTEM_SETTINGS_PATH = _platform_system_settings_path()
+
+
+def qwen_default_system_settings_path() -> Path:
+    """Return the System settings file Qwen Code reads when no env var names one."""
+    return _DEFAULT_SYSTEM_SETTINGS_PATH
+
+
+def write_qwen_system_settings(
+    bridge_dir: Path,
+    *,
+    context_window: int,
+    inherited: Mapping[str, str],
+    default_settings_path: Path,
+) -> dict[str, str]:
+    """Point Qwen Code at System settings that add the agent's context window.
+
+    Qwen Code reads ``model.generationConfig.contextWindowSize`` from its merged
+    settings, and the System scope wins that merge. The new file starts from the
+    System settings Qwen would otherwise load (the inherited
+    ``QWEN_CODE_SYSTEM_SETTINGS_PATH``, else the platform default if present), so
+    a deployment's own keys, such as CI's model providers, are kept. The System
+    defaults file stays where Qwen would have found it.
+
+    :param context_window: Positive context-window size in tokens.
+    :param inherited: The Qwen variables the launched process would inherit.
+    :param default_settings_path: Qwen's System settings path when none is set.
+    :returns: The env vars to set on the Qwen launch.
+    :raises RuntimeError: If the bridge dir fails owner-only validation.
+    :raises OSError: If an inherited settings file cannot be read.
+    :raises ValueError: If the source settings are not a JSON object.
+    """
+    _ensure_secure_bridge_dir(bridge_dir)
+    named = inherited.get(QWEN_SYSTEM_SETTINGS_ENV_VAR)
+    source = Path(named) if named else default_settings_path
+    settings: dict[str, Any] = {}
+    try:
+        source_exists = source.is_file()
+    except OSError:
+        # An unreadable platform default is treated like a missing one.
+        source_exists = False
+    if named or source_exists:
+        loaded = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            raise ValueError(f"{source} is not a JSON object")
+        settings = loaded
+    model = settings.get("model")
+    model = dict(model) if isinstance(model, dict) else {}
+    generation = model.get("generationConfig")
+    generation = dict(generation) if isinstance(generation, dict) else {}
+    generation["contextWindowSize"] = int(context_window)
+    model["generationConfig"] = generation
+    settings = {**settings, "model": model}
+    path = qwen_system_settings_path(bridge_dir)
+    tmp = path.with_name(f"{_QWEN_SETTINGS_FILE}.{secrets.token_hex(8)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(settings, indent=2, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+    defaults = inherited.get(QWEN_SYSTEM_DEFAULTS_ENV_VAR) or str(
+        source.parent / "system-defaults.json"
+    )
+    return {QWEN_SYSTEM_SETTINGS_ENV_VAR: str(path), QWEN_SYSTEM_DEFAULTS_ENV_VAR: defaults}
+
+
 def _append_command(bridge_dir: Path, command: _JsonObject) -> None:
     """Append one JSONL command line to the input file qwen watches.
 
@@ -597,7 +701,7 @@ def _append_command(bridge_dir: Path, command: _JsonObject) -> None:
 def wait_for_ready(
     bridge_dir: Path,
     *,
-    timeout_s: float = 30.0,
+    timeout_s: float = READY_TIMEOUT_S,
     poll_interval_s: float = _POLL_INTERVAL_S,
 ) -> bool:
     """Block until the qwen TUI has booted its dual-output stream.
@@ -620,7 +724,7 @@ def wait_for_ready(
     :param timeout_s: Max seconds to wait for the boot signal.
     :param poll_interval_s: Seconds between polls of the events file.
     :returns: ``True`` once the boot signal is seen; ``False`` on timeout (the
-        caller submits anyway — best effort beats hanging the turn).
+        caller must not append — qwen would skip the line it never reads).
     """
     events_file = events_file_path(bridge_dir)
     deadline = time.monotonic() + timeout_s
@@ -764,6 +868,49 @@ def _run_tmux(socket_path: str, *args: str) -> None:
         raise RuntimeError(f"tmux command failed (rc={proc.returncode}): {detail}")
 
 
+# Per bridge dir (``str(bridge_dir)``), events-file sizes at which a Stop was sent and
+# not yet matched to a turn end. Held in memory: the interrupt and the forwarder run
+# in the runner process. Equal sizes collapse, so repeated Stops stay one entry.
+_INTERRUPTED_TURNS: dict[str, set[int]] = {}
+# Guards only the dict/set operations; never held across I/O or tmux.
+_INTERRUPTED_TURNS_LOCK = threading.Lock()
+
+
+def mark_turn_interrupted(bridge_dir: Path) -> None:
+    """Record a Stop at the events file's current end (0 when the file is missing)."""
+    try:
+        offset = events_file_path(bridge_dir).stat().st_size
+    except OSError:
+        offset = 0
+    with _INTERRUPTED_TURNS_LOCK:
+        _INTERRUPTED_TURNS.setdefault(str(bridge_dir), set()).add(offset)
+
+
+def take_turn_interrupted(bridge_dir: Path, *, record_offset: int) -> bool:
+    """Consume every Stop sent at or before the turn end that starts at *record_offset*.
+
+    :returns: ``True`` when at least one Stop belongs to that turn end.
+    """
+    key = str(bridge_dir)
+    with _INTERRUPTED_TURNS_LOCK:
+        stops = _INTERRUPTED_TURNS.get(key)
+        if not stops:
+            return False
+        hit = {stop for stop in stops if stop <= record_offset}
+        if not hit:
+            return False
+        stops -= hit
+        if not stops:
+            del _INTERRUPTED_TURNS[key]
+        return True
+
+
+def clear_turn_interrupted(bridge_dir: Path) -> None:
+    """Forget every pending Stop for *bridge_dir*, e.g. when the session is torn down."""
+    with _INTERRUPTED_TURNS_LOCK:
+        _INTERRUPTED_TURNS.pop(str(bridge_dir), None)
+
+
 def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) -> None:
     """Cancel the in-flight qwen turn by sending ``Escape`` to the pane.
 
@@ -776,6 +923,10 @@ def inject_interrupt(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT
     :raises RuntimeError: If the tmux target is not advertised or send-keys fails.
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    # Marked just before Escape and kept on a failed send (a spare mark only leaves the
+    # next turn end unconfirmed). A Stop landing mid-write of a normal turn end leaves
+    # that turn confirmed; only the turn after it is unconfirmed, which is correct.
+    mark_turn_interrupted(bridge_dir)
     # No ``-l``: tmux must interpret ``Escape`` as a key name.
     _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "Escape")
 
@@ -789,6 +940,8 @@ def kill_session(bridge_dir: Path, *, timeout_s: float = _TMUX_READY_TIMEOUT_S) 
     :raises RuntimeError: If the tmux target is not advertised or kill-session fails.
     """
     info = _wait_for_tmux_info(bridge_dir, timeout_s=timeout_s)
+    # Pending Stops stay: the forwarder may still read the stopped turn's end before it
+    # is cancelled, and a relaunch clears them (``clear_qwen_bridge_state``).
     _run_tmux(info["socket_path"], "kill-session", "-t", info["tmux_target"])
 
 

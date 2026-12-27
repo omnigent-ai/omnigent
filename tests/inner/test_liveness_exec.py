@@ -1,4 +1,4 @@
-"""Failure-path tests for the worker liveness wrapper."""
+"""Guard liveness cleanup against signalling unrelated processes or leaving owned children."""
 
 from __future__ import annotations
 
@@ -40,6 +40,9 @@ def test_detached_reaper_fork_failure_falls_back_to_inline_teardown(
     signals: list[tuple[int, int]] = []
     pgid = os.getpid()
 
+    monkeypatch.setattr(
+        _liveness_exec, "os", SimpleNamespace(**(vars(os) | {"getpgrp": os.getpid}))
+    )
     monkeypatch.setattr(
         "omnigent.inner._liveness_exec.os.fork",
         Mock(side_effect=OSError("ENOMEM")),
@@ -274,12 +277,103 @@ def test_main_tears_the_group_down_when_the_liveness_pipe_closes() -> None:
 #    stubbed (the real group is the test runner's own) ──────────────────────
 
 
+@pytest.mark.parametrize("exit_path", ["exited", "eof", "bad-fd"])
+def test_nonleader_main_never_signals_a_peer(
+    monkeypatch: pytest.MonkeyPatch, exit_path: str
+) -> None:
+    # An early child exit must not turn cleanup into a sweep of the caller's group.
+    wrapper_pid, peer_pid, child_pid, descendant_pid = 7000, 7001, 7002, 7003
+    signals: list[tuple[int, int]] = []
+    group_signals: list[tuple[int, int]] = []
+    child = SimpleNamespace(
+        pid=child_pid,
+        returncode=7 if exit_path == "exited" else None,
+        poll=lambda: child.returncode,
+        wait=lambda **kwargs: 7,
+    )
+
+    def process(pid: int) -> SimpleNamespace:
+        if pid not in (peer_pid, child_pid, descendant_pid):
+            raise psutil.NoSuchProcess(pid)
+        return SimpleNamespace(
+            pid=pid,
+            create_time=lambda: float(pid),
+            children=lambda **kwargs: [process(descendant_pid)] if pid == child_pid else [],
+            send_signal=lambda sig: signals.append((pid, sig)),
+            status=lambda: psutil.STATUS_ZOMBIE,
+        )
+
+    def readable(*args: object) -> tuple[list[int], list[int], list[int]]:
+        if exit_path == "bad-fd":
+            raise OSError(9, "Bad file descriptor")
+        return [123], [], []
+
+    ticks = iter((0.0, 3.0))
+    private_os = SimpleNamespace(**vars(os))
+    private_os.getpid = lambda: wrapper_pid
+    private_os.getpgrp = lambda: 6000
+    private_os.getpgid = lambda pid: 6000
+    private_os.read = lambda fd, size: b""
+    private_os.kill = lambda pid, sig: signals.append((pid, sig))
+    private_os.killpg = lambda pgid, sig: group_signals.append((pgid, sig))
+    private_psutil = SimpleNamespace(**vars(psutil))
+    private_psutil.Process = process
+    private_psutil.process_iter = lambda attrs: [process(peer_pid), process(child_pid)]
+    monkeypatch.setattr(_liveness_exec, "os", private_os)
+    monkeypatch.setattr(_liveness_exec, "psutil", private_psutil)
+    monkeypatch.setattr(
+        _liveness_exec, "subprocess", SimpleNamespace(Popen=lambda *args, **kwargs: child)
+    )
+    monkeypatch.setattr(_liveness_exec, "select", SimpleNamespace(select=readable))
+    monkeypatch.setattr(
+        _liveness_exec,
+        "time",
+        SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda seconds: None),
+    )
+    monkeypatch.setattr(sys, "argv", ["_liveness_exec", "--liveness-fd", "123", "worker"])
+
+    assert _liveness_exec.main() == (7 if exit_path == "exited" else 1)
+    assert group_signals == []
+    assert all(pid in (child_pid, descendant_pid) for pid, _ in signals)
+    if exit_path == "exited":
+        assert signals == []
+    else:
+        assert {pid for pid, _ in signals} == {child_pid, descendant_pid}
+
+
 def _main_with(monkeypatch: pytest.MonkeyPatch, argv: list[str], liveness_fd: int) -> int:
     monkeypatch.setattr(sys, "argv", ["_liveness_exec", "--liveness-fd", str(liveness_fd), *argv])
     return _liveness_exec.main()
 
 
+@pytest.fixture
+def _record_main_signals(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, int]]:
+    """Keep both group and census cleanup harmless when main runs inside pytest."""
+    signals: list[tuple[int, int]] = []
+    private_os = SimpleNamespace(**vars(os))
+    private_os.kill = lambda pid, sig: signals.append((pid, sig))
+    private_os.killpg = lambda pgid, sig: signals.append((pgid, sig))
+
+    def process(pid: int) -> SimpleNamespace:
+        real = psutil.Process(pid)
+        return SimpleNamespace(
+            pid=real.pid,
+            _proc=getattr(real, "_proc", None),
+            create_time=real.create_time,
+            children=real.children,
+            status=real.status,
+            send_signal=lambda sig: signals.append((pid, sig)),
+        )
+
+    private_psutil = SimpleNamespace(**vars(psutil))
+    private_psutil.Process = process
+    monkeypatch.setattr(_liveness_exec, "os", private_os)
+    monkeypatch.setattr(_liveness_exec, "psutil", private_psutil)
+    return signals
+
+
 @posix_only
+@pytest.mark.usefixtures("_record_main_signals")
 def test_main_in_process_returns_worker_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
     read_fd, write_fd = os.pipe()
     try:
@@ -292,12 +386,14 @@ def test_main_in_process_returns_worker_exit_code(monkeypatch: pytest.MonkeyPatc
 
 
 @posix_only
+@pytest.mark.usefixtures("_record_main_signals")
 def test_main_in_process_reaps_leftovers_with_both_signals(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     read_fd, write_fd = os.pipe()
     members_calls: list[int] = []
     census_calls: list[int] = []
+    monkeypatch.setattr(_liveness_exec.os, "getpgrp", os.getpid)
     monkeypatch.setattr(_liveness_exec, "_group_members", lambda pgid: [424242])
     monkeypatch.setattr(_liveness_exec, "_census_alive", lambda census: True)
     monkeypatch.setattr(
@@ -317,6 +413,7 @@ def test_main_in_process_reaps_leftovers_with_both_signals(
 
 
 @posix_only
+@pytest.mark.usefixtures("_record_main_signals")
 def test_main_in_process_tears_down_when_the_pipe_closes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -341,6 +438,7 @@ def test_main_in_process_tears_down_when_the_pipe_closes(
 
 
 @posix_only
+@pytest.mark.usefixtures("_record_main_signals")
 def test_main_in_process_tears_down_on_a_broken_liveness_fd(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -364,6 +462,7 @@ def test_main_in_process_tears_down_on_a_broken_liveness_fd(
 
 
 @posix_only
+@pytest.mark.usefixtures("_record_main_signals")
 def test_main_in_process_without_a_command_returns_2(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _main_with(monkeypatch, [], 0) == 2
 
@@ -392,6 +491,7 @@ def test_detached_reaper_child_escalates_term_then_kill(monkeypatch: pytest.Monk
         killpg=lambda pgid, sig: killpg_calls.append(sig),
         _exit=_exit,
         getpid=os.getpid,
+        getpgrp=os.getpid,
     )
     fake_time = SimpleNamespace(
         monotonic=lambda: ticks.pop(0) if ticks else 10.0, sleep=lambda s: None
@@ -421,7 +521,9 @@ def test_detached_reaper_parent_waits_for_the_reaper(monkeypatch: pytest.MonkeyP
         raise _Parked()
 
     monkeypatch.setattr(
-        _liveness_exec, "os", SimpleNamespace(fork=lambda: 12345, getpid=os.getpid)
+        _liveness_exec,
+        "os",
+        SimpleNamespace(fork=lambda: 12345, getpid=os.getpid, getpgrp=os.getpid),
     )
     monkeypatch.setattr(
         _liveness_exec, "signal", SimpleNamespace(pause=_pause, SIGTERM=signal.SIGTERM)

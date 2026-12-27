@@ -24,6 +24,18 @@ describe("ticketPullRequestPills", () => {
     ["one failing", { checks: { failing: 1, pending: 0, total: 5 } }, ["Open", "1 check failing"]],
     ["running", { checks: { failing: 0, pending: 3, total: 5 } }, ["Open", "Checks running"]],
     ["no CI", {}, ["Open"]],
+    // Pipeline summaries must preserve manual, skipped and canceled states rather than imply passing.
+    ["GitLab success", { pipeline: { status: "success" } }, ["Open", "Pipeline success"]],
+    ["GitLab failed", { pipeline: { status: "failed" } }, ["Open", "Pipeline failed"]],
+    ["GitLab canceled", { pipeline: { status: "canceled" } }, ["Open", "Pipeline canceled"]],
+    ["GitLab skipped", { pipeline: { status: "skipped" } }, ["Open", "Pipeline skipped"]],
+    ["GitLab manual", { pipeline: { status: "manual" } }, ["Open", "Pipeline manual"]],
+    ["GitLab missing", { pipeline: null }, ["Open", "No pipeline available"]],
+    [
+      "GitLab unknown",
+      { pipeline: { status: "unknown" } },
+      ["Open", "Pipeline status unavailable"],
+    ],
     [
       "unreadable CI",
       { checks_supported: false, checks: { failing: 1, pending: 0, total: 1 } },

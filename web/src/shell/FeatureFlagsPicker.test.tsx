@@ -80,10 +80,10 @@ describe("FeatureFlagsPicker", () => {
     expect(screen.queryByRole("option", { name: "Clear all flag overrides" })).toBeNull();
   });
 
-  it("lists Workspace sidebar v2 and Pull Requests v2, and no floating panes of its own", () => {
+  it("lists Workspace sidebar v2 and Pull Requests v2, and no server-only flag", () => {
     renderPicker(true, {
       workspace_sidebar_v2: false,
-      floating_panes: false,
+      spaces: false,
       pull_requests_v2: false,
       workspace_api_server_access: true,
     });
@@ -91,12 +91,12 @@ describe("FeatureFlagsPicker", () => {
       "Automatic (Off)",
     );
     expect(screen.getByRole("option", { name: /Pull Requests v2/ })).toBeVisible();
-    expect(screen.queryByRole("option", { name: /floating_panes/ })).toBeNull();
+    expect(screen.queryByRole("option", { name: /spaces/i })).toBeNull();
     const input = screen.getByRole("combobox", { name: "UI feature flags" });
     fireEvent.change(input, { target: { value: "Workspace sidebar v2" } });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(screen.getByRole("option", { name: /Automatic \(Off\)/ })).toHaveTextContent(
-      "Pane corners turns the floating off.",
+      "Show the workspace sidebar as tabs.",
     );
   });
 
@@ -149,6 +149,23 @@ describe("FeatureFlagsPicker", () => {
       expect(screen.getByText(heading, { exact: true })).toBeVisible();
     },
   );
+
+  it("lists Terminal theme colors as Automatic (Off) and saves On", () => {
+    const input = renderPicker(true, { terminal_theme_colors: false });
+    const option = screen.getByRole("option", { name: /^Terminal theme colors/ });
+    expect(option).toHaveTextContent("Automatic (Off)");
+    expect(within(option).getByText("terminal_theme_colors")).toBeVisible();
+    fireEvent.change(input, { target: { value: "Terminal theme colors" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    const values = screen.getByRole("combobox", { name: "Choose a value" });
+    expect(screen.getByRole("option", { name: /Automatic \(Off\)/ })).toHaveTextContent(
+      "Color terminal panes from the active theme",
+    );
+    fireEvent.change(values, { target: { value: "on" } });
+    fireEvent.keyDown(values, { key: "Enter" });
+    expect(localStorage.getItem(key)).toBe('{"terminal_theme_colors":true}');
+    expect(reload).toHaveBeenCalledOnce();
+  });
 
   it("hides clear all when stored choices are not in effect", () => {
     localStorage.setItem(key, '{"project_kanban":true,"unknown":true}');

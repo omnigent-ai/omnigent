@@ -16,6 +16,7 @@ which also moves the tickets of removed stages.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -208,6 +209,12 @@ class Stages(BaseModel):
         return self.model_dump(mode="json")
 
 
+def stage_settings_fingerprint(stages: Stages) -> str:
+    """Identify completion-relevant state; restoring identical settings restores this value."""
+    fields = sorted((stage.id, stage.is_complete) for stage in stages.stages)
+    return hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode()).hexdigest()
+
+
 @dataclass(frozen=True)
 class StageChange:
     """A valid edit from one stage document to another.
@@ -303,13 +310,22 @@ def project_stages(settings: Mapping[str, Any]) -> Stages:
 
 def review_stage(settings: Mapping[str, Any], stages: Stages) -> Stage | None:
     """The stage whose tickets go to the project's Reviewer: the one *settings* name,
-    else ``review``, else ``code_review``. ``None`` when the project has none of them."""
+    else ``review``, else ``code_review``, else the first active stage named Review,
+    ignoring case. ``None`` when the project has none of them."""
     chosen = settings.get(REVIEW_STAGE_SETTING)
     candidates = (chosen,) if isinstance(chosen, str) else ()
     for stage_id in (*candidates, *DEFAULT_REVIEW_STAGE_IDS):
         if (stage := stages.get(stage_id)) is not None:
             return stage
-    return None
+    return next(
+        (
+            stage
+            for stage in stages.stages
+            if not stage.is_complete
+            and stage.name.casefold() == _DEFAULT_STAGE_NAMES["review"].casefold()
+        ),
+        None,
+    )
 
 
 def _sets_end_stages(document: object) -> bool:

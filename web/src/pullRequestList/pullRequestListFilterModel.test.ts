@@ -274,7 +274,7 @@ describe("chips", () => {
   });
 
   it("keep one chip per field without an Exclude submenu, whatever its operator", () => {
-    // Base Branch main, turned to "is not": main stays that chip's, never a second chip.
+    // Base branch main, turned to "is not": main stays that chip's, never a second chip.
     const notMain: ListFilter = { id: "c1", field: "base", operator: "noneOf", values: ["main"] };
     expect(toggleFilterValue([notMain], "base", "main")).toEqual([]);
     expect(toggleFilterValue([notMain], "base", "release")).toEqual([

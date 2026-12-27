@@ -25,6 +25,8 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
   }),
 }));
 vi.mock("@/lib/agentLabels", () => ({
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   BRAIN_HARNESS_LABELS: { "claude-sdk": "Claude SDK" },
   capitalizeAgentName: (name: string) => name.charAt(0).toUpperCase() + name.slice(1),
   useAcpHarnessIds: () => new Set(["jcode"]),

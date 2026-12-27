@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import Enum
 from functools import cached_property
+from typing import Any
 
 
 class Scope(Enum):
@@ -64,6 +65,8 @@ def literal(text: str) -> KeyPart:
 GIT_SHA = external_id("git_sha", "[0-9a-f]{40}", "0123456789abcdef0123456789abcdef01234567")
 SLACK_ID = external_id("slack_id", "[A-Z0-9]{1,32}", "C0123456789")
 SLACK_TS = external_id("slack_ts", r"[0-9]{1,12}\.[0-9]{1,8}", "1700000000.000100")
+#: Top-level hourly reply markers use this non-numeric thread component, never a Slack timestamp.
+SLACK_TOP_LEVEL = "top-level"
 #: A session id in its public form, kept as an opaque token and never parsed.
 SESSION_ID = external_id("session_id", "[0-9A-Za-z_-]{1,64}", "0e5d2c9a7b8f4e3d9c1a2b3c4d5e6f70")
 
@@ -134,6 +137,10 @@ class HeldBy:
         return f"{self.kind}.{self.key_field}"
 
 
+#: Most documents one project keeps across its kinds.
+PROJECT_DOC_CAP = 50_000
+
+
 @dataclass(frozen=True)
 class DocKind:
     """A document kind.
@@ -149,9 +156,13 @@ class DocKind:
     :param burst: Per-pod token-bucket size.
     :param ttl_days: Days a document lives after its last write; ``None`` lives with
         its scope.
+    :param project_total_cap: Shared total allowed when this kind inserts a new key.
+        Build rows stop at 40,000 so ordinary writes retain headroom.
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
+    :param max_decoded_bytes: Largest JSON a document may decompress to, read as damaged
+        beyond it; ``None`` keeps the envelope's limit.
     """
 
     code: int
@@ -162,6 +173,8 @@ class DocKind:
     burst: int = 20
     ttl_days: int | None = None
     held_by: HeldBy | None = None
+    project_total_cap: int = PROJECT_DOC_CAP
+    max_decoded_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if self.held_by is not None and self.scope is not Scope.WORKSPACE:
@@ -201,6 +214,53 @@ RESERVED_QUEUE_CODES = frozenset({100})
 #: The first code a feature's kind or stream may take.
 FEATURE_CODE_MIN = 100
 
+#: Largest JSON one connection rule may hold, enforced on read and write. It keeps a
+#: 50-rule page to about 200 KiB of JSON for the server to encode.
+CONNECTION_RULE_MAX_BYTES = 4 * 1024
+#: Largest JSON one delivery receipt or watcher checkpoint may hold, enforced on read
+#: and write. Provider ids and cursors are far smaller.
+DELIVERY_RECORD_MAX_BYTES = 16 * 1024
+#: Largest JSON a destination's delivery backlog may hold: room for about 1,500 rules.
+DELIVERY_BACKLOG_MAX_BYTES = 256 * 1024
+
+
+def fields_with_extensions(
+    model: type[Any], payload: dict[str, Any], *, version: int | None = None
+) -> dict[str, Any]:
+    """Split a stored payload into *model*'s fields and an ``extra`` of the fields it
+    doesn't know, so a reader keeps what a newer writer added.
+
+    :param version: The payload's required ``"v"``, which ``extra`` then leaves out.
+    :raises ValueError: When *payload* isn't an object or has another version.
+    """
+    if not isinstance(payload, dict):
+        raise ValueError("Stored document fields must be objects")
+    if version is not None and (type(payload.get("v")) is not int or payload["v"] != version):
+        raise ValueError("Unsupported stored document version")
+    known = {definition.name for definition in fields(model)} - {"extra"}
+    values = {key: value for key, value in payload.items() if key in known}
+    values["extra"] = {
+        key: value
+        for key, value in payload.items()
+        if key not in known and key != "extra" and (version is None or key != "v")
+    }
+    return values
+
+
+def payload_with_extensions(
+    values: dict[str, Any], *, version: int | None = None
+) -> dict[str, Any]:
+    """A record's fields, from ``asdict``, with the ``extra`` ones put back for storing.
+
+    A field named ``extra`` is dropped, as :func:`fields_with_extensions` never reads one.
+
+    :param version: The ``"v"`` to store, if any.
+    """
+    stored = {key: value for key, value in values["extra"].items() if key != "extra"}
+    stored.update((key, value) for key, value in values.items() if key != "extra")
+    return stored if version is None else {**stored, "v": version}
+
+
 #: Feature document kinds by name. A later change brings back the Inbox's attention
 #: list, so its code, 109, stays reserved. Never give it to another kind.
 DOC_KINDS: dict[str, DocKind] = {
@@ -210,10 +270,46 @@ DOC_KINDS: dict[str, DocKind] = {
     # Rebuilt from ticket events: ticket, then position.
     "stage_moves": DocKind(code=102, cap=20_000, key=key_format(ID, REVISION)),
     # Keyed by the sha256 of the PR's canonical URL; the URL is in the payload.
-    "merged_prs": DocKind(code=103, cap=2_000, key=key_format(HASH)),
+    "merged_prs": DocKind(
+        code=103,
+        cap=4_000,
+        key=key_format(ID, HASH),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
     "line_stats": DocKind(code=104, cap=5_000, key=key_format(GIT_SHA)),
-    # A project's link to one Slack channel; its payload names the channel.
-    "slack_binding": DocKind(code=105, cap=50, key=key_format(ID)),
+    # The project counter enforces one binding in the channel claim transaction.
+    "slack_binding": DocKind(code=105, cap=1, key=key_format(ID)),
+    # Room for multiple scopes per provider while bounding project watcher inventory.
+    # A rule stays small, so a page of them stays small to decode and to return.
+    "connection_rule": DocKind(
+        code=122, cap=100, key=key_format(ID), max_decoded_bytes=CONNECTION_RULE_MAX_BYTES
+    ),
+    # One per rule. Every accepted page writes its rule's checkpoint and its destination's
+    # receipts, so their write tokens leave room for a full set of rules polling together.
+    "watcher_checkpoint": DocKind(
+        code=126,
+        cap=100,
+        key=key_format(ID),
+        writes_per_second=10,
+        burst=100,
+        max_decoded_bytes=DELIVERY_RECORD_MAX_BYTES,
+    ),
+    "pending_delivery": DocKind(
+        code=127,
+        cap=10_000,
+        key=key_format(external_id("digest", "[0-9a-f]{64}", "0" * 64)),
+        writes_per_second=10,
+        burst=100,
+        max_decoded_bytes=DELIVERY_RECORD_MAX_BYTES,
+    ),
+    "delivery_backlog": DocKind(
+        code=128,
+        cap=1,
+        key=key_format(literal("backlog")),
+        max_decoded_bytes=DELIVERY_BACKLOG_MAX_BYTES,
+    ),
     # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
     # Two documents per reply, enough for 20 replies an hour over 30 days.
@@ -223,10 +319,20 @@ DOC_KINDS: dict[str, DocKind] = {
         key=one_of(
             key_format(literal("r"), REPLY_ID),
             key_format(HOUR, SLACK_ID, SLACK_TS, REPLY_ID),
+            key_format(HOUR, SLACK_ID, literal(SLACK_TOP_LEVEL), REPLY_ID),
         ),
         ttl_days=30,
     ),
+    "work_rules_proposal": DocKind(code=123, cap=50, key=key_format(ID), ttl_days=90),
+    "work_rules_outcome": DocKind(code=124, cap=100, key=key_format(ID), ttl_days=30),
+    # Each Lead session's newest proposal and whether it still waits; only that one
+    # can be accepted, so a proposal this doesn't name stays inert.
+    "work_rules_current": DocKind(code=125, cap=1_000, key=key_format(SESSION_ID), ttl_days=90),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
+    # How a person resolved a mandate proposal, and its text, keyed by its id, so its
+    # chat card can still show them once the proposal is gone. Each holds up to a
+    # mandate's 32 KB.
+    "mandate_outcome": DocKind(code=121, cap=100, key=key_format(ID), ttl_days=30),
     # Keyed by the sha256 of the memory's path; the path is in the payload.
     "memory": DocKind(code=110, cap=1_000, key=key_format(HASH)),
     # Day, then root session. Each holds that session tree's integer micro-dollar
@@ -248,14 +354,72 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     # One rolling read window per source project, retained through a short outage.
     "board_read_window": DocKind(code=115, cap=500, key=key_format(ID), ttl_days=2),
+    "ticket_intake_window": DocKind(code=116, cap=500, key=key_format(ID), ttl_days=2),
+    "spend_attribution": DocKind(
+        code=117,
+        cap=20_000,
+        key=one_of(
+            key_format(ID, literal("r"), ID),
+            key_format(ID, literal("r"), literal("orchestrator")),
+            key_format(ID, literal("t"), ID),
+            key_format(
+                ID,
+                literal("a"),
+                external_id("session_id", "[0-9A-Za-z_-]{1,53}", SESSION_ID.example),
+                DAY,
+                ID,
+            ),
+            key_format(
+                ID,
+                literal("l"),
+                external_id("session_id", "[0-9A-Za-z_-]{1,60}", SESSION_ID.example),
+                ID,
+            ),
+            key_format(ID, literal("a"), literal("i"), ID, DAY, ID),
+            key_format(ID, literal("l"), literal("i"), ID, ID),
+            key_format(ID, literal("c"), ID),
+            key_format(ID, literal("s"), DAY, SESSION_ID),
+        ),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
+    "spend_attribution_head": DocKind(
+        code=118,
+        cap=3,
+        key=key_format(external_id("days", r"[1-9][0-9]?|[1-3][0-9]{2}|400", "30")),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
+    "merged_prs_cursor": DocKind(
+        code=120, cap=2_000, key=key_format(HASH), writes_per_second=10, burst=50, ttl_days=1
+    ),
+    "merged_prs_staging": DocKind(
+        code=119,
+        cap=2_000,
+        key=key_format(ID, ID, HASH),
+        writes_per_second=100,
+        burst=200,
+        project_total_cap=40_000,
+    ),
 }
 
 
 def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
-    """Refuse *registry* if a claim's holder isn't one of its kinds living under a project.
+    """Refuse *registry* on duplicate or reserved codes, or a claim holder outside a project.
 
-    :raises ValueError: Naming the first such claim.
+    :raises ValueError: Naming the first duplicate or reserved code, or such claim.
     """
+    seen: dict[int, str] = {}
+    for name, kind in registry.items():
+        if kind.code < FEATURE_CODE_MIN:
+            raise ValueError(f"kind code {kind.code} is reserved ({name!r} may not use it)")
+        if kind.code in seen:
+            raise ValueError(
+                f"kind code {kind.code} is shared by {seen[kind.code]!r} and {name!r}"
+            )
+        seen[kind.code] = name
     for name, kind in registry.items():
         holder = kind.held_by
         if holder is not None and (
@@ -266,9 +430,33 @@ def check_doc_kinds(registry: Mapping[str, DocKind]) -> None:
 
 check_doc_kinds(DOC_KINDS)
 
-#: Feature event streams by name. Code 101 is retired; never reuse it.
+#: Retired stream codes. Never reuse one for another stream.
+RESERVED_STREAM_CODES = frozenset({101})
+
+#: Feature event streams by name.
 EVENT_STREAMS: dict[str, EventStream] = {
     "usage": EventStream(code=100, ttl_days=30),
     "slack_audit": EventStream(code=102, ttl_days=90),
     "board_reads": EventStream(code=103, ttl_days=30),
+    "ticket_intakes": EventStream(code=104, ttl_days=30),
+    "work_rules_audit": EventStream(code=105, ttl_days=90),
 }
+
+
+def check_event_streams(registry: Mapping[str, EventStream]) -> None:
+    """Refuse *registry* on duplicate or reserved stream codes.
+
+    :raises ValueError: Naming the first duplicate or reserved code.
+    """
+    seen: dict[int, str] = {}
+    for name, stream in registry.items():
+        if stream.code < FEATURE_CODE_MIN or stream.code in RESERVED_STREAM_CODES:
+            raise ValueError(f"stream code {stream.code} is reserved ({name!r} may not use it)")
+        if stream.code in seen:
+            raise ValueError(
+                f"stream code {stream.code} is shared by {seen[stream.code]!r} and {name!r}"
+            )
+        seen[stream.code] = name
+
+
+check_event_streams(EVENT_STREAMS)

@@ -67,6 +67,7 @@ def _fill_markers(db_uri: str, user_id: str, project_id: str, seen_at: int) -> N
 async def test_people_mark_what_they_have_read(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Human markers are private to their reader and bounded by the ticket's latest event."""
     client, project_id, url = board
     _share(db_uri, project_id, LEVEL_EDIT)
     ticket = _ok(await client.post(url, json={"title": "Read me"}, headers=AS_ALICE))["id"]

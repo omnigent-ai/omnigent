@@ -1,10 +1,9 @@
 """Project entity — persisted in the ``projects`` table.
 
 A :class:`Project` is a user-defined, owner-private container that groups
-related sessions. It exists independently of its member sessions (it can be
-empty), which is why it is a first-class row rather than the implicit
-``omni_project`` label it supersedes. Session membership lives on the
-conversation's metadata row (``project_id``), not here.
+related sessions. It exists independently of its member sessions and can be
+empty. Session membership lives on the conversation's metadata row
+(``project_id``), not here.
 """
 
 from __future__ import annotations

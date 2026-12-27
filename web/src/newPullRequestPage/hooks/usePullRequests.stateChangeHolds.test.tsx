@@ -1,6 +1,6 @@
 // A pull request's state changes through the session's host go one at a time: while a merge is
 // being sent, a close of the same PR is refused as busy and sends nothing, until the merge settles.
-// A change whose answer was lost holds the next until a fresh read, Check Again's or the page's.
+// A change whose answer was lost holds the next until a fresh read, Check again's or the page's.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook } from "@testing-library/react";
@@ -66,6 +66,7 @@ import {
   stateChainKey,
   stateChainState,
 } from "@/pullRequestPage/pullRequestStateChain";
+import { requestLifecycleChange } from "@/pullRequestPage/lifecycleRequests";
 import {
   captureStateChange,
   checkStateChangeAgain,
@@ -146,6 +147,23 @@ describe("state changes to one pull request", () => {
       expect(await closed).toBeDefined();
     },
   );
+
+  it.each([
+    ["github.com", PR],
+    ["a GitHub Enterprise host", ENTERPRISE_PR],
+  ])("sends Ready for review on %s through the session's host", async (_host, prUrl) => {
+    const owner = draftOwner();
+    const unused = { change: vi.fn() };
+    const ready = { change: vi.fn(async () => ({ kind: "changed" as const })) };
+    const outcome = await requestLifecycleChange(
+      { key: stateChainKey(owner, prUrl), owner, prUrl, number: 42, conversationId: SESSION },
+      "ready_for_review",
+      { availability: { kind: "mac" }, surface: null },
+      { convert: unused, ready, enable: unused, disable: unused, toasts: false, origin: null },
+    );
+    expect(outcome).toBe("changed");
+    expect(ready.change).toHaveBeenCalledWith({ prUrl });
+  });
 
   it("holds the PR after a lost merge answer, until a fresh read shows where it stands", async () => {
     const { result, client } = renderHooks();
@@ -249,7 +267,7 @@ describe("state changes to one pull request", () => {
     expect(rpc.sent).toHaveLength(1);
   });
 
-  it("holds a merge after a close GitHub may have made, until Check Again confirms it", async () => {
+  it("holds a merge after a close GitHub may have made, until Check again confirms it", async () => {
     const { result, client } = renderHooks();
     const owner = draftOwner();
     const key = stateChainKey(owner, PR);
@@ -282,7 +300,7 @@ describe("state changes to one pull request", () => {
     };
     mergeRefused();
 
-    // While Check Again's read is pending, and after it fails, the merge still waits.
+    // While Check again's read is pending, and after it fails, the merge still waits.
     const checking = checkStateChangeAgain(client, SESSION, key, PR);
     await vi.waitFor(() => expect(rpc.infoReads).toHaveLength(1));
     mergeRefused();

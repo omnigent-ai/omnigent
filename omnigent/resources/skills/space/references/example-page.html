@@ -10,19 +10,24 @@ Upload this page as a revision with these declarations (the page depends on them
 <head>
 <meta charset="utf-8">
 <style>
-  body { font: 14px system-ui, sans-serif; margin: 16px; }
-  .pending { opacity: 0.6; }
-  .error { color: #b00020; }
+  .idea-form { display: flex; gap: 0.5em; }
+  .idea-form .omni-input { flex: 1; }
 </style>
 </head>
-<body>
-<h1>Ideas</h1>
-<input id="title" placeholder="New idea" data-omnigent-requires="write">
-<button type="button" id="add" data-omnigent-requires="write">Add</button>
-<p id="error" class="error" role="alert"></p>
-<ul id="list"></ul>
-<button type="button" id="summarize" data-omnigent-requires="action">Summarize</button>
-<p id="status" role="status"></p>
+<body class="omni-page">
+<div class="omni-stack">
+<h1 class="omni-title">Ideas</h1>
+<div class="idea-form">
+<input id="title" class="omni-input" placeholder="New idea" data-omnigent-requires="write">
+<button type="button" id="add" class="omni-button omni-button--primary" data-omnigent-requires="write">Add</button>
+</div>
+<p id="error" class="omni-error" role="alert"></p>
+<ul id="list" class="omni-list"></ul>
+<div class="omni-cluster">
+<button type="button" id="summarize" class="omni-button omni-button--secondary" data-omnigent-requires="action">Summarize</button>
+<p id="status" class="omni-subtle" role="status"></p>
+</div>
+</div>
 <script>
 (async () => {
   const $ = (id) => document.getElementById(id);
@@ -35,6 +40,7 @@ Upload this page as a revision with these declarations (the page depends on them
   function render() {
     const rows = docs.map((doc) => {
       const li = document.createElement("li");
+      li.className = "omni-row";
       li.textContent = doc.value.title;
       li.dataset.omnigentRef = "ideas/" + doc.id;
       li.dataset.omnigentLabel = doc.value.title;
@@ -42,7 +48,8 @@ Upload this page as a revision with these declarations (the page depends on them
     });
     for (const title of adding) {
       const li = document.createElement("li");
-      li.className = "pending";
+      li.className = "omni-row omni-working";
+      li.setAttribute("aria-busy", "true");
       li.textContent = title + " (Adding…)";
       rows.push(li);
     }
@@ -60,6 +67,7 @@ Upload this page as a revision with these declarations (the page depends on them
   function showStatus(progress) {
     const open = OPEN.includes(progress.status);
     $("summarize").disabled = open;
+    $("summarize").ariaBusy = open ? "true" : "false";
     $("status").textContent = open
       ? progress.status + "…"
       : progress.status + (progress.summary ? ": " + progress.summary : "");
@@ -80,6 +88,8 @@ Upload this page as a revision with these declarations (the page depends on them
     const title = $("title").value.trim();
     if (!title) return;
     $("title").value = "";
+    $("add").disabled = true;
+    $("add").ariaBusy = "true";
     adding.push(title);
     render();
     try {
@@ -90,6 +100,8 @@ Upload this page as a revision with these declarations (the page depends on them
       $("error").textContent = "Could not add “" + title + "”: " + error.message;
     } finally {
       adding.splice(adding.indexOf(title), 1);
+      $("add").disabled = false;
+      $("add").ariaBusy = "false";
       render();
     }
   }
@@ -105,6 +117,7 @@ Upload this page as a revision with these declarations (the page depends on them
     if (following) following.dispose();
     following = null;
     $("summarize").disabled = true;
+    $("summarize").ariaBusy = "true";
     $("status").textContent = "Requesting…";
     try {
       const { actionId } = await client.agent.request("summarize", {});
@@ -122,9 +135,11 @@ Upload this page as a revision with these declarations (the page depends on them
     } catch (error) {
       $("status").textContent = "Could not request it: " + error.message;
       $("summarize").disabled = false;
+      $("summarize").ariaBusy = "false";
     }
   });
 })();
 </script>
+</div>
 </body>
 </html>

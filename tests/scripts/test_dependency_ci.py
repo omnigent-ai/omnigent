@@ -235,6 +235,7 @@ def test_configuration_changes_keep_full_coverage(scope_module, path, before, af
         "omnigent/db/utils.py",
         "tests/stores/test_host_store.py",
         "tests/db/test_utils.py",
+        "tests/factory/test_ticket_journeys.py",
         "tests/conftest.py",
         "deploy/cockroachdb/docker-compose.yml",
         ".github/workflows/ci.yml",
@@ -255,7 +256,38 @@ def test_database_paths_run_dialect_lanes(scope_module, path):
 @pytest.mark.parametrize(
     "path",
     [
+        "omnigent/factory/beta/store.py",
+        "tests/factory/test_beta_store.py",
+        "tests/factory/test_beta_kpis.py",
+        "tests/factory/conftest.py",
+        "tests/factory/_beta_helpers.py",
+        "tests/factory/test_mysql_index_hints.py",
+    ],
+)
+def test_beta_paths_run_only_postgres_and_mysql(scope_module, path):
+    selection = scope_module.select_scope([{"filename": path, "status": "modified"}])
+    assert selection["database"] == "false"
+    assert selection["beta_database"] == "true"
+
+
+@pytest.mark.parametrize(
+    "files,reason",
+    [
+        ([], ""),
+        ([], "Full run"),
+        ([{"filename": "README.md", "status": "modified"}], "Unknown checkout"),
+    ],
+)
+def test_full_runs_include_beta_database(scope_module, files, reason):
+    selection = scope_module.select_scope(files, reason=reason)
+    assert selection["database"] == selection["beta_database"] == "true"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
         "omnigent/server/app.py",
+        "tests/factory/test_ticket_store.py",
         "omnigent/server/auth.py",
         "omnigent/server/scheduled/schedule.py",
         "omnigent/entities/agent.py",
@@ -268,7 +300,7 @@ def test_database_paths_run_dialect_lanes(scope_module, path):
 )
 def test_unrelated_changes_skip_dialect_lanes(scope_module, path):
     selection = scope_module.select_scope([{"filename": path, "status": "modified"}])
-    assert selection["database"] == "false"
+    assert selection["database"] == selection["beta_database"] == "false"
     assert selection["backend"] == "true"
 
 
@@ -283,7 +315,7 @@ def test_added_unrelated_file_skips_dialect_lanes(scope_module):
     selection = scope_module.select_scope(
         [{"filename": "omnigent/server/new_route.py", "status": "A"}]
     )
-    assert selection["database"] == "false"
+    assert selection["database"] == selection["beta_database"] == "false"
     assert selection["backend"] == "true"
 
 
@@ -420,6 +452,9 @@ def test_each_test_path_belongs_to_one_pytest_group(scope_module):
     assert core["dist"] == integration["dist"]
     assert "workers" not in by_name["stores"] and "workers" not in by_name["stores-core"]
     assert by_name["stores-core"]["dist"] == by_name["stores"]["dist"]
+    for core_name, parent_name in (("server-rest-core", "server-rest"), ("misc-core", "misc")):
+        assert by_name[core_name].get("workers") == by_name[parent_name].get("workers")
+        assert by_name[core_name].get("dist") == by_name[parent_name].get("dist")
 
     selection = scope_module.select_scope(
         [{"filename": "omnigent/stores/host_store.py", "status": "modified"}]
@@ -430,6 +465,10 @@ def test_each_test_path_belongs_to_one_pytest_group(scope_module):
         "server-integration-core",
         "stores",
         "stores-core",
+        "server-rest",
+        "server-rest-core",
+        "misc",
+        "misc-core",
     } <= selected
 
     workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
@@ -797,9 +836,27 @@ def test_unknown_or_non_pr_input_keeps_full_coverage(tmp_path, merged_repo, faul
     )
     assert scope["backend"] == scope["e2e"] == scope["omnidev"] == scope["sidecar"] == "true"
     assert scope["ui"] == "full"
-    assert scope["database"] == str(fault not in {"deleted", "renamed"}).lower()
+    assert (
+        scope["database"]
+        == scope["beta_database"]
+        == str(fault not in {"deleted", "renamed"}).lower()
+    )
     if fault in {"push", "schedule", "workflow_dispatch"}:
         assert scope["reason"] == "Push, scheduled and manual runs use full CI"
+
+
+def test_cockroachdb_lane_runs_schema_ddl_in_its_own_entry():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    entries = jobs["stores-cockroachdb"]["strategy"]["matrix"]["include"]
+    lanes = {
+        (entry["crdb_version"], entry.get("suffix", "")): entry.get("markexpr", "not databricks")
+        for entry in entries
+    }
+    assert lanes == {
+        ("23.2.28", ""): "not databricks",
+        ("25.2.10", ""): "not databricks and not crdb_schema_ddl",
+        ("25.2.10", "-ddl"): "not databricks and crdb_schema_ddl",
+    }
 
 
 def test_workflows_connect_selection_to_jobs():
@@ -820,6 +877,15 @@ def test_workflows_connect_selection_to_jobs():
         # Job conditions run before GitHub expands (and rejects) an empty matrix.
         assert job.get("if") == "needs.setup.outputs.matrix != '{\"include\":[]}'"
         assert job["strategy"]["matrix"] == "${{ fromJSON(needs.setup.outputs.matrix) }}"
+    for name in ("stores-postgres", "stores-mysql"):
+        commands = [
+            step["run"]
+            for step in workflows["ci"]["jobs"][name]["steps"]
+            if "pytest" in step.get("run", "")
+        ]
+        assert len(commands) == 1
+        for path in ("tests/factory/test_beta_*.py", "tests/factory/test_mysql_index_hints.py"):
+            assert path in commands[0].split(), (name, path)
     assert workflows["ci"]["jobs"]["scope"]["name"] == "CI coverage scope"
     assert workflows["e2e"]["jobs"]["setup"]["name"] == "E2E coverage scope"
     assert workflows["e2e-ui"]["jobs"]["setup"]["name"] == "UI coverage scope"
@@ -1005,6 +1071,20 @@ def test_workflows_connect_selection_to_jobs():
         assert jobs[name]["needs"] == "scope"
         output = "backend" if name == "pytest" else "database"
         assert f"needs.scope.outputs.{output} == 'true'" in jobs[name]["if"]
+    action = yaml.safe_load((ROOT / ".github/actions/dependency-ci-scope/action.yml").read_text())
+    assert (
+        action["outputs"]["beta_database"]["value"] == "${{ steps.scope.outputs.beta_database }}"
+    )
+    assert jobs["scope"]["outputs"]["beta_database"] == "${{ steps.scope.outputs.beta_database }}"
+    for name in ("stores-postgres", "stores-mysql"):
+        assert jobs[name]["if"] == (
+            "${{ !github.event.pull_request.draft && "
+            "(needs.scope.outputs.database == 'true' || "
+            "needs.scope.outputs.beta_database == 'true') }}"
+        )
+    assert jobs["stores-cockroachdb"]["if"] == (
+        "${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}"
+    )
     for name, output in (("omnidev", "omnidev"), ("codex-parity", "sidecar")):
         assert f"needs.scope.outputs.{output} == 'true'" in jobs[name]["if"]
     for name, output in (("e2e", "e2e"), ("integration", "integration")):

@@ -33,7 +33,9 @@ import subprocess
 import sys
 import tarfile
 import time
+import warnings
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from pathlib import Path
 from typing import IO, Any, cast
 
@@ -55,8 +57,9 @@ from tests._helpers.compat import (
     server_executable,
 )
 from tests._helpers.live_server import find_free_port
-from tests._helpers.mock_llm import mock_llm_answers
+from tests._helpers.mock_llm import mock_llm_answers, mock_llm_url
 from tests._helpers.operator_agents import operator_agent_store, post_operator_session
+from tests._helpers.server_runner import server_runner
 from tests._helpers.session import post_session_bundle
 from tests._model_pools import current_attempt, resolve_model
 from tests.e2e._harness_probes import skip_if_harness_cli_missing
@@ -220,7 +223,7 @@ def wait_for_server(base_url: str, timeout: float = 20.0) -> None:
             resp = httpx.get(f"{base_url}/health", timeout=2.0)
             if resp.status_code == 200:
                 return
-        except httpx.ConnectError:
+        except httpx.TransportError:
             pass
         time.sleep(POLL_INTERVAL_S)
     raise RuntimeError(f"Server did not respond within {timeout}s")
@@ -294,7 +297,6 @@ def _mock_llm_server_process(log_dir: Path) -> Iterator[str]:
     :param log_dir: Existing directory for the subprocess log.
     :returns: The mock server base URL.
     """
-    mock_port = find_free_port()
     mock_log = log_dir / "mock_llm.log"
     log_handle = open(mock_log, "w")  # noqa: SIM115
 
@@ -302,18 +304,17 @@ def _mock_llm_server_process(log_dir: Path) -> Iterator[str]:
         [
             sys.executable,
             str(_REPO_ROOT / "tests" / "server" / "integration" / "mock_llm_server.py"),
-            str(mock_port),
+            "0",
         ],
         env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)},
         stdout=log_handle,
         stderr=subprocess.STDOUT,
     )
-    base_url = f"http://127.0.0.1:{mock_port}"
 
     # Wait for the mock server to be ready
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        if mock_llm_answers(base_url):
+        if (base_url := mock_llm_url(mock_log)) and mock_llm_answers(base_url):
             break
         time.sleep(0.1)
     else:
@@ -745,6 +746,8 @@ def live_server(
         "--artifact-location",
         str(artifact_dir),
     ]
+    if request.config.getoption("--two-process-server"):
+        server_args.append("--two-process")
     if using_mock_llm and mock_llm_server_url is not None:
         server_cfg = tmp_path_factory.mktemp("e2e_server_cfg") / "server.yaml"
         server_cfg.write_text(
@@ -1973,3 +1976,66 @@ def resume_test_server(
                 proc.kill()
                 proc.wait(timeout=5)
         log_handle.close()
+
+
+def _stop_pi_cli_host(server_url: str, env: dict[str, str]) -> None:
+    """Stop this journey's daemon even if its own teardown already reaped its runner."""
+    command = [sys.executable, "-m", "omnigent.cli", "host", "stop", "--server", server_url]
+    for force in (False, True):
+        try:
+            result = subprocess.run(
+                [*command, *(["--force"] if force else [])],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            detail = str(exc)
+        else:
+            if result.returncode == 0:
+                return
+            detail = f"exit {result.returncode}: {result.stdout.strip()}\n{result.stderr.strip()}"
+        if force:
+            warnings.warn(f"Pi CLI host cleanup failed for {server_url}: {detail}", stacklevel=2)
+
+
+@pytest.fixture
+def pi_cli_server(tmp_path: Path) -> Iterator[Callable[[dict[str, str]], str]]:
+    """Give a Pi CLI journey a socket-owned server with its provider configuration."""
+    with ExitStack() as resources:
+
+        def start(env: dict[str, str]) -> str:
+            server_env: dict[str, str | None] = {
+                name: value
+                for name, value in env.items()
+                if name.startswith("OMNIGENT_") and name != "OMNIGENT_DATA_DIR"
+            }
+            # CLI-spawned runners get their binding tokens from the server.
+            server_env["OMNIGENT_RUNNER_TUNNEL_TOKEN"] = None
+            # Preserve the CLI home's provider profile and seeded catalog cache.
+            home = Path(env["HOME"])
+            server_env["DATABRICKS_CONFIG_FILE"] = env.get(
+                "DATABRICKS_CONFIG_FILE", str(home / ".databrickscfg")
+            )
+            server_env["XDG_CACHE_HOME"] = env.get("XDG_CACHE_HOME", str(home / ".cache"))
+            server_env["OMNIGENT_DISABLE_CATALOG_LOOKUP"] = env.get(
+                "OMNIGENT_DISABLE_CATALOG_LOOKUP"
+            )
+            # Daemon-owned startup passes the CLI config to the server explicitly.
+            config_path = (
+                Path(env.get("OMNIGENT_CONFIG_HOME", str(home / ".omnigent"))) / "config.yaml"
+            )
+            stack = resources.enter_context(
+                server_runner(
+                    tmp_path / "pi-server",
+                    base_env=env,
+                    server_env=server_env,
+                    server_cwd=Path(__file__).resolve().parents[2],
+                    server_args=("--config", str(config_path)) if config_path.exists() else (),
+                )
+            )
+            resources.callback(_stop_pi_cli_host, stack.base_url, env)
+            return stack.base_url
+
+        yield start

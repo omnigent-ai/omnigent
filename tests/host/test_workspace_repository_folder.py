@@ -29,6 +29,7 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     ListRepositoryRefsRequest,
     ListWorkingCopyChangesRequest,
     ReadBaseFileRequest,
+    ReadComparisonPatchRequest,
     ResolveWorkingCopyBaseRequest,
 )
 from omnigent.host.workspace_git import runner
@@ -355,6 +356,11 @@ async def _read_base(client: WorkspaceServiceClient, repository: str) -> list[An
     return [message async for message in client.read_base_file(request)]
 
 
+async def _read_patch(client: WorkspaceServiceClient, repository: str) -> list[Any]:
+    request = ReadComparisonPatchRequest(base=_ZERO, head=_ZERO, repository=repository)
+    return [message async for message in client.read_comparison_patch(request)]
+
+
 _CALLS: dict[str, Callable[[WorkspaceServiceClient, str], Awaitable[Any]]] = {
     "ResolveWorkingCopyBase": lambda client, repository: client.resolve_working_copy_base(
         ResolveWorkingCopyBaseRequest(repository=repository)
@@ -363,6 +369,7 @@ _CALLS: dict[str, Callable[[WorkspaceServiceClient, str], Awaitable[Any]]] = {
         ListWorkingCopyChangesRequest(repository=repository)
     ),
     "ReadBaseFile": _read_base,
+    "ReadComparisonPatch": _read_patch,
     "ListRepositoryRefs": lambda client, repository: client.list_repository_refs(
         ListRepositoryRefsRequest(repository=repository)
     ),

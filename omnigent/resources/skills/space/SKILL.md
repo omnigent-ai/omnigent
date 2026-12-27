@@ -92,25 +92,31 @@ gets an ID derived from it.
 - `UNAVAILABLE` with `details.reason` `busy`: other writers held a collection
   with rules; nothing changed, so retry with the same `operation_id`.
 
-Do not edit or delete records unless the person asks or an action says so.
+Do not edit or delete records unless asked or an action says so. In a project's Home, the Lead may
+proactively add and update the page's own data collections it maintains, without waiting to be asked.
 
 ## Building or changing the space
 
+To make a new space, call `sys_space_create` and leave `session_id` out. The space then shows
+beside your session, and its actions and replies reach you. Pass `null` only when the person asks for a
+space that no session shows: its actions and replies then start a new session.
+
 First build, in order:
 
-1. Call `sys_space_describe`. It says whether anything is published yet and, when it is, returns the
-   guide, the collections, the rules and the declared actions.
-2. Read `references/sdk.md` and `references/revisions.md` before writing the page. Upload a revision with
-   `sys_space_revision_create`: `html` (one self-contained page), `sdk_version` `1`, `capabilities`,
-   `collections`, and optionally `actions`, `guide`, `constraints`, `collection_scopes`,
-   `collection_defaults` and `automation`. `references/example-page.html` is a complete, working page to
-   start from; its leading comment gives the capabilities, collection and action it needs.
-3. Publish with `sys_space_publish`. Pass `if_version` `null` only for a space's first publication. Once a
-   space is published, pass the `version` from `sys_space_get`: `null` fails with `CONFLICT` saying the space
-   is already published, and a stale version fails with `CONFLICT` too (another editor published meanwhile).
-   Read the new revision and rebuild your change on it. Publishing keeps the records.
-4. Seed clearly labeled synthetic sample data so the space works on first load, with `sys_space_records`.
-   Do not use real data unless the person gives it to you.
+1. Call `sys_space_describe`. It returns the guide, collections, rules and actions, or says none is published.
+2. Read `references/sdk.md`, `references/revisions.md` and `references/design.md` before writing the page.
+   Upload a revision with `sys_space_revision_create`: `html` (one self-contained page), `sdk_version` `1`,
+   `capabilities`, `collections`, and optionally `actions`, `guide`, `constraints`, `collection_scopes`,
+   `collection_defaults` and `automation`. `references/example-page.html` is a working page using
+   `class="omni-page"` on `<body>` and the design kit (`omni-button`, `omni-row`, `omni-error`,
+   `omni-working`, `var(--omni-text)`) for light and dark schemes. Its leading comment gives its
+   capabilities, collection and action. For local preview, read `references/local-preview.md`.
+3. Publish with `sys_space_publish`. Pass `if_version` `null` only for the first publication;
+   otherwise use the `version` from `sys_space_get`. A null or stale version fails with `CONFLICT`:
+   read the new revision and rebuild your change on it. Publishing keeps the records.
+4. For a project's Home, show the illustrated empty state until real project data exists; do not
+   seed synthetic project data. For other spaces, seed clearly labeled synthetic sample data with
+   `sys_space_records` so the space works on first load. Use real data in those spaces only if given.
 5. On a new space's first build, rename it once with `sys_space_rename` to a short name for what you built
    (at most 120 characters; it starts as "Untitled space" or a template's name). Then tell the person what
    you built and what they could ask for next.
@@ -146,9 +152,9 @@ sessions once they allow it) must stay in the page.
 And:
 
 - Every data call goes to the server and can take a second or more. From the
-  click until the call returns, disable the control and show a pending state (an
-  added item appears as "Adding…" at once), then update the page from the
-  returned record. Show failures next to the item with a retry.
+  click until the call returns, disable the control with `aria-busy="true"` and show a pending state (an
+  added item appears as "Adding…" at once, in an `omni-working` row), then update the page from the
+  returned record. Show failures next to the item with a retry, in an `omni-error` line.
 - Pick up other people's changes with `collection.watch`, not tight polling.
 - A snapshot with `cached: true` is the page read on an earlier load, shown at once while
   a fresh read runs. Never create records because something is missing from it.
@@ -177,5 +183,9 @@ Read these with `read_skill_file` (`skill_name` `space`) when you need them:
   writing a page's script.
 - `references/revisions.md`: what a revision declares (capabilities, collections and their schema keywords,
   scopes, defaults, constraints, actions, guide, automation).
+- `references/design.md`: the design kit's tokens (with the text each may carry), its classes, and the
+  pending, failed and disabled states.
 - `references/example-page.html`: a working page with a records list, an add field, an action button and
   an on-load watch.
+- `references/templates.md`: making a template from a space: a new space made as a template, with a
+  generalized page, made-up sample data and no publishing by you. Read it when a person asks for one.

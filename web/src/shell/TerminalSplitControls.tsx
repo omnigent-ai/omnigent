@@ -1,4 +1,5 @@
-// Header split/close controls for the main terminal view (flag-gated, desktop owners).
+// Header split/close controls for the classic main terminal view (flag-gated, desktop owners).
+// The panes view splits from its panes and their keys instead.
 
 import { memo, type ReactNode } from "react";
 import { Columns2Icon, Rows2Icon, XIcon } from "lucide-react";
@@ -36,6 +37,7 @@ import {
   type TerminalSplitAxis,
 } from "@/lib/terminalSplitLayout";
 import { CloseShellDialog } from "./CloseShellDialog";
+import { usePanesViewShown } from "./panesViewGate";
 import { useShellCloseRequest } from "./shellCloseCheck";
 import { resolveDefaultShell, writePreferredShell } from "./preferredShell";
 import { useTerminalFirst } from "./TerminalFirstContext";
@@ -49,6 +51,7 @@ export const TerminalSplitControls = memo(function TerminalSplitControls({
   permissionLevel?: number | null;
 }) {
   const enabled = isFeatureEnabled(useServerInfo(), "splittable_terminal_view_ui");
+  const panesView = usePanesViewShown(conversationId);
   const terminalFirst = useTerminalFirst();
   const isMobile = useIsMobileViewport();
   const { data: agent } = useSessionAgent(conversationId);
@@ -70,6 +73,7 @@ export const TerminalSplitControls = memo(function TerminalSplitControls({
   const declaredShells = agent?.terminals ?? [];
   if (
     !enabled ||
+    panesView ||
     isMobile ||
     !terminalFirst?.isTerminalFirst ||
     terminalFirst.isShellView ||

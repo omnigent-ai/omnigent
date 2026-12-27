@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
-import { factoryKeys } from "@/lib/factoryApi";
+import { factoryKeys, type FactorySettings } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import { ProjectHomeTitle } from "./ProjectHomeHeader";
@@ -52,6 +52,7 @@ function serve({
   counts = {},
   summaryFails = false,
   settingsFailures = 0,
+  settingsFailAfterSave = false,
   reviewStage,
   reviewStageFailures = 0,
 }: {
@@ -64,10 +65,13 @@ function serve({
   reviewStageFailures?: number;
   /** How many reads of the settings fail before they succeed. */
   settingsFailures?: number;
+  /** Refuse settings reads after the stages write has succeeded. */
+  settingsFailAfterSave?: boolean;
 }): Recorded[] {
   let failures = settingsFailures;
   let reviewFailuresLeft = reviewStageFailures;
   const recorded: Recorded[] = [];
+  let didSave = false;
   const project = `/v1/projects/${PROJECT_ID}`;
   vi.stubGlobal(
     "fetch",
@@ -82,11 +86,22 @@ function serve({
           { id: PROJECT_ID, name: "Payments", config: {}, shared: true, permission_level: level },
         ];
         reply = [200, { object: "list", data: ownership.owned ? [] : shared, next_cursor: null }];
-      } else if (url.pathname === `${project}/factory` && failures > 0) {
+      } else if (
+        url.pathname === `${project}/factory` &&
+        (failures > 0 || (didSave && settingsFailAfterSave))
+      ) {
         failures -= 1;
         reply = [500, { error: { message: "Unavailable" } }];
       } else if (url.pathname === `${project}/factory`) {
-        reply = [200, { stages: { stages }, review_stage: reviewStage, permission_level: level }];
+        reply = [
+          200,
+          {
+            stages: { stages },
+            stage_settings_fingerprint: "settings-before",
+            review_stage: reviewStage,
+            permission_level: level,
+          },
+        ];
       } else if (url.pathname === `${project}/tickets/summary`) {
         const summary = stages.map((stage) => ({
           id: stage.id,
@@ -102,6 +117,7 @@ function serve({
             ? [500, { error: { message: "Settings unavailable" } }]
             : [200, { stages: { stages }, ...(body as object), permission_level: level }];
       } else if (url.pathname === `${project}/factory/stages` && method === "PUT") {
+        didSave = true;
         reply = [200, { stages: (body as { stages: unknown[] }).stages }];
       }
       return new Response(JSON.stringify(reply[1]), {
@@ -134,6 +150,7 @@ function renderHeader({ factory = true, cached }: { factory?: boolean; cached?: 
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
+  return client;
 }
 
 function openMenu() {
@@ -395,8 +412,8 @@ describe("Factory stage editor", () => {
   });
 
   it("edits end stages and outcomes, and sends both fields for every stage", async () => {
-    const recorded = serve({ stages: END_STAGES });
-    renderHeader();
+    const recorded = serve({ stages: END_STAGES, settingsFailAfterSave: true });
+    const client = renderHeader();
     const dialog = await openEditor();
     const ends = await within(dialog).findByRole("region", { name: "End stages" });
     const active = within(dialog).getByRole("region", { name: "Stages" });
@@ -427,6 +444,17 @@ describe("Factory stage editor", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // Saving stages must invalidate the old completion identity even if the settings read fails.
+    await waitFor(() =>
+      expect(client.getQueryState(factoryKeys.settings(PROJECT_ID))?.status).toBe("error"),
+    );
+    expect(client.getQueryData(factoryKeys.settings(PROJECT_ID))).toMatchObject({
+      stages: { stages: saved(recorded).stages },
+    });
+    expect(
+      client.getQueryData<FactorySettings>(factoryKeys.settings(PROJECT_ID))
+        ?.stage_settings_fingerprint,
+    ).toBeUndefined();
     const { stages, moves } = saved(recorded);
     expect(stages.map((stage) => [stage.name, stage.is_complete, stage.outcome])).toEqual([
       ["Open", false, null],

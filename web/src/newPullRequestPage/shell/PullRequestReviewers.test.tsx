@@ -547,7 +547,7 @@ describe("pressing anywhere on the section", () => {
   });
 });
 
-describe("opening from a row's Request Review…", () => {
+describe("opening from a row's Request review…", () => {
   // The sidebar's copy renders first, so it would take a request it wasn't aimed at.
   const VIEWS = [
     { id: "sidebar", active: true },

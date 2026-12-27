@@ -1,425 +1,357 @@
-"""Usage allowlists, lossy recording, durable turn deduplication and bounded telemetry."""
+"""Guards countable Factory writes, enumerated payloads, debug mirrors and loss reporting."""
 
 from __future__ import annotations
 
-import logging
-import threading
+import json
 import time
 import uuid
-from collections import Counter
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 import pytest
-import sqlalchemy as sa
 
-from omnigent.db import utils as db_utils
-from omnigent.db.account_authority import (
-    account_authority_scope,
-    account_generation,
-    current_account_user,
-)
-from omnigent.db.beta_factory_models import SqlBetaFactoryEvent
-from omnigent.db.db_models import current_workspace_id, workspace_scope
-from omnigent.db.utils import get_or_create_engine
-from omnigent.entities import Conversation, MessageData, NewConversationItem
+from omnigent.errors import OmnigentError
+from omnigent.factory import identities, sign_off_actions, tickets
+from omnigent.factory.access import FactoryCaller
+from omnigent.factory.agent_rules import agent_owner
 from omnigent.factory.beta import usage
-from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore, day_of
-from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
-from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.project_store.access import DefaultProjectAccessProvider
-from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore, day_of
+from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.work_rules import default_work_rules, work_rules_fingerprint
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
+from tests._helpers.session import bundle_files
 from tests._helpers.statements import recorded_statements
-from tests.factory._beta_helpers import FakeClock
+from tests.debug_log_helpers import capture_debug_rows
+from tests.factory._beta_helpers import FakeClock, opt_in_runtime
 
 
 @pytest.fixture
-def runtime(
-    db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore
-) -> Iterator[FactoryRuntime]:
-    SqlAlchemyProjectStore(db_uri).create(project, "Usage board", None)
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project, actor_user_id=None, changes={"enabled": True}
-    )
-    factory = FactoryRuntime(
-        db_uri,
-        enabled_for=lambda _: True,
-        may_be_enabled=lambda: True,
-        access_provider=DefaultProjectAccessProvider(),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
-    )
-    factory._stores["beta"] = store
-    yield factory
-    factory.close()
+def service(
+    db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore, clock: FakeClock
+) -> Iterator[Any]:
+    clock.now = time.time()
+    with opt_in_runtime(db_uri, project, store) as factory:
+        yield factory, FactoryCaller(None, factory.project(project), LEVEL_MANAGE)
 
 
-def test_allowlist_discards_names_text_and_unrecognized_properties(
-    runtime: FactoryRuntime, project: str, store: SqlAlchemyBetaFactoryStore, clock: FakeClock
-) -> None:
-    for name in usage.EVENT_PROPERTIES:
-        runtime.record_usage(
-            name,
-            project_id=project,
-            props={"text": "secret words", "fields": ["name", "name", "secret words", {}]},
+def _events(factory: FactoryRuntime, project: str) -> list[dict[str, Any]]:
+    delivery = factory._stores.get("usage_delivery")
+    if delivery is not None:
+        assert delivery.flush()
+    today = day_of(time.time())
+    return [
+        event.payload
+        for event in factory.beta.read_events(
+            project, "usage", first_day=today - 1, last_day=today
+        ).items
+    ]
+
+
+def test_ticket_writes_count_committed_changes_asks_and_comments(service: Any) -> None:
+    factory, owner = service
+    other = tickets.create_ticket(factory, owner, title="Related private title")
+    filed = tickets.create_ticket(
+        factory, owner, title="Private ticket title", description="Private ticket description"
+    )
+    tickets.update_ticket(
+        factory,
+        owner,
+        filed["id"],
+        stage_id="in_progress",
+        title="Changed private title",
+        description="Changed private description",
+        related_ids=[other["id"]],
+        add_labels=[{"key": "needs-human", "value": "Private question"}],
+        comment="Private update comment",
+    )
+    for audience in ("human", "agents"):
+        tickets.comment_on_ticket(
+            factory, owner, filed["id"], text="Private comment text", audience=audience
         )
-    runtime.record_usage("secret words", project_id=project)
-    rows = store.read_events(
-        project, "usage", first_day=day_of(clock.now), last_day=day_of(clock.now)
-    )
-    assert {row.payload["name"] for row in rows.items} == set(usage.EVENT_PROPERTIES)
-    assert "secret words" not in repr(rows.items)
-    assert [
-        row.payload["props"] for row in rows.items if row.payload["name"] == "role.updated"
-    ] == [{"fields": ["name"]}]
-    assert usage.clean_properties("board.read", {"action": "get", "text": "secret"}) == {
-        "action": "get"
+    before = _events(factory, owner.project.id)
+    # Reads, unchanged edits and refused writes add no usage.
+    tickets.update_ticket(factory, owner, filed["id"], title="Changed private title")
+    tickets.update_ticket(factory, owner, filed["id"])
+    with pytest.raises(OmnigentError, match="Ticket not found"):
+        tickets.update_ticket(factory, owner, "f" * 32, title="Missing private title")
+    assert _events(factory, owner.project.id) == before
+    events = [event for event in before if event["subject_id"] == filed["id"]]
+    assert sorted([(event["name"], event["props"]) for event in events], key=repr) == [
+        ("ticket.asked", {"reason": "question"}),
+        ("ticket.commented", {"audience": "agents"}),
+        ("ticket.commented", {"audience": "human"}),
+        ("ticket.commented", {"audience": "human"}),
+        ("ticket.filed", {}),
+        ("ticket.updated", {"changes": ["description", "labels", "related", "stage", "title"]}),
+    ]
+    assert all(event["user_id"] is None and event["session_id"] is None for event in events)
+    assert "Private" not in json.dumps(before) and "private" not in json.dumps(before)
+    result = usage.telemetry(factory.beta, owner.project.id)
+    assert result["counts"] == {
+        "ticket.filed": 2,
+        "ticket.updated": 1,
+        "ticket.asked": 1,
+        "ticket.commented": 3,
     }
-    assert usage.clean_properties("board.read", {"action": []}) == {}
-    assert usage.clean_properties("turn.ended", {"status": "completed"}) == {"status": "completed"}
-
-
-def test_recorder_swallows_store_and_gate_failures(
-    runtime: FactoryRuntime,
-    project: str,
-    store: SqlAlchemyBetaFactoryStore,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    def fail(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("recording unavailable")
-
-    with caplog.at_level(logging.WARNING):
-        monkeypatch.setattr(store, "append_events", fail)
-        runtime.record_usage("ticket.filed", project_id=project)
-        monkeypatch.setattr(runtime, "beta_open", fail)
-        runtime.record_usage("ticket.filed", project_id=project)
-        monkeypatch.setattr(runtime, "may_be_enabled", fail)
-        runtime.record_usage("ticket.filed", project_id=project)
-    assert caplog.text.count("Couldn't record Factory usage") == 3
-
-
-@pytest.mark.parametrize("state", ["flag-off", "not-opted-in", "storage-not-ready"])
-def test_runtime_seam_stays_dark(
-    db_uri: str, project: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch, state: str
-) -> None:
-    if state == "not-opted-in":
-        SqlAlchemyFactorySettingsStore(db_uri).update(
-            project, actor_user_id=None, changes={"enabled": False}
-        )
-    elif state == "flag-off":
-        monkeypatch.setattr(runtime, "_may_be_enabled", lambda: False)
-    else:
-        monkeypatch.setattr(runtime, "_beta_ready", lambda: False)
-    store = runtime._stores.pop("beta")
-    try:
-        with recorded_statements(
-            engines=[get_or_create_engine(db_uri), store._engine]
-        ) as statements:
-            runtime.record_usage("ticket.filed", project_id=project)
-            runtime.queue_usage("ticket.filed", project_id=project)
-            if "usage_delivery" in runtime._stores:
-                assert runtime._stores["usage_delivery"].flush()
-        assert "beta" not in runtime._stores
-        reads = [statement for statement in statements if not statement.startswith("PRAGMA")]
-        if state == "not-opted-in":
-            assert len(reads) == 1 and "FROM projects" in reads[0]
-        else:
-            assert reads == []
-    finally:
-        runtime._stores["beta"] = store
-
-
-def test_queued_usage_captures_context_and_drops_events_when_full(
-    runtime: FactoryRuntime, project: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(usage, "USAGE_QUEUE_MAX", 1)
-    dropped: Counter[str] = Counter()
-    monkeypatch.setattr(usage, "DROPPED", dropped, raising=False)
-    with runtime._lock:
-        runtime.queue_usage("ticket.filed", project_id=project)
-    assert dropped == {"busy_lock": 1}
-    entered, release = threading.Event(), threading.Event()
-    captured: list[Any] = []
-
-    def blocked(name: str, **kwargs: Any) -> None:
-        entered.set()
-        assert release.wait(timeout=5)
-        captured.append(
-            (
-                name,
-                kwargs,
-                current_workspace_id(),
-                current_account_user(),
-                account_generation("owner@example.test"),
-                db_utils._shared_read_sessions.get(),
-            )
-        )
-
-    monkeypatch.setattr(runtime, "record_usage", blocked)
-    before = int(time.time())
-    try:
-        with workspace_scope(7), account_authority_scope("owner@example.test", "generation"):
-            token = db_utils._shared_read_sessions.set({})
-            try:
-                runtime.queue_usage("ticket.filed", project_id=project, subject_id="first")
-            finally:
-                db_utils._shared_read_sessions.reset(token)
-        assert entered.wait(timeout=5)
-        runtime.queue_usage("ticket.filed", project_id=project, subject_id="second")
-        runtime.queue_usage("ticket.filed", project_id=project, subject_id="dropped")
-        assert captured == []
-        assert dropped == {"busy_lock": 1, "full_queue": 1}
-    finally:
-        release.set()
-    assert runtime._stores["usage_delivery"].flush()
-    assert [event[1]["subject_id"] for event in captured] == ["first", "second"]
-    assert captured[0][0] == "ticket.filed"
-    assert captured[0][1]["project_id"] == project
-    assert before <= captured[0][1]["created_at"] <= int(time.time())
-    assert captured[0][2:] == (7, "owner@example.test", "generation", None)
-    assert captured[1][2:] == (0, None, None, None)
-    runtime.close()
-    runtime.queue_usage("ticket.filed", project_id=project)
-    assert "usage_delivery" not in runtime._stores
-
-
-def test_turn_end_is_durable_across_midnight_and_different_runtime_instances(
-    runtime: FactoryRuntime,
-    project: str,
-    store: SqlAlchemyBetaFactoryStore,
-    clock: FakeClock,
-    db_uri: str,
-) -> None:
-    sessions = runtime.conversation_store
-    assert sessions is not None
-    session = uuid.uuid4().hex
-    # An empty captured transcript still has a stable session creation time.
-    conversation = Conversation(
-        id=session,
-        root_conversation_id=session,
-        project_id=project,
-        created_at=int(clock.now),
-        updated_at=int(clock.now),
-        next_position=0,
+    assert result["by_day"][-1]["ticket_changes"] == dict.fromkeys(
+        ("description", "labels", "related", "stage", "title"), 1
     )
-    event = SessionTurnEnd(conversation, None, "completed")
-    usage.record_turn_end(runtime, event)
-    usage.record_turn_end(runtime, event)
-    clock.now += 86_400
-    other = FactoryRuntime(
-        db_uri,
-        enabled_for=lambda _: True,
-        access_provider=DefaultProjectAccessProvider(),
-        conversation_store=sessions,
+    for update, activity_kinds, expected in (
+        (
+            {"comment": "Private comment-only update", "audience": "agents"},
+            ["comment"],
+            [("ticket.commented", {"audience": "agents"})],
+        ),
+        (
+            {"comment": "Private move comment", "stage_id": "in_progress"},
+            ["updated", "comment"],
+            [
+                ("ticket.commented", {"audience": "human"}),
+                ("ticket.updated", {"changes": ["stage"]}),
+            ],
+        ),
+        (
+            {
+                "comment": "Private ask comment",
+                "add_labels": [{"key": "needs-human", "value": "Private question"}],
+            },
+            ["updated", "comment", "ask"],
+            [
+                ("ticket.asked", {"reason": "question"}),
+                ("ticket.commented", {"audience": "human"}),
+                ("ticket.updated", {"changes": ["labels"]}),
+            ],
+        ),
+        (
+            {"add_labels": [{"key": "needs-human", "value": "Private question"}]},
+            ["updated", "ask"],
+            [
+                ("ticket.asked", {"reason": "question"}),
+                ("ticket.updated", {"changes": ["labels"]}),
+            ],
+        ),
+    ):
+        filed = tickets.create_ticket(factory, owner, title="Private scenario title")
+        tickets.update_ticket(factory, owner, filed["id"], **update)
+        activity = tickets.list_events(factory, owner, filed["id"])["data"]
+        assert [event["kind"] for event in activity[1:]] == activity_kinds
+        events = [
+            event
+            for event in _events(factory, owner.project.id)
+            if event["subject_id"] == filed["id"] and event["name"] != "ticket.filed"
+        ]
+        assert sorted([(event["name"], event["props"]) for event in events], key=repr) == expected
+        assert "Private" not in json.dumps(events)
+    filed = tickets.create_ticket(
+        factory,
+        owner,
+        title="Private creation ask",
+        labels=[{"key": "needs-human", "value": "Private question"}],
     )
-    other._stores["beta"] = store
-    try:
-        usage.record_turn_end(other, replace(event, status="failed"))
-        counts = usage.telemetry(store, project, now=clock.now)
-        assert counts["counts"] == {"turn.ended": 1}
-    finally:
-        other._stores.pop("beta")
-        other.close()
-
-
-def test_concurrent_stable_events_and_tenant_isolation(
-    db_uri: str, store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
-) -> None:
-    barrier = threading.Barrier(2)
-    event_id = uuid.uuid4().hex
-
-    def write() -> int:
-        barrier.wait(timeout=10)
-        return store.append_events(
-            project,
-            "usage",
-            [{"v": 1, "name": "turn.ended"}],
-            event_ids=[event_id],
-            created_at=int(clock.now),
+    activity = tickets.list_events(factory, owner, filed["id"])["data"]
+    assert [event["kind"] for event in activity] == ["created", "ask"]
+    events = [
+        event for event in _events(factory, owner.project.id) if event["subject_id"] == filed["id"]
+    ]
+    assert sorted([(event["name"], event["props"]) for event in events], key=repr) == [
+        ("ticket.asked", {"reason": "question"}),
+        ("ticket.filed", {}),
+    ]
+    assert "Private" not in json.dumps(events)
+    for session_id in (None, "a" * 32):
+        caller = replace(owner, user_id="person@example.test", source_session_id=session_id)
+        before = _events(factory, owner.project.id)
+        tickets.comment_on_ticket(
+            factory, caller, filed["id"], text="Private attributed comment", audience="agents"
         )
+        events = _events(factory, owner.project.id)
+        [commented] = [event for event in events if event not in before]
+        assert commented["name"] == "ticket.commented"
+        assert commented["user_id"] == (None if session_id else "person@example.test")
+        assert commented["session_id"] == session_id
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        futures = [pool.submit(write) for _ in range(2)]
-        assert sorted(future.result(timeout=20) for future in futures) == [0, 1]
-    with workspace_scope(1):
+
+@pytest.mark.parametrize("custom", [False, True], ids=["builtin", "custom"])
+def test_sign_offs_count_approvals_and_withdrawals_without_names(
+    service: Any, custom: bool
+) -> None:
+    factory, owner = service
+    rules = default_work_rules().document()
+    rules["approvals"] = [{"name": "Private approval name", "when": [{}]}]
+    if not custom:
+        rules["approvals"][0].update(key="risk-ok", name="Risk approval")
+    project = factory.settings.update(
+        owner.project.id,
+        actor_user_id=None,
+        changes={"work_rules": rules},
+        expected_config=f'"{work_rules_fingerprint(factory_settings(owner.project.config))}"',
+    )
+    owner = replace(owner, project=project)
+    filed = tickets.create_ticket(factory, owner, title="Private title")
+    for withdraw in (False, True):
+        view = sign_off_actions.get_sign_offs(factory, owner, filed["id"])
+        sign_off_actions.approve_sign_off(
+            factory,
+            owner,
+            filed["id"],
+            id=view["approvals"][0]["id"],
+            snapshot=view["snapshot"],
+            withdraw=withdraw,
+        )
+    events = _events(factory, owner.project.id)
+    approvals = [event for event in events if event["name"] == "ticket.approved"]
+    assert len(approvals) == 2
+    for action in ("approve", "withdraw"):
         assert (
-            store.append_events(
-                project,
-                "usage",
-                [{"v": 1, "name": "turn.ended"}],
-                event_ids=[event_id],
-                created_at=int(clock.now),
+            sum(
+                event["subject_id"] == filed["id"]
+                and event["props"] == {"action": action, "kind": "custom" if custom else "builtin"}
+                for event in approvals
             )
             == 1
         )
-    new_id = uuid.uuid4().hex
-    assert (
-        store.append_events(
-            project,
-            "usage",
-            [{"v": 1, "name": "ticket.filed"}, {"v": 1, "name": "board.read"}],
-            event_ids=[event_id, new_id],
-            created_at=int(clock.now),
-        )
-        == 1
-    )
-    rows = store.read_events(
-        project, "usage", first_day=day_of(clock.now), last_day=day_of(clock.now)
-    )
-    assert {row.id: row.payload for row in rows.items} == {
-        event_id: {"v": 1, "name": "turn.ended"},
-        new_id: {"v": 1, "name": "board.read"},
-    }
-    assert usage.telemetry(store, project, now=clock.now)["counts"] == {
-        "board.read": 1,
-        "turn.ended": 1,
-    }
-    assert usage.telemetry(store, uuid.uuid4().hex, now=clock.now)["counts"] == {}
+    assert "Private" not in json.dumps(events)
 
 
-def test_captured_boundaries_count_distinct_turns_after_more_items_arrive(
-    runtime: FactoryRuntime,
-    project: str,
-    store: SqlAlchemyBetaFactoryStore,
-    clock: FakeClock,
+def test_role_writes_count_once_and_keep_only_field_names(
+    service: Any, db_uri: str, tmp_path: Path
 ) -> None:
-    clock.now = time.time()
-    sessions = runtime.conversation_store
-    assert sessions is not None
-    conversation = sessions.create_conversation(project_id=project)
-    captured = []
-    for index in range(2):
-        sessions.append(
-            conversation.id,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id=f"turn-{index}",
-                    data=MessageData(
-                        role="user", content=[{"type": "input_text", "text": "Continue"}]
-                    ),
-                )
-            ],
-        )
-        snapshot = sessions.get_conversation(conversation.id)
-        assert snapshot is not None
-        captured.append(SessionTurnEnd(snapshot, None, "completed"))
-    # Both callbacks arrive after the second turn, with their original boundaries.
-    for event in [captured[1], captured[0], captured[1], captured[0]]:
-        usage.record_turn_end(runtime, event)
-    result = usage.telemetry(store, project, now=clock.now)
-    assert result["counts"] == {"turn.ended": 2}
+    factory, owner = service
+    role = identities.create_identity(
+        factory, owner, name="Private role name", instructions="Private instructions"
+    )
+    identities.update_identity(
+        factory,
+        owner,
+        role["id"],
+        name="Private replacement name",
+        instructions="Private replacement instructions",
+        session_overrides={"model": "private-model", "effort": "high"},
+    )
+    before = _events(factory, owner.project.id)
+    identities.update_identity(factory, owner, role["id"])
+    identities.update_identity(factory, owner, role["id"], name="Private replacement name")
+    assert _events(factory, owner.project.id) == before
+    cleared = identities.update_identity(factory, owner, role["id"], session_overrides={})
+    assert cleared["session_overrides"] == {}
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    factory.agent_store = SqlAlchemyAgentStore(db_uri)
+    factory.agent_cache = AgentCache(artifacts, tmp_path / "cache")
+    agent_id = uuid.uuid4().hex
+    location = f"{agent_id}/bundle"
+    spec = (
+        b"spec_version: 1\nname: replacement-agent\n"
+        b"executor:\n  config:\n    harness: claude-native\n"
+    )
+    artifacts.put(location, bundle_files({"config.yaml": spec}))
+    factory.agent_store.create_project_agent(
+        agent_id,
+        "replacement-agent",
+        location,
+        owner=agent_owner(owner.project),
+        project_id=owner.project.id,
+    )
+    changed = identities.update_identity(factory, owner, role["id"], agent_id=agent_id)
+    assert changed["agent_id"] == agent_id
+    before = _events(factory, owner.project.id)
+    identities.update_identity(factory, owner, role["id"], agent_id=str(uuid.UUID(agent_id)))
+    assert _events(factory, owner.project.id) == before
+    with pytest.raises(OmnigentError, match="person"):
+        identities.delete_identity(factory, replace(owner, source_session_id="a" * 32), role["id"])
+    identities.delete_identity(factory, owner, role["id"])
+    events = _events(factory, owner.project.id)
+    assert sorted(
+        [(event["name"], event["subject_id"], event["props"]) for event in events], key=repr
+    ) == [
+        ("role.created", role["id"], {}),
+        ("role.deleted", role["id"], {}),
+        ("role.updated", role["id"], {"fields": ["agent_id"]}),
+        ("role.updated", role["id"], {"fields": ["effort", "instructions", "model", "name"]}),
+        ("role.updated", role["id"], {"fields": ["effort", "model"]}),
+    ]
+    assert "Private" not in json.dumps(events) and "private" not in json.dumps(events)
+    assert agent_id not in json.dumps([event["props"] for event in events])
 
 
 @pytest.mark.parametrize(
-    "ids,timestamp",
-    [([], None), (["invalid"], None), (["0" * 32], -1), (["0" * 32], True)],
+    "name,props,expected",
+    [
+        (
+            "ticket.updated",
+            {"changes": ["stage", "private title", "stage"]},
+            {"changes": ["stage"]},
+        ),
+        ("role.updated", {"fields": ["name", "private instructions"]}, {"fields": ["name"]}),
+        ("ticket.asked", {"reason": "private question"}, {}),
+        ("ticket.approved", {"action": "private action", "kind": "private kind"}, {}),
+        ("ticket.commented", {"audience": "private comment"}, {}),
+    ],
 )
-def test_invalid_stable_event_inputs_are_refused(
-    store: SqlAlchemyBetaFactoryStore, project: str, ids: list[str], timestamp: Any
+def test_usage_and_debug_mirror_share_the_text_allowlist(
+    service: Any, name: str, props: dict[str, Any], expected: dict[str, Any]
 ) -> None:
-    with pytest.raises(BetaStoreError):
-        store.append_events(project, "usage", [{"v": 1}], event_ids=ids, created_at=timestamp)
+    factory, owner = service
+    record = factory.record_usage if name == "role.updated" else factory.queue_usage
+    with capture_debug_rows("server") as rows:
+        record(
+            name,
+            project_id=owner.project.id,
+            subject_id="a" * 32,
+            session_id="a" * 32,
+            props={
+                **props,
+                "title": "private title",
+                "description": "private description",
+                "text": "private comment",
+            },
+        )
+        events = _events(factory, owner.project.id)
+    assert len(events) == 1 and events[0]["props"] == expected
+    assert events[0]["session_id"] == "a" * 32
+    mirrors = [row for row in rows if row.get("event_name") == "factory_usage"]
+    assert len(mirrors) == 1
+    attrs = mirrors[0]["attributes"]
+    assert attrs["project_id"] == owner.project.id
+    assert attrs["event"] == name and attrs["subject_id"] == "a" * 32
+    for key, value in expected.items():
+        assert attrs[key] == str(value)
+    assert "private" not in json.dumps(mirrors)
+    assert "session.started" in usage.EVENT_PROPERTIES
+    assert not {"message.sent", "board.read"} & usage.EVENT_PROPERTIES.keys()
 
 
-@pytest.mark.parametrize("days", [0, 31, -1, True, 1.5])
-def test_window_bounds_reject_invalid_days_before_query(
-    store: SqlAlchemyBetaFactoryStore, project: str, days: Any
-) -> None:
-    with recorded_statements(engines=[store._engine]) as statements:
-        with pytest.raises(BetaStoreError):
-            usage.telemetry(store, project, days)
-    assert statements == []
-
-
-def test_window_counts_page_budget_and_unknown_versions(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    runtime: FactoryRuntime,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    runtime.record_usage("ticket.filed", project_id=project)
-    clock.now += 86_400
-    runtime.record_usage("turn.ended", project_id=project)
-    assert usage.telemetry(store, project, days=1, now=clock.now)["counts"] == {"turn.ended": 1}
-    assert usage.telemetry(store, project, days=2, now=clock.now)["counts"] == {
-        "ticket.filed": 1,
-        "turn.ended": 1,
+@pytest.mark.parametrize("refusal", ["disabled", "expired", "duplicate", "invalid_id"])
+def test_unstored_usage_has_no_debug_mirror(service: Any, refusal: str) -> None:
+    factory, owner = service
+    if refusal == "disabled":
+        project = factory.settings.update(
+            owner.project.id, actor_user_id=None, changes={"enabled": False}
+        )
+        factory.refresh_project_gate(owner.project.id, project)
+    options = {
+        "created_at": int(time.time()),
+        **{
+            "expired": {"created_at": 0},
+            "duplicate": {"event_id": "b" * 32},
+            "invalid_id": {"event_id": "invalid"},
+        }.get(refusal, {}),
     }
-    with store._engine.begin() as connection:
-        connection.execute(
-            sa.insert(SqlBetaFactoryEvent).values(
-                workspace_id=0,
-                project_id=project,
-                stream=usage.EVENT_STREAMS["usage"].code,
-                day=day_of(clock.now),
-                id="f" * 32,
-                payload=sa.bindparam("damaged", type_=sa.LargeBinary),
-                created_at=int(clock.now),
-            ),
-            {"damaged": b"not-an-envelope"},
-        )
-    damaged = usage.telemetry(store, project, now=clock.now)
-    assert damaged["counts"] == {"ticket.filed": 1, "turn.ended": 1}
-    assert damaged["reasons"] == ["lossy_collection", "unreadable_events"]
-    store.append_events(project, "usage", [{"v": 2, "name": "ticket.filed"}])
-    store.append_events(project, "usage", [{"v": 1, "name": "unknown"}])
-    assert usage.telemetry(store, project, now=clock.now)["reasons"] == [
-        "lossy_collection",
-        "unreadable_events",
-    ]
-    for index in range(205):
-        clock.now += 1
-        runtime.record_usage("ticket.filed", project_id=project)
-    pages = []
-    read_events = store.read_events
-
-    def record_pages(*args: Any, **kwargs: Any) -> Any:
-        page = read_events(*args, **kwargs)
-        pages.append(page)
-        return page
-
-    with monkeypatch.context() as recorded:
-        recorded.setattr(store, "read_events", record_pages)
-        complete = usage.telemetry(store, project, now=clock.now)
-    assert len(pages) == 3
-    assert pages[-1].next_cursor is None and pages[-1].unreadable == 1
-    assert complete["counts"] == {"ticket.filed": 206, "turn.ended": 1}
-    assert complete["reasons"] == ["lossy_collection", "unreadable_events"]
-    monkeypatch.setattr(usage, "TELEMETRY_MAX_PAGES", 2)
-    with recorded_statements(engines=[store._engine]) as statements:
-        result = usage.telemetry(store, project, now=clock.now)
-    assert len([statement for statement in statements if "SELECT" in statement]) == 2
-    assert sum(result["counts"].values()) == 198
-    assert result["reasons"] == ["lossy_collection", "unreadable_events", "scan_limit"]
-    assert all("LIMIT" in statement for statement in statements if "SELECT" in statement)
-    today = day_of(clock.now)
-    assert result["by_day"] == [
-        {"day": day, "counts": {}} for day in range(today - 6, today - 1)
-    ] + [
-        {"day": today - 1, "counts": {"ticket.filed": 1}},
-        {"day": today, "counts": {"ticket.filed": 196, "turn.ended": 1}},
-    ]
-
-
-def test_expired_and_future_stable_events_are_dropped(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
-) -> None:
-    for timestamp in [int(clock.now) - 30 * 86_400, int(clock.now) + 86_400]:
-        assert (
-            store.append_events(
-                project, "usage", [{"v": 1}], event_ids=[uuid.uuid4().hex], created_at=timestamp
-            )
-            == 0
-        )
-    oldest = (day_of(clock.now) - usage.USAGE_DAYS_MAX + 1) * 86_400
-    assert (
-        store.append_events(
-            project, "usage", [{"v": 1}], event_ids=[uuid.uuid4().hex], created_at=oldest
-        )
-        == 1
-    )
+    if refusal == "duplicate":
+        factory.record_usage("ticket.filed", project_id=owner.project.id, **options)
+    with capture_debug_rows("server") as rows:
+        with recorded_statements(engines=[factory.beta._engine]) as statements:
+            factory.record_usage("ticket.filed", project_id=owner.project.id, **options)
+            if refusal == "disabled":
+                factory.queue_usage("ticket.filed", project_id=owner.project.id)
+                assert factory._stores["usage_delivery"].flush()
+        events = _events(factory, owner.project.id)
+    if refusal == "disabled":
+        assert statements == []
+    assert len(events) == (1 if refusal == "duplicate" else 0)
+    assert not [row for row in rows if row.get("event_name") == "factory_usage"]

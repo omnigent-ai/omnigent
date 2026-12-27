@@ -527,9 +527,7 @@ def test_denied_transcript_read_is_not_cached_as_zero_cost(
     monkeypatch.setattr("omnigent.llms.context_window.compute_llm_cost", lambda *a, **k: 0.25)
     transcript_path = tmp_path / "parent.jsonl"
     transcript_path.write_text(_priced_assistant_line("a1") + "\n", encoding="utf-8")
-    expected = forwarder.compute_transcript_cumulative_cost(
-        transcript_path, include_sidechains=False
-    )
+    expected = bridge.compute_transcript_cumulative_cost(transcript_path, include_sidechains=False)
     assert expected is not None
     cache: dict[Path, Any] = {}
 
@@ -640,10 +638,14 @@ async def test_relocated_unreadable_transcript_keeps_the_saved_cursor(tmp_path: 
 
 
 async def _run_forwarder_until_idle(
-    bridge_dir: Path, *, idle_count: int, checkpoint_byte_offset: int | None = None
+    bridge_dir: Path,
+    *,
+    idle_count: int,
+    checkpoint_byte_offset: int | None = None,
+    post_status: Callable[[dict[str, Any]], int] | None = None,
 ) -> list[dict[str, Any]]:
     """Wait for confirmed idle edges and an optional durable transcript checkpoint."""
-    server, thread, base_url = _start_recording_server()
+    server, thread, base_url = _start_recording_server(post_status)
     task = asyncio.create_task(
         forwarder.forward_claude_transcript_to_session(
             base_url=base_url,
@@ -756,9 +758,8 @@ def test_transcript_shape_treats_unsearchable_ancestor_and_unreadable_file_as_un
 def test_clear_after_directory_removal_delivers_the_first_new_turn(tmp_path: Path) -> None:
     """A /clear whose transcript directory is missing still forwards the first turn once it lands.
 
-    The clear seeds the new conversation's zero-offset checkpoint even though the
-    directory does not exist yet; the reattached forwarder must not skip the turn
-    Claude writes after the directory reappears.
+    Reattach first records a zero-offset checkpoint for the missing transcript;
+    the first turn written after that checkpoint must not be skipped as old history.
     """
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
@@ -776,7 +777,32 @@ def test_clear_after_directory_removal_delivers_the_first_new_turn(tmp_path: Pat
     )
 
     async def _writer() -> None:
-        await asyncio.sleep(0.3)
+        checkpoint: dict[str, Any] | None = None
+
+        def attached() -> bool:
+            nonlocal checkpoint
+            state = forwarder._read_forward_state(bridge_dir)
+            checkpoint = (
+                None
+                if state is None
+                else {
+                    "transcript_path": str(state.transcript_path),
+                    "byte_offset": state.byte_offset,
+                }
+            )
+            return (
+                state is not None
+                and state.transcript_path == transcript_path
+                and state.byte_offset == 0
+            )
+
+        try:
+            await poll_until_async(attached, timeout_s=budget(10.0), interval_s=0.02)
+        except AssertionError as exc:
+            raise AssertionError(
+                f"Checkpoint readiness timed out: expected {transcript_path} at offset 0; "
+                f"last observed checkpoint: {checkpoint!r}"
+            ) from exc
         slug.mkdir(parents=True)
         lines = [
             {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "first"}},
@@ -877,6 +903,42 @@ def test_unusable_transcript_reaches_the_stop_edge_without_crash_or_chat_item(
     assert "output" not in edge
     assert [post for post in posts if _is_error_item_post(post)] == []
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_unusable_transcript_retries_a_failed_launch_model_report(tmp_path: Path) -> None:
+    """A launch model report that fails while the transcript is unusable is retried."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    (bridge_dir / "claude-settings.json").write_text("{}", encoding="utf-8")
+    transcript = tmp_path / "projects" / "claude-session.jsonl"
+    transcript.mkdir(parents=True)
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript),
+            "model": "claude-haiku-4-5-20251001",
+        },
+    )
+    _record_turn(bridge_dir, transcript)
+    model_post_statuses = iter([503])
+
+    def post_status(body: dict[str, Any]) -> int:
+        if body.get("type") != "external_model_change":
+            return 202
+        return next(model_post_statuses, 202)
+
+    posts = asyncio.run(
+        _run_forwarder_until_idle(bridge_dir, idle_count=1, post_status=post_status)
+    )
+
+    assert [
+        post["body"]["data"]["model"]
+        for post in posts
+        if post["body"].get("type") == "external_model_change"
+    ] == ["claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"]
 
 
 @pytest.mark.asyncio

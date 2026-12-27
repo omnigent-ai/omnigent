@@ -20,7 +20,7 @@ interface FoldedDocument {
 const folds = new WeakMap<Text, FoldedDocument>();
 const NON_ASCII_RUNS = /[\u0080-\uffff]+/g;
 const HAS_NON_ASCII = /[\u0080-\uffff]/;
-const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 /** The text a plain query looks for, with `\\n`, `\\r`, `\\t` and `\\\\` read as SearchQuery reads them. */
 function unquoted(query: SearchQuery): string {

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { useShortcutPageContext } from "@/components/KeyboardShortcutsDialog";
 import type * as CuratedOutHarnessesModule from "@/hooks/useCuratedOutHarnesses";
-import type { ServerInfo } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
@@ -52,6 +52,18 @@ function offeredHarnesses() {
 
 beforeEach(() => {
   curation.curatedOut = new Set();
+});
+
+it.each([
+  ["loading", false],
+  [{ ...FALLBACK_SERVER_INFO, memory: undefined }, false],
+  [{ ...FALLBACK_SERVER_INFO, memory: false }, false],
+  [{ ...FALLBACK_SERVER_INFO, memory: true }, true],
+] as const)("offers memory search only when the server enables it: %j", (info, enabled) => {
+  const { targets, matchers } = searchTargets(info);
+  const results = searchSettings("memory", targets, matchers);
+  expect(results.some(({ target }) => target.entry.section === "managed-memory")).toBe(enabled);
+  expect(targets.some(({ entry }) => entry.section === "import")).toBe(true);
 });
 
 describe("useSettingsSearchTargets and harness curation", () => {

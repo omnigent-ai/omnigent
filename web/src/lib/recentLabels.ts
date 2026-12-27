@@ -4,6 +4,7 @@
 
 import { z } from "zod";
 
+import { pullRequestLinkParts } from "@/lib/codeHosts";
 import { createDeviceRecentList } from "@/lib/deviceRecentList";
 import type { RepositoryLabel } from "@/lib/repositoryLabelCache";
 
@@ -35,6 +36,12 @@ export interface RecentLabelsScope {
 }
 
 const scopeParts = (scope: RecentLabelsScope) => [scope.host, scope.repository];
+
+/** The repository of `prUrl` on its host, any host, or null for a link that names none. */
+export function recentLabelsScopeOf(prUrl: string): RecentLabelsScope | null {
+  const target = pullRequestLinkParts(prUrl);
+  return target && { host: target.host, repository: target.repository };
+}
 
 /** Drop other users' and servers' lists, and the oldest past the repository limit. */
 export const pruneRecentLabels = list.prune;
