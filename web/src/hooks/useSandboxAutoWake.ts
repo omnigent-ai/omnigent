@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
 
-import { isSlashCommandText } from "@/components/SlashCommandMenu";
-
 const wakeRequests = new Set<(sessionId: string, onRejected?: () => void) => boolean>();
 
 /**
@@ -92,15 +90,19 @@ export const SANDBOX_PREWARM_PROMPT_CHARS = 5;
 
 /**
  * Wake the session's asleep sandbox once per draft and mounted composer when its own edit
- * passes {@link SANDBOX_PREWARM_PROMPT_CHARS}; a restored or recalled draft or slash command
- * doesn't. A refused request, or emptying `draftText` as a send does, lets an edit ask again.
+ * passes {@link SANDBOX_PREWARM_PROMPT_CHARS}; a restored or recalled draft doesn't, nor does
+ * text `skip` accepts. A skipped edit, a refused request, or emptying `draftText` as a send
+ * does, lets a later edit ask again.
  */
 export function useSandboxPrewarmOnTyping(
   sessionId: string | null,
   draftText: string,
+  skip?: (typedText: string) => boolean,
 ): (typedText: string) => void {
   // The session the current draft has already asked to warm.
   const requestedFor = useRef<{ sessionId: string } | null>(null);
+  const latestSkip = useRef(skip);
+  latestSkip.current = skip;
   const draftEmpty = draftText.trim() === "";
   useEffect(() => {
     if (draftEmpty) requestedFor.current = null;
@@ -109,7 +111,7 @@ export function useSandboxPrewarmOnTyping(
     (typedText: string) => {
       if (!sessionId || requestedFor.current?.sessionId === sessionId) return;
       const trimmed = typedText.trim();
-      if (trimmed.length <= SANDBOX_PREWARM_PROMPT_CHARS || isSlashCommandText(trimmed)) return;
+      if (trimmed.length <= SANDBOX_PREWARM_PROMPT_CHARS || latestSkip.current?.(trimmed)) return;
       const request = { sessionId };
       requestedFor.current = request;
       const onRejected = () => {

@@ -10,16 +10,18 @@ current name.
 # No ``from __future__ import annotations``: FastAPI must see the routes' dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
 from omnigent.factory.module import gate
+from omnigent.factory.runtime import TicketActivityChange, collect_ticket_writes
 from omnigent.factory.ticket_card_status import enrich_ticket_page, name_linked_sessions
 from omnigent.factory.ticket_outputs import OUTPUT_URL_MAX_CHARS, OUTPUTS_MAX
 from omnigent.factory.ticket_store import (
@@ -30,8 +32,11 @@ from omnigent.factory.ticket_store import (
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
 )
+from omnigent.factory.work_rules import approval_id_input
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
+from omnigent.server.scheduled import session_triggers
 
 #: Default page of the ticket and activity listings.
 TICKET_PAGE = 50
@@ -93,6 +98,25 @@ class TicketCreate(BaseModel):
     stage_id: Id | None = None
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
+    source_ticket_id: Id | None = Field(
+        default=None,
+        description=(
+            "Optional same-project source ticket for a follow-up (Editor required). "
+            "It is linked as related; follow_up_for selects requester and owner. "
+            "No source labels or approvals are copied; the actual filer stays in the audit."
+        ),
+    )
+    follow_up_for: Literal["source_owner", "caller"] | None = Field(
+        default=None,
+        description=(
+            "With source_ticket_id: source_owner attributes an autonomous follow-up to the "
+            "source owner; caller attributes a deliberately requested follow-up to the current "
+            "person. Defaults to source_owner for agent calls and caller for direct human calls. "
+            "Direct human calls must use caller. An agent acting on an explicit human "
+            "request must select caller (the person this session acts for). "
+            "Approval rules use the chosen requester; audit and permissions keep the caller."
+        ),
+    )
     external_ref: str | None = Field(
         default=None,
         min_length=1,
@@ -113,10 +137,27 @@ class TicketEdit(BaseModel):
         default_factory=list,
         max_length=tickets.LABELS_MAX,
         description="Labels to add, replacing same-key ones, applied to the labels as they are.",
+        examples=[[{"key": "needs-human", "value": "Choose the wording"}]],
     )
     remove_labels: list[Key] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] | None = Field(default=None, max_length=RELATED_IDS_MAX)
-    comment: str | None = Field(default=None, min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
+    comment: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=tickets.COMMENT_MAX_CHARS,
+        description="For a needs-human ask, the exact question with an @mention of who decides.",
+        examples=[
+            "@owner@example.com Which wording should we use? Waiting: release notes. "
+            "Meanwhile: review the tests."
+        ],
+    )
+    ask_options: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional choices for a new question ask: 2–6 unique, one-line, trimmed "
+            "strings of 1–120 code points, without @ or control or invisible characters."
+        ),
+    )
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
     outputs: list[Output] = Field(
@@ -136,8 +177,22 @@ class TicketSignOff(BaseModel):
     """A human signs off on one requirement from the view they read."""
 
     model_config = ConfigDict(extra="forbid")
-    key: Literal["product-ok", "risk-ok"]
+    id: str = Field(pattern=r"^(approved|owner-ok|product-ok|risk-ok|[0-9a-f]{32})$")
+    sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    withdraw: StrictBool = False
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _identity_alias(cls, value: Any) -> Any:
+        # Deprecated key request alias; remove in 0.30.0.
+        return approval_id_input(value)
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> "TicketSignOff":
+        if (self.sha is not None) != (self.id in ("approved", "owner-ok") and not self.withdraw):
+            raise ValueError("Supply a full commit SHA only for commit approvals")
+        return self
 
 
 class CommentCreate(BaseModel):
@@ -199,6 +254,9 @@ LaneValues = Annotated[
 ]
 
 
+_logger = logging.getLogger(__name__)
+
+
 def _owner_echo(values: list[str] | None) -> dict[str, Any]:
     selected = sorted(set(values or []))
     return {"applied_owners": selected} if len(selected) > 1 else {}
@@ -211,6 +269,70 @@ def _listing(page: dict[str, Any], owner: list[str] | None = None) -> dict[str, 
         "next_cursor": page["next_cursor"],
         **_owner_echo(owner),
     }
+
+
+async def _record_triggers(changes: list[TicketActivityChange]) -> None:
+    """Record a request's ticket writes as automation occurrences, joined with the request."""
+    try:
+        await to_thread_joined(session_triggers.record_ticket_changes, changes)
+    except Exception:
+        _logger.exception("Could not record automation occurrences for ticket writes")
+
+
+async def run_write(
+    background: BackgroundTasks,
+    request: Request,
+    caller: FactoryCaller,
+    action: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    """Run a ticket write, then push its events and, without a ticket listener, record its
+    triggers.
+
+    Both run after the response, in this request's background tasks. The write itself runs
+    joined, so a cancelled request waits for its commit, and the changes the commit made are
+    collected and handled before the cancellation reaches the request.
+    """
+    factory = factory_for(request, caller.project.user_id)
+    push = request.app.state.factory_push
+    with collect_ticket_writes() as changes:
+        try:
+            result = await to_thread_joined(action, factory, caller, *args, **kwargs)
+        except BaseException:
+            # The write may have committed before the failure. An error response carries no
+            # background tasks, so its triggers and push run now, bounded, before it goes out.
+            await handle_ticket_writes(None, push, changes)
+            raise
+    await handle_ticket_writes(background, push, changes)
+    return result
+
+
+async def handle_ticket_writes(
+    background: BackgroundTasks | None,
+    push: Any,
+    changes: list[TicketActivityChange],
+) -> None:
+    """Push *changes* and, without a ticket listener, record their triggers.
+
+    With *background*, both run after the response, in that request's background tasks;
+    without it they run now, bounded, for a caller whose request is still open. A
+    push-only change is pushed and records no trigger.
+    """
+    if not changes:
+        return
+    recordable = [change for change in changes if not change.push_only]
+    record = bool(recordable) and session_triggers.records_ticket_writes()
+    if background is None:
+        if record:
+            await _record_triggers(recordable)
+        if push is not None:
+            await push.after_write(list(changes))
+        return
+    if record:
+        background.add_task(_record_triggers, recordable)
+    if push is not None:
+        background.add_task(push.after_write, list(changes))
 
 
 def create_ticket_router(access: FactoryAccess) -> APIRouter:
@@ -267,18 +389,26 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
                     "removed_rows": 0,
                     "remaining": factory.tickets.count_project_tickets(project_id),
                 }
-            if caller.is_owner:
-                factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
-            started = time.monotonic()
-            progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
-            for _ in range(DELETE_BATCHES_PER_REQUEST):
-                batch = factory.tickets.delete_project_ticket_batch(project_id)
-                progress["deleted"] += batch["deleted"]
-                progress["removed_rows"] += batch["removed_rows"]
-                progress["remaining"] = batch["remaining"]
-                if batch["remaining"] == 0 or time.monotonic() - started >= DELETE_REQUEST_SECONDS:
-                    break
-            return progress
+            # Turning Factory off and each batch commit on their own and survive a later
+            # failure, so open panels on the project reread once however this ends.
+            try:
+                if caller.is_owner:
+                    factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
+                started = time.monotonic()
+                progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
+                for _ in range(DELETE_BATCHES_PER_REQUEST):
+                    batch = factory.tickets.delete_project_ticket_batch(project_id)
+                    progress["deleted"] += batch["deleted"]
+                    progress["removed_rows"] += batch["removed_rows"]
+                    progress["remaining"] = batch["remaining"]
+                    if (
+                        batch["remaining"] == 0
+                        or time.monotonic() - started >= DELETE_REQUEST_SECONDS
+                    ):
+                        break
+                return progress
+            finally:
+                factory.ticket_activity_hinted(caller.project.id)
 
         return await asyncio.to_thread(clear)
 
@@ -332,11 +462,11 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.post(tickets_path)
     async def create_ticket(
-        request: Request, body: TicketCreate, caller: editor
+        request: Request, background: BackgroundTasks, body: TicketCreate, caller: editor
     ) -> dict[str, Any]:
         """File a ticket, with any labels, related tickets or later stage (Editor)."""
         fields = body.model_dump()
-        return await run(request, caller, tickets.create_ticket, **fields)
+        return await run_write(background, request, caller, tickets.create_ticket, **fields)
 
     # Before the ticket routes, so these sub-paths aren't read as ticket ids.
     @router.get(tickets_path + "/search")
@@ -449,11 +579,14 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     @router.post(ticket_path + "/owner")
     async def reassign_ticket_owner(
         request: Request,
+        background: BackgroundTasks,
         ticket_id: TicketId,
         body: TicketOwnerChange,
         caller: manager,
     ) -> dict[str, Any]:
-        return await run(request, caller, tickets.reassign_owner, ticket_id, **body.model_dump())
+        return await run_write(
+            background, request, caller, tickets.reassign_owner, ticket_id, **body.model_dump()
+        )
 
     @router.get(tickets_path + "/numbers/{ticket_ref}")
     async def get_ticket_by_number(
@@ -476,7 +609,11 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.patch(ticket_path)
     async def update_ticket(
-        request: Request, ticket_id: TicketId, body: TicketEdit, caller: editor
+        request: Request,
+        background: BackgroundTasks,
+        ticket_id: TicketId,
+        body: TicketEdit,
+        caller: editor,
     ) -> dict[str, Any]:
         """Edit, move, label and comment on a ticket at once (Editor).
 
@@ -485,15 +622,21 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         or one of its reviewers acting for an owner or Manager.
         """
         fields = body.model_dump(exclude_unset=True)
-        return await run(request, caller, tickets.update_ticket, ticket_id, **fields)
+        return await run_write(
+            background, request, caller, tickets.update_ticket, ticket_id, **fields
+        )
 
     @router.post(ticket_path + "/comments")
     async def comment_on_ticket(
-        request: Request, ticket_id: TicketId, body: CommentCreate, caller: editor
+        request: Request,
+        background: BackgroundTasks,
+        ticket_id: TicketId,
+        body: CommentCreate,
+        caller: editor,
     ) -> dict[str, Any]:
         """Comment on a ticket, or post its final update (Editor)."""
-        return await run(
-            request, caller, tickets.comment_on_ticket, ticket_id, **body.model_dump()
+        return await run_write(
+            background, request, caller, tickets.comment_on_ticket, ticket_id, **body.model_dump()
         )
 
     @router.get(ticket_path + "/events")
@@ -504,9 +647,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         after: Cursor = None,
         newest_first: bool = False,
         since_position: int | None = Query(default=None, ge=0, le=2**31 - 1),
+        before_position: int | None = Query(default=None, ge=1, le=2**31 - 1),
         limit: int = Query(default=TICKET_PAGE, ge=1, le=EVENT_PAGE_MAX),
     ) -> dict[str, Any]:
-        """Activity in position order; *newest_first* pages backwards through older events."""
+        """Activity between exclusive position bounds; *newest_first* pages backwards."""
         page = await run(
             request,
             caller,
@@ -514,6 +658,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             ticket_id,
             after=after,
             since_position=since_position,
+            before_position=before_position,
             limit=limit,
             newest_first=newest_first,
         )
@@ -528,11 +673,20 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.post(ticket_path + "/sign-offs")
     async def approve_sign_off(
-        request: Request, ticket_id: TicketId, body: TicketSignOff, caller: person
+        request: Request,
+        background: BackgroundTasks,
+        ticket_id: TicketId,
+        body: TicketSignOff,
+        caller: person,
     ) -> dict[str, Any]:
         """Give a ticket-wide sign-off under the existing label policy; stale views get 409."""
-        return await run(
-            request, caller, sign_off_actions.approve_sign_off, ticket_id, **body.model_dump()
+        return await run_write(
+            background,
+            request,
+            caller,
+            sign_off_actions.approve_sign_off,
+            ticket_id,
+            **body.model_dump(),
         )
 
     @router.get(ticket_path + "/pull-requests")
@@ -608,13 +762,15 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     @router.put(ticket_path + "/sessions/{session_id}")
     async def link_session(
         request: Request,
+        background: BackgroundTasks,
         ticket_id: TicketId,
         session_id: SessionId,
         body: SessionLink,
         caller: editor,
     ) -> dict[str, Any]:
         """Link a session to a ticket, or change what it did there (Editor)."""
-        return await run(
+        return await run_write(
+            background,
             request,
             caller,
             tickets.link_session,
@@ -625,10 +781,16 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.delete(ticket_path + "/sessions/{session_id}")
     async def unlink_session(
-        request: Request, ticket_id: TicketId, session_id: SessionId, caller: editor
+        request: Request,
+        background: BackgroundTasks,
+        ticket_id: TicketId,
+        session_id: SessionId,
+        caller: editor,
     ) -> dict[str, Any]:
         """Unlink a session from a ticket (Editor)."""
-        removed = await run(request, caller, tickets.unlink_session, ticket_id, session_id)
+        removed = await run_write(
+            background, request, caller, tickets.unlink_session, ticket_id, session_id
+        )
         return {"removed": removed}
 
     @router.get(ticket_path + "/related")
@@ -647,10 +809,16 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
     @router.post(ticket_path + "/seen")
     async def mark_seen(
-        request: Request, ticket_id: TicketId, body: SeenMark, caller: person
+        request: Request,
+        background: BackgroundTasks,
+        ticket_id: TicketId,
+        body: SeenMark,
+        caller: person,
     ) -> dict[str, Any]:
         """Record that the caller, in person, has read a ticket up to ``position``."""
-        return await run(request, caller, inbox.mark_seen, ticket_id, body.position)
+        return await run_write(
+            background, request, caller, inbox.mark_seen, ticket_id, body.position
+        )
 
     @router.get("/projects/{project_id}/read-state")
     async def read_state(

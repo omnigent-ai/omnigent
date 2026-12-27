@@ -195,6 +195,7 @@ class CompressedText(TypeDecorator[str]):
         max_stored_bytes: int | None = None,
         *,
         bounded_binary: bool = False,
+        max_decoded_bytes: int | None = None,
         encrypt: Callable[[str], EncryptedTextPayload] | None = None,
         decrypt: Callable[[EncryptedTextPayload], str] | None = None,
     ) -> None:
@@ -202,12 +203,16 @@ class CompressedText(TypeDecorator[str]):
         :param max_stored_bytes: Largest framed (compressed) value to write, e.g.
             ``65_535`` for a MySQL ``BLOB``; ``None`` leaves writes unbounded.
         :param bounded_binary: Use a length-bounded MySQL column for a new payload.
+        :param max_decoded_bytes: Largest plaintext, in UTF-8 bytes, to write or to
+            expand on a read, e.g. ``32_768``. Text compresses well, so the stored
+            limit alone lets a small row expand to megabytes; ``None`` leaves it unbounded.
         :param encrypt: Optional deployment codec; its full envelope must fit the limit.
         :param decrypt: Matching deployment decoder, also used for existing ciphertext.
         """
         super().__init__()
         self.max_stored_bytes = max_stored_bytes
         self.bounded_binary = bounded_binary
+        self.max_decoded_bytes = max_decoded_bytes
         if encrypt is not None and decrypt is None:
             raise ValueError("An encryption codec requires a matching decryptor")
         self.encrypt = encrypt
@@ -220,6 +225,12 @@ class CompressedText(TypeDecorator[str]):
     def process_bind_param(self, value: str | None, dialect: object) -> bytes | None:
         """Compress on the way into the database, enforcing ``max_stored_bytes``."""
         del dialect
+        if (
+            value is not None
+            and self.max_decoded_bytes is not None
+            and len(value.encode("utf-8")) > self.max_decoded_bytes
+        ):
+            raise ValueError("Text exceeds size limit")
         encoded = (
             encode_encrypted(self.encrypt(value))
             if value is not None and self.encrypt is not None
@@ -238,13 +249,18 @@ class CompressedText(TypeDecorator[str]):
     ) -> str | None:
         """Decompress on the way out of the database."""
         del dialect
-        return decode(value, decrypt=self.decrypt)
+        return decode(value, max_decoded_bytes=self.max_decoded_bytes, decrypt=self.decrypt)
 
     def result_processor(self, dialect: Dialect, coltype: Any) -> _ResultProcessorType[str]:
         # Runs once per row for every compressed column, so hand SQLAlchemy the
         # decoder itself instead of its per-value wrapper around process_result_value.
         decrypt = self.decrypt
-        convert = decode if decrypt is None else lambda value: decode(value, decrypt=decrypt)
+        limit = self.max_decoded_bytes
+        convert = (
+            decode
+            if decrypt is None and limit is None
+            else lambda value: decode(value, max_decoded_bytes=limit, decrypt=decrypt)
+        )
         to_bytes = self.impl_instance.result_processor(dialect, coltype)
         if to_bytes is None:  # the driver returns bytes: sqlite, pymysql, psycopg
             return convert

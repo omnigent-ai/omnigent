@@ -51,6 +51,7 @@ function SearchResult({
       to={projectTicketPanelSearch(ticket.id, searchParams)}
       aria-current={selected ? "true" : undefined}
       data-testid="factory-ticket-search-result"
+      data-ticket-id={ticket.id}
       className={cn(
         "flex flex-col gap-1.5 rounded-lg border bg-card p-3 text-left hover:border-muted-foreground/40",
         selected && "ring-2 ring-primary",

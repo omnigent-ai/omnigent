@@ -5,6 +5,10 @@ These are pure-function tests — no HTTP or runtime needed.
 
 from __future__ import annotations
 
+import itertools
+import json
+from collections.abc import Iterator
+
 import pytest
 
 from omnigent.errors import OmnigentError
@@ -189,6 +193,32 @@ class TestJsonPreview:
         big = {"k": "x" * 2000}
         result = _json_preview(big)
         assert len(result) <= 1024
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            {"content": 'é\n"\\' * 3000},
+            list(range(5000)),
+            {"a": "x" * 1020, "b": "yy"},
+            {2: "a", None: "c", 1.5: "d", False: "e"},
+            {"nested": {"deep": [1, 2.5, True, None, "z" * 50]}, "empty": [[], {}]},
+            {"x" * 2000: 1},
+        ],
+    )
+    def test_matches_json_dumps(self, value: object) -> None:
+        assert _json_preview(value) == json.dumps(value, ensure_ascii=False)[:1024]
+
+    def test_stops_encoding_at_the_cut(self) -> None:
+        """An endless list still gets a preview, so nothing past the cut is encoded."""
+
+        class Endless(list[str]):
+            def __iter__(self) -> Iterator[str]:
+                return itertools.repeat("x")
+
+        assert _json_preview(Endless()) == ("[" + '"x", ' * 300)[:1024]
+
+    def test_falls_back_to_repr(self) -> None:
+        assert _json_preview({"a": object()}).startswith("{'a': <object object")
 
 
 # ── Codex command approval persistence ──────────────────────────────

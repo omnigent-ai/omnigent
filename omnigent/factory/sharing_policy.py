@@ -13,13 +13,13 @@ cap; project session access stays capped either way.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy.orm import Session
 
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_READ, SharingMode, workspace_sharing_blocked
@@ -48,10 +48,12 @@ def factory_sharing_mode(state: Any) -> SharingMode:
         return SharingMode.OFF
 
 
-def require_factory_sharing_allowed(state: Any, owner_id: str | None) -> None:
-    """Refuse a new project share or Slack link unless the deployment's pilot hook allows
-    *owner_id*. With no hook set, everyone is allowed; a hook that raises or doesn't return
-    ``True`` refuses.
+def require_factory_sharing_allowed(
+    state: Any, owner_id: str | None, *, actor: str | None = None
+) -> None:
+    """Gate Editor/Manager grants and new Slack links on the owner's pilot, not Viewer grants.
+    With no hook set, everyone is allowed; a hook that raises or doesn't return
+    ``True`` refuses. The message speaks to *actor* as "you" when they are the owner.
 
     :raises OmnigentError: ``FORBIDDEN`` when the owner is not allowed.
     """
@@ -66,9 +68,15 @@ def require_factory_sharing_allowed(state: Any, owner_id: str | None) -> None:
         )
         allowed = False
     if not allowed:
-        raise OmnigentError(
-            "Sharing isn't turned on for this project's owner", code=ErrorCode.FORBIDDEN
+        message = (
+            "Sharing isn't available for your projects yet. You aren't in the sharing pilot."
+            if actor is not None and actor == owner_id
+            else (
+                "Sharing isn't available for this project yet. "
+                "Its owner isn't in the sharing pilot."
+            )
         )
+        raise OmnigentError(message, code=ErrorCode.FORBIDDEN)
 
 
 def _capped(level: int, allowed: Iterable[int]) -> int | None:
@@ -120,20 +128,26 @@ class SharingPolicyProvider:
             return _capped(level, session_sharing.READ_ONLY_MODE_LEVELS)
         return level
 
-    def level(self, project: Project, user_id: str | None) -> int | None:
-        level = self.inner.level(project, user_id)
+    def _apply_level_policy(
+        self, project: Project, user_id: str | None, level: int | None
+    ) -> int | None:
         if project.user_id == user_id:
             # The owner is never capped on their own project.
             return level
         return self._project_level(level, factory_sharing_mode(self._state))
 
+    def level(self, project: Project, user_id: str | None) -> int | None:
+        return self._apply_level_policy(project, user_id, self.inner.level(project, user_id))
+
+    def level_for_active_project(self, project: Project, user_id: str | None) -> int | None:
+        """Keep the live sharing policy when the caller already checked activity."""
+        reader = getattr(self.inner, "level_for_active_project", self.inner.level)
+        return self._apply_level_policy(project, user_id, reader(project, user_id))
+
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Keep administrative sharing caps when cleanup ignores feature rollout flags."""
         reader = getattr(self.inner, "cleanup_level", self.inner.level)
-        level = reader(project, user_id)
-        if project.user_id == user_id:
-            return level
-        return self._project_level(level, factory_sharing_mode(self._state))
+        return self._apply_level_policy(project, user_id, reader(project, user_id))
 
     def level_in_transaction(
         self, project: Project, user_id: str | None, *, session: Session
@@ -145,9 +159,7 @@ class SharingPolicyProvider:
             if reader is not None
             else self.inner.level(project, user_id)
         )
-        if project.user_id == user_id:
-            return level
-        return self._project_level(level, factory_sharing_mode(self._state))
+        return self._apply_level_policy(project, user_id, level)
 
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         mode = factory_sharing_mode(self._state)
@@ -167,8 +179,9 @@ class SharingPolicyProvider:
     def grants(self, project: Project, *, after: str | None, limit: int) -> Page[Grant]:
         return self.inner.grants(project, after=after, limit=limit)
 
-    def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
-        require_factory_sharing_allowed(self._state, project.user_id)
+    def _require_grant_allowed(self, project: Project, level: int, *, actor: str | None) -> None:
+        if level != LEVEL_READ:
+            require_factory_sharing_allowed(self._state, project.user_id, actor=actor)
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF or self._caps_project_levels():
             # A project has no working directory; the directory rule applies to sessions.
@@ -177,12 +190,34 @@ class SharingPolicyProvider:
                 level=level,
                 load_workspace=lambda: None,
             )
+
+    def grantable_levels(self, project: Project, *, actor: str | None) -> tuple[int, ...]:
+        """Levels the live deployment policy permits, lowest first, without writing."""
+        allowed = []
+        for level in GRANTABLE_LEVELS:
+            try:
+                self._require_grant_allowed(project, level, actor=actor)
+            except OmnigentError as exc:
+                if exc.code != ErrorCode.FORBIDDEN:
+                    raise
+            else:
+                allowed.append(level)
+        return tuple(allowed)
+
+    def grant(self, project: Project, user_id: str, level: int, *, actor: str) -> None:
+        self._require_grant_allowed(project, level, actor=actor)
         self.inner.grant(project, user_id, level, actor=actor)
 
     def revoke(self, project: Project, user_id: str, *, actor: str) -> None:
         self.inner.revoke(project, user_id, actor=actor)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         """The inner levels, READ at most under the read-only modes, and none under
         ``restricted_read_only`` for a session in a home, root or unknown directory."""
         mode = factory_sharing_mode(self._state)
@@ -197,11 +232,10 @@ class SharingPolicyProvider:
             if level in GRANTABLE_LEVELS
         }
         if mode == SharingMode.RESTRICTED_READ_ONLY and levels:
-            found = (
-                self._conversations.get_conversations(list(levels), label_keys=())
-                if self._conversations is not None
-                else {}
-            )
+            found = dict(sessions) if sessions is not None else {}
+            missing = [session_id for session_id in levels if session_id not in found]
+            if missing and self._conversations is not None:
+                found.update(self._conversations.get_conversations(missing, label_keys=()))
             levels = {
                 session_id: level
                 for session_id, level in levels.items()

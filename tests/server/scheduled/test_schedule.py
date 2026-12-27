@@ -13,6 +13,7 @@ from omnigent.server.scheduled.schedule import (
     next_scheduled_time,
     occurrence_host_id,
     sandbox_host_id,
+    strip_trigger_header,
     timer_interval,
     timer_rule,
     trigger_service_name,
@@ -73,6 +74,18 @@ def test_sandbox_identity_is_pinned_for_any_task_id_form(
     other = task_id[:-1] + ("2" if task_id.endswith("1") else "1")
     assert sandbox_host_id(other, 1, "schedule:100") != occurrence_host
     assert continued_sandbox_host_id(other, 1) != continued_host
+
+
+def test_trigger_header_is_only_the_first_complete_line() -> None:
+    body = "Watch for updates."
+    assert strip_trigger_header("<!-- omnigent-trigger v12 {} -->\n" + body) == body
+    for header in (
+        "<!-- omnigent-trigger v1 -->\n",
+        "<!-- omnigent-trigger vx {} -->\n",
+        "<!-- omnigent-trigger v1 {} -->",
+        "<!-- omnigent-trigger v1 {}\n -->\n",
+    ):
+        assert strip_trigger_header(header + body) == header + body
 
 
 @pytest.mark.parametrize(

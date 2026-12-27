@@ -7,11 +7,10 @@ import {
   usePullRequestAttachStore,
 } from "@/store/pullRequestAttach";
 
-const SERVED_ROUTE = { route: "server", key: "server", served: new Set<string>() };
-
 const state = vi.hoisted(() => ({
   availability: { available: true } as CommandAvailability,
-  route: null as unknown,
+  /** What the session's PR tab shows: the new page, the classic one, or still deciding. */
+  newPage: true as boolean | "loading",
   /** Whether the session's host is connected. */
   serveable: true as boolean | undefined,
 }));
@@ -36,7 +35,7 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
 }));
 // Whether the session in view shows the new page, as its PR tab decides it.
 vi.mock("@/pullRequestPage/pullRequestPageRoute", () => ({
-  usePullRequestPageRoute: () => state.route,
+  usePullRequestNewPage: () => state.newPage,
 }));
 // The picker has its own tests; here it only has to be mounted.
 vi.mock("../AttachPullRequestDialog", () => ({
@@ -58,7 +57,7 @@ function linkCommand() {
 
 beforeEach(() => {
   state.availability = { available: true };
-  state.route = SERVED_ROUTE;
+  state.newPage = true;
   state.serveable = true;
   usePaletteCommandsStore.setState({ groups: {} });
   usePullRequestAttachStore.setState({ openSessionId: null });
@@ -111,15 +110,15 @@ describe("PullRequestLinkOverlays", () => {
   });
 
   it.each([
-    ["shows the classic page, as on a host without the page's methods", null],
-    ["is still being checked", "loading"],
-  ])("offers no command while the session %s", (_case, route) => {
-    state.route = route;
+    ["shows the classic page, as on a host without the page's methods", false],
+    ["is still being checked", "loading"] as const,
+  ])("offers no command while the session %s", (_case, newPage) => {
+    state.newPage = newPage;
     const { getByTestId, rerender } = render(<PullRequestLinkOverlays sessionId="conv_1" />);
     expect(getByTestId("link-picker")).toBeInTheDocument();
     expect(linkCommand()).toBeUndefined();
     // Once the route resolves to the new page, the command appears.
-    state.route = SERVED_ROUTE;
+    state.newPage = true;
     rerender(<PullRequestLinkOverlays sessionId="conv_1" />);
     expect(linkCommand()!.id).toBe("link-pull-request:conv_1");
   });

@@ -6,8 +6,10 @@ worker's host routes by its id, so it lives on replica B; unkeyed traffic
 reaches the default replica A. The lead's host routes unkeyed
 (``OMNIGENT_HOST_SLICE_KEY_ENABLED=0``), so the lead runner's message first
 reaches A, which refuses it with ``wrong_replica`` and names the worker's key.
-Both replicas, both hosts, their runners and the ``openai-agents`` harness are
-real processes; only the model is scripted.
+Before any message, the lead's ``sys_session_get_info`` reads the worker through A,
+which lacks the worker's tunnel, and must still see its runner online. Both replicas,
+both hosts, their runners and the ``openai-agents`` harness are real processes; only
+the model is scripted.
 """
 
 from __future__ import annotations
@@ -174,6 +176,7 @@ class SliceKeyIngress:
         hop: dict[str, Any] = {
             "method": request.method,
             "path": request.url.path,
+            "query": request.url.query,
             "key": key,
             "replica": replica,
             "source": request.headers.get(ORCHESTRATION_SOURCE_HEADER),
@@ -389,14 +392,37 @@ def _message_worker_through_lead(
     }
 
 
-def _queued(tool_result: str) -> object:
-    """The ``queued`` flag of a session-message result; the harness hands it back as a repr."""
+def _read_worker_info_through_lead(
+    client: httpx.Client, mock: str, lead: str, worker: str, run: str
+) -> str:
+    """Script one lead turn that reads the worker's info; return the tool result."""
+    # Shorter than the message turns' markers, so their later turns keep their own scripts.
+    ask, read = f"INFO_ASK_{run}", f"INFO_READ_{run}"
+    call_id = f"info-{run}"
+    call = {
+        "name": "sys_session_get_info",
+        "arguments": json.dumps({"session_id": worker}),
+        "call_id": call_id,
+    }
+    configure_mock_llm(
+        mock,
+        [{"tool_calls": [call]}, {"text": read}],
+        match=ask,
+        required_tools=["sys_session_get_info"],
+    )
+    send_user_text(client, session_id=lead, text=ask)
+    poll_until(lambda: read in _transcript(client, lead, {}), timeout_s=90)
+    return captured_tool_result(get_mock_requests(mock), call_id)
+
+
+def _result_field(tool_result: str, field: str) -> object:
+    """One field of a session tool's result; the harness hands it back as a repr."""
     for parse in (ast.literal_eval, json.loads):
         try:
             parsed = parse(tool_result)
         except (ValueError, SyntaxError):
             continue
-        return parsed.get("queued") if isinstance(parsed, dict) else None
+        return parsed.get(field) if isinstance(parsed, dict) else None
     return None
 
 
@@ -414,7 +440,10 @@ def _assert_reaped(data_dir: Path) -> None:
 def test_unkeyed_lead_messages_reach_worker_on_another_replica(
     tmp_path: Path, isolated_mock_llm_server_url: str
 ) -> None:
-    """Each message is refused by the lead's replica, then delivered by the worker's."""
+    """Each message is refused by the lead's replica, then delivered by the worker's.
+
+    First the lead reads the worker's info through replica A and must see its runner online.
+    """
     mock = isolated_mock_llm_server_url
     config = tmp_path / "config"
     write_model_config(config, mock, "claude-sonnet-4-20250514", "gpt-4o")
@@ -503,11 +532,21 @@ def test_unkeyed_lead_messages_reach_worker_on_another_replica(
         poll_until(lambda: _runner_online(client, lead, to_lead), timeout_s=60)
         poll_until(lambda: _runner_online(client, worker, to_worker), timeout_s=60)
         set_fallback_mock_llm(mock, key="_policy_llm_", text='{"action":"allow","reason":""}')
+        # No message has cached the worker's host yet, so this read stays unkeyed.
+        worker_info = _read_worker_info_through_lead(client, mock, lead, worker, run)
+        tunnel_on_a = _runner_online(client, worker, to_lead)
         # The second message starts with the worker's host cached by the lead's runner.
         # Equal-length labels let the mock pick each turn's own script.
         outcomes = [
             _message_worker_through_lead(client, mock, lead, worker, label, to_worker)
             for label in (f"1_{run}", f"2_{run}")
+        ]
+        info_reads = [
+            hop["replica"]
+            for hop in ingress.hops
+            if hop["method"] == "GET"
+            and hop["path"] == f"/v1/sessions/{worker}"
+            and "include_live_status=true" in hop["query"]
         ]
         attempts = [
             hop
@@ -525,9 +564,18 @@ def test_unkeyed_lead_messages_reach_worker_on_another_replica(
         "wrong_replica",
         worker_host,
     ), f"The lead's first message was not sent unkeyed and refused by replica A:\n{route}"
+    assert (info_reads, tunnel_on_a) == (["a"], False), (
+        f"The lead's info read did not reach replica A without the worker's tunnel: "
+        f"read on {info_reads}, tunnel on A: {tunnel_on_a}"
+    )
     failures = []
+    if _result_field(worker_info, "runner_online") is not True:
+        failures.append(
+            f"the lead's sys_session_get_info did not see the worker's runner online: "
+            f"{worker_info}"
+        )
     for outcome in outcomes:
-        if _queued(outcome["result"]) is not True:
+        if _result_field(outcome["result"], "queued") is not True:
             failures.append(
                 f"message {outcome['label']}: the lead's sys_session_message returned "
                 f"{outcome['result']}"

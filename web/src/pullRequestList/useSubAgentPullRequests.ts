@@ -116,26 +116,26 @@ export interface SubAgentPullRequestsView {
 }
 
 /**
- * The session's own PRs joined with its sub-agents', or undefined while the list is off screen or
- * `own` isn't known yet. A sub-agent whose latest read failed is left out, even if an earlier read
- * succeeded. Reads stop when the list goes away.
+ * The session's own PRs joined with its sub-agents', or undefined while disabled or `own` isn't
+ * known yet. A sub-agent whose latest read failed is left out, even if an earlier read succeeded.
  *
  * @param conversationId - The viewed session, e.g. `"conv_root"`.
  * @param own - The session's own stored PRs, as the list shows them.
- * @param listVisible - False when the list isn't on screen or sub-agents are switched off.
- * @param origin - `open` when the reads answer a PR opened outside the list, for diagnostics.
+ * @param enabled - Whether this view needs the sub-agents' PRs.
+ * @param origin - `open` checks once which sub-agent links a PR opened outside the list.
  */
 export function useSubAgentPullRequests(
   conversationId: string | undefined,
   own: readonly PullRequestAssociation[] | undefined,
-  listVisible: boolean,
+  enabled: boolean,
   origin: SubAgentReadOrigin = "list",
 ): SubAgentPullRequestsView | undefined {
-  const active = listVisible && own !== undefined && !!conversationId;
+  const active = enabled && own !== undefined && !!conversationId;
+  const pollMs = origin === "open" ? undefined : SUB_AGENT_PULL_REQUESTS_POLL_MS;
   const queryClient = useQueryClient();
   const descendants = useSessionDescendants(active ? (conversationId ?? null) : null, {
     enabled: active,
-    pollMs: SUB_AGENT_PULL_REQUESTS_POLL_MS,
+    pollMs,
     origin,
   });
   // One limiter for the list's whole life, so a re-render never starts a second batch.
@@ -155,7 +155,7 @@ export function useSubAgentPullRequests(
             ),
           staleTime: SUB_AGENT_PULL_REQUESTS_POLL_MS,
           retry: false,
-          refetchInterval: SUB_AGENT_PULL_REQUESTS_POLL_MS,
+          refetchInterval: pollMs,
         }))
       : [],
     combine: (results) => ({

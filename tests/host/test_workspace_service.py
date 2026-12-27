@@ -81,6 +81,7 @@ from omnigent.host.workspace_service import (
     start_workspace_socket,
 )
 from omnigent.host.workspace_tokens import mint_token
+from omnigent.runner import github_resource, pull_request_metadata
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry, deliver_workspace_reply
 from omnigent.workspace_fs import WorkspaceReader, single_child_chain
@@ -1045,17 +1046,33 @@ async def test_a_server_reencoding_a_request_keeps_fields_its_proto_doesnt_know(
     assert forwarded == sent
 
 
-async def test_capabilities_list_the_served_methods(tmp_path: Path, client_for: ClientFor) -> None:
-    client = client_for(tmp_path)
-
-    response = await client.get_capabilities(GetCapabilitiesRequest())
+@pytest.mark.parametrize("metadata_listed", [False, True], ids=["no-metadata", "metadata"])
+async def test_capabilities_list_the_served_methods(
+    tmp_path: Path, client_for: ClientFor, monkeypatch: pytest.MonkeyPatch, metadata_listed: bool
+) -> None:
+    # Whether a host lists the metadata features depends on module state other tests can
+    # leave behind (a host id, a gh that names logins); pin it both ways.
+    monkeypatch.setattr(github_resource, "_in_sandbox", lambda: False)
+    pull_request_metadata.reset_for_tests(token_user_flag=True if metadata_listed else None)
+    pull_request_metadata.set_host_id("host-1" if metadata_listed else None)
+    monkeypatch.setattr(
+        pull_request_metadata, "start_capability_check", lambda: pytest.fail("no check here")
+    )
+    try:
+        client = client_for(tmp_path)
+        response = await client.get_capabilities(GetCapabilitiesRequest())
+    finally:
+        pull_request_metadata.reset_for_tests()
+        pull_request_metadata.set_host_id(None)
+    if metadata_listed and WRITE_ACCOUNT_FEATURE in response.capabilities:
+        # Where pull requests are served, the metadata features come with them.
+        assert set(pull_request_metadata.CAPABILITIES) <= set(response.capabilities)
 
     # SearchText is listed exactly where ripgrep is installed, optional features included.
     # Only the server's route serves pull requests, and it lists only what the caller may
     # call; tests/host/test_workspace_api_pull_requests.py covers both.
     pull_requests = {name for name, method in WORKSPACE_METHODS.items() if method.pull_request}
-    # The pull request methods' own feature comes and goes with them.
-    pull_requests.add(WRITE_ACCOUNT_FEATURE)
+    pull_requests.update({WRITE_ACCOUNT_FEATURE, *pull_request_metadata.CAPABILITIES})
     listed = set(response.capabilities) - pull_requests
     assert listed ^ (_RG_METHODS - _WITH_RG) == {
         "ListDirectory",

@@ -107,3 +107,167 @@ def test_a_body_one_character_over_githubs_limit_is_refused(method: str) -> None
     assert refused.value.reason == INVALID_INPUT_REASON
     with pytest.raises(ValueError, match="at most 65536 characters"):
         pr_resource._comment_body(body)
+
+
+_PR = "https://github.com/example-org/example-repo/pull/7"
+_ETAG = 'W/"abc"'
+
+
+def _revalidation(validators: pb.PullRequestValidators | None = None, **fields: object) -> object:
+    request: dict[str, object] = {
+        "pr_urls": [_PR],
+        "pull_request_metadata_sdk": True,
+        "revalidate": True,
+        "validators": {_PR: validators} if validators is not None else {},
+    }
+    return pb.GetPullRequestListStatsRequest(**(request | fields))
+
+
+@pytest.mark.parametrize(
+    ("request_message", "refusal"),
+    [
+        (
+            _revalidation(pull_request_metadata_sdk=False),
+            "Revalidation is only for the pull request metadata client",
+        ),
+        (
+            pb.GetPullRequestListStatsRequest(
+                pr_urls=[_PR],
+                pull_request_metadata_sdk=True,
+                validators={_PR: pb.PullRequestValidators(pull=_ETAG)},
+            ),
+            "Validators need revalidate",
+        ),
+        (
+            pb.GetPullRequestListStatsRequest(
+                pr_urls=[_PR],
+                pull_request_metadata_sdk=True,
+                revalidate=True,
+                validators={_PR.replace("/pull/7", "/pull/8"): pb.PullRequestValidators()},
+            ),
+            "Each validator must name a pull request the call asks about",
+        ),
+        (
+            pb.GetPullRequestListStatsRequest(
+                pr_urls=[_PR],
+                pull_request_metadata_sdk=True,
+                revalidate=True,
+                validators={
+                    _PR.replace("/pull/7", f"/pull/{number}"): pb.PullRequestValidators()
+                    for number in range(1, 52)
+                },
+            ),
+            "Expected at most 50 validators",
+        ),
+        (
+            _revalidation(pb.PullRequestValidators(pull="abc")),
+            "Expected the pull ETag to be an entity tag of at most 512 characters",
+        ),
+        (
+            _revalidation(pb.PullRequestValidators(pull=f'"{"a" * 511}"')),
+            "Expected the pull ETag to be an entity tag of at most 512 characters",
+        ),
+        (
+            _revalidation(pb.PullRequestValidators(head_sha="a" * 39)),
+            "Expected head_sha to be a full commit SHA",
+        ),
+        (
+            _revalidation(pb.PullRequestValidators(head_sha="A" * 40)),
+            "Expected head_sha to be a full commit SHA",
+        ),
+        (
+            _revalidation(pb.PullRequestValidators(base_ref="a..b")),
+            "branch name must not contain '..': 'a..b'",
+        ),
+    ],
+)
+def test_a_malformed_revalidation_is_refused(request_message: object, refusal: str) -> None:
+    with pytest.raises(PullRequestRefused) as refused:
+        refuse_unserved_request("GetPullRequestListStats", request_message)
+
+    assert refused.value.code == Code.INVALID_ARGUMENT
+    assert refused.value.message == refusal
+
+
+def test_a_revalidation_at_the_limits_is_allowed() -> None:
+    validators = pb.PullRequestValidators(
+        pull=f'"{"a" * 510}"', head_sha="a" * 64, base_ref="release/1.0", read_ci=True
+    )
+
+    refuse_unserved_request("GetPullRequestListStats", _revalidation(validators))
+    # Today's list read, unmarked and without validators, is unchanged.
+    refuse_unserved_request(
+        "GetPullRequestListStats", pb.GetPullRequestListStatsRequest(pr_urls=[_PR])
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "marked", "revalidate", "refusal"),
+    [
+        (
+            [pb.PULL_REQUEST_LIST_FIELD_TITLE],
+            False,
+            False,
+            "List fields are only for the pull request metadata client",
+        ),
+        (
+            [pb.PULL_REQUEST_LIST_FIELD_TITLE],
+            True,
+            True,
+            "Ask for list fields or revalidate, not both",
+        ),
+        (
+            [pb.PULL_REQUEST_LIST_FIELD_UNSPECIFIED],
+            True,
+            False,
+            "Expected each list field to be title, author, reviewers or labels",
+        ),
+        (
+            # The value a field reading required checks once had.
+            [5],
+            True,
+            False,
+            "Expected each list field to be title, author, reviewers or labels",
+        ),
+        (
+            [99],
+            True,
+            False,
+            "Expected each list field to be title, author, reviewers or labels",
+        ),
+        (
+            [pb.PULL_REQUEST_LIST_FIELD_TITLE, pb.PULL_REQUEST_LIST_FIELD_TITLE],
+            True,
+            False,
+            "Ask for each list field once",
+        ),
+    ],
+)
+def test_malformed_list_fields_are_refused(
+    fields: list[int], marked: bool, revalidate: bool, refusal: str
+) -> None:
+    request = pb.GetPullRequestListStatsRequest(
+        pr_urls=[_PR], pull_request_metadata_sdk=marked, revalidate=revalidate, fields=fields
+    )
+
+    with pytest.raises(PullRequestRefused) as refused:
+        refuse_unserved_request("GetPullRequestListStats", request)
+
+    assert refused.value.code == Code.INVALID_ARGUMENT
+    assert refused.value.message == refusal
+
+
+def test_every_list_field_once_is_allowed() -> None:
+    fields = [
+        pb.PULL_REQUEST_LIST_FIELD_TITLE,
+        pb.PULL_REQUEST_LIST_FIELD_AUTHOR,
+        pb.PULL_REQUEST_LIST_FIELD_REVIEWERS,
+        pb.PULL_REQUEST_LIST_FIELD_LABELS,
+    ]
+
+    refuse_unserved_request(
+        "GetPullRequestListStats",
+        pb.GetPullRequestListStatsRequest(
+            pr_urls=[_PR], pull_request_metadata_sdk=True, fields=fields
+        ),
+    )

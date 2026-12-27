@@ -15,6 +15,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -127,6 +128,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -191,6 +193,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -303,6 +306,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -362,11 +366,12 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=mod+alt+code:KeyP | keys=⌘ ⌥ P | aria=Meta+Alt+P | editor=Mod-Alt-p | matches=true
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=⌘ ⇧ A | aria=Meta+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF | keys=⌘ ⌥ F | aria=Meta+Alt+F | editor=Mod-Alt-f | matches=true
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -474,11 +479,12 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=session.pin
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -538,11 +544,12 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=mod+alt+code:KeyP | keys=⌘ ⌥ P | aria=Meta+Alt+P | editor=Mod-Alt-p | matches=true
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=⌘ ⇧ A | aria=Meta+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF | keys=⌘ ⌥ F | aria=Meta+Alt+F | editor=Mod-Alt-f | matches=true
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -650,11 +657,12 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=session.pin
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -719,6 +727,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -831,6 +840,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -895,6 +905,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1007,6 +1018,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1066,11 +1078,12 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=mod+alt+code:KeyP | keys=⌘ ⌥ P | aria=Meta+Alt+P | editor=Mod-Alt-p | matches=true
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=⌘ ⇧ A | aria=Meta+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF | keys=⌘ ⌥ F | aria=Meta+Alt+F | editor=Mod-Alt-f | matches=true
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=⌘ ⇧ ↵ | aria=Meta+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1178,11 +1191,12 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=session.pin
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1242,11 +1256,12 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=mod+alt+code:KeyP | keys=⌘ ⌥ P | aria=Meta+Alt+P | editor=Mod-Alt-p | matches=true
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=⌘ ⇧ A | aria=Meta+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=mod+alt+code:KeyF | keys=⌘ ⌥ F | aria=Meta+Alt+F | editor=Mod-Alt-f | matches=true
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=⌘ ↵ | aria=Meta+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=⌘ ⌥ ↵ | aria=Meta+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=⌥ ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1354,11 +1369,12 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=session.pin
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=session.fork
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1423,6 +1439,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1535,6 +1552,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1599,6 +1617,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1711,6 +1730,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1770,11 +1790,12 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=Ctrl ⇧ A | aria=Control+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -1882,11 +1903,12 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=-
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=-
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -1946,11 +1968,12 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=Ctrl ⇧ A | aria=Control+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2058,11 +2081,12 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=-
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=-
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -2127,6 +2151,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2239,6 +2264,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -2303,6 +2329,7 @@ session.fork | Fork current session | group=general | chords=- | keys=- | aria=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2415,6 +2442,7 @@ session.fork | search=session.fork
 app.quit | search=app.quit
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -2474,11 +2502,12 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=Ctrl ⇧ A | aria=Control+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+shift+key:Enter | keys=Ctrl ⇧ ↵ | aria=Control+Shift+Enter | editor=Mod-Shift-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2586,11 +2615,12 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=-
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=-
 app.quit | search=-
 composer.send | search=approval.accept,composer.send
 composer.sendWithQueue | search=composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine,question.next
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous
@@ -2650,11 +2680,12 @@ shortcuts.show | Show keyboard shortcuts | group=general | chords=mod+key:/+exac
 tab.close | Close tab, or leave the session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 window.close | Close window | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.pin | Pin or unpin current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
-session.archive | Archive current session | group=general | chords=mod+shift+key:a | keys=Ctrl ⇧ A | aria=Control+Shift+A | editor=Mod-Shift-a | matches=true
+session.archive | Archive current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 session.fork | Fork current session | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 app.quit | Quit Omnigent | group=general | chords=- | keys=- | aria=- | editor=- | matches=-
 composer.send | Send message | group=chats | chords=key:Enter | keys=↵ | aria=Enter | editor=Enter | matches=true
 composer.sendWithQueue | Send now, with all queued messages | group=chats | chords=mod+key:Enter | keys=Ctrl ↵ | aria=Control+Enter | editor=Mod-Enter | matches=true
+composer.interruptAndSend | Interrupt the agent and send now | group=chats | chords=mod+alt+key:Enter | keys=Ctrl Alt ↵ | aria=Control+Alt+Enter | editor=Mod-Alt-Enter | matches=true
 composer.newLine | New line in message | group=chats | chords=shift+key:Enter | keys=⇧ ↵ | aria=Shift+Enter | editor=Shift-Enter | matches=true
 composer.newLineWithAlt | New line in message | group=chats | chords=alt+key:Enter | keys=Alt ↵ | aria=Alt+Enter | editor=Alt-Enter | matches=true
 composer.previousPrompt | Recall previous prompt | group=chats | chords=key:ArrowUp | keys=↑ | aria=ArrowUp | editor=ArrowUp | matches=true
@@ -2762,11 +2793,12 @@ shortcuts.show | search=shortcuts.show
 tab.close | search=-
 window.close | search=-
 session.pin | search=-
-session.archive | search=session.archive
+session.archive | search=-
 session.fork | search=-
 app.quit | search=-
 composer.send | search=composer.send,question.next
 composer.sendWithQueue | search=approval.accept,composer.sendWithQueue
+composer.interruptAndSend | search=composer.interruptAndSend
 composer.newLine | search=composer.newLine
 composer.newLineWithAlt | search=composer.newLine
 composer.previousPrompt | search=composer.previousPrompt,slash.previous

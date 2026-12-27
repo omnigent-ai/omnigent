@@ -26,6 +26,7 @@ import httpx
 import pytest
 from mcp.types import ElicitRequestFormParams, ErrorData
 
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runner import pending_approvals
 from omnigent.runner.mcp_manager import RunnerMcpManager
 from omnigent.tools._elicitation_schema import build_accept_content_from_schema
@@ -386,6 +387,8 @@ async def test_a_declined_elicitation_sends_no_content() -> None:
         (False, "elicit_pi_" + "a" * 32),
         (False, "elicit_claude_mcp_" + "a" * 32),
         (True, "elicit_claude_mcp_" + "a" * 32),
+        (False, "elicit_codex_hooks_session_" + "a" * 16),
+        (True, "elicit_codex_hooks_session_" + "a" * 16),
     ],
 )
 @pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
@@ -435,7 +438,10 @@ async def test_runner_approval_content_and_decline_interrupt_ownership(
             ["interrupt", "approval"]
             if action == "decline"
             and (
-                runner_owned or not elicitation_id.startswith(("elicit_pi_", "elicit_claude_mcp_"))
+                runner_owned
+                or not elicitation_id.startswith(
+                    ("elicit_pi_", "elicit_claude_mcp_", "elicit_codex_hooks_")
+                )
             )
             else ["approval"]
         )
@@ -495,8 +501,8 @@ async def test_reconnecting_session_stream_replays_only_unanswered_forms(
     )
     endpoint = next(
         route.endpoint
-        for route in app.routes
-        if getattr(route, "path", None) == "/v1/sessions/{session_id}/stream"
+        for route in iter_effective_routes(app.routes)
+        if route.path == "/v1/sessions/{session_id}/stream"
     )
     pending_elicitations.reset_for_tests()
     transport = httpx.ASGITransport(app=app)
@@ -615,8 +621,8 @@ async def test_dead_sdk_harness_drops_only_its_own_pending_forms(
         app.state.drain_session_streams()
         endpoint = next(
             route.endpoint
-            for route in app.routes
-            if getattr(route, "path", None) == "/v1/sessions/{session_id}/stream"
+            for route in iter_effective_routes(app.routes)
+            if route.path == "/v1/sessions/{session_id}/stream"
         )
         stream = (await endpoint(SESSION)).body_iterator
         await anext(stream)
@@ -845,3 +851,40 @@ def test_array_items_enum_and_bounds_are_enforced() -> None:
     assert _validate({"field": ["prod", "smuggled"]}, prop) is None
     assert _validate({"field": ["dev", "prod", "dev"]}, prop) is None
     assert _validate({"field": ["prod"]}, prop) == {"field": ["prod"]}
+
+
+@pytest.mark.parametrize("runner_owned", [False, True], ids=["native-permission", "relay-policy"])
+async def test_antigravity_decline_does_not_interrupt(
+    runner_owned: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both native permission and relay policy declines leave agy's turn running."""
+    from unittest.mock import AsyncMock
+
+    from tests.runner.conftest import _build_app_for_spec, _runner_client
+    from tests.runner.native_helpers import _harness_spec
+
+    monkeypatch.setattr(
+        "omnigent.runner.app._launch_native_terminal", AsyncMock(return_value=True)
+    )
+    app, manager = await _build_app_for_spec(_harness_spec("antigravity-native"))
+    elicitation_id = ELICIT_ID if runner_owned else "elicit_agy_" + "a" * 32
+    parked = pending_approvals.register(elicitation_id) if runner_owned else None
+    try:
+        async with _runner_client(app) as client:
+            created = await client.post(
+                "/v1/sessions", json={"session_id": SESSION, "agent_id": "agent"}
+            )
+            assert created.status_code == 201, created.text
+            response = await client.post(
+                f"/v1/sessions/{SESSION}/events",
+                json={
+                    "type": "approval",
+                    "data": {"elicitation_id": elicitation_id, "action": "decline"},
+                },
+            )
+            assert response.status_code in (200, 204), response.text
+        if parked is not None:
+            assert parked.done() and not parked.result().approved
+        assert [event["type"] for event in manager._client.patched_events] == ["approval"]
+    finally:
+        pending_approvals.cleanup(elicitation_id)

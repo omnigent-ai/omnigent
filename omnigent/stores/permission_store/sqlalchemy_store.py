@@ -6,12 +6,23 @@ import collections
 import os
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar, cast
 
-from sqlalchemy import String, case, delete, exists, func, literal, select, union_all, update
+from sqlalchemy import (
+    String,
+    case,
+    delete,
+    exists,
+    func,
+    literal,
+    or_,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -52,13 +63,16 @@ from omnigent.entities import (
     WorkflowPermission,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.factory.managed_tasks import managed_task_header_message
 from omnigent.server import session_sharing
 from omnigent.server.auth import (
     LEVEL_OWNER,
+    LEVEL_RANKS,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
     effective_admin,
+    level_rank,
+    level_satisfies,
 )
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.permission_store import (
@@ -102,8 +116,10 @@ _RESERVED_GRANTEES = frozenset({RESERVED_USER_PUBLIC, RESERVED_USER_LOCAL})
 # revoke can be up to the TTL late elsewhere; that window is LEVEL_EDIT only —
 # the destructive stop/kill path re-gates LEVEL_OWNER separately, and a deleted
 # session still 404s on its uncached conversation read. Entries are keyed by
-# (conversation_id, user_id):
-# conversation ids are globally unique, so eviction needs no workspace context,
+# (conversation_id, workspace_id, user_id): a session id can repeat across workspaces
+# (two imports of one external session), so a decision in one never serves another.
+# Eviction drops a session id's entries in every workspace, so it needs no workspace
+# context,
 # and the map is an LRU bounded by a hard entry cap so a long-lived replica
 # cannot grow it without limit (resolve_access is on the snapshot path too, not
 # just the hot event path). Set the TTL env to 0 to disable (zero overhead).
@@ -111,7 +127,7 @@ _RESOLVE_ACCESS_CACHE_TTL_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_TTL_S"
 _DEFAULT_RESOLVE_ACCESS_CACHE_TTL_S = 5.0
 _RESOLVE_ACCESS_CACHE_MAX_ENTRIES_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_MAX_ENTRIES"
 _DEFAULT_RESOLVE_ACCESS_CACHE_MAX_ENTRIES = 50_000
-_ResolveAccessCacheKey = tuple[str, str, str | None]
+_ResolveAccessCacheKey = tuple[str, int, str, str | None]
 
 
 @dataclass(slots=True)
@@ -183,6 +199,18 @@ def _to_entity(row: SqlSessionPermission) -> SessionPermission:
     )
 
 
+def _session_grant_level_probe(user_id: str, conversation_id: str) -> ColumnElement[int]:
+    return (
+        select(SqlSessionPermission.level)
+        .where(
+            SqlSessionPermission.workspace_id == current_workspace_id(),
+            SqlSessionPermission.user_id == user_id,
+            SqlSessionPermission.conversation_id == conversation_id,
+        )
+        .scalar_subquery()
+    )
+
+
 def _upsert_grant(
     dialect: str,
     model: (type[SqlSessionPermission] | type[SqlScheduledTaskShare] | type[SqlWorkflowShare]),
@@ -218,7 +246,12 @@ def _upsert_grant(
             .values(**key, level=level)
             .on_conflict_do_nothing(index_elements=key_columns)
         )
-    next_level = case((model.level < level, level), else_=model.level) if ensure_minimum else level
+    if ensure_minimum:
+        # Rank in SQL too: a raw compare would treat Comment (5) as above Edit and Manage.
+        stored_rank = case(LEVEL_RANKS, value=model.level, else_=0)
+        next_level = case((stored_rank < level_rank(level), level), else_=model.level)
+    else:
+        next_level = level
     if dialect == "sqlite":
         return (
             sqlite_insert(model)
@@ -311,7 +344,9 @@ def _lock_live_scheduled_task(session: Session, scheduled_task_id: str, grantee:
             "An automation's owner cannot be granted access to it.",
             code=ErrorCode.INVALID_INPUT,
         )
-    manager_marker_policy(row[2], "share")
+    message = managed_task_header_message(row[2], "share")
+    if message is not None:
+        raise OmnigentError(message, code=ErrorCode.FORBIDDEN)
 
 
 def _lock_workflow(session: Session, workflow_id: str, grantee: str) -> None:
@@ -700,10 +735,10 @@ class SqlAlchemyPermissionStore(PermissionStore):
             immediate=True,
         )
         # resolve_access cache (see _RESOLVE_ACCESS_CACHE_TTL_ENV). An LRU keyed
-        # (conversation_id, user_id, account_generation) -> (expiry, access). IDs are
-        # globally unique, so grant/revoke can drop a whole session's entries —
-        # including the shared __public__ grant, which affects every user of
-        # that session — without depending on the ambient workspace context.
+        # (conversation_id, workspace_id, user_id, account_generation) -> (expiry, access).
+        # Grant/revoke drop a session id's entries in every workspace — including the
+        # shared __public__ grant, which affects every user of that session — without
+        # depending on the ambient workspace context.
         # The hard entry cap bounds memory on a long-lived replica. Per store
         # instance, so each replica caches independently and tests get a fresh
         # cache with each store. ``_resolve_cache_clock`` is injectable for
@@ -989,9 +1024,15 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
 
     def list_for_sessions(
-        self, conversation_ids: list[str], *, user_id: str | None = None
+        self,
+        conversation_ids: list[str],
+        *,
+        user_id: str | None = None,
+        after_user_ids: Mapping[str, str] | None = None,
     ) -> dict[str, list[SessionPermission]]:
-        """Return all grants for multiple sessions.  See base class for contract."""
+        """Return grants, applying ``conversation_id != root OR user_id > last``
+        for each bound in ``after_user_ids``. See base class for contract.
+        """
         if not conversation_ids:
             return {}
         with self._session("list_permissions_for_sessions") as session:
@@ -1008,6 +1049,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
                             if user_id is not None
                             else []
                         ),
+                        *(
+                            or_(
+                                SqlSessionPermission.conversation_id != conversation_id,
+                                SqlSessionPermission.user_id > last_user_id,
+                            )
+                            for conversation_id, last_user_id in (after_user_ids or {}).items()
+                            if conversation_id in conversation_ids
+                        ),
                     )
                 )
                 .scalars()
@@ -1015,6 +1064,40 @@ class SqlAlchemyPermissionStore(PermissionStore):
             ]
         result: dict[str, list[SessionPermission]] = {cid: [] for cid in conversation_ids}
         for entity in entities:
+            result[entity.conversation_id].append(entity)
+        return result
+
+    def list_direct_for_sessions_limited(
+        self, conversation_ids: Sequence[str], *, limit: int
+    ) -> dict[str, list[SessionPermission]]:
+        """Return at most *limit* direct grants per session, by user id, in one statement.
+
+        Each session reads its own bounded range of ``ix_session_permissions_conversation_id``.
+        """
+        ids = list(dict.fromkeys(conversation_ids))
+        if not ids:
+            return {}
+        workspace = current_workspace_id()
+        windows = [
+            select(
+                select(SqlSessionPermission)
+                .where(
+                    SqlSessionPermission.workspace_id == workspace,
+                    SqlSessionPermission.conversation_id == conversation_id,
+                )
+                .order_by(SqlSessionPermission.user_id)
+                .limit(limit)
+                .subquery()
+            )
+            for conversation_id in ids
+        ]
+        query = select(SqlSessionPermission).from_statement(union_all(*windows))
+        with self._session("list_bounded_permissions_for_sessions") as session:
+            entities = [_to_entity(row) for row in session.scalars(query)]
+        result: dict[str, list[SessionPermission]] = {
+            conversation_id: [] for conversation_id in ids
+        }
+        for entity in sorted(entities, key=lambda grant: grant.user_id):
             result[entity.conversation_id].append(entity)
         return result
 
@@ -1159,6 +1242,28 @@ class SqlAlchemyPermissionStore(PermissionStore):
         }
         return {user_id: name for user_id, name in found.items() if name is not None}
 
+    def account_registration_state(self, user_id: str) -> tuple[str | None, bool]:
+        """One primary-key read for the registration and whether the account is gone.
+
+        Same answers as the three batch reads it replaces: a deleted row is gone with no
+        registration; a live row the request didn't authenticate as (its generation differs
+        from the captured one) names none and is gone; otherwise the row's own registration.
+        """
+        with self._session("read_account_registration_state") as session:
+            row = session.execute(
+                select(SqlUser.created_at, SqlUser.deleted_at, SqlUser.account_generation).where(
+                    SqlUser.workspace_id == current_workspace_id(), SqlUser.id == user_id
+                )
+            ).one_or_none()
+        if row is None:
+            return None, False
+        if row.deleted_at is not None:
+            return None, True
+        generation = account_generation(user_id)
+        if generation is not None and row.account_generation != generation:
+            return None, True
+        return account_registration(row.created_at), False
+
     def user_exists(self, user_id: str) -> bool:
         """Check for a user row. See base class for contract."""
         with self._session("select_user_exists") as session:
@@ -1233,12 +1338,13 @@ class SqlAlchemyPermissionStore(PermissionStore):
             return False
 
         grant = self.get(user_id, conversation_id)
-        if grant is not None and grant.level >= required_level:
+        if grant is not None and level_satisfies(grant.level, required_level):
             return True
 
         public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
-        public_level = effective_public_level(public_grant.level if public_grant else None)
-        if public_level is not None and public_level >= required_level:
+        if level_satisfies(
+            effective_public_level(public_grant.level if public_grant else None), required_level
+        ):
             return True
 
         return False
@@ -1262,13 +1368,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
         else:
             # Scalar probes preserve database collation semantics for principal ids.
             probes = [
-                select(SqlSessionPermission.level)
-                .where(
-                    SqlSessionPermission.workspace_id == current_workspace_id(),
-                    SqlSessionPermission.user_id == principal,
-                    SqlSessionPermission.conversation_id == conversation_id,
-                )
-                .scalar_subquery()
+                _session_grant_level_probe(principal, conversation_id)
                 for principal in (user_id, RESERVED_USER_PUBLIC)
             ]
             with self._session("get_permission_level") as session:
@@ -1281,12 +1381,12 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
             if level is not None
         ]
-        return max(levels) if levels else None
+        return max(levels, key=level_rank) if levels else None
 
     def _resolve_cache_lookup(self, conversation_id: str, user_id: str) -> ResolvedAccess | None:
         """Return a live cached resolve_access result, or ``None`` on miss/expiry."""
         now = self._resolve_cache_clock()
-        key = (conversation_id, user_id, account_generation(user_id))
+        key = (conversation_id, current_workspace_id(), user_id, account_generation(user_id))
         with self._resolve_cache_lock:
             entry = self._resolve_cache.get(key)
             if entry is None:
@@ -1330,7 +1430,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
         be stored on top of the eviction it already performed. Enforces the LRU
         entry cap so the cache cannot grow without bound on a long-lived replica.
         """
-        key = (conversation_id, user_id, account_generation(user_id))
+        key = (conversation_id, current_workspace_id(), user_id, account_generation(user_id))
         expiry = self._resolve_cache_clock() + self._resolve_cache_ttl_s
         with self._resolve_cache_lock:
             if generation != self._resolve_cache_generation:
@@ -1389,27 +1489,29 @@ class SqlAlchemyPermissionStore(PermissionStore):
             # below are being fetched makes this result unstorable, so a write
             # committed mid-read can't be undone by a stale positive.
             generation = self._resolve_cache_generation_now()
-        # One session = one connection checkout + transaction. Against a
-        # remote DB (Lakebase) this is the round-trip that matters; the three
-        # primary-key reads below pipeline on the same connection rather than
-        # paying three separate checkout/BEGIN/COMMIT cycles (which is what
-        # calling is_admin + check_access + get_permission_level separately
-        # did — see the GET /v1/sessions/{id} snapshot path).
+        # Scalar primary-key probes share one round trip without loading account
+        # payloads or comparing database principal ids in Python.
+        admin_probe = (
+            select(SqlUser.is_admin)
+            .where(
+                SqlUser.workspace_id == workspace_id,
+                SqlUser.id == user_id,
+                SqlUser.deleted_at.is_(None),
+            )
+            .scalar_subquery()
+        )
         with self._session("resolve_access") as session:
-            user_row = session.get(SqlUser, (workspace_id, user_id))
-            user_grant = session.get(
-                SqlSessionPermission, (workspace_id, user_id, conversation_id)
-            )
-            public_grant = session.get(
-                SqlSessionPermission,
-                (workspace_id, RESERVED_USER_PUBLIC, conversation_id),
-            )
+            is_admin, user_level, public_level = session.execute(
+                select(
+                    admin_probe,
+                    _session_grant_level_probe(user_id, conversation_id),
+                    _session_grant_level_probe(RESERVED_USER_PUBLIC, conversation_id),
+                )
+            ).one()
             access = ResolvedAccess(
-                is_admin=user_row is not None
-                and user_row.deleted_at is None
-                and user_row.is_admin,
-                user_grant_level=user_grant.level if user_grant is not None else None,
-                public_grant_level=public_grant.level if public_grant is not None else None,
+                is_admin=bool(is_admin),
+                user_grant_level=user_level,
+                public_grant_level=public_level,
             )
         # Cache only a positive standing: a no-access result is left uncached so
         # a freshly granted user is authorized on their next request, not after
@@ -1526,6 +1628,30 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 limit=limit,
                 after_user_id=after_user_id,
             )
+
+    def scheduled_task_ids_with_grants(
+        self, scheduled_task_ids: Collection[str]
+    ) -> frozenset[str]:
+        """Return the requested task ids with grants, probing one share row per task."""
+        ids = list(dict.fromkeys(scheduled_task_ids))
+        if not ids:
+            return frozenset()
+        workspace = current_workspace_id()
+        probes = [
+            select(
+                select(SqlScheduledTaskShare.scheduled_task_id)
+                .where(
+                    SqlScheduledTaskShare.workspace_id == workspace,
+                    SqlScheduledTaskShare.scheduled_task_id == task_id,
+                )
+                .limit(1)
+                .subquery()
+                .c.scheduled_task_id
+            )
+            for task_id in ids
+        ]
+        with self._session("find_shared_scheduled_tasks") as session:
+            return frozenset(session.scalars(union_all(*probes)))
 
     def resolve_scheduled_task_access(
         self,

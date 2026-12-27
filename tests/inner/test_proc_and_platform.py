@@ -8,6 +8,7 @@ file runs on both Linux CI and a Windows box.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import signal
@@ -373,6 +374,58 @@ def test_process_create_time_is_stable_for_a_live_process() -> None:
         assert _proc.process_create_time(proc.pid) == identity
     finally:
         _proc.kill_tree(proc)
+        proc.wait(timeout=5)
+
+
+def _machine_wide_scan(*_args: object, **_kwargs: object) -> list[psutil.Process]:
+    raise AssertionError("listed children by scanning every process on the machine")
+
+
+@pytest.mark.skipif(
+    not os.path.exists(f"/proc/{os.getpid()}/task/{os.getpid()}/children"),
+    reason="needs Linux per-thread children lists",
+)
+def test_direct_child_pids_reads_only_this_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Children spawned from the main and a worker thread are listed without a machine scan."""
+    import threading
+
+    procs = [subprocess.Popen(_spin_cmd())]
+    worker = threading.Thread(target=lambda: procs.append(subprocess.Popen(["true"])))
+    worker.start()
+    worker.join()
+    procs[1].wait(timeout=5)  # an exited, reaped child must drop out
+    zombie = subprocess.Popen(["true"])
+    deadline = time.monotonic() + 5
+    while psutil.Process(zombie.pid).status() != psutil.STATUS_ZOMBIE:
+        assert time.monotonic() < deadline, "child never exited"
+        time.sleep(0.01)
+    monkeypatch.setattr(psutil.Process, "children", _machine_wide_scan)
+    try:
+        child_pids = _proc.direct_child_pids()
+        assert procs[0].pid in child_pids
+        assert zombie.pid in child_pids
+        assert procs[1].pid not in child_pids
+    finally:
+        procs[0].kill()
+        procs[0].wait(timeout=5)
+        zombie.wait(timeout=5)
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("unreadable", ["no_children_lists", "read_error"])
+def test_direct_child_pids_falls_back_to_psutil(
+    monkeypatch: pytest.MonkeyPatch, unreadable: str
+) -> None:
+    if unreadable == "no_children_lists":
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: None)
+    else:
+        monkeypatch.setattr(_proc, "_proc_children_root", lambda: "/proc")
+        monkeypatch.setattr(_proc, "_proc_child_pids", lambda _procfs, _pid: None)
+    proc = subprocess.Popen(_spin_cmd())
+    try:
+        assert proc.pid in _proc.direct_child_pids()
+    finally:
+        proc.kill()
         proc.wait(timeout=5)
 
 
@@ -871,6 +924,45 @@ def test_helper_env_keeps_systemroot_so_child_can_import_asyncio() -> None:
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("env_filter", ["agent", "runner", "helper"])
+def test_programdata_survives_env_filters(env_filter: str) -> None:
+    from omnigent.host.connect import _build_runner_env
+    from omnigent.inner.agent_env import clean_agent_env
+    from omnigent.inner.os_env import build_helper_env
+    from omnigent.inner.sandbox import SandboxPolicy
+
+    source = {
+        "PATH": r"C:\Windows\System32",
+        "SYSTEMROOT": r"C:\Windows",
+        "PROGRAMDATA": r"C:\ProgramData",
+        "SOME_SECRET_TOKEN": "x",
+    }
+    if env_filter == "agent":
+        env = clean_agent_env(source=source)
+    elif env_filter == "runner":
+        env = _build_runner_env(
+            base_env=source,
+            server_url="http://x",
+            runner_id="r1",
+            binding_token="t",
+            workspace=".",
+            parent_pid=os.getpid(),
+        )
+    else:
+        policy = SandboxPolicy(
+            backend_type="none",
+            active=True,
+            read_roots=None,
+            write_roots=[],
+            write_files=[],
+            allow_network=True,
+        )
+        env = build_helper_env(source, policy)
+
+    assert env["PROGRAMDATA"] == source["PROGRAMDATA"]
+    assert "SOME_SECRET_TOKEN" not in env
+
+
 @pytest.mark.windows_only
 def test_parent_death_watchdog_does_not_false_fire_on_windows() -> None:
     # Regression: on Windows os.getppid() does not match the spawner (the venv
@@ -941,17 +1033,136 @@ def test_resolve_cli_binary_falls_back_to_global_dir(monkeypatch, tmp_path):
     """A binary off PATH is still found in a common global install dir.
 
     This is the nvm case: the host daemon's frozen PATH omits the bin dir,
-    but the binary is present on disk.
+    but the binary is present on disk. It is a POSIX scenario: Windows never
+    resolves an extensionless file.
     """
     fallback_dir = tmp_path / "bin"
     fallback_dir.mkdir()
     tool = fallback_dir / "tool"
     tool.write_text("#!/bin/sh\n")
     tool.chmod(0o755)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", False)
     monkeypatch.delenv("OMNIGENT_TESTCLI_PATH", raising=False)
     monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
     monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback_dir,))
     assert _platform.resolve_cli_binary("tool", env_var="OMNIGENT_TESTCLI_PATH") == str(tool)
+
+
+@pytest.mark.parametrize(("name", "ext"), [("claude", ".exe"), ("codex", ".cmd")])
+def test_resolve_cli_binary_fallback_applies_pathext_on_windows(
+    monkeypatch, tmp_path, name: str, ext: str
+):
+    """Windows installs the CLI as ``claude.exe`` / ``codex.cmd``, so the off-PATH
+    fallback must match it the way ``shutil.which`` applies ``PATHEXT`` on PATH.
+    A single lowercase PATHEXT entry keeps the probe meaningful on a
+    case-sensitive POSIX filesystem."""
+    fallback_dir = tmp_path / ".local" / "bin"
+    fallback_dir.mkdir(parents=True)
+    installed = fallback_dir / f"{name}{ext}"
+    installed.write_text("")
+    installed.chmod(0o755)
+    frozen_path = tmp_path / "daemon-path"
+    frozen_path.mkdir()
+    monkeypatch.setenv("PATH", str(frozen_path))
+    monkeypatch.setenv("PATHEXT", ext)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback_dir,))
+    assert _platform.resolve_cli_binary(name) == str(installed)
+
+
+def test_resolve_cli_binary_windows_fallback_prefers_pathext_match_over_bare_name(
+    monkeypatch, tmp_path
+):
+    """npm drops a bare ``codex`` sh shim beside ``codex.cmd``; like ``shutil.which``,
+    the Windows ladder must return the launchable ``.cmd`` rather than the shim."""
+    fallback_dir = tmp_path / "npm-global" / "bin"
+    fallback_dir.mkdir(parents=True)
+    for shim in ("codex", "codex.cmd"):
+        (fallback_dir / shim).write_text("")
+        (fallback_dir / shim).chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".com;.exe;.bat;.cmd")
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (fallback_dir,))
+    assert _platform.resolve_cli_binary("codex") == str(fallback_dir / "codex.cmd")
+
+
+def test_resolve_cli_binary_windows_bare_name_never_shadows_a_later_dir(monkeypatch, tmp_path):
+    """A bare ``codex`` shim in an earlier fallback dir must not hide ``codex.cmd`` in a
+    later one: ``shutil.which`` with ``X_OK`` never returns an extensionless file."""
+    early_dir = tmp_path / ".local" / "bin"
+    late_dir = tmp_path / ".npm-global" / "bin"
+    for directory, shim in ((early_dir, "codex"), (late_dir, "codex.cmd")):
+        directory.mkdir(parents=True)
+        (directory / shim).write_text("")
+        (directory / shim).chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".com;.exe;.bat;.cmd")
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (early_dir, late_dir))
+    assert _platform.resolve_cli_binary("codex") == str(late_dir / "codex.cmd")
+
+
+@pytest.mark.parametrize("pathext", [".COM;.EXE;.BAT;.CMD", ".COM;.EXE.;."])
+def test_resolve_cli_binary_windows_fallback_prefers_explicit_extension(
+    monkeypatch, tmp_path, pathext
+):
+    """A configured ``claude.exe`` resolves to itself, not to a ``claude.exe.EXE`` beside it.
+    Trailing dots in ``PATHEXT`` are ignored, and a lone ``.`` admits no extensionless shim."""
+    installed = tmp_path / "claude.exe"
+    for path in (installed, tmp_path / "claude.exe.EXE", tmp_path / "codex"):
+        path.write_text("")
+        path.chmod(0o755)
+    monkeypatch.setenv("PATHEXT", pathext)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
+    assert _platform.resolve_cli_binary("claude.exe") == str(installed)
+    assert _platform.resolve_cli_binary("codex") is None
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_cli_fallback_dirs_skip_drive_root_dirs_on_windows(monkeypatch, tmp_path, windows: bool):
+    """On Windows ``/usr/local/bin`` is ``C:\\usr\\local\\bin``, which any local user can
+    create, so only home-based dirs are probed there; POSIX keeps both system dirs."""
+    monkeypatch.setattr(_platform, "IS_WINDOWS", windows)
+    monkeypatch.setattr(_platform.Path, "home", lambda: tmp_path)
+    dirs = _platform._cli_fallback_dirs()
+    system_dirs = {Path("/usr/local/bin"), Path("/opt/homebrew/bin")}
+    if windows:
+        assert all(directory.is_relative_to(tmp_path) for directory in dirs)
+    else:
+        assert system_dirs <= set(dirs)
+
+
+@pytest.mark.parametrize("pathext", [None, ""])
+def test_resolve_cli_binary_windows_fallback_defaults_pathext(monkeypatch, tmp_path, pathext):
+    """An unset or empty ``PATHEXT`` falls back to the standard executable
+    extensions, as ``shutil.which`` does."""
+    installed = tmp_path / "claude.EXE"
+    installed.write_text("")
+    installed.chmod(0o755)
+    if pathext is None:
+        monkeypatch.delenv("PATHEXT", raising=False)
+    else:
+        monkeypatch.setenv("PATHEXT", pathext)
+    monkeypatch.setattr(_platform, "IS_WINDOWS", True)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
+    assert _platform.resolve_cli_binary("claude") == str(installed)
+
+
+def test_resolve_cli_binary_posix_fallback_keeps_bare_name(monkeypatch, tmp_path):
+    """The ``PATHEXT`` expansion is Windows-only: on POSIX a ``claude.EXE`` with no
+    bare ``claude`` beside it stays unresolved."""
+    shim = tmp_path / "claude.EXE"
+    shim.write_text("")
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATHEXT", ".COM;.EXE;.CMD")
+    monkeypatch.setattr(_platform, "IS_WINDOWS", False)
+    monkeypatch.setattr(_platform.shutil, "which", lambda name: None)
+    monkeypatch.setattr(_platform, "_cli_fallback_dirs", lambda: (tmp_path,))
+    assert _platform.resolve_cli_binary("claude") is None
 
 
 def test_resolve_cli_binary_returns_none_when_absent(monkeypatch, tmp_path):
@@ -1093,3 +1304,199 @@ def test_process_age_ms_is_none_when_the_process_is_unreadable(
     monkeypatch.setattr("psutil.Process", _Process)
 
     assert _proc.process_age_ms() is None
+
+
+@pytest.mark.asyncio
+async def test_pi_gateway_auth_helper_runs_and_kills_tree_cross_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pi's gateway auth helper runs under the platform shell and reaps its tree on timeout."""
+    import shutil
+
+    from omnigent.inner import pi_executor
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+    from omnigent.onboarding.provider_config import FamilyConfig
+    from omnigent.runtime.workflow import _provider_auth_command
+
+    quoted_token = "tok with 'quotes' & $var %TEMP%"
+    family = FamilyConfig(base_url="https://gateway.invalid/openai", api_key=quoted_token)
+    assert (
+        await pi_executor._fetch_shell_command_token(_provider_auth_command(family))
+        == quoted_token
+    )
+
+    if shutil.which("sh") is not None:
+        fake_bin = tmp_path / "fake_bin"
+        fake_bin.mkdir()
+        for tool_name in ("databricks", "jq"):
+            fake_tool = fake_bin / tool_name
+            fake_tool.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake_tool.chmod(0o755)
+        with monkeypatch.context() as bearer_env:
+            bearer_env.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+            bearer_env.setenv("DATABRICKS_BEARER", "tok-from-bearer")
+            assert (
+                await pi_executor._fetch_shell_command_token(
+                    databricks_bearer_token_command("https://example.invalid")
+                )
+                == "tok-from-bearer"
+            )
+
+    if _platform.IS_POSIX:
+        stderr_child_pid_file = tmp_path / "stderr_child.pid"
+        try:
+            assert (
+                await pi_executor._fetch_shell_command_token(
+                    f"sleep 2 >/dev/null & echo $! > '{stderr_child_pid_file}'; "
+                    "printf review-token",
+                    timeout_s=0.5,
+                )
+                == "review-token"
+            )
+        finally:
+            if stderr_child_pid_file.exists():
+                stderr_pid = int(stderr_child_pid_file.read_text(encoding="utf-8").strip())
+                if _proc.process_alive(stderr_pid):
+                    with contextlib.suppress(psutil.Error, OSError):
+                        psutil.Process(stderr_pid).kill()
+
+    py = f'"{sys.executable}"'
+    assert (
+        await pi_executor._fetch_shell_command_token(f"{py} -c \"print('tok-123')\"") == "tok-123"
+    )
+
+    async def _assert_cancel_kills_descendant(pid_path: Path) -> None:
+        task = asyncio.create_task(
+            pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{pid_path.as_posix()}').write_text("
+                "str(p.pid), encoding='utf-8')\"",
+                timeout_s=10.0,
+            )
+        )
+        try:
+            wait_deadline = time.monotonic() + 5.0
+            while not pid_path.exists() and time.monotonic() < wait_deadline:
+                await asyncio.sleep(0.05)
+            assert pid_path.exists()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            cancelled_pid = int(pid_path.read_text(encoding="utf-8").strip())
+            kill_deadline = time.monotonic() + 2.0
+            while _proc.process_alive(cancelled_pid) and time.monotonic() < kill_deadline:
+                await asyncio.sleep(0.05)
+            assert not _proc.process_alive(cancelled_pid)
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            if pid_path.exists():
+                cancelled_pid = int(pid_path.read_text(encoding="utf-8").strip())
+                if _proc.process_alive(cancelled_pid):
+                    with contextlib.suppress(psutil.Error, OSError):
+                        psutil.Process(cancelled_pid).kill()
+
+    if _platform.IS_WINDOWS:
+        with monkeypatch.context() as no_sh:
+            no_sh.setattr(pi_executor.shutil, "which", lambda _: None)
+            assert (
+                await pi_executor._fetch_shell_command_token(f"{py} -c \"print('tok-cmd')\"")
+                == "tok-cmd"
+            )
+            await _assert_cancel_kills_descendant(tmp_path / "cmd_cancel_child.pid")
+    else:
+        await _assert_cancel_kills_descendant(tmp_path / "posix_cancel_child.pid")
+
+    with pytest.raises(OSError, match="command failed") as failed:
+        await pi_executor._fetch_shell_command_token(
+            f"{py} -c \"import sys; print('secret'); "
+            "print('secret', file=sys.stderr); sys.exit(1)\""
+        )
+    assert "secret" not in str(failed.value)
+
+    with pytest.raises(OSError, match="empty token"):
+        await pi_executor._fetch_shell_command_token(f"{py} -c \"print('   ')\"")
+
+    pid_file = tmp_path / "grandchild.pid"
+    started = time.monotonic()
+    try:
+        with pytest.raises(OSError, match="timed out"):
+            await pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys, time; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{pid_file.as_posix()}').write_text(str(p.pid), encoding='utf-8'); "
+                'time.sleep(30)"',
+                timeout_s=1.5,
+            )
+        assert time.monotonic() - started < 10.0
+        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while _proc.process_alive(grandchild_pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _proc.process_alive(grandchild_pid)
+    finally:
+        if pid_file.exists():
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if _proc.process_alive(grandchild_pid):
+                with contextlib.suppress(psutil.Error, OSError):
+                    psutil.Process(grandchild_pid).kill()
+
+    exited_pid_file = tmp_path / "exited_parent_child.pid"
+    started = time.monotonic()
+    try:
+        with pytest.raises(OSError, match="timed out"):
+            await pi_executor._fetch_shell_command_token(
+                f'{py} -c "import pathlib, subprocess, sys; '
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"pathlib.Path('{exited_pid_file.as_posix()}').write_text("
+                "str(p.pid), encoding='utf-8')\"",
+                timeout_s=1.5,
+            )
+        assert time.monotonic() - started < 10.0
+        orphan_pid = int(exited_pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while _proc.process_alive(orphan_pid) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _proc.process_alive(orphan_pid)
+    finally:
+        if exited_pid_file.exists():
+            orphan_pid = int(exited_pid_file.read_text(encoding="utf-8").strip())
+            if _proc.process_alive(orphan_pid):
+                with contextlib.suppress(psutil.Error, OSError):
+                    psutil.Process(orphan_pid).kill()
+
+
+@pytest.mark.windows_only
+def test_claude_bridge_accepts_long_path_when_tempdir_is_short_alias(tmp_path: Path) -> None:
+    """Claude bridge normalizes an 8.3 short TEMP root to match resolved long bridge paths."""
+    import ctypes
+
+    long_temp = (tmp_path / "long_temp_directory_name").resolve()
+    long_temp.mkdir()
+    buf = ctypes.create_unicode_buffer(1024)
+    kernel32 = ctypes.windll.kernel32
+    length = kernel32.GetShortPathNameW(str(long_temp), buf, len(buf))
+    short_temp = buf.value if length else ""
+    if not short_temp or short_temp == str(long_temp):
+        pytest.skip("volume does not expose an 8.3 short alias for temp paths")
+
+    target = long_temp / f"omnigent-{_platform.stable_user_id()}" / "claude-native" / "case"
+    env = {**os.environ, "TEMP": short_temp, "TMP": short_temp}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from pathlib import Path; "
+            "from omnigent.harnesses.claude_native import bridge; "
+            f"bridge._ensure_secure_dir(Path(r'{target}'))",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert target.is_dir()

@@ -22,9 +22,12 @@ from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE,
+    CLAUDE_INSTRUCTIONS_UPDATE_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
+    CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
     _offset_after_last_main_reply,
     approval_wait_marker_path,
+    declined_project_mcp_warning,
     hold_approval_wait_marker,
     read_active_session_id,
     read_bridge_id,
@@ -42,6 +45,7 @@ from omnigent.native.elicitation_reattach import (
     HELD_POLL_READ_TIMEOUT_S,
     PRE_RESOLVED_ELICITATION_TTL_S,
 )
+from omnigent.util.json_serialization import json_value_is_unencodable
 
 # The observer path (the default, most frequent invocation — Claude blocks
 # on it per Stop/UserPromptSubmit/TaskCreated/...) must not pay the
@@ -76,6 +80,9 @@ _PERMISSION_DEADLINE_MARGIN_S = 60.0
 # A question stops retrying a lost poll this long before the server drops an
 # answer submitted meanwhile, leaving time for the last re-POST to claim it.
 _QUESTION_ANSWER_WINDOW_MARGIN_S = 30.0
+_TRAILING_RELAY_DETAIL = (
+    "The policy relay serves a previous session and no direct policy route is configured."
+)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -187,8 +194,12 @@ def main(argv: list[str] | None = None) -> int:
         return _main_evaluate_policy(raw_argv[1:])
     if raw_argv and raw_argv[0] == "route-turn":
         return _main_route_turn(raw_argv[1:])
-    if raw_argv and raw_argv[0] in ("framework-context", "startup-context"):
-        return _main_framework_context(raw_argv[1:], startup=raw_argv[0] == "startup-context")
+    if raw_argv and raw_argv[0] in ("framework-context", "startup-context", "instructions-update"):
+        return _main_framework_context(
+            raw_argv[1:],
+            startup=raw_argv[0] == "startup-context",
+            instructions_update=raw_argv[0] == "instructions-update",
+        )
     # Backwards compat: older bridge dirs may still reference the
     # pre-tool-use subcommand before the terminal is restarted.
     if raw_argv and raw_argv[0] == "pre-tool-use":
@@ -268,10 +279,20 @@ def record_hook_payload(
             f"omnigent claude hook: failed to record hook: {exc}",
             file=sys.stderr if diagnostics is None else diagnostics,
         )
+    if payload.get("hook_event_name") != "SessionStart":
+        return None
+    # Claude Code shows a SessionStart systemMessage in the terminal, the only channel a daemon
+    # launch has.
+    notices: list[str] = []
     url = _conversation_url_for_active_session(bridge_dir, conversation_url)
-    if url and payload.get("hook_event_name") == "SessionStart":
-        return {"systemMessage": f"Open this session in Omnigent: {url}"}
-    return None
+    if url:
+        notices.append(f"Open this session in Omnigent: {url}")
+    declined = declined_project_mcp_warning(bridge_dir)
+    if declined:
+        notices.append(declined)
+    if not notices:
+        return None
+    return {"systemMessage": "\n".join(notices)}
 
 
 def _annotate_resume_session_context(bridge_dir: Path, payload: dict[str, object]) -> None:
@@ -642,6 +663,18 @@ def _create_fork_replacement_session(
     new_session_id = forked.get("id")
     if not isinstance(new_session_id, str) or not new_session_id:
         raise RuntimeError("fork replacement session response did not include id")
+
+    # The fork may carry no bridge id; without the live terminal's, binding the
+    # runner launches a second Claude beside it and the transfer is refused.
+    from omnigent.server_rejection import send_waiting_out_rate_limits
+
+    label_resp = send_waiting_out_rate_limits(
+        lambda: client.patch(
+            f"{ap_server_url}/v1/sessions/{url_component(new_session_id)}",
+            json={"labels": {BRIDGE_ID_LABEL_KEY: read_bridge_id(bridge_dir) or old_session_id}},
+        )
+    )
+    label_resp.raise_for_status()
 
     if isinstance(runner_id, str) and runner_id:
         bind_resp = client.patch(
@@ -1043,6 +1076,19 @@ def _main_mcp_elicitation(argv: list[str]) -> int:
         return 0
     if not isinstance(payload, dict):
         return 0
+    if _payload_is_unencodable(payload):
+        # Decline rather than raise: an encoding failure must not strand the
+        # elicitation without a verdict.
+        print(
+            "omnigent claude elicitation hook: payload cannot be encoded; declining",
+            file=sys.stderr,
+        )
+        sys.stdout.write(
+            json.dumps(
+                {"hookSpecificOutput": {"hookEventName": "Elicitation", "action": "decline"}}
+            )
+        )
+        return 0
     bridge_dir = Path(args.bridge_dir)
     session_id = read_active_session_id(bridge_dir)
     config = read_permission_hook_config(bridge_dir)
@@ -1072,6 +1118,28 @@ def _main_mcp_elicitation(argv: list[str]) -> int:
     if response is not None and response.content:
         sys.stdout.write(response.text)
     return 0
+
+
+# A payload UTF-8 can't carry (a lone surrogate) makes the HTTP client raise before anything is
+# sent, so the hook must deny instead of ending without a verdict.
+_UNENCODABLE_TOOL_INPUT_MESSAGE = (
+    "Omnigent denied this tool call: its input holds characters that cannot be sent for approval."
+)
+
+
+def _payload_is_unencodable(payload: object) -> bool:
+    """
+    Return whether httpx could not send a hook payload as a JSON body.
+
+    Mirrors httpx's ``encode_json`` (``allow_nan=False``, UTF-8), so anything
+    the POST would fail on is caught here and denied.
+
+    :param payload: The parsed hook JSON, e.g. ``{"tool_input": {"command": "ls"}}``.
+    :returns: ``True`` for a lone surrogate such as ``"\\ud800"`` or a
+        non-finite number such as ``NaN`` anywhere in it.
+    """
+    # Shared with the relay, so both routes refuse the same pre-execution input.
+    return json_value_is_unencodable(payload)
 
 
 def _main_permission_request(argv: list[str]) -> int:
@@ -1123,6 +1191,23 @@ def _main_permission_request(argv: list[str]) -> int:
         f"{ap_server_url.rstrip('/')}/v1/sessions/"
         f"{url_component(session_id)}/hooks/permission-request"
     )
+    if _payload_is_unencodable(payload):
+        print(
+            "omnigent claude permission hook: tool input cannot be encoded; denying",
+            file=sys.stderr,
+        )
+        decision = {"behavior": "deny", "message": _UNENCODABLE_TOOL_INPUT_MESSAGE}
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PermissionRequest",
+                        "decision": decision,
+                    }
+                }
+            )
+        )
+        return 0
     is_question = payload.get("tool_name") == "AskUserQuestion"
     resp = _post_hook_with_reattach(
         url,
@@ -1226,7 +1311,9 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     from omnigent.native.native_policy_hook import (
         evaluation_response_to_hook_output,
         fail_ask_hook_output,
+        fail_closed_hook_output,
         hook_payload_to_evaluation_request,
+        is_request_encoding_failure,
         policy_hook_deadline,
         policy_hook_reauth,
         post_evaluate_with_retry,
@@ -1276,8 +1363,27 @@ def _main_evaluate_policy(argv: list[str]) -> int:
             sys.stdout.write(json.dumps(out))
         return 0
 
+    # Result-phase events go on to post_evaluate_with_retry, which replaces lone surrogates,
+    # so tool_result policies and state updates still see the result. Pre-execution input
+    # that cannot be sent faithfully is denied here. Judged on the request, not the hook
+    # payload: string arguments are decoded into it, and it drops fields such as transcript_path.
+    if hook_event in ("PreToolUse", "UserPromptSubmit") and _payload_is_unencodable(eval_request):
+        # Deny rather than ask: asking falls back to Claude Code's terminal prompt.
+        out = fail_closed_hook_output(hook_event, "tool input cannot be encoded")
+        if out is not None:
+            sys.stdout.write(json.dumps(out))
+        return 0
+
     # Prefer the relay; fall back to direct server call when relay not yet up.
     relay = read_relay_policy_config(bridge_dir)
+    relay_trails = relay is not None and relay[2] != session_id
+    if relay is not None and relay_trails:
+        print(
+            "omnigent evaluate-policy hook: skipping a relay that serves a previous "
+            f"session (relay session {relay[2]}, current session {session_id})",
+            file=sys.stderr,
+        )
+        relay = None
     if relay:
         relay_url, relay_token, _sid = relay
         url = relay_policy_evaluate_url(relay_url)
@@ -1290,7 +1396,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         config = read_permission_hook_config(bridge_dir)
         ap_server_url = config.get("ap_server_url")
         if not isinstance(ap_server_url, str) or not ap_server_url:
-            return 0
+            return _fail_closed(_TRAILING_RELAY_DETAIL) if relay_trails else 0
         headers = {}
         raw_headers = config.get("ap_auth_headers")
         if isinstance(raw_headers, dict):
@@ -1316,6 +1422,12 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         absolute_deadline=policy_hook_deadline(_CLAUDE_POLICY_HOOK_TIMEOUT_S, hook_started_at),
     )
     if resp is None:
+        if is_request_encoding_failure(api_error):
+            # Deny outright, as for an unencodable payload above.
+            out = fail_closed_hook_output(hook_event, api_error)
+            if out is not None:
+                sys.stdout.write(json.dumps(out))
+            return 0
         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
     if not resp.content:
         print("omnigent evaluate-policy hook: empty Omnigent response", file=sys.stderr)
@@ -1327,10 +1439,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         print("omnigent evaluate-policy hook: malformed Omnigent response", file=sys.stderr)
         return _fail_closed()
 
-    # Through the relay the server evaluated the relay's session, which can
-    # trail a session switch.
-    if relay is None or relay[2] == session_id:
-        policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
+    policy_allow_cache.record(bridge_dir, cache_generation, eval_response, requested_at)
     hook_output = evaluation_response_to_hook_output(hook_event, eval_response)
     if hook_output is not None:
         sys.stdout.write(json.dumps(hook_output))
@@ -1351,23 +1460,47 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def _main_framework_context(argv: list[str], *, startup: bool = False) -> int:
+def _main_framework_context(
+    argv: list[str], *, startup: bool = False, instructions_update: bool = False
+) -> int:
     """Return persistent startup context or consume one pending prompt notice."""
     args = _parse_evaluate_policy_args(argv)
     payload = sys.stdin.read()
     filename = CLAUDE_STARTUP_CONTEXT_FILE if startup else CLAUDE_FRAMEWORK_CONTEXT_FILE
+    if instructions_update:
+        filename = CLAUDE_INSTRUCTIONS_UPDATE_FILE
     path = Path(args.bridge_dir) / filename
     prompt_path = Path(args.bridge_dir) / CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
+    claimed_path = None
     try:
-        text = path.read_text(encoding="utf-8")
+        if instructions_update:
+            claimed = path.with_name(f"{path.name}.{secrets.token_hex(16)}.claimed")
+            os.rename(path, claimed)
+            claimed_path = path = claimed
+        if startup:
+            text = ""
+            with contextlib.suppress(FileNotFoundError):
+                text = path.read_text(encoding="utf-8")
+            with contextlib.suppress(FileNotFoundError):
+                current = (path.parent / CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE).read_text(
+                    encoding="utf-8"
+                )
+                text = "\n\n".join(part for part in (current, text) if part)
+        else:
+            text = path.read_text(encoding="utf-8")
         if not startup:
-            if not _context_matches_prompt(prompt_path, payload):
+            if not instructions_update and not _context_matches_prompt(prompt_path, payload):
                 # Another prompt's context, e.g. one written after Claude queued this prompt.
                 return 0
-            path.unlink(missing_ok=True)
-            prompt_path.unlink(missing_ok=True)
+            if not instructions_update:
+                path.unlink(missing_ok=True)
+                prompt_path.unlink(missing_ok=True)
     except OSError:
         return 0
+    finally:
+        if claimed_path is not None:
+            with contextlib.suppress(OSError):
+                claimed_path.unlink(missing_ok=True)
     if text:
         sys.stdout.write(
             json.dumps(

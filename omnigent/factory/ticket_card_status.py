@@ -21,9 +21,11 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
 from omnigent.factory.stall import (
+    UNTIMED_WAIT_QUIET_SECONDS,
     genuine_activity,
     stall_rules,
     stall_watched,
+    untimed_wait_watched,
 )
 from omnigent.factory.ticket_store import CARD_AGENTS_TOTAL_MAX, CARD_SESSIONS_MAX, parse_id
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_PUBLIC, effective_admin
@@ -317,7 +319,9 @@ def _stall_clocks(
     if link_totals is None:
         return {}
     settings = caller.project.config
-    rules = stall_rules(settings, project_stages(factory_settings(settings)).stages)
+    board = project_stages(factory_settings(settings)).stages
+    rules = stall_rules(settings, board)
+    first_stage = board[0].id if board else ""
     watched = [row for row in rows if row["stage_id"] in rules.watched]
     labels_of = {row["id"]: _stored_labels(row["labels"]) for row in watched}
     if not rules.enabled or not watched:
@@ -329,10 +333,19 @@ def _stall_clocks(
         for label in row["labels"]
         if label.get("key") == "assignee" and label.get("identity_id") and not label.get("removed")
     }
+    # A role's untimed wait is watched only after a day of silence, which the clock shows.
+    quiet = {
+        row["id"]
+        for row in watched
+        if untimed_wait_watched(
+            labels_of[row["id"]], row["stage_id"], first_stage, rules.watched, roles
+        )
+    }
     candidates = [
         row
         for row in watched
-        if stall_watched(
+        if row["id"] in quiet
+        or stall_watched(
             labels_of[row["id"]],
             row["stage_id"],
             rules.watched,
@@ -349,10 +362,10 @@ def _stall_clocks(
     for row in candidates:
         genuine = genuine_activity(activity.get(row["id"], []))
         if genuine is not None:
-            clocks[row["id"]] = {
-                "idle_since": genuine.created_at,
-                "after_s": int(rules.minutes_for(row["stage_id"]) * 60),
-            }
+            after = rules.minutes_for(row["stage_id"]) * 60
+            if row["id"] in quiet:
+                after = max(after, UNTIMED_WAIT_QUIET_SECONDS)
+            clocks[row["id"]] = {"idle_since": genuine.created_at, "after_s": int(after)}
     return clocks
 
 
@@ -385,14 +398,17 @@ def enrich_ticket_page(
     except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
         _logger.warning("Could not read ticket card stall clocks (%s)", type(exc).__name__)
         stalls = {}
+    settings = factory_settings(caller.project.config)
     for row in rows:
         ask = open_ask(
             row["labels"],
             asks.get(row["id"]),
             requested_by=row["requested_by"],
+            stage_id=row["stage_id"],
             owner=caller.project.user_id,
+            settings=settings,
         )
-        row["ask"] = ask.view() if ask is not None else None
+        row["ask"] = ask.view(owner=caller.project.user_id) if ask is not None else None
         agents = (
             [
                 _agent(

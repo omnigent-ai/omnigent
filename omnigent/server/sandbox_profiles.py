@@ -152,7 +152,8 @@ class SandboxProfileCatalog:
             return None
         return [
             {
-                **profile.model_dump(),
+                # Undeclared harnesses stay absent, so existing references are unchanged.
+                **profile.model_dump(exclude_none=True),
                 "provider": provider,
             }
             for profile in profiles
@@ -221,7 +222,7 @@ class SandboxProfileCatalog:
                     "user_id": context.user_id,
                     "workspace_id": context.workspace_id,
                 }
-            ).model_dump()
+            ).model_dump(exclude_none=True)
             return self.validate_snapshot(snapshot, user_id=context.user_id)
         raise HTTPException(
             status_code=422, detail="Sandbox profiles are unavailable for this provider"
@@ -232,7 +233,9 @@ class SandboxProfileCatalog:
     ) -> dict[str, Any]:
         """Recheck authorization for a session's accepted provider reference."""
         try:
-            saved_reference = ProviderProfileSnapshot.model_validate(snapshot).model_dump()
+            saved_reference = ProviderProfileSnapshot.model_validate(snapshot).model_dump(
+                exclude_none=True
+            )
             if saved_reference["user_id"] != profile_context(user_id).user_id:
                 raise HTTPException(
                     status_code=403, detail="Sandbox profile execution identity mismatch"
@@ -506,7 +509,7 @@ class SandboxProfileCatalog:
                                 "user_id": host.user_id,
                                 "workspace_id": profile_context(host.user_id).workspace_id,
                             }
-                        ).model_dump()
+                        ).model_dump(exclude_none=True)
                         try:
                             self.validate_snapshot(
                                 snapshot, user_id=host.user_id, sandbox_id=host.sandbox_id

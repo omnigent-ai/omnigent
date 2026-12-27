@@ -91,6 +91,7 @@ from .sandbox import (
     SandboxBackend,
     SandboxPolicy,
     _check_relative_grant_containment,
+    _contained_relative_grant,
     register_backend,
 )
 
@@ -439,7 +440,17 @@ class BwrapSandboxBackend(SandboxBackend):
             *policy.write_files,
             *_default_readonly_bind_sources(),
         ]
-        roots = [_path_identity(root, follow_symlinks=True) for root in granted]
+        roots = [
+            _path_identity(
+                root,
+                follow_symlinks=True,
+                # The merged /etc/hosts overlay is a launch-time snapshot, so track content edits.
+                track_file_changes=(
+                    policy.tcp_egress_hosts_path is not None and str(root) == "/etc/hosts"
+                ),
+            )
+            for root in granted
+        ]
         interpreter_binds = _ensure_executable_visible(argv, cwd_resolved)
         interpreter_binds += _interpreter_reexpose_after_mask(argv, _tmpfs_mask_dirs(masks))
         return (
@@ -527,13 +538,29 @@ class BwrapSandboxBackend(SandboxBackend):
             os.lseek(_request_fds.hardening_fd, 0, os.SEEK_SET)
 
         policy = self.prepare_launcher_policy(policy)
-        if policy.tcp_egress and policy.tcp_egress_socket_path is None:
+        needs_tcp_broker = bool(
+            policy.tcp_egress
+            or policy.tcp_egress_hosts_path is not None
+            or policy.tcp_egress_loopback_bindings
+        )
+        if needs_tcp_broker and policy.tcp_egress_socket_path is None:
             raise ValueError("tcp_egress requires its parent broker before sandbox launch")
+        hosts_overlay: Path | None = None
+        if policy.tcp_egress_hosts_path is not None:
+            hosts_overlay = Path(policy.tcp_egress_hosts_path)
+            if not hosts_overlay.is_absolute():
+                raise ValueError("tcp_egress_hosts_path must be an absolute path")
+            resolved_hosts = hosts_overlay.resolve(strict=False)
+            for write_root in policy.write_roots:
+                if resolved_hosts.is_relative_to(write_root.resolve(strict=False)):
+                    raise ValueError("tcp_egress_hosts_path must stay outside sandbox write roots")
         cwd_resolved = cwd.resolve(strict=False)
         chdir_target = chdir.resolve(strict=False) if chdir is not None else cwd_resolved
         bwrap_args: list[str] = ["bwrap"]
 
         for path in _default_readonly_bind_sources():
+            if path == "/etc/hosts" and hosts_overlay is not None:
+                continue
             bwrap_args += ["--ro-bind-try", path, path]
 
         # Fresh procfs by default; bind outer /proc where nested sandboxes deny
@@ -597,6 +624,15 @@ class BwrapSandboxBackend(SandboxBackend):
         # caller also added the parent to read_paths or write_paths).
         for fpath in policy.write_files:
             bwrap_args += ["--bind-try", str(fpath), str(fpath)]
+
+        if hosts_overlay is not None:
+            # Bind after read_roots, cwd, and write grants so grants covering /etc or /etc/hosts
+            # cannot shadow the redirect overlay; --ro-bind fails closed if the source is missing.
+            bwrap_args += ["--ro-bind", str(hosts_overlay), "/etc/hosts"]
+
+        # Read-only entries inside a write grant; emitted after it so they win.
+        for path in policy.read_only_paths or []:
+            bwrap_args += ["--ro-bind", str(path), str(path)]
 
         # Mask dotfiles anywhere under cwd OR under any ``read_paths`` /
         # ``write_paths`` root that aren't on the allowlist, plus any
@@ -774,15 +810,15 @@ class BwrapSandboxBackend(SandboxBackend):
            :func:`_bwrap_extra_seccomp_rules` (clone-with-CLONE_NEW*
            mask, clone3 deny, socket family allowlist).
 
-        After seccomp, if the policy carries egress relay config, a
-        TCP-to-Unix relay daemon is started in a background thread so
-        that HTTP clients routed via ``HTTP_PROXY`` can reach the
-        parent's egress proxy through the bind-mounted Unix socket.
+        After seccomp, if the policy carries egress relay config or
+        ``tcp_egress_loopback_bindings``, background TCP-to-Unix relay
+        daemons are started inside the sandbox's private network namespace.
 
         :param policy: The :class:`SandboxPolicy` for this helper.
-            Consulted for :attr:`egress_relay_port` and
-            :attr:`egress_socket_path` to conditionally start the
-            in-namespace relay.
+            Consulted for :attr:`egress_relay_port`, :attr:`egress_socket_path`,
+            :attr:`tcp_egress_socket_path`, and
+            :attr:`tcp_egress_loopback_bindings` to conditionally start the
+            in-namespace relays.
         """
         _set_no_new_privs()
         apply_baseline_denylist()
@@ -803,6 +839,23 @@ class BwrapSandboxBackend(SandboxBackend):
                 policy.egress_relay_port,
                 policy.egress_socket_path,
             )
+
+        if policy.tcp_egress_loopback_bindings:
+            if policy.tcp_egress_socket_path is None:
+                raise ValueError("tcp_egress loopback relay requires its parent broker socket")
+            from omnigent.inner.tcp_egress_wire import TOKEN_ENV, start_tcp_egress_relays
+
+            # Helper and terminal launches do not prune TOKEN_ENV from the sandbox environment.
+            token = os.environ.get(TOKEN_ENV)
+            if not token:
+                raise OSError("TCP egress loopback relay requires broker authentication token")
+            # Daemon thread stays alive for the sandbox process lifetime, matching egress/relay.py.
+            handle = start_tcp_egress_relays(
+                policy.tcp_egress_loopback_bindings,
+                policy.tcp_egress_socket_path,
+                token,
+            )
+            handle.wait_ready()
 
 
 # ---------------------------------------------------------------------------
@@ -987,8 +1040,25 @@ def _resolve_grant(cwd: Path, root: str) -> Path:
     access, so a symlink there must not block the launch.
     """
     resolved = _resolve_root(cwd, root)
+    if _single_grant_resolution_enabled() and not _is_unchecked_grant(root):
+        return Path(_contained_relative_grant(cwd, root, os.path.expanduser(root)))
     _check_relative_grant_containment(cwd, root)
     return resolved
+
+
+def _single_grant_resolution_enabled() -> bool:
+    """Return whether relative grants bind the containment-checked path.
+
+    ``OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED=0`` restores the earlier
+    two-resolution behaviour as a kill switch.
+    """
+    return os.environ.get("OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED", "").strip() != "0"
+
+
+def _is_unchecked_grant(root: str) -> bool:
+    """Return whether *root* is an absolute, ``~`` or ``..`` grant, which the
+    containment check deliberately leaves to the spec author."""
+    return Path(os.path.expanduser(root)).is_absolute() or ".." in Path(root).parts
 
 
 def _is_same_path(a: Path, b: Path) -> bool:

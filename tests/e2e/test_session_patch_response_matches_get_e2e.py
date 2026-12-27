@@ -190,7 +190,7 @@ def test_patch_answers_like_a_fresh_get_for_every_kind_and_caller(tmp_path: Path
             {"labels": {"omnigent.pinned": "1"}},
             {"labels": {"t2055.tag": "v2"}},
             {"model_override": "editor-model"},
-            # The legacy project label groups sessions; it grants nobody anything.
+            # The retired project label is ordinary metadata and grants no access.
             {"labels": {"omni_project": "legacy grouping"}},
         ):
             _assert_answers_like_a_fresh_get(client, shared, EDITOR, body, level=LEVEL_EDIT)

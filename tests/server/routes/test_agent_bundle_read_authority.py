@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from omnigent.db.utils import clear_engine_cache, get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.runner._entry import _AgentSpecCache, _resolve_agent_spec_from_server
+from omnigent.runner.identity import AGENT_DOWNLOAD_TOOL_HEADER
 from omnigent.runner.tool_dispatch import _execute_agent_tool
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.bundles import copy_agent_bundle, redacted_agent_bundle, validate_agent_bundle
@@ -549,5 +550,130 @@ def test_only_an_older_runner_loading_the_spec_gets_the_tool_group_opt_out_dropp
 
         downloaded = asyncio.run(download_via_tool())
         assert tool_groups(Path(str(downloaded["path"])).read_bytes()) == {"spaces": False}
+    finally:
+        clear_engine_cache()
+
+
+@pytest.mark.parametrize(
+    "executing_actor,target_actor,same_session,expected_redacted",
+    [
+        # A collaborator's turn redacts; the owner's or an unrecorded turn does not.
+        ("editor@example.com", None, True, True),
+        ("reader@example.com", None, True, True),
+        ("owner@example.com", None, True, False),
+        (None, None, True, False),
+        # The actor comes from the executing conversation, not the requested one.
+        ("editor@example.com", None, False, True),
+        (None, "editor@example.com", False, False),
+        ("owner@example.com", "editor@example.com", False, False),
+    ],
+)
+def test_tool_download_redacts_for_a_collaborator_turn(
+    tmp_path: Path,
+    executing_actor: str | None,
+    target_actor: str | None,
+    same_session: bool,
+    expected_redacted: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sys_agent_download redacts when the turn actor that runs it is not an owner."""
+    monkeypatch.setattr(routes_agent, "local_single_user_enabled", lambda: False)
+    uri = f"sqlite:///{tmp_path / 'agent-bundle.db'}"
+    conversations = SqlAlchemyConversationStore(uri)
+    permissions = SqlAlchemyPermissionStore(uri)
+    agents = SqlAlchemyAgentStore(uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent = agents.create("c" * 32, "turn-actor-download-test", "agents/bundle.tar.gz")
+    secret = "OWNER_MCP_CREDENTIAL_TURN_ACTOR"
+    bundle = _source_bundle(agent.name, secret)
+    artifacts.put(agent.bundle_location, bundle)
+    executing = conversations.create_conversation(agent_id=agent.id)
+    target = executing if same_session else conversations.create_conversation(agent_id=agent.id)
+    for conversation in {executing.id: executing, target.id: target}.values():
+        permissions.grant("owner@example.com", conversation.id, LEVEL_OWNER)
+        permissions.grant("editor@example.com", conversation.id, LEVEL_EDIT)
+        permissions.grant("reader@example.com", conversation.id, LEVEL_READ)
+    if executing_actor is not None:
+        conversations.set_labels(executing.id, {"omnigent.turn_actor": executing_actor})
+    if target_actor is not None and not same_session:
+        conversations.set_labels(target.id, {"omnigent.turn_actor": target_actor})
+
+    router = APIRouter()
+    register_agent_routes(
+        router,
+        conversation_store=conversations,
+        agent_store=agents,
+        artifact_store=artifacts,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/v1")
+    workspace = tmp_path / "runner"
+
+    async def download_via_tool() -> dict[str, object]:
+        # The runner's server client authenticates as the session owner for every turn.
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+            headers={"X-Forwarded-Email": "owner@example.com"},
+        ) as server_client:
+            result = await _execute_agent_tool(
+                "sys_agent_download",
+                {"session_id": target.id},
+                server_client=server_client,
+                agent_spec=None,
+                conversation_id=executing.id,
+                runner_workspace=workspace,
+            )
+        return json.loads(result)
+
+    try:
+        tool_result = asyncio.run(download_via_tool())
+        downloaded = Path(str(tool_result["path"])).read_bytes()
+        assert tool_result["redacted"] is expected_redacted
+        if expected_redacted:
+            assert secret.encode() not in downloaded
+            assert validate_agent_bundle(downloaded).name == agent.name
+        else:
+            assert downloaded == bundle
+    finally:
+        clear_engine_cache()
+
+
+def test_download_header_naming_an_unknown_conversation_is_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An owner's request whose header names no reachable conversation gets the redacted bundle."""
+    monkeypatch.setattr(routes_agent, "local_single_user_enabled", lambda: False)
+    uri = f"sqlite:///{tmp_path / 'agent-bundle.db'}"
+    conversations = SqlAlchemyConversationStore(uri)
+    permissions = SqlAlchemyPermissionStore(uri)
+    agents = SqlAlchemyAgentStore(uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent = agents.create("d" * 32, "unknown-executing-download-test", "agents/bundle.tar.gz")
+    bundle = _source_bundle(agent.name, "UNKNOWN_EXECUTING_CREDENTIAL")
+    artifacts.put(agent.bundle_location, bundle)
+    conversation = conversations.create_conversation(agent_id=agent.id)
+    permissions.grant("owner@example.com", conversation.id, LEVEL_OWNER)
+    router = APIRouter()
+    register_agent_routes(
+        router,
+        conversation_store=conversations,
+        agent_store=agents,
+        artifact_store=artifacts,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/v1")
+    try:
+        with TestClient(app, headers={"X-Forwarded-Email": "owner@example.com"}) as client:
+            response = client.get(
+                f"/v1/sessions/{conversation.id}/agent/contents",
+                headers={AGENT_DOWNLOAD_TOOL_HEADER: "conv_" + "e" * 32},
+            )
+        assert response.status_code == 200, response.text
+        assert response.headers["x-agent-bundle-redacted"] == "true"
     finally:
         clear_engine_cache()

@@ -14,6 +14,8 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from starlette.requests import Request
+from starlette.routing import Match, Route
+from starlette.types import Scope
 
 from omnigent import debug_logging as dl
 from omnigent.server.app import _resolve_audit_route
@@ -82,6 +84,117 @@ def test_resolve_audit_route_unmatched() -> None:
         "<unmatched>",
         None,
     )
+
+
+@pytest.mark.parametrize("root_path", ["", "/proxy"])
+@pytest.mark.parametrize("path", ["/v1/hosts", "/nope"])
+def test_resolve_audit_route_skips_impossible_standard_paths(
+    monkeypatch: pytest.MonkeyPatch, root_path: str, path: str
+) -> None:
+    app = _app()
+    matched_paths: list[str] = []
+    original_matches = Route.matches
+
+    def matches(route: Route, scope: Scope) -> tuple[Match, Scope]:
+        matched_paths.append(route.path)
+        return original_matches(route, scope)
+
+    monkeypatch.setattr(Route, "matches", matches)
+    request = _request(app, "GET", root_path + path)
+    request.scope["root_path"] = root_path
+    result = _resolve_audit_route(request)
+    if path == "/v1/hosts":
+        assert result == ("list_hosts", "/v1/hosts", None)
+        assert matched_paths == ["/v1/hosts"]
+    else:
+        assert result == ("unmatched", "<unmatched>", None)
+        assert matched_paths == []
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "DELETE"])
+def test_resolve_audit_route_preserves_method_matching(method: str) -> None:
+    app = _app()
+
+    @app.post("/v1/sessions/{session_id}")
+    def post_session(session_id: str) -> dict[str, str]:
+        return {}
+
+    result = _resolve_audit_route(_request(app, method, "/v1/sessions/abc123"))
+    if method == "DELETE":
+        assert result == ("unmatched", "<unmatched>", None)
+    else:
+        operation = "get_session" if method == "GET" else "post_session"
+        assert result == (operation, "/v1/sessions/{session_id}", "abc123")
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_resolve_audit_route_preserves_custom_matchers(raises: bool) -> None:
+    app = _app()
+
+    class CustomRoute(Route):
+        def matches(self, scope: Scope) -> tuple[Match, Scope]:
+            if raises:
+                raise ValueError("unavailable custom matcher")
+            return Match.FULL, {"path_params": {"session_id": "custom"}}
+
+    async def endpoint(request: Request) -> None:
+        pass
+
+    app.router.routes.insert(0, CustomRoute("/other-path", endpoint, name="custom"))
+    result = _resolve_audit_route(_request(app, "GET", "/v1/hosts"))
+    assert result == (
+        ("list_hosts", "/v1/hosts", None) if raises else ("custom", "/other-path", "custom")
+    )
+
+
+def test_resolve_audit_route_preserves_mount_matching() -> None:
+    app = _app()
+    app.mount("/workspace", _app(), name="workspace")
+    request = _request(app, "GET", "/proxy/workspace/v1/sessions/abc123")
+    request.scope["root_path"] = "/proxy"
+    assert _resolve_audit_route(request) == ("workspace", "/workspace", None)
+
+
+@pytest.mark.asyncio
+async def test_route_templates_keep_path_converters_on_included_routes() -> None:
+    """Start row, end row and metric label agree on one template, ``:path`` intact.
+
+    fastapi 0.162 serves included routes through their original route objects
+    with the prefix-applied view riding the request; the pre-routing audit
+    row and the post-routing rows/metrics read different halves of that pair,
+    so they must be pinned to the same converter-preserving template.
+    """
+    from fastapi import APIRouter
+
+    from omnigent.server.app import request_route_template_for_metrics
+
+    template_inside_request: str | None = None
+    files = APIRouter()
+
+    @files.get("/files/{relative_path:path}")
+    async def get_file(session_id: str, relative_path: str, request: Request) -> dict[str, str]:
+        # Inside the handler, routing has set scope["route"] and the effective
+        # route context exactly as a production request would.
+        nonlocal template_inside_request
+        template_inside_request = request_route_template_for_metrics(request)
+        return {}
+
+    app = FastAPI()
+    app.include_router(files, prefix="/v1/sessions/{session_id}")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get("/v1/sessions/abc123/files/a/b.txt")
+    assert response.status_code == 200, response.text
+
+    expected = "/v1/sessions/{session_id}/files/{relative_path:path}"
+    assert template_inside_request == expected
+    operation, start_template, session_id = _resolve_audit_route(
+        _request(app, "GET", "/v1/sessions/abc123/files/a/b.txt")
+    )
+    assert operation == "get_file"
+    assert start_template == expected
+    assert session_id == "abc123"
 
 
 def test_emit_audit_event_is_noop_when_sink_disabled() -> None:

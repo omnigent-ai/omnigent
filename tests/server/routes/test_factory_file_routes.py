@@ -296,6 +296,7 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
         if change.ticket_id == ticket["id"]
     ] == [(project_id, event["position"]) for event in outputs]
     assert outputs[1]["payload"] == {
+        "ticket_owner_id": ALICE,
         "type": "file",
         "file_id": second["id"],
         "filename": "shot.png",
@@ -953,6 +954,107 @@ async def test_content_read_refreshes_metadata_when_replacement_removes_captured
         original["url"], headers={**AS_ALICE, "If-None-Match": response.headers["etag"]}
     )
     assert cached.status_code == 304
+
+
+@pytest.mark.parametrize("replacement", ["text-to-image", "small-to-oversized"])
+async def test_file_view_rechecks_replacement_before_image_admission_and_read(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, replacement: str
+) -> None:
+    """Replacement retries admit newly eligible images and skip oversized blobs."""
+    import asyncio
+    import base64
+    import json
+    import threading
+
+    from omnigent.factory.tools import FactoryTools
+    from omnigent.planes import image_admission
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.runtime.content_resolver import IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+    from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.polling import poll_until_async
+    from tests._image_fixtures import _TINY_PNG_BASE64
+
+    client, app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    image = base64.b64decode(_TINY_PNG_BASE64)
+    was_text = replacement == "text-to-image"
+    original = _created(
+        await _upload(client, url)
+        if was_text
+        else await _upload(client, url, "small.png", image, "image/png")
+    )
+    headers = _from_agent(db_uri, ALICE)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    assert conversations.set_conversation_project(session_id, project_id)
+    source = conversations.get_conversation(session_id)
+    assert source is not None
+    blobs = _blobs(app)
+    get = blobs.get
+    captured, resume = threading.Event(), threading.Event()
+    read_keys: list[str] = []
+
+    def pause_old_read(key: str) -> bytes:
+        read_keys.append(key)
+        if key == original["id"]:
+            captured.set()
+            assert resume.wait(10), "The replacement did not release the paused read"
+        return get(key)
+
+    monkeypatch.setattr(blobs, "get", pause_old_read)
+    # Leave a permit for the replacement upload while the original image read is paused.
+    gate = asyncio.Semaphore(2)
+    monkeypatch.setattr(image_admission, "_image_compression_gate", gate)
+    reading = asyncio.create_task(
+        FactoryTools(app.state.factory).call(
+            source, "file_view", {"file_id": original["id"]}, {"run_as": ALICE}
+        )
+    )
+    held = 0
+    try:
+        await poll_until_async(lambda: captured.is_set() or reading.done(), timeout_s=10)
+        assert captured.is_set(), await reading if reading.done() else "read not captured"
+        content = image if was_text else image + b"\0" * IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+        revised = _created(
+            await _upload(
+                client, url, "replacement.png", content, "image/png", replace_id=original["id"]
+            )
+        )
+        current = app.state.factory.file_store.get(
+            original["id"], session_id=file_lifecycle.scope(project_id)
+        )
+        assert current is not None
+        assert current.blob_key and not blobs.exists(original["id"])
+        while not gate.locked():
+            await gate.acquire()
+            held += 1
+        resume.set()
+        if was_text:
+            await poll_until_async(lambda: bool(gate._waiters) or reading.done(), timeout_s=10)
+            assert not reading.done(), "The replacement image bypassed admission"
+            assert current.blob_key not in read_keys
+        else:
+            viewed = await asyncio.wait_for(asyncio.shield(reading), timeout=10)
+            assert not viewed["isError"], viewed
+            assert current.blob_key not in read_keys
+    finally:
+        resume.set()
+        for _ in range(held):
+            gate.release()
+        viewed = await asyncio.wait_for(reading, timeout=10)
+    assert not viewed["isError"], viewed
+    output = viewed["result"]["output"]
+    if was_text:
+        native = mcp_response_from_tool_result(json.loads(output))
+        blocks = native["content"]
+        assert isinstance(blocks, list)
+        assert blocks[1] == {"type": "image", "mimeType": "image/png", "data": _TINY_PNG_BASE64}
+        assert "replacement.png" in blocks[0]["text"]
+    else:
+        assert revised["bytes"] > IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+        assert '"text": null' in output and "without their content" in output
+        assert "replacement.png" in output
 
 
 async def _attach(

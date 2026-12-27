@@ -2283,7 +2283,8 @@ async def test_sessions_native_path_injects_mcp_schemas() -> None:
 
 
 @pytest.mark.asyncio
-async def test_action_required_marker_round_trips_to_relayed_frame() -> None:
+@pytest.mark.parametrize("opening_id", ["a" * 32, None])
+async def test_action_required_marker_round_trips_to_relayed_frame(opening_id: str | None) -> None:
     """The runner stamps ``omnigent_runner_dispatched`` on action_required frames.
 
     The Omnigent executor's ``_runner_dispatches`` predicate reads this marker
@@ -2302,6 +2303,7 @@ async def test_action_required_marker_round_trips_to_relayed_frame() -> None:
                 "content": [{"type": "input_text", "text": "hi"}],
                 "harness": "openai-agents",
                 "has_mcp_servers": True,
+                "persisted_item_id": opening_id,
             },
         )
         relayed = []
@@ -2318,6 +2320,11 @@ async def test_action_required_marker_round_trips_to_relayed_frame() -> None:
     assert server_client.call_tool_invocations == [("jira_search_issues", {})], (
         f"runner must dispatch the MCP tool via ProxyMcpManager (AP server); "
         f"got {server_client.call_tool_invocations}"
+    )
+    [headers] = server_client.call_tool_headers
+    assert headers.get("X-Omnigent-Turn-Id") == ("resp_abc" if opening_id == "a" * 32 else None)
+    assert headers.get("X-Omnigent-Turn-Item-Id") == (
+        opening_id if opening_id == "a" * 32 else None
     )
 
 

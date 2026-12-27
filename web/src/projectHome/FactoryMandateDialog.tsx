@@ -1,5 +1,5 @@
 // A Factory project's mandate in its own dialog: rendered for everyone who can read the
-// project, and written by its owner and Managers, who also accept or dismiss agents'
+// project, and written by its owner and Managers, who also accept or reject agents'
 // proposed replacements. The server decides who may save.
 
 import { useRef, useState, type FormEvent } from "react";
@@ -279,7 +279,7 @@ function MandateForm({
                         disabled={pending || resolving}
                         onClick={() => onResolve({ proposal, accept: false }, () => undefined)}
                       >
-                        Dismiss
+                        Reject
                       </Button>
                       <Button
                         type="button"
@@ -337,7 +337,7 @@ function MandateForm({
           })}
         </section>
       )}
-      {/* Outside the list: a refresh after a failed Accept or Dismiss can empty it. */}
+      {/* Outside the list: a refresh after a failed Accept or Reject can empty it. */}
       {resolveError !== null && (
         <p role="alert" className="text-sm text-destructive">
           {writeErrorMessage(resolveError)}
