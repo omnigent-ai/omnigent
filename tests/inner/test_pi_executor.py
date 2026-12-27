@@ -755,6 +755,42 @@ def test_anthropic_only_family_routes_non_claude_model_to_anthropic_surface():
             assert "kimi-k2.7-code" not in ids, name
 
 
+@pytest.mark.parametrize(
+    ("base_urls", "databricks"),
+    [
+        pytest.param(None, True, id="workspace-serving-endpoints"),
+        pytest.param(
+            {"claude": "https://workspace.example.test/ai-gateway/anthropic"},
+            True,
+            id="workspace-ai-gateway",
+        ),
+        pytest.param(
+            {"claude": "https://123.ai-gateway.example.test/anthropic"},
+            True,
+            id="unity-gateway-host",
+        ),
+        pytest.param({"claude": "https://api.moonshot.ai/anthropic"}, False, id="moonshot"),
+        pytest.param({"claude": "http://litellm.example/anthropic"}, False, id="litellm"),
+    ],
+)
+def test_anthropic_provider_disables_eager_tool_input_streaming_on_databricks(
+    monkeypatch: pytest.MonkeyPatch, base_urls: dict[str, str] | None, databricks: bool
+) -> None:
+    # Databricks rejects Pi's per-tool eager_input_streaming field; generic
+    # Anthropic-compatible vendors keep Pi's default.
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    result = _build_models_json(
+        "https://workspace.example.test", "tok", base_urls, model="claude-sonnet-4-6"
+    )
+    provider = result["providers"]["databricks-anthropic"]
+    if databricks:
+        assert provider["compat"] == {"supportsEagerToolInputStreaming": False}
+    else:
+        assert "compat" not in provider
+
+
 def test_openai_only_family_routes_claude_named_model_to_openai_surface():
     # Symmetric: a provider configuring only an openai family that serves a
     # Claude-named id (a LiteLLM-style passthrough) must keep that model on

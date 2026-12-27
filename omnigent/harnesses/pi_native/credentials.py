@@ -162,11 +162,20 @@ def _split_pi_native_model_selection(selection: str | None) -> tuple[str, str] |
 
 class _PiProviderCompat(TypedDict, total=False):
     supportsDeveloperRole: bool
+    supportsEagerToolInputStreaming: bool
     supportsStore: bool
     supportsStrictMode: bool
     supportsReasoningEffort: bool
     supportsUsageInStreaming: bool
     forceAdaptiveThinking: bool
+
+
+# The Databricks Anthropic gateway rejects Pi's per-tool ``eager_input_streaming``
+# field. With this flag off, Pi omits the field and sends the fine-grained tool
+# streaming beta header instead.
+_DATABRICKS_ANTHROPIC_GATEWAY_COMPAT: _PiProviderCompat = {
+    "supportsEagerToolInputStreaming": False
+}
 
 
 class _PiProviderPayload(TypedDict):
@@ -238,6 +247,7 @@ class PiProviderConfig:
         request time, used for short-lived gateway tokens).
     :param auth_header: When ``True``, Pi sends ``Authorization: Bearer
         <apiKey>`` (gateways) instead of a provider-native key header.
+    :param compat: Optional Pi ``compat`` map rendered into ``models.json``.
     :param credential_warning: A user-facing notice set when the provider was
         rendered but its credentials could not be resolved (e.g. an expired
         Databricks OAuth token). Pi still launches — its ``!command`` apiKey may
@@ -267,6 +277,7 @@ class PiProviderConfig:
     model: str
     api_key: str
     auth_header: bool
+    compat: _PiProviderCompat | None = None
     credential_warning: str | None = None
     model_notice: str | None = None
     # Full model list for providers that expose multiple models (e.g. the
@@ -394,10 +405,15 @@ class PiProviderConfig:
         }
         if self.auth_header:
             provider["authHeader"] = True
+        compat: _PiProviderCompat = {}
         if self.api == "anthropic-messages":
             # Preserve the native default for unlisted models; model-level flags win.
-            provider["compat"] = {"forceAdaptiveThinking": True}
+            compat["forceAdaptiveThinking"] = True
             provider["models"] = [pi_model_with_thinking_defaults(entry) for entry in models]
+        if self.compat is not None:
+            compat.update(self.compat)
+        if compat:
+            provider["compat"] = compat
         providers = {self.provider_id: provider}
         providers.update(additional)
         for provider_id, payload in providers.items():
@@ -813,6 +829,7 @@ def _databricks_pi_provider(entry: ProviderEntry, *, model: str | None) -> PiPro
         # refresh), matching codex-native's refresh semantics.
         api_key=api_key,
         auth_header=True,
+        compat=_DATABRICKS_ANTHROPIC_GATEWAY_COMPAT,
         extra_models=claude_models,
         additional_providers=additional,
         credential_warning=credential_warning,
@@ -1325,6 +1342,7 @@ def _databricks_gateway_pi_provider(
         model=_select_databricks_claude_model(model, claude_models),
         api_key=api_key,
         auth_header=True,
+        compat=_DATABRICKS_ANTHROPIC_GATEWAY_COMPAT,
         extra_models=claude_models,
         additional_providers=additional,
         databricks_surfaces=surfaces,

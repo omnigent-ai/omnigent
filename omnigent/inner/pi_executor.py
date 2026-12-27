@@ -977,7 +977,13 @@ def _build_models_json(
     elif is_generic_provider:
         codex_gateway_url = openai_base_url
         mlflow_gateway_url = openai_base_url
-    claude_base_url = (base_urls or {}).get("claude") or f"{h}/serving-endpoints/anthropic"
+    raw_claude_base_url = (base_urls or {}).get("claude")
+    claude_base_url = raw_claude_base_url or f"{h}/serving-endpoints/anthropic"
+    # Only Databricks Claude surfaces need the gateway compat below; generic
+    # Anthropic-compatible vendors (e.g. LiteLLM, Moonshot) keep Pi's defaults.
+    is_databricks_claude = not raw_claude_base_url or _is_databricks_gateway_base_url(
+        raw_claude_base_url
+    )
     _openai_responses_compat: _JsonObject = {
         "supportsDeveloperRole": False,
         "supportsStore": False,
@@ -1039,6 +1045,13 @@ def _build_models_json(
                 "apiKey": token,
                 "api": "anthropic-messages",
                 "authHeader": True,
+                # The Databricks gateway rejects Pi's per-tool eager_input_streaming
+                # field, so Pi sends the fine-grained tool streaming beta header instead.
+                **(
+                    {"compat": {"supportsEagerToolInputStreaming": False}}
+                    if is_databricks_claude
+                    else {}
+                ),
                 "models": provider_models["databricks-anthropic"],
             },
             # system.ai.* models not needing Responses API (Gemini, Llama) → mlflow gateway.
