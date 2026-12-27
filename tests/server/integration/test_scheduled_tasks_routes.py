@@ -9844,9 +9844,18 @@ async def test_role_automation_authority_grid(
             assert sum("FROM project_identities" in sql for sql in reads) == identity_count
 
 
-@pytest.mark.parametrize("caller", ["lead", "role"])
+@pytest.mark.parametrize(
+    "caller,lookup_failure",
+    [
+        pytest.param("lead", None, id="lead"),
+        pytest.param("role", None, id="role"),
+        # A failed project lookup parks no approval, so the recovered call goes through.
+        pytest.param("lead", "first_read", id="lead-lookup-fails-once"),
+        pytest.param("lead", "whole_request", id="lead-lookup-fails-whole-request"),
+    ],
+)
 async def test_role_new_session_automation_defaults_to_its_project_through_mcp_dispatch(
-    auth_app, auth_client, db_uri, caller
+    auth_app, auth_client, db_uri, caller, lookup_failure
 ):
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.runner import create_runner_app
@@ -9914,6 +9923,40 @@ async def test_role_new_session_automation_defaults_to_its_project_through_mcp_d
                 sum("FROM project_identities" in sql for sql in reads),
             )
         )
+    tasks = auth_app.state.scheduled_task_store
+    if lookup_failure is not None:
+        from sqlalchemy import event
+
+        from omnigent.db.utils import get_or_create_engine
+
+        database = get_or_create_engine(db_uri)
+        failures = []
+
+        def fail_project_read(_connection, _cursor, statement, *_args):
+            fails = lookup_failure == "whole_request" or not failures
+            if "FROM projects" in statement and fails:
+                failures.append(statement)
+                raise OSError("Authority unavailable")
+
+        event.listen(database, "before_cursor_execute", fail_project_read)
+        try:
+            failed = await auth_client.post(
+                f"/v1/sessions/{source}/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "tools/call",
+                    "params": {"name": "sys_scheduled_task_create", "arguments": arguments},
+                },
+            )
+        finally:
+            event.remove(database, "before_cursor_execute", fail_project_read)
+        assert failed.json()["error"]["message"] == (
+            "Could not resolve this role's Factory project; try again"
+        ), failed.text
+        assert failures
+        assert tasks.list() == []
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345)),
         base_url="http://test",
@@ -9964,7 +10007,6 @@ async def test_role_new_session_automation_defaults_to_its_project_through_mcp_d
             finally:
                 set_runner_client(previous)
     output = json.loads(result["content"][0]["text"])
-    tasks = auth_app.state.scheduled_task_store
     if caller == "lead":
         assert "error" not in output, output
         task = tasks.get(output["id"])
@@ -9978,54 +10020,6 @@ async def test_role_new_session_automation_defaults_to_its_project_through_mcp_d
         assert all(task.project_id != project for task in tasks.list())
     # One activation read per reviewed request; the Lead's dispatched create adds its own.
     assert activation_reads == [(1, 1), (2, 2)]
-
-
-async def test_role_automation_default_project_lookup_failure_keeps_the_approval(
-    auth_app, auth_client, db_uri, monkeypatch
-):
-    from omnigent import automation_permissions
-    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-
-    project = await _make_project(auth_client, "Factory project")
-    _turn_factory_on(db_uri, project)
-    auth_app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "factory,automations_v2"}
-    )
-    source, headers = _factory_project_agent(auth_app, db_uri, project)
-    conversations = SqlAlchemyConversationStore(db_uri)
-    assert auth_app.state.factory.identities.set_active_session(
-        project, LEAD_IDENTITY_UUID, source
-    )
-    conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
-
-    def unavailable(*_args):
-        raise RuntimeError("project store unavailable")
-
-    monkeypatch.setattr(automation_permissions, "active_automation_project", unavailable)
-    response = await auth_client.post(
-        f"/v1/sessions/{source}/mcp",
-        headers=headers,
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "sys_scheduled_task_create",
-                "arguments": {
-                    "name": "Poll CI",
-                    "prompt": "Poll CI and merge when green",
-                    "rrule": "FREQ=HOURLY",
-                    "timezone": "UTC",
-                    "agent_id": conversations.get_conversation(source).agent_id,
-                    "session_mode": "new",
-                    "permission_mode": "default",
-                },
-            },
-        },
-    )
-    assert response.status_code == 200, response.text
-    assert response.json()["result"]["resultType"] == "input_required", response.text
 
 
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)

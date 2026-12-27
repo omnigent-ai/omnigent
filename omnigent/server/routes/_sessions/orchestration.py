@@ -17871,11 +17871,13 @@ async def _handle_mcp_tools_call(
                     role_automation_default_project, conv, arguments, automation_project
                 )
             except Exception as error:  # noqa: BLE001
-                # The review rereads the project and keeps the human approval.
+                # Park no approval: its retry would carry a project the first call lacked.
                 logging.getLogger(__name__).warning(
                     "Could not resolve the role automation project (%s)", type(error).__name__
                 )
-                role_project = None
+                return _mcp_error_response(
+                    rpc_id, -32000, "Could not resolve this role's Factory project; try again"
+                )
             if role_project is not None:
                 arguments = {**arguments, "project_id": role_project}
 
