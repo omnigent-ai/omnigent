@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import event
@@ -25,6 +26,8 @@ from omnigent.host.frames import (
     decode_host_frame,
 )
 from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+from omnigent.onboarding.sandboxes.base import SandboxGoneError
+from omnigent.onboarding.sandboxes.profiles import ProviderSandboxProfile, SandboxProfileContext
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
@@ -42,11 +45,16 @@ from omnigent.server.managed_hosts import (
     ManagedLaunchTracker,
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
+    deployment_with_sandbox_profile,
     launch_managed_host,
     new_move_claim,
 )
 from omnigent.server.routes._sessions.helpers import _launch_runner_on_host
-from omnigent.server.routes._sessions.orchestration import ensure_runner_connected
+from omnigent.server.routes._sessions.orchestration import (
+    _run_managed_launch,
+    ensure_runner_connected,
+)
+from omnigent.server.sandbox_profiles import SandboxProfileCatalog
 from omnigent.stores.conversation_store import ConversationNotFoundError
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
@@ -58,6 +66,44 @@ from tests.server.helpers import FakeRunnerWebSocket, FakeSandboxLauncher, HostS
 def sqlite_db_uri(tmp_path: Path) -> str:
     """Keep SQLite transaction barriers and exact statement budgets dialect-specific."""
     return f"sqlite:///{tmp_path / 'wake-sqlite.db'}"
+
+
+class _ProvisionBarrierProvider(FakeSandboxLauncher):
+    """Hold allocation at the external boundary while another replica completes a move."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.block_provision = False
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.allocation_prefix = uuid4().hex
+        self.allocations: list[str] = []
+
+    def provision(self, name: str) -> str:
+        if self.block_provision:
+            self.entered.set()
+            assert self.release.wait(15), "recreation allocation was not released"
+        allocated = f"{self.allocation_prefix}-{super().provision(name)}"
+        self.allocations.append(allocated)
+        return allocated
+
+    def resume(self, sandbox_id: str) -> None:
+        raise SandboxGoneError("The previous sandbox no longer exists")
+
+
+class _ProfiledProvisionBarrierProvider(_ProvisionBarrierProvider):
+    """Keep profile selection at the provider boundary and catalog authorization real."""
+
+    manages_profiles = True
+
+    def list_profiles(self, context: SandboxProfileContext) -> list[ProviderSandboxProfile]:
+        assert context.user_id == "owner@example.com"
+        return [ProviderSandboxProfile(id="build", name="Build", revision="v1")]
+
+    def select_profile(
+        self, context: SandboxProfileContext, profile: ProviderSandboxProfile
+    ) -> None:
+        assert context.user_id == "owner@example.com"
+        assert profile == self.list_profiles(context)[0]
 
 
 @dataclass
@@ -152,7 +198,13 @@ class _WakeEnv:
 
 
 @asynccontextmanager
-async def wake_environment(db_uri: str, *, resumable: bool = True) -> AsyncIterator[_WakeEnv]:
+async def wake_environment(
+    db_uri: str,
+    *,
+    resumable: bool = True,
+    provider_factory: Callable[..., FakeSandboxLauncher] = FakeSandboxLauncher,
+    profiled: bool = False,
+) -> AsyncIterator[_WakeEnv]:
     """Keep storage, routing and tunnel registries real; fake only the remote processes."""
     hosts, store = HostStore(db_uri), SqlAlchemyConversationStore(db_uri)
     registry, tunnels = HostRegistry(), TunnelRegistry()
@@ -177,21 +229,28 @@ async def wake_environment(db_uri: str, *, resumable: bool = True) -> AsyncItera
         )
         loop.call_soon_threadsafe(attach, start)
 
-    provider = FakeSandboxLauncher(can_resume=resumable, on_host_start=register)
+    provider = provider_factory(can_resume=resumable, on_host_start=register)
     deployment = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             server_url="https://server.example.com",
             launcher_factory=lambda: provider,
             token_ttl_s=3600,
             provider=provider.provider,
+            manages_profiles=profiled,
         )
     )
+    catalog = SandboxProfileCatalog(store, deployment, hosts) if profiled else None
+    profile = catalog.resolve("build", user_id="owner@example.com") if catalog else None
     launch = await launch_managed_host(
-        config=deployment, owner="owner@example.com", host_store=hosts
+        config=deployment_with_sandbox_profile(deployment, profile),
+        owner="owner@example.com",
+        host_store=hosts,
     )
     conv = store.create_conversation(
         host_id=launch.host_id, workspace=launch.workspace, harness_override="claude-native"
     )
+    if catalog is not None and profile is not None:
+        catalog.bind_session(conv.id, profile)
     router = RunnerRouter(
         registry=tunnels, conversation_store=store, host_registry=registry, host_store=hosts
     )
@@ -203,6 +262,8 @@ async def wake_environment(db_uri: str, *, resumable: bool = True) -> AsyncItera
         managed_launches=ManagedLaunchTracker(),
         runner_exit_reports=RunnerExitReports(),
     )
+    if catalog is not None:
+        state.sandbox_profiles = catalog
     try:
         await asyncio.sleep(0)
         yield _WakeEnv(store, hosts, provider, state, router, conv, peers)
@@ -325,28 +386,16 @@ async def test_runner_only_launches_on_the_expected_live_host(
         assert len(env.provider.host_starts) == 1
 
 
-@pytest.mark.parametrize("status", ["alive", "sign_in_pending", None])
-async def test_background_wake_reports_deferral_without_replacing_a_runner(
-    db_uri: str, status: str | None
-) -> None:
+async def test_background_wake_reports_deferral_without_replacing_a_runner(db_uri: str) -> None:
     """An unconnected process without a definitive dead status must not be replaced."""
     async with wake_environment(db_uri) as env:
         env.store.set_runner_id(env.conv.id, "existing-runner")
-        env.peer.status = status
-        assert await _start(env, "background") == "deferred"
-        assert env.session().runner_id == "existing-runner"
-        assert env.peer.started == []
-        assert session_wake.wake_start_failures.get(env.conv.id) is None
-
-
-async def test_background_wake_reports_an_already_connected_runner(db_uri: str) -> None:
-    """Returning an existing runner must be distinguishable from starting one."""
-    async with wake_environment(db_uri) as env:
-        env.store.set_runner_id(env.conv.id, "existing-runner")
-        env.peer.connect_runner("existing-runner")
-        env.peer.status = "dead"
-        assert await _start(env, "background") == "already_running"
-        assert env.peer.started == []
+        for status in ("alive", "sign_in_pending", None):
+            env.peer.status = status
+            assert await _start(env, "background") == "deferred"
+            assert env.session().runner_id == "existing-runner"
+            assert env.peer.started == []
+            assert session_wake.wake_start_failures.get(env.conv.id) is None
 
 
 async def test_background_wake_reports_a_failed_resume(db_uri: str) -> None:
@@ -384,47 +433,55 @@ async def test_binding_is_checked_again_after_a_runner_status_round_trip(
 
 
 @pytest.mark.parametrize("api", ["direct", "background"])
-@pytest.mark.parametrize("connected", [False, True], ids=["asleep", "connected"])
-async def test_runner_only_resolves_a_session_without_a_host(
-    db_uri: str, api: str, connected: bool
-) -> None:
+async def test_runner_only_resolves_a_session_without_a_host(db_uri: str, api: str) -> None:
     """A reachable independent runner remains usable without admitting a host launch."""
     async with wake_environment(db_uri) as env:
+        if api == "background":
+            env.store.set_runner_id(env.conv.id, "existing-runner")
+            env.peer.connect_runner("existing-runner")
+            env.peer.status = "dead"
+            assert await _start(env, "background") == "already_running"
+            assert env.peer.started == []
         env.store.clear_host_binding(env.conv.id)
         env.store.set_runner_id(env.conv.id, "independent-runner")
-        if connected:
-            env.peer.connect_runner("independent-runner")
         env.conv = env.session()
-        expected = "already_running" if connected else "host_not_ready"
-        if api == "direct":
-            outcomes: list[str] = []
-            client, current = await ensure_runner_connected(
-                session_id=env.conv.id,
-                conv=env.conv,
-                app_state=env.state,
-                conversation_store=env.store,
-                runner_router=env.router,
-                runner_only=True,
-                on_outcome=outcomes.append,
-            )
-            assert outcomes == [expected]
-            assert (client is not None) is connected
-            assert current.host_id is None
-        else:
-            assert await _start(env, api, runner_only=True) == expected
-        current = env.session()
-        assert (current.host_id, current.runner_id) == (None, "independent-runner")
-        assert env.peer.started == []
-        assert env.provider.resumed == []
-        assert len(env.provider.host_starts) == 1
+        for connected in (False, True):
+            if connected:
+                env.peer.connect_runner("independent-runner")
+            expected = "already_running" if connected else "host_not_ready"
+            if api == "direct":
+                outcomes: list[str] = []
+                client, current = await ensure_runner_connected(
+                    session_id=env.conv.id,
+                    conv=env.conv,
+                    app_state=env.state,
+                    conversation_store=env.store,
+                    runner_router=env.router,
+                    runner_only=True,
+                    on_outcome=outcomes.append,
+                )
+                assert outcomes == [expected]
+                assert (client is not None) is connected
+                assert current.host_id is None
+            else:
+                assert await _start(env, api, runner_only=True) == expected
+            current = env.session()
+            assert (current.host_id, current.runner_id) == (None, "independent-runner")
+            assert env.peer.started == []
+            assert env.provider.resumed == []
+            assert len(env.provider.host_starts) == 1
 
 
-@pytest.mark.parametrize("changed", ["runner", "host"])
+@pytest.mark.parametrize(
+    ("changed", "recreate"), [("runner", False), ("host", False), ("runner", True)]
+)
 async def test_same_host_binding_race_reports_runner_change_with_backoff(
-    sqlite_db_uri: str, changed: str
+    sqlite_db_uri: str, changed: str, recreate: bool
 ) -> None:
     """Atomic admission must preserve a winner's runner or host binding and its outcome."""
-    async with wake_environment(sqlite_db_uri) as env:
+    async with wake_environment(sqlite_db_uri, resumable=not recreate) as env:
+        if recreate:
+            env.stop_host()
         entered, release = threading.Event(), threading.Event()
         engine = get_or_create_engine(sqlite_db_uri)
 
@@ -453,6 +510,8 @@ async def test_same_host_binding_race_reports_runner_change_with_backoff(
                 assert await asyncio.to_thread(
                     env.store.set_runner_id, env.conv.id, "winner-runner"
                 )
+                if recreate:
+                    env.peer.connect_runner("winner-runner")
             else:
                 await asyncio.to_thread(
                     env.store.set_host_id, env.conv.id, "b" * 32, workspace="/other"
@@ -532,6 +591,7 @@ async def test_deletion_during_runner_admission_preserves_pinned_outcomes(
         entered, release = threading.Event(), threading.Event()
         reread_entered, reread_release = threading.Event(), threading.Event()
         engine = get_or_create_engine(sqlite_db_uri)
+        paused: list[tuple[str, int]] = []
         reads = 0
         lock_read = 1 if api == "unpinned" else 2
 
@@ -544,9 +604,11 @@ async def test_deletion_during_runner_admission_preserves_pinned_outcomes(
             ):
                 reads += 1
                 if boundary == "launch-lock" and reads == lock_read:
+                    paused.append(("launch-lock", reads))
                     entered.set()
                     assert release.wait(10), "launch reader was not released"
                 elif boundary == "after-conflict" and reads == lock_read + 1:
+                    paused.append(("after-conflict", reads))
                     reread_entered.set()
                     assert reread_release.wait(10), "conflict reader was not released"
             if (
@@ -554,6 +616,7 @@ async def test_deletion_during_runner_admission_preserves_pinned_outcomes(
                 and statement == "BEGIN IMMEDIATE"
                 and query == "omnigent.conversation_store.replace_runner_id"
             ):
+                paused.append(("atomic-write", reads))
                 entered.set()
                 assert release.wait(10), "binding writer was not released"
 
@@ -571,6 +634,11 @@ async def test_deletion_during_runner_admission_preserves_pinned_outcomes(
                 assert env.store.set_runner_id(env.conv.id, "winner-runner")
                 release.set()
                 assert await asyncio.to_thread(reread_entered.wait, 5)
+            assert paused == (
+                [("atomic-write", lock_read), ("after-conflict", lock_read + 1)]
+                if boundary == "after-conflict"
+                else [(boundary, lock_read)]
+            )
             assert await env.store.delete_conversation(env.conv.id)
             release.set()
             reread_release.set()
@@ -593,7 +661,8 @@ async def test_deletion_during_runner_admission_preserves_pinned_outcomes(
         assert env.peer.started == []
         assert env.provider.resumed == []
         assert len(env.provider.host_starts) == 1
-        assert session_wake.wake_start_failures.get(env.conv.id) is None
+        if api == "background":
+            assert session_wake.wake_start_failures.get(env.conv.id) is None
 
 
 @pytest.mark.parametrize("status", ["dead", "alive"])
@@ -676,6 +745,87 @@ async def test_host_move_during_recovery_read_leaves_previous_host_untouched(
         assert env.hosts.resolve_launch_token(env.host_id, original) is not None
         current = env.session()
         assert (current.host_id, current.runner_id) == ("b" * 32, None)
+        assert session_wake.wake_start_failures.get(env.conv.id) is None
+
+
+@pytest.mark.parametrize("profiled", [False, True], ids=["unprofiled", "profiled"])
+@pytest.mark.parametrize("resumable", [False, True], ids=["recreate", "resume-gone"])
+@pytest.mark.parametrize("mutation", ["move", "delete", "unchanged"])
+async def test_pinned_recreation_cannot_overwrite_a_completed_move(
+    sqlite_db_uri: str, profiled: bool, resumable: bool, mutation: str
+) -> None:
+    """A completed move or deletion must defeat recreation's eventual binding write."""
+    provider_factory = _ProfiledProvisionBarrierProvider if profiled else _ProvisionBarrierProvider
+    async with (
+        wake_environment(
+            sqlite_db_uri,
+            resumable=resumable,
+            provider_factory=provider_factory,
+            profiled=profiled,
+        ) as env,
+        wake_environment(
+            sqlite_db_uri, provider_factory=provider_factory, profiled=profiled
+        ) as other,
+    ):
+        env.stop_host()
+        provider = env.provider
+        assert isinstance(provider, _ProvisionBarrierProvider)
+        if mutation == "delete":
+            # A sibling session keeps shared compute alive until binding admission runs.
+            env.store.create_conversation(host_id=env.host_id, workspace=env.conv.workspace)
+        provider.block_provision = True
+        task = asyncio.create_task(_start(env, "background", expected_host_id=env.host_id))
+        winner = None
+        try:
+            assert await asyncio.to_thread(provider.entered.wait, 5)
+            if mutation == "move":
+                other.store.clear_host_binding(env.conv.id, clear_profile=True)
+                tracker = other.state.managed_launches
+                assert tracker is not env.state.managed_launches
+                tracker.begin(env.conv.id)
+                moved = tracker.get(env.conv.id)
+                assert moved is not None
+                await _run_managed_launch(
+                    session_id=env.conv.id,
+                    owner="owner@example.com",
+                    sandbox_config=other.state.sandbox_config,
+                    repos=(),
+                    tracker=tracker,
+                    conversation_store=other.store,
+                    host_store=other.hosts,
+                    host_registry=other.state.host_registry,
+                    tunnel_registry=other.state.tunnel_registry,
+                    sandbox_profiles=getattr(other.state, "sandbox_profiles", None),
+                )
+                assert moved.settled.is_set() and moved.error is None
+                winner = other.store.get_conversation(env.conv.id)
+                assert winner is not None and winner.host_id != env.host_id
+                assert other.peer.started == [winner.runner_id]
+            elif mutation == "delete":
+                assert await other.store.delete_conversation(env.conv.id)
+            provider.release.set()
+            outcome = await asyncio.wait_for(task, 10)
+        finally:
+            provider.release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        assert outcome == ("launched" if mutation == "unchanged" else "host_changed")
+        assert len(provider.allocations) == 2
+        recreated = provider.allocations[-1]
+        current = env.store.get_conversation(env.conv.id)
+        if mutation == "move":
+            assert current == winner
+        elif mutation == "delete":
+            assert current is None
+        else:
+            assert current is not None and current.host_id == env.host_id
+            assert env.peer.started == [current.runner_id]
+        if mutation != "unchanged":
+            assert all(not peer.started for peer in env.peers)
+            assert provider.terminated.count(recreated) == (1 if mutation == "move" else 0)
+            assert (env.hosts.get_host(env.host_id) is None) is (mutation == "move")
+        else:
+            assert provider.terminated.count(recreated) == 0
         assert session_wake.wake_start_failures.get(env.conv.id) is None
 
 

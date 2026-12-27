@@ -7522,7 +7522,14 @@ async def test_recreated_sandbox_records_and_publishes_workspace_reset_notice(
     surfaced: list[object] = []
 
     class _ConversationStore:
-        def set_host_id(self, session_id: str, host_id: str, workspace: str) -> object:
+        def set_host_id(
+            self,
+            session_id: str,
+            host_id: str,
+            workspace: str,
+            *,
+            expected_host_id: str | None = None,
+        ) -> object:
             assert session_id == "conv_1"
             assert host_id == "host_1"
             assert workspace == "/root/workspace/omnigent"

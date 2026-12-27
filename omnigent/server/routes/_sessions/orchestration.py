@@ -392,6 +392,7 @@ from omnigent.server.routes._sessions.helpers import (
     _load_agent_spec_for_session,
     _load_model_options,
     _load_model_options_from_host,
+    _ManagedHostBindingSuperseded,
     _ManagedLaunchSuperseded,
     _mcp_error_response,
     _mcp_input_required_response,
@@ -6449,6 +6450,7 @@ async def _run_managed_launch(
     keyed_wake: bool | None = None,
     stopped_session_id: str | None = None,
     role_session_ids: SessionIdCodec | None = None,
+    expected_host_id: str | None = None,
 ) -> None:
     """
     Provision a managed sandbox for a session in the background.
@@ -6716,6 +6718,7 @@ async def _run_managed_launch(
             sandbox_profiles=sandbox_profiles,
             sandbox_profile=profile,
             held_runner_id=held_runner_id,
+            expected_host_id=expected_host_id,
         )
         if reusable is not None:
             existing, transfer = reusable
@@ -6883,6 +6886,7 @@ async def _bind_and_launch_managed_runner(
     sandbox_profile: dict[str, Any] | None = None,
     held_runner_id: str | None = None,
     reused_session: Conversation | None = None,
+    expected_host_id: str | None = None,
 ) -> None:
     """
     Bind a provisioned managed host to its session and launch a runner.
@@ -6934,17 +6938,23 @@ async def _bind_and_launch_managed_runner(
             relaunch_host=relaunch_host,
             held_runner_id=held_runner_id,
             reused_session=reused_session,
+            expected_host_id=expected_host_id,
         )
     )
 
     reason: str | None = None
     superseded = False
+    host_binding_changed = False
     cancelled = False
     try:
         try:
             conv = await asyncio.shield(bind)
         except ConversationNotFoundError:
             reason = "session was deleted while its sandbox was provisioning"
+            superseded = host_binding_changed = expected_host_id is not None
+            return
+        except _ManagedHostBindingSuperseded:
+            reason, superseded, host_binding_changed = _LAUNCH_SUPERSEDED_REASON, True, True
             return
         except _ManagedLaunchSuperseded:
             reason, superseded = _LAUNCH_SUPERSEDED_REASON, True
@@ -6981,6 +6991,7 @@ async def _bind_and_launch_managed_runner(
                         host_conn,
                         # Only a move's launch replaces its own claim.
                         **({"replace_move_claim": True} if held_runner_id is not None else {}),
+                        expected_host_id=expected_host_id,
                     )
                     runner_id = launch_attempt.runner_id
                     runner_launch_acknowledged = launch_attempt.acknowledged
@@ -7041,12 +7052,19 @@ async def _bind_and_launch_managed_runner(
         if reason is not None or cancelled:
 
             async def settle_failure() -> None:
-                nonlocal reason, superseded
+                nonlocal reason, superseded, host_binding_changed
                 # A cancelled thread can still commit the binding before raising.
                 try:
                     await bind
                 except ConversationNotFoundError:
                     reason = "session was deleted while its sandbox was provisioning"
+                    superseded = host_binding_changed = expected_host_id is not None
+                except _ManagedHostBindingSuperseded:
+                    reason, superseded, host_binding_changed = (
+                        _LAUNCH_SUPERSEDED_REASON,
+                        True,
+                        True,
+                    )
                 except _ManagedLaunchSuperseded:
                     reason, superseded = _LAUNCH_SUPERSEDED_REASON, True
                 except Exception:  # noqa: BLE001 — drain the transaction before compensating
@@ -7058,7 +7076,7 @@ async def _bind_and_launch_managed_runner(
                         launch.bound.set()
                     return
                 try:
-                    if relaunch_host is None and reused_session is None:
+                    if reused_session is None and (relaunch_host is None or host_binding_changed):
                         await _rollback_fresh_managed_host(
                             session_id,
                             managed,
@@ -7095,23 +7113,29 @@ async def _bind_and_launch_managed_runner(
                 raise asyncio.CancelledError
 
 
-class _WakeHostBindingChanged(Exception):
-    """Carry a moved session back to the wake's outcome boundary."""
+class _WakeBindingChanged(Exception):
+    """Carry a changed session binding back to the wake's outcome boundary."""
 
-    def __init__(self, conversation: Conversation | None) -> None:
-        super().__init__("Session host changed before recovery")
+    def __init__(
+        self,
+        conversation: Conversation | None,
+        outcome: SessionWakeOutcome = SessionWakeOutcome.HOST_CHANGED,
+    ) -> None:
+        super().__init__("Session binding changed before recovery")
         self.conversation = conversation
+        self.outcome = outcome
 
 
 async def _check_wake_host_binding(
     session_id: str, conversation_store: ConversationStore, expected_host_id: str
-) -> None:
+) -> Conversation:
     """Reject a move committed while host liveness or routing was being read."""
     current = await asyncio.to_thread(
         conversation_store.get_conversation, session_id, label_keys=()
     )
     if current is None or current.host_id != expected_host_id:
-        raise _WakeHostBindingChanged(current)
+        raise _WakeBindingChanged(current)
+    return current
 
 
 async def _maybe_relaunch_managed_sandbox(
@@ -7242,6 +7266,7 @@ async def _maybe_relaunch_managed_sandbox(
                     held_local_tunnel
                     or (isinstance(request, Request) if request_driven is None else request_driven)
                 ),
+                expected_host_id=expected_host_id,
             )
         else:
             _kick_managed_relaunch(
@@ -7254,12 +7279,18 @@ async def _maybe_relaunch_managed_sandbox(
                 host_store=host_store,
                 app_state=app_state,
                 keyed_wake=keyed_wake,
+                expected_host_id=expected_host_id,
             )
         launch = tracker.get(session_id)
     if launch is not None:
         await _await_settled_managed_launch(
             launch, conv, conversation_store, timeout_s=launch_wait_s
         )
+        if expected_host_id is not None and launch.superseded:
+            current = await _check_wake_host_binding(
+                session_id, conversation_store, expected_host_id
+            )
+            raise _WakeBindingChanged(current, SessionWakeOutcome.RUNNER_CHANGED)
     local_host_registry = getattr(app_state, "host_registry", None)
     if (
         launch is not None
@@ -7290,12 +7321,18 @@ async def _maybe_relaunch_managed_sandbox(
                 keyed_wake=(
                     _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
                 ),
+                expected_host_id=expected_host_id,
             )
             launch = tracker.get(session_id)
         if launch is not None:
             await _await_settled_managed_launch(
                 launch, conv, conversation_store, timeout_s=launch_wait_s
             )
+            if expected_host_id is not None and launch.superseded:
+                current = await _check_wake_host_binding(
+                    session_id, conversation_store, expected_host_id
+                )
+                raise _WakeBindingChanged(current, SessionWakeOutcome.RUNNER_CHANGED)
     # A wake settles SUCCESSFULLY even when the host came online on a DIFFERENT
     # replica — and this one then holds no tunnel to write ``host.launch_runner``
     # to, so letting the caller fall through would spend its whole runner budget
@@ -7756,8 +7793,8 @@ async def ensure_runner_connected(
                 expected_host_id=expected_host_id,
             )
         )
-    except _WakeHostBindingChanged as moved:
-        report(SessionWakeOutcome.HOST_CHANGED)
+    except _WakeBindingChanged as moved:
+        report(moved.outcome)
         return None, moved.conversation if moved.conversation is not None else conv
     if woke:
         attempted_launch = True
@@ -7892,8 +7929,8 @@ async def ensure_runner_connected(
                     unattended=unattended,
                     expected_host_id=expected_host_id,
                 )
-            except _WakeHostBindingChanged as moved:
-                report(SessionWakeOutcome.HOST_CHANGED)
+            except _WakeBindingChanged as moved:
+                report(moved.outcome)
                 return None, moved.conversation if moved.conversation is not None else conv
             if relaunched:
                 attempted_launch = True
@@ -8239,6 +8276,7 @@ def _kick_managed_relaunch(
     host_store: HostStore,
     app_state: Any,
     keyed_wake: bool | None = None,
+    expected_host_id: str | None = None,
 ) -> None:
     """
     Register and spawn the background relaunch for a dead sandbox.
@@ -8304,6 +8342,7 @@ def _kick_managed_relaunch(
             agent_id=conv.agent_id,
             sandbox_profiles=getattr(app_state, "sandbox_profiles", None),
             keyed_wake=keyed_wake,
+            expected_host_id=expected_host_id,
         )
     )
     _managed_launch_tasks.add(relaunch_task)
@@ -8322,6 +8361,7 @@ def _kick_managed_wake(
     provider: str | None = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    expected_host_id: str | None = None,
 ) -> None:
     """
     Spawn the background wake for a dormant resumable host.
@@ -8342,6 +8382,7 @@ def _kick_managed_wake(
         provider=provider,
         keyed_wake=keyed_wake,
         skip_if_running=skip_if_running,
+        expected_host_id=expected_host_id,
     )
 
 
@@ -8357,6 +8398,7 @@ def _kick_managed_wake_impl(
     provider: str | None = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    expected_host_id: str | None = None,
 ) -> None:
     """
     Register and spawn the background WAKE for a dormant resumable host.
@@ -8415,6 +8457,7 @@ def _kick_managed_wake_impl(
             sandbox_profiles=getattr(app_state, "sandbox_profiles", None),
             keyed_wake=keyed_wake,
             skip_if_running=skip_if_running,
+            expected_host_id=expected_host_id,
         )
     )
     _managed_launch_tasks.add(wake_task)
@@ -8436,6 +8479,7 @@ async def _run_managed_wake(
     sandbox_profiles: Any = None,
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
+    expected_host_id: str | None = None,
 ) -> None:
     """
     Wake a dormant resumable managed host in the background, settling the
@@ -8586,6 +8630,7 @@ async def _run_managed_wake(
                 agent_id=agent_id,
                 sandbox_profiles=sandbox_profiles,
                 keyed_wake=keyed_wake,
+                expected_host_id=expected_host_id,
             )
             return
         _publish_sandbox_status(session_id, "connecting")
@@ -8644,6 +8689,7 @@ async def _run_managed_wake(
                 conversation_store,
                 host_registry,
                 host_conn,
+                expected_host_id=expected_host_id,
             )
             if launch_attempt.error_code == _HARNESS_NOT_CONFIGURED_ERROR_CODE:
                 reason = launch_attempt.error or "harness not configured on the sandbox host"

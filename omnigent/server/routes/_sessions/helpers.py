@@ -430,6 +430,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
+    ConversationHostChangedError,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     muted_label_key,
@@ -8094,6 +8095,10 @@ class _ManagedLaunchSuperseded(Exception):
     """The session was rebound or its launch withdrawn during provisioning."""
 
 
+class _ManagedHostBindingSuperseded(_ManagedLaunchSuperseded):
+    """A host pin lost its binding while the replacement sandbox was provisioning."""
+
+
 def _role_launch_withdrawn(conv: Conversation) -> bool:
     """A role restart withdrew this launch under the binding lock."""
     return (
@@ -8113,6 +8118,7 @@ def _persist_managed_binding(
     relaunch_host: Host | None = None,
     held_runner_id: str | None = None,
     reused_session: Conversation | None = None,
+    expected_host_id: str | None = None,
 ) -> Conversation:
     """Bind and check withdrawal on the resulting row, including during shutdown."""
     if reused_session is not None:
@@ -8136,34 +8142,39 @@ def _persist_managed_binding(
     snapshot = sandbox_profile or (
         sandbox_profiles.get_session_snapshot(session_id) if sandbox_profiles is not None else None
     )
-    if snapshot is None and held_runner_id is not None:
-        try:
+    conv: Conversation | None = None
+    try:
+        if snapshot is None and held_runner_id is not None:
             conv = conversation_store.set_host_id(
                 session_id,
                 managed.host_id,
                 managed.workspace,
                 expected_runner_id=held_runner_id,
+                expected_host_id=expected_host_id,
             )
-        except ValueError as exc:
-            raise _ManagedLaunchSuperseded from exc
-    elif snapshot is None:
-        conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
-    else:
-        try:
+        elif snapshot is None:
+            conv = conversation_store.set_host_id(
+                session_id, managed.host_id, managed.workspace, expected_host_id=expected_host_id
+            )
+        else:
             conversation_store.bind_profiled_host(
                 session_id,
                 managed.host_id,
                 managed.workspace,
                 snapshot,
                 expected_runner_id=held_runner_id,
+                expected_host_id=expected_host_id,
             )
-        except ValueError as exc:
-            if held_runner_id is None:
-                raise
-            raise _ManagedLaunchSuperseded from exc
+    except ConversationHostChangedError as exc:
+        raise _ManagedHostBindingSuperseded from exc
+    except ValueError as exc:
+        if held_runner_id is None:
+            raise
+        raise _ManagedLaunchSuperseded from exc
+    if snapshot is not None:
         conv = conversation_store.get_conversation(session_id)
-        if conv is None:
-            raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
+    if conv is None:
+        raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
     if relaunch_host is None and held_runner_id is None and _role_launch_withdrawn(conv):
         raise _ManagedLaunchSuperseded
     return _drop_claude_launch_args_from_another_host(conversation_store, conv)
