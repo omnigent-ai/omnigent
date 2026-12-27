@@ -83,6 +83,8 @@ class SourceOccurrence:
         return (
             self.provider,
             self.provider_instance,
+            # A GitHub number is unique only within its repository.
+            *((self.source_id,) if self.provider == "github" else ()),
             self.item_id,
             self.event,
             self.occurrence_id,

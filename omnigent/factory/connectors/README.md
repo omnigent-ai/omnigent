@@ -64,7 +64,9 @@ Only then call confirmed_cursor with durably_accepted=True. The caller owns
 checkpoint persistence and must retain the previous checkpoint on retries or gaps.
 An accepted final page returns CheckpointState.COMPLETE, distinct from an absent
 checkpoint. Every occurrence identity uses provider, provider instance, immutable
-item id, event and occurrence id. Source ids remain available for scope matching;
+item id, event and occurrence id. GitHub's identity also carries the repository id
+because its numbers are only unique per repository. Source ids remain available
+for scope matching;
 moving an item does not repeat its creation or historical occurrences. Reviewer filter values
 use user:<id> or team:<id> to keep the two namespaces distinct.
 HTTP 429 responses and GraphQL RATELIMITED errors in a 2xx response return a
