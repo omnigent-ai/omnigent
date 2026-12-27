@@ -51,6 +51,7 @@ from omnigent.server.startup_inputs import ManagedStartupInputs
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.home_space import one_shot_fault
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import FakeClock
@@ -315,6 +316,32 @@ async def test_prompt_period_scan_rotates_past_a_full_session_page(scan_board, m
         await board.worker._board_scan.maybe_scan(leased=False)
         pending = inputs.conversations.list_pending_inputs(lead)
         assert len(pending) == 1 and source in str(pending[0].data)
+    finally:
+        await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_prompt_router_read_failure_preserves_same_pass_stall_reminder(scan_board):
+    """A failed prompt-router read must not suppress an unrelated ticket's stall reminder."""
+    board, clock = scan_board
+    clock.now = time.time()
+    project = board.project()
+    lead, inputs, deliver = _lead_delivery(board, project)
+    board.worker = _worker(board, clock, deliver=deliver)
+    role = board.factory.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+    ticket = _ticket(board, project, role, stage_id="in_progress")
+    source = board.session(project)
+    board.conversations.set_pending_elicitation_count(source, 1)
+    clock.now = time.time() + 1801
+    try:
+        # The projected prompt page reads metadata; its router lookup first reads conversations.
+        with one_shot_fault(board.db_uri, "conversations") as fault:
+            fault["armed"] = True
+            await board.worker._board_scan.maybe_scan(leased=False)
+        reminders = _reminders(board, project, ticket)
+        assert len(reminders) == 1
+        assert ticket_store.notification_singleton_recipient(reminders[0]) == lead
+        assert "has stalled" in reminders[0].payload["text"]
     finally:
         await inputs.shutdown()
 

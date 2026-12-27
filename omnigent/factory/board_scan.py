@@ -465,7 +465,10 @@ class BoardScan:
         with scope:
             if not await asyncio.to_thread(self._runtime.project_active, project):
                 return
-            await self._prompt_period_notice(workspace, project, deadline, budget)
+            try:
+                await self._prompt_period_notice(workspace, project, deadline, budget)
+            except Exception as error:  # noqa: BLE001 - Prompt notices must not suppress stalls.
+                _logger.warning("Prompt period notice unavailable (%s)", type(error).__name__)
             raw = project.config.get("reliability")
             settings = raw if isinstance(raw, dict) else {}
             if settings.get("enabled") is False:
