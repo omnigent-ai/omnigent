@@ -955,7 +955,10 @@ describe("markRecentlyCreated keep-alive window", () => {
 
   const SECOND = 1_000;
 
-  /** Whether a row is kept. Above a window of 0, the tab counts exactly the kept rows as new. */
+  /**
+   * Whether a row is kept. Above a window of 0, a row marked once counts as new exactly while
+   * it's kept.
+   */
   function kept(id: string): boolean {
     expect(isMarkedNew(id)).toBe(recentlyCreatedSessions.has(id));
     return recentlyCreatedSessions.has(id);
@@ -1022,6 +1025,18 @@ describe("markRecentlyCreated keep-alive window", () => {
     vi.advanceTimersByTime(60 * SECOND);
     expect(kept("before")).toBe(false);
     expect(kept("after")).toBe(true);
+  });
+
+  it("keeps a row marked twice above a window of 0 new until its later mark ends", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 300 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(100 * SECOND);
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(300 * SECOND - 1);
+    expect(isMarkedNew("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(isMarkedNew("new")).toBe(false);
   });
 
   it("doesn't end a kept row's new mark early when it's marked again at a window of 0", () => {
