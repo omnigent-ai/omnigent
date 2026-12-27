@@ -914,7 +914,11 @@ export function ApprovalCard({
     </span>
   );
   const sendFailureText =
-    sendFailure?.reason === "offline" ? "Not sent. You're offline." : "Not sent. Couldn't send.";
+    sendFailure?.reason === "in_flight"
+      ? "Another answer to this prompt is being delivered. Reload if it's still pending."
+      : sendFailure?.reason === "offline"
+        ? "Not sent. You're offline."
+        : "Not sent. Couldn't send.";
   const sendFailureNotice =
     sendFailure && !readOnly ? (
       <div

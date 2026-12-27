@@ -141,7 +141,7 @@ class _RoleAgents:
         agent_ids = {agent_id for agent_id in canonical.values() if agent_id}
         agents = store.get_many(list(agent_ids), include_project=True)
         for key, agent_id in canonical.items():
-            self.agents[key] = agents.get(agent_id) if agent_id else None
+            self.agents[agent_id or key] = agents.get(agent_id) if agent_id else None
         for agent in agents.values():
             if agent.operator_authored:
                 self.by_name[agent.name] = agent
@@ -165,6 +165,7 @@ class _RoleAgents:
         return settings
 
     def get(self, agent_id: str) -> Agent | None:
+        agent_id = parse_id(agent_id) or agent_id
         if agent_id not in self.agents:
             agent = find_agent(self.factory, agent_id)
             self.agents[agent_id] = agent
@@ -240,7 +241,26 @@ class _RoleAgents:
                 self.agents[agent.id] = agent
         return self.defaults[host_id]
 
-    def spec(self, agent: Agent, *, memory_only: bool = False) -> AgentSpec | None:
+    def project_harness(self, *, memory_only: bool = True) -> str | None:
+        """Resolve the named project agent without loading a cold spec on reads."""
+        saved = self.project.config.get("harness")
+        if isinstance(saved, str) and saved:
+            return saved
+        configured = self.project.config.get("agent_id")
+        if not isinstance(configured, str):
+            return None
+        agent = self.get(configured)
+        if agent is None or not usable_by_identities(agent, self.project):
+            return None
+        try:
+            spec = self.spec(agent, memory_only=memory_only, quiet=True)
+        except OmnigentError:
+            return None
+        return resolve_launch_harness(agent, None, spec)
+
+    def spec(
+        self, agent: Agent, *, memory_only: bool = False, quiet: bool = False
+    ) -> AgentSpec | None:
         failure_key = (current_workspace_id(), agent.id)
         revision = (agent.version, agent.bundle_location)
         failures = self.factory.identity_spec_failures
@@ -260,9 +280,13 @@ class _RoleAgents:
                         failures.pop(failure_key, None)
                 except Exception:
                     failures[failure_key] = revision
-                    _logger.exception("agent %r spec failed to load", agent.id)
-            self.specs[agent.id] = spec
-        spec = self.specs[agent.id]
+                    if quiet:
+                        _logger.warning("agent %r spec failed to load", agent.id)
+                    else:
+                        _logger.exception("agent %r spec failed to load", agent.id)
+            if spec is not None or (not memory_only and cache is not None):
+                self.specs[agent.id] = spec
+        spec = self.specs.get(agent.id)
         if spec is None:
             if memory_only and failures.get(failure_key) != revision:
                 return None
@@ -328,7 +352,18 @@ class _RoleAgents:
             if all(before.get(key) == after.get(key) for key in ("model", "cost_control")):
                 return
         role_copy = (current.id, selected[1]) if current and selected[1] else None
-        harness, _ = self.launch(selected[0], proposed, name, role_copy=role_copy)
+        harness, _ = self.launch(
+            selected[0],
+            proposed,
+            name,
+            role_copy=role_copy,
+            has_own_agent=bool(selected[0])
+            and not (
+                current
+                and selected[0] == current.agent_id
+                and agent_is_role_copy(self.project, current)
+            ),
+        )
         if mode is not None and harness is not None:
             role_create_permission_args(harness, mode)
 
@@ -340,6 +375,7 @@ class _RoleAgents:
         *,
         memory_only: bool = False,
         role_copy: tuple[str, str] | None = None,
+        has_own_agent: bool | None = None,
     ) -> tuple[str | None, AgentSpec | None]:
         settings = self._launch_settings(overrides)
         agent = self.resolve(agent_id, settings, role_copy)
@@ -350,6 +386,18 @@ class _RoleAgents:
                 code=ErrorCode.INVALID_INPUT,
             )
         spec = self.spec(agent, memory_only=memory_only)
+        if has_own_agent is None:
+            has_own_agent = agent_id is not None and role_copy is None
+        if agent_id is not None and agent.id != parse_id(agent_id):
+            has_own_agent = False
+        settings = with_project_defaults(
+            overrides,
+            self.project.config,
+            managed=uses_sandbox_placement(overrides, self.project.config),
+            has_own_agent=has_own_agent,
+            agent_harness=resolve_launch_harness(agent, None, spec),
+            project_agent_harness=self.project_harness(),
+        )
         override = settings.get("harness")
         if _spec_routes_its_own_harness(
             spec,
@@ -390,9 +438,16 @@ class _RoleAgents:
         }
         unknown = view.copy()
         try:
-            settings = identity_launch_settings(self.project, identity)
             explicit, automatic = split_agent_reference(
                 self.project, identity.id, identity.agent_id
+            )
+            role_copy = (identity.id, automatic) if automatic else None
+            settings = identity_launch_settings(
+                self.project,
+                identity,
+                agent=self.resolve(
+                    explicit, self._launch_settings(identity.session_overrides), role_copy
+                ),
             )
             harness, spec = self.launch(
                 explicit,
@@ -401,7 +456,9 @@ class _RoleAgents:
                 # An automatic copy's harness is its bundle's, which a name cannot tell after an
                 # edit, so its spec is loaded when it is not in memory.
                 memory_only=automatic is None,
-                role_copy=(identity.id, automatic) if automatic else None,
+                role_copy=role_copy,
+                has_own_agent=identity.agent_id is not None
+                and not agent_is_role_copy(self.project, identity),
             )
             # A pending route or unverified executor has no permission vocabulary yet.
             if (spec is None and settings.get("harness") is not None) or (
@@ -528,20 +585,35 @@ def agent_is_role_copy(project: Project, identity: ProjectIdentity) -> bool:
     configured = project.config.get("agent_id")
     if not isinstance(configured, str):
         return False
+    configured = parse_id(configured)
+    if configured is None:
+        return False
     return identity.agent_id == role_agent_id(
         current_workspace_id(), project.id, identity.id, configured
     )
 
 
 def identity_launch_settings(
-    project: Project, identity: ProjectIdentity, *, managed: bool = False
+    project: Project,
+    identity: ProjectIdentity,
+    *,
+    managed: bool = False,
+    agent: Agent | None = None,
+    spec: AgentSpec | None = None,
+    project_agent_harness: str | None = None,
+    request_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Merge stored settings for both the permission display and session creation."""
     return with_project_defaults(
         identity.session_overrides,
         project.config,
         managed=managed,
-        has_own_agent=identity.agent_id is not None and not agent_is_role_copy(project, identity),
+        has_own_agent=identity.agent_id is not None
+        and not agent_is_role_copy(project, identity)
+        and (agent is None or agent.id == parse_id(identity.agent_id)),
+        agent_harness=resolve_launch_harness(agent, None, spec) if agent is not None else None,
+        project_agent_harness=project_agent_harness,
+        request_fields=request_fields,
     )
 
 
@@ -1070,8 +1142,8 @@ def set_reviewer(
     With *by_lead*, the project's Lead chooses them through its tool, which has checked
     that the call comes from the Lead's own session: only on a project set up since the
     Lead could, while no one has set or cleared them, and never the Lead itself. Any
-    choice ends that, so changing them after it stays with a person. Extra reviewers
-    must be created by a person, checked when they're chosen.
+    choice ends that, so changing them after it stays with a person. Additional reviewers
+    in that initial choice must have been created by a person.
 
     Work that goes to one reviewer, such as a ticket that moves into review, goes to
     the first one listed.
@@ -1106,15 +1178,16 @@ def set_reviewer(
                 "are the owner's to choose: they can do it in the Team panel",
                 code=ErrorCode.FORBIDDEN,
             )
-        for identity_id in keys[1:]:
-            identity = get_envelope_row(
-                session, SqlProjectIdentity, (current_workspace_id(), project.id, identity_id)
-            )
-            if identity is not None and identity.created_by_session_id is not None:
-                raise OmnigentError(
-                    "Extra reviewers must be identities created by a person",
-                    code=ErrorCode.INVALID_INPUT,
+        if by_lead:
+            for identity_id in keys[1:]:
+                identity = get_envelope_row(
+                    session, SqlProjectIdentity, (current_workspace_id(), project.id, identity_id)
                 )
+                if identity is not None and identity.created_by_session_id is not None:
+                    raise OmnigentError(
+                        "Extra reviewers must be identities created by a person",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
         if project.user_id == caller.user_id:
             return
         level = factory.project_level(project, caller.user_id, session=session)
