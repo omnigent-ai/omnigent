@@ -35,8 +35,8 @@ function Panel({
         canEdit={canEdit}
         selectedPath={path}
         onSelectPath={setPath}
-        focusOnOpen
         onClose={vi.fn()}
+        returnFocusTo={() => null}
       />
     </>
   );
@@ -108,16 +108,12 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
     });
   });
   mount(true);
-  await screen.findByText(sharedPath);
+  fireEvent.click(await screen.findByRole("button", { name: "project" }));
   expect(requests[0]).toEqual({
     url: `${base}/entries?path_prefix=%2F&page_size=50`,
     method: "GET",
   });
-  const paths = screen.getAllByText(/^(\/project\/notes|\/identities\/reviewer\/checkpoint)$/);
-  expect(paths.map((element) => element.textContent)).toEqual([rolePath, sharedPath]);
-  fireEvent.click(
-    within(paths[1].closest("[data-memory-row]")!).getByRole("button", { name: "View memory" }),
-  );
+  fireEvent.click(await screen.findByRole("button", { name: "notes" }));
   expect(await screen.findByText("Shared note", { selector: "pre" })).toBeVisible();
   expect(requests).toContainEqual({ url: entryUrl(sharedPath), method: "GET" });
   const readsBeforeEdit = requests.filter(
@@ -149,7 +145,7 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
   expect(await editor.findByRole("alert")).toHaveTextContent("Could not save memory");
   failSave = false;
   fireEvent.click(editor.getByRole("button", { name: "Save memory" }));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit memory" })).toBeNull());
   expect(requests.filter(({ method }) => method === "PUT")).toEqual(
     Array(2).fill({
       url: `${base}/entry`,
@@ -169,11 +165,11 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
       method: "GET",
     }),
   );
-  expect(await screen.findByRole("heading", { name: rolePath })).toBeVisible();
+  expect(await screen.findByRole("button", { name: "checkpoint" })).toBeVisible();
   fireEvent.change(search, { target: { value: "SHARED" } });
   await screen.findByText("No memories on this page.");
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-  await screen.findByRole("button", { name: `Edit ${sharedPath}` });
+  await screen.findByRole("button", { name: sharedPath });
   expect(
     requests.filter(({ method, url }) => method === "POST" && url.endsWith("/search")),
   ).toEqual([
@@ -189,7 +185,7 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
     },
   ]);
   fireEvent.change(search, { target: { value: "" } });
-  await screen.findByText(rolePath);
+  await screen.findByRole("button", { name: "identities" });
   fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
   const confirmation = within(screen.getByRole("dialog", { name: "Delete selected memories?" }));
@@ -207,7 +203,9 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
   );
   failDelete = false;
   fireEvent.click(confirmation.getByRole("button", { name: "Delete memories" }));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog", { name: "Delete selected memories?" })).toBeNull(),
+  );
   expect(requests.filter(({ method }) => method === "DELETE")).toEqual([
     { url: entryUrl(rolePath), method: "DELETE" },
     { url: entryUrl(sharedPath), method: "DELETE" },
@@ -226,18 +224,70 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
     Array.from(form.querySelectorAll("button")).filter((button) => button.type === "submit"),
   ).toEqual([saveButton]);
   fireEvent.submit(form);
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "New memory" })).toBeNull());
   expect(requests).toContainEqual({
     url: `${base}/entry`,
     method: "PUT",
     body: { path: "/project/new-note", text: "New note" },
   });
   expect(await screen.findByText("New note", { selector: "pre" })).toBeVisible();
+  // The open folder rereads its entries, so the new one shows in it.
+  expect(await screen.findByRole("button", { name: "new-note" })).toBeVisible();
   const createIndex = requests.findIndex(
     ({ method, body }) =>
       method === "PUT" && (body as { path: string }).path === "/project/new-note",
   );
   expect(requests[createIndex - 1]).toEqual({ url: entryUrl("/project/new-note"), method: "GET" });
+});
+
+it("builds folders from paths, loads each opened folder once by prefix, and keeps search flat", async () => {
+  const lists: string[] = [];
+  let failRoles = true;
+  vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+    const url = new URL(String(input), "https://example.test");
+    if (url.pathname === `${base}/search`) {
+      return Response.json({ hits: [{ path: "/project/plans/q1" }], next_page_token: null });
+    }
+    const prefix = url.searchParams.get("path_prefix")!;
+    lists.push(prefix);
+    if (prefix === "/identities" && failRoles) {
+      failRoles = false;
+      return Response.json({}, { status: 503 });
+    }
+    // The first root page stops before the plans folder, which only its prefix lists.
+    const listed: Record<string, string[]> = {
+      "/": [sharedPath, rolePath],
+      "/project": [sharedPath, "/project/plans/q1"],
+      "/project/plans": ["/project/plans/q1"],
+      "/identities": [rolePath, "/identities/lead/plan"],
+    };
+    return Response.json({
+      entries: listed[prefix].map((path) => ({ path, snippet: null })),
+      next_page_token: prefix === "/" ? "root-next" : null,
+    });
+  });
+  mount(false);
+  const project = await screen.findByRole("button", { name: "project" });
+  const folders = screen.getAllByRole("button", { expanded: false });
+  expect(folders.map((folder) => folder.textContent)).toEqual(["identities", "project"]);
+  expect(screen.queryByRole("button", { name: "notes" })).toBeNull();
+  fireEvent.click(project);
+  expect(screen.getByRole("button", { name: "notes" })).toBeVisible();
+  fireEvent.click(await screen.findByRole("button", { name: "plans" }));
+  expect(await screen.findByRole("button", { name: "q1" })).toBeVisible();
+  fireEvent.click(project);
+  fireEvent.click(project);
+  expect(screen.getByRole("button", { name: "q1" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "identities" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Retry loading identities" }));
+  expect(await screen.findByRole("button", { name: "lead" })).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(lists).toEqual(["/", "/project", "/project/plans", "/identities", "/identities"]);
+  fireEvent.change(screen.getByRole("textbox", { name: "Search memories" }), {
+    target: { value: "plan" },
+  });
+  expect(await screen.findByRole("button", { name: "/project/plans/q1" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "project" })).toBeNull();
 });
 
 it("shows the selected memory even when its list fails", async () => {
@@ -311,7 +361,7 @@ it.each([false, true])("keeps personal controls out and respects canEdit=%s", as
   expect(await screen.findByText("Full memory")).toBeVisible();
   expect(screen.getByRole("heading", { name: sharedPath })).toHaveFocus();
   expect(screen.getByRole("textbox", { name: "Search memories" })).toBeVisible();
-  expect(screen.queryAllByRole("checkbox")).toHaveLength(canEdit ? 2 : 0);
+  expect(screen.queryAllByRole("checkbox")).toHaveLength(canEdit ? 1 : 0);
   expect(screen.queryByRole("button", { name: `Edit ${sharedPath}` }) !== null).toBe(canEdit);
   expect(screen.queryByRole("button", { name: "Delete selected memories" }) !== null).toBe(canEdit);
   expect(screen.queryByRole("button", { name: "New memory" }) !== null).toBe(canEdit);

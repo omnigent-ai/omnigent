@@ -262,7 +262,13 @@ export const MANAGED_MEMORY_ENTRY = settingsEntry({
   overlays: { delete: { captured: true, dialogActions: ["Cancel"] } },
   regions: {
     entries: {
-      rowActions: { view: "View memory", select: { dataName: true } },
+      rowActions: {
+        view: { dataName: true },
+        select: { dataName: true },
+        folder: { dataName: true },
+        retryFolder: { dataName: true },
+        moreInFolder: { dataName: true },
+      },
     },
   },
 });

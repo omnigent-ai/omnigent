@@ -123,7 +123,7 @@ it("falls back for the legacy SPA missing-route response", async () => {
     });
   });
   mount(true);
-  await screen.findByText("/saved");
+  await screen.findByRole("button", { name: "saved" });
   fireEvent.click(screen.getByRole("checkbox", { name: "Select /saved" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
@@ -189,20 +189,20 @@ it("filters by path prefix, resets pagination, and keeps selections", async () =
     });
   });
   mount(true);
-  await screen.findByText("/other");
+  await screen.findByRole("button", { name: "other" });
   fireEvent.click(screen.getByRole("checkbox", { name: "Select /other" }));
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
   await waitFor(() => expect(requests.at(-1)?.searchParams.get("page_token")).toBe("next"));
   fireEvent.change(screen.getByLabelText("Path prefix"), { target: { value: "/projects" } });
   fireEvent.click(screen.getByRole("button", { name: "Filter" }));
-  await screen.findByText("/projects/note");
+  await screen.findByRole("button", { name: "note" });
   expect(requests.at(-1)?.searchParams.get("prefix")).toBe("/projects");
   expect(requests.at(-1)?.searchParams.has("page_token")).toBe(false);
   expect(screen.getByText("1 selected across pages")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-  await screen.findByText("/projects/next");
+  await screen.findByRole("button", { name: "next" });
   fireEvent.change(screen.getByLabelText("Path prefix"), { target: { value: "" } });
-  await screen.findByText("/other");
+  await screen.findByRole("button", { name: "other" });
   expect(screen.getByRole("checkbox", { name: "Select /other" })).toBeChecked();
   expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
   await waitFor(() => {
@@ -243,13 +243,13 @@ it("debounces search, discards stale results, and returns to paged browsing", as
     });
   });
   mount(true, undefined, true);
-  await screen.findByText("/browse");
+  await screen.findByRole("button", { name: "browse" });
   const input = screen.getByLabelText("Search memories");
   fireEvent.change(input, { target: { value: "ol" } });
   fireEvent.change(input, { target: { value: "old" } });
   await waitFor(() => expect(requests).toEqual(["old"]));
   fireEvent.change(input, { target: { value: "new" } });
-  expect(screen.queryByText("/browse")).toBeNull();
+  expect(screen.queryByRole("button", { name: "browse" })).toBeNull();
   await act(async () =>
     finishOld(Response.json({ hits: [{ entry: { path: "/stale" }, score: 1 }] })),
   );
@@ -259,13 +259,13 @@ it("debounces search, discards stale results, and returns to paged browsing", as
   expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
   fireEvent.click(screen.getByRole("checkbox", { name: "Select /match" }));
   fireEvent.change(input, { target: { value: "/projects" } });
-  expect(await screen.findByText("/projects/note")).toBeVisible();
+  expect(await screen.findByRole("button", { name: "note" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Next page" })).toBeEnabled();
   expect(screen.getByText("1 selected across pages")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-  expect(await screen.findByText("/projects/next")).toBeVisible();
+  expect(await screen.findByRole("button", { name: "next" })).toBeVisible();
   fireEvent.change(input, { target: { value: "" } });
-  expect(await screen.findByText("/browse")).toBeVisible();
+  expect(await screen.findByRole("button", { name: "browse" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
   expect(requests).toEqual(["old", "new"]);
 });
@@ -310,7 +310,7 @@ it("views and retries deleting selected search matches", async () => {
   mount(true, undefined, true);
   fireEvent.change(screen.getByLabelText("Search memories"), { target: { value: "topic" } });
   await screen.findByText("Match");
-  fireEvent.click(screen.getByRole("button", { name: "View memory" }));
+  fireEvent.click(screen.getByRole("button", { name: "/match" }));
   expect(await screen.findByText("Full memory")).toBeVisible();
   fireEvent.click(screen.getByRole("checkbox", { name: "Select /match" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
@@ -338,7 +338,7 @@ it("retains the selected IDs across a missing batch route and a path replacement
     return Response.json({ entries: [{ path: "/a", entry_id: batches.length ? "new" : "old" }] });
   });
   mount(true);
-  await screen.findByText("/a");
+  await screen.findByRole("button", { name: "a" });
   fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
   const remove = () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
@@ -409,7 +409,7 @@ it("browses pages, loads content on demand, and retries partial deletion", async
   expect(await screen.findByText("First")).toBeTruthy();
   const toggle = await screen.findByRole("switch", { name: "Use managed memory" });
   expect(screen.queryByText("Full content")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "View memory" }));
+  fireEvent.click(screen.getByRole("button", { name: "a" }));
   expect(await screen.findByText("Full content")).toBeTruthy();
   fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
@@ -458,7 +458,7 @@ it.each(["connection lost", "unknown 404", "legacy catch-all 404"])(
       });
     });
     mount(true);
-    await screen.findByText("/saved");
+    await screen.findByRole("button", { name: "saved" });
     fireEvent.click(screen.getByRole("checkbox", { name: "Select /saved" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
@@ -496,7 +496,7 @@ it("splits selections across pages into batches of at most 100", async () => {
   mount(true);
   for (const offset of [0, 25, 50, 75, 100]) {
     // oxlint-disable-next-line no-await-in-loop -- each page must render before selection.
-    await screen.findByText(`/memory-${offset}`);
+    await screen.findByRole("button", { name: `memory-${offset}` });
     fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
     if (offset < 100) fireEvent.click(screen.getByRole("button", { name: "Next page" }));
   }
@@ -564,7 +564,7 @@ it("persists the workspace preference across mounts while keeping management ava
   holdRefresh = false;
   expect(enabled).toBe(false);
   expect(screen.getByText("Saved note")).toBeTruthy();
-  expect(screen.getByRole("button", { name: "View memory" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "saved" })).toBeTruthy();
   view.unmount();
   mount(true);
   const saved = await screen.findByRole("switch", { name: "Use managed memory" });

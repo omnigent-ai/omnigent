@@ -143,6 +143,7 @@ import {
   FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
   FactoryProjectToolsRail,
   availableProjectTool,
+  isDialogProjectTool,
   type FactoryProjectToolId,
 } from "./FactoryProjectToolsRail";
 import {
@@ -571,6 +572,8 @@ function FactoryProjectHome({
   // The tool the page loads with leaves focus alone; one opened afterwards takes it.
   const [loadedTool, setLoadedTool] = useState(selectedTool);
   if (loadedTool !== null && selectedTool !== loadedTool) setLoadedTool(null);
+  // A dialog tool opens over the board, so only a panel tool changes the layout below.
+  const panelTool = isDialogProjectTool(selectedTool) ? null : selectedTool;
   // Too narrow for the board, ticket and tool side by side, the tool takes the ticket's place,
   // as it covers it on a phone. The ticket stays mounted but out of reach until the tool closes.
   const rowWidth = useElementWidth(splitRef);
@@ -579,7 +582,7 @@ function FactoryProjectHome({
     rowWidth < BOARD_MIN_WIDTH_PX + TICKET_MIN_WIDTH_PX + FACTORY_PROJECT_TOOL_MIN_WIDTH_PX;
   // An expanded ticket already stands in the board's place, so it fits beside the tool.
   const toolWouldCover =
-    ticketId !== null && selectedTool !== null && (phone || (narrowRow && !expanded));
+    ticketId !== null && panelTool !== null && (phone || (narrowRow && !expanded));
   // The tool covers only the ticket already open; one opened over it is the latest choice,
   // so it shows and the tool closes.
   const [ticketBeforeTool, setTicketBeforeTool] = useState(ticketId);
@@ -588,7 +591,7 @@ function FactoryProjectHome({
   const toolCoversTicket = toolWouldCover && !ticketOpenedOverTool;
   // Before the row is measured the tool may yet cover the ticket, so its activity waits.
   const toolMayCoverTicket =
-    toolCoversTicket || (ticketId !== null && selectedTool !== null && !expanded && rowWidth === 0);
+    toolCoversTicket || (ticketId !== null && panelTool !== null && !expanded && rowWidth === 0);
   const ticketPanelRef = useInertRef<HTMLElement>(toolCoversTicket, panelRef);
   const resize = useResizablePanel(
     ticketId !== null && !expanded && !phone,
@@ -696,8 +699,7 @@ function FactoryProjectHome({
   )
     setRulesDialog(null);
   const mainAreaVisible =
-    !expanded &&
-    !(phone && (ticketId !== null || selectedTool !== null || sessionPanelId !== null));
+    !expanded && !(phone && (ticketId !== null || panelTool !== null || sessionPanelId !== null));
   const boardHidden = !mainAreaVisible || homeOpen || rulesOpen;
   const sessionPanelReturnTarget = useCallback(
     (sessionId: string, isLead: boolean) => {
@@ -806,6 +808,14 @@ function FactoryProjectHome({
     next.delete(PROJECT_TOOL_PARAM);
     replaceSearchParams(next);
   }, [phone, searchParams, replaceSearchParams]);
+  // Memory's dialog returns focus once it has gone, when its tab is no longer the selected one.
+  const memoryReturnTarget = useCallback(
+    () =>
+      phone
+        ? document.querySelector<HTMLElement>(`[${PROJECT_ACTIONS_TRIGGER_ATTRIBUTE}]`)
+        : toolTabs.current?.querySelector<HTMLElement>('[role="tab"][aria-label^="Memory"]'),
+    [phone],
+  );
   const selectTool = useCallback(
     (tool: FactoryProjectToolId | null) => {
       if (tool === null) {
@@ -1075,8 +1085,8 @@ function FactoryProjectHome({
             canEdit={canEditBoard(level)}
             selectedPath={memorySelection?.projectId === projectId ? memorySelection.path : null}
             onSelectPath={(path) => setMemorySelection(path === null ? null : { projectId, path })}
-            focusOnOpen={loadedTool !== "memory"}
             onClose={closeTool}
+            returnFocusTo={memoryReturnTarget}
           />
         ) : tool === "automations" ? (
           <FactoryProjectAutomations
