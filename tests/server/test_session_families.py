@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.session_families import project_families
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -56,3 +57,30 @@ def test_agent_created_sessions_head_a_family_only_without_a_person_made_member(
 
     expected_id = source.id if expected == "head" else nested[0].id
     assert {info.representative_id for info in families.values()} == {expected_id}
+    assert not any(info.role_created for info in families.values())
+    # The store moves and pins a family from the member the list names, and from no other.
+    other = next(item.id for item in rows if item.id != expected_id)
+    with pytest.raises(OmnigentError) as refused:
+        store.set_family_pin(other, "1721760000000", user_id=None)
+    assert refused.value.code is ErrorCode.CONFLICT
+    store.set_family_pin(expected_id, "1721760000000", user_id=None)
+    assert store.set_conversation_project(expected_id, "b" * 32)
+
+
+@pytest.mark.parametrize(("creator_is_role", "role_created"), [(True, True), (False, False)])
+def test_a_worker_left_heading_an_archived_role_family_is_marked_role_created(
+    tmp_path, creator_is_role: bool, role_created: bool
+) -> None:
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'families.db'}")
+    creator_labels = {PROJECT_IDENTITY_LABEL_KEY: "role"} if creator_is_role else {}
+    creator = store.create_conversation(project_id=_PROJECT_ID, labels=creator_labels)
+    worker = store.create_conversation(
+        project_id=_PROJECT_ID, labels={CREATED_BY_SESSION_LABEL_KEY: creator.id}
+    )
+    store.add_new_sibling(creator.id, worker.id, user_id=None)
+    store.update_conversation(creator.id, archived=True)
+
+    _, families = project_families(store, None, [store.get_conversation(worker.id)], None)
+
+    assert families[worker.id].representative_id == worker.id
+    assert families[worker.id].role_created is role_created

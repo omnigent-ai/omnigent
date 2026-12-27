@@ -1574,6 +1574,7 @@ async def test_restarted_role_takes_its_source_place_beside_its_workers(restart_
             labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
         )
         case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
+        case.app.state.permission_store.grant(ALICE, worker.id, LEVEL_OWNER)
 
         failed, result = await case.replace()
 
@@ -1584,6 +1585,55 @@ async def test_restarted_role_takes_its_source_place_beside_its_workers(restart_
         rows = [case.store.get_conversation(worker.id), successor]
         _, families = project_families(case.store, None, rows, None)
         assert families[worker.id].representative_id == successor.id
+        # The head moves and pins its family by the same rule; a worker can't.
+        moves = [
+            await case.client.patch(
+                f"/v1/sessions/{session_id}",
+                json={"project_id": source.project_id},
+                headers=HEADERS,
+            )
+            for session_id in (worker.id, successor.id)
+        ]
+        assert [response.status_code for response in moves] == [409, 200], moves[0].text
+        pinned = await case.client.patch(
+            f"/v1/sessions/{successor.id}",
+            json={"labels": {"omnigent.pinned": "1721760000000"}},
+            headers=HEADERS,
+        )
+        assert pinned.status_code == 200, pinned.text
+        assert pinned.json()["family"]["pinned"] is True
+
+
+async def test_restart_completes_when_the_replacement_cannot_join_the_family(
+    restart_case, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The replacement keeps the work and lists on its own; the worker marks the role's family."""
+    from omnigent.server.session_families import project_families
+
+    async with restart_case() as case:
+        source = case.store.get_conversation(case.source)
+        worker = case.store.create_conversation(
+            title="Worker",
+            project_id=source.project_id,
+            labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
+        )
+        case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
+
+        def refuse(*_args: Any, **_kwargs: Any) -> None:
+            raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+
+        monkeypatch.setattr(SqlAlchemyConversationStore, "set_session_nest", refuse)
+        failed, result = await case.replace()
+
+        assert not failed, result
+        successor = case.store.get_conversation(result["session_id"])
+        assert case.store.get_conversation(case.source).archived
+        assert successor.family_id is None
+        _, families = project_families(
+            case.store, None, [case.store.get_conversation(worker.id)], None
+        )
+        assert families[worker.id].representative_id == worker.id
+        assert families[worker.id].role_created is True
 
 
 @pytest.mark.parametrize(

@@ -108,9 +108,6 @@ export function supportsEffortControl(
 
 type LabelSource = { labels?: Record<string, string | null> | null } | null | undefined;
 
-/** Names the session that created this one through an agent tool. */
-export const CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id";
-
 /** Identify a canonical role label; UI callers also check live Factory availability. */
 export function isFactoryRoleSession(session: LabelSource): boolean {
   return !!session?.labels?.["omnigent.project_identity_id"]?.trim();

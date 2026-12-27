@@ -1,5 +1,4 @@
 import type { Conversation } from "@/hooks/useConversations";
-import { CREATED_BY_SESSION_LABEL_KEY, isFactoryRoleSession } from "./sessionCapabilities";
 import { PINNED_LABEL_KEY } from "./sessionListCache";
 
 /** Families that list only their head row, keyed by family id. */
@@ -46,23 +45,6 @@ export function sessionFamilyGroups(rows: readonly Conversation[]): Map<string, 
     members.push(...members.splice(1).reverse());
   }
   return families;
-}
-
-/** Whether an agent created the session; role sessions count as made by people. */
-function isAgentCreatedSession(row: Conversation): boolean {
-  return row.labels?.[CREATED_BY_SESSION_LABEL_KEY] != null && !isFactoryRoleSession(row);
-}
-
-/**
- * A project lists role sessions and the sessions people made there: one an agent
- * created shows only nested under such a session, never on its own or as a head.
- */
-export function withoutAgentCreatedHeads(rows: readonly Conversation[]): Conversation[] {
-  const families = sessionFamilyGroups(rows);
-  return rows.filter((row) => {
-    const head = row.family ? families.get(row.family.id)![0] : row;
-    return !isAgentCreatedSession(head);
-  });
 }
 
 function isLocalDraft(row: Conversation): boolean {

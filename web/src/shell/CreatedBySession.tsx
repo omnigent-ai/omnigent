@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { getSessionSlim } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 
-export { CREATED_BY_SESSION_LABEL_KEY } from "@/lib/sessionCapabilities";
+export const CREATED_BY_SESSION_LABEL_KEY = "omnigent.created_by_session_id";
 
 /**
  * A session's creator, read through its own access-checked snapshot. `creator` is

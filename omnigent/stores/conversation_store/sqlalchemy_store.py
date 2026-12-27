@@ -198,6 +198,7 @@ from omnigent.stores.conversation_store import (
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
+    family_head_key,
     family_pinned_label_key,
     pending_input_is_waiting,
     pinned_label_key,
@@ -4493,22 +4494,31 @@ class SqlAlchemyConversationStore(ConversationStore):
     def _require_family_representative(
         self, session: Session, ids: list[str], source_id: str, family_id: str
     ) -> None:
-        representative = session.scalar(
-            select(SqlConversation.id)
+        rows = session.execute(
+            select(SqlConversation.id, SqlConversation.archived, SqlConversation.created_at)
             .where(
                 SqlConversation.workspace_id == current_workspace_id(),
                 SqlConversation.id.in_(ids),
             )
-            .order_by(
-                SqlConversation.archived,
-                case((SqlConversation.id == family_id, 0), else_=1),
-                SqlConversation.created_at,
-                SqlConversation.id,
-            )
-            .limit(1)
             .with_for_update()
+        ).all()
+        labels = _fetch_labels_bulk(
+            session, ids, keys=(CREATED_BY_SESSION_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
         )
-        if representative != source_id:
+        representative = min(
+            (
+                family_head_key(
+                    row.id,
+                    family_id,
+                    archived=bool(row.archived),
+                    created_at=row.created_at,
+                    labels=labels.get(row.id, {}),
+                )
+                for row in rows
+            ),
+            default=None,
+        )
+        if representative is None or representative[-1] != source_id:
             raise OmnigentError(
                 "Only the family representative can move or pin the family",
                 code=ErrorCode.CONFLICT,

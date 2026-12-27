@@ -13,7 +13,6 @@ import {
   isIndentedSibling,
   isSessionPinned,
   sessionFamilyGroups,
-  withoutAgentCreatedHeads,
   type CollapsedSessionFamilies,
 } from "@/lib/sessionFamilies";
 import { isSupersededWrite } from "@/lib/supersededWrite";
@@ -2476,14 +2475,12 @@ function ProjectFolder({
     // Pins take precedence over live folders.
     return orderSessionFamilies(
       sortConversations(
-        withoutAgentCreatedHeads(
-          visibleRows.filter(
-            (c) =>
-              (c.archived === true) === archived &&
-              (shared ||
-                sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns)) &&
-              (archived || !isSessionPinned(c, pinnedSet)),
-          ),
+        visibleRows.filter(
+          (c) =>
+            (c.archived === true) === archived &&
+            (shared ||
+              sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns)) &&
+            (archived || !isSessionPinned(c, pinnedSet)),
         ),
         activeOverride,
         frozenSortKeys,

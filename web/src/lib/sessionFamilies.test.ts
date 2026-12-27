@@ -8,7 +8,6 @@ import {
   isIndentedSibling,
   isSessionPinned,
   orderSessionFamilies,
-  withoutAgentCreatedHeads,
 } from "./sessionFamilies";
 
 const member = (id: string, created_at: number, representative_id = "a") =>
@@ -115,46 +114,5 @@ describe("session families", () => {
       "temp:creating",
       "temp:draft",
     ]);
-  });
-
-  it("lists a project's agent-created sessions only nested under a role or a person's session", () => {
-    const role = { "omnigent.project_identity_id": "role" };
-    const worker = { "omnigent.created_by_session_id": "role-session" };
-    const row = (id: string, labels: Record<string, string>, representative_id?: string) =>
-      ({
-        id,
-        created_at: id.length,
-        labels,
-        ...(representative_id
-          ? { family: { id: `family-${representative_id}`, representative_id, pinned: false } }
-          : {}),
-      }) as Conversation;
-    const ids = (rows: Conversation[]) => withoutAgentCreatedHeads(rows).map((c) => c.id);
-
-    // A restarted role heads its workers' family; a person's session keeps its own.
-    expect(
-      ids([
-        row("role", role, "role"),
-        row("worker", worker, "role"),
-        row("person", {}, "person"),
-        row("helper", worker, "person"),
-      ]),
-    ).toEqual(["role", "worker", "person", "helper"]);
-    // An older server names a worker for a family whose role restarted outside it.
-    expect(
-      ids([
-        row("worker", worker, "worker"),
-        row("worker-2", worker, "worker"),
-        row("new-role", role),
-      ]),
-    ).toEqual(["new-role"]);
-    // A standalone worker is hidden; a role another session started is not.
-    expect(
-      ids([
-        row("worker", worker),
-        row("person", {}),
-        row("lead-made-role", { ...role, ...worker }),
-      ]),
-    ).toEqual(["person", "lead-made-role"]);
   });
 });

@@ -3915,35 +3915,6 @@ describe("Sidebar project sections", () => {
     expect(within(recentSection).queryByText("conv_filed")).toBeNull();
   });
 
-  it("lists an agent-created session in a project only nested under a person's session", () => {
-    projectsMock.push("Customer X");
-    const filed = { project_id: "p_Customer X" };
-    const createdBy = { "omnigent.created_by_session_id": "conv_person" };
-    const family = (id: string) => ({ id, representative_id: id, pinned: false });
-    mockConversations([
-      conv("conv_person", "Claude Code", { ...filed, labels: {}, family: family("conv_person") }),
-      conv("conv_helper", "Claude Code", {
-        ...filed,
-        labels: createdBy,
-        family: family("conv_person"),
-      }),
-      conv("conv_worker", "Claude Code", { ...filed, labels: createdBy }),
-      conv("conv_worker_head", "Claude Code", {
-        ...filed,
-        labels: createdBy,
-        family: family("conv_worker_head"),
-      }),
-    ]);
-    renderSidebar();
-
-    fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
-    const projectSection = screen.getByText("Customer X").closest("section")!;
-    expect(within(projectSection).getByText("conv_person")).toBeInTheDocument();
-    expect(within(projectSection).getByText("conv_helper")).toBeInTheDocument();
-    expect(within(projectSection).queryByText("conv_worker")).toBeNull();
-    expect(within(projectSection).queryByText("conv_worker_head")).toBeNull();
-  });
-
   it("fills a folder from its own fetch, independent of the global list window", async () => {
     projectsMock.push("Customer X");
     // The global list holds only an unfiled chat — the project's sessions are

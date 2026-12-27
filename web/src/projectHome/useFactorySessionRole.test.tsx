@@ -313,6 +313,72 @@ it.each([true, false])(
   },
 );
 
+it.each([true, false])(
+  "keeps a worker heading its role's family out of the sidebar only with Factory on: %s",
+  async (factoryOn) => {
+    const projectId = "example-project";
+    const session = (id: string, extra: Partial<Conversation> = {}): Conversation => ({
+      id,
+      object: "conversation",
+      title: id,
+      created_at: 0,
+      updated_at: 0,
+      permission_level: null,
+      project_id: projectId,
+      status: "idle",
+      labels: {},
+      ...extra,
+    });
+    const roleFamily = { id: "old-role", representative_id: "worker", pinned: false };
+    const rows = [
+      session("lead", { labels: { "omnigent.project_identity_id": "orchestrator" } }),
+      session("worker", { family: { ...roleFamily, role_created: true } }),
+      session("nested", { family: { ...roleFamily, role_created: true } }),
+      session("person-family", {
+        family: { id: "person", representative_id: "person-family", pinned: false },
+      }),
+      session("elsewhere", {
+        project_id: "other-project",
+        family: { id: "other", representative_id: "elsewhere", pinned: false, role_created: true },
+      }),
+    ];
+    vi.stubGlobal("fetch", (input: RequestInfo | URL) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+      if (url.pathname.endsWith("/identities"))
+        return Promise.resolve(Response.json({ data: [], next_cursor: null }));
+      if (url.pathname.endsWith("/factory"))
+        return Promise.resolve(Response.json({ enabled: factoryOn }));
+      throw new Error(`Unexpected request: ${url.pathname}`);
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(factoryKeys.settings(projectId), { enabled: factoryOn });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{
+            ...FALLBACK_SERVER_INFO,
+            factory_available: true,
+            features: { ...FALLBACK_SERVER_INFO.features, factory: true },
+          }}
+        >
+          {children}
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    );
+    const { result, unmount } = renderHook(() => useSidebarTeamSessions(rows, "viewer"), {
+      wrapper,
+    });
+    const ids = result.current.map((row) => row.id);
+    expect(ids).toEqual(
+      factoryOn
+        ? ["lead", "person-family", "elsewhere"]
+        : ["lead", "worker", "nested", "person-family", "elsewhere"],
+    );
+    unmount();
+    client.clear();
+  },
+);
+
 describe("useFactoryRoleTabTitle", () => {
   const projectId = "payments-project";
   const roleSession = (identityId: string, parentSessionId: string | null = null) => ({

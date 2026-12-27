@@ -391,6 +391,11 @@ export function useSidebarTeamSessions(
     const summaries = new Map<string, Conversation>();
     projects.forEach((id, index) => {
       if (settings[index] === false || refused.has(id)) return;
+      // A worker heading its role's family (a restart on an older server) hides with that role.
+      for (const row of rows) {
+        const head = row.family?.role_created ? row.family.representative_id : null;
+        if (head && row.project_id === id) hidden.add(head);
+      }
       for (const role of rosters[index] ?? []) {
         const sessionId = role.active_session_id;
         if (!sessionId) continue;

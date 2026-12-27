@@ -386,6 +386,7 @@ from omnigent.stores.conversation_store import (
     BoundedSessionOwner,
     ConversationNotFoundError,
     SessionListCursor,
+    family_representative,
     muted_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -621,6 +622,14 @@ async def _require_role_sessions_stay(
         )
 
 
+def _heads_family(members: list[Conversation], session_id: str) -> bool:
+    """Whether *session_id* moves and pins the family *members* make up, by the listing rule."""
+    if not members:
+        return True
+    representative = family_representative(members, members[0].family_id or session_id)
+    return representative is not None and representative.id == session_id
+
+
 async def _refuse_role_project_move(
     request: Request,
     session_id: str,
@@ -647,8 +656,7 @@ async def _refuse_role_project_move(
         return None
     members = await asyncio.to_thread(conversation_store.get_session_family, session_id)
     # The move path's own representative check, first as there, so a member gets that error.
-    active = [member for member in members if not member.archived]
-    if members and (active or members)[0].id != session_id:
+    if not _heads_family(members, session_id):
         raise OmnigentError(
             "Only the family representative can move or pin the family",
             code=ErrorCode.CONFLICT,
@@ -5736,9 +5744,7 @@ def register_core_routes(
                 members = await asyncio.to_thread(
                     conversation_store.get_session_family, session_id
                 )
-                active = [member for member in members if not member.archived]
-                retained = active or members
-                if retained and retained[0].id == session_id:
+                if members and _heads_family(members, session_id):
                     family_pin_value = labels_to_set.pop(PINNED_LABEL_KEY)
                     if not family_pin_value:
                         labels_to_set[pinned_label_key(user_id)] = ""
@@ -6304,8 +6310,7 @@ def register_core_routes(
             )
             if family_pin_value is not None and (conv is None or conv.family_id is None):
                 raise OmnigentError("Session has no family", code=ErrorCode.INVALID_INPUT)
-            active = [member for member in members if not member.archived]
-            if members and (active or members)[0].id != session_id:
+            if not _heads_family(members, session_id):
                 raise OmnigentError(
                     "Only the family representative can move or pin the family",
                     code=ErrorCode.CONFLICT,
