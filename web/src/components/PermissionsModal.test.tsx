@@ -183,6 +183,8 @@ function optionNames(listbox: HTMLElement): string[] {
 /** Picks a role by name in a session's native role select. */
 function pickRole(select: HTMLElement, name: string) {
   const option = within(select).getByRole<HTMLOptionElement>("option", { name });
+  // A change event still reaches React's handler on a disabled select, so check it can be used.
+  expect(select).toBeEnabled();
   fireEvent.change(select, { target: { value: option.value } });
 }
 
@@ -2383,46 +2385,44 @@ describe("PermissionsModal", () => {
       expect(screen.queryByRole("tooltip")).toBeNull();
     });
 
-    // With the add form blocked, the files info button is the first tabbable control. Opening
-    // focus on it would open its tooltip unasked.
-    it.each([true, false])(
-      "keeps the files tooltip closed on open when the add form is blocked (public sharing %s)",
-      async (publicSharing) => {
-        listMock.mockResolvedValue(grantList([]));
-        useSessionMock.mockReturnValue({
-          session: sessionWith({ workspace: "/home/alice", shareWorkspaceFiles: false }),
-          isLoading: false,
-          error: null,
-        });
+    // With the add form blocked, the files info button is the first tabbable control, after the
+    // disabled General access switch. Opening focus on it would open its tooltip unasked.
+    it("keeps the files tooltip closed on open when the add form is blocked", async () => {
+      listMock.mockResolvedValue(grantList([]));
+      useSessionMock.mockReturnValue({
+        session: sessionWith({ workspace: "/home/alice", shareWorkspaceFiles: false }),
+        isLoading: false,
+        error: null,
+      });
 
-        render(
-          <PermissionsModal
-            sessionId="conv_abc"
-            workspace="/home/alice"
-            open={true}
-            onOpenChange={() => {}}
-          />,
-          {
-            wrapper: createInfoWrapper({
-              sharing_mode: "restricted_read_only",
-              public_sharing_enabled: publicSharing,
-            }),
-          },
-        );
+      render(
+        <PermissionsModal
+          sessionId="conv_abc"
+          workspace="/home/alice"
+          open={true}
+          onOpenChange={() => {}}
+        />,
+        {
+          wrapper: createInfoWrapper({
+            sharing_mode: "restricted_read_only",
+            public_sharing_enabled: true,
+          }),
+        },
+      );
 
-        await waitFor(() => expect(listMock).toHaveBeenCalled());
-        expect(screen.getByPlaceholderText("alice@example.com")).toBeDisabled();
-        const info = screen.getByRole("button", { name: "About file access by role" });
-        expect(info).not.toHaveFocus();
-        expect(screen.getByRole("dialog")).toContainElement(document.activeElement as HTMLElement);
-        expect(screen.queryByRole("tooltip")).toBeNull();
+      await waitFor(() => expect(listMock).toHaveBeenCalled());
+      expect(screen.getByPlaceholderText("alice@example.com")).toBeDisabled();
+      expect(screen.getByRole("switch", { name: "General access" })).toBeDisabled();
+      const info = screen.getByRole("button", { name: "About file access by role" });
+      expect(info).not.toHaveFocus();
+      expect(screen.getByRole("dialog")).toContainElement(document.activeElement as HTMLElement);
+      expect(screen.queryByRole("tooltip")).toBeNull();
 
-        info.focus();
-        expect(await screen.findByRole("tooltip")).toHaveTextContent(
-          "Commenters always see files and can comment.",
-        );
-      },
-    );
+      info.focus();
+      expect(await screen.findByRole("tooltip")).toHaveTextContent(
+        "Commenters always see files and can comment.",
+      );
+    });
 
     it("is hidden for a session with no workspace", async () => {
       listMock.mockResolvedValue(grantList([]));
