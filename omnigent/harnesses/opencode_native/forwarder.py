@@ -15,6 +15,7 @@ driving the same session never double-post.
 from __future__ import annotations
 
 import asyncio
+import heapq
 import json
 import logging
 import math
@@ -475,6 +476,23 @@ class _PendingChild:
     tool_use_id: str | None = None
 
 
+@dataclass
+class _RootHistoryReplay:
+    """
+    One root session's catch-up progress while every root replays in id order.
+
+    :param turn: The root session's streaming state.
+    :param messages: Its history past the cursor, oldest first.
+    """
+
+    turn: _SessionTurn
+    messages: list[Mapping[str, Any]]
+    settled_prefix: bool = True
+    # Ids listed since the last ``idle``: an ``idle`` ends the active turn only
+    # when that turn's own messages precede it, never a stale earlier one.
+    since_idle: set[str] = field(default_factory=set)
+
+
 def _child_session_id(response: httpx.Response | None) -> str | None:
     """Read the minted child conversation id from an ``external_subagent_start`` ack."""
     if response is None or response.status_code >= 400 or not response.content:
@@ -555,9 +573,11 @@ class OpenCodeNativeForwarder:
                 session_id=opencode_session_id, conversation_id=session_id
             )
         }
-        # Root sessions mirrored into this conversation, and the one web prompts target.
+        # Root sessions mirrored into this conversation, the one web prompts target,
+        # and a target whose bridge write failed and is retried on the next event.
         self._root_session_ids: set[str] = {opencode_session_id}
         self._web_target_id = opencode_session_id
+        self._pending_web_target: str | None = None
         # Overlapping root turns share one conversation turn: the id its running edge
         # went out with, and the first failure among them.
         self._root_response_id: str | None = None
@@ -764,6 +784,8 @@ class OpenCodeNativeForwarder:
         """
         if not self._event_targets_session(event):
             return
+        if self._pending_web_target is not None:
+            await self._follow_session(self._pending_web_target)
         handler = _HANDLERS.get(event.type)
         if handler is None:
             _logger.debug(
@@ -819,11 +841,27 @@ class OpenCodeNativeForwarder:
         self._root_turn_failure = None
 
     async def _follow_session(self, session_id: str) -> None:
-        """Point web prompts, interrupts and compaction at root *session_id*."""
+        """Point web prompts, interrupts and compaction at root *session_id*.
+
+        A failed bridge write keeps the old target and stays pending, so the
+        next event retries it.
+        """
         if session_id == self._web_target_id:
+            self._pending_web_target = None
             return
         if self._bridge_dir is not None:
-            await asyncio.to_thread(update_opencode_session_id, self._bridge_dir, session_id)
+            try:
+                await asyncio.to_thread(update_opencode_session_id, self._bridge_dir, session_id)
+            except Exception:
+                if self._pending_web_target != session_id:
+                    _logger.warning(
+                        "OpenCode forwarder could not point web prompts at session=%s",
+                        session_id,
+                        exc_info=True,
+                    )
+                self._pending_web_target = session_id
+                return
+        self._pending_web_target = None
         self._web_target_id = session_id
 
     def _key(self, *parts: str) -> str:
@@ -2075,18 +2113,40 @@ class OpenCodeNativeForwarder:
         Replay history persisted after each root session's last settled message.
 
         The live stream never replays missed events, so after a reconnect the
-        forwarder re-reads ``GET /api/session/{id}/message`` past the cursor
+        forwarder re-reads ``GET /api/session/{id}/message`` past each cursor
         and feeds unseen content through the normal post paths; dedupe keys
-        suppress anything already posted. The newest prompt sent during the
-        gap moves the web target.
+        suppress anything already posted. Roots replay together in message id
+        (creation) order, so overlapping turns end as they did live, and the
+        newest prompt sent during the gap moves the web target.
         """
-        gap_prompts: list[tuple[str, str]] = []
+        replays: list[_RootHistoryReplay] = []
         for session_id in [sid for sid in self._turns if sid in self._root_session_ids]:
-            prompt_id = await self._catch_up_session(self._turns[session_id])
-            if prompt_id is not None:
-                gap_prompts.append((prompt_id, session_id))
-        if gap_prompts:
-            await self._follow_session(max(gap_prompts)[1])
+            replay = await self._root_history(self._turns[session_id])
+            if replay is not None:
+                replays.append(replay)
+        newest_prompt_root: str | None = None
+        for replay, message in heapq.merge(
+            *([(replay, message) for message in replay.messages] for replay in replays),
+            key=lambda entry: _str_field(entry[1], "id") or "",
+        ):
+            message_id = _str_field(message, "id")
+            if (
+                message.get("type") == "user"
+                and message_id is not None
+                and self._key("user", message_id) not in self.state.seen
+            ):
+                newest_prompt_root = replay.turn.session_id
+            await self._replay_history_message(replay.turn, message, since_idle=replay.since_idle)
+            if (
+                replay.settled_prefix
+                and message_id is not None
+                and _history_message_settled(message)
+            ):
+                self._history_cursors[replay.turn.session_id] = message_id
+            else:
+                replay.settled_prefix = False
+        if newest_prompt_root is not None:
+            await self._follow_session(newest_prompt_root)
         try:
             await self._post_session_usage()
         except OpenCodeListenerOwnershipError:
@@ -2096,12 +2156,8 @@ class OpenCodeNativeForwarder:
                 "OpenCode forwarder could not re-post usage after catch-up", exc_info=True
             )
 
-    async def _catch_up_session(self, turn: _SessionTurn) -> str | None:
-        """
-        Replay one root session's history past its cursor.
-
-        :returns: Id of its newest user prompt not mirrored before, if any.
-        """
+    async def _root_history(self, turn: _SessionTurn) -> _RootHistoryReplay | None:
+        """Fetch one root session's history past its cursor; ``None`` when unavailable."""
         try:
             messages = await self._opencode.list_messages(
                 turn.session_id, after_id=self._history_cursors.get(turn.session_id)
@@ -2111,27 +2167,9 @@ class OpenCodeNativeForwarder:
         except Exception:
             _logger.debug("OpenCode forwarder could not catch up from history", exc_info=True)
             return None
-        newest_prompt_id: str | None = None
-        settled_prefix = True
-        # Ids listed since the last ``idle``: an ``idle`` ends the active turn only
-        # when that turn's own messages precede it, never a stale earlier one.
-        since_idle: set[str] = set()
-        for message in messages:
-            if not isinstance(message, Mapping):
-                continue
-            message_id = _str_field(message, "id")
-            if (
-                message.get("type") == "user"
-                and message_id is not None
-                and self._key("user", message_id) not in self.state.seen
-            ):
-                newest_prompt_id = message_id
-            await self._replay_history_message(turn, message, since_idle=since_idle)
-            if settled_prefix and message_id is not None and _history_message_settled(message):
-                self._history_cursors[turn.session_id] = message_id
-            else:
-                settled_prefix = False
-        return newest_prompt_id
+        return _RootHistoryReplay(
+            turn=turn, messages=[message for message in messages if isinstance(message, Mapping)]
+        )
 
     async def _replay_history_message(
         self, turn: _SessionTurn, message: Mapping[str, Any], *, since_idle: set[str]

@@ -1529,8 +1529,9 @@ Cross-harness journeys:
   the Codex CLI; it crashes an xdist worker, so run it with `-p no:xdist`.
 - **`opencode-tui-sessions` (plain `uv run pytest`, no vendor model):**
   `tests/test_opencode_native_forwarder.py` drives scripted events for a
-  TUI-created root, overlapping roots, permissions, usage and model changes;
-  `tests/test_opencode_forwarder_reconnect.py` covers catch-up across roots.
+  TUI-created root, overlapping roots, permissions, questions, usage and model
+  changes; `tests/test_opencode_forwarder_reconnect.py` covers catch-up across
+  roots.
   Live: with an OpenAI-compatible loopback provider, run
   `/new` in the Terminal view and prompt there; the prompt and reply appear in
   Chat. Send from Chat next and confirm it lands in the new TUI session. A

@@ -8,11 +8,13 @@ content produced before the drop is never re-posted.
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 import omnigent.harnesses.opencode_native.forwarder as fwd_mod
 from omnigent.harnesses.opencode_native.bridge import (
@@ -479,8 +481,8 @@ async def test_stale_idle_does_not_end_a_newer_turn() -> None:
     assert _status_edges(server) == [("running", "msg_2")]
 
 
-def _idle(message_id: str) -> dict[str, Any]:
-    return {"id": message_id, "type": "idle", "outcome": "succeeded", "time": {"created": 3}}
+def _idle(message_id: str, outcome: str = "succeeded") -> dict[str, Any]:
+    return {"id": message_id, "type": "idle", "outcome": outcome, "time": {"created": 3}}
 
 
 def _user(message_id: str, text: str) -> dict[str, Any]:
@@ -520,6 +522,36 @@ async def test_catch_up_ends_overlapping_root_turns_when_both_are_idle() -> None
     assert _assistant_texts(server) == ["first", "second"]
 
 
+async def test_catch_up_keeps_a_root_failure_while_a_root_started_in_the_outage_runs() -> None:
+    """Roots replay in id order, so a root that started before another failed overlaps it."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    await fwd.seed_dedupe_from_history()
+    for event in [
+        _ev("session.created", sessionID="ses_new"),
+        *_live_text_turn("msg_1", "first")[:2],
+    ]:
+        await fwd.handle_event(event)
+    opencode.messages_by_session = {
+        _SESSION: [_assistant("msg_1", _text("first")), _idle("msg_3", outcome="failed")],
+        "ses_new": [_assistant("msg_2", _text("second"), completed=False)],
+    }
+
+    await fwd.catch_up_from_history()
+    assert _status_edges(server) == [("running", "msg_1"), ("running", "msg_2")]
+
+    opencode.messages_by_session["ses_new"] = [
+        _assistant("msg_2", _text("second")),
+        _idle("msg_4"),
+    ]
+    await fwd.catch_up_from_history()
+    assert _status_edges(server) == [
+        ("running", "msg_1"),
+        ("running", "msg_2"),
+        ("failed", "msg_1"),
+    ]
+
+
 async def test_newest_prompt_sent_during_an_outage_moves_the_web_target(tmp_path: Path) -> None:
     write_bridge_state(
         tmp_path,
@@ -556,11 +588,53 @@ async def test_newest_prompt_sent_during_an_outage_moves_the_web_target(tmp_path
 
     await fwd.catch_up_from_history()
     assert web_target() == _SESSION
-    assert sorted(
+    assert [
         body["data"]["item_data"]["content"][0]["text"]
         for _u, body in server.posts
         if body["type"] == "external_conversation_item"
-    ) == ["live prompt", "newest gap prompt", "older gap prompt"]
+    ] == ["live prompt", "older gap prompt", "newest gap prompt"]
+
+
+async def test_failed_web_target_write_during_catch_up_is_retried_on_the_next_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_bridge_state(
+        tmp_path,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id=_SESSION
+        ),
+    )
+    disk_full = False
+    real_replace = os.replace
+
+    def _replace(source: str, destination: str) -> None:
+        if disk_full:
+            raise OSError(28, "No space left on device")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", _replace)
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+    await fwd.seed_dedupe_from_history()
+    await fwd.handle_event(_ev("session.created", sessionID="ses_new"))
+    opencode.messages_by_session = {"ses_new": [_user("msg_u1", "gap prompt")]}
+
+    def web_target() -> str:
+        state = read_bridge_state(tmp_path)
+        assert state is not None
+        return state.opencode_session_id
+
+    disk_full = True
+    await fwd.catch_up_from_history()
+    assert web_target() == _SESSION
+    disk_full = False
+    await fwd.handle_event(_ev("session.execution.started", sessionID="ses_new"))
+    assert web_target() == "ses_new"
+    assert [
+        body["data"]["item_data"]["content"][0]["text"]
+        for _u, body in server.posts
+        if body["type"] == "external_conversation_item"
+    ] == ["gap prompt"]
 
 
 async def test_permission_asked_during_an_outage_is_answered_once() -> None:

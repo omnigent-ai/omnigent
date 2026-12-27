@@ -595,8 +595,24 @@ def test_transient_listener_inspection_blip_retries_without_killing_session() ->
     assert calls == 2
 
 
-def test_ownership_loss_posts_failed_status_even_if_flush_raises(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "root_sessions", [["ses_test"], ["ses_test", "ses_new"]], ids=["one-root", "two-roots"]
+)
+def test_ownership_loss_posts_failed_status_even_if_flush_raises(
+    tmp_path: Path, root_sessions: list[str]
+) -> None:
+    """Active root turns, including a TUI-created root's, end with one failed edge."""
     posted: list[dict[str, object]] = []
+    write_bridge_state(
+        tmp_path,
+        OpenCodeNativeBridgeState(
+            session_id="conv_test",
+            server_base_url="http://127.0.0.1:41234",
+            opencode_session_id="ses_test",
+            active_message_id="msg_1",
+            status="busy",
+        ),
+    )
 
     class _FakeServerClient:
         async def post(
@@ -607,12 +623,17 @@ def test_ownership_loss_posts_failed_status_even_if_flush_raises(tmp_path: Path)
 
     class _FakeOpenCode:
         async def stream_events(self):
-            yield OpenCodeEvent(
-                id="evt_1",
-                type="session.execution.started",
-                data={"sessionID": "ses_test"},
-                location=None,
-            )
+            for session_id in root_sessions[1:]:
+                yield OpenCodeEvent(
+                    id=None, type="session.created", data={"sessionID": session_id}, location=None
+                )
+            for session_id in root_sessions:
+                yield OpenCodeEvent(
+                    id=None,
+                    type="session.execution.started",
+                    data={"sessionID": session_id},
+                    location=None,
+                )
             raise OpenCodeListenerOwnershipError("lost listener")
 
         async def list_messages(self, session_id: str, **kwargs):
@@ -639,7 +660,7 @@ def test_ownership_loss_posts_failed_status_even_if_flush_raises(tmp_path: Path)
 
         forwarder._flush_pending_text = _boom  # type: ignore[method-assign]
         await asyncio.wait_for(forwarder.run(max_reconnects=3), timeout=5.0)
-        assert not forwarder._turns["ses_test"].turn_active
+        assert not any(forwarder._turns[session_id].turn_active for session_id in root_sessions)
 
     asyncio.run(_exercise())
     statuses = [
@@ -649,6 +670,9 @@ def test_ownership_loss_posts_failed_status_even_if_flush_raises(tmp_path: Path)
         and isinstance(payload.get("data"), dict)
     ]
     assert statuses == ["failed"]
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    assert (state.active_message_id, state.status) == (None, "idle")
 
 
 def test_linux_start_id_parses_non_utf8_comm_bytes(monkeypatch: pytest.MonkeyPatch) -> None:

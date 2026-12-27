@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -1799,12 +1800,16 @@ async def test_fixture_form_accept_replies_with_mapped_answer() -> None:
 
 
 def _form_event(
-    form_id: str, fields: list[dict[str, Any]], title: str = "Questions"
+    form_id: str,
+    fields: list[dict[str, Any]],
+    title: str = "Questions",
+    *,
+    session_id: str = _SESSION,
 ) -> OpenCodeEvent:
     return OpenCodeEvent(
         id=None,
         type="form.created",
-        data={"form": {"id": form_id, "sessionID": _SESSION, "title": title, "fields": fields}},
+        data={"form": {"id": form_id, "sessionID": session_id, "title": title, "fields": fields}},
         location=None,
     )
 
@@ -2249,25 +2254,44 @@ async def test_root_session_the_user_prompts_in_becomes_the_web_target(tmp_path:
     ]
 
 
-async def test_failed_web_target_write_is_retried_on_the_next_prompt(
+async def test_failed_web_target_write_is_retried_on_the_next_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    targets: list[str] = []
+    write_bridge_state(
+        tmp_path,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id=_SESSION
+        ),
+    )
+    disk_full = True
+    real_replace = os.replace
 
-    def _flaky(_bridge_dir: Path, opencode_session_id: str) -> None:
-        targets.append(opencode_session_id)
-        if len(targets) == 1:
-            raise OSError("disk full")
+    def _replace(source: str, destination: str) -> None:
+        if disk_full:
+            raise OSError(28, "No space left on device")
+        real_replace(source, destination)
 
-    monkeypatch.setattr(fwd_mod, "update_opencode_session_id", _flaky)
+    monkeypatch.setattr(os, "replace", _replace)
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+
+    def web_target() -> str:
+        state = read_bridge_state(tmp_path)
+        assert state is not None
+        return state.opencode_session_id
+
     await fwd.handle_event(_root_created("ses_new"))
-    with pytest.raises(OSError):
-        await fwd.handle_event(_enqueued("msg_1", "first", session_id="ses_new"))
-    await fwd.handle_event(_enqueued("msg_2", "second", session_id="ses_new"))
-    await fwd.handle_event(_enqueued("msg_3", "third", session_id="ses_new"))
-    assert targets == ["ses_new", "ses_new"]
+    await fwd.handle_event(_enqueued("msg_1", "first", session_id="ses_new"))
+    await fwd.handle_event(_event("session.inbox.delivered", sessionID="ses_new", inboxID="msg_1"))
+    assert web_target() == _SESSION
+    disk_full = False
+    await fwd.handle_event(_event("session.execution.started", sessionID="ses_new"))
+    assert web_target() == "ses_new"
+    assert [
+        body["data"]["item_data"]["content"][0]["text"]
+        for _url, body in server.posts
+        if body["type"] == "external_conversation_item"
+    ] == ["first"]
 
 
 @pytest.mark.parametrize(
@@ -2276,17 +2300,23 @@ async def test_failed_web_target_write_is_retried_on_the_next_prompt(
     ids=["both-succeed", "first-ending-fails", "last-ending-fails"],
 )
 async def test_overlapping_root_turns_end_as_one_conversation_turn(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failing_session: str | None
+    tmp_path: Path, failing_session: str | None
 ) -> None:
     """A TUI ``/new`` prompt while the first root still replies keeps each reply separate."""
-    bridge_writes: list[tuple[str | None, str]] = []
-
-    def _record(_bridge_dir: Path, message_id: str | None, *, status: str) -> None:
-        bridge_writes.append((message_id, status))
-
-    monkeypatch.setattr(fwd_mod, "update_active_message_id", _record)
+    write_bridge_state(
+        tmp_path,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id=_SESSION
+        ),
+    )
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+
+    def bridge_activity() -> tuple[str | None, str]:
+        state = read_bridge_state(tmp_path)
+        assert state is not None
+        return state.active_message_id, state.status
+
     await fwd.handle_event(_root_created("ses_new"))
     await fwd.handle_event(_event("session.execution.started"))
     await fwd.handle_event(_step_started("msg_a"))
@@ -2316,6 +2346,7 @@ async def test_overlapping_root_turns_end_as_one_conversation_turn(
             await fwd.handle_event(_event("session.execution.succeeded", sessionID=session_id))
         if session_id == _SESSION:
             assert [e["status"] for e in _status_edges(server.posts)] == ["running", "running"]
+            assert bridge_activity() == ("msg_b", "busy")
 
     terminal = _status_edges(server.posts)[-1]
     if failing_session is None:
@@ -2330,7 +2361,7 @@ async def test_overlapping_root_turns_end_as_one_conversation_turn(
         (item["response_id"], item["item_data"]["content"][0]["text"])
         for item in _items(server.posts)
     ] == [("msg_a", "first root"), ("msg_b", "new root")]
-    assert bridge_writes == [("msg_a", "busy"), ("msg_b", "busy"), (None, "idle")]
+    assert bridge_activity() == (None, "idle")
 
     await fwd.handle_event(_event("session.execution.started", sessionID="ses_new"))
     await fwd.handle_event(_step_started("msg_c", sessionID="ses_new"))
@@ -2350,16 +2381,19 @@ async def test_new_root_session_permissions_and_subagents_go_through_policy() ->
         return {"decision": "allow"}
 
     fwd = _forwarder(server, opencode, policy_evaluator=allow)
+    server.hook_response = {"action": "accept", "content": {"q0": "Tabs"}}
     await fwd.handle_event(_root_created("ses_new"))
     await fwd.handle_event(_asked("per_root", sessionID="ses_new"))
     await fwd.handle_event(_child_created("ses_child", parent_id="ses_new"))
     await fwd.handle_event(_asked("per_child", sessionID="ses_child"))
+    await fwd.handle_event(_form_event("frm_child", _SINGLE, session_id="ses_child"))
     await _drain(fwd)
     assert len(evaluated) == 2
     assert sorted(opencode.permission_replies) == [
         ("ses_child", "per_child", "once"),
         ("ses_new", "per_root", "once"),
     ]
+    assert opencode.form_replies == [("ses_child", "frm_child", {"q0": "Tabs"})]
 
 
 async def test_usage_sums_every_root_session() -> None:

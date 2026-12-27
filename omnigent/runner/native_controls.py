@@ -2128,7 +2128,12 @@ def build_native_controls(
                     extra={"session_id": conv_id},
                 )
             else:
-                await asyncio.to_thread(update_last_applied_model, bridge_dir, model)
+                await asyncio.to_thread(
+                    update_last_applied_model,
+                    bridge_dir,
+                    model,
+                    opencode_session_id=state.opencode_session_id,
+                )
             finally:
                 await client.aclose()
         return Response(status_code=200 if updated else 204)
