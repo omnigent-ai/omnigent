@@ -580,11 +580,25 @@ describe("an overlay of runtime choices", () => {
     ).toEqual([
       'div[role=option] "Monthly": is a choice of fixture.keep:days that its part doesn\'t list',
     ]);
+
+    // A native select is its own list, so its options answer to the part the same way.
+    document.body.innerHTML = `<main><div data-settings-item="fixture.keep"><span>Keep</span><select aria-label="Keep for" data-settings-control="fixture.keep:days"><option>7 days</option><option>Monthly</option></select></div></main>`;
+    expect(
+      auditSettingsDom({
+        roots: [document.querySelector("main")!],
+        entries: new Map([[KEEP.id, KEEP]]),
+        expected: [],
+      }),
+    ).toEqual(['option "Monthly": is a choice of fixture.keep:days that its part doesn\'t list']);
   });
 
   it("keeps a finite select's choices to its entry, beside the runtime list", () => {
     expect(auditApps(APPS_ROW, overlay("fixture.apps", option("Omnigent")))).toEqual([
       'div[role=option] "Omnigent": is a choice of fixture.apps that its entry doesn\'t list',
+    ]);
+    const nativeRow = `<div data-settings-item="fixture.apps"><span id="settings-fixture.apps-label">Apps</span><select aria-labelledby="settings-fixture.apps-label" data-settings-control="fixture.apps"><option>Automatic</option><option>Omnigent</option></select></div>`;
+    expect(auditApps(nativeRow, "")).toEqual([
+      'option "Omnigent": is a choice of fixture.apps that its entry doesn\'t list',
     ]);
   });
 

@@ -252,10 +252,10 @@ vi.mock("@/hooks/useConversations", async () => {
 });
 // Radix Select uses a portal + pointer events jsdom can't drive; stub it to a
 // native <select> so tests can drive the Radix selects still on the page (the
-// default browser, the pull request refresh and the nested agents placement).
-// The other Settings selects are native already. The real page puts
-// data-testid on SelectTrigger, so the stub lifts it from the trigger child
-// onto the native <select>.
+// default browser, the pull request destination, the pull request refresh and
+// the nested agents placement). The other Settings selects are native already.
+// The real page puts data-testid on SelectTrigger, so the stub lifts it from
+// the trigger child onto the native <select>.
 vi.mock("@/components/ui/select", async () => {
   const { Children, isValidElement } = await import("react");
   const SelectTrigger = ({ children }: { children?: ReactNode }) => children;
