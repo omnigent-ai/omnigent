@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import Enum
 from functools import cached_property
+from typing import Any
 
 
 class Scope(Enum):
@@ -217,6 +218,46 @@ FEATURE_CODE_MIN = 100
 #: 50-rule page to about 200 KiB of JSON for the server to encode.
 CONNECTION_RULE_MAX_BYTES = 4 * 1024
 
+
+def fields_with_extensions(
+    model: type[Any], payload: dict[str, Any], *, version: int | None = None
+) -> dict[str, Any]:
+    """Split a stored payload into *model*'s fields and an ``extra`` of the fields it
+    doesn't know, so a reader keeps what a newer writer added.
+
+    :param version: The payload's required ``"v"``, which ``extra`` then leaves out.
+    :raises ValueError: When *payload* has another version or isn't an object.
+    :raises AttributeError: When *version* is given and *payload* isn't an object, as
+        connection rules have always raised.
+    """
+    if version is not None and (type(payload.get("v")) is not int or payload["v"] != version):
+        raise ValueError("Unsupported connection rule version")
+    if not isinstance(payload, dict):
+        raise ValueError("Connection rule fields must be objects")
+    known = {definition.name for definition in fields(model)} - {"extra"}
+    values = {key: value for key, value in payload.items() if key in known}
+    values["extra"] = {
+        key: value
+        for key, value in payload.items()
+        if key not in known and key != "extra" and (version is None or key != "v")
+    }
+    return values
+
+
+def payload_with_extensions(
+    values: dict[str, Any], *, version: int | None = None
+) -> dict[str, Any]:
+    """A record's fields, from ``asdict``, with the ``extra`` ones put back for storing.
+
+    A field named ``extra`` is dropped, as :func:`fields_with_extensions` never reads one.
+
+    :param version: The ``"v"`` to store, if any.
+    """
+    stored = {key: value for key, value in values["extra"].items() if key != "extra"}
+    stored.update((key, value) for key, value in values.items() if key != "extra")
+    return stored if version is None else {**stored, "v": version}
+
+
 #: Feature document kinds by name. A later change brings back the Inbox's attention
 #: list, so its code, 109, stays reserved. Never give it to another kind.
 DOC_KINDS: dict[str, DocKind] = {
@@ -255,6 +296,11 @@ DOC_KINDS: dict[str, DocKind] = {
         ),
         ttl_days=30,
     ),
+    "work_rules_proposal": DocKind(code=123, cap=50, key=key_format(ID), ttl_days=90),
+    "work_rules_outcome": DocKind(code=124, cap=100, key=key_format(ID), ttl_days=30),
+    # Each Lead session's newest proposal and whether it still waits; only that one
+    # can be accepted, so a proposal this doesn't name stays inert.
+    "work_rules_current": DocKind(code=125, cap=1_000, key=key_format(SESSION_ID), ttl_days=90),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
     # How a person resolved a mandate proposal, and its text, keyed by its id, so its
     # chat card can still show them once the proposal is gone. Each holds up to a
@@ -366,6 +412,7 @@ EVENT_STREAMS: dict[str, EventStream] = {
     "slack_audit": EventStream(code=102, ttl_days=90),
     "board_reads": EventStream(code=103, ttl_days=30),
     "ticket_intakes": EventStream(code=104, ttl_days=30),
+    "work_rules_audit": EventStream(code=105, ttl_days=90),
 }
 
 
