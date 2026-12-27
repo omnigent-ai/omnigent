@@ -3966,6 +3966,7 @@ async def _resolve_elicitation_impl(
 
         if hook_is_stale():
             return "stale"
+        owner_choice: dict[str, str] | None = None
         content = data.get("content")
         if (
             person_permission_choice
@@ -3974,7 +3975,9 @@ async def _resolve_elicitation_impl(
             and data.get("action") == "accept"
             and isinstance(content, dict)
         ):
-            pending = pending_elicitations.identity_for(session_id, elicitation_id)
+            pending = await to_thread_joined(
+                pending_elicitations.identity_for, session_id, elicitation_id
+            )
             params = pending.get("params") if pending is not None else None
             if isinstance(params, dict) and (
                 (content.get("allow_auto_mode") is True and params.get("allow_auto_mode") is True)
@@ -3985,51 +3988,65 @@ async def _resolve_elicitation_impl(
                 )
             ):
                 from omnigent.factory.role_launch import (
-                    ROLE_PERMISSION_CONFIG_LABEL_KEY,
-                    role_permission_args,
                     role_person_permission_labels,
                     role_person_permission_recordable,
                 )
 
-                updates = {}
                 if role_person_permission_recordable(conversation):
                     from omnigent.factory.identities import role_fresh_permission_mode
 
-                    fresh_mode = await asyncio.to_thread(
+                    fresh_mode = await to_thread_joined(
                         role_fresh_permission_mode, factory, conversation
                     )
                     if fresh_mode is not None:
-                        updates = role_person_permission_labels(
+                        owner_choice = role_person_permission_labels(
                             conversation, "auto", fresh=fresh_mode
                         )
-                        if updates:
-                            updates["omnigent.claude_native.launch_permission_mode"] = "auto"
-                # Record the owner's choice before pinning args, so a label race cannot widen them.
-                if updates and not await asyncio.to_thread(
-                    conversation_store.set_labels_if_match,
-                    session_id,
-                    {
-                        ROLE_PERMISSION_CONFIG_LABEL_KEY: conversation.labels.get(
-                            ROLE_PERMISSION_CONFIG_LABEL_KEY
-                        )
-                    },
-                    updates,
-                ):
-                    raise OmnigentError(
-                        "The person permission choice changed; retry", code=ErrorCode.CONFLICT
+                        if owner_choice:
+                            owner_choice["omnigent.claude_native.launch_permission_mode"] = "auto"
+
+        async def persist_owner_choice() -> None:
+            """Called with await_joined so both writes finish under the answer claim."""
+            nonlocal owner_choice
+            if not owner_choice:
+                return
+            from omnigent.factory.role_launch import (
+                ROLE_PERMISSION_CONFIG_LABEL_KEY,
+                role_permission_args,
+            )
+
+            assert conversation is not None and conversation_store is not None
+            updates, owner_choice = owner_choice, None
+            # Record the owner's choice before pinning args, so a label race cannot widen them.
+            if not await to_thread_joined(
+                conversation_store.set_labels_if_match,
+                session_id,
+                {
+                    ROLE_PERMISSION_CONFIG_LABEL_KEY: conversation.labels.get(
+                        ROLE_PERMISSION_CONFIG_LABEL_KEY
                     )
-                if updates and not await asyncio.to_thread(
-                    conversation_store.set_labels_if_match,
+                },
+                updates,
+            ):
+                _logger.warning(
+                    "Person permission choice changed for %s (%s); not recorded",
                     session_id,
-                    {},
-                    {},
-                    terminal_launch_args=role_permission_args("claude-native", "auto"),
-                    expected_terminal_launch_args=conversation.terminal_launch_args,
-                ):
-                    _logger.info(
-                        "Launch args changed for %s; recorded owner choice applies at init",
-                        session_id,
-                    )
+                    elicitation_id,
+                )
+                return
+            if not await to_thread_joined(
+                conversation_store.set_labels_if_match,
+                session_id,
+                {},
+                {},
+                terminal_launch_args=role_permission_args("claude-native", "auto"),
+                expected_terminal_launch_args=conversation.terminal_launch_args,
+            ):
+                _logger.info(
+                    "Launch args changed for %s; recorded owner choice applies at init",
+                    session_id,
+                )
+
         if hook_is_stale():
             return "stale"
         # Capture after the awaits so a hook that re-registered meanwhile gets the verdict.
@@ -4078,6 +4095,7 @@ async def _resolve_elicitation_impl(
                         )
                     )
                     _prune_pre_resolved_harness_elicitations()
+                    await await_joined(persist_owner_choice())
         elif (
             allow_pre_resolution
             and harness_future is None
@@ -4149,6 +4167,8 @@ async def _resolve_elicitation_impl(
                     return "stale"
                 return None
             question_resolution_complete = True
+            if runner_forwarded:
+                await await_joined(persist_owner_choice())
             if (
                 written_tombstone is not None
                 and written_tombstone.result is not None
@@ -4173,6 +4193,7 @@ async def _resolve_elicitation_impl(
                         on_accepted()
                     verdict_delivered_to_hook = True
                     harness_parked = retry_parked
+                    await await_joined(persist_owner_choice())
         if (
             resolution_claim is True
             and question_claim is None
@@ -4192,7 +4213,7 @@ async def _resolve_elicitation_impl(
             # Retain the opening until a definite connect failure can release it to a waiter.
             runner_forward_attempted = True
             try:
-                await _forward_approval_to_runner(
+                forwarded = await _forward_approval_to_runner(
                     session_id,
                     data,
                     runner_router,
@@ -4201,6 +4222,8 @@ async def _resolve_elicitation_impl(
                     agents_by_id=agents_by_id,
                     on_not_delivered=failed_before_send,
                 )
+                if forwarded:
+                    await await_joined(persist_owner_choice())
             except BaseException as exc:  # noqa: BLE001 - Re-raised after the uncertain clear.
                 # A cancelled or uncertain send must clear before a waiting answer can retry.
                 forward_failure = exc
@@ -4275,7 +4298,7 @@ async def _resolve_elicitation_impl(
         # resolve when the canonical approval event reaches the runner.
         if not runner_forwarded and not runner_forward_attempted:
             try:
-                await _forward_approval_to_runner(
+                forwarded = await _forward_approval_to_runner(
                     session_id,
                     data,
                     runner_router,
@@ -4283,6 +4306,8 @@ async def _resolve_elicitation_impl(
                     conversation=conversation,
                     agents_by_id=agents_by_id,
                 )
+                if forwarded:
+                    await await_joined(persist_owner_choice())
             except Exception:
                 if question_claim is None or not verdict_delivered_to_hook:
                     raise
