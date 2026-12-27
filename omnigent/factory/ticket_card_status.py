@@ -408,7 +408,7 @@ def enrich_ticket_page(
             owner=caller.project.user_id,
             settings=settings,
         )
-        row["ask"] = ask.view() if ask is not None else None
+        row["ask"] = ask.view(owner=caller.project.user_id) if ask is not None else None
         agents = (
             [
                 _agent(

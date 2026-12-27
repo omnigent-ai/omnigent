@@ -67,13 +67,23 @@ async def test_the_lead_marks_the_reviewer_it_created_and_the_call_is_audited(
 ) -> None:
     """As /setup-project does: the Lead creates the reviewing role, then marks it. The
     request's audit row names the tool, the Lead's session, the asker and the role."""
-    client, project, _, lead = await _team(client_for, db_uri)
+    client, project, role, lead = await _team(client_for, db_uri)
     audited: list[dict[str, object]] = []
     monkeypatch.setattr(factory_tools, "add_audit_attrs", lambda **attrs: audited.append(attrs))
     failed, created = await _call(
         client, lead, "identity_create", name="Code Reviewer", instructions="Review changes."
     )
     assert not failed, created
+    failed, message = await _call(
+        client,
+        lead,
+        "reviewer_set",
+        identity_ids=[api_identity_id(role), created["id"]],
+        parse_json=False,
+    )
+    assert failed and "Extra reviewers must be identities created by a person" in message
+    assert _reviewer(client, project) is None
+    audited.clear()
     failed, chosen = await _call(client, lead, "reviewer_set", identity_ids=[created["id"]])
     assert not failed, chosen
     assert chosen["identity_id"] == created["id"] and chosen["identity_ids"] == [created["id"]]

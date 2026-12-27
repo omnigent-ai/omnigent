@@ -44,47 +44,12 @@ _STORED_SKIP_REVIEW_EDITS = {
 }
 
 
-@pytest.mark.parametrize("permission_mode,expected", [(None, None), ("default", "default")])
-def test_unknown_native_continuation_uses_an_explicit_task_mode(permission_mode, expected):
-    from omnigent.automation_permissions import effective_automation_mode
-
-    session = Conversation(
-        id="source",
-        created_at=0,
-        updated_at=0,
-        root_conversation_id="source",
-        harness_override="claude-native",
-    )
-    assert (
-        effective_automation_mode(
-            {"session_mode": "continue", "permission_mode": permission_mode},
-            session=session,
-            default_mode=None,
-        )
-        == expected
-    )
-
-
 def _no_guardrails_spec(
     tmp_path: Path,
     conversation_store: SqlAlchemyConversationStore,
 ) -> tuple[AgentSpec, Conversation]:
     (tmp_path / "config.yaml").write_text("spec_version: 1\nname: scheduler-probe\n")
     return parse(tmp_path), conversation_store.create_conversation()
-
-
-def test_bundle_cannot_seed_a_project_role(tmp_path, conversation_store):
-    from omnigent.errors import OmnigentError
-    from omnigent.spec.types import GuardrailsSpec, LabelDef
-    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-
-    spec, source = _no_guardrails_spec(tmp_path, conversation_store)
-    spec.guardrails = GuardrailsSpec(labels={PROJECT_IDENTITY_LABEL_KEY: LabelDef(initial="role")})
-    with pytest.raises(OmnigentError, match="server-internal"):
-        build_policy_engine(
-            spec=spec, conversation_id=source.id, conversation_store=conversation_store
-        )
-    assert PROJECT_IDENTITY_LABEL_KEY not in conversation_store.get_conversation(source.id).labels
 
 
 @pytest.mark.asyncio

@@ -2,6 +2,7 @@
 import { useRunnerHealth } from "@/hooks/useRunnerHealth";
 import { useSessionJournal } from "@/hooks/useSessionJournal";
 import { journalEntry, journalPage } from "@/test/journalFixtures";
+import * as answeredSessionRefresh from "@/lib/answeredSessionRefresh";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
@@ -5222,6 +5223,41 @@ describe("chatStore — submitApproval", () => {
     const childBlock = child.get().blocks[0];
     expect(childBlock?.type === "elicitation" && childBlock.status).toBe("responded");
     expect(useChatStore.getState().blocks).toHaveLength(0);
+  });
+
+  it("re-reads the answered session and its ancestors once the server acknowledges the answer", async () => {
+    const refresh = vi
+      .spyOn(answeredSessionRefresh, "refreshAnsweredSessions")
+      .mockResolvedValue(undefined);
+    onTestFinished(() => refresh.mockRestore());
+    client.setQueryData(["session", "conv_child"], {
+      id: "conv_child",
+      parentSessionId: "conv_parent",
+    });
+    useChatStore.setState({
+      conversationId: "conv_child",
+      blocks: [elicitationBlock("elic_child_answer")],
+    });
+
+    await useChatStore.getState().submitApproval("elic_child_answer", "accept");
+
+    expect(refresh).toHaveBeenCalledWith(client, ["conv_child", "conv_parent"]);
+  });
+
+  it("leaves the sessions as they are when the answer is not acknowledged", async () => {
+    const refresh = vi
+      .spyOn(answeredSessionRefresh, "refreshAnsweredSessions")
+      .mockResolvedValue(undefined);
+    onTestFinished(() => refresh.mockRestore());
+    useChatStore.setState({
+      conversationId: "conv_unsent",
+      blocks: [elicitationBlock("elic_unsent")],
+    });
+    fetchMock.mockImplementationOnce(() => mockResponse({}, { ok: false, status: 500 }));
+
+    await useChatStore.getState().submitApproval("elic_unsent", "accept");
+
+    expect(refresh).not.toHaveBeenCalled();
   });
 
   it("rolls back to 'pending' when the network call fails", async () => {

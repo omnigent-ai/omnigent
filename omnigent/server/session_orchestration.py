@@ -14,7 +14,13 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    RESERVED_USER_LOCAL,
+    level_satisfies,
+)
 from omnigent.server.feature_flags import Feature
 from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
@@ -46,7 +52,8 @@ def _shared_with_editors(
             grants, cursor = permissions.list_for_session(session_id, after_user_id=cursor)
         else:
             grants, cursor = permissions.list_for_session(session_id, limit=page_limit)
-        if any(g.user_id != user_id and g.level >= LEVEL_EDIT for g in grants):
+        # A commenter adds input too: the agent reads their comments.
+        if any(g.user_id != user_id and level_satisfies(g.level, LEVEL_COMMENT) for g in grants):
             return True
         if cursor is None:
             return False
@@ -96,7 +103,8 @@ def require_owned_session(
     to; children inherit the root's grant. Other users' grants, public grants
     and project access do not count. Ownership stays the default: only a
     destination check passes a lower level. A destination may return its root for
-    project comparison. Only peer messaging supplies a project-share exception.
+    project comparison. Only peer messaging passes *project_message_check*, which
+    records a same-project message's author and grants no access.
     A conversation cache may be shared within one request when every ownership
     check uses the same label projection. With *owner_private*, *grant_page_limit*
     bounds the read of each session's grants, counting a session with more as shared.
@@ -155,10 +163,10 @@ def require_owned_session(
             grant = permissions.get(user_id, current.id)
             if grant_cache is not None:
                 grant_cache[current.id] = grant
-        if grant is None or grant.level < min_level:
+        if grant is None or not level_satisfies(grant.level, min_level):
             break
         if private:
-            # Owner-private data stays closed to editors of a shared session.
+            # Owner-private data stays closed to editors and commenters of a shared session.
             # Only the requested session can reuse the caller's project check.
             project_input_checked = (
                 checked_project_id is not None
@@ -178,8 +186,8 @@ def require_owned_session(
                     not project_input_checked and project_input_check(user_id, current)
                 ):
                     raise OmnigentError(
-                        "Sessions shared with edit access cannot send messages, launch "
-                        "independent sessions or organize other sessions and projects",
+                        "Sessions shared with edit access or comment access cannot use the "
+                        "owner's private tools or data",
                         code=ErrorCode.FORBIDDEN,
                     )
             # Same-project messages record their author here. Grants still gate access.
@@ -287,8 +295,8 @@ def require_named_source_private(
     """
     Verify the named calling session as a private owned session for an agent-tool write.
 
-    With ``owner_private``, a session shared with editors is refused, because the
-    write reaches the owner's private data.
+    With ``owner_private``, a session shared with editors or commenters is refused,
+    because the write reaches the owner's private data.
 
     Requests without the orchestration-source header, and servers without
     per-user sharing (no auth or the local user), are left alone.
@@ -314,8 +322,12 @@ def require_orchestration_source(
     """Check the bound runner, private sender and optional destination.
 
     The destination accepts the caller's own session or one they can edit.
-    A project-shared sender may message within that Factory project, but no
-    direct edit share or side-chat hop gets that exception.
+    An edit or comment share of the sender doesn't refuse it. A message from
+    a sender whose project shares input, to a session in the same Factory
+    project with no side chat in the sender's chain, records the sender's
+    turn author. While that project isn't active, a missing author is
+    refused, and the send route requires the author to be able to edit the
+    destination.
     """
     if not request.app.state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION):
         raise OmnigentError("Session orchestration is disabled", code=ErrorCode.FORBIDDEN)

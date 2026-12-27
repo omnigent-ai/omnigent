@@ -54,6 +54,7 @@ from omnigent.server.routes._sessions.orchestration import (
 from omnigent.server.schemas import (
     ElicitationResult,
 )
+from omnigent.server.session_live_state import settle_pending_count_writes
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 
@@ -146,6 +147,7 @@ def register_elicitations_routes(
             conversation_store,
             resolved_by=_attribution_user(user_id),
         )
+        await settle_pending_count_writes()
         # Apply any policy writes deferred by the relay tool-call ASK gate
         # (e.g. a cost-budget checkpoint) now that the verdict is in.
         await _apply_pending_policy_ask_writes(

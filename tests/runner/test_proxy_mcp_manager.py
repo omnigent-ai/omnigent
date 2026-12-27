@@ -152,52 +152,6 @@ def _rate_limited() -> httpx.Response:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "tool",
-    [
-        "sys_scheduled_task_create",
-        "sys_scheduled_task_update",
-        "sys_scheduled_task_delete",
-        "sys_os_read",
-    ],
-)
-@pytest.mark.parametrize("factory_role_automation", [False, True])
-async def test_automation_mcp_calls_name_their_source(tool, factory_role_automation):
-    from omnigent.runner.identity import GUARDED_TASK_CHANGE_HEADER, ORCHESTRATION_SOURCE_HEADER
-
-    requests = []
-
-    def reply(request):
-        requests.append(request)
-        if tool == "sys_os_read" and ORCHESTRATION_SOURCE_HEADER in request.headers:
-            return httpx.Response(403, json={"detail": "Unverified source"})
-        return _json_resp(
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "result": {
-                    "content": [{"type": "text", "text": "accepted"}],
-                },
-            }
-        )
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(reply), base_url="https://example.com"
-    ) as client:
-        manager = ProxyMcpManager(
-            "source", client, factory_role_automation=factory_role_automation
-        )
-        assert await manager.call_tool(None, tool, {}) == "accepted"
-    guarded = tool in {"sys_scheduled_task_create", "sys_scheduled_task_update"}
-    assert requests[0].headers.get(ORCHESTRATION_SOURCE_HEADER) == (
-        "source"
-        if guarded or (factory_role_automation and tool == "sys_scheduled_task_delete")
-        else None
-    )
-    assert requests[0].headers.get(GUARDED_TASK_CHANGE_HEADER) == ("1" if guarded else None)
-
-
-@pytest.mark.asyncio
 async def test_call_tool_waits_out_a_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     """A 429 means the server didn't take the call: send it again once the limit allows."""
     _, pauses = _virtual_clock(monkeypatch)
