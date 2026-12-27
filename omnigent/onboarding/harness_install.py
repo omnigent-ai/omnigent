@@ -834,14 +834,17 @@ def harness_cli_unusable_reason(harness: str) -> str | None:
 
     Names the two causes :func:`missing_harness_cli` rejects a CLI for: the binary
     isn't found, or its version is outside the supported range. Runs ``--version``
-    at most once: the range check reuses the cached probe, so a hung CLI costs one
-    probe timeout, not two.
+    at most once: the range check reuses the cached probe. A CLI whose probe timed
+    out gets no reason, as its version is unknown rather than wrong, and a probe
+    that just timed out (e.g. in the launch's readiness check) isn't run again, so
+    the refusal isn't held past the launch deadline.
 
     :param harness: An executor harness identifier or alias, e.g.
         ``"claude-native"`` or ``"devin"``.
     :returns: E.g. ``"claude was not found"`` or ``"claude 1.0.3 is outside the
-        supported range >=2.1.0"``; ``None`` when the harness needs no CLI or
-        the CLI is usable, so the refusal has another cause.
+        supported range >=2.1.0"``; ``None`` when the harness needs no CLI, the
+        CLI is usable, or its ``--version`` timed out, so the refusal has another
+        cause.
     """
     from omnigent.harness_aliases import canonicalize_harness
 
@@ -851,12 +854,17 @@ def harness_cli_unusable_reason(harness: str) -> str | None:
     key = _all_harness_name_to_key().get(harness)
     if spec is None or key is None:
         return None
-    if harness_cli_binary(key) is None:
+    binary = harness_cli_binary(key)
+    if binary is None:
         return f"{spec.binary} was not found"
     if spec.min_version is None and spec.max_version_exclusive is None:
         return None
+    if _version_probe_timed_out_recently(binary):
+        return None
     version, supported = harness_cli_version(key)
     if version is None:
+        if _version_probe_timed_out_recently(binary):
+            return None
         return f"{spec.binary} --version printed no version"
     if harness_cli_version_satisfies(key):
         return None
@@ -972,6 +980,10 @@ _PROBE_CACHE_LOCK = threading.Lock()
 _VERSION_PROBE_CACHE_TTL_S = 60.0
 _LOGIN_PROBE_CACHE_TTL_S = 120.0
 _PROBE_CACHE_MAX_ENTRIES = 64
+# ``--version`` probes that timed out, by binary signature, with an expiry on the
+# monotonic clock. Only :func:`harness_cli_unusable_reason` reads it, so a launch
+# refusal doesn't wait again on a CLI that just failed to answer.
+_VERSION_PROBE_TIMEOUTS: dict[tuple[str, int, int], float] = {}
 
 
 def _cli_probe_cwd() -> str | None:
@@ -1002,6 +1014,7 @@ def invalidate_harness_probe_caches() -> None:
     """Force fresh CLI version and login probes after refresh or installation."""
     with _PROBE_CACHE_LOCK:
         _VERSION_PROBE_CACHE.clear()
+        _VERSION_PROBE_TIMEOUTS.clear()
         _LOGIN_PROBE_CACHE.clear()
 
 
@@ -1214,7 +1227,8 @@ def _harness_cli_version_string(
 
     Successful parses are cached briefly against ``(path, mtime_ns, size)``.
     Expiration catches updates behind an unchanged launcher. Failed probes
-    (missing/hung binary, unparseable output) are never cached.
+    (missing/hung binary, unparseable output) are never cached; a timeout is
+    only noted, for :func:`harness_cli_unusable_reason`.
 
     :param timeout: Seconds to wait for the ``--version`` subprocess, e.g.
         :data:`READINESS_CLI_PROBE_TIMEOUT_S` on the readiness path.
@@ -1243,11 +1257,19 @@ def _harness_cli_version_string(
             cwd=probe_cwd,
         )
     except subprocess.TimeoutExpired:
+        if sig is not None:
+            with _PROBE_CACHE_LOCK:
+                if len(_VERSION_PROBE_TIMEOUTS) >= _PROBE_CACHE_MAX_ENTRIES:
+                    _VERSION_PROBE_TIMEOUTS.clear()
+                _VERSION_PROBE_TIMEOUTS[sig] = time.monotonic() + _VERSION_PROBE_CACHE_TTL_S
         if raise_on_timeout:
             raise
         return None
     except (OSError, subprocess.SubprocessError):
         return None
+    if sig is not None:
+        with _PROBE_CACHE_LOCK:
+            _VERSION_PROBE_TIMEOUTS.pop(sig, None)
     # Failed launchers can print a runtime version, not the CLI's version.
     if completed.returncode != 0:
         return None
@@ -1260,6 +1282,19 @@ def _harness_cli_version_string(
                 _VERSION_PROBE_CACHE.clear()
             _VERSION_PROBE_CACHE[sig] = (version, time.monotonic() + _VERSION_PROBE_CACHE_TTL_S)
     return version
+
+
+def _version_probe_timed_out_recently(binary: str) -> bool:
+    """Whether *binary*'s last ``--version`` probe timed out within the cache TTL.
+
+    :param binary: Path of the CLI binary, e.g. ``"/usr/bin/claude"``.
+    """
+    sig = _binary_signature(binary)
+    if sig is None:
+        return False
+    with _PROBE_CACHE_LOCK:
+        expiry = _VERSION_PROBE_TIMEOUTS.get(sig)
+    return expiry is not None and time.monotonic() < expiry
 
 
 def harness_install_command(key: str) -> list[str]:

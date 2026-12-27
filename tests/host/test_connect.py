@@ -2981,46 +2981,19 @@ async def test_handle_launch_native_cursor_message_points_at_cursor_installer(
     assert host._runners == {}
 
 
-@pytest.mark.parametrize(
-    ("unusable_reason", "expected"),
-    [
-        (
-            "claude was not found",
-            "harness 'claude-native' is not configured on host 'test-laptop' "
-            "(claude was not found) — run omni setup",
-        ),
-        (None, "harness 'claude-native' is not configured on host 'test-laptop' — run omni setup"),
-    ],
-)
-async def test_handle_launch_refusal_names_why_the_cli_is_unusable(
+async def test_handle_launch_refusal_names_a_missing_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    unusable_reason: str | None,
-    expected: str,
 ) -> None:
-    """The refusal says whether the CLI is missing or outdated, so the user knows the fix.
-
-    With no CLI reason (e.g. the CLI is fine but credentials are missing), the
-    message is unchanged.
-    """
+    """A refusal for an absent CLI says so, so the user knows the fix."""
     host = _make_host_process()
     workspace = tmp_path / "project"
     workspace.mkdir()
-    monkeypatch.setattr("omnigent.host.connect.harness_is_configured", lambda harness: False)
-    monkeypatch.setattr(
-        "omnigent.host.connect.harness_setup_hint", lambda harness: "run omni setup"
-    )
-    asked: list[str] = []
-
-    def _reason(harness: str) -> str | None:
-        asked.append(harness)
-        return unusable_reason
-
-    monkeypatch.setattr("omnigent.host.connect.harness_cli_unusable_reason", _reason)
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: None)
 
     result = await host._handle_launch(
         HostLaunchRunnerFrame(
-            request_id="req_unusable_cli",
+            request_id="req_missing_cli",
             binding_token="token_abc",
             workspace=str(workspace),
             harness="claude-native",
@@ -3029,8 +3002,60 @@ async def test_handle_launch_refusal_names_why_the_cli_is_unusable(
 
     assert result.status == "failed"
     assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
-    assert result.error == expected
-    assert asked == ["claude-native"]
+    assert (result.error or "").startswith(
+        "harness 'claude-native' is not configured on host 'test-laptop' (claude was not found) — "
+    ), result.error
+    assert host._runners == {}
+
+
+async def test_handle_launch_refusal_waits_on_a_hung_cli_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hung CLI without its credential is refused after one probe, with the usual message.
+
+    The readiness check's ``--version`` timed out, so the CLI isn't named as the
+    cause, and the refusal doesn't wait on a second probe that could outlast the
+    server's launch deadline.
+    """
+    import omnigent.onboarding.gemini_auth as gemini_auth
+
+    host = _make_host_process()
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    agy = tmp_path / "agy"
+    agy.write_text("")
+    probe_timeouts: list[object] = []
+
+    def _hung_version(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[1:] != ["--version"]:
+            raise AssertionError(f"unexpected subprocess: {argv!r}")
+        probe_timeouts.append(kwargs.get("timeout"))
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    monkeypatch.setattr(
+        shutil, "which", lambda name, *args, **kwargs: str(agy) if name == "agy" else None
+    )
+    monkeypatch.setattr(harness_install, "run_isolated", _hung_version)
+    monkeypatch.setattr(harness_install, "_VERSION_PROBE_CACHE", {})
+    monkeypatch.setattr(harness_install, "_VERSION_PROBE_TIMEOUTS", {})
+    monkeypatch.setattr(gemini_auth, "gemini_login_detected", lambda: False)
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="req_hung_cli",
+            binding_token="token_abc",
+            workspace=str(workspace),
+            harness="antigravity-native",
+        )
+    )
+
+    assert result.status == "failed"
+    assert result.error_code == HARNESS_NOT_CONFIGURED_ERROR_CODE
+    assert (result.error or "").startswith(
+        "harness 'antigravity-native' is not configured on host 'test-laptop' — "
+    ), result.error
+    assert probe_timeouts == [READINESS_CLI_PROBE_TIMEOUT_S]
     assert host._runners == {}
 
 

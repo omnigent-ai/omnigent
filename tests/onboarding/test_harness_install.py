@@ -2313,23 +2313,68 @@ def test_harness_cli_unusable_reason_names_unparseable_version_output(
     assert hi.harness_cli_unusable_reason("claude-native") == "claude --version printed no version"
 
 
-def test_harness_cli_unusable_reason_waits_for_a_hung_cli_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A hung ``--version`` costs one probe timeout on the refusal path, not two."""
-    _claude_on_path(tmp_path, monkeypatch)
-    probe_timeouts: list[object] = []
+def _hung_version_probe(probe_timeouts: list[object]) -> Callable[..., object]:
+    """Fake ``run_isolated`` whose ``--version`` never answers, recording each probe's timeout."""
 
-    def _hang(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
+    def _run(argv: list[str], **k: object) -> subprocess.CompletedProcess[str]:
         if argv[1:] == ["--version"]:
             probe_timeouts.append(k.get("timeout"))
             raise subprocess.TimeoutExpired(argv, k.get("timeout"))
         raise AssertionError(f"unexpected subprocess: {argv!r}")
 
-    monkeypatch.setattr(hi, "run_isolated", _hang)
+    return _run
 
-    assert hi.harness_cli_unusable_reason("claude-native") == "claude --version printed no version"
+
+def test_harness_cli_unusable_reason_none_for_a_hung_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hung ``--version`` leaves the version unknown, not wrong, so the CLI isn't blamed."""
+    _claude_on_path(tmp_path, monkeypatch)
+    probe_timeouts: list[object] = []
+    monkeypatch.setattr(hi, "run_isolated", _hung_version_probe(probe_timeouts))
+
+    assert hi.harness_cli_unusable_reason("claude-native") is None
     assert probe_timeouts == [hi._DEFAULT_CLI_PROBE_TIMEOUT_S]
+
+
+def test_harness_cli_unusable_reason_skips_a_probe_that_just_timed_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the readiness probe times out, the refusal doesn't wait on the CLI again.
+
+    ``agy`` also needs a credential, so a hung ``agy`` without one is refused; a
+    second ``--version`` wait would hold that refusal past the launch deadline.
+    """
+    import omnigent.onboarding.gemini_auth as gemini_auth
+    from omnigent.onboarding.harness_readiness import harness_is_configured
+
+    agy = tmp_path / "agy"
+    agy.write_text("")
+    monkeypatch.setattr(hi.shutil, "which", lambda name: str(agy) if name == "agy" else None)
+    monkeypatch.setattr(gemini_auth, "gemini_login_detected", lambda: False)
+    probe_timeouts: list[object] = []
+    monkeypatch.setattr(hi, "run_isolated", _hung_version_probe(probe_timeouts))
+
+    assert harness_is_configured("antigravity-native") is False
+    assert hi.harness_cli_unusable_reason("antigravity-native") is None
+    assert probe_timeouts == [hi.READINESS_CLI_PROBE_TIMEOUT_S]
+
+
+def test_harness_cli_unusable_reason_judges_a_cli_again_once_it_answers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A CLI that timed out and then answers is judged on its version again."""
+    spec = _claude_on_path(tmp_path, monkeypatch)
+    monkeypatch.setattr(hi, "run_isolated", _hung_version_probe([]))
+    assert hi.harness_cli_unusable_reason("claude-native") is None
+    probes: list[list[str]] = []
+    monkeypatch.setattr(hi, "run_isolated", _version_probe("0.0.1 (Claude Code)\n", probes))
+
+    assert hi.harness_cli_installed(ANTHROPIC_FAMILY) is False
+    assert hi.harness_cli_unusable_reason("claude-native") == (
+        f"claude 0.0.1 is outside the supported range >={spec.min_version}"
+    )
+    assert len(probes) == 1
 
 
 def test_harness_cli_unusable_reason_none_for_a_usable_cli(
