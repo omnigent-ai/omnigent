@@ -8428,7 +8428,7 @@ def _start_managed_launch_task(
         if failed is not None and failed.error is not None:
             await settle(await hold_to_settle(), record_failure(failed.error))
 
-    launch_task = asyncio.create_task(launch_and_record_failure())
+    launch_task = conversation_store.create_background_task(launch_and_record_failure())
     if entry is not None and startup is not None:
         entry.settlement_pending = True
 
@@ -14339,6 +14339,12 @@ async def _load_model_options(
                 extra={"session_id": session_id},
             )
             break
+        _logger.debug(
+            "Runner model-options answer for %s: HTTP %d",
+            session_id,
+            resp.status_code,
+            extra={"session_id": session_id},
+        )
         if resp.status_code != 200:
             # An older runner has no unified route; drop to the harness-named
             # one without consuming a retry.
