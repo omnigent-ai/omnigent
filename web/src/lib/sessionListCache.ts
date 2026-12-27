@@ -440,6 +440,12 @@ export function unmarkRecentlyCreated(id: string): void {
   recentlyCreatedSessions.delete(id);
 }
 
+/** Overlay a streamed copy onto a kept-alive row, keeping its original expiry. */
+export function refreshRecentlyCreated(item: SessionListWireItem): void {
+  const row = recentlyCreatedSessions.get(item.id);
+  if (row) recentlyCreatedSessions.set(item.id, { ...row, ...item });
+}
+
 /**
  * Sidebar row from a session snapshot; snapshots carry no `owner`, so it reads as viewer-owned.
  */
@@ -491,7 +497,11 @@ export function insertCreatedRowIntoCaches(queryClient: QueryClient, row: Conver
  * is its home. Skips: search lists (membership unknown), archived/wrong-project
  * rows, sub-agent children (`parent_session_id` — they live off the sidebar),
  * and ids the caller excludes via `skip` (e.g. an optimistic delete in flight).
- * `candidates` should already exclude rows the list holds.
+ * `candidates` should already exclude rows the list holds. With `compare`, the
+ * list's sort order, rows go to their sort positions on page 0 instead (see
+ * {@link placeRowsInOrder}), for lists whose new members aren't all new sessions.
+ * The fetch keep-alive holds only page 0, so a row sorting below it is left out
+ * for the list's refetch to bring.
  */
 export function insertNewRowsIntoPages(
   data: ConversationsInfiniteData | undefined,
@@ -499,6 +509,7 @@ export function insertNewRowsIntoPages(
   filters: ConversationListFilters,
   skip?: (id: string) => boolean,
   viewerId?: string | null,
+  compare?: (a: Conversation, b: Conversation) => number,
 ): { data: ConversationsInfiniteData | undefined; inserted: Conversation[] } {
   // Archived caches hold only archived rows; new sessions are never archived.
   if (!data || candidates.size === 0 || filters.searchQuery) return { data, inserted: [] };
@@ -527,9 +538,44 @@ export function insertNewRowsIntoPages(
     rows.push(conv);
   }
   if (rows.length === 0) return { data, inserted: [] };
+  if (compare) {
+    const { pages, placed } = placeRowsInOrder(data.pages.slice(0, 1), rows, compare);
+    return placed.length > 0
+      ? { data: { ...data, pages: [...pages, ...data.pages.slice(1)] }, inserted: placed }
+      : { data, inserted: [] };
+  }
   const [first, ...rest] = data.pages;
   const nextFirst = { ...first, data: [...rows, ...first.data], first_id: rows[0].id };
   return { data: { ...data, pages: [nextFirst, ...rest] }, inserted: rows };
+}
+
+/**
+ * Splice rows into a sorted list's pages, each before the first loaded row that
+ * sorts after it. A row sorting below every loaded row while more pages remain
+ * belongs to a page not loaded yet, so it is left out.
+ */
+export function placeRowsInOrder(
+  pages: ConversationsPage[],
+  rows: Conversation[],
+  compare: (a: Conversation, b: Conversation) => number,
+): { pages: ConversationsPage[]; placed: Conversation[] } {
+  let next = pages;
+  const placed: Conversation[] = [];
+  for (const row of rows) {
+    const sortsBefore = (other: Conversation) => compare(row, other) < 0;
+    let index = next.findIndex((page) => page.data.some(sortsBefore));
+    let at = index < 0 ? -1 : next[index].data.findIndex(sortsBefore);
+    if (index < 0) {
+      index = next.length - 1;
+      if (index < 0 || next[index].has_more) continue;
+      at = next[index].data.length;
+    }
+    const page = next[index];
+    const data = [...page.data.slice(0, at), row, ...page.data.slice(at)];
+    next = next.map((p, i) => (i === index ? { ...page, data, first_id: data[0].id } : p));
+    placed.push(row);
+  }
+  return { pages: next, placed };
 }
 
 // Only known legacy row-ID cursors can be repaired after removing their anchor.

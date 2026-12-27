@@ -5,7 +5,7 @@ Every route answers 404 before reading its body unless the server enables the
 :class:`~omnigent.spaces.service.SpaceService` for the caller, who in
 single-user mode is the local user. Agents reach these routes through the
 runner's ``sys_space_*`` tools as the session's owner; an agent's call, read or
-write, from a session shared with edit access is refused, as for memory. Current,
+write, from a session shared with edit or comment access is refused, as for memory. Current,
 uncapped Factory roles may maintain their project's linked Home regardless of project shares.
 
 Errors use the space error shape the web app and the sandboxed frame read:
