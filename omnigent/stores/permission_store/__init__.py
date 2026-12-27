@@ -477,13 +477,15 @@ class PermissionStore(ABC):
         access: ResolvedAccess,
         *,
         project_id: str | None,
+        factory_project: bool | None = None,
     ) -> ResolvedAccess:
         """Keep ownership and inherited access, ignoring session shares in Factory projects.
 
         The default SQL policy drops non-owner and public session grants. A store
         providing folder inheritance must override this to retain that inherited
         level. No grant rows are deleted. Only a granted non-owner in a project
-        incurs one project primary-key read, and none while Factory is off.
+        incurs one project primary-key read, and none while Factory is off. A list
+        page that already decided the project passes *factory_project* and reads nothing.
         """
         del user_id, conversation_id
         from omnigent.server.auth import LEVEL_OWNER
@@ -499,7 +501,11 @@ class PermissionStore(ABC):
             )
         ):
             return access
-        if project_id not in factory_project_ids(self.storage_location, [project_id]):
+        if factory_project is None:
+            factory_project = project_id in factory_project_ids(
+                self.storage_location, [project_id]
+            )
+        if not factory_project:
             return access
         return ResolvedAccess(access.is_admin, None, None)
 

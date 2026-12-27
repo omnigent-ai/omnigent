@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
+from itertools import batched
 from typing import Protocol
 
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -54,6 +55,33 @@ def session_memory_owner_id(
 ) -> BoundedSessionOwner:
     """Resolve the root owner for memory without an unbounded grant scan."""
     return conversation_store.get_session_owner_bounded(conversation.root_conversation_id)
+
+
+def session_access_roots(
+    conversation_store: ConversationStore,
+    sessions: Sequence[Conversation],
+    loaded: dict[str, Conversation | None] | None = None,
+) -> dict[str, Conversation | None]:
+    """Each session's governing root, reading missing roots in bounded batches.
+
+    :param loaded: Rows already read, by id. Roots read here, misses included, are
+        added to it, so a later call with the same mapping reads none of them again.
+    """
+    from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+
+    loaded = {} if loaded is None else loaded
+    loaded.update((session.id, session) for session in sessions)
+    roots = {
+        session.id: (session.root_conversation_id or session.parent_conversation_id)
+        if session.parent_conversation_id is not None
+        else session.id
+        for session in sessions
+    }
+    missing = list(dict.fromkeys(root_id for root_id in roots.values() if root_id not in loaded))
+    for chunk in batched(missing, MAX_LEVELS_BATCH):
+        found = conversation_store.get_conversations(list(chunk), label_keys=())
+        loaded.update((root_id, found.get(root_id)) for root_id in chunk)
+    return {session_id: loaded.get(root_id) for session_id, root_id in roots.items()}
 
 
 class ProjectSessionAccess(Protocol):
