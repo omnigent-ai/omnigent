@@ -251,6 +251,56 @@ def test_denied_tool_does_not_run_and_the_session_continues(
     assert oc.assistant_texts(items)[-1] == f"PONG-{next_marker}", oc.transcript(items)
 
 
+def test_blank_label_question_option_is_answerable_from_chat(
+    opencode_host: oc.OpenCodeHost, mock_url: str
+) -> None:
+    """`questions`: an option OpenCode accepts with a blank label still reaches the card."""
+    marker = _marker("QUESTION")
+    question = {
+        "header": "Color",
+        "question": "Which color?",
+        "options": [
+            {"label": "", "description": "unnamed option"},
+            {"label": "Blue", "description": "the color blue"},
+        ],
+    }
+    ask = {
+        "tool_calls": [
+            {
+                "call_id": "call_question",
+                "name": "question",
+                "arguments": json.dumps({"questions": [question]}),
+            }
+        ]
+    }
+    _script(mock_url, marker, [ask, {"text": f"ANSWERED-{marker}"}])
+    client = opencode_host.client
+    session_id = opencode_host.create_session(opencode_host.workspace("question"))
+
+    oc.send(client, session_id, f"Ask me for a color. {marker}")
+    card = poll_for_pending_elicitation(
+        client, conversation_id=session_id, timeout=_TURN_TIMEOUT_S
+    )
+    params = card["params"]
+    assert isinstance(params, dict), card
+    options = params["ask_user_question"]["questions"][0]["options"]
+    assert [option["label"] for option in options] == ["unnamed option", "Blue"], options
+    client.post(
+        f"/v1/sessions/{session_id}/elicitations/{card['elicitation_id']}/resolve",
+        json={"action": "accept", "content": {"q0": "unnamed option"}},
+    ).raise_for_status()
+    items = oc.wait_for_idle_after(client, session_id, min_assistant=1, timeout=_TURN_TIMEOUT_S)
+
+    assert oc.assistant_texts(items)[-1] == f"ANSWERED-{marker}", oc.transcript(items)
+    tool_results = [
+        message.get("content")
+        for request in _requests_with(mock_url, marker)
+        for message in request.get("messages", [])
+        if message.get("role") == "tool" and message.get("tool_call_id") == "call_question"
+    ]
+    assert any('"Which color?"=""' in str(result) for result in tool_results), tool_results
+
+
 def test_interrupt_settles_a_held_reply_and_the_next_turn_works(
     opencode_host: oc.OpenCodeHost, mock_url: str
 ) -> None:

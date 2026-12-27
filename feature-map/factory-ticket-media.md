@@ -33,6 +33,9 @@ The ticket's activity shows it as an external link; each create still files a ne
   the matching draft scope, including outstanding media selections.
 - `completed-result`: Completed tickets show their current final update below the
   description, with loading, absent, unavailable and retry states; reopening hides it.
+- `chat-ticket-references`: Assistant replies in main and side chats link ticket
+  references to that session's Factory project, with summaries on hover or focus.
+  Other chats, user messages, code, authored links and URL text stay unchanged.
 
 ## How to get to it (user POV)
 
@@ -93,10 +96,39 @@ update section to retry; a settings mismatch also refreshes project settings,
 while keeping the open question and drafts. Older settings responses without the
 fingerprint omit this optional section and keep the ordinary panel available.
 
+### Chat ticket references
+
+In main and side chats, `T-<number>` in an assistant message links to the session's
+Factory project. Hover or keyboard focus loads the ticket's title, stage and
+assignee. A normal click or Enter waits for the lookup before opening the ticket.
+Modified and middle clicks before the summary loads do nothing; after the lookup
+finishes they use the browser's normal behavior. An unknown
+number says `No ticket T-<number> in this project` and stays in the chat. Other
+chats and user messages keep plain references. Code, authored links and URL text
+stay unchanged.
+
+Switching routes, closing the message or activating another ticket in any chat
+pane on screen cancels the older pending navigation. Repeated clicks during a
+lookup create one history entry.
+
 ## Driving it with the repro environment
 
 Preconditions: a Factory project with Editor access, and supported images or short
 videos under 50 MB. Reuse the existing project's ticket when verifying edits.
+
+### Chat ticket references
+
+1. In a Factory project's main or side chat, find an assistant reply mentioning
+   an existing ticket, such as `T-1`. Hover or focus it to see the title, stage and
+   assignee, then activate it to open the ticket. Press Back once to return.
+2. Find a reference to an unused number, such as `T-9`. Its summary says
+   `No ticket T-9 in this project`, and activating it keeps the chat open.
+3. In the browser's network tools, temporarily block the ticket-number request
+   for a reference whose summary has not loaded. Focus it to see
+   `Could not load ticket summary`; activation still opens the board. Unblock the
+   request, then close and reopen its tooltip to load the summary.
+
+### Ticket creation and media
 
 - `web/src/projectHome/FactoryTicketBoard.test.tsx`: Existing inline creation,
   draft, permissions and navigation scenarios, plus the three-editor media matrix.
@@ -149,6 +181,10 @@ search results, related tickets and Files links lead to the same panel.
 interval, encrypted history and query budget.
 
 ## Gotchas
+
+Ticket summaries are cached while the chat's message content stays mounted;
+empty or loading views can reset that cache. A temporary lookup failure still
+allows navigation, and reopening its tooltip retries the summary.
 
 Each file is capped at 50 MB; descriptions remain 3000 characters and comments
 2000, including Markdown references. Media picked before a ticket exists is saved
