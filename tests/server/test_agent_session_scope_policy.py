@@ -292,6 +292,8 @@ def test_automation_targets_keep_the_callers_scope(policy, actor, target, status
         ("named_broken", "broken_source", None, False, 403),
         ("unknown", None, None, False, 403),
         ("invalid_named", None, None, False, 403),
+        ("unknown", "foreign", "Q", True, 404),
+        ("named_broken", "foreign", "Q", True, 404),
         ("named_unfiled", None, "Q", True, "Q"),
         ("unfiled", None, "Q", True, "Q"),
         ("named_unfiled", "foreign", None, False, "Q"),
@@ -324,6 +326,9 @@ def test_unresolved_ancestry_is_bounded(policy, shape):
             parent = session(f"ancestor_{index}")
             node.parent_conversation_id = parent.id
             node = parent
+    assert not scope.ordinary_fork(connection("named"), target)
+    assert store.get_conversation.call_count <= _MAX_LINEAGE + 3
+    store.get_conversation.reset_mock()
     with pytest.raises(OmnigentError) as error:
         scope.require(connection("named"), target.id, "read")
     assert error.value.http_status == 404

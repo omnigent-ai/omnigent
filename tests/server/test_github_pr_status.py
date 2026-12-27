@@ -37,7 +37,7 @@ def _reader(responses: dict[str, Any]) -> tuple[list[str], Any]:
         calls.append(path)
         response = responses.get(path)
         if response is None:
-            raise github_pr_status.GitHubReadError(path)
+            raise github_pr_status.ProviderReadError(path)
         return response
 
     return calls, fetch

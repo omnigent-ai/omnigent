@@ -242,12 +242,16 @@ describe("WorkspaceTabsHost", () => {
       const { store } = workspaceTabsSession("conv_host");
       await act(() => store.open({ place: { kind: "files" } }, { opener: "user" }));
       await act(() =>
-        store.open({ place: { kind: "changes" } }, { opener: "user", disposition: "new" }),
+        store.open({ place: { kind: "chrome" } }, { opener: "user", disposition: "new" }),
       );
       host();
       expect(bridge.listedCodes()).toEqual(["KeyN", "KeyW", "KeyF"]);
 
+      // The only closed tab is one a host can't show now, so Reopen stays with the page.
+      const stop = store.setShowsClosed((binding) => binding.kind !== "chrome");
       await act(() => store.close(store.selectedTab()!.id, {}));
+      expect(bridge.listedCodes()).toEqual(["KeyN", "KeyW", "KeyF"]);
+      act(() => stop());
       await vi.waitFor(() =>
         expect(bridge.listedCodes()).toEqual(["KeyN", "KeyW", "KeyT", "KeyF"]),
       );
