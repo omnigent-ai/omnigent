@@ -360,6 +360,7 @@ def pull_request_config(
     comments: list[dict[str, Any]] | None = None,
     threads: list[dict[str, Any]] | None = None,
     size: dict[str, Any] | None = None,
+    overview: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
 
@@ -376,9 +377,11 @@ def pull_request_config(
     :param threads: The PR's review conversations, as GraphQL's ``reviewThreads`` nodes.
     :param size: The ``additions``, ``deletions``, ``changedFiles`` and ``updatedAt`` the PR's
         overview reports, as newer hosts read them; absent, the overview has none.
+    :param overview: More of the PR's ``gh pr view`` fields, such as its reviews and checks.
     """
     pr = _overview(repo, number, title, draft=draft, branch=head_ref or "feature")
     pr.update(size or {})
+    pr.update(overview or {})
     if head_owner is not None:
         pr["headRepositoryOwner"] = {"login": head_owner}
     if body is not None:

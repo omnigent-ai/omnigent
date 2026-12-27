@@ -27,6 +27,9 @@ Omnigent stores the provider/profile revision and trusted execution identity.
   action use this same profile-enabled fork dialog.
 - Reconnect → Clone uses the same searchable, capped picker and source-profile
   default when a sandbox destination supports profiles.
+- Resume a session with no host (an imported one): Resume on a machine → sandbox
+  → Sandbox profile, offered when the server reports `managed_host_sandbox_profile`.
+  A profile an earlier attach saved is shown read-only and reused.
 - Settings has no sandbox editor. `/settings/sandboxes` falls back to General.
 
 ## Driving it with the repro environment
@@ -88,10 +91,9 @@ integration evidence separately; the browser test does not exercise them.
   provider in `localStorage`), resolved by id on its current revision, ahead of the
   default. A profile the provider no longer lists falls back to the default.
 - In the home composer's [project mode](composer.md#how-to-get-to-it-user-pov) the
-  picker shows the provider's default and can't change, ahead of any remembered pick,
-  because the project's sandboxes use the default. A provider with no default, or a
-  default it no longer lists, is refused before anything is created. If it lists
-  profiles, the picker reads **No default profile**; if none, **No profiles available**.
+  picker is hidden, because the project's sandboxes use the provider's default; ✕
+  brings it back with the composer's pick. A provider with no default, or a default
+  it no longer lists, is refused before anything is created, with a notice saying so.
 - Discovery is scoped to the selected provider so unrelated outages do not block
   ordinary launches. Listing is advisory; the server reauthorizes selection.
 - A stale or revoked choice requires explicit reselection. Saved sessions cannot
