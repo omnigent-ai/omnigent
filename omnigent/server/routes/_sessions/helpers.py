@@ -6941,6 +6941,9 @@ async def _archive_cleared_role_session(
     ):
         return
     try:
+        project = await asyncio.to_thread(factory.project, source.project_id, refresh_gate=False)
+        if project is None or not factory.enabled_for(project.user_id):
+            return
         identity = await asyncio.to_thread(
             factory.identities.get_identity, source.project_id, identity_id
         )

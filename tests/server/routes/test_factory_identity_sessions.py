@@ -7433,6 +7433,21 @@ async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff
             assert "Review every change." in init["session_init"]["session_instructions"]
         await asyncio.gather(*list(orchestration._detached_stop_tasks))
         runner_stops.assert_not_awaited()
+        if (harness, command, failure) == ("claude-sdk", "clear", None):
+            source = store.get_conversation(source_id)
+            assert source is not None and source.host_id is None
+            assert source.runner_id == _RUNNER_ID
+            assert store.get_conversation(successor_id).runner_id == _RUNNER_ID
+            source_path = f"/v1/sessions/{source_id}"
+            fork_path = f"/v1/sessions/{successor_id}"
+            assert [path for path, _body in runner.posts if path in {source_path, fork_path}] == [
+                source_path
+            ]
+            assert not [
+                body
+                for path, body in runner.posts
+                if path == f"{fork_path}/events" and body.get("type") == "stop_session"
+            ]
         if command == "clear" and harness != "claude-sdk":
             assert store.get_conversation(successor_id).runner_id == _RUNNER_ID
             assert sessions._session_status_cache[successor_id] == "running"
@@ -7463,7 +7478,16 @@ async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff
 
 @pytest.mark.parametrize(
     "session_kind",
-    ["role", "lead", "plain", "factory-off", "binding-stayed", "same-session", "native-bound"],
+    [
+        "role",
+        "lead",
+        "plain",
+        "factory-off",
+        "owner-flag-off",
+        "binding-stayed",
+        "same-session",
+        "native-bound",
+    ],
 )
 async def test_clear_supersession_archives_only_a_replaced_identity(
     client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, session_kind: str
@@ -7503,6 +7527,10 @@ async def test_clear_supersession_archives_only_a_replaced_identity(
         monkeypatch.setattr(
             app.state, "feature_flags", resolve_feature_flags({"OMNIGENT_FEATURES": ""})
         )
+    elif session_kind == "owner-flag-off":
+        monkeypatch.setattr(app.state.factory, "_enabled_for", lambda owner: owner != ALICE)
+        assert app.state.factory.may_be_enabled()
+        assert not app.state.factory.enabled_for(ALICE)
     archive = AsyncMock(wraps=app.state.session_archive)
     monkeypatch.setattr(app.state, "session_archive", archive)
     request = Request({"type": "http", "app": app, "headers": []})
