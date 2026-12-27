@@ -1,6 +1,6 @@
 # Session orchestration
 
-An agent in a session that is private or shared read-only can send work to
+An agent in a session the user owns, shared or not, can send work to
 another session the user owns or has a direct grant to edit. Reads of status/history
 keep their existing access checks. The agent can also create private sibling
 workers grouped in the left sidebar on its host or a new managed sandbox by
@@ -16,7 +16,8 @@ MCP independent creation.
   duplicate pending requests, and refuses unsupported harnesses. Stop, Clear,
   deletion, or terminal exit cancels pending compaction. A pending request
   has no time limit and does not survive a runner restart.
-- `message`: sender without edit-level sharing; the destination is the
+- `message`: the sender is one of the caller's own sessions, shared at any
+  level or not; the destination is the
   caller's own session or one they hold edit-level access to — a direct grant
   on the destination's root, inherited by its children and held on a side chat
   itself, while public grants do not count. Shared destinations are allowed
@@ -144,13 +145,13 @@ MCP independent creation.
   relaunches retain the prior host so restricted sessions can retry. Any available host is the
   behavior-preserving default. For a standalone session in another project, the policy
   applies only at creation; later host launches and runner reassignment do not check it.
-- `sharing`: sharing the sender with edit (or higher) access, including public
-  edit, blocks subsequent sends and independent creates. Read-only grants,
-  including public read and default-public sessions, do not: viewers cannot add
-  input, so they cannot steer the owner's other sessions through the sender.
-  Side chats and their children also inherit restrictions from the source chain.
-  Accepted work, including tasks saved while a worker starts, continues.
-  Downgrading or revoking every edit grant restores eligibility.
+- `sharing`: sharing the sender at any level, including edit and public edit,
+  does not block sends, independent creates or the organizing tools. Anyone who
+  can edit the sender can already steer it, and through it the owner's other
+  sessions. Tools that reach the owner's private data (memory, spaces,
+  workflows, Slack forwarding and the browser) still refuse a calling session
+  shared with edit or comment access. Side chats and their children are
+  checked through their source chain.
 - `scheduled`: scheduled runs, their forks and children use the new sends and
   independent creates like any private session their owner owns, so an
   automation can message the owner's other sessions or start workers. The
@@ -194,8 +195,8 @@ MCP independent creation.
   tree or the caller's own on its runner (the server never stops an
   ancestor's runner; servers must advertise `session_archive_runner_checks`
   for sub-agent archives), and closes it like `sys_session_close` so its parent
-  can reuse the name. A sub-agent cannot archive itself. An edit-shared caller cannot change a project or
-  create or rename one, or rename, pin or archive a session, while
+  can reuse the name. A sub-agent cannot archive itself. Sharing the calling
+  session, even with edit access, does not block these writes, and
   listing stays an ordinary owner read. A session shared with the caller
   but owned by someone else is refused, even when it is already in the target
   project. Project-only updates refuse to run against a server that does not
@@ -204,13 +205,14 @@ MCP independent creation.
   drops all three tools. Covered by
   `tests/server/integration/test_session_orchestration_projects.py::test_project_tools_list_and_file_running_sessions`,
   `::test_organizing_tools_rename_pin_archive_and_manage_projects`,
-  `::test_organizing_tools_refuse_a_source_shared_with_edit_access`,
+  `::test_organizing_tools_allow_a_source_shared_with_edit_access`,
+  `::test_project_update_allows_a_source_shared_with_edit_access`,
   `::test_a_child_cannot_archive_its_parent`,
   `::test_the_tool_archives_sub_agents_in_any_of_the_owners_trees`
   and the browser journeys in
   `tests/e2e_ui/sessions/test_agent_files_sessions_into_projects.py`.
 - `refusal`: disabled orchestration, a destination the caller neither owns
-  nor can edit, edit-shared sender or wrong runner binding
+  nor can edit, a sender the caller does not own or a wrong runner binding
   refuses the operation. Unsupported servers reject independent creation without
   falling back to ordinary creation. Timeouts, 408/429/5xx responses and invalid
   acknowledgements are uncertain and must not auto-retry. After uncertain
@@ -270,8 +272,7 @@ MCP independent creation.
   and Antigravity sessions reach the same three tools through their relay
   allowlists, which approve them without an in-terminal prompt.
 - Use the existing Share dialog to share the sender or receiver, then repeat.
-  A read-only share of the sender keeps both tools working; an edit share
-  refuses them.
+  Sharing the sender, read-only or with edit access, keeps both tools working.
 - As an admin, open Settings → Admin → General and change **Nested agent destinations**.
   Open **Add nested agent** from a session and inspect its host picker, then try the
   same disallowed destination through the API or MCP.
@@ -316,7 +317,7 @@ explicit agent, workspace or git selection. `sys_session_link_pr` takes
 `url`, optional `session_id` (defaults to this session), and `action` (`attach`
 or `remove`, default `attach`). It uses the target session's host and requires
 the owner grant on the target's root session (the host's account is its owner's)
-and an authorized private or read-only-shared source. The
+and a calling session the caller owns, shared or not. The
 host or runner must be online and able to read the PR. An uncertain response
 requires checking the session before retrying.
 
@@ -373,13 +374,13 @@ omission is covered by `web/src/shell/AppShell.test.tsx`.
 tests/e2e/test_private_session_orchestration.py --reruns 0` uses real local
   host, server, SDK and Codex processes with a scripted model. It submits chat
   requests over HTTP and checks send, history reads, same-host creation, and
-  sharing refusal. It also checks that unconfigured managed creation gives a clear
+  a send from a manager shared with edit access. It also checks that unconfigured managed creation gives a clear
   refusal without creating a session. Codex and tmux are required for the native row.
   Both harnesses also exercise a server restart with the explicit kill switch:
   existing runners remain opted in, but their subsequent peer sends and independent
   creates are refused without writes; session-info reads still work.
   It also fires an owner-created schedule through the real server/host and checks
-  that the resulting worker cannot message a peer or create an independent worker.
+  that the run messages the owner's worker and starts one worker of its own.
 - Component integration: `uv run --no-sync pytest
 tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   authenticated routes, ownership stores, refusal matrix and managed request /
@@ -391,17 +392,18 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   ingress. Same-host creation covers root/child managers, inherited host routing,
   legacy keyless routing and refusal before writes on the wrong replica. A tunnel
   loss after workspace validation leaves one discoverable worker and reports
-  uncertainty without retrying creation. Queue tests check refusal before saving
-  and replay after sharing. Scheduled-origin tests cover sends and
+  uncertainty without retrying creation. Queue tests check that a send refused
+  during startup admission saves nothing, and that a saved task replays once
+  after messaging is turned off. Scheduled-origin tests cover sends and
   creates from a scheduled run, its full fork after schedule-history deletion,
   and its children. Off/on/off request-scoped flag changes verify that MCP and
   the orchestration endpoint create private standalone roots when nesting is off
   and siblings when on; explicit sibling requests still refuse while off.
 - Browser/terminal manual check: send a distinctive task to a second session;
   open its Chat and confirm the source label and result. Ask the manager to
-  read it. Share the manager read-only and repeat: the task must still arrive.
-  Share it with edit access and repeat: the tool must report refusal and the
-  destination must contain no new task. API runs do not prove these UI actions.
+  read it. Share the manager read-only and repeat, then with edit access and
+  repeat: the task must still arrive each time. API runs do not prove these UI
+  actions.
   Append `-session_orchestration` to the isolated server's feature settings and
   restart it, then repeat from a private manager: expect a disabled error, no new
   task and no independent worker. Read history/info to confirm reads still work.
@@ -453,10 +455,8 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   Even the most permissive setting offers only the clicked session's existing
   managed host; another family's managed host remains unavailable.
 - Project moves skip the source check in no-auth and single-user local mode,
-  where nobody else can hold an edit grant. A move only ever applies to the
+  where every session belongs to the same user. A move only ever applies to the
   owner's own sessions; the PATCH remains owner-gated per session and family member.
-- A receiver shared with edit access can continue working but cannot message
-  back while shared that way. A read-only share does not stop it.
 - Privacy checks govern these tools. They do not confine arbitrary code holding
   owner credentials or sanitize shared content the manager reads.
 - The source token authenticates its runner, not an exact session within that
@@ -464,16 +464,17 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   session on the same runner can be named as the source. Stable-ID runner pools
   using allow-listed tunnel tokens are unsupported;
   this gate requires token-derived runner IDs and refuses other bindings.
-- Side chats must have no edit-level grants and an owned, available source chain
-  with none either to send work or create independent workers. Nested side chats
-  and their children inherit this restriction. Missing or cyclic source chains are
-  refused. Ordinary reads and incoming work remain available; removing the edit
-  grants restores eligibility without erasing copied history.
-- Read-only viewers of a manager see its transcript, including orchestration
+- Side chats send work and create independent workers only through an owned,
+  available source chain; nested side chats and their children follow the same
+  chain. A missing, cyclic or unavailable source, or one owned by someone else,
+  is refused. Sharing the side chat or its source does not block it. Ordinary
+  reads and incoming work remain available.
+- Anyone the manager is shared with sees its transcript, including orchestration
   tool calls, worker session IDs and history it reads from the owner's other
   sessions. Owner-authorized reads already reach shared transcripts, so this
-  adds no new disclosure path; workers still start private. The check uses stored
-  grant levels, so a public grant capped below its stored level still refuses.
+  adds no new disclosure path; workers still start private. The owner-private
+  check uses stored grant levels, so a public grant capped below its stored level
+  still refuses there.
 - Peer messages carry only task text and owner attribution. They do not forward
   per-event model/tool overrides or a caller-supplied delivery ID.
   The textual source prefix is a display hint, not an authorization credential
@@ -481,10 +482,10 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   V1 deliberately keeps this advisory text instead of adding structured provenance.
 - Admission is the final source check before delivery or saving a startup task.
   A queued result means acceptance, not execution; destination policy may still
-  deny the task during startup replay. Successfully queued tasks can finish after
-  the sender is shared with edit access; replay retains
+  deny the task during startup replay. A saved task still replays after
+  messaging is turned off; replay retains
   normal destination permissions and policy checks. The check and subsequent
-  dispatch/save are not one atomic transaction. Unsharing does not erase history.
+  dispatch/save are not one atomic transaction.
 - For peer messages, an explicit wrong-replica refusal permits a bounded re-address.
   A failed or hostless lookup permits one legacy keyless delivery attempt.
   Only its final outcome determines delivery; uncertainty on
@@ -503,7 +504,8 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   it is disabled. Peer messaging has no additional per-agent opt-in; creation
   retains its existing `spawn` advertisement gate. Deploy the sibling-session
   schema before the application; peer messaging needs no schema migration.
-  V1 treats eligible private agents as delegates across the owner's sessions.
+  V1 treats the owner's agents as delegates across the owner's sessions, so
+  anyone who can edit a sending session can steer the others through it.
   Unlike sharing, messaging does not grant another user access, but untrusted
   content can still influence an agent to steer other owned sessions. Enabling
   the flag accepts that broader trust; hiding a tool is not authorization.
