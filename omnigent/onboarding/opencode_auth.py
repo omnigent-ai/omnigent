@@ -14,11 +14,16 @@ can seed per-session data dirs.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass
+from operator import itemgetter
 from pathlib import Path
 
 from omnigent.onboarding.harness_install import OPENCODE_KEY, harness_cli_installed
+
+_logger = logging.getLogger(__name__)
+_MAX_CREDENTIAL_ROWS = 10_000
 
 # Common OpenCode providers → (provider id, display label, env var). The
 # provider id matches OpenCode's own id (the ``auth.json`` key and the
@@ -108,13 +113,15 @@ def _legacy_auth_entry(raw: object) -> dict[str, object] | None:
     return None
 
 
-def _v2_credential_rows(db_path: Path | None) -> list[tuple[str, str, object]]:
-    """Read ``(integration_id, label, value)`` credential rows, active then newest last.
+def _v2_credential_rows(db_path: Path | None) -> list[tuple[str, str, object]] | None:
+    """Read the credential history with active and newer rows last.
 
-    Opens the DB read-only; any missing file, missing table or SQLite error yields ``[]``.
+    Args:
+        db_path: Optional database path. The default follows OpenCode's settings.
 
-    :param db_path: DB to read; ``None`` uses :func:`opencode_db_path`.
-    :returns: Rows with a non-empty integration id.
+    Returns:
+        The rows with an integration ID, an empty list for an unavailable store,
+        or None on overflow. A partial history cannot establish precedence.
     """
     path = db_path or opencode_db_path()
     if path is None or not path.is_file():
@@ -129,17 +136,24 @@ def _v2_credential_rows(db_path: Path | None) -> list[tuple[str, str, object]]:
     except sqlite3.Error:
         return []
     try:
+        # Walk the primary key without filtering. Even unassigned rows count
+        # toward the limit, and SQLite never sorts the entire history.
         rows = conn.execute(
-            "SELECT integration_id, label, value FROM credential WHERE integration_id IS NOT NULL"
-            " ORDER BY COALESCE(active, 0), time_updated"
+            "SELECT integration_id, label, value, COALESCE(active, 0), time_updated"
+            " FROM credential ORDER BY id LIMIT ?",
+            (_MAX_CREDENTIAL_ROWS + 1,),
         ).fetchall()
     except sqlite3.Error:
         return []
     finally:
         conn.close()
+    if len(rows) > _MAX_CREDENTIAL_ROWS:
+        _logger.warning("OpenCode credential history exceeds %d rows", _MAX_CREDENTIAL_ROWS)
+        return None
+    rows.sort(key=itemgetter(3, 4))
     return [
         (integration_id, label if isinstance(label, str) else "", raw)
-        for integration_id, label, raw in rows
+        for integration_id, label, raw, _active, _updated in rows
         if isinstance(integration_id, str) and integration_id
     ]
 
@@ -154,7 +168,7 @@ def stored_v2_credentials(db_path: Path | None = None) -> dict[str, dict[str, ob
     :returns: ``{integration_id: entry}``.
     """
     credentials: dict[str, dict[str, object]] = {}
-    for integration_id, _label, raw in _v2_credential_rows(db_path):
+    for integration_id, _label, raw in _v2_credential_rows(db_path) or []:
         entry = _legacy_auth_entry(raw)
         if entry is not None:
             credentials[integration_id] = entry
@@ -249,7 +263,10 @@ def user_opencode_api_keys(db_path: Path | None = None) -> dict[str, OpenCodeApi
             if integration_id and key is not None:
                 keys[integration_id] = OpenCodeApiKey(_KEY_CREDENTIAL_LABEL, key)
     stored: dict[str, tuple[str, dict[str, object]]] = {}
-    for integration_id, label, raw in _v2_credential_rows(db_path):
+    rows = _v2_credential_rows(db_path)
+    if rows is None:
+        return {}
+    for integration_id, label, raw in rows:
         value = _v2_credential_value(raw)
         if value is not None:
             stored[integration_id] = (label, value)

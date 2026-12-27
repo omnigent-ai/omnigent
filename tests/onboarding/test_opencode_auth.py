@@ -199,7 +199,9 @@ def test_user_opencode_api_keys_keep_v2_keys_convert_legacy_and_skip_oauth(
     oauth = {"type": "oauth", "methodID": "device", "refresh": "r", "access": "a", "expires": 99}
     db_path = _write_db(
         [
-            ("anthropic", {"type": "key", "key": "fresh"}, 1, 0),
+            # Equal activity: the newest key wins even when the older row comes last.
+            ("anthropic", {"type": "key", "key": "fresh"}, 1, 2),
+            ("anthropic", {"type": "key", "key": "older"}, 1, 1),
             ("github-copilot", oauth, None, 1),
             # A winning non-key row hides older keys and the auth.json key.
             ("openrouter", {"type": "key", "key": "old"}, None, 2),
@@ -250,12 +252,27 @@ def test_user_opencode_api_keys_keep_v2_keys_convert_legacy_and_skip_oauth(
     }
 
 
-def test_user_opencode_api_keys_empty_without_sources(tmp_path: Path) -> None:
+def test_credential_history_requires_a_complete_snapshot(tmp_path: Path) -> None:
+    """Count even unassigned rows before choosing a winner from the history."""
+    _write_auth(tmp_path, {"anthropic": {"type": "api", "key": "legacy"}})
+    path = _write_db(
+        [("anthropic", {"type": "key", "key": "saved"}, 1, 1)]
+        + [(None, {}, None, 0)] * (oc._MAX_CREDENTIAL_ROWS - 1)
+    )
+    assert oc.user_opencode_api_keys() == {"anthropic": oc.OpenCodeApiKey("x", "saved")}
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "INSERT INTO credential VALUES ('z', 'anthropic', 'x', ?, NULL, NULL, 1, 0, 2)",
+            (json.dumps({"type": "oauth", "refresh": "r", "access": "a", "expires": 99}),),
+        )
+    # A truncated read could restore either the saved or the legacy key over OAuth.
+    assert oc.stored_v2_credentials() == {}
     assert oc.user_opencode_api_keys() == {}
 
 
 def test_stored_v2_credentials_empty_without_db_or_table(tmp_path: Path) -> None:
     assert oc.stored_v2_credentials() == {}
+    assert oc.user_opencode_api_keys() == {}
     path = oc.opencode_data_dir() / "opencode.db"
     path.parent.mkdir(parents=True, exist_ok=True)
     sqlite3.connect(path).close()  # a v1 DB without the credential table
