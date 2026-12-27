@@ -742,24 +742,30 @@ async def test_cross_host_child_journey(client_for, db_uri, replicas, request, t
             selects = sum(sql.lstrip().upper().startswith("SELECT") for sql in statements)
             writes = sum(map(is_write_statement, statements))
             control = len(statements) - selects - writes
+            host_reads = sum(
+                sql.lstrip().upper().startswith("SELECT") and "FROM hosts" in sql
+                for sql in statements
+            )
+            assert host_reads == (0 if local else 1), statements
             request.node.user_properties.extend(
                 [
                     ("sql_select", selects),
                     ("sql_write", writes),
                     ("sql_control", control),
+                    ("routing_host_reads", host_reads),
                 ]
             )
             budgets = {
                 "same": (51, 5, 66),
-                "remote": (53, 5, 70),
-                "old-receiver": (38, 0, 48),
-                "lost-receipt": (52, 0, 64),
-                "connect-error": (52, 0, 64),
-                "runner-old": (52, 0, 64),
-                "unavailable": (38, 0, 48),
-                "unavailable-unmarked": (38, 0, 48),
+                "remote": (52, 5, 68),
+                "old-receiver": (37, 0, 46),
+                "lost-receipt": (51, 0, 62),
+                "connect-error": (51, 0, 62),
+                "runner-old": (51, 0, 62),
+                "unavailable": (37, 0, 46),
+                "unavailable-unmarked": (37, 0, 46),
                 "uds": (36, 0, 44),
-                "uds-host-routed": (53, 5, 70),
+                "uds-host-routed": (52, 5, 68),
                 "worst": (231, 35, 276),
             }
             if db_uri.startswith("sqlite:") and replicas in budgets:
@@ -1311,6 +1317,73 @@ async def _wait_for_human_claim(task):
     )
 
 
+async def test_contended_human_answer_does_not_resolve_reused_hook(client_for, db_uri):  # noqa: F811
+    """A human verdict waiting for a claim must not reach a different parked opening."""
+    from omnigent.server.routes._sessions.orchestration import (
+        _publish_and_wait_for_harness_elicitation,
+    )
+    from omnigent.server.schemas import ElicitationRequestParams
+
+    board = await _board(client_for, db_uri)
+    eid = "elicit_claude_" + uuid.uuid4().hex
+    disconnect = asyncio.Queue()
+    first = asyncio.create_task(
+        _publish_and_wait_for_harness_elicitation(
+            Request({"type": "http"}, receive=disconnect.get),
+            session_id=board.target,
+            params=ElicitationRequestParams.model_validate(PERMISSION),
+            timeout_s=30,
+            elicitation_id=eid,
+        )
+    )
+    holder = None
+    contender = replacement = None
+    try:
+        await poll_until_async(lambda: eid in _harness_elicitation_registry)
+        holder = pending_elicitations.claim_answer(board.target, eid)
+        assert holder.__enter__()
+        path = f"/v1/sessions/{board.target}/elicitations/{eid}/resolve"
+        contender = asyncio.create_task(
+            board.client.post(path, headers=HEADERS, json={"action": "accept"})
+        )
+        await _wait_for_human_claim(contender)
+        await disconnect.put({"type": "http.disconnect"})
+        assert await first is None
+        replacement = asyncio.create_task(
+            _publish_and_wait_for_harness_elicitation(
+                Request({"type": "http"}, receive=asyncio.Queue().get),
+                session_id=board.target,
+                params=ElicitationRequestParams.model_validate(
+                    {**PERMISSION, "message": "A different command"}
+                ),
+                timeout_s=30,
+                elicitation_id=eid,
+            )
+        )
+        await poll_until_async(lambda: eid in _harness_elicitation_registry)
+        replacement_future = _harness_elicitation_registry[eid]
+        holder.__exit__(None, None, None)
+        holder = None
+        response = await contender
+        assert not replacement_future.done(), response.text
+        assert not replacement.done()
+        assert response.status_code == 409, response.text
+        assert response.json()["error"]["code"] == "conflict"
+        assert "changed" in response.json()["error"]["message"]
+        pending = pending_elicitations.lookup(eid, conversation_id=board.target)
+        assert pending and pending[1]["params"]["message"] == "A different command"
+        retried = await board.client.post(path, headers=HEADERS, json={"action": "decline"})
+        assert retried.status_code == 202, retried.text
+        assert (await replacement).action == "decline"
+    finally:
+        if holder is not None:
+            holder.__exit__(None, None, None)
+        tasks = [task for task in (first, contender, replacement) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 @pytest.mark.parametrize("entry", ["url", "event"])
 async def test_factory_off_ui_loser_cannot_consume_policy_writes(client_for, db_uri, entry):  # noqa: F811
     """Concurrent UI answers apply deferred policy writes only through their winning claim."""
@@ -1852,29 +1925,68 @@ async def test_hook_disconnect_during_generation_read_uses_runner(
 
 async def test_prior_hook_tombstone_is_not_a_new_router_acceptance(client_for, db_uri):  # noqa: F811
     """A prior UI verdict cannot acknowledge a later undelivered router approval."""
+    from omnigent.server.routes._sessions.orchestration import (
+        _publish_and_wait_for_harness_elicitation,
+    )
+    from omnigent.server.schemas import ElicitationRequestParams
+
     board = await _board(client_for, db_uri)
     eid = "elicit_claude_" + uuid.uuid4().hex
-    args, first = _park(board, elicitation_id=eid)
-    response = await board.client.post(
-        f"/v1/sessions/{board.target}/elicitations/{eid}/resolve",
-        headers=HEADERS,
-        json={"action": "decline"},
-    )
-    assert response.status_code == 202 and (await first).action == "decline"
-    # A stale local waiter must not inherit acceptance from an older verdict receipt.
-    args, future = _park(board, elicitation_id=eid)
-    retry, other = _park(board)
-    error, result = await _answer(board, args, "accept")
-    assert error and result == {"outcome": "stale"}, result
-    assert not future.done()
-    assert not [
-        item
-        for item in board.app.state.factory.conversation_store.list_items(board.target).data
-        if item.type == "resource_event"
-    ]
-    error, result = await _answer(board, retry, "accept")
-    assert not error and result == {"outcome": "accepted"}, result
-    assert (await other).action == "accept"
+    hooks = []
+
+    def park(elicitation_id):
+        task = asyncio.create_task(
+            _publish_and_wait_for_harness_elicitation(
+                Request({"type": "http"}, receive=asyncio.Queue().get),
+                session_id=board.target,
+                params=ElicitationRequestParams.model_validate(PERMISSION),
+                timeout_s=30,
+                elicitation_id=elicitation_id,
+            )
+        )
+        hooks.append(task)
+        return task
+
+    def arguments(elicitation_id):
+        snapshot = pending_elicitations.snapshot_for(board.target, include_generation=True)
+        event = next(event for event in snapshot if event["elicitation_id"] == elicitation_id)
+        return {
+            "session_id": board.target,
+            "elicitation_id": elicitation_id,
+            "generation": event["generation"],
+        }
+
+    try:
+        first = park(eid)
+        await poll_until_async(lambda: eid in _harness_elicitation_registry)
+        args = arguments(eid)
+        response = await board.client.post(
+            f"/v1/sessions/{board.target}/elicitations/{eid}/resolve",
+            headers=HEADERS,
+            json={"action": "decline"},
+        )
+        assert response.status_code == 202 and (await first).action == "decline"
+        # A real replay adopts the old verdict without opening another approval.
+        assert (await asyncio.wait_for(park(eid), 5)).action == "decline"
+        async with _tunnel(board.client, board.worker):
+            error, result = await _answer(board, args, "accept")
+        assert error and result == {"outcome": "stale"}, result
+        assert pending_elicitations.lookup(eid, conversation_id=board.target) is None
+        assert not [
+            item
+            for item in board.app.state.factory.conversation_store.list_items(board.target).data
+            if item.type == "resource_event"
+        ]
+        other_id = "elicit_claude_" + uuid.uuid4().hex
+        other = park(other_id)
+        await poll_until_async(lambda: other_id in _harness_elicitation_registry)
+        error, result = await _answer(board, arguments(other_id), "accept")
+        assert not error and result == {"outcome": "accepted"}, result
+        assert (await other).action == "accept"
+    finally:
+        for task in hooks:
+            task.cancel()
+        await asyncio.gather(*hooks, return_exceptions=True)
 
 
 @pytest.mark.parametrize("features", ["", "factory"])

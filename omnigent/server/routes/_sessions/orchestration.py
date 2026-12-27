@@ -3484,6 +3484,12 @@ async def _resolve_elicitation(
 
     claim = new_claim()
     entered = False
+    human_future = (
+        _harness_elicitation_registry.get(elicitation_id)
+        if generation is None and question_claim is None
+        else None
+    )
+    waiting_event = None
 
     def enter() -> bool:
         nonlocal entered
@@ -3496,6 +3502,11 @@ async def _resolve_elicitation(
         claimed = await to_thread_joined(enter)
         contended = not claimed
         if not claimed and generation is None and question_claim is None:
+            require_no_parent_answer_in_flight(session_id, elicitation_id)
+            entry = await to_thread_joined(
+                pending_elicitations.lookup, elicitation_id, conversation_id=session_id
+            )
+            waiting_event = entry[1] if entry is not None else None
             wait_deadline = asyncio.get_running_loop().time() + 5.0
             while not claimed:
                 require_no_parent_answer_in_flight(session_id, elicitation_id)
@@ -3564,6 +3575,16 @@ async def _resolve_elicitation(
                 else "stale"
             )
         if generation is None:
+            if contended and question_claim is None:
+                current = _harness_elicitation_registry.get(elicitation_id)
+                if current is not None and current is not human_future:
+                    raise OmnigentError(
+                        "This prompt changed. Refresh it before answering.",
+                        code=ErrorCode.CONFLICT,
+                    )
+                # A claim release does not authorize the next opening that reuses this id.
+                kwargs["expected_hook_future"] = human_future
+                kwargs["expected_hook_event"] = waiting_event
             if question_claim is None and (
                 contended or elicitation_id in _pending_policy_ask_writes
             ):

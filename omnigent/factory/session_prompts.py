@@ -91,7 +91,6 @@ def _route(
     ancestry: dict[str, Conversation | None],
     answer: SessionPromptAnswer,
     *,
-    allow_remote: bool,
     runtime_check: bool = False,
 ) -> httpx.AsyncClient | None:
     from omnigent.server._elicitation_registry import (
@@ -114,14 +113,6 @@ def _route(
         if runtime_check:
             router.require_runtime_support(target)
         return routed.client
-    except WrongReplicaError:
-        if not allow_remote:
-            raise
-        if (
-            getattr(app.state.turn_delivery, "prompt_answers_reach_other_replicas", False)
-            is not True
-        ):
-            raise _DeliveryRefusal("unsupported") from None
     except OmnigentError as exc:
         if exc.code != ErrorCode.RUNNER_UNAVAILABLE:
             raise
@@ -321,6 +312,7 @@ class PreparedPromptAnswer:
     ancestry: dict[str, Conversation | None]
     project_id: str
     reply: SessionPromptAnswerReply | None = None
+    remote_route: WrongReplicaError | None = None
 
 
 def prepare_prompt_answer(
@@ -360,8 +352,23 @@ def prepare_prompt_answer(
         identities=identities,
     )
     canonical, target, ancestry = _answer_target(factory, project_id, answer, source.id)
+    remote_route = None
     try:
-        _route(request.app, target, ancestry, canonical, allow_remote=True)
+        _route(request.app, target, ancestry, canonical)
+    except WrongReplicaError as exc:
+        if (
+            getattr(request.app.state.turn_delivery, "prompt_answers_reach_other_replicas", False)
+            is not True
+        ):
+            return PreparedPromptAnswer(
+                answer,
+                None,
+                target,
+                ancestry,
+                project.id,
+                SessionPromptAnswerReply(outcome="unsupported"),
+            )
+        remote_route = exc
     except _DeliveryRefusal as exc:
         return PreparedPromptAnswer(answer, None, target, ancestry, project.id, exc.reply)
     _role_ancestry(factory, project, target, ancestry, identities)
@@ -381,7 +388,9 @@ def prepare_prompt_answer(
         host_id=host.host_id if host else None,
         answer=canonical,
     )
-    return PreparedPromptAnswer(answer, body, target, ancestry, project.id)
+    return PreparedPromptAnswer(
+        answer, body, target, ancestry, project.id, remote_route=remote_route
+    )
 
 
 async def answer_session_prompt(
@@ -405,13 +414,15 @@ async def answer_session_prompt(
 
         local = InProcessTurnDelivery(request.app, request.app.state.session_inputs)
         try:
+            # Reuse preflight's replica choice; the receiver still authorizes delivery live.
+            if prepared.remote_route is not None:
+                raise prepared.remote_route
             await to_thread_joined(
                 _route,
                 request.app,
                 prepared.target,
                 prepared.ancestry,
                 body.answer,
-                allow_remote=False,
             )
             reply = await local.answer_prompt(body)
         except _DeliveryRefusal as exc:
@@ -503,7 +514,6 @@ async def _receive_prompt_answer(
             target,
             ancestry,
             canonical,
-            allow_remote=False,
             runtime_check=canonical.action == "accept",
         )
         identities: dict[str, ProjectIdentity | None] = {}
