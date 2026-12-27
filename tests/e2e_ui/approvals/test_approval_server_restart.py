@@ -107,7 +107,9 @@ def _runner_offline(base_url: str, session_id: str) -> bool:
 
 
 def _listed_pending_count(base_url: str, session_id: str) -> object:
-    response = httpx.get(f"{base_url}/v1/sessions", params={"limit": 100}, timeout=10.0)
+    response = httpx.get(
+        f"{base_url}/v1/sessions", params={"limit": 100, "visibility": "all"}, timeout=10.0
+    )
     response.raise_for_status()
     row = next((r for r in response.json()["data"] if r["id"] == session_id), {})
     return row.get("pending_elicitations_count")
