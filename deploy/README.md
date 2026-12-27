@@ -16,7 +16,7 @@ Omnigent server is live with HTTPS in a few minutes.
 | Platform | Button | Docs |
 |---|---|---|
 | **Render** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/omnigent-ai/omnigent) | [`render/README.md`](render/README.md) |
-| **Railway** | *(button pending; see below)* | [`railway/README.md`](railway/README.md) |
+| **Railway** | [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/deploy/sJZQNA) | [`railway/README.md`](railway/README.md) |
 
 <!-- TODO(oss-release): publish the Railway template at railway.com/new/template
      once the repo is public, then replace the Railway row above with:
