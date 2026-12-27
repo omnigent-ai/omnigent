@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -13,7 +14,9 @@ from types import SimpleNamespace
 from typing import Any
 from uuid import uuid4
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from sqlalchemy import event
 
 from omnigent.db.db_models import workspace_scope
@@ -32,9 +35,19 @@ from omnigent.onboarding.sandboxes.base import SandboxGoneError
 from omnigent.onboarding.sandboxes.profiles import ProviderSandboxProfile, SandboxProfileContext
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runner.routing import RunnerRouter
-from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+from omnigent.runner.transports.ws_tunnel.frames import (
+    HelloFrame,
+    RequestFrame,
+    ResponseBodyFrame,
+    ResponseEndFrame,
+    ResponseHeadFrame,
+    decode_body,
+    decode_frame,
+)
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_wake
+from omnigent.server.app import create_app
 from omnigent.server.host_registry import (
     HostConnection,
     HostLaunchResult,
@@ -64,14 +77,19 @@ from omnigent.server.startup_inputs import (
     deliver_turn_result,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import ConversationNotFoundError
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import (
     FakeRunnerWebSocket,
     FakeSandboxLauncher,
     HostStartInvocation,
+    build_agent_bundle,
     start_session_stream_collector,
 )
 
@@ -257,10 +275,19 @@ async def wake_environment(
     profiled: bool = False,
     agent_id: str | None = None,
     conversation_id: str | None = None,
+    app: FastAPI | None = None,
 ) -> AsyncIterator[_WakeEnv]:
     """Keep storage, routing and tunnel registries real; fake only the remote processes."""
-    hosts, store = HostStore(db_uri), SqlAlchemyConversationStore(db_uri)
-    registry, tunnels = HostRegistry(), TunnelRegistry()
+    hosts, store = (
+        (HostStore(db_uri), SqlAlchemyConversationStore(db_uri))
+        if app is None
+        else (app.state.host_store, app.state.session_inputs.conversations)
+    )
+    registry, tunnels = (
+        (HostRegistry(), TunnelRegistry())
+        if app is None
+        else (app.state.host_registry, app.state.tunnel_registry)
+    )
     peers: list[_HostPeer] = []
     serving: list[asyncio.Task[None]] = []
     loop = asyncio.get_running_loop()
@@ -308,8 +335,12 @@ async def wake_environment(
     )
     if catalog is not None and profile is not None:
         catalog.bind_session(conv.id, profile)
-    router = RunnerRouter(
-        registry=tunnels, conversation_store=store, host_registry=registry, host_store=hosts
+    router = (
+        RunnerRouter(
+            registry=tunnels, conversation_store=store, host_registry=registry, host_store=hosts
+        )
+        if app is None
+        else app.state.runner_router
     )
     state = SimpleNamespace(
         host_store=hosts,
@@ -320,6 +351,10 @@ async def wake_environment(
         managed_launches=ManagedLaunchTracker(clock=session_wake.wake_clock),
         runner_exit_reports=RunnerExitReports(),
     )
+    if app is not None:
+        app.state.sandbox_config = deployment
+        app.state.managed_launches = state.managed_launches
+        state = app.state
     if catalog is not None:
         state.sandbox_profiles = catalog
     try:
@@ -1213,14 +1248,70 @@ def wake_time(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
 
 async def test_held_turn_connect_then_drop_keeps_one_wake_per_gap(
-    db_uri: str, wake_time: SimpleNamespace
+    db_uri: str, wake_time: SimpleNamespace, tmp_path: Path, runtime_init: None
 ) -> None:
-    """Success and another held input must not reopen or slide the same session's gap."""
-    agent = SqlAlchemyAgentStore(db_uri).create(uuid4().hex, "wake-test", "test/bundle")
-    async with wake_environment(db_uri, agent_id=agent.id) as env:
-        inputs = ManagedStartupInputs(env.store, env.state.host_registry)
-        app = SimpleNamespace(state=env.state)
+    """Delivery, receipt and another input must not reopen or slide the session's wake gap."""
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    artifacts.put("test/bundle", build_agent_bundle("wake-test"))
+    agents = SqlAlchemyAgentStore(db_uri)
+    agent = agents.create(uuid4().hex, "wake-test", "test/bundle")
+    app = create_app(
+        agent_store=agents,
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+        host_store=HostStore(db_uri),
+        project_store=SqlAlchemyProjectStore(db_uri),
+    )
+    async with wake_environment(db_uri, agent_id=agent.id, app=app) as env:
+        inputs = app.state.session_inputs
         first, second = "1" * 32, "2" * 32
+        forwarded: list[dict[str, Any]] = []
+
+        async def answer_runner() -> None:
+            """Keep queue delivery and relay subscription real across the runner receipt."""
+            runner_id = env.session().runner_id
+            assert runner_id is not None
+            connection = env.state.tunnel_registry.get(runner_id)
+            assert connection is not None
+            while True:
+                outbound = await connection.outbound_queue.get()
+                frame = decode_frame(outbound.data)
+                if not isinstance(frame, RequestFrame):
+                    continue
+                streaming = frame.method == "GET" and frame.path.endswith("/stream")
+                if frame.method == "POST" and frame.path.endswith("/events"):
+                    forwarded.append(json.loads(decode_body(frame.body or "", frame.encoding)))
+                env.state.tunnel_registry.route_response_frame(
+                    runner_id,
+                    ResponseHeadFrame(
+                        id=frame.id,
+                        status=200 if streaming else 202,
+                        headers=[
+                            [
+                                "content-type",
+                                "text/event-stream" if streaming else "application/json",
+                            ]
+                        ],
+                    ),
+                )
+                env.state.tunnel_registry.route_response_frame(
+                    runner_id,
+                    ResponseBodyFrame(
+                        id=frame.id,
+                        body='data: {"type": "session.heartbeat"}\n\n'
+                        if streaming
+                        else '{"queued": true}',
+                        encoding="utf-8",
+                    ),
+                )
+                if not streaming:
+                    env.state.tunnel_registry.route_response_frame(
+                        runner_id, ResponseEndFrame(id=frame.id)
+                    )
+
+        runner: asyncio.Task[None] | None = None
         env.stop_host()
         try:
             assert (
@@ -1234,9 +1325,43 @@ async def test_held_turn_connect_then_drop_keeps_one_wake_per_gap(
             assert await asyncio.wait_for(task, 10) == "launched"
             assert len(env.provider.resumed) == 1
             token = env.provider.host_starts[-1].token
+            runner = asyncio.create_task(answer_runner())
+            assert await inputs.deliver_pending(app, env.conv.id)
+            await poll_until_async(lambda: bool(forwarded), timeout_s=10)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://server"
+            ) as client:
+                receipt = await client.post(
+                    f"/v1/sessions/{env.conv.id}/events",
+                    json={
+                        "type": "external_conversation_item",
+                        "data": {
+                            "item_type": "message",
+                            "item_data": {
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "First"}],
+                            },
+                            "response_id": "first-receipt",
+                        },
+                    },
+                )
+                assert receipt.status_code in (200, 201, 202), receipt.text
+            await poll_until_async(
+                lambda: not env.store.list_pending_inputs(env.conv.id), timeout_s=10
+            )
+            assert [event["content"][0]["text"] for event in forwarded] == ["First"]
+            receipts = [
+                item
+                for item in env.store.list_items(env.conv.id).data
+                if item.response_id == "first-receipt"
+            ]
+            assert len(receipts) == 1
+            assert receipts[0].data.content == [{"type": "input_text", "text": "First"}]
             env.disconnect_host_and_runner()
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
             before = env.provider.calls.copy()
-            for instant, stable_id in ((100, first), (100, second), (800, second)):
+            for instant, stable_id in ((100, second), (800, second)):
                 wake_time.now = instant
                 result = await deliver_turn_result(
                     app,
@@ -1252,6 +1377,7 @@ async def test_held_turn_connect_then_drop_keeps_one_wake_per_gap(
                     await asyncio.wait_for(pending, 10)
                 assert env.provider.calls == before
                 assert env.hosts.resolve_launch_token(env.host_id, token) is not None
+                assert [item.id for item in env.store.list_pending_inputs(env.conv.id)] == [second]
             wake_time.now = 900
             assert (
                 await deliver_turn_result(
@@ -1265,12 +1391,12 @@ async def test_held_turn_connect_then_drop_keeps_one_wake_per_gap(
             assert len(env.provider.resumed) == 2
             assert len(env.provider.host_starts) == 3
             assert env.hosts.resolve_launch_token(env.host_id, token) is None
-            assert {item.id for item in env.store.list_pending_inputs(env.conv.id)} == {
-                first,
-                second,
-            }
+            assert [item.id for item in env.store.list_pending_inputs(env.conv.id)] == [second]
         finally:
             await inputs.shutdown()
+            if runner is not None:
+                runner.cancel()
+                await asyncio.gather(runner, return_exceptions=True)
 
 
 @pytest.mark.parametrize("blocked_by", ["dedupe", "failure"])
