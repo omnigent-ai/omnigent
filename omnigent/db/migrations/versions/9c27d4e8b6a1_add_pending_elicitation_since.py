@@ -7,7 +7,9 @@ Ship before the application writer. Existing rows remain NULL until observed.
 Older writers can ignore the column, but an older binary may refuse startup
 when its revision check does not recognize this schema.
 Roll back application readers and writers before downgrading the schema, which
-discards the observed period starts.
+discards the observed period starts except on Cloudflare D1.
+D1 retains the column and its CHECK because a table rebuild is not atomic;
+older code never names the unused column.
 Each direction inspects the column so committed, unstamped DDL can be retried.
 """
 
@@ -26,7 +28,8 @@ depends_on: str | Sequence[str] | None = None
 _TABLE = "omnigent_conversation_metadata"
 _COLUMN = "pending_elicitation_since"
 _INTEGER_CHECK = "ck_conversation_metadata_pending_elicitation_since_integer"
-_SQLITE_FAMILY = frozenset({"sqlite", "cloudflare_d1"})
+_D1 = "cloudflare_d1"
+_SQLITE_FAMILY = frozenset({"sqlite", _D1})
 
 
 def _has_column() -> bool:
@@ -49,9 +52,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    if not _has_column():
-        return
     bind = op.get_bind()
+    if bind.dialect.name == _D1 or not _has_column():
+        return
     if bind.dialect.name == "sqlite" and not getattr(
         bind.connection.driver_connection, "in_transaction", False
     ):
