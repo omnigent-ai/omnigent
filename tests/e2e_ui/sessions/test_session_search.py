@@ -48,7 +48,7 @@ def test_session_search_and_general_search(
 
     picker = page.get_by_role("dialog", name="Switch session", exact=True)
     expect(picker).to_be_visible()
-    search_input = picker.get_by_placeholder("Search sessions by name…")
+    search_input = picker.get_by_placeholder("Search by session name or PR number…")
     search_input.fill(f"fxprs {suffix}")
     expect(picker.get_by_role("option").filter(has_text=target_title)).to_be_visible()
     expect(picker.get_by_role("option")).to_have_count(1)
@@ -65,12 +65,14 @@ def test_session_search_and_general_search(
     page.wait_for_url(f"{base_url}/c/{session_b}")
     expect(picker).not_to_be_visible()
 
-    search_container = (
-        page.locator(".electron-sidebar-header-actions")
+    search_button = (
+        page.get_by_test_id("electron-sidebar-search-button")
         if mac_electron
-        else page.get_by_role("complementary", name="Conversations", exact=True)
+        else page.get_by_role("complementary", name="Conversations", exact=True).get_by_role(
+            "button", name="Search", exact=True
+        )
     )
-    search_container.get_by_role("button", name="Search", exact=True).click()
+    search_button.click()
     general = page.get_by_role("dialog", name="Command palette", exact=True)
     expect(general).to_be_visible()
     expect(general.get_by_text("Go to Settings", exact=True)).to_be_visible()

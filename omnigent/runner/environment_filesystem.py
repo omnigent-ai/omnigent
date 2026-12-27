@@ -12,12 +12,14 @@ filesystem service.
 from __future__ import annotations
 
 import base64
+import hashlib
+import logging
 import os
 import re
 import stat
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, BinaryIO, Literal, ParamSpec
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, ParamSpec, cast
 
 from omnigent.entities.environment_filesystem import (
     DeleteFilesystemResult,
@@ -28,11 +30,18 @@ from omnigent.entities.environment_filesystem import (
     FilesystemPathNotFound,
     InvalidPath,
     PathUnreachable,
+    PermissionDenied,
+    ResourceError,
     TextEditRequest,
     WriteFileResult,
+    matched_executable_config_entry,
 )
 from omnigent.entities.pagination import PagedList
-from omnigent.inner._cwd_scan import _DEFAULT_DEPRIORITIZED_DIRS
+from omnigent.inner._cwd_scan import (
+    _DEFAULT_DEPRIORITIZED_DIRS,
+    _is_within,
+    merge_scan_roots,
+)
 from omnigent.inner.async_utils import run_sync_on_thread
 from omnigent.inner.os_env import (
     _edit_impl,
@@ -40,12 +49,15 @@ from omnigent.inner.os_env import (
     _write_impl,
 )
 from omnigent.inner.sandbox import (
+    _SPAWN_WRAP_BACKENDS,
+    DEFAULT_CWD_ALLOW_HIDDEN,
     ReachableRoot,
     contained_realpath,
     containment_prefix,
     is_unconfined,
     reachable_roots,
 )
+from omnigent.inner.seatbelt_sandbox import _sensitive_home_subpath_denials
 
 if TYPE_CHECKING:
     from omnigent.inner.os_env import OpResult, OSEnvironment
@@ -59,6 +71,7 @@ _MAX_READ_BYTES = 10 * 1024 * 1024  # 10 MiB
 # the same answer, and sized to match the sandbox cwd scan budget.
 _SEARCH_SCAN_BUDGET = 50000
 _Params = ParamSpec("_Params")
+_DELETED_ENTRY_TYPES = ("file", "directory", "symlink", "other")
 
 
 def _shell_quote(s: str) -> str:
@@ -68,6 +81,20 @@ def _shell_quote(s: str) -> str:
     :returns: Single-quoted shell-safe string.
     """
     return "'" + s.replace("'", "'\\''") + "'"
+
+
+def _python_script_command(script: str) -> str:
+    """Shell command that runs a stdlib-only *script* with ``python3``.
+
+    The helper runs it with the workspace as cwd. Isolated mode (``-I``) keeps
+    that directory off ``sys.path`` and ignores ``PYTHON*`` variables, so
+    workspace files never stand in for the modules the script imports. ``-P``
+    would need Python 3.11, which the environment's ``python3`` may predate.
+
+    :param script: Python source that imports only the standard library.
+    :returns: Shell-quoted command for ``os_env.shell``.
+    """
+    return f"python3 -I -c {_shell_quote(script)}"
 
 
 def _glob_to_regex(pattern: str) -> str:
@@ -179,6 +206,8 @@ def split_glob_list(raw: str | None) -> list[str]:
     return [p.strip() for p in patterns if p.strip()]
 
 
+_logger = logging.getLogger(__name__)
+
 _BENEATH_SUPPORTED = (
     os.open in os.supports_dir_fd
     and os.stat in os.supports_dir_fd
@@ -187,7 +216,77 @@ _BENEATH_SUPPORTED = (
 )
 
 
-def _lstat_beneath(root: Path, rel: str) -> os.stat_result | None:
+def _inode_identity(path: Path) -> tuple[int, int] | None:
+    """The ``(st_dev, st_ino)`` of *path*, following symlinks, or ``None`` when it is missing.
+
+    :param path: Absolute path to identify.
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _scan_root_spellings(resolved: Path, root: Path) -> list[Path]:
+    """The ancestors of *resolved* that name *root*, by spelling or by inode.
+
+    A case variant of *root* on a case-insensitive volume names the same
+    directory without matching it lexically, so a parent with the root's
+    ``(st_dev, st_ino)`` counts too.
+
+    :param resolved: The download's resolved absolute path.
+    :param root: A root the backend walks, as granted or resolved.
+    """
+    spellings = [
+        base
+        for base in dict.fromkeys((root, root.resolve(strict=False)))
+        if resolved.is_relative_to(base)
+    ]
+    root_identity = _inode_identity(root)
+    if root_identity is not None:
+        spellings += [
+            parent
+            for parent in resolved.parents
+            if parent not in spellings and _inode_identity(parent) == root_identity
+        ]
+    return spellings
+
+
+def _hidden_under_scan_root(
+    resolved: Path, root: Path, allow_hidden: set[str], *, recursive: bool
+) -> bool:
+    """Whether the dotfile scan of *root* masks *resolved*.
+
+    A path under *root* is masked when a component below *root* is dot-named
+    and not on *allow_hidden*; only the first component counts unless the
+    scan is *recursive*. The scan compares on-disk names, so an allowed name
+    whose on-disk spelling differs (a case variant on a case-insensitive
+    volume) counts as masked, as does a directory that cannot be listed.
+
+    :param resolved: The download's resolved absolute path.
+    :param root: A root the backend walks, as granted or resolved.
+    :param allow_hidden: Dot-named basenames the scan leaves visible.
+    :param recursive: Whether the scan walks below the first level.
+    :returns: ``True`` when the scan of *root* masks the path.
+    """
+    for base in _scan_root_spellings(resolved, root):
+        parts = resolved.relative_to(base).parts
+        scanned = parts if recursive else parts[:1]
+        for index, part in enumerate(scanned):
+            if not part.startswith("."):
+                continue
+            if part not in allow_hidden:
+                return True
+            try:
+                if part not in os.listdir(base.joinpath(*parts[:index])):
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def lstat_beneath(root: Path, rel: str) -> os.stat_result | None:
     """``lstat`` *root*/*rel* without letting any component be a symlink.
 
     Every parent is opened with ``O_NOFOLLOW`` relative to the previous one,
@@ -213,15 +312,71 @@ def _lstat_beneath(root: Path, rel: str) -> os.stat_result | None:
         except OSError:
             return None
     try:
-        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        fd = _open_directory_beneath(root, parts[:-1])
     except OSError:
         return None
     try:
-        for name in parts[:-1]:
-            nfd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
-            os.close(fd)
-            fd = nfd
         return os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _open_directory_beneath(root: Path, parts: Sequence[str], *, follow_root: bool = True) -> int:
+    """Open *root*/*parts* as a directory, opening each part ``O_NOFOLLOW``.
+
+    :param follow_root: Whether *root* itself may be a symlink.
+    :raises OSError: When a part is missing, a symlink or not a directory.
+    """
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | (0 if follow_root else os.O_NOFOLLOW))
+    try:
+        for name in parts:
+            next_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def read_regular_file_beneath(root: Path, rel: str, max_bytes: int) -> bytes | None:
+    """Read at most ``max_bytes + 1`` bytes of the regular file *root*/*rel*.
+
+    Like :func:`lstat_beneath`, no component may be a symlink, even if one
+    is swapped in mid-read, and a FIFO cannot block the open. Unlike it,
+    *root* itself may not be a symlink and *rel* may not step outside it.
+
+    :param root: Absolute, resolved directory the path is relative to.
+    :param rel: ``/``-separated path relative to *root*.
+    :param max_bytes: Read cap; one more byte is read so callers see overflow.
+    :returns: The bytes read, or ``None`` when the path is unsafe, not a
+        regular file or unreadable, or the platform lacks ``dir_fd`` support.
+    """
+    parts = rel.split("/")
+    if not _BENEATH_SUPPORTED or any(part in ("", ".", "..") for part in parts):
+        return None
+    try:
+        parent = _open_directory_beneath(root, parts[:-1], follow_root=False)
+    except OSError:
+        return None
+    try:
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except OSError:
+        return None
+    finally:
+        os.close(parent)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        # A short read is not EOF; keep reading until EOF or the cap.
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0 and (chunk := os.read(fd, remaining)):
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
     except OSError:
         return None
     finally:
@@ -236,6 +391,8 @@ def search_indexed_paths(
     include: Sequence[str] = (),
     exclude: Sequence[str] = (),
     limit: int = 500,
+    kept_path: Callable[[str], bool] | None = None,
+    describe_link: Callable[[str, os.stat_result], FilesystemEntry] | None = None,
 ) -> list[FilesystemEntry]:
     """Match already-enumerated *paths* the way the directory walk would.
 
@@ -246,8 +403,9 @@ def search_indexed_paths(
     entries returned are stat'ed, and never through a symlink: parents are
     opened without following links and the leaf is ``lstat``-ed, so nothing
     outside *root* is ever described, even if a link is swapped mid-search.
-    A leaf that is itself a symlink is left out — the sandboxed walk, which
-    can follow links safely, describes those — and so is a path that no
+    A leaf that is itself a symlink is left out unless *describe_link* is
+    given — the sandboxed walk, which can follow links safely, describes
+    those — and so is a path that no
     longer exists (indexed but deleted from the working tree).
 
     :param root: Absolute directory the paths are relative to.
@@ -257,20 +415,15 @@ def search_indexed_paths(
     :param exclude: Pre-split exclude globs; an excluded directory takes its
         whole subtree with it, as the walk's pruning does.
     :param limit: Maximum number of entries to return.
+    :param kept_path: Returns False for a path, file or directory, to leave out.
+    :param describe_link: Describes a leaf that is a symlink, given its path and
+        own ``lstat``; without it, such leaves are left out.
     :returns: Matching entries sorted by path.
     """
     q = query.strip().lower()
     if not q:
         return []
-    inc = [re.compile(_glob_to_regex(p), re.IGNORECASE) for p in include]
-    exc = [re.compile(_glob_to_regex(p), re.IGNORECASE) for p in exclude]
-
-    def kept(rel: str) -> bool:
-        parts = rel.split("/")
-        ancestors = ("/".join(parts[:i]) for i in range(1, len(parts) + 1))
-        if any(r.match(a) for a in ancestors for r in exc):
-            return False
-        return not inc or any(r.match(rel) for r in inc)
+    kept = indexed_path_filter(include, exclude, kept_path)
 
     # A directory whose path contains q is a prefix of every file under it,
     # so only files that match can contribute matching directories.
@@ -295,24 +448,76 @@ def search_indexed_paths(
     for rel in sorted(candidates):
         if not kept(rel):
             continue
-        st = _lstat_beneath(root, rel)
-        if st is None or stat.S_ISLNK(st.st_mode):
-            continue
-        # A submodule is one index entry but a directory on disk.
-        is_dir = candidates[rel] or stat.S_ISDIR(st.st_mode)
-        entries.append(
-            FilesystemEntry(
-                id=rel,
-                name=rel.rsplit("/", 1)[-1],
-                path=rel,
-                type="directory" if is_dir else "file",
-                bytes=None if is_dir else st.st_size,
-                modified_at=int(st.st_mtime),
-            )
+        entry = describe_indexed_path(
+            root, rel, listed_directory=candidates[rel], describe_link=describe_link
         )
+        if entry is None:
+            continue
+        entries.append(entry)
         if len(entries) >= limit:
             break
     return entries
+
+
+def indexed_path_filter(
+    include: Sequence[str],
+    exclude: Sequence[str],
+    kept_path: Callable[[str], bool] | None = None,
+) -> Callable[[str], bool]:
+    """Whether an indexed path passes the globs and *kept_path*, as the walk's would.
+
+    :param include: Pre-split include globs; when any, a path must match one.
+    :param exclude: Pre-split exclude globs; an excluded directory takes its
+        whole subtree with it, as the walk's pruning does.
+    :param kept_path: Returns False for a path to leave out.
+    """
+    inc = [re.compile(_glob_to_regex(p), re.IGNORECASE) for p in include]
+    exc = [re.compile(_glob_to_regex(p), re.IGNORECASE) for p in exclude]
+
+    def kept(rel: str) -> bool:
+        parts = rel.split("/")
+        ancestors = ("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+        if any(r.match(a) for a in ancestors for r in exc):
+            return False
+        if kept_path is not None and not kept_path(rel):
+            return False
+        return not inc or any(r.match(rel) for r in inc)
+
+    return kept
+
+
+def describe_indexed_path(
+    root: Path,
+    rel: str,
+    *,
+    listed_directory: bool = False,
+    describe_link: Callable[[str, os.stat_result], FilesystemEntry] | None = None,
+) -> FilesystemEntry | None:
+    """Describe an indexed path from its own ``lstat``, never through a symlink.
+
+    :param root: Absolute directory *rel* is relative to.
+    :param listed_directory: The path is a directory of indexed files.
+    :param describe_link: Describes a file that is a symlink; without it, such
+        paths are left out.
+    :returns: The entry, or ``None`` when the path is gone or is a link left out.
+    """
+    st = lstat_beneath(root, rel)
+    if st is None:
+        return None
+    if stat.S_ISLNK(st.st_mode):
+        if describe_link is not None and not listed_directory:
+            return describe_link(rel, st)
+        return None
+    # A submodule is one index entry but a directory on disk.
+    is_dir = listed_directory or stat.S_ISDIR(st.st_mode)
+    return FilesystemEntry(
+        id=rel,
+        name=rel.rsplit("/", 1)[-1],
+        path=rel,
+        type="directory" if is_dir else "file",
+        bytes=None if is_dir else st.st_size,
+        modified_at=int(st.st_mtime),
+    )
 
 
 def merge_entries(
@@ -542,6 +747,63 @@ def resolve_browse_target(
     )
 
 
+def harness_config_write_refusal(
+    root: Path | str,
+    workspace: Path | str,
+    path: str,
+    *,
+    follow_leaf: bool,
+    recursive: bool = False,
+) -> tuple[Literal["harness_config", "outside_workspace"], str | None] | None:
+    """Why the owner-only gate refuses a non-owner's change to *path*, or ``None``.
+
+    The server matches the requested path by name. This matches where the change lands, so a
+    symlink, or an environment rooted somewhere else, can't carry a non-owner's write into harness
+    configuration. The target is resolved as the change would resolve it, then taken relative to
+    the session's workspace and matched by
+    :func:`~omnigent.entities.environment_filesystem.matched_executable_config_entry`. The check
+    runs before the change, so a link swapped in between can still redirect it.
+
+    :param root: The environment root *path* is relative to.
+    :param workspace: The session's workspace, the default environment's root.
+    :param path: Client-supplied path, relative to *root* or absolute.
+    :param follow_leaf: Resolve the last component too, as a write or edit does; a delete
+        removes the entry itself.
+    :param recursive: The delete also removes a directory's contents, so an entry beneath the
+        target is refused too.
+    :returns: ``("harness_config", entry)`` for a target that is, or for a recursive delete
+        holds, harness configuration; ``("outside_workspace", None)`` for a target outside the
+        workspace; ``None`` when the change may proceed.
+    :raises InvalidPath: On a malformed relative path.
+    """
+    full = path if is_absolute_request(path) else os.path.join(str(root), _validate_path(path))
+    if follow_leaf:
+        target = os.path.realpath(full)
+    else:
+        parent, name = os.path.split(os.path.normpath(full))
+        target = os.path.join(os.path.realpath(parent), name)
+    real_workspace = os.path.realpath(workspace)
+    if target != real_workspace and not target.startswith(containment_prefix(real_workspace)):
+        return "outside_workspace", None
+    relative = os.path.relpath(target, real_workspace)
+    entry = matched_executable_config_entry(relative) if relative != "." else None
+    if entry is not None:
+        return "harness_config", entry
+    # A linked directory resolves elsewhere, so it isn't walked: os.walk doesn't descend into
+    # linked directories, and neither does the delete.
+    walk_root = (
+        contained_realpath(target, containment_prefix(real_workspace)) if recursive else None
+    )
+    if walk_root is not None and walk_root == target and os.path.isdir(walk_root):
+        for directory, subdirectories, files in os.walk(walk_root):
+            for name in (*subdirectories, *files):
+                child = os.path.relpath(os.path.join(directory, name), real_workspace)
+                entry = matched_executable_config_entry(child)
+                if entry is not None:
+                    return "harness_config", entry
+    return None
+
+
 def _entry_from_stat(
     _root: Path,
     full_path: Path,
@@ -585,6 +847,10 @@ def _entry_from_stat(
         bytes=size,
         modified_at=int(st.st_mtime),
     )
+
+
+class ContentTooLargeToHash(Exception):
+    """A file is past the read cap, so its content cannot be hashed in full."""
 
 
 class CallerProcessFilesystem:
@@ -803,7 +1069,11 @@ class CallerProcessFilesystem:
                 f"before = {before!r}",
                 f"order = {_json.dumps(order)}",
                 f"limit = {limit}",
-                "names = sorted(os.listdir(d), reverse=order == 'desc')",
+                # A name that isn't UTF-8 can't travel in JSON; the host's reader skips it too.
+                "def utf8(n):",
+                "    try: return n.encode('utf-8') is not None",
+                "    except UnicodeEncodeError: return False",
+                "names = sorted((n for n in os.listdir(d) if utf8(n)), reverse=order == 'desc')",
                 "def cursor_index(cursor):",
                 "    if cursor is None: return None",
                 "    if prefix:",
@@ -847,7 +1117,7 @@ class CallerProcessFilesystem:
         )
         result = await _run_os_env_async(
             self._os_env.shell,
-            f"python3 -c {_shell_quote(_script)}",
+            _python_script_command(_script),
         )
         if "error" in result or result.get("exit_code") != 0:
             raise FilesystemPathNotFound(f"Directory {path!r} not found or not accessible")
@@ -1071,7 +1341,7 @@ print(json.dumps({'r': results, 't': truncated}))
         _script = _header + "\n" + _body
         result = await _run_os_env_async(
             self._os_env.shell,
-            f"python3 -c {_shell_quote(_script)}",
+            _python_script_command(_script),
         )
         if "error" in result:
             raise FilesystemPathNotFound(f"Root directory not accessible: {result['error']}")
@@ -1209,6 +1479,29 @@ print(json.dumps({'r': results, 't': truncated}))
             truncated=bool(result.get("truncated")) or byte_truncated or line_truncated,
         )
 
+    async def content_sha256(self, path: str) -> str | None:
+        """SHA-256 over exactly the bytes a :meth:`read` serves, or ``None``.
+
+        A file read's strong ``ETag`` is this digest, and a write's
+        ``If-Match`` precondition is checked against it, so both sides hash
+        the same canonical form: the re-encoded UTF-8 of the decoded text, or
+        the raw bytes for binary. ``None`` — the path is missing or
+        unreadable — never matches, so a save that pinned content it can no
+        longer verify is refused rather than overwriting it.
+
+        :param path: Relative file path, or an absolute path in reach.
+        :returns: The hex digest, or ``None`` when the content cannot be read.
+        :raises ContentTooLargeToHash: The file is past the read cap, so it
+            cannot be hashed in full.
+        """
+        try:
+            content = await self.read(path, limit=None)
+        except (FilesystemPathNotFound, InvalidPath, PathUnreachable):
+            return None
+        if content.truncated:
+            raise ContentTooLargeToHash(path)
+        return hashlib.sha256(content.data).hexdigest()
+
     async def write(
         self,
         path: str,
@@ -1300,7 +1593,7 @@ print(json.dumps({'r': results, 't': truncated}))
         )
         result = await _run_os_env_async(
             self._os_env.shell,
-            f"python3 -c {_shell_quote(_script)}",
+            _python_script_command(_script),
         )
         if "error" in result or result.get("exit_code", 1) != 0:
             return None
@@ -1346,7 +1639,9 @@ print(json.dumps({'r': results, 't': truncated}))
         character device on another inode, a Seatbelt mask stats fine but
         fails the read, and a path swapped between the two steps no longer
         matches. A path admitted only because the environment is unconfined
-        has no sandbox to consult.
+        has no sandbox to consult. A path the sandbox policy itself masks is
+        refused first, whatever the helper replies (see
+        :meth:`_sandbox_masks`).
 
         :param path: Relative path within the environment, or an absolute
             path elsewhere on the filesystem.
@@ -1359,9 +1654,11 @@ print(json.dumps({'r': results, 't': truncated}))
         resolved = self._resolve(path)
         if resolved.is_dir():
             raise InvalidPath(f"Path {path!r} is a directory")
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        if self._sandbox_masks(resolved):
+            _logger.warning("Refused download of %s: the sandbox policy masks it", resolved)
+            raise FilesystemPathNotFound(f"Path {path!r} not found")
         try:
-            fd = os.open(resolved, flags)
+            fd = self._open_download_fd(resolved)
         except OSError as exc:
             raise FilesystemPathNotFound(f"Path {path!r} not found") from exc
         try:
@@ -1386,6 +1683,114 @@ print(json.dumps({'r': results, 't': truncated}))
             os.close(fd)
             raise
         return os.fdopen(fd, "rb"), resolved, st.st_size
+
+    def _sandbox_masks(self, resolved: Path) -> bool:
+        """Whether the spawn-wrapped sandbox hides *resolved*, decided from its policy alone.
+
+        The helper's probe reply is a line written from inside the sandbox, so
+        it cannot be the only thing keeping a masked file out of a download.
+        This mirrors the mask set bwrap and Seatbelt both derive from the
+        policy (``scan_cwd_mask_entries`` plus ``mask_paths``) without walking
+        the tree: a path at or under a declared mask, or one whose component
+        under a scanned root is dot-named and not on ``cwd_allow_hidden``
+        (only the first component unless the scan is recursive). The scanned
+        roots are the workspace root plus the read and write grants that
+        ``merge_scan_roots`` keeps, as in the backends. Paths under the
+        root are symlink-free after ``_resolve``, so the walker's
+        escaping-symlink masks do not arise. Unlike the backends it also
+        refuses a dotfile past the scan's entry cap or created after the
+        helper launched, which they leave visible; it never admits one they
+        mask. The masks also include ``credential_source_paths`` and, on
+        Seatbelt, the ``$HOME/Library`` denial from
+        ``_sensitive_home_subpath_denials``. A mask also matches by inode, so
+        a case variant of a masked name on a case-insensitive volume is
+        refused. ``OMNIGENT_DOWNLOAD_MASK_CHECK=0`` disables it.
+
+        :param resolved: The download's resolved absolute path.
+        :returns: ``True`` when the active policy masks the path.
+        """
+        policy = getattr(self._os_env, "sandbox", None)
+        if (
+            policy is None
+            or not policy.active
+            or policy.backend_type not in _SPAWN_WRAP_BACKENDS
+            or os.environ.get("OMNIGENT_DOWNLOAD_MASK_CHECK") == "0"
+        ):
+            return False
+        masks = [*(policy.mask_paths or []), *(policy.credential_source_paths or [])]
+        if policy.backend_type == "darwin_seatbelt":
+            masks += _sensitive_home_subpath_denials(policy)
+        # The backends resolve masks when building the policy; resolving again
+        # also covers a mask that became a symlink.
+        mask_paths = [mask if mask.is_absolute() else self._root / mask for mask in masks]
+        for mask_path in mask_paths:
+            if resolved.is_relative_to(mask_path) or _is_within(resolved, mask_path):
+                return True
+        # Spelling misses a case variant of a masked name on a case-insensitive
+        # volume (APFS under darwin_seatbelt), where the variant is the same inode.
+        mask_inodes = {
+            ident for path in mask_paths if (ident := _inode_identity(path)) is not None
+        }
+        if mask_inodes and any(
+            _inode_identity(path) in mask_inodes for path in (resolved, *resolved.parents)
+        ):
+            return True
+        # ``None`` means the backend default, as in the backends themselves.
+        allow_hidden = set(
+            DEFAULT_CWD_ALLOW_HIDDEN
+            if policy.cwd_allow_hidden is None
+            else policy.cwd_allow_hidden
+        )
+        if "*" in allow_hidden:
+            return False
+        recursive = policy.cwd_hidden_scan_recursive
+        # The backends walk the root and every read or write grant that
+        # ``merge_scan_roots`` keeps, with the same allowlist and depth.
+        scan_roots = [
+            self._root,
+            *merge_scan_roots(
+                self._root,
+                policy.read_roots,
+                policy.write_roots,
+                recursive=recursive,
+                skip_roots=policy.mask_scan_skip_roots,
+            ),
+        ]
+        return any(
+            _hidden_under_scan_root(resolved, root, allow_hidden, recursive=recursive)
+            for root in scan_roots
+        )
+
+    def _open_download_fd(self, resolved: Path) -> int:
+        """Open a download without following components beneath the workspace root.
+
+        Paths outside the workspace and unsupported platforms use a path-based open.
+        Set ``OMNIGENT_DOWNLOAD_PATH_OPEN=1`` to use path-based opens throughout.
+        """
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            parts = resolved.relative_to(self._root).parts
+        except ValueError:
+            parts = ()
+        if (
+            not parts
+            or not _BENEATH_SUPPORTED
+            or os.environ.get("OMNIGENT_DOWNLOAD_PATH_OPEN") == "1"
+        ):
+            return os.open(resolved, flags)
+        try:
+            parent = _open_directory_beneath(self._root, parts[:-1], follow_root=False)
+            try:
+                return os.open(parts[-1], flags, dir_fd=parent)
+            finally:
+                os.close(parent)
+        except OSError:
+            _logger.warning(
+                "Refused download of %s: a component under the workspace root is a "
+                "symlink or could not be opened",
+                resolved,
+            )
+            raise
 
     async def edit_text(
         self,
@@ -1467,7 +1872,7 @@ print(json.dumps({'r': results, 't': truncated}))
     async def _stat_via_shell(self, validated: str) -> tuple[int, bool]:
         """Stat a path via the sandboxed helper.
 
-        :param validated: Validated relative path.
+        :param validated: Resolved absolute path to hand the helper.
         :returns: Tuple of (size_bytes, is_directory).
         :raises FilesystemPathNotFound: If the path does not exist.
         """
@@ -1486,7 +1891,7 @@ print(json.dumps({'r': results, 't': truncated}))
         )
         result = await _run_os_env_async(
             self._os_env.shell,
-            f"python3 -c {_shell_quote(_script)}",
+            _python_script_command(_script),
         )
         if "error" in result or result.get("exit_code", 1) != 0:
             raise FilesystemPathNotFound(f"Path {validated!r} not found")
@@ -1501,8 +1906,9 @@ print(json.dumps({'r': results, 't': truncated}))
     async def _check_dir_empty(self, validated: str) -> bool:
         """Check if a directory is empty via the sandboxed helper.
 
-        :param validated: Validated relative path.
-        :returns: ``True`` if the directory has children.
+        :param validated: Resolved absolute path to hand the helper.
+        :returns: ``True`` if the directory has children, or if it could not
+            be listed: an unreadable directory must not pass as empty.
         """
         import json as _json
 
@@ -1518,10 +1924,57 @@ print(json.dumps({'r': results, 't': truncated}))
         )
         check = await _run_os_env_async(
             self._os_env.shell,
-            f"python3 -c {_shell_quote(_script)}",
+            _python_script_command(_script),
         )
-        count = int(check.get("stdout", "0").strip() or "0")
-        return count > 0
+        if "error" in check or check.get("exit_code") != 0:
+            return True
+        try:
+            return int(check.get("stdout", "").strip()) > 0
+        except ValueError:
+            return True
+
+    async def _delete_in_workspace(self, path: str, *, recursive: bool) -> DeleteFilesystemResult:
+        """Delete a workspace-relative entry through the helper's ``delete`` op.
+
+        The helper confines the entry's resolved parent to write reach, as
+        for ``write``, and removes the entry itself without following it.
+
+        :param path: Client-supplied relative path.
+        :param recursive: Allow recursive directory deletion.
+        :returns: Delete result.
+        :raises InvalidPath: For the root, or a parent leading out of reach.
+        :raises FilesystemPathNotFound: If the path does not exist.
+        :raises DirectoryNotEmpty: If non-empty without recursive.
+        :raises PermissionDenied: If the OS or sandbox refuses the removal.
+        :raises ResourceError: If the delete failed or was not confirmed.
+        """
+        validated = _validate_path(path)
+        if not validated:
+            raise InvalidPath("Cannot delete the environment root")
+        result = await _run_os_env_async(self._os_env.delete, validated, recursive=recursive)
+        if "error" in result:
+            error, code = str(result["error"]), result.get("code")
+            if code == "invalid_path":
+                raise InvalidPath(error)
+            if code == "not_found":
+                raise FilesystemPathNotFound(f"Path {path!r} not found")
+            if code == "directory_not_empty":
+                raise DirectoryNotEmpty(
+                    f"Directory {path!r} is not empty; use recursive=true to delete"
+                )
+            if code == "permission_denied":
+                raise PermissionDenied(f"Delete of {path!r} was refused: {error}")
+            raise ResourceError(f"Delete of {path!r} did not complete: {error}")
+        entry_type = result.get("type")
+        if result.get("deleted") is not True or entry_type not in _DELETED_ENTRY_TYPES:
+            raise ResourceError(f"Delete of {path!r} was not confirmed")
+        bytes_deleted = result.get("bytes_deleted")
+        return DeleteFilesystemResult(
+            path=path,
+            deleted=True,
+            type=cast("Literal['file', 'directory', 'symlink', 'other']", entry_type),
+            bytes_deleted=bytes_deleted if isinstance(bytes_deleted, int) else None,
+        )
 
     async def delete(
         self,
@@ -1531,16 +1984,19 @@ print(json.dumps({'r': results, 't': truncated}))
     ) -> DeleteFilesystemResult:
         """Delete a file or directory via the sandboxed helper.
 
-        :param path: Relative path. Root deletion is rejected.
+        :param path: Relative path within the environment, or an absolute
+            path elsewhere on the filesystem. Root deletion is rejected.
         :param recursive: Allow recursive directory deletion.
         :returns: Delete result.
-        :raises InvalidPath: If attempting to delete the root.
+        :raises InvalidPath: If attempting to delete the root, or a relative
+            path's parent leads out of reach.
         :raises FilesystemPathNotFound: If the path does not exist.
         :raises DirectoryNotEmpty: If non-empty without recursive.
+        :raises ResourceError: If the delete did not complete.
         """
+        if not self._absolute(path):
+            return await self._delete_in_workspace(path, recursive=recursive)
         validated, _direct = self._write_route(path)
-        if not validated:
-            raise InvalidPath("Cannot delete the environment root")
 
         size, is_dir = await self._stat_via_shell(validated)
 
@@ -1551,10 +2007,12 @@ print(json.dumps({'r': results, 't': truncated}))
 
         cmd = f"rm -rf {_shell_quote(validated)}" if is_dir else f"rm -f {_shell_quote(validated)}"
         result = await _run_os_env_async(self._os_env.shell, cmd)
-        if "error" in result and result.get("exit_code", 0) != 0:
-            raise FilesystemPathNotFound(
-                result.get("error", f"Delete failed for {path!r}"),
-            )
+        exit_code = result.get("exit_code")
+        if "error" in result or exit_code != 0:
+            if isinstance(exit_code, int):
+                raise FilesystemPathNotFound(result.get("error") or f"Delete failed for {path!r}")
+            # No exit status: the command never ran, or timed out mid-delete.
+            raise ResourceError(f"Delete of {path!r} did not complete: {result.get('error')}")
 
         return DeleteFilesystemResult(
             path=path,

@@ -1,4 +1,4 @@
-// Monaco-based viewer/editor for non-markdown files in the file viewer.
+// Monaco-based source viewer/editor, including large Markdown files.
 //
 // One component serves both modes, switched by permission:
 //   • read-only (no edit permission) → Monaco with readOnly:true; selection,
@@ -12,7 +12,7 @@
 //
 // The comment layer (inline highlights, the floating "Add comment" button,
 // click-to-navigate, reveal-on-select) lives in useMonacoCommentLayer, shared
-// with the diff view. Adding a comment is gated on `canEdit && !isDirty`
+// with the diff view. Adding a comment is gated on `canComment && !isDirty`
 // (offsets must match the saved server content).
 
 import type { FilePosition } from "./FileViewerContext";
@@ -27,13 +27,13 @@ import {
   subscribeCodeFont,
 } from "@/lib/codeFontPreferences";
 import type { Comment } from "@/hooks/useComments";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment, useCanEdit } from "@/hooks/usePermissions";
 import { detectLang, type ActiveSelection, type SaveStatus } from "./codeViewerHelpers";
 import { TruncatedBanner } from "./TruncatedBanner";
 import { useMonacoFilePosition } from "./useMonacoFilePosition";
 // Reused as-is — the hook is editor-agnostic (drives any editor through
 // setContentRef). Named for markdown only because that was its first caller.
-import { useMarkdownEditorSync } from "./useMarkdownEditorSync";
+import { type FinishServerCheck, useMarkdownEditorSync } from "./useMarkdownEditorSync";
 import { useEditorAutoSave } from "./useEditorAutoSave";
 import {
   ensureLanguage,
@@ -72,6 +72,8 @@ interface CommentProps {
   onSetActiveSelection: (sel: ActiveSelection | null) => void;
   /** In-progress comment body; clicking away won't clear an active draft. */
   pendingBodyRef?: React.RefObject<string>;
+  /** Whether the session's agent opens an attached workspace path */
+  attachToAgent?: boolean;
 }
 
 interface MonacoCodeEditorProps extends CommentProps {
@@ -87,6 +89,9 @@ interface MonacoCodeEditorProps extends CommentProps {
    * on the visible prefix stay available.
    */
   truncated?: boolean;
+  largeMarkdown?: boolean;
+  /** Soft-wrap long lines at the pane edge instead of scrolling horizontally. */
+  wrapLines?: boolean;
   /** Reports unsaved-edit state up to FileViewer (navigation guard, etc.). */
   onDirtyChange?: (isDirty: boolean) => void;
   /** Reports the auto-save lifecycle up to FileViewer's toolbar status chip. */
@@ -116,7 +121,7 @@ interface MonacoCodeEditorProps extends CommentProps {
  * and feeds same-file external updates in through `setContentRef`.
  *
  * @param props See {@link MonacoCodeEditorProps}.
- * @returns The Monaco code editor for non-markdown files.
+ * @returns The Monaco source editor.
  */
 export function MonacoCodeEditor({
   position,
@@ -125,6 +130,8 @@ export function MonacoCodeEditor({
   path,
   isSettled,
   truncated = false,
+  largeMarkdown = false,
+  wrapLines = false,
   onDirtyChange,
   onSaveStatusChange,
   searchOpen,
@@ -134,9 +141,12 @@ export function MonacoCodeEditor({
   activeSelection,
   onSetActiveSelection,
   pendingBodyRef,
+  attachToAgent,
 }: MonacoCodeEditorProps) {
   // A truncated buffer must never be editable, regardless of permission.
   const canEdit = useCanEdit(conversationId) && !truncated;
+  // Comment offsets must match the full file, so a truncated buffer can't be commented on either.
+  const canComment = useCanComment(conversationId) && !truncated;
 
   // Lets the sync hook push external content into the live editor without a
   // full remount, preserving scroll/cursor.
@@ -150,25 +160,35 @@ export function MonacoCodeEditor({
     discardAndApplyExternal,
     dismissExternalUpdate,
     markSaved,
-    reconcileServerContent,
-  } = useMarkdownEditorSync({ content, path, isSettled, onDirtyChange, setContentRef });
+    beginServerCheck,
+  } = useMarkdownEditorSync({
+    content,
+    path,
+    conversationId,
+    isSettled,
+    onDirtyChange,
+    setContentRef,
+  });
 
   return (
     <MonacoCodeEditorInner
-      key={editorKey}
+      key={`${conversationId}:${editorKey}`}
       position={position}
       content={content}
       conversationId={conversationId}
       path={path}
       canEdit={canEdit}
+      canComment={canComment}
       truncated={truncated}
+      largeMarkdown={largeMarkdown}
+      wrapLines={wrapLines}
       isDirty={isDirty}
       setDirty={setDirty}
       hasExternalUpdate={hasExternalUpdate}
       discardAndApplyExternal={discardAndApplyExternal}
       dismissExternalUpdate={dismissExternalUpdate}
       markSaved={markSaved}
-      reconcileServerContent={reconcileServerContent}
+      beginServerCheck={beginServerCheck}
       setContentRef={setContentRef}
       onSaveStatusChange={onSaveStatusChange}
       searchOpen={searchOpen}
@@ -178,6 +198,7 @@ export function MonacoCodeEditor({
       activeSelection={activeSelection}
       onSetActiveSelection={onSetActiveSelection}
       pendingBodyRef={pendingBodyRef}
+      attachToAgent={attachToAgent}
     />
   );
 }
@@ -188,14 +209,17 @@ interface InnerProps extends CommentProps {
   conversationId: string;
   path: string;
   canEdit: boolean;
+  canComment: boolean;
   truncated: boolean;
+  largeMarkdown: boolean;
+  wrapLines: boolean;
   isDirty: boolean;
   setDirty: (dirty: boolean) => void;
   hasExternalUpdate: boolean;
   discardAndApplyExternal: () => void;
   dismissExternalUpdate: () => void;
   markSaved: (content: string) => void;
-  reconcileServerContent: (serverContent: string) => boolean;
+  beginServerCheck: () => FinishServerCheck;
   setContentRef: React.RefObject<((content: string) => void) | null>;
   onSaveStatusChange?: (status: SaveStatus) => void;
   searchOpen?: boolean;
@@ -217,14 +241,17 @@ function MonacoCodeEditorInner({
   conversationId,
   path,
   canEdit,
+  canComment,
   truncated,
+  largeMarkdown,
+  wrapLines,
   isDirty,
   setDirty,
   hasExternalUpdate,
   discardAndApplyExternal,
   dismissExternalUpdate,
   markSaved,
-  reconcileServerContent,
+  beginServerCheck,
   setContentRef,
   onSaveStatusChange,
   searchOpen,
@@ -234,6 +261,7 @@ function MonacoCodeEditorInner({
   activeSelection,
   onSetActiveSelection,
   pendingBodyRef,
+  attachToAgent,
 }: InnerProps) {
   const lang = detectLang(path);
   const monacoTheme = resolvedThemeToMonaco(useResolvedThemeMode());
@@ -287,7 +315,7 @@ function MonacoCodeEditorInner({
   // instance (the child <Editor> unmounts first).
   const isEditorDirty = useCallback(() => latestContentRef.current !== baselineRef.current, []);
 
-  // All save orchestration — write mutation, mid-turn conflict check, teardown
+  // All save orchestration — write mutation, pre-write conflict check, teardown
   // guard, and debounce/flush wiring — lives in the shared hook, identical to
   // the markdown editor. This surface only supplies its own content access.
   const { autoSave, saveDisabled, writeFile } = useEditorAutoSave({
@@ -298,7 +326,7 @@ function MonacoCodeEditorInner({
     setDirty,
     hasExternalUpdate,
     markSaved,
-    reconcileServerContent,
+    beginServerCheck,
     dismissExternalUpdate,
     baselineRef,
     getContent: () => latestContentRef.current,
@@ -457,7 +485,7 @@ function MonacoCodeEditorInner({
     [],
   );
 
-  // Comments may be added only when editable and clean (offsets must match the
+  // Comments may be added only when permitted and clean (offsets must match the
   // saved server content). Existing comments stay highlighted/navigable always.
   const commentButton = useMonacoCommentLayer({
     editorRef: editorInstanceRef,
@@ -465,9 +493,11 @@ function MonacoCodeEditorInner({
     comments,
     activeSelection,
     onSetActiveSelection,
-    canComment: canEdit && !isDirty,
+    canComment: canComment && !isDirty,
+    canMessageAgent: canEdit,
     pendingBodyRef,
     path,
+    attachToAgent,
   });
 
   const options = useMemo<EditorOptions>(() => {
@@ -486,10 +516,16 @@ function MonacoCodeEditorInner({
       fontWeight: String(font.weight),
       automaticLayout: true,
       renderLineHighlight: canEdit ? "line" : "none",
+      // No language service here, so occurrences are plain text matches: noise, not references.
+      occurrencesHighlight: "off",
       // Read-only buffers still allow selection + copy; just hide the caret.
       cursorStyle: canEdit ? "line" : "underline-thin",
+      // Toggling only updates options on the live editor, so edits and cursor survive.
+      wordWrap: wrapLines ? "on" : "off",
+      // In Markdown prose, word suggestions can take an Enter meant to start a new line.
+      ...(lang === "markdown" ? { wordBasedSuggestions: "off" as const } : {}),
     };
-  }, [canEdit]);
+  }, [canEdit, wrapLines, lang]);
 
   // Apply live code-font changes to the mounted editor. Monaco is a fixed-pixel
   // widget with no CSS-variable path like the chrome font, so the new
@@ -507,6 +543,11 @@ function MonacoCodeEditorInner({
 
   return (
     <div className="flex h-full flex-col">
+      {largeMarkdown && (
+        <div className="shrink-0 border-b border-border bg-muted/50 px-4 py-2 text-sm text-muted-foreground">
+          Large Markdown file edited as source to keep the viewer responsive.
+        </div>
+      )}
       {truncated && <TruncatedBanner />}
       {canEdit &&
         isDirty &&

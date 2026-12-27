@@ -19,21 +19,27 @@ Centralizing the checks here keeps the two call sites from drifting
 from __future__ import annotations
 
 import functools
-import importlib.util
 import logging
 import os
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
+from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.entities import Conversation
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.permissions import check_session_access
 from omnigent.stores import ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
+
+if TYPE_CHECKING:
+    from omnigent.server.sandbox_profiles import SandboxProfileCatalog
 
 _logger = logging.getLogger(__name__)
 
@@ -141,7 +147,11 @@ def resolve_host_owner(
     :raises HTTPException: 404 if the host is unknown; 403 if it is
         owned by a different user.
     """
-    host = host_store.get_host(host_id)
+    return require_host_owner(host_store.get_host(host_id), user_id=user_id)
+
+
+def require_host_owner(host: Host | None, *, user_id: str | None) -> Host:
+    """Apply the same ownership check to single and batch-loaded hosts."""
     if host is None:
         raise HTTPException(status_code=404, detail="host not found")
     if user_id is not None and host.user_id != user_id:
@@ -149,24 +159,94 @@ def resolve_host_owner(
     return host
 
 
-@functools.cache
-def _deployment_is_sharded() -> bool:
-    """Whether this deployment shards host traffic across replicas by host_id.
+# Set by ``create_app(host_sharded=...)``. Process-wide because
+# :func:`host_absent_error` runs deep in route helpers with no request to read
+# ``app.state`` from.
+_host_sharded = False
 
-    Only the Databricks managed deployment runs multiple replicas behind the
-    host_id-sharding router (Dicer); a single-process / OSS server has exactly
-    one replica, so an absent host is simply offline. The server can't see the
-    sharding layer directly (Dicer strips its routing header), so we detect the
-    managed deployment by the presence of the internal lakebox launcher module —
-    the same signal that gates ``databricks_features`` in ``server_info`` and
-    mirrors the client's own ``isDatabricksWorkspace()`` re-address gate. Cached:
-    ``find_spec`` is side-effect-free but the answer is fixed for the process
-    lifetime.
+
+def configure_host_sharding(enabled: bool) -> None:
+    """Record whether this deployment shards host traffic across replicas.
+
+    :param enabled: ``True`` when replicas sit behind a router that keys host
+        and runner tunnels by host_id, so a host absent from this replica's
+        registry may be live on another one.
     """
-    return importlib.util.find_spec("omnigent.onboarding.sandboxes.lakebox") is not None
+    global _host_sharded
+    _host_sharded = enabled
 
 
-def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentError:
+def _deployment_is_sharded() -> bool:
+    """Return whether this deployment shards host traffic by host_id."""
+    return _host_sharded
+
+
+def routed_slice_key(request: Request) -> str | None:
+    """Return the slice key that routed *request*, or ``None`` when unkeyed.
+
+    Ingress reads the slice-key header and falls back to the ``omnigent_slice_key``
+    query parameter when the header is empty.
+
+    :param request: The inbound request.
+    :returns: The key, e.g. ``"a1b2c3d4..."``, or ``None``.
+    """
+    return (
+        request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+        or request.query_params.get("omnigent_slice_key")
+        or None
+    )
+
+
+# Freshness window the deployment configured for host liveness
+# (``create_app(host_liveness_ttl_s=...)``). Registered process-wide because the
+# classifier below runs deep in route helpers with no request to read app.state
+# from; ``None`` means the module default.
+_host_liveness_ttl_resolver: Callable[[], float] | None = None
+
+
+def configure_host_liveness_ttl(resolver: Callable[[], float] | None) -> None:
+    """Register the deployment's host-liveness window (``None`` resets it)."""
+    global _host_liveness_ttl_resolver
+    _host_liveness_ttl_resolver = resolver
+
+
+def resolve_host_liveness_window_s(resolver: Callable[[], float] | None) -> int | None:
+    """Read a host-liveness window hook, validated.
+
+    Every reader of ``create_app(host_liveness_ttl_s=...)`` goes through here, so
+    they agree on one window. A hook that raises, or returns a value that is not
+    positive after ``int()`` or is too large for a float, logs a warning and counts
+    as unset, so a bad hook can't fail a request or stop the ping loop. Set the
+    window only through ``create_app``: it registers the hook on ``app.state`` and
+    process-wide (:func:`configure_host_liveness_ttl`), so a hook assigned to
+    ``app.state`` afterwards wouldn't reach the process-wide readers.
+
+    :param resolver: The deployment's hook, e.g. ``app.state.host_liveness_ttl_s``,
+        or ``None`` when unset.
+    :returns: The window in seconds, e.g. ``180``, or ``None`` for the module
+        default (:data:`~omnigent.stores.host_store.HOST_LIVENESS_TTL_S`).
+    """
+    if resolver is None:
+        return None
+    try:
+        ttl_s = int(resolver())
+    except Exception:  # A deployment hook must not fail a request or the ping loop.
+        _logger.warning("host_liveness_ttl_s raised; using the default", exc_info=True)
+        return None
+    if ttl_s <= 0 or ttl_s > sys.float_info.max:  # The ping cadence halves it as a float.
+        _logger.warning("host_liveness_ttl_s returned %r; using the default", ttl_s)
+        return None
+    return ttl_s
+
+
+def host_liveness_ttl_s() -> int | None:
+    """The configured host-liveness window in seconds, or ``None`` for the default."""
+    return resolve_host_liveness_window_s(_host_liveness_ttl_resolver)
+
+
+def host_absent_error(
+    host: Host, *, sharded: bool | None = None, ttl_s: int | None = None
+) -> OmnigentError:
     """Classify a "host not on this replica" miss for a host-scoped route.
 
     Every route that reaches a host over its live tunnel looks it up in the
@@ -176,8 +256,8 @@ def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentErr
     dispatch. Tell the two apart from the host record the caller already loaded:
 
     - **sharded** deployment and still **live** (online + fresh heartbeat) → up
-      on some replica, just not here → :data:`~ErrorCode.WRONG_REPLICA` (400) so
-      the client re-addresses WITHOUT the key.
+      on some replica, just not here → :class:`WrongReplicaError` (400) so the
+      client re-addresses with the slice key the response names.
     - otherwise → genuinely unreachable here → ``CONFLICT`` (409).
 
     On a single-replica deployment the local registry is authoritative: an
@@ -188,16 +268,22 @@ def host_absent_error(host: Host, *, sharded: bool | None = None) -> OmnigentErr
     So ``WRONG_REPLICA`` is emitted only when the deployment is actually sharded.
 
     :param host: The host's persistent record (owner-checked by the caller).
-    :param sharded: Whether this deployment shards by host_id. Defaults to
-        auto-detection (:func:`_deployment_is_sharded`); overridable for tests.
+    :param sharded: Whether this deployment shards by host_id. Defaults to the
+        deployment's setting (:func:`configure_host_sharding`); overridable for
+        tests.
+    :param ttl_s: Liveness window; defaults to the deployment's configured one
+        (:func:`host_liveness_ttl_s`) so this agrees with the host list, which
+        uses the same window.
     :returns: The ``OmnigentError`` to raise; the global handler maps its code
         to the HTTP status and the ``{"error": {"code": ...}}`` body the
         client's re-address matches on.
     """
     if sharded is None:
         sharded = _deployment_is_sharded()
-    if sharded and host_is_live(host):
-        return OmnigentError("host is on another replica", code=ErrorCode.WRONG_REPLICA)
+    if ttl_s is None:
+        ttl_s = host_liveness_ttl_s()
+    if sharded and host_is_live(host, ttl_s=ttl_s):
+        return WrongReplicaError("host is on another replica", host_id=host.host_id)
     return OmnigentError("host is offline", code=ErrorCode.CONFLICT)
 
 
@@ -211,6 +297,7 @@ def resolve_host_launch(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     conversation: Conversation | None = None,
+    sandbox_profiles: SandboxProfileCatalog | None = None,
 ) -> HostLaunchTarget:
     """
     Resolve and authorize a host runner launch.
@@ -276,5 +363,15 @@ def resolve_host_launch(
         )
         if not allowed:
             raise HTTPException(status_code=404, detail="session not found")
+
+    if sandbox_profiles is not None:
+        sandbox_profiles.require_session_host(
+            session_id,
+            host_id,
+            bind=False,
+            sandbox_provider=host.sandbox_provider,
+            user_id=host.user_id,
+            host=host,
+        )
 
     return HostLaunchTarget(host=host, conn=conn, conv=conv)

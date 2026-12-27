@@ -1,4 +1,4 @@
-"""Deltas tests for Codex forwarder."""
+"""Guard Codex delta ordering, backpressure and flush cadence."""
 
 from __future__ import annotations
 
@@ -540,3 +540,65 @@ async def test_transient_delta_post_uses_one_short_attempt() -> None:
         assert client.timeouts == [fwd._DELTA_POST_TIMEOUT_SECONDS]
     finally:
         fwd._reset_forward_health()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("codex_phase", "expected_phase"),
+    [
+        ("commentary", "commentary"),
+        ("partial_answer", "partial_answer"),
+        ("final_answer", "final_answer"),
+        # Passed through as-is; clients act only on phases they know.
+        ("summary", "summary"),
+        (None, None),
+    ],
+)
+async def test_agent_message_forwards_codex_phase(
+    codex_phase: str | None, expected_phase: str | None
+) -> None:
+    """Codex's commentary/answer label is forwarded so the web UI can fold narration."""
+    client = _RecordingClient()
+    item = {"id": "item_1", "type": "agentMessage", "text": "Checking the tests."}
+    if codex_phase is not None:
+        item["phase"] = codex_phase
+
+    posted = await fwd._post_agent_message(
+        client,  # type: ignore[arg-type]
+        "conv_x",
+        {"threadId": "thread_1", "turnId": "turn_1"},
+        item,
+    )
+
+    assert posted is True
+    [(_url, body)] = client.posts
+    item_data = body["data"]["item_data"]
+    if expected_phase is None:
+        assert "phase" not in item_data
+    else:
+        assert item_data["phase"] == expected_phase
+
+
+@pytest.mark.asyncio
+async def test_default_delta_flush_waits_for_the_200ms_batch_window() -> None:
+    # Guard the request-rate budget through the real coalescer and an HTTP boundary fake.
+    posted = asyncio.Event()
+    elapsed: list[float] = []
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+
+    async def record(request: httpx.Request) -> httpx.Response:
+        elapsed.append(loop.time() - started)
+        posted.set()
+        return httpx.Response(202, json={"queued": False})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(record), base_url="http://example.test"
+    ) as client:
+        coalescer = fwd._OutputTextDeltaCoalescer(client, "conv_flush")
+        try:
+            await coalescer.append("hello", message_id="message-1")
+            await asyncio.wait_for(posted.wait(), timeout=3)
+            assert elapsed[0] >= 0.18, elapsed
+        finally:
+            await coalescer.close()

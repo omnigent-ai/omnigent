@@ -10,7 +10,7 @@ single source of truth). See ``tests/e2e_ui/visual/README.md`` for how to update
 the baseline (label the PR, or regenerate locally with Docker).
 
 The test is marked ``@pytest.mark.visual`` so the main e2e_ui suite (which runs
-on the unpinned ``ubuntu-latest``) excludes it via ``-m 'not visual'``; only the
+on the standard runner image) excludes it via ``-m 'not visual'``; only the
 dedicated pinned gate runs it.
 
 Determinism strategy -- mock every HTTP call the landing makes:
@@ -30,6 +30,7 @@ masks: the host/workspace/agent chips render fixed, known values. ``/v1/info`` /
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 
 import pytest
 from playwright.sync_api import Page, expect
@@ -97,6 +98,10 @@ def test_empty_landing_matches_baseline(
         f'window.localStorage.setItem("omnigent:recent-workspaces",'
         f' JSON.stringify({{"{_HOST_ID}": ["/work/repo"]}}));'
     )
+
+    # The hero greeting follows the local time of day, so pin the clock to an
+    # evening hour (the gate renders in UTC) for a stable "Good evening".
+    page.clock.set_fixed_time(datetime(2024, 1, 2, 20, 0, tzinfo=UTC))
 
     page.goto(f"{live_server}/")
 

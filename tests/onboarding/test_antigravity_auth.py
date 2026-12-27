@@ -171,6 +171,7 @@ def test_antigravity_install_command_falls_back_to_pip(monkeypatch: pytest.Monke
     cmd = antigravity_install_command()
     assert cmd == [
         extra_install.sys.executable,
+        "-P",
         "-m",
         "pip",
         "install",
@@ -180,19 +181,12 @@ def test_antigravity_install_command_falls_back_to_pip(monkeypatch: pytest.Monke
 
 
 def test_antigravity_install_command_uv_tool(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Inside a ``uv tool`` venv, the install uses ``uv tool install --with``."""
+    """Inside a ``uv tool`` venv, the install reinstalls the tool with the extra."""
     monkeypatch.setattr(extra_install, "_is_uv_tool_install", lambda: True)
     monkeypatch.setattr(extra_install, "_installed_vcs_url", lambda: None)
+    monkeypatch.setattr(extra_install, "_recorded_uv_tool_extras", list)
     cmd = antigravity_install_command()
-    assert cmd == [
-        "uv",
-        "tool",
-        "install",
-        "--with",
-        "omnigent[antigravity]",
-        "omnigent",
-        "--force",
-    ]
+    assert cmd == ["uv", "tool", "install", "--force", "omnigent[antigravity]"]
 
 
 def test_install_antigravity_sdk_runs_command_then_rechecks(
@@ -220,7 +214,7 @@ def test_install_antigravity_sdk_runs_command_then_rechecks(
 
     assert install_antigravity_sdk() is True
     assert calls == [
-        [extra_install.sys.executable, "-m", "pip", "install", "omnigent[antigravity]"]
+        [extra_install.sys.executable, "-P", "-m", "pip", "install", "omnigent[antigravity]"]
     ]
 
 

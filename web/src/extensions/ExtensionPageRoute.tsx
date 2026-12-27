@@ -1,3 +1,4 @@
+import { DocumentTitle } from "@/lib/documentTitle";
 import { Spinner } from "@/components/ui/spinner";
 import { useParams } from "@/lib/routing";
 import { NotFoundPage } from "@/pages/NotFoundPage";
@@ -24,5 +25,10 @@ export function ExtensionPageRoute() {
 
   if (!resolved) return <NotFoundPage />;
 
-  return <ExtensionPageHost resolved={resolved} />;
+  return (
+    <>
+      <DocumentTitle title={resolved.page.title} />
+      <ExtensionPageHost resolved={resolved} />
+    </>
+  );
 }

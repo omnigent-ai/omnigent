@@ -5,7 +5,8 @@ endpoint (a vendor API key, a subscription CLI login, a gateway like
 OpenRouter, a local Ollama, or a Databricks profile), the ``providers:``
 block in ``~/.omnigent/config.yaml`` is the source of truth for the
 active model selection. Defaults are **per family**: a provider marked
-**``default: true``** is the default for the family/families it serves,
+**``default: true``** is the default for the family/families it serves
+(gateway/local Gemini routing requires an explicit ``default: gemini`` scope),
 so a Claude (``anthropic``) default and a Codex (``openai``) default
 coexist (at most one default per family). This mirrors how multi-model
 tools key defaults by purpose — Zed's per-feature model pointers,
@@ -44,15 +45,17 @@ never ``gemini``.
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
+import threading
+import time
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.spec.parser import check_unresolved_env_vars
 from omnigent.util.env_credentials import (
     _ENV_REF_RE,
     env_names_with_omnigent_prefix,
@@ -63,15 +66,8 @@ from omnigent.util.env_credentials import (
 
 _logger = logging.getLogger(__name__)
 
-# Family keys. ``anthropic`` is the Messages-API surface (Claude SDK,
-# native Claude); ``openai`` is the Responses/Chat surface (Codex,
-# native Codex, OpenAI-Agents SDK). ``pi`` consumes both. ``gemini`` is the
-# Google Gemini surface — the credential the native Antigravity (``agy``)
-# onboarding adopts as a ``key``-kind provider with a ``gemini:`` block from a
-# detected ``GEMINI_API_KEY``. It is key-only: a gateway/local proxy cannot
-# drive it, and the ``antigravity-native`` (``agy``) OAuth flavor consumes no
-# provider credential at all (its readiness is the file-based OAuth check in
-# :mod:`omnigent.onboarding.gemini_auth`, not a ``gemini:`` family here).
+# Protocol families: Anthropic Messages, OpenAI Responses/Chat, and native
+# Gemini generateContent (agy). Pi consumes the Anthropic/OpenAI surfaces.
 ANTHROPIC_FAMILY = "anthropic"
 OPENAI_FAMILY = "openai"
 GEMINI_FAMILY = "gemini"
@@ -119,9 +115,9 @@ _VALID_WIRE_API = (RESPONSES_WIRE_API, CHAT_WIRE_API)
 # - ``databricks``: a Databricks profile from ``~/.databrickscfg``.
 # - ``cli-config``: a custom model provider the harness CLI's own config
 #   file defines and authenticates (today: a ``[model_providers.X]`` table
-#   in ``~/.codex/config.toml`` with self-contained auth, e.g. written by
-#   ``isaac configure codex``). The entry pins the provider *by name*; the
-#   provider definition and credential stay in the CLI's config file.
+#   in ``~/.codex/config.toml`` with self-contained auth). The entry pins the
+#   provider *by name*; the provider definition and credential stay in the
+#   CLI's config file.
 KEY_KIND = "key"
 SUBSCRIPTION_KIND = "subscription"
 GATEWAY_KIND = "gateway"
@@ -440,6 +436,8 @@ class ProviderEntry:
     model_provider: str | None = None
     display_name: str | None = None
     default_families: frozenset[str] = frozenset()
+    # Databricks Gemini routing is opt-in and has a separate default scope.
+    native_gemini: bool = False
 
     @property
     def default(self) -> bool:
@@ -576,6 +574,9 @@ def resolve_secret(ref: str) -> str:
         # newline (e.g. ``export KEY=$(cat file)``) must not be forwarded
         # verbatim to a harness/SDK, where the padding fails auth.
         return value.strip()
+    # Local import: the spec parser stack is heavy and `omnigent --help` never reaches it.
+    from omnigent.spec.parser import check_unresolved_env_vars
+
     # Bare inline reference, e.g. "$ANTHROPIC_API_KEY" or a literal value.
     expanded = expand_envvars_with_omnigent_prefix(ref)
     check_unresolved_env_vars(ref, expanded)
@@ -597,23 +598,55 @@ def _config_path() -> str:
     return os.path.join(os.path.expanduser("~"), ".omnigent", "config.yaml")
 
 
+#: The last global config file parsed: ``(identity, mapping)``, where the identity is
+#: the file's path, inode, size, and modification and change times.
+_cached_config: tuple[tuple[str, int, int, int, int], dict[str, object]] | None = None
+_cached_config_lock = threading.Lock()
+#: File timestamps are coarse, so two quick same-size rewrites can share an
+#: identity. A file changed more recently than this is re-read on every call.
+_CONFIG_SETTLE_NS = 1_000_000_000
+
+
 def _load_config() -> dict[str, object]:
     """Load and parse the global config file.
+
+    Every policy-engine build and usage update calls this, on each turn and
+    tool call, so the parsed file is cached: while the file is unchanged, a
+    call costs one ``stat`` and a copy instead of a read and a YAML parse. An
+    edit applies on the next call. Each call returns its own deep copy, which
+    the caller may mutate.
 
     :returns: The parsed YAML mapping, or ``{}`` when the file is missing,
         empty, or unreadable.
     """
+    global _cached_config
     import yaml
 
     path = _config_path()
-    if not os.path.exists(path):
+    try:
+        # Read the clock before the stat: a slow parse must not make a snapshot
+        # that was unsettled when it was taken look settled.
+        checked_at_ns = time.time_ns()
+        stat = os.stat(path)
+    except OSError:
         return {}
+    identity = (path, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    with _cached_config_lock:
+        cached = _cached_config
+    if cached is not None and cached[0] == identity:
+        return copy.deepcopy(cached[1])
     try:
         with open(path) as f:
             raw = yaml.safe_load(f) or {}
     except (OSError, yaml.YAMLError):
         return {}
-    return raw if isinstance(raw, dict) else {}
+    if not isinstance(raw, dict):
+        return {}
+    if checked_at_ns - max(stat.st_mtime_ns, stat.st_ctime_ns) < _CONFIG_SETTLE_NS:
+        return raw
+    with _cached_config_lock:
+        _cached_config = (identity, raw)
+    return copy.deepcopy(raw)
 
 
 def _expand(key: str, value: str) -> str:
@@ -626,6 +659,8 @@ def _expand(key: str, value: str) -> str:
     :returns: The expanded value, e.g. ``"sk-or-..."``.
     :raises OmnigentError: If a referenced variable is unset.
     """
+    from omnigent.spec.parser import check_unresolved_env_vars
+
     expanded = expand_envvars_with_omnigent_prefix(value)
     check_unresolved_env_vars(key, expanded)
     return expanded
@@ -714,19 +749,11 @@ def _parse_family(provider_name: str, family_name: str, raw: dict[str, object]) 
             code=ErrorCode.INVALID_INPUT,
         )
 
-    # The ``gemini`` family is consumed by the antigravity harness, which drives
-    # the google SDK with a STATIC GEMINI_API_KEY. ``auth_command`` mints a
-    # bearer token — useless as a GEMINI_API_KEY — so an ``auth_command`` gemini
-    # block is nonsensical. Reject it HERE (parse) so it never reaches
-    # provider_families / default-resolution / the display+readiness layer /
-    # spawn / ``/models``: every layer then agrees by construction. ``auth_command``
-    # stays valid for anthropic/openai families (gateways / dynamic tokens).
+    # agy sends static keys in x-goog-api-key; token refresh is not supported.
     if family_name == GEMINI_FAMILY and isinstance(auth_command_raw, str) and auth_command_raw:
         raise OmnigentError(
-            f"{prefix}.auth_command is not allowed on a 'gemini' family: the "
-            "antigravity harness drives Gemini with a static GEMINI_API_KEY, and "
-            "an auth_command mints a bearer token the google SDK cannot use as one. "
-            "Use a static key source ('api_key' or 'api_key_ref') instead.",
+            f"{prefix}.auth_command is not allowed on a 'gemini' family: "
+            "native agy requires a static 'api_key' or 'api_key_ref'.",
             code=ErrorCode.INVALID_INPUT,
         )
 
@@ -986,7 +1013,7 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
     if kind == CLI_CONFIG_KIND:
         cli_raw = raw.get("cli")
         # Only codex has a model_provider concept; a claude analog (e.g. an
-        # isaac-written settings.json) would be a different mechanism and a
+        # wrapper-written settings.json) would be a different mechanism and a
         # deliberate extension, not a value to silently accept here.
         if cli_raw != "codex":
             raise OmnigentError(
@@ -1039,17 +1066,26 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
                 f"provider {name!r}: a profile or connection: databricks is required.",
                 code=ErrorCode.INVALID_INPUT,
             )
-        # Databricks (ucode) routes the anthropic/openai surfaces + pi, but NOT
-        # gemini: the antigravity harness drives Gemini via the dedicated google
-        # SDK + GEMINI_API_KEY, not an OpenAI-compatible gateway, so a databricks
-        # profile cannot serve (or default) the Gemini surface.
+        native_gemini = raw.get("native_gemini", False)
+        if not isinstance(native_gemini, bool):
+            raise OmnigentError(
+                f"provider {name!r}: native_gemini must be a boolean", code=ErrorCode.INVALID_INPUT
+            )
+        if native_gemini and connection_raw is not None:
+            raise OmnigentError(
+                f"provider {name!r}: native Gemini requires a local Databricks profile; "
+                "connection: databricks is not supported. Use omni setup on the host.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        served = {GEMINI_FAMILY} if native_gemini else set(_PI_FALLBACK_FAMILIES)
         return ProviderEntry(
             name=name,
             kind=kind,
             profile=profile_raw if isinstance(profile_raw, str) else None,
             connection=connection_raw,
+            native_gemini=native_gemini,
             default_families=_parse_default_families(
-                name, default_raw, set(_VALID_FAMILIES) - {GEMINI_FAMILY}, pi_capable=True
+                name, default_raw, served, pi_capable=not native_gemini
             ),
         )
 
@@ -1065,26 +1101,13 @@ def _parse_provider(name: str, raw: dict[str, object]) -> ProviderEntry:
             "'anthropic', 'openai', or 'gemini' family.",
             code=ErrorCode.INVALID_INPUT,
         )
-    # The Gemini surface is key-ONLY (the antigravity flavors need either a raw
-    # GEMINI_API_KEY or OAuth — never a proxy). A ``gateway`` / ``local`` may
-    # *carry* a gemini block alongside a real family (we ignore it for the Gemini
-    # surface — see :func:`provider_families`), but one whose ONLY family is
-    # gemini configures nothing it can actually serve: reject it loudly here.
-    if kind != KEY_KIND and set(families) == {GEMINI_FAMILY}:
-        raise OmnigentError(
-            f"provider {name!r} (kind {kind!r}) declares only a 'gemini' family, "
-            "but the Gemini surface is served only by a 'key' provider with a real "
-            "GEMINI_API_KEY (a gateway/local proxy cannot drive the antigravity "
-            "harness). Use kind: 'key', or add an 'anthropic'/'openai' family.",
-            code=ErrorCode.INVALID_INPUT,
-        )
-    # Scope the parseable default to the families this kind can actually serve:
-    # a gateway/local's gemini block never grants the Gemini surface, so a
-    # hand-edited ``default: gemini`` on a gateway must fail at parse (parity
-    # with how a databricks profile cannot name the gemini scope).
     served_for_default = set(families)
-    if kind != KEY_KIND:
-        served_for_default -= {GEMINI_FAMILY}
+    if kind in {GATEWAY_KIND, LOCAL_KIND} and (
+        default_raw is True
+        or (isinstance(default_raw, str) and default_raw.strip().lower() == "true")
+    ):
+        # Legacy gateway/local Gemini blocks must not take over agy on upgrade.
+        served_for_default.discard(GEMINI_FAMILY)
     return ProviderEntry(
         name=name,
         kind=kind,
@@ -1271,7 +1294,8 @@ def provider_families(entry: ProviderEntry) -> frozenset[str]:
       serves the ``anthropic`` surface, ``codex`` serves the ``openai``
       surface, ``pi`` serves only the :data:`PI_SURFACE` scope (signals
       "use Pi's own native auth"). Other CLIs serve nothing.
-    - ``databricks``: both families plus pi — ucode routes the Claude,
+    - ``databricks``: Gemini only when ``native_gemini`` is enabled;
+      otherwise both families plus pi — ucode routes the Claude,
       Codex, and pi surfaces.
 
     :param entry: The provider entry to classify.
@@ -1288,16 +1312,6 @@ def provider_families(entry: ProviderEntry) -> frozenset[str]:
         return frozenset(entry.families)
     if entry.kind in (KEY_KIND, GATEWAY_KIND, LOCAL_KIND):
         served = frozenset(entry.families)
-        # The Gemini surface is key-ONLY: it is consumed by the antigravity
-        # flavors (the SDK harness via a raw GEMINI_API_KEY, antigravity-native
-        # via OAuth), neither driveable by a gateway / local proxy. So a
-        # ``gateway`` / ``local`` declaring a ``gemini:`` block must NOT claim
-        # the Gemini surface — only a ``key`` may. Stripping it here (rather than
-        # at parse) keeps a multi-family gateway usable for its anthropic /
-        # openai surfaces; a gateway whose ONLY family is gemini is rejected at
-        # parse (see :func:`_parse_provider`).
-        if entry.kind != KEY_KIND:
-            served = served - {GEMINI_FAMILY}
         # pi consumes the anthropic / openai families only — a gemini-only key
         # serves just the Gemini surface, never pi (see ``_PI_FALLBACK_FAMILIES``).
         # Granting pi here would let the add flow auto-default pi to a gemini key
@@ -1333,9 +1347,8 @@ def provider_families(entry: ProviderEntry) -> frozenset[str]:
             return frozenset({OPENAI_FAMILY})
         return frozenset()
     if entry.kind == DATABRICKS_KIND:
-        # ucode routes anthropic/openai + pi, never the Gemini surface (which
-        # needs the antigravity SDK + GEMINI_API_KEY, not a gateway).
-        return (frozenset(_VALID_FAMILIES) - {GEMINI_FAMILY}) | {PI_SURFACE}
+        served = frozenset(_PI_FALLBACK_FAMILIES) | {PI_SURFACE}
+        return frozenset({GEMINI_FAMILY}) if entry.native_gemini else served
     return frozenset()
 
 
@@ -1557,7 +1570,9 @@ def harness_owns_its_credential(harness: str) -> bool:
     True for ACP-backed harnesses whose spawn wires no Omnigent provider
     (``acp``/``acp:<slug>``, goose, and unmapped community ACP plugins):
     the external agent authenticates itself, so describing an Omnigent
-    provider for one would name a credential the session never uses.
+    provider for one would name a credential the session never uses. Also
+    true for ``genie``, which runs on the workspace and model its own
+    onboarding configured.
 
     A harness mapped in :data:`_HARNESS_FAMILY` is provider-routed at spawn
     (e.g. qwen consumes the openai family via its gateway env) even when its
@@ -1573,6 +1588,9 @@ def harness_owns_its_credential(harness: str) -> bool:
     canonical = canonicalize_harness(harness) or harness
     if canonical in _HARNESS_FAMILY:
         return False
+    if canonical == "genie":
+        # Genie Code CLI reads its workspace credential and model from its own config.
+        return True
     caps = harness_capabilities().get(canonical)
     if caps is None:
         return False
@@ -1722,18 +1740,67 @@ def set_default_provider(
             result[provider_name] = entry
             continue
         parsed = _parse_provider(provider_name, entry)
-        served = provider_families(parsed)
+        served = _default_render_scopes(parsed)
         if provider_name == name:
             new_defaults = parsed.default_families | scope
         else:
             # Other providers lose exactly the scoped family/families.
             new_defaults = parsed.default_families - scope
         body = {k: v for k, v in entry.items() if k != "default"}
-        raw_value = _default_raw_value(new_defaults, set(served))
+        raw_value = _default_raw_value(new_defaults, served)
         if raw_value is not None:
             body["default"] = raw_value
         result[provider_name] = body
     return result
+
+
+def _default_render_scopes(entry: ProviderEntry) -> set[str]:
+    """Return the scopes :func:`_default_raw_value` may render as ``default: true``."""
+    served = set(provider_families(entry))
+    if entry.kind in {GATEWAY_KIND, LOCAL_KIND}:
+        # Preserve Gemini's explicit opt-in when serializing new defaults.
+        served.discard(GEMINI_FAMILY)
+    return served
+
+
+def _parses(name: str, raw: dict[str, object]) -> bool:
+    try:
+        _parse_provider(name, raw)
+    except OmnigentError:
+        return False
+    return True
+
+
+def drop_unserved_default_scopes(name: str, entry: dict[str, object]) -> dict[str, object] | None:
+    """Return a copy of *entry* whose ``default`` keeps only scopes it serves.
+
+    Repairs an entry whose ``default`` names a family the provider does not
+    serve, e.g. one rewritten by a build that read its families differently.
+
+    :param name: Provider name, for error messages, e.g. ``"databricks-gemini-work"``.
+    :param entry: The raw provider entry, e.g. ``{"kind": "databricks",
+        "profile": "work", "native_gemini": True, "default": "openai"}``.
+    :returns: The repaired entry (here without ``default``), or ``None`` when
+        the entry is invalid for another reason.
+    """
+    body = {key: value for key, value in entry.items() if key != "default"}
+    try:
+        parsed = _parse_provider(name, body)
+    except OmnigentError:
+        return None
+    if _parses(name, entry):
+        return dict(entry)
+    default_raw = entry.get("default")
+    requested = default_raw if isinstance(default_raw, (list, tuple)) else [default_raw]
+    kept = frozenset(
+        scope
+        for scope in requested
+        if isinstance(scope, str) and _parses(name, {**body, "default": [scope]})
+    )
+    default_value = _default_raw_value(kept, _default_render_scopes(parsed))
+    if default_value is not None:
+        body["default"] = default_value
+    return body
 
 
 def provider_entry_settings(

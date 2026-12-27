@@ -10,6 +10,9 @@ production exactly.
 
 from __future__ import annotations
 
+import uuid
+from typing import Any
+
 import pytest
 
 from omnigent.entities.agent import Agent
@@ -20,10 +23,14 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
+    UnifiedAuthProvider,
+    delegated_path_allowed,
 )
 from omnigent.server.routes import _auth_helpers
 from omnigent.server.routes._auth_helpers import (
     can_mutate_session_agent,
+    is_session_owner,
+    require_access,
     require_access_and_level,
     require_agent_owner,
 )
@@ -206,6 +213,54 @@ async def test_sub_agent_delegates_access_to_parent(
     assert access.level is None, "displayed level is the sub-agent's own grant, which is None here"
 
 
+@pytest.mark.asyncio
+async def test_access_check_returns_its_row_without_changing_a_decision(
+    perm_store: SqlAlchemyPermissionStore, conv_store: SqlAlchemyConversationStore
+) -> None:
+    """``read_conversation`` returns the stored row and decides exactly as the plain check.
+
+    Covers the rows that aren't simply the requested id's: a sub-agent, whose access comes
+    from its parent's grant, and a dashed spelling of a stored bare-hex id, where the check
+    reads its own row by the requested spelling.
+    """
+    parent = conv_store.create_conversation()
+    child = conv_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, sub_agent_name="summarizer"
+    )
+    stranger = "carol@example.test"
+    for user in (ALICE, BOB, stranger):
+        perm_store.ensure_user(user)
+    perm_store.grant(ALICE, parent.id, LEVEL_EDIT)
+    perm_store.grant(BOB, parent.id, LEVEL_READ)
+    expected = {ALICE: None, BOB: ErrorCode.FORBIDDEN, stranger: ErrorCode.NOT_FOUND}
+
+    for stored in (parent, child):
+        for requested in (stored.id, str(uuid.UUID(hex=stored.id))):
+            for user, refusal in expected.items():
+                outcomes = []
+                for read_conversation in (False, True):
+                    try:
+                        row = await require_access(
+                            user,
+                            requested,
+                            LEVEL_EDIT,
+                            perm_store,
+                            conv_store,
+                            read_conversation=read_conversation,
+                        )
+                    except OmnigentError as exc:
+                        outcomes.append(exc.code)
+                        continue
+                    outcomes.append(None)
+                    returned = row.id if row is not None else None
+                    assert returned == (stored.id if read_conversation else None), (
+                        user,
+                        requested,
+                        returned,
+                    )
+                assert outcomes == [refusal, refusal], (user, requested, outcomes)
+
+
 @pytest.mark.parametrize(
     "level",
     [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE],
@@ -315,6 +370,36 @@ async def test_missing_conversation_raises_404(
             ALICE, "1d0b12236c77f69f5073a53583de1a3f", LEVEL_READ, perm_store, conv_store
         )
 
+    assert exc.value.code == ErrorCode.NOT_FOUND
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("permissions_enabled", [False, True])
+async def test_provisional_session_never_reaches_stores(
+    perm_store: SqlAlchemyPermissionStore,
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    combined: bool,
+    permissions_enabled: bool,
+) -> None:
+    """Client-only route IDs must not reach stores with numeric session keys."""
+
+    def unexpected_lookup(*args: object, **kwargs: object) -> None:
+        pytest.fail("A provisional session reached a backing store")
+
+    monkeypatch.setattr(perm_store, "resolve_access", unexpected_lookup)
+    monkeypatch.setattr(conv_store, "get_conversation", unexpected_lookup)
+    monkeypatch.setattr(_auth_helpers, "check_session_access", unexpected_lookup)
+    check = require_access_and_level if combined else require_access
+    with pytest.raises(OmnigentError) as exc:
+        await check(
+            ALICE,
+            "temp:0123456789abcdef0123456789abcdef",
+            LEVEL_READ,
+            perm_store if permissions_enabled else None,
+            conv_store,
+        )
     assert exc.value.code == ErrorCode.NOT_FOUND
 
 
@@ -431,3 +516,76 @@ def test_agent_owner_legacy_null_is_admin_only(
     perm_store.ensure_user(BOB)
     perm_store.set_admin(BOB, True)
     require_agent_owner(BOB, agent, perm_store)
+
+
+def test_delegated_runner_credentials_allow_gateway_only():
+    assert delegated_path_allowed("/v1/mcp/tracker")
+    assert not delegated_path_allowed("/v1/mcp-registry/services/tracker/connection")
+
+
+def test_delegated_credentials_reach_the_workflows_api():
+    """An agent's workflow tools call /v1/workflows with the runner's credentials."""
+    assert delegated_path_allowed("/v1/workflows")
+    assert delegated_path_allowed("/v1/workflows/0123456789abcdef0123456789abcdef")
+    assert not delegated_path_allowed("/v1/workflowsX")
+
+
+def test_only_the_owner_grant_on_the_root_makes_the_session_owner(
+    perm_store: SqlAlchemyPermissionStore,
+    conv_store: SqlAlchemyConversationStore,
+    subtests: Any,
+) -> None:
+    """No admin bypass and no grant short of owner; a sub-agent is its root's owner's."""
+    root = conv_store.create_conversation()
+    child = conv_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, sub_agent_name="helper"
+    )
+    grants = {
+        "owner@example.com": (root.id, LEVEL_OWNER),
+        "manager@example.com": (root.id, LEVEL_MANAGE),
+        "editor@example.com": (root.id, LEVEL_EDIT),
+        "viewer@example.com": (root.id, LEVEL_READ),
+        "admin-owner@example.com": (root.id, LEVEL_OWNER),
+        "admin-reader@example.com": (root.id, LEVEL_READ),
+        "admin-child-owner@example.com": (child.id, LEVEL_OWNER),
+    }
+    for user, (session_id, level) in grants.items():
+        perm_store.ensure_user(user)
+        perm_store.grant(user, session_id, level)
+    for admin in (
+        "admin-owner@example.com",
+        "admin-reader@example.com",
+        "admin-child-owner@example.com",
+        "admin-no-grant@example.com",
+    ):
+        perm_store.ensure_user(admin)
+        perm_store.set_admin(admin, True)
+    perm_store.grant(RESERVED_USER_PUBLIC, root.id, LEVEL_EDIT)
+    auth = UnifiedAuthProvider(source="header", local_single_user=False)
+    expected = {
+        "owner@example.com": True,
+        "admin-owner@example.com": True,
+        "manager@example.com": False,
+        "editor@example.com": False,
+        "viewer@example.com": False,
+        "admin-reader@example.com": False,
+        "admin-no-grant@example.com": False,
+        "admin-child-owner@example.com": False,
+        "stranger@example.com": False,
+        None: False,
+    }
+    for session in (root, child):
+        for user, owner in expected.items():
+            with subtests.test(user=user, session=session.kind):
+                assert (
+                    is_session_owner(
+                        user, session, auth_provider=auth, permission_store=perm_store
+                    )
+                    is owner
+                )
+    with subtests.test(auth="off"):
+        assert is_session_owner(None, child, auth_provider=None, permission_store=perm_store)
+    with subtests.test(permissions="off"):
+        assert is_session_owner(
+            "viewer@example.com", child, auth_provider=auth, permission_store=None
+        )

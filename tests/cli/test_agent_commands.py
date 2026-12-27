@@ -66,18 +66,17 @@ class _FakeServer:
 @pytest.fixture()
 def server(monkeypatch: pytest.MonkeyPatch) -> _FakeServer:
     """Route the CLI's real API client to :class:`_FakeServer`."""
+    from omnigent.server_rejection import RateLimitRetryingClient
     from omnigent.util.server_url import ServerUrl
 
     fake = _FakeServer()
-    real_client = httpx.Client
     monkeypatch.setattr(
         cli_mod, "_resolve_attach_server_url", lambda server, configured: ServerUrl("http://t")
     )
     monkeypatch.setattr("omnigent.chat._remote_headers", lambda **kwargs: {})
     monkeypatch.setattr(
-        httpx,
-        "Client",
-        lambda **kwargs: real_client(
+        "omnigent.server_rejection.RateLimitRetryingClient",
+        lambda **kwargs: RateLimitRetryingClient(
             transport=httpx.MockTransport(fake), base_url=kwargs["base_url"]
         ),
     )
@@ -201,6 +200,26 @@ def test_add_github_repo_refuses_symlinks(fake_repo: _FakeRepo, server: _FakeSer
     assert result.exit_code != 0
     assert "symlink" in result.output
     assert not [r for r in server.seen if r.method == "POST"]
+
+
+@pytest.mark.parametrize(
+    ("source", "hinted"), [("acme/agents", True), ("https://github.com/acme/agents", False)]
+)
+def test_add_github_clone_failure_hints_a_missing_local_path(
+    source: str, hinted: bool, server: _FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.cli_diagnostics import suppresses_recovery_hint
+
+    def fail_clone(url: str, ref: str | None, dest: Path) -> None:
+        raise cli_mod._agent_cli_error(f"Could not clone {url}.")
+
+    monkeypatch.setattr(cli_mod, "_clone_github_source", fail_clone)
+    result = CliRunner().invoke(cli_mod.cli, ["agent", "add", source], standalone_mode=False)
+    assert isinstance(result.exception, click.ClickException), result.output
+    message = result.exception.message
+    assert message.startswith("Could not clone https://github.com/acme/agents.git.")
+    assert (f"(If {source!r} is a local path, it doesn't exist.)" in message) is hinted
+    assert suppresses_recovery_hint(result.exception)
 
 
 def test_add_github_repo_with_symlinked_tmpdir(
@@ -510,3 +529,54 @@ def test_agent_errors_skip_the_stale_host_hint(server: _FakeServer) -> None:
     result = CliRunner().invoke(cli_mod.cli, ["agent", "remove", "polly"], standalone_mode=False)
     assert isinstance(result.exception, click.ClickException)
     assert suppresses_recovery_hint(result.exception)
+
+
+_BAN_DETAIL = "Execution is temporarily disabled by an administrator."
+_BAN = httpx.Response(403, json={"detail": _BAN_DETAIL})
+_LONG_LIMIT = httpx.Response(429, headers={"retry-after": "120"}, json={"error": {}})
+
+
+@pytest.mark.parametrize(
+    ("answer", "exit_code"), [(_BAN, 77), (_LONG_LIMIT, 75)], ids=["banned", "rate-limited"]
+)
+def test_rejected_capability_probe_is_reported_not_called_an_old_server(
+    server: _FakeServer,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: httpx.Response,
+    exit_code: int,
+) -> None:
+    """A ban or a long rate limit on ``/v1/info`` keeps its own message and exit code."""
+    from omnigent.server_rejection import ServerRejectionError
+
+    real = server.__call__
+    monkeypatch.setattr(
+        _FakeServer, "__call__", lambda self, r: answer if r.url.path == "/v1/info" else real(r)
+    )
+    result = CliRunner().invoke(cli_mod.cli, ["agent", "list"], standalone_mode=False)
+    assert isinstance(result.exception, ServerRejectionError), result.output
+    assert result.exception.rejection.exit_code == exit_code
+    assert "upgrade the server" not in str(result.exception)
+
+
+def test_add_github_repo_stops_at_a_ban(
+    fake_repo: _FakeRepo, server: _FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ban ends a multi-agent install at once; the other agents aren't uploaded."""
+    from omnigent.server_rejection import ServerRejectionError
+
+    real = server.__call__
+    uploads: list[httpx.Request] = []
+
+    def _ban_uploads(self: _FakeServer, request: httpx.Request) -> httpx.Response:
+        if request.method != "POST":
+            return real(request)
+        uploads.append(request)
+        return _BAN
+
+    monkeypatch.setattr(_FakeServer, "__call__", _ban_uploads)
+    result = CliRunner().invoke(
+        cli_mod.cli, ["agent", "add", "acme/agents", "-y"], standalone_mode=False
+    )
+    assert isinstance(result.exception, ServerRejectionError), result.output
+    assert result.exception.rejection.exit_code == 77
+    assert len(uploads) == 1

@@ -1,15 +1,37 @@
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { appendScopePage, refreshScopeWindow, type ScopeCacheData } from "@/lib/sidebarData";
+import {
+  appendScopePage,
+  compareSessionRows,
+  refreshScopeWindow,
+  sessionRowsPage,
+  type ScopeCacheData,
+} from "@/lib/sidebarData";
+import { readSavedSessionList, saveSessionList } from "@/lib/savedSessionList";
 import { filterSessionScope } from "@/lib/sessionVisibility";
 import { sidebarConfig } from "@/lib/sidebarConfig";
+import { reducedUiPollingEnabled } from "@/lib/capabilities";
 import { useViewerId } from "./useViewerId";
+import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import { isStaleCursorError } from "@/lib/staleCursor";
+import { ApiError } from "@/lib/sessionsApi";
+import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
 import {
   fetchConversationsPage,
+  retryListFetch,
   timeInitialConversationLoad,
   useConversations,
+  type Conversation,
+  type SessionSortBy,
 } from "./useConversations";
+
+const CONNECTED_REFETCH_INTERVAL_MS = 5 * 60_000;
+
+/** Saved rows in the list's order, as one page with nothing more to load. */
+function savedScopeData(rows: Conversation[], sortBy: SessionSortBy): ScopeCacheData {
+  const sorted = [...rows].sort((a, b) => compareSessionRows(a, b, sortBy));
+  return { pages: [sessionRowsPage(sorted)], pageParams: [undefined], windowSize: sorted.length };
+}
 
 export function useScopeCache(
   visibility: "mine" | "shared",
@@ -18,11 +40,20 @@ export function useScopeCache(
   maxRefreshSessions = sidebarConfig.maxRefreshSessions,
   entryKey: string | null = null,
   pageSize = sidebarConfig.sessionPageSize,
+  sortBy: SessionSortBy = "updated_at",
 ) {
   const client = useQueryClient();
+  const streamConnected = useSessionUpdatesConnected();
   const queryKey = useMemo(
-    () => ["conversations", "", false, null, visibility] as const,
-    [visibility],
+    () => [
+      "conversations",
+      "",
+      false,
+      null,
+      visibility,
+      ...(sortBy === "created_at" ? [sortBy] : []),
+    ],
+    [visibility, sortBy],
   );
   const pendingPage = useRef<AbortController | null>(null);
   const pendingResult = useRef<Promise<void> | null>(null);
@@ -55,15 +86,44 @@ export function useScopeCache(
           queryClient: client,
           signal,
           limit,
+          sortBy,
         }),
       );
-      return refreshScopeWindow(client.getQueryData<ScopeCacheData>(queryKey), page, limit);
+      return refreshScopeWindow(client.getQueryData<ScopeCacheData>(queryKey), page, limit, sortBy);
     },
     select: filterData,
+    retry: retryListFetch,
     staleTime: enabled ? 30_000 : "static",
-    refetchInterval: enabled ? refreshIntervalMs : false,
+    refetchInterval: (current) => {
+      if (!enabled) return false;
+      // Push cannot repair a failed list fetch; retain its normal recovery cadence.
+      return reducedUiPollingEnabled() &&
+        streamConnected &&
+        current.state.status === "success" &&
+        current.state.fetchFailureCount === 0 &&
+        refreshIntervalMs !== false &&
+        refreshIntervalMs > 0
+        ? Math.max(refreshIntervalMs, CONNECTED_REFETCH_INTERVAL_MS)
+        : refreshIntervalMs;
+    },
     enabled,
   });
+  // Only the viewer's own list is saved, and its copy is offered only once the
+  // first load has failed. It stays out of the query and of `data`, so status,
+  // first-success effects and every reader of `data` wait for a real fetch.
+  const savesList = visibility === "mine";
+  useEffect(
+    () => (savesList ? saveSessionList(client, queryKey, viewerId, sortBy) : undefined),
+    [savesList, client, queryKey, viewerId, sortBy],
+  );
+  // The failure count resets when a retry starts; the error count does not.
+  const firstLoadFailed =
+    query.data === undefined && (query.failureCount > 0 || query.errorUpdateCount > 0);
+  const savedData = useMemo(() => {
+    if (!savesList || !firstLoadFailed) return undefined;
+    const rows = readSavedSessionList(viewerId);
+    return rows === null ? undefined : filterData(savedScopeData(rows, sortBy));
+  }, [savesList, firstLoadFailed, viewerId, sortBy, filterData]);
   const previousEntry = useRef({ enabled: false, entryKey });
   const { data, refetch: refreshHead } = query;
   useEffect(() => {
@@ -101,10 +161,11 @@ export function useScopeCache(
           queryClient: client,
           signal: controller.signal,
           limit: pageSize,
+          sortBy,
         });
         if (controller.signal.aborted) return;
         client.setQueryData<ScopeCacheData>(queryKey, (current) =>
-          current ? appendScopePage(current, page, pageSize) : current,
+          current ? appendScopePage(current, page, pageSize, sortBy) : current,
         );
       })();
       // Refresh waits only for a page request, never for a click queued behind it.
@@ -127,7 +188,7 @@ export function useScopeCache(
       pendingPage.current = null;
       pendingResult.current = null;
     };
-  }, [enabled, visibility]);
+  }, [enabled, visibility, sortBy]);
 
   const { mutateAsync } = pagination;
   const fetchNextPage = useCallback(async () => {
@@ -147,6 +208,16 @@ export function useScopeCache(
     pagination.variables?.controller.signal.aborted || isStaleCursorError(pagination.error)
       ? null
       : pagination.error;
+  // A next page refused with 429 isn't in the query cache; the page's recovery retries it.
+  const pageRateLimited = pageError instanceof ApiError && pageError.status === 429;
+  useEffect(() => {
+    if (!pageRateLimited) return undefined;
+    return registerRateLimitRecovery(async () => {
+      const refusalsBefore = rateLimitRefusalCount();
+      await fetchNextPage().catch(() => {});
+      return rateLimitRefusalCount() > refusalsBefore;
+    });
+  }, [pageRateLimited, fetchNextPage]);
   const { isError: pageFailed, reset: resetPage } = pagination;
   const refetch = useCallback(() => {
     if (!enabled) return Promise.resolve();
@@ -155,6 +226,8 @@ export function useScopeCache(
   }, [enabled, pageFailed, resetPage, refreshHead]);
   return {
     ...query,
+    /** The saved list, for the session list to show while the first load has failed. */
+    savedData,
     refetch,
     fetchNextPage,
     hasNextPage: Boolean(query.data?.pages.at(-1)?.has_more),
@@ -169,15 +242,22 @@ export function useScopeCache(
   };
 }
 
-export function useArchivedSessions(enabled: boolean) {
-  const query = useConversations("", false, { enabled, snapshot: true }, undefined, "archived");
-  const wasEnabled = useRef(false);
+export function useArchivedSessions(enabled: boolean, sortBy: SessionSortBy = "updated_at") {
+  const query = useConversations(
+    "",
+    false,
+    { enabled, snapshot: true, sortBy },
+    undefined,
+    "archived",
+  );
+  const previousEntry = useRef({ enabled: false, sortBy });
   const { data, refetch } = query;
   useEffect(() => {
-    const opening = enabled && !wasEnabled.current;
-    wasEnabled.current = enabled;
-    // The initial load is automatic; later entries refresh the retained snapshot.
+    const opening =
+      enabled && (!previousEntry.current.enabled || sortBy !== previousEntry.current.sortBy);
+    previousEntry.current = { enabled, sortBy };
+    // The initial load is automatic; entries and sort changes refresh retained snapshots.
     if (opening && data) void refetch({ cancelRefetch: false });
-  }, [enabled, data, refetch]);
+  }, [enabled, sortBy, data, refetch]);
   return query;
 }

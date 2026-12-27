@@ -18,11 +18,14 @@ from omnigent.inference_config import (
     resolve_bound_provider,
 )
 from omnigent.server.auth import AuthProvider
+from omnigent.server.managed_hosts import NoReachableModels
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import validate_session_agent
 
 _logger = logging.getLogger(__name__)
 _DEFAULT_MODEL_OPTIONS_TIMEOUT_S = 10.0
+# The provider's reason reaches the browser verbatim; keep it to a sentence.
+_NO_REACHABLE_MODELS_REASON_MAX_CHARS = 300
 
 
 def inference_service(request: Request) -> Any:
@@ -82,6 +85,7 @@ async def prepare_create_inference(
     user_id: str | None,
     conversation_store: Any,
     *,
+    parent: Conversation | None = None,
     harness_override: str | None = None,
     model_override: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -98,9 +102,10 @@ async def prepare_create_inference(
         )
     snapshot = None
     if body.parent_session_id:
-        parent = await asyncio.to_thread(
-            conversation_store.get_conversation, body.parent_session_id
-        )
+        if parent is None or parent.id != body.parent_session_id:
+            parent = await asyncio.to_thread(
+                conversation_store.get_conversation, body.parent_session_id
+            )
         if parent is not None and parent.inference_snapshot is not None:
             snapshot = copy.deepcopy(parent.inference_snapshot)
             snapshot["harness"] = harness
@@ -251,7 +256,19 @@ def create_sandbox_inference_router(
                 result.update(models=models, status="ready" if models else "empty")
                 if not models:
                     result["error"] = "The gateway lists no usable models for this harness."
-            except Exception:  # noqa: BLE001 - optional preview must not block a default launch
+            except NoReachableModels as exc:
+                reason = exc.args[0] if len(exc.args) == 1 and isinstance(exc.args[0], str) else ""
+                reason = reason.strip()[:_NO_REACHABLE_MODELS_REASON_MAX_CHARS]
+                _logger.info(
+                    "Sandbox provider reports no reachable models for %s/%s: %s",
+                    provider,
+                    harness,
+                    reason or "(no reason)",
+                )
+                result["status"] = "unsupported"
+                if reason:
+                    result["error"] = reason
+            except Exception:  # optional preview must not block a default launch
                 _logger.warning(
                     "AI Gateway model preview failed for %s/%s", provider, harness, exc_info=True
                 )

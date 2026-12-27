@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import { authenticatedFetch } from "@/lib/identity";
 
 /**
@@ -40,9 +41,18 @@ export interface SetupStepWire {
 interface HarnessCatalogRow {
   id?: string;
   label?: string;
-  // Declared capability profile. Only ``integration_mode`` is read here, to
-  // recognize the generic-ACP family without hardcoding vendor ids.
-  capabilities?: { integration_mode?: string | null } | null;
+  // Declared capability profile: ``integration_mode`` recognizes the
+  // generic-ACP family, ``effort`` names the reasoning-effort ladder, and
+  // ``workspace_file_mentions`` marks agents that open "@"-mentioned paths, and
+  // ``workspace_trust_preanswered`` marks harnesses whose workspace trust
+  // Omnigent answers at launch, so none of them needs ids hardcoded here.
+  capabilities?: {
+    integration_mode?: string | null;
+    effort?: string | null;
+    workspace_file_mentions?: boolean | null;
+    workspace_trust_preanswered?: boolean | null;
+    parent_answerable_questions?: boolean | null;
+  } | null;
 }
 
 /** ``capabilities.integration_mode`` of every generic-ACP harness. */
@@ -53,47 +63,92 @@ interface HarnessCatalogWire {
   // Setup steps keyed by EVERY harness spelling a session may declare (native
   // wrappers + installable non-picker ids), not just the picker rows in `data`.
   setup_steps?: Record<string, SetupStepWire[]>;
+  // Each native harness's default Factory role mode, keyed by spelling like setup_steps.
+  factory_role_modes?: Record<string, string>;
 }
 
-interface HarnessCatalog {
+export interface HarnessCatalog {
   /** harness id → picker label, merged over the built-in defaults. */
   labels: Record<string, string>;
   /** harness spelling → ordered setup steps (install/auth) the server describes. */
   setupSteps: Record<string, SetupStepWire[]>;
   /** ids the server declares generic-ACP — see {@link useAcpHarnessIds}. */
   acpHarnesses: ReadonlySet<string>;
+  /** harness id → declared effort family (``anthropic``, ``openai``, …). */
+  effortFamilies: Record<string, string>;
+  /** ids the server declares ``workspace_file_mentions`` for. */
+  fileMentionHarnesses: ReadonlySet<string>;
+  /** ids the server declares ``workspace_trust_preanswered`` for. */
+  workspaceTrustPreAnsweredHarnesses: ReadonlySet<string>;
+  /** native harness → its default Factory role mode, e.g. ``pi-native`` → ``ask``. */
+  factoryRoleModes: Readonly<Record<string, string>>;
 }
 
-async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
+/** Pull each row's declared effort family; rows without one are skipped. */
+export function effortFamiliesFromCatalog(
+  rows: readonly HarnessCatalogRow[],
+): Record<string, string> {
+  const families: Record<string, string> = {};
+  for (const row of rows) {
+    const family = row.capabilities?.effort;
+    if (typeof row.id === "string" && typeof family === "string") families[row.id] = family;
+  }
+  return families;
+}
+
+export async function fetchHarnessCatalog(): Promise<HarnessCatalog> {
   const res = await authenticatedFetch("/v1/harnesses");
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
   const body = (await res.json()) as HarnessCatalogWire;
   const labels: Record<string, string> = { ...BRAIN_HARNESS_LABELS };
   const acpHarnesses = new Set<string>();
+  const fileMentionHarnesses = new Set<string>();
+  const workspaceTrustPreAnsweredHarnesses = new Set<string>();
   for (const row of body.data ?? []) {
     if (typeof row.id !== "string") continue;
     if (typeof row.label === "string") labels[row.id] = row.label;
     if (row.capabilities?.integration_mode === ACP_INTEGRATION_MODE) acpHarnesses.add(row.id);
+    if (row.capabilities?.workspace_file_mentions === true) fileMentionHarnesses.add(row.id);
+    if (row.capabilities?.workspace_trust_preanswered === true)
+      workspaceTrustPreAnsweredHarnesses.add(row.id);
   }
   // The server keys setup_steps by every spelling (codex-native, opencode, …)
   // so the dialog resolves whatever harness the session declares.
   const setupSteps =
     body.setup_steps && typeof body.setup_steps === "object" ? body.setup_steps : {};
-  return { labels, setupSteps, acpHarnesses };
+  const factoryRoleModes: Record<string, string> = {};
+  const roleModesWire = body.factory_role_modes;
+  if (roleModesWire && typeof roleModesWire === "object" && !Array.isArray(roleModesWire)) {
+    for (const [harness, mode] of Object.entries(roleModesWire)) {
+      if (typeof mode === "string") factoryRoleModes[harness] = mode;
+    }
+  }
+  return {
+    labels,
+    setupSteps,
+    acpHarnesses,
+    effortFamilies: effortFamiliesFromCatalog(body.data ?? []),
+    fileMentionHarnesses,
+    workspaceTrustPreAnsweredHarnesses,
+    factoryRoleModes,
+  };
 }
 
 // Every hook below shares one request + cache entry, each selecting its own
 // slice. ``enabled`` lets a caller that is itself disabled avoid provoking the
 // request (the agent picker keeps its catalog read in step with its own fetch).
-function useHarnessCatalog<T>(select: (c: HarnessCatalog) => T, fallback: T, enabled = true): T {
-  const { data } = useQuery({
+function useHarnessCatalogQuery<T>(select: (c: HarnessCatalog) => T, enabled: boolean) {
+  return useQuery({
     queryKey: ["harness-labels"],
     queryFn: fetchHarnessCatalog,
     staleTime: 30_000,
     enabled,
     select,
   });
-  return data ?? fallback;
+}
+
+function useHarnessCatalog<T>(select: (c: HarnessCatalog) => T, fallback: T, enabled = true): T {
+  return useHarnessCatalogQuery(select, enabled).data ?? fallback;
 }
 
 /**
@@ -173,6 +228,51 @@ export function useAcpHarnessIds(enabled = true): ReadonlySet<string> {
   return useHarnessCatalog((c) => c.acpHarnesses, NO_ACP_HARNESSES, enabled);
 }
 
+const NO_FILE_MENTION_HARNESSES: ReadonlySet<string> = new Set<string>();
+const NO_WORKSPACE_TRUST_PRE_ANSWERED_HARNESSES: ReadonlySet<string> = new Set<string>();
+
+/**
+ * Catalog harness ids whose agent opens an "@"-mentioned workspace path
+ * (``capabilities.workspace_file_mentions``). Native wrappers aren't catalog
+ * rows; ``harnessSupportsFileMentions`` covers them via the native registry.
+ */
+export function useFileMentionHarnesses(enabled = true): ReadonlySet<string> {
+  return useHarnessCatalog((c) => c.fileMentionHarnesses, NO_FILE_MENTION_HARNESSES, enabled);
+}
+
+/**
+ * Catalog harness ids whose workspace trust Omnigent answers at launch
+ * (``capabilities.workspace_trust_preanswered``). Shares the ``["harness-labels"]``
+ * request with every other catalog hook, so reading it costs no extra fetch.
+ */
+export function useWorkspaceTrustPreAnsweredHarnesses(enabled = true): ReadonlySet<string> {
+  return useHarnessCatalog(
+    (c) => c.workspaceTrustPreAnsweredHarnesses,
+    NO_WORKSPACE_TRUST_PRE_ANSWERED_HARNESSES,
+    enabled,
+  );
+}
+
+const NO_FACTORY_ROLE_MODES: Readonly<Record<string, string>> = {};
+
+/**
+ * Native harness → the default mode its Factory roles launch in, as the server
+ * declares it; `undefined` while the catalog loads. Empty on a server that
+ * declares none, when the read fails, and when `enabled` is false.
+ */
+export function useFactoryRoleModes(enabled = true): Readonly<Record<string, string>> | undefined {
+  const { data, isError } = useHarnessCatalogQuery((c) => c.factoryRoleModes, enabled);
+  if (data !== undefined) return data;
+  return enabled && !isError ? undefined : NO_FACTORY_ROLE_MODES;
+}
+
+const NO_EFFORT_FAMILIES: Record<string, string> = {};
+
+/** harness id → declared effort family, from ``/v1/harnesses`` ``capabilities.effort``. */
+export function useHarnessEffortFamilies(enabled = true): Record<string, string> {
+  return useHarnessCatalog((c) => c.effortFamilies, NO_EFFORT_FAMILIES, enabled);
+}
+
 /**
  * Capitalize the first letter of an agent name for display, e.g.
  * ``"polly"`` → ``"Polly"``. Server agent names are lowercase slugs;
@@ -181,4 +281,24 @@ export function useAcpHarnessIds(enabled = true): ReadonlySet<string> {
 export function capitalizeAgentName(name: string): string {
   if (name.length === 0) return name;
   return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/** A harness or wrapper's product name without a catalog request. */
+export function harnessDisplayName(
+  harness: string | null | undefined,
+  agentName?: string | null,
+): string | null {
+  const native = nativeCodingAgentForAvailableAgent({
+    name: agentName ?? harness ?? "",
+    harness: harness ?? null,
+  });
+  if (native) return native.displayName;
+  const value = harness?.trim() || agentName?.trim();
+  if (!value) return null;
+  if (isAutoHarness(value)) return SMART_ROUTING_LABEL;
+  if (Object.hasOwn(BRAIN_HARNESS_LABELS, value)) return BRAIN_HARNESS_LABELS[value];
+  if (!harness?.trim() && !/[-_:]/.test(value)) return capitalizeAgentName(value);
+  if (value === "openai-agents") return "OpenAI Agents";
+  const slug = value.startsWith("acp:") ? value.slice(4) : value;
+  return slug.replace(/[-_:]+/g, " ").replace(/\b\w/g, (letter) => letter.toUpperCase());
 }

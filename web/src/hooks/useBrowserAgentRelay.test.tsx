@@ -1,10 +1,12 @@
 import { renderHook } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { ReactNode } from "react";
+import type * as NativeBridge from "@/lib/nativeBridge";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // supportsBrowser gates the whole relay; force it true so the hook registers.
-vi.mock("@/lib/nativeBridge", () => ({
+vi.mock("@/lib/nativeBridge", async (importOriginal) => ({
+  ...(await importOriginal<typeof NativeBridge>()),
   isElectronShell: () => true,
   supportsBrowser: () => true,
 }));
@@ -14,6 +16,7 @@ vi.mock("@/lib/nativeBridge", () => ({
 const authenticatedFetch = vi.fn();
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: (...args: unknown[]) => authenticatedFetch(...args),
+  getCurrentUserId: () => "ada@example.com",
 }));
 const getSessionSlim = vi.fn();
 vi.mock("@/lib/sessionsApi", () => ({
@@ -22,9 +25,19 @@ vi.mock("@/lib/sessionsApi", () => ({
 import { setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import { readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
 
-import { emitBrowserActionRequest } from "@/lib/browserActionBus";
+import { emitBrowserActionRequest, onBrowserActionSettled } from "@/lib/browserActionBus";
 import type { BrowserActionRequestEvent } from "@/lib/events";
-import { useBrowserAgentRelay } from "./useBrowserAgentRelay";
+import { MAC_CHROME_CONSENT_PENDING_ERROR, useBrowserAgentRelay } from "./useBrowserAgentRelay";
+import {
+  MAC_CHROME_REVOKED_ERROR,
+  noteMacChromeRevoked,
+  onEmbeddedFallback,
+  onMacChromeAction,
+} from "@/lib/macChrome";
+import { AGENT_ACTION_EXPIRED_ERROR } from "@/components/BrowserPane/agentTools/deadline";
+import { writeBrowserAgentToolsEnabled } from "@/components/BrowserPane/agentTools/preferences";
+import { fetchSessionHostId } from "@/lib/fetchSessionHostId";
+import legacyActions from "../../electron/test/fixtures/browserActions-v0.18.json";
 
 const CONV = "conv_relay";
 const renderRelay = (visibleId: string | null | undefined = CONV, client = new QueryClient()) => {
@@ -58,10 +71,11 @@ function jsonResponse(body: unknown, ok = true): Response {
 function installBridge(overrides: Record<string, unknown> = {}) {
   const bridge = {
     browserOpenOrNavigate: vi.fn().mockResolvedValue({ ok: true, created: true }),
+    browserHasView: vi.fn().mockResolvedValue({ exists: true, hostIsThisMachine: false }),
     browserScreenshot: vi
       .fn()
       .mockResolvedValue({ ok: true, dataUrl: "data:image/png;base64,AAA" }),
-    browserExecute: vi.fn().mockResolvedValue({ ok: true, result: "ok" }),
+    browserPerformAction: vi.fn().mockResolvedValue({ ok: true, result: "ok" }),
     ...overrides,
   };
   (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop = bridge;
@@ -95,11 +109,6 @@ async function runAction(
 
 /** The claim_token the winning-claim response carries in most tests. */
 const WON = jsonResponse({ claimed: true, claim_token: "tok_1" });
-
-/** Parse the JS string passed to browserExecute for the Nth call. */
-function executedJs(bridge: { browserExecute: ReturnType<typeof vi.fn> }, n = 0): string {
-  return bridge.browserExecute.mock.calls[n][1] as string;
-}
 
 /** Read the result body POSTed back for the last action_result call. */
 function postedResult(): Record<string, unknown> {
@@ -181,6 +190,97 @@ describe("useBrowserAgentRelay — claim-first protocol", () => {
     const body = postedResult();
     expect(body.claim_token).toBe("tok_1");
     expect((body.result as { ok: boolean }).ok).toBe(true);
+  });
+
+  it("tells this window how an action it ran ended, with the result it posts", async () => {
+    installBridge();
+    authenticatedFetch.mockResolvedValueOnce(WON).mockResolvedValueOnce(jsonResponse({}));
+    const settled = vi.fn();
+    const stop = onBrowserActionSettled(settled);
+    const event = actionEvent("navigate", { url: "https://example.com" });
+
+    await runAction(event);
+    stop();
+
+    expect(settled).toHaveBeenCalledOnce();
+    expect(settled).toHaveBeenCalledWith(event, CONV, postedResult().result);
+  });
+
+  it("keeps the consent continuation token when a newer navigation finishes during host refresh", async () => {
+    let resolveFresh!: (session: unknown) => void;
+    const fresh = new Promise((resolve) => {
+      resolveFresh = resolve;
+    });
+    const session = { id: CONV, hostId: "host-a", parentSessionId: null };
+    getSessionSlim.mockResolvedValueOnce(session).mockReturnValue(fresh);
+    authenticatedFetch.mockResolvedValueOnce(WON).mockResolvedValue(jsonResponse({}));
+    let first = true;
+    let currentToken = "consent-a";
+    let loaded = "";
+    const bridge = installBridge({
+      browserOpenOrNavigate: vi.fn(
+        async (
+          _viewId: string,
+          url: string,
+          _bounds?: unknown,
+          opts?: NativeBridge.BrowserHostOptions,
+        ) => {
+          if (first) {
+            first = false;
+            return { ok: false, retryWithFreshHost: true, navigationRetryToken: currentToken };
+          }
+          if (opts?.navigationRetryToken && opts.navigationRetryToken !== currentToken) {
+            return { ok: false, error: "navigation superseded or closed" };
+          }
+          currentToken = "newer";
+          loaded = url;
+          return { ok: true };
+        },
+      ),
+    });
+    const pending = runAction(actionEvent("navigate", { url: "http://localhost:5173" }));
+    await vi.waitFor(() => expect(getSessionSlim).toHaveBeenCalledTimes(2));
+    await bridge.browserOpenOrNavigate(CONV, "https://example.com/newer", undefined, {});
+    resolveFresh(session);
+    await pending;
+    expect(bridge.browserOpenOrNavigate).toHaveBeenLastCalledWith(
+      CONV,
+      "http://localhost:5173",
+      undefined,
+      expect.objectContaining({ navigationRetryToken: "consent-a" }),
+    );
+    expect(postedResult().result).toEqual({ ok: false, error: "navigation superseded or closed" });
+    expect(loaded).toBe("https://example.com/newer");
+  });
+
+  it("tells this window when an action it ran failed, with the error it posts", async () => {
+    installBridge({
+      browserOpenOrNavigate: vi.fn().mockResolvedValue({ ok: false, error: "blocked host" }),
+    });
+    authenticatedFetch.mockResolvedValueOnce(WON).mockResolvedValueOnce(jsonResponse({}));
+    const settled = vi.fn();
+    const stop = onBrowserActionSettled(settled);
+    const event = actionEvent("navigate", { url: "https://example.com" });
+
+    await runAction(event);
+    stop();
+
+    const posted = postedResult().result as { ok: boolean; error?: string };
+    expect(posted).toMatchObject({ ok: false });
+    expect(settled).toHaveBeenCalledOnce();
+    expect(settled).toHaveBeenCalledWith(event, CONV, posted);
+  });
+
+  it("says nothing of an action another window claimed", async () => {
+    installBridge();
+    authenticatedFetch.mockResolvedValueOnce(jsonResponse({ claimed: false }));
+    const settled = vi.fn();
+    const stop = onBrowserActionSettled(settled);
+
+    await runAction(actionEvent("screenshot"), { expectResult: false });
+    stop();
+
+    expect(settled).not.toHaveBeenCalled();
   });
 
   it("routes claim, dispatch, and result to the delivering conversation, not the mounted one", async () => {
@@ -302,6 +402,7 @@ describe("useBrowserAgentRelay — action dispatch", () => {
       actionEvent("navigate", {
         url: "http://localhost:5173",
         sourceHostId: "forged",
+        sessionHostProtocol: 1,
         isArca: true,
       }),
       { source: "conv_background_A" },
@@ -314,14 +415,50 @@ describe("useBrowserAgentRelay — action dispatch", () => {
         force: true,
         agent: true,
         sourceHostId: "arca-host",
+        sessionHostProtocol: 1,
         rememberedArcaHostId: "arca-host",
       },
     );
     expect(getSessionSlim.mock.calls.map(([id]) => id)).toEqual(["conv_background_A", "parent"]);
   });
 
-  it("corrects a mismatched remembered Arca host after an authorized preview retry", async () => {
-    const bridge = installBridge();
+  it.each([
+    { name: "recovery", response: { ok: true }, remembersHost: true, onMacChrome: false },
+    {
+      name: "SSH",
+      response: { ok: true, sshPreviewHost: true },
+      remembersHost: false,
+      onMacChrome: false,
+    },
+    {
+      name: "trusted remote",
+      response: { ok: true, trustedRemotePreviewHost: true },
+      remembersHost: false,
+      onMacChrome: false,
+    },
+    // On Mac Chrome, localhost is the Mac's own: nothing of the session's host is remembered.
+    { name: "on Mac Chrome", response: { ok: true }, remembersHost: false, onMacChrome: true },
+    // An older desktop's Mac Chrome (no loopbackAnyHost) opens the Mac's localhost as well.
+    {
+      name: "on an older desktop's Mac Chrome",
+      response: { ok: true },
+      remembersHost: false,
+      onMacChrome: "older",
+    },
+  ])("isolates preview identity: $name", async ({ response, remembersHost, onMacChrome }) => {
+    // The Mac Chrome suite's device: this desktop's id is read once per page.
+    const device = "mac-11111111-2222-3333-4444-555555555555";
+    const macChrome = {
+      version: 1,
+      loopbackAnyHost: onMacChrome === "older" ? undefined : true,
+      deviceId: vi.fn().mockResolvedValue(device),
+      consent: vi.fn().mockResolvedValue(true),
+      agent: vi.fn().mockResolvedValue(response),
+    };
+    const bridge = installBridge({
+      browserOpenOrNavigate: vi.fn().mockResolvedValue(response),
+      ...(onMacChrome ? { macChrome } : {}),
+    });
     const client = new QueryClient();
     client.setQueryData(
       ["hosts", { includeSandbox: false }],
@@ -342,10 +479,30 @@ describe("useBrowserAgentRelay — action dispatch", () => {
       parentSessionId: null,
     });
 
-    await runAction(actionEvent("navigate", { url: "http://localhost:5173" }), {
-      client,
-      source: "conv_background_A",
-    });
+    const storageBefore = { ...localStorage };
+    const navigate = actionEvent("navigate", { url: "http://localhost:5173" });
+    await runAction(
+      onMacChrome ? { ...navigate, macChromeEligible: true, boundDevice: device } : navigate,
+      { client, source: "conv_background_A" },
+    );
+    if (onMacChrome) {
+      expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+      expect(macChrome.agent).toHaveBeenCalledWith(
+        expect.objectContaining({ op: "navigate", url: "http://localhost:5173" }),
+      );
+      const [request] = macChrome.agent.mock.calls[0];
+      if (onMacChrome === "older") {
+        // It gets the session's host, the remembered one included, as before.
+        expect(request.hostOptions).toMatchObject({
+          sourceHostId: expect.any(String),
+          rememberedHostId: "remembered-host-a",
+        });
+      } else {
+        expect(request).not.toHaveProperty("hostOptions");
+      }
+      expect({ ...localStorage }).toEqual(storageBefore);
+      return;
+    }
 
     expect(bridge.browserOpenOrNavigate).toHaveBeenCalledWith(
       "conv_background_A",
@@ -355,10 +512,15 @@ describe("useBrowserAgentRelay — action dispatch", () => {
         force: true,
         agent: true,
         sourceHostId: "actual-arca-host-b",
+        sessionHostProtocol: 1,
         rememberedArcaHostId: "remembered-host-a",
         sourceIsArcaHost: true,
       },
     );
+    if (!remembersHost) {
+      expect({ ...localStorage }).toEqual(storageBefore);
+      return;
+    }
     expect(readArcaHostId()).toBe("actual-arca-host-b");
   });
 
@@ -378,32 +540,37 @@ describe("useBrowserAgentRelay — action dispatch", () => {
       "conv_background_A",
       "http://localhost:5173",
       undefined,
-      { force: true, agent: true, sourceHostId: "other-host" },
+      { force: true, agent: true, sourceHostId: "other-host", sessionHostProtocol: 1 },
     );
   });
 
-  it("uses an authoritative cached child snapshot without refetching or trusting parent hints", async () => {
+  it("uses the current remote host after a move despite another window's cached local host", async () => {
     const bridge = installBridge();
     const client = new QueryClient();
     client.setQueryData(["session", "conv_background_A"], {
       id: "conv_background_A",
-      hostId: "other-host",
+      hostId: "local-host",
       parentSessionId: "parent",
     });
     setSessionHost("parent", "arca-host");
     setSessionParent("conv_background_A", "parent");
+    getSessionSlim.mockResolvedValue({
+      id: "conv_background_A",
+      hostId: "remote-host",
+      parentSessionId: "parent",
+    });
     renderRelay(CONV, client);
     emitBrowserActionRequest(
       actionEvent("navigate", { url: "http://localhost:5173" }),
       "conv_background_A",
     );
     await vi.waitFor(() => expect(postedResult().result).toHaveProperty("ok", true));
-    expect(getSessionSlim).not.toHaveBeenCalled();
+    expect(getSessionSlim).toHaveBeenCalledExactlyOnceWith("conv_background_A");
     expect(bridge.browserOpenOrNavigate).toHaveBeenCalledWith(
       "conv_background_A",
       "http://localhost:5173",
       undefined,
-      { force: true, agent: true, sourceHostId: "other-host" },
+      { force: true, agent: true, sourceHostId: "remote-host", sessionHostProtocol: 1 },
     );
   });
 
@@ -423,11 +590,11 @@ describe("useBrowserAgentRelay — action dispatch", () => {
       CONV,
       "http://localhost:5173",
       undefined,
-      { force: true, agent: true, sourceHostId: "other-host" },
+      { force: true, agent: true, sourceHostId: "other-host", sessionHostProtocol: 1 },
     );
   });
 
-  it("inherits only through authoritative hostless hops and reuses cached ancestor snapshots", async () => {
+  it("revalidates every hostless ancestry hop despite cached ancestor snapshots", async () => {
     const bridge = installBridge();
     const client = new QueryClient();
     client.setQueryData(["session", "middle"], {
@@ -440,25 +607,23 @@ describe("useBrowserAgentRelay — action dispatch", () => {
       hostId: "arca-host",
       parentSessionId: null,
     });
-    const fetchQuery = vi.spyOn(client, "fetchQuery");
     setSessionParent(CONV, "middle");
     setSessionParent("middle", "root");
     setSessionHost("root", "arca-host");
-    getSessionSlim.mockResolvedValue({ id: CONV, hostId: null, parentSessionId: "middle" });
+    getSessionSlim.mockImplementation(async (id: string) => ({
+      id,
+      hostId: id === "root" ? "arca-host" : null,
+      parentSessionId: id === CONV ? "middle" : id === "middle" ? "root" : null,
+    }));
     renderRelay(CONV, client);
     emitBrowserActionRequest(actionEvent("navigate", { url: "http://localhost:5173" }), CONV);
     await vi.waitFor(() => expect(postedResult().result).toHaveProperty("ok", true));
-    expect(fetchQuery.mock.calls.map(([query]) => query.queryKey)).toEqual([
-      ["session", CONV],
-      ["session", "middle"],
-      ["session", "root"],
-    ]);
-    expect(getSessionSlim.mock.calls.map(([id]) => id)).toEqual([CONV]);
+    expect(getSessionSlim.mock.calls.map(([id]) => id)).toEqual([CONV, "middle", "root"]);
     expect(bridge.browserOpenOrNavigate).toHaveBeenCalledWith(
       CONV,
       "http://localhost:5173",
       undefined,
-      { force: true, agent: true, sourceHostId: "arca-host" },
+      { force: true, agent: true, sourceHostId: "arca-host", sessionHostProtocol: 1 },
     );
   });
 
@@ -525,42 +690,47 @@ describe("useBrowserAgentRelay — action dispatch", () => {
     );
   });
 
-  it("keeps source-host resolution alive across visible-session switches", async () => {
-    const bridge = installBridge();
-    let resolveHost!: (source: unknown) => void;
-    getSessionSlim.mockImplementation((id: string) =>
-      id === "parent"
-        ? new Promise((resolve) => {
-            resolveHost = resolve;
-          })
-        : Promise.resolve({ id, hostId: null, parentSessionId: "parent" }),
-    );
-    const hook = renderRelay();
-    emitBrowserActionRequest(
-      actionEvent("navigate", { url: "http://localhost:5173" }),
-      "conv_background_A",
-    );
-    await vi.waitFor(() => expect(getSessionSlim).toHaveBeenCalledWith("parent"));
-    hook.rerender({ id: "conv_visible_B" });
-    setSessionHost("conv_visible_B", "local-host");
-    resolveHost({ id: "parent", hostId: "arca-host", parentSessionId: null });
-    await vi.waitFor(() =>
-      expect(postedResult().result).toEqual({
-        ok: true,
-        data: { final_url: "http://localhost:5173" },
-      }),
-    );
-    expect(getSessionSlim.mock.calls.map(([id]) => id)).toEqual(["conv_background_A", "parent"]);
-    expect(bridge.browserOpenOrNavigate).toHaveBeenCalledWith(
-      "conv_background_A",
-      "http://localhost:5173",
-      undefined,
-      { force: true, agent: true, sourceHostId: "arca-host" },
-    );
-    expect(authenticatedFetch.mock.calls[1][0]).toContain(
-      "/v1/sessions/conv_background_A/browser/action_result/",
-    );
-  });
+  it.each(["source", "ancestor"])(
+    "keeps a pending %s lookup tied to its source across visible-session switches",
+    async (pendingHop) => {
+      const bridge = installBridge();
+      let resolvePending!: (host: unknown) => void;
+      const pending = new Promise((resolve) => {
+        resolvePending = resolve;
+      });
+      const sourceId = "conv_background_A";
+      const pendingId = pendingHop === "source" ? sourceId : "parent";
+      getSessionSlim.mockImplementation((id: string) =>
+        id === pendingId
+          ? pending
+          : Promise.resolve({ id, hostId: null, parentSessionId: "parent" }),
+      );
+      const hook = renderRelay();
+      emitBrowserActionRequest(actionEvent("navigate", { url: "http://localhost:5173" }), sourceId);
+      await vi.waitFor(() => expect(getSessionSlim).toHaveBeenCalledWith(pendingId));
+      hook.rerender({ id: "conv_visible_B" });
+      setSessionHost("conv_visible_B", "local-host");
+      resolvePending({ id: pendingId, hostId: "arca-host", parentSessionId: null });
+      await vi.waitFor(() =>
+        expect(postedResult().result).toEqual({
+          ok: true,
+          data: { final_url: "http://localhost:5173" },
+        }),
+      );
+      expect(getSessionSlim.mock.calls.map(([id]) => id)).toEqual(
+        pendingHop === "source" ? [sourceId] : [sourceId, "parent"],
+      );
+      expect(bridge.browserOpenOrNavigate).toHaveBeenCalledWith(
+        sourceId,
+        "http://localhost:5173",
+        undefined,
+        { force: true, agent: true, sourceHostId: "arca-host", sessionHostProtocol: 1 },
+      );
+      expect(authenticatedFetch.mock.calls[1][0]).toContain(
+        "/v1/sessions/conv_background_A/browser/action_result/",
+      );
+    },
+  );
 
   it("does not dispatch a stale metadata resolution after relay unmount", async () => {
     const bridge = installBridge();
@@ -583,33 +753,6 @@ describe("useBrowserAgentRelay — action dispatch", () => {
       }),
     );
     expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
-  });
-
-  it("keeps the authoritative source lookup alive across visible-session switches", async () => {
-    const bridge = installBridge();
-    let resolve!: (source: unknown) => void;
-    getSessionSlim.mockImplementation(
-      () =>
-        new Promise((r) => {
-          resolve = r;
-        }),
-    );
-    const hook = renderRelay();
-    emitBrowserActionRequest(
-      actionEvent("navigate", { url: "http://localhost:5173" }),
-      "conv_background_A",
-    );
-    await vi.waitFor(() => expect(getSessionSlim).toHaveBeenCalledWith("conv_background_A"));
-    hook.rerender({ id: "conv_visible_B" });
-    setSessionHost("conv_visible_B", "local-host");
-    resolve({ id: "conv_background_A", hostId: "arca-host", parentSessionId: null });
-    await vi.waitFor(() => expect(postedResult().result).toHaveProperty("ok", true));
-    expect(bridge.browserOpenOrNavigate).toHaveBeenCalledWith(
-      "conv_background_A",
-      "http://localhost:5173",
-      undefined,
-      { force: true, agent: true, sourceHostId: "arca-host" },
-    );
   });
 
   it("navigate: reports the final_url and marks it agent+force", async () => {
@@ -653,54 +796,60 @@ describe("useBrowserAgentRelay — action dispatch", () => {
 
   it("snapshot: parses the executed JSON tree", async () => {
     const bridge = installBridge({
-      browserExecute: vi
+      browserPerformAction: vi
         .fn()
         .mockResolvedValue({ ok: true, result: JSON.stringify({ snapshot_id: "s1", tree: "x" }) }),
     });
     await runAction(actionEvent("snapshot"));
-    // The snapshot JS is the fixed SNAPSHOT_JS constant (walks the DOM).
-    expect(executedJs(bridge)).toContain("__omni_refs__");
+    expect(bridge.browserPerformAction).toHaveBeenCalledWith("conv_relay", "snapshot", undefined);
     expect((postedResult().result as { data: { snapshot_id: string } }).data.snapshot_id).toBe(
       "s1",
     );
   });
 
   it("snapshot: reports a parse error on non-JSON output", async () => {
-    installBridge({ browserExecute: vi.fn().mockResolvedValue({ ok: true, result: "not json" }) });
+    installBridge({
+      browserPerformAction: vi.fn().mockResolvedValue({ ok: true, result: "not json" }),
+    });
     await runAction(actionEvent("snapshot"));
     expect((postedResult().result as { error: string }).error).toMatch(/snapshot parse failed/);
   });
 
-  it("click by ref: validates snapshot_id and clicks the resolved element", async () => {
-    const bridge = installBridge();
-    await runAction(actionEvent("click", { ref: 7, snapshot_id: "snap-9" }));
-    const js = executedJs(bridge);
-    expect(js).toContain('__omni_snapshot_id__ !== "snap-9"');
-    expect(js).toContain("__omni_refs__");
-    expect(js).toContain("el.click()");
-    expect((postedResult().result as { ok: boolean }).ok).toBe(true);
+  it.each(legacyActions.requests)(
+    "supports an older desktop's $action transport with its frozen template",
+    async ({ action, args, script }) => {
+      const browserExecute = vi.fn().mockResolvedValue({ ok: true, result: "{}" });
+      installBridge({ browserPerformAction: undefined, browserExecute });
+      await runAction(actionEvent(action, args));
+      expect(browserExecute).toHaveBeenCalledWith(CONV, script);
+      expect(postedResult().result).toMatchObject({ ok: true });
+    },
+  );
+
+  it("prefers typed actions when a desktop also offers legacy compatibility", async () => {
+    const browserExecute = vi.fn();
+    const bridge = installBridge({ browserExecute });
+    await runAction(actionEvent("click", { ref: 1 }));
+    expect(bridge.browserPerformAction).toHaveBeenCalledWith(CONV, "click", { ref: 1 });
+    expect(browserExecute).not.toHaveBeenCalled();
   });
 
-  it("click by selector: resolves via querySelector (neutral selector, JSON-escaped)", async () => {
+  it.each([
+    { action: "click", args: { ref: 7, snapshot_id: "snap-9" } },
+    { action: "click", args: { selector: "button.submit" } },
+    { action: "type", args: { ref: 3, text: "hello" } },
+  ])("forwards $action with $args and returns its result", async ({ action, args }) => {
     const bridge = installBridge();
-    await runAction(actionEvent("click", { selector: "button.submit" }));
-    const js = executedJs(bridge);
-    expect(js).toContain('document.querySelector("button.submit")');
-  });
-
-  it("type: sets the value via the native setter and dispatches input/change", async () => {
-    const bridge = installBridge();
-    await runAction(actionEvent("type", { ref: 3, text: "hello" }));
-    const js = executedJs(bridge);
-    expect(js).toContain('"hello"'); // text JSON-escaped into the payload
-    expect(js).toContain("input");
-    expect(js).toContain("change");
+    await runAction(actionEvent(action, args));
+    expect(bridge.browserPerformAction).toHaveBeenCalledWith("conv_relay", action, args);
     expect((postedResult().result as { ok: boolean }).ok).toBe(true);
   });
 
   it("click: surfaces the in-page execute error", async () => {
     installBridge({
-      browserExecute: vi.fn().mockResolvedValue({ ok: false, error: "selector not found: x" }),
+      browserPerformAction: vi
+        .fn()
+        .mockResolvedValue({ ok: false, error: "selector not found: x" }),
     });
     await runAction(actionEvent("click", { selector: "x" }));
     expect((postedResult().result as { error: string }).error).toBe("selector not found: x");
@@ -714,17 +863,9 @@ describe("useBrowserAgentRelay — action dispatch", () => {
     );
   });
 
-  it("missing bridge method → 'does not support the browser pane'", async () => {
-    installBridge({ browserExecute: undefined });
-    await runAction(actionEvent("snapshot"));
-    expect((postedResult().result as { error: string }).error).toMatch(
-      /does not support the browser pane/,
-    );
-  });
-
-  it("type: missing execute bridge → 'does not support the browser pane'", async () => {
-    installBridge({ browserExecute: undefined });
-    await runAction(actionEvent("type", { ref: 1, text: "x" }));
+  it.each(["snapshot", "click", "type"])("%s: missing browser action bridge", async (action) => {
+    installBridge({ browserPerformAction: undefined });
+    await runAction(actionEvent(action, { ref: 1, text: "x" }));
     expect((postedResult().result as { error: string }).error).toMatch(
       /does not support the browser pane/,
     );
@@ -740,7 +881,7 @@ describe("useBrowserAgentRelay — action dispatch", () => {
 
   it("dispatch surfaces a thrown in-page/IPC error as {ok:false} (outer catch)", async () => {
     installBridge({
-      browserExecute: vi.fn().mockRejectedValue(new Error("execute blew up")),
+      browserPerformAction: vi.fn().mockRejectedValue(new Error("execute blew up")),
     });
     await runAction(actionEvent("click", { selector: "x" }));
     expect((postedResult().result as { ok: boolean; error: string }).error).toBe("execute blew up");
@@ -779,5 +920,884 @@ describe("useBrowserAgentRelay — result POST resilience", () => {
     await Promise.resolve();
 
     expect(authenticatedFetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("useBrowserAgentRelay — privileged reads", () => {
+  beforeEach(() => authenticatedFetch.mockResolvedValue(WON));
+
+  it.each(
+    ["screenshot", "snapshot", "click", "type"].flatMap((action) => [
+      { action, privilege: { hostIsThisMachine: true } },
+      { action, privilege: { hostIsThisMachine: false, sshPreviewHost: true } },
+      { action, privilege: { hostIsThisMachine: false, trustedRemotePreviewHost: true } },
+    ]),
+  )(
+    "fetches a fresh host for $action after a privileged navigation ($privilege)",
+    async ({ action, privilege }) => {
+      const bridge = installBridge({
+        browserOpenOrNavigate: vi.fn().mockResolvedValue({ ok: true, ...privilege }),
+        browserHasView: vi.fn().mockResolvedValue({ exists: true, ...privilege }),
+        browserPerformAction: vi.fn().mockResolvedValue({ ok: true, result: "{}" }),
+      });
+      const client = new QueryClient();
+      client.setQueryData(["session", CONV], {
+        id: CONV,
+        hostId: "local-host",
+        parentSessionId: null,
+      });
+      getSessionSlim.mockResolvedValue({ id: CONV, hostId: "local-host", parentSessionId: null });
+      renderRelay(CONV, client);
+      emitBrowserActionRequest(
+        actionEvent("navigate", { url: "http://127.0.0.1:5173" }, "nav"),
+        CONV,
+      );
+      await vi.waitFor(() => expect(postedResult().result).toHaveProperty("ok", true));
+      expect(getSessionSlim).toHaveBeenCalledExactlyOnceWith(CONV);
+      getSessionSlim.mockResolvedValue({ id: CONV, hostId: "remote-host", parentSessionId: null });
+      emitBrowserActionRequest(actionEvent(action, { ref: "e1", text: "hello" }, "read"), CONV);
+      const opts = {
+        sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+        trustedRemotePreviewProtocol: 1,
+        sourceHostId: "remote-host",
+      };
+      await vi.waitFor(() => {
+        if (action === "screenshot")
+          expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV, opts);
+        else
+          expect(bridge.browserPerformAction).toHaveBeenCalledWith(
+            CONV,
+            action,
+            action === "snapshot" ? undefined : { ref: "e1", text: "hello" },
+            opts,
+          );
+      });
+      expect(getSessionSlim).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("a second window with stale cached metadata sends the current host for an existing local view", async () => {
+    const browserHasView = vi.fn().mockResolvedValue({ exists: true, hostIsThisMachine: true });
+    const bridge = installBridge({ browserHasView });
+    const firstClient = new QueryClient();
+    firstClient.setQueryData(["session", CONV], {
+      id: CONV,
+      hostId: "local-host",
+      parentSessionId: null,
+    });
+    const firstWindow = renderRelay(CONV, firstClient);
+    firstWindow.unmount();
+    const secondClient = new QueryClient();
+    secondClient.setQueryData(["session", CONV], firstClient.getQueryData(["session", CONV]));
+    getSessionSlim.mockResolvedValue({ id: CONV, hostId: "remote-host", parentSessionId: null });
+    await runAction(actionEvent("screenshot"), { client: secondClient });
+    expect(browserHasView).toHaveBeenCalledWith(CONV);
+    expect(getSessionSlim).toHaveBeenCalledExactlyOnceWith(CONV);
+    expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV, {
+      sessionHostProtocol: 1,
+      sshPreviewProtocol: 1,
+      trustedRemotePreviewProtocol: 1,
+      sourceHostId: "remote-host",
+    });
+  });
+
+  it.each([{ exists: true, hostIsThisMachine: false }, { exists: false }])(
+    "skips host revalidation for view status %j",
+    async (status) => {
+      const bridge = installBridge({ browserHasView: vi.fn().mockResolvedValue(status) });
+      renderRelay();
+      emitBrowserActionRequest(actionEvent("screenshot", {}, "screen"), CONV);
+      await vi.waitFor(() =>
+        expect(bridge.browserScreenshot).toHaveBeenCalledExactlyOnceWith(CONV),
+      );
+      emitBrowserActionRequest(actionEvent("click", { ref: "e1" }, "click"), CONV);
+      await vi.waitFor(() =>
+        expect(bridge.browserPerformAction).toHaveBeenCalledExactlyOnceWith(CONV, "click", {
+          ref: "e1",
+        }),
+      );
+      expect(getSessionSlim).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["screenshot", "snapshot", "click", "type"])(
+    "retries %s once with fresh host options if the view becomes local after the probe",
+    async (action) => {
+      const error = "Current session host is required to read this browser view";
+      const call = vi.fn().mockResolvedValueOnce({ ok: false, error }).mockResolvedValue({
+        ok: true,
+        result: "{}",
+        dataUrl: "data:image/png;base64,AAA",
+      });
+      installBridge({ browserScreenshot: call, browserPerformAction: call });
+      getSessionSlim.mockResolvedValue({ id: CONV, hostId: "fresh-host", parentSessionId: null });
+      await runAction(actionEvent(action));
+      expect(call).toHaveBeenCalledTimes(2);
+      expect(call.mock.calls[0]).toEqual(
+        action === "screenshot" ? [CONV] : [CONV, action, action === "snapshot" ? undefined : {}],
+      );
+      expect(call.mock.calls[1].at(-1)).toEqual({
+        sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+        trustedRemotePreviewProtocol: 1,
+        sourceHostId: "fresh-host",
+      });
+      expect(getSessionSlim).toHaveBeenCalledExactlyOnceWith(CONV);
+      expect(postedResult().result).toHaveProperty("ok", true);
+    },
+  );
+
+  it("does not retry a desktop action after unmount during the retry host lookup", async () => {
+    const browserScreenshot = vi.fn().mockResolvedValue({
+      ok: false,
+      error: "Current session host is required to read this browser view",
+    });
+    const bridge = installBridge({ browserScreenshot });
+    let resolveHost!: (source: unknown) => void;
+    getSessionSlim.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveHost = resolve;
+        }),
+    );
+    const hook = renderRelay();
+    emitBrowserActionRequest(actionEvent("screenshot"), CONV);
+    await vi.waitFor(() => expect(getSessionSlim).toHaveBeenCalledExactlyOnceWith(CONV));
+    expect(browserScreenshot).toHaveBeenCalledExactlyOnceWith(CONV);
+    hook.unmount();
+    resolveHost({ id: CONV, hostId: "local-host", parentSessionId: null });
+    await vi.waitFor(() =>
+      expect(postedResult().result).toEqual({
+        ok: false,
+        error: "browser relay context changed",
+      }),
+    );
+    expect(browserScreenshot).toHaveBeenCalledExactlyOnceWith(CONV);
+    expect(bridge.browserPerformAction).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      privileged: false,
+      error: "Current session host is required to read this browser view",
+      calls: 2,
+    },
+    {
+      privileged: true,
+      error: "Current session host is required to read this browser view",
+      calls: 1,
+    },
+    { privileged: false, error: "different error", calls: 1 },
+  ])(
+    "does not loop or retry unrelated/already validated failures: %j",
+    async ({ privileged, error, calls }) => {
+      const browserScreenshot = vi.fn().mockResolvedValue({ ok: false, error });
+      installBridge({
+        browserScreenshot,
+        browserHasView: vi.fn().mockResolvedValue({ exists: true, hostIsThisMachine: privileged }),
+      });
+      await runAction(actionEvent("screenshot"));
+      expect(browserScreenshot).toHaveBeenCalledTimes(calls);
+      expect(getSessionSlim).toHaveBeenCalledTimes(privileged || calls === 2 ? 1 : 0);
+      expect(postedResult().result).toEqual({ ok: false, error });
+    },
+  );
+
+  it("omits host options when a navigation lookup fails", async () => {
+    const bridge = installBridge();
+    setSessionHost(CONV, "stale-local-host");
+    getSessionSlim.mockRejectedValue(new Error("session unavailable"));
+    await runAction(actionEvent("navigate", { url: "https://example.com" }));
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalledExactlyOnceWith(
+      CONV,
+      "https://example.com",
+      undefined,
+      { force: true, agent: true },
+    );
+  });
+
+  it.each([16, 17])("bounds host resolution with the binding at hop %i", async (hostHop) => {
+    const bridge = installBridge();
+    getSessionSlim.mockImplementation((id: string) => {
+      const hop = id === CONV ? 1 : Number(id.slice("ancestor-".length));
+      return Promise.resolve({
+        id,
+        hostId: hop === hostHop ? "local-host" : null,
+        parentSessionId: `ancestor-${hop + 1}`,
+      });
+    });
+    await runAction(actionEvent("navigate", { url: "https://example.com" }));
+    expect(getSessionSlim).toHaveBeenCalledTimes(16);
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalledExactlyOnceWith(
+      CONV,
+      "https://example.com",
+      undefined,
+      {
+        force: true,
+        agent: true,
+        ...(hostHop === 16 ? { sourceHostId: "local-host", sessionHostProtocol: 1 } : {}),
+      },
+    );
+  });
+
+  it("sends an explicit unknown host when fresh resolution fails", async () => {
+    const bridge = installBridge({
+      browserHasView: vi.fn().mockResolvedValue({ exists: true, hostIsThisMachine: true }),
+    });
+    getSessionSlim.mockRejectedValue(new Error("session unavailable"));
+    await runAction(actionEvent("screenshot"));
+    expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV, {
+      sessionHostProtocol: 1,
+      sshPreviewProtocol: 1,
+      trustedRemotePreviewProtocol: 1,
+      sourceHostId: null,
+    });
+  });
+
+  it("revalidates the host when the view privilege probe rejects", async () => {
+    const bridge = installBridge({
+      browserHasView: vi.fn().mockRejectedValue(new Error("view unavailable")),
+    });
+    const client = new QueryClient();
+    client.setQueryData(["session", CONV], {
+      id: CONV,
+      hostId: "local-host",
+      parentSessionId: null,
+    });
+    getSessionSlim.mockResolvedValue({ id: CONV, hostId: "remote-host", parentSessionId: null });
+    await runAction(actionEvent("screenshot"), { client });
+    expect(getSessionSlim).toHaveBeenCalledExactlyOnceWith(CONV);
+    expect(bridge.browserScreenshot).toHaveBeenCalledWith(CONV, {
+      sessionHostProtocol: 1,
+      sshPreviewProtocol: 1,
+      trustedRemotePreviewProtocol: 1,
+      sourceHostId: "remote-host",
+    });
+  });
+});
+
+describe("fetchSessionHostId — concurrent walks", () => {
+  it("shares one ancestry walk, populates every caller's cache, and refetches after completion", async () => {
+    const child = { id: CONV, hostId: null, parentSessionId: "parent" };
+    const parent = { id: "parent", hostId: "local", parentSessionId: null };
+    getSessionSlim.mockImplementation(async (id: string) => (id === CONV ? child : parent));
+    const firstClient = new QueryClient();
+    const secondClient = new QueryClient();
+    expect(
+      await Promise.all([
+        fetchSessionHostId(CONV, { queryClient: firstClient }),
+        fetchSessionHostId(CONV, { queryClient: secondClient }),
+      ]),
+    ).toEqual(["local", "local"]);
+    expect(getSessionSlim.mock.calls).toEqual([[CONV], ["parent"]]);
+    for (const client of [firstClient, secondClient]) {
+      expect(client.getQueryData(["session", CONV])).toEqual(child);
+      expect(client.getQueryData(["session", "parent"])).toEqual(parent);
+    }
+    getSessionSlim.mockResolvedValue({ ...child, hostId: "moved" });
+    expect(await fetchSessionHostId(CONV)).toBe("moved");
+    expect(getSessionSlim).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps different sessions independent and forgets a failed walk", async () => {
+    getSessionSlim.mockImplementation(async (id: string) => {
+      if (id === CONV) throw new Error("unavailable");
+      return { id, hostId: "other-host", parentSessionId: null };
+    });
+    expect(
+      await Promise.all([
+        fetchSessionHostId(CONV),
+        fetchSessionHostId(CONV),
+        fetchSessionHostId("other"),
+      ]),
+    ).toEqual([null, null, "other-host"]);
+    expect(getSessionSlim.mock.calls).toEqual([[CONV], ["other"]]);
+    getSessionSlim.mockResolvedValue({ id: CONV, hostId: "recovered", parentSessionId: null });
+    expect(await fetchSessionHostId(CONV)).toBe("recovered");
+    expect(getSessionSlim).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
+  const DEVICE = "mac-11111111-2222-3333-4444-555555555555";
+
+  function installMacChrome(
+    consent: boolean | null,
+    agentResult: Record<string, unknown> = { ok: true },
+    extra: Record<string, unknown> = {},
+  ) {
+    const macChrome = {
+      version: 1,
+      loopbackAnyHost: true,
+      deviceId: vi.fn().mockResolvedValue(DEVICE),
+      consent: vi.fn(async (_session: string, op: string) => {
+        if (op === "get") return consent;
+        if (op === "ask") return consent ?? true;
+        return true;
+      }),
+      agent: vi.fn().mockResolvedValue(agentResult),
+      ...extra,
+    };
+    const bridge = installBridge({ macChrome });
+    return { bridge, macChrome };
+  }
+
+  const macEvent = (
+    action: string,
+    args: Record<string, unknown>,
+    boundDevice: string | null,
+    actionId = "baction_mac",
+  ): BrowserActionRequestEvent => ({
+    ...actionEvent(action, args, actionId),
+    macChromeEligible: true,
+    boundDevice,
+  });
+
+  const claimBodies = () =>
+    authenticatedFetch.mock.calls
+      .filter((c) => String(c[0]).includes("/browser/action_claim/"))
+      .map((c) => (c[1] as { body?: string }).body ?? null);
+
+  it("claims for this device and runs the action on the Mac's Chrome once allowed", async () => {
+    const { bridge, macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    expect(claimBodies()).toEqual([JSON.stringify({ executor: "mac_chrome", device_id: DEVICE })]);
+    expect(macChrome.agent).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: CONV, op: "navigate", url: "https://example.com" }),
+    );
+    expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+    expect(postedResult()).toEqual({
+      result: { ok: true, data: { final_url: "https://example.com" } },
+      claim_token: "tok_1",
+    });
+  });
+
+  it("keeps sending the session's host to an older desktop, which decides localhost by it", async () => {
+    getSessionSlim.mockImplementation(async (id: string) => ({
+      id,
+      hostId: "devbox-host",
+      parentSessionId: null,
+    }));
+    const { macChrome } = installMacChrome(true, { ok: true }, { loopbackAnyHost: undefined });
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "http://localhost:3000/" }, DEVICE));
+    const [request] = macChrome.agent.mock.calls.map((call) => call[0]);
+    expect(request.hostOptions).toMatchObject({
+      sessionHostProtocol: 1,
+      sshPreviewProtocol: 1,
+      trustedRemotePreviewProtocol: 1,
+      sourceHostId: "devbox-host",
+    });
+  });
+
+  it("does not run on the Mac's Chrome once the relay unmounts during the session's host lookup", async () => {
+    const { macChrome } = installMacChrome(true);
+    authenticatedFetch.mockResolvedValue(WON);
+    let resolve!: (source: unknown) => void;
+    getSessionSlim.mockImplementation(
+      () =>
+        new Promise((r) => {
+          resolve = r;
+        }),
+    );
+    const hook = renderRelay();
+    emitBrowserActionRequest(macEvent("navigate", { url: "https://example.com" }, DEVICE), CONV);
+    await vi.waitFor(() => expect(getSessionSlim).toHaveBeenCalledWith(CONV));
+    hook.unmount();
+    resolve({ id: CONV, hostId: "devbox-host", parentSessionId: null });
+    await vi.waitFor(() =>
+      expect(postedResult().result).toEqual({
+        ok: false,
+        error: "browser relay context changed",
+      }),
+    );
+    expect(macChrome.agent).not.toHaveBeenCalled();
+  });
+
+  it("asks for consent only once it holds the action", async () => {
+    const { macChrome } = installMacChrome(null, { ok: true, result: '{"title":"T"}' });
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("snapshot", {}, DEVICE));
+    const ask = macChrome.consent.mock.calls.findIndex((c) => c[1] === "ask");
+    const askOrder = macChrome.consent.mock.invocationCallOrder[ask];
+    const claimOrder = authenticatedFetch.mock.invocationCallOrder[0];
+    expect(claimOrder).toBeLessThan(askOrder);
+    expect(macChrome.consent).toHaveBeenCalledWith(CONV, "ask");
+    expect(postedResult().result).toEqual({ ok: true, data: { title: "T" } });
+  });
+
+  it("declines an action the user already said no to, so the embedded claim wins at once", async () => {
+    const { bridge, macChrome } = installMacChrome(false);
+    authenticatedFetch
+      .mockResolvedValueOnce(jsonResponse({ claimed: false, declined: true }))
+      .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    const fallbacks: string[] = [];
+    const unsubscribe = onEmbeddedFallback((_session, action) => fallbacks.push(action));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    unsubscribe();
+    expect(claimBodies()).toEqual([
+      JSON.stringify({ executor: "mac_chrome", device_id: DEVICE, decline: true }),
+      null,
+    ]);
+    expect(macChrome.consent).not.toHaveBeenCalledWith(CONV, "ask");
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(postedResult().claim_token).toBe("tok_embedded");
+    expect(fallbacks).toEqual(["navigate"]);
+  });
+
+  it("declines where Chrome can't run, without asking", async () => {
+    const { macChrome } = installMacChrome(
+      null,
+      { ok: true },
+      {
+        available: vi.fn().mockResolvedValue({ ok: false, reason: "chrome_not_installed" }),
+      },
+    );
+    authenticatedFetch
+      .mockResolvedValueOnce(jsonResponse({ claimed: false, declined: true }))
+      .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    expect(JSON.parse(claimBodies()[0] as string)).toMatchObject({ decline: true });
+    expect(macChrome.consent).not.toHaveBeenCalledWith(CONV, "ask");
+    expect(postedResult().claim_token).toBe("tok_embedded");
+  });
+
+  it("runs the action in the embedded browser when the user declines, with the same claim", async () => {
+    const { bridge, macChrome } = installMacChrome(
+      null,
+      { ok: true },
+      {
+        consent: vi.fn(async (_session: string, op: string) => (op === "get" ? null : false)),
+      },
+    );
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(claimBodies()).toHaveLength(1);
+    expect(postedResult().claim_token).toBe("tok_1");
+  });
+
+  it("refuses a session the user stopped using the Mac's Chrome at once, without asking", async () => {
+    const { bridge, macChrome } = installMacChrome(null);
+    noteMacChromeRevoked(CONV, true);
+    try {
+      authenticatedFetch
+        .mockResolvedValueOnce(WON)
+        .mockResolvedValue(jsonResponse({ resolved: true }));
+      await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    } finally {
+      noteMacChromeRevoked(CONV, false);
+    }
+    expect(macChrome.consent).not.toHaveBeenCalledWith(CONV, "ask");
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+    expect(postedResult()).toEqual({
+      result: { ok: false, error: MAC_CHROME_REVOKED_ERROR },
+      claim_token: "tok_1",
+    });
+  });
+
+  it("says the consent dialog is still open, rather than letting the action time out", async () => {
+    const { bridge, macChrome } = installMacChrome(null);
+    const realNow = Date.now;
+    macChrome.consent.mockImplementation((_session: string, op: string) => {
+      // The dialog is up and nobody answers; by the ask, the agent's time is nearly out.
+      if (op === "get") {
+        const late = realNow() + 27_000;
+        Date.now = () => late;
+        return Promise.resolve(null);
+      }
+      return new Promise(() => {});
+    });
+    try {
+      authenticatedFetch
+        .mockResolvedValueOnce(WON)
+        .mockResolvedValue(jsonResponse({ resolved: true }));
+      await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE, "baction_open"));
+    } finally {
+      Date.now = realNow;
+    }
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+    expect(postedResult().result).toEqual({ ok: false, error: MAC_CHROME_CONSENT_PENDING_ERROR });
+  });
+
+  it("falls back to an embedded claim when the server refuses the Mac Chrome claim", async () => {
+    const { bridge, macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(jsonResponse({ claimed: false, refused: "binding_changed" }))
+      .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    const fallbacks: string[] = [];
+    const unsubscribe = onEmbeddedFallback((_session, action) => fallbacks.push(action));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    unsubscribe();
+    // The Browser pane was skipped for a Mac run; the embedded one shows it after all.
+    expect(fallbacks).toEqual(["navigate"]);
+    expect((postedResult().result as { notice?: string }).notice).toMatch(
+      /isn't set to run on this desktop's Mac Chrome now/,
+    );
+    expect(claimBodies()).toEqual([
+      JSON.stringify({ executor: "mac_chrome", device_id: DEVICE }),
+      null,
+    ]);
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(postedResult().claim_token).toBe("tok_embedded");
+  });
+
+  it("tells the agent a shared session runs embedded, when the server refuses it the Mac's Chrome", async () => {
+    const { bridge, macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(jsonResponse({ claimed: false, refused: "shared" }))
+      .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(postedResult()).toEqual({
+      result: {
+        ok: true,
+        data: { final_url: "https://example.com" },
+        notice:
+          "Ran in the desktop's embedded browser, not the session owner's Mac Chrome: only a session its owner doesn't share runs on the owner's Mac Chrome.",
+      },
+      claim_token: "tok_embedded",
+    });
+  });
+
+  it("offers an unbound session's owner the Mac's Chrome for later actions, then binds it", async () => {
+    const session = "conv_offer_owner";
+    const { bridge, macChrome } = installMacChrome(null);
+    authenticatedFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url.includes("/action_claim/")) return WON;
+      if (url.endsWith("/chrome_browser/desktop") && !init?.method)
+        return jsonResponse({ device_id: null });
+      return jsonResponse({ resolved: true });
+    });
+    await runAction(macEvent("navigate", { url: "https://example.com" }, null), {
+      source: session,
+    });
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    await vi.waitFor(() =>
+      expect(
+        authenticatedFetch.mock.calls.some(
+          (c) =>
+            String(c[0]).endsWith("/chrome_browser/desktop") &&
+            (c[1] as { method?: string })?.method === "PUT",
+        ),
+      ).toBe(true),
+    );
+    const put = authenticatedFetch.mock.calls.find(
+      (c) => (c[1] as { method?: string })?.method === "PUT",
+    );
+    if (!put) throw new Error("no binding PUT recorded");
+    expect(JSON.parse((put[1] as { body: string }).body)).toEqual({ device_id: DEVICE });
+    expect(macChrome.consent).toHaveBeenCalledWith(session, "ask");
+    expect(macChrome.agent).not.toHaveBeenCalled();
+  });
+
+  it("doesn't offer a session the user doesn't own, or one already bound elsewhere", async () => {
+    for (const [session, binding] of [
+      ["conv_offer_not_owner", jsonResponse({ detail: "forbidden" }, false)],
+      ["conv_offer_elsewhere", jsonResponse({ device_id: "mac-other" })],
+    ] as const) {
+      authenticatedFetch.mockReset();
+      const { macChrome } = installMacChrome(null);
+      authenticatedFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.includes("/action_claim/")) return WON;
+        if (url.endsWith("/chrome_browser/desktop") && !init?.method) return binding;
+        return jsonResponse({ resolved: true });
+      });
+      // oxlint-disable-next-line no-await-in-loop -- one session per case
+      await runAction(
+        macEvent("navigate", { url: "https://example.com" }, null, `baction_${session}`),
+        {
+          source: session,
+        },
+      );
+      // oxlint-disable-next-line no-await-in-loop -- the offer runs after the result
+      await vi.waitFor(() =>
+        expect(authenticatedFetch.mock.calls.some((c) => String(c[0]).endsWith("/desktop"))).toBe(
+          true,
+        ),
+      );
+      expect(macChrome.consent).not.toHaveBeenCalledWith(session, "ask");
+      expect(
+        authenticatedFetch.mock.calls.some((c) => (c[1] as { method?: string })?.method === "PUT"),
+      ).toBe(false);
+    }
+  });
+
+  it("leaves an action the runner didn't mark eligible to the embedded browser", async () => {
+    const { bridge, macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction({
+      ...actionEvent("navigate", { url: "https://example.com" }),
+      boundDevice: DEVICE,
+    });
+    expect(claimBodies()).toEqual([null]);
+    expect(macChrome.consent).not.toHaveBeenCalled();
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+  });
+
+  it("passes browser_tabs and other actions' results through from the Mac's Chrome", async () => {
+    const { macChrome } = installMacChrome(true, {
+      ok: true,
+      data: {
+        tabs: [{ tab_id: "T1", url: "https://a.example/", title: "A", current: true }],
+        current_tab_id: "T1",
+      },
+    });
+    // A session started with the advanced browser tools, which browser_tabs is one of.
+    getSessionSlim.mockImplementation(async (id: string) => ({
+      id,
+      hostId: null,
+      parentSessionId: null,
+      labels: { "omnigent.browser_agent_tools": "on" },
+    }));
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("tabs", { action: "list" }, DEVICE), {
+      source: "conv_tabs_advanced",
+    });
+    expect(macChrome.agent).toHaveBeenCalledWith(
+      expect.objectContaining({ op: "tabs", params: { action: "list" } }),
+    );
+    expect(postedResult().result).toEqual({
+      ok: true,
+      data: {
+        tabs: [{ tab_id: "T1", url: "https://a.example/", title: "A", current: true }],
+        current_tab_id: "T1",
+      },
+    });
+  });
+
+  it.each([
+    { action: "hover", args: { ref: 1 }, answer: '{"ok":true}', expected: { ok: true } },
+    {
+      action: "scroll",
+      args: { direction: "down" },
+      answer: '{"ok":true,"scroll_y":40,"at_end":false}',
+      expected: { ok: true, data: { scroll_y: 40, at_end: false } },
+    },
+  ])(
+    "shapes $action's result as the embedded browser does",
+    async ({ action, args, answer, expected }) => {
+      const { macChrome } = installMacChrome(true, { ok: true, result: answer });
+      getSessionSlim.mockImplementation(async (id: string) => ({
+        id,
+        hostId: null,
+        parentSessionId: null,
+        labels: { "omnigent.browser_agent_tools": "on" },
+      }));
+      authenticatedFetch
+        .mockResolvedValueOnce(WON)
+        .mockResolvedValue(jsonResponse({ resolved: true }));
+      await runAction(macEvent(action, args, DEVICE, `baction_shape_${action}`), {
+        source: `conv_shape_${action}`,
+      });
+      expect(macChrome.agent).toHaveBeenCalledWith(
+        expect.objectContaining({ op: "perform", action }),
+      );
+      expect(postedResult().result).toEqual(expected);
+    },
+  );
+
+  it("sends the lease and the user with each call, and tells listeners first", async () => {
+    const { macChrome } = installMacChrome(true);
+    const heard: string[] = [];
+    const stop = onMacChromeAction((session, action) => heard.push(`${session}:${action}`));
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE, "baction_lease"));
+    stop();
+    expect(macChrome.agent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actionId: "baction_lease",
+        claimToken: "tok_1",
+        userId: "ada@example.com",
+        step: 1,
+      }),
+    );
+    expect(heard).toEqual([`${CONV}:navigate`]);
+  });
+
+  it("doesn't run an action whose time ran out while the user answered", async () => {
+    const { macChrome } = installMacChrome(null);
+    const realNow = Date.now;
+    macChrome.consent.mockImplementation(async (_session: string, op: string) => {
+      if (op !== "ask") return null;
+      // The user took a minute to answer.
+      const answeredAt = realNow() + 60_000;
+      Date.now = () => answeredAt;
+      return true;
+    });
+    try {
+      authenticatedFetch
+        .mockResolvedValueOnce(WON)
+        .mockResolvedValue(jsonResponse({ resolved: true }));
+      await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE, "baction_late"));
+    } finally {
+      Date.now = realNow;
+    }
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(postedResult().result).toEqual({ ok: false, error: AGENT_ACTION_EXPIRED_ERROR });
+  });
+
+  it("holds the Mac's Chrome to the window's advanced-tools switch, as the embedded browser is", async () => {
+    // A session started with the advanced tools, so only the window's switch can refuse it.
+    writeBrowserAgentToolsEnabled(false);
+    const { macChrome } = installMacChrome(true);
+    getSessionSlim.mockImplementation(async (id: string) => ({
+      id,
+      hostId: null,
+      parentSessionId: null,
+      labels: { "omnigent.browser_agent_tools": "on" },
+    }));
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("hover", { ref: 1 }, DEVICE, "baction_switch_off"), {
+      source: "conv_switch_off_at_start",
+    });
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    const { result } = postedResult() as { result: { ok: boolean; error?: string } };
+    expect(result.ok).toBe(false);
+    expect(result.error).toContain("browser_hover is turned off");
+  });
+
+  it("runs no advanced action on the Mac's Chrome when the switch goes off during its tools lookup", async () => {
+    writeBrowserAgentToolsEnabled(true);
+    const { macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    const answers: ((source: unknown) => void)[] = [];
+    getSessionSlim.mockImplementation(
+      () =>
+        new Promise((r) => {
+          answers.push(r);
+        }),
+    );
+    // A session of its own, so neither its tools label nor its host is cached yet.
+    const session = "conv_switched_off";
+    renderRelay();
+    emitBrowserActionRequest(macEvent("press_key", { key: "Enter" }, DEVICE), session);
+    await vi.waitFor(() => expect(answers.length).toBeGreaterThan(0));
+    writeBrowserAgentToolsEnabled(false);
+    for (const answer of answers.splice(0)) {
+      answer({
+        id: session,
+        hostId: null,
+        parentSessionId: null,
+        labels: { "omnigent.browser_agent_tools": "on" },
+      });
+    }
+    await vi.waitFor(() => expect(postedResult().result).toMatchObject({ ok: false }));
+    expect((postedResult().result as { error: string }).error).toContain(
+      "browser_press_key is turned off",
+    );
+    expect(macChrome.agent).not.toHaveBeenCalled();
+  });
+
+  it("runs the action in the embedded browser when Chrome can't run on this Mac", async () => {
+    const { bridge, macChrome } = installMacChrome(true, {
+      ok: false,
+      error: "Google Chrome is not installed",
+      unavailable: true,
+    });
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    const fallbacks: [string, string][] = [];
+    const unsubscribe = onEmbeddedFallback((session, action) => fallbacks.push([session, action]));
+    await runAction(
+      macEvent("navigate", { url: "https://example.com" }, DEVICE, "baction_nochrome"),
+    );
+    unsubscribe();
+    expect(macChrome.agent).toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(postedResult()).toEqual({
+      result: {
+        ok: true,
+        data: { final_url: "https://example.com" },
+        // The agent hears why the Mac's Chrome didn't run it.
+        notice:
+          "Ran in the desktop's embedded browser, not this session's Mac Chrome: Google Chrome is not installed",
+      },
+      claim_token: "tok_1",
+    });
+    expect(fallbacks).toEqual([[expect.any(String), "navigate"]]);
+  });
+
+  it("shows another desktop's action that this window runs embedded, as the relay decides", async () => {
+    const { bridge, macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    const fallbacks: string[] = [];
+    const unsubscribe = onEmbeddedFallback((_session, action) => fallbacks.push(action));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, "other-device"));
+    unsubscribe();
+    expect(claimBodies()).toEqual([null]);
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(fallbacks).toEqual(["navigate"]);
+  });
+
+  it("offers nothing once the session was answered, or where Chrome can't run", async () => {
+    for (const [session, consent, available] of [
+      ["conv_offer_answered", true, true],
+      ["conv_offer_no_chrome", null, false],
+    ] as const) {
+      authenticatedFetch.mockReset();
+      const { macChrome } = installMacChrome(
+        consent,
+        { ok: true },
+        { available: vi.fn().mockResolvedValue({ ok: available, reason: "chrome_not_installed" }) },
+      );
+      authenticatedFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.includes("/action_claim/")) return WON;
+        if (url.endsWith("/chrome_browser/desktop") && !init?.method) {
+          return jsonResponse({ device_id: null });
+        }
+        return jsonResponse({ resolved: true });
+      });
+      // oxlint-disable-next-line no-await-in-loop -- one session per case
+      await runAction(
+        macEvent("navigate", { url: "https://example.com" }, null, `baction_${session}`),
+        {
+          source: session,
+        },
+      );
+      // oxlint-disable-next-line no-await-in-loop -- the offer would run after the result
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      expect(macChrome.consent).not.toHaveBeenCalledWith(session, "ask");
+      expect(
+        authenticatedFetch.mock.calls.some((c) => (c[1] as { method?: string })?.method === "PUT"),
+      ).toBe(false);
+    }
   });
 });
