@@ -59,7 +59,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
-from omnigent.command_text import split_command
+from omnigent.command_text import join_command, split_command
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
 from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
@@ -530,7 +530,7 @@ def _canonicalize_tool_args(
             and command
             and all(isinstance(token, str) and token for token in command)
         ):
-            normalized["command"] = shlex.join(command)
+            normalized["command"] = join_command(command)
             normalized["command_argv"] = list(command)
             return name, normalized
         return None
