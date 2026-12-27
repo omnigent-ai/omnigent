@@ -2003,8 +2003,7 @@ def test_setup_imports_openclaw_agents(isolated_config) -> None:
         encoding="utf-8",
     )
 
-    # 18 is the OpenClaw import row: Genie at 3 and DeepSeek at 17 sit above it
-    # while hiding Devin's builtin ACP row removed one slot (see dispatch table).
+    # 18 selects the OpenClaw import row.
     stdin = "\n".join(["18", "", "", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 

@@ -2750,15 +2750,6 @@ def test_spawn_env_no_command_emits_no_path(
     assert f"HARNESS_{suffix}_PATH" not in env
 
 
-def test_deepseek_spawn_env_no_command_emits_no_dsh_path(config_home: Path) -> None:
-    """With no config ``command`` or ambient env var, DeepSeek emits no ``*_DSH_PATH``."""
-    _write_config(config_home, _openai_default_config())
-    env = _call_builder(_build_deepseek_spawn_env, _make_spec(harness="deepseek"))
-
-    assert "OMNIGENT_DSH_PATH" not in env
-    assert "HARNESS_DSH_PATH" not in env
-
-
 @pytest.mark.parametrize(
     ("harness", "builder"),
     [
@@ -2986,9 +2977,26 @@ def test_genie_spawn_env_carries_no_model_or_provider(config_home: Path, tmp_pat
 
 def test_deepseek_spawn_env_skips_incompatible_defaults_and_rejects_explicit_unsupported(
     config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Automatic provider selection preserves DeepSeek direct auth; explicit bad bindings fail."""
     from omnigent.runtime.workflow import HarnessConfigurationError, _build_deepseek_spawn_env
+
+    # 0. Empty config with both ambient OPENAI_API_KEY / OPENROUTER_API_KEY and DEEPSEEK_API_KEY:
+    #    unrelated ambient keys must never hijack DeepSeek onto an OpenAI/OpenRouter gateway.
+    _write_config(config_home, {})
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek-direct")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-unrelated-openai")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-unrelated-openrouter")
+    env_ambient = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert "HARNESS_DEEPSEEK_BASE_URL" not in env_ambient
+    assert "HARNESS_DEEPSEEK_API_KEY" not in env_ambient
+
+    # Explicitly configured OpenAI-compatible provider in config.yaml still routes as intended.
+    _write_config(config_home, _openai_default_config())
+    env_explicit = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert env_explicit.get("HARNESS_DEEPSEEK_BASE_URL") == "https://openai.example.com/v1"
+    assert env_explicit.get("HARNESS_DEEPSEEK_API_KEY")
 
     # 1. Anthropic-only default -> DeepSeek falls back to direct DEEPSEEK_API_KEY / dsh login.
     _write_config(config_home, _anthropic_default_config())

@@ -1351,6 +1351,21 @@ def _resolve_provider_for_build(
                 return detected
         # The model name itself signals Databricks intent (no pinned profile).
         return _legacy_databricks_provider(None, harness_type=harness_type, for_launch=for_launch)
+    if harness_type == "deepseek":
+        # Never infer DeepSeek gateway intent from unrelated ambient credentials
+        # (such as OPENAI_API_KEY or OPENROUTER_API_KEY); fall back to dsh's own
+        # DEEPSEEK_API_KEY / `dsh login` routes unless a compatible OpenAI-surface
+        # provider was explicitly configured in config.yaml.
+        if for_launch:
+            candidate = first_available_provider(explicit_config, OPENAI_FAMILY)
+            if candidate is not None and candidate.kind not in (
+                DATABRICKS_KIND,
+                SUBSCRIPTION_KIND,
+                BEDROCK_KIND,
+                CLI_CONFIG_KIND,
+            ):
+                return candidate
+        return None
     effective = effective_config_with_detected(explicit_config)
     ambient_default = default_provider_for_harness(effective, harness)
     if ambient_default is not None:
@@ -1375,15 +1390,7 @@ def _resolve_provider_for_build(
     if for_launch:
         family = harness_family(harness)
         if family is not None:
-            candidate = first_available_provider(effective, family)
-            if (
-                harness_type == "deepseek"
-                and candidate is not None
-                and candidate.kind
-                in (DATABRICKS_KIND, SUBSCRIPTION_KIND, BEDROCK_KIND, CLI_CONFIG_KIND)
-            ):
-                return None
-            return candidate
+            return first_available_provider(effective, family)
     return None
 
 

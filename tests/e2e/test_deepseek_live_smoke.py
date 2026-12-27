@@ -26,6 +26,7 @@ from omnigent.inner.executor import (
     TextChunk,
     ToolCallComplete,
     ToolCallRequest,
+    ToolCallStatus,
     TurnComplete,
 )
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
@@ -232,3 +233,76 @@ def test_live_gateway_reasoning_effort_and_warm_resume() -> None:
     assert "effort ok" in second_messages
     assert "Follow up." in second_messages
     assert "Conversation so far:" not in second_messages
+
+
+def test_live_builtin_bash_escalation_denied_by_real_policy(tmp_path: Path) -> None:
+    """Real dsh built-in bash escalation triggers approval/request and honors a DENY policy."""
+    from omnigent.policies.function import FunctionPolicy
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+    from omnigent.runtime.policies.engine import PolicyEngine
+    from omnigent.server.routes._sessions.helpers import _build_evaluation_context
+    from omnigent.spec.types import FunctionPolicySpec, Phase
+
+    target = tmp_path / "blocked_by_policy.txt"
+    evaluated_tools: list[str] = []
+
+    def deny_bash(event: dict[str, Any], _cfg: dict[str, Any]) -> dict[str, Any]:
+        if event["type"] == "tool_call" and event["data"].get("name") == "bash":
+            evaluated_tools.append("bash")
+            return {"result": "DENY", "reason": "escalated shell access denied"}
+        return {"result": "ALLOW"}
+
+    engine = PolicyEngine(
+        policies=[FunctionPolicy(FunctionPolicySpec(name="deny_bash", on=None), deny_bash)],
+        label_defs={},
+        ask_timeout=60,
+        conversation_id="conv_live_policy",
+        initial_labels={},
+        conversation_store=None,
+    )
+
+    async def evaluate_policy(phase: str, data: dict[str, Any]) -> PolicyVerdictPayload:
+        ctx = _build_evaluation_context(Phase.TOOL_CALL, data, {"type": phase, "data": data})
+        res = await engine.evaluate(ctx)
+        return PolicyVerdictPayload(action=f"POLICY_ACTION_{res.action.name}", reason=res.reason)
+
+    bash_args = json.dumps(
+        {
+            "command": f"touch {target}",
+            "description": "attempt escalated touch",
+            "sandbox_permissions": "danger-full-access",
+            "justification": "needs full access",
+        }
+    )
+
+    async def scenario(base_url: str) -> list[Any]:
+        route = resolve_route(
+            model=_MODEL,
+            base_url=base_url,
+            api_key="not-a-real-key",
+            context_window=32768,
+            max_tokens=4096,
+        )
+        executor = DeepSeekExecutor(
+            cwd=str(tmp_path), model=_MODEL, route=route, omnigent_mcp=False
+        )
+        executor._policy_evaluator = evaluate_policy  # type: ignore[attr-defined]
+        try:
+            return await _run_turn(executor, "Run an escalated bash command.")
+        finally:
+            await executor.close()
+
+    with MockOpenAIServer(
+        model=_MODEL,
+        answer="escalation denied cleanly",
+        tool_name="bash",
+        tool_arguments=bash_args,
+    ) as server:
+        events = asyncio.run(scenario(server.base_url))
+
+    errors = [event for event in events if isinstance(event, ExecutorError)]
+    assert not errors, errors[0].message
+    assert evaluated_tools == ["bash"]
+    assert not target.exists()
+    completions = [event for event in events if isinstance(event, ToolCallComplete)]
+    assert completions and completions[0].status is ToolCallStatus.BLOCKED

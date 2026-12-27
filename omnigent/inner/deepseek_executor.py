@@ -86,7 +86,11 @@ from omnigent.inner.executor import (
     describe_exception,
     pending_interruption_marker,
 )
-from omnigent.inner.native_attachments import parse_data_uri
+from omnigent.inner.native_attachments import (
+    FRAMEWORK_NOTICE_BLOCK_TYPE,
+    framework_notices,
+    parse_data_uri,
+)
 from omnigent.inner.sandbox import reject_unsupported_harness_sandbox
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 from omnigent.models.model_fallbacks import DEEPSEEK_SDK_DEFAULT_MODEL
@@ -528,6 +532,9 @@ def _split_prompt_content(content: str | Sequence[_JsonObject]) -> list[_JsonObj
         if not isinstance(block, dict):
             raise ValueError(f"unsupported prompt block: {block!r}")
         kind = block.get("type")
+        if kind == FRAMEWORK_NOTICE_BLOCK_TYPE:
+            texts.extend(framework_notices([block]))
+            continue
         if kind in {"text", "input_text", "output_text"}:
             value = block.get("text")
             if isinstance(value, str) and value:
@@ -703,6 +710,12 @@ class _DeepSeekRpcSession:
     _answered_questions: set[str] = field(default_factory=set)
     _tmp_dir: str | None = None
     _progress_seen: bool = False
+    _prompt_transmitted: bool = False
+
+    def mark_turn_start(self) -> None:
+        """Reset per-turn delivery markers before sending a new prompt."""
+        self._progress_seen = False
+        self._prompt_transmitted = False
 
     async def start(
         self,
@@ -731,8 +744,12 @@ class _DeepSeekRpcSession:
     # ── wire ────────────────────────────────────────────────────────────────
     async def request(self, method: str, params: _JsonObject | None = None) -> _JsonObject:
         """Send a request and await its correlated response."""
+        is_prompt = method == "session/prompt"
         if self._transport_error is not None:
-            raise self._transport_error
+            raise HarnessTransportClosed(
+                str(self._transport_error),
+                replay_safe=not self._prompt_transmitted,
+            )
         request_id = uuid.uuid4().hex
         future: asyncio.Future[_JsonObject] = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
@@ -740,7 +757,7 @@ class _DeepSeekRpcSession:
         if params is not None:
             payload["params"] = params
         try:
-            await self._send(payload)
+            await self._send(payload, marks_prompt=is_prompt)
             response = await future
         finally:
             self._pending.pop(request_id, None)
@@ -754,12 +771,28 @@ class _DeepSeekRpcSession:
         result = response.get("result")
         return result if isinstance(result, dict) else {}
 
-    async def _send(self, payload: _JsonObject) -> None:
+    async def _send(self, payload: _JsonObject, *, marks_prompt: bool = False) -> None:
         process = self.process
-        if process is None or process.stdin is None:
-            raise HarnessTransportClosed("dsh stdin is not available")
+        stdin = None if process is None else process.stdin
+        is_closing = getattr(stdin, "is_closing", None)
+        if stdin is None or (callable(is_closing) and bool(is_closing())):
+            raise HarnessTransportClosed(
+                "dsh stdin is not available",
+                replay_safe=not self._prompt_transmitted,
+            )
+        encoded = (json.dumps(payload) + "\n").encode("utf-8")
         async with self._stdin_lock:
-            process.stdin.write((json.dumps(payload) + "\n").encode("utf-8"))
+            try:
+                process.stdin.write(encoded)
+            except OSError as exc:
+                raise HarnessTransportClosed(
+                    f"dsh stdin write failed: {describe_exception(exc)}",
+                    replay_safe=not self._prompt_transmitted,
+                ) from exc
+            if marks_prompt:
+                # Once prompt bytes enter the pipe buffer, the child may read
+                # them before closing; delivery can no longer be proven absent.
+                self._prompt_transmitted = True
             await process.stdin.drain()
 
     async def _respond(self, request_id: object, result: _JsonObject) -> None:
@@ -821,6 +854,7 @@ class _DeepSeekRpcSession:
                 if not isinstance(message, dict):
                     continue
                 if "id" in message and "method" not in message:
+                    self._progress_seen = True
                     future = self._pending.pop(str(message["id"]), None)
                     if future is not None and not future.done():
                         future.set_result(message)
@@ -851,7 +885,10 @@ class _DeepSeekRpcSession:
             return
         stderr = " ".join(self._stderr_lines[-5:]).strip()
         message = f"{detail}. Stderr: {stderr}" if stderr else detail
-        error = HarnessTransportClosed(message, replay_safe=clean_eof and not self._progress_seen)
+        error = HarnessTransportClosed(
+            message,
+            replay_safe=clean_eof and not self._progress_seen and not self._prompt_transmitted,
+        )
         self._transport_error = error
         for future in list(self._pending.values()):
             if not future.done():
@@ -1027,6 +1064,9 @@ class DeepSeekExecutor(Executor):
     def supports_live_message_queue(self) -> bool:
         return True
 
+    def preserves_message_content_blocks(self) -> bool:
+        return True
+
     def resumes_after_interrupt(self) -> bool:
         return True
 
@@ -1074,7 +1114,12 @@ class DeepSeekExecutor(Executor):
         except ImportError:
             raise
         except Exception as exc:  # noqa: BLE001 — startup boundary
-            yield ExecutorError(message=f"Failed to start dsh: {describe_exception(exc)}")
+            # Startup/handshake failed before any prompt could be transmitted.
+            yield ExecutorError(
+                message=f"Failed to start dsh: {describe_exception(exc)}",
+                undelivered=isinstance(exc, HarnessTransportClosed),
+                retryable=isinstance(exc, HarnessTransportClosed),
+            )
             return
 
         prompt = build_prompt(
@@ -1098,6 +1143,7 @@ class DeepSeekExecutor(Executor):
         # parked belongs to this turn.
         consumed_abort = state.abort_requested
         state.abort_requested = False
+        rpc.mark_turn_start()
         try:
             await rpc.request(
                 "session/prompt",
@@ -1105,7 +1151,7 @@ class DeepSeekExecutor(Executor):
             )
             state.has_prompted = True
         except Exception as exc:  # noqa: BLE001 — delivery boundary
-            if consumed_abort:
+            if consumed_abort and not state.abort_requested:
                 state.abort_requested = True
             undelivered = isinstance(exc, HarnessTransportClosed) and exc.replay_safe
             self._evict(session_key, rpc)
@@ -1113,6 +1159,7 @@ class DeepSeekExecutor(Executor):
                 message=f"Failed to send prompt to dsh: {describe_exception(exc)}",
                 undelivered=undelivered,
                 retryable=True,
+                preserve_session=state.abort_requested,
             )
             return
 
@@ -1146,6 +1193,7 @@ class DeepSeekExecutor(Executor):
                             message=str(error) if error else "dsh closed its transport",
                             undelivered=bool(error and error.replay_safe),
                             retryable=True,
+                            preserve_session=state.abort_requested,
                             usage=_accumulate_usage(usages),
                         )
                         return
@@ -1693,15 +1741,21 @@ def _blocks_text(blocks: object) -> str:
 
 
 def _is_policy_block(error: object, result: object) -> bool:
-    """Whether a failed tool result is an Omnigent policy denial."""
+    """Whether a failed tool result is an Omnigent policy or approval denial."""
+    markers = ('"blocked"', "APPROVAL_REJECTED", "SANDBOX_ESCALATION_REJECTED")
     for candidate in (error, result):
-        if isinstance(candidate, Mapping) and candidate.get("blocked"):
+        if isinstance(candidate, Mapping) and (
+            candidate.get("blocked")
+            or candidate.get("code") in ("APPROVAL_REJECTED", "SANDBOX_ESCALATION_REJECTED")
+        ):
             return True
-        if isinstance(candidate, str) and '"blocked"' in candidate:
+        if isinstance(candidate, str) and any(m in candidate for m in markers):
             return True
         if isinstance(candidate, list):
             for block in candidate:
-                if isinstance(block, Mapping) and '"blocked"' in str(block.get("text", "")):
+                if isinstance(block, Mapping) and any(
+                    m in str(block.get("text", "")) for m in markers
+                ):
                     return True
     return False
 

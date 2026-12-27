@@ -149,7 +149,7 @@ checklist.
 ### Custom-agent confinement and retry
 
 For `launch-reply`, a custom agent's `os_env` restrictions must be enforced or
-startup must fail before launching its worker. Copilot, Cursor, Hermes and
+startup must fail before launching its worker. Copilot, Cursor, DeepSeek, Hermes and
 Antigravity inner adapters refuse requested process confinement. An `os_env`
 without an explicit sandbox type requests the platform default too. When its
 parent has no `os_env`, the `web_fetch` researcher inherits the parent's harness

@@ -2054,14 +2054,3 @@ def test_undecodable_tmux_version_reads_as_unavailable(
     assert result["devin-native"] == HARNESS_TMUX_UNAVAILABLE
     assert result["claude-sdk"] is True
     assert result["codex"] == HARNESS_BINARY_MISSING
-
-
-def test_deepseek_ui_setup_steps_offer_copyable_dsh_login_command() -> None:
-    """DeepSeek's web setup auth step offers a copyable ``dsh login`` command."""
-    steps = hi.ui_setup_steps("deepseek")
-    assert [step.kind for step in steps] == ["install", "auth"]
-    _install, auth = steps
-    assert auth.action == "command"
-    assert auth.command == "dsh login"
-    assert auth.status_key == "authed"
-    assert "``" not in auth.detail

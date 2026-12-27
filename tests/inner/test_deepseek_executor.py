@@ -85,6 +85,9 @@ class _PeerStdin:
     def close(self) -> None:
         self.closed = True
 
+    def is_closing(self) -> bool:
+        return self.closed
+
     async def wait_closed(self) -> None:
         return None
 
@@ -150,6 +153,7 @@ class _ScriptedPeer:
         self._session_id: str | None = None
         self._buffer = bytearray()
         self._next_inbound_id = 0
+        self.on_prompt: Any = None
 
     # -- the executor's side of the pipe
     def feed_client_bytes(self, data: bytes) -> None:
@@ -198,6 +202,8 @@ class _ScriptedPeer:
             return
         if method == "session/prompt":
             self._session_id = params.get("sessionId")
+            if self.on_prompt is not None:
+                self.on_prompt()
             if not self._answer_prompt:
                 return
             self.stdout.push(
@@ -788,31 +794,61 @@ def test_turn_error_is_reported_with_the_usage_seen_so_far() -> None:
     assert error.usage["input_tokens"] == 7
 
 
-def test_transport_eof_before_any_progress_is_undelivered() -> None:
-    """EOF with the prompt still unanswered means the model never saw it."""
-    peer = _ScriptedPeer(events=[], answer_prompt=False)
-    executor = _executor(peer)
-
-    async def drain(agen: Any, sink: list[Any]) -> None:
-        async for event in agen:
-            sink.append(event)
+def test_transport_eof_before_prompt_transmission_is_undelivered() -> None:
+    """EOF before session/prompt bytes are transmitted is provably replay-safe."""
+    first_peer = _ScriptedPeer(events=[_assistant(text="first"), _TURN_END])
+    executor = _executor(first_peer)
 
     async def scenario() -> list[Any]:
-        events: list[Any] = []
-        agen = executor.run_turn(
-            [{"role": "user", "content": "hi", "session_id": "s1"}], [], "prompt", None
+        await _collect(executor, messages=[{"role": "user", "content": "one", "session_id": "s1"}])
+        # Close stdin on the live session before the next turn writes its prompt.
+        state = executor._session_states["s1"]
+        assert state.rpc is not None and state.rpc.process is not None
+        state.rpc.process.stdin.close()
+        return await _collect(
+            executor,
+            messages=[
+                {"role": "user", "content": "one", "session_id": "s1"},
+                {"role": "assistant", "content": "first", "session_id": "s1"},
+                {"role": "user", "content": "two", "session_id": "s1"},
+            ],
         )
-        task = asyncio.create_task(drain(agen, events))
-        await asyncio.sleep(0.05)
-        peer.stdout.eof()
-        await task
-        return events
 
     events = _run(scenario())
     error = events[-1]
     assert isinstance(error, ExecutorError)
     assert error.undelivered is True
     assert error.retryable is True
+
+
+def test_transport_eof_after_prompt_transmission_or_ack_is_not_undelivered() -> None:
+    """Once session/prompt is written (before or after ack), EOF is ambiguous, not undelivered."""
+    for answer_prompt in (False, True):
+        peer = _ScriptedPeer(events=[], answer_prompt=answer_prompt, go_idle=False)
+        executor = _executor(peer)
+
+        async def drain(agen: Any, sink: list[Any]) -> None:
+            async for event in agen:
+                sink.append(event)
+
+        async def scenario(ex: DeepSeekExecutor = executor, p: _ScriptedPeer = peer) -> list[Any]:
+            events: list[Any] = []
+            prompt_seen = asyncio.Event()
+            p.on_prompt = prompt_seen.set
+            agen = ex.run_turn(
+                [{"role": "user", "content": "hi", "session_id": "s1"}], [], "prompt", None
+            )
+            task = asyncio.create_task(drain(agen, events))
+            await asyncio.wait_for(prompt_seen.wait(), timeout=2.0)
+            p.stdout.eof()
+            await task
+            return events
+
+        events = _run(scenario())
+        error = events[-1]
+        assert isinstance(error, ExecutorError)
+        assert error.undelivered is False
+        assert error.retryable is True
 
 
 def test_eof_mid_turn_after_output_is_not_replay_safe() -> None:
@@ -878,6 +914,41 @@ def test_approval_is_rejected_when_the_user_declines() -> None:
     assert peer.answers[0]["result"] == {"outcome": "rejected"}
 
 
+def _real_policy_evaluator(
+    verdict: str, *, reason: str = "", seen: list[tuple[str, dict[str, Any]]] | None = None
+) -> Any:
+    """Build an evaluator backed by Omnigent's real ``PolicyEngine``."""
+    from omnigent.policies.function import FunctionPolicy
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
+    from omnigent.runtime.policies.engine import PolicyEngine
+    from omnigent.server.routes._sessions.helpers import _build_evaluation_context
+    from omnigent.spec.types import FunctionPolicySpec, Phase
+
+    def rule(event: dict[str, Any], _config: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {"result": verdict}
+        if reason:
+            out["reason"] = reason
+        return out
+
+    engine = PolicyEngine(
+        policies=[FunctionPolicy(FunctionPolicySpec(name="test_policy", on=None), rule)],
+        label_defs={},
+        ask_timeout=60,
+        conversation_id="conv_deepseek_test",
+        initial_labels={},
+        conversation_store=None,
+    )
+
+    async def evaluate(phase: str, data: dict[str, Any]) -> PolicyVerdictPayload:
+        if seen is not None:
+            seen.append((phase, data))
+        ctx = _build_evaluation_context(Phase.TOOL_CALL, data, {"type": phase, "data": data})
+        res = await engine.evaluate(ctx)
+        return PolicyVerdictPayload(action=f"POLICY_ACTION_{res.action.name}", reason=res.reason)
+
+    return evaluate
+
+
 def test_a_denying_policy_rejects_without_asking_the_user() -> None:
     peer = _ScriptedPeer(
         events=[_assistant(text="done"), _TURN_END],
@@ -886,18 +957,11 @@ def test_a_denying_policy_rejects_without_asking_the_user() -> None:
     executor = _executor(peer)
     asked: list[str] = []
 
-    class _Verdict:
-        action = "POLICY_ACTION_DENY"
-        reason = "no shell"
-
-    async def evaluator(_phase: str, _data: dict[str, Any]) -> _Verdict:
-        return _Verdict()
-
     async def elicitation(tool_name: str, _payload: dict[str, Any]) -> bool:
         asked.append(tool_name)
         return True
 
-    executor._policy_evaluator = evaluator  # type: ignore[attr-defined]
+    executor._policy_evaluator = _real_policy_evaluator("DENY", reason="no shell")  # type: ignore[attr-defined]
     executor._elicitation_handler = elicitation  # type: ignore[assignment]
     _run(_collect(executor))
     assert asked == []
@@ -931,18 +995,11 @@ def test_approval_forwards_observed_tool_arguments_to_policy_and_card() -> None:
     seen_policy: list[tuple[str, dict[str, Any]]] = []
     seen_card: list[tuple[str, dict[str, Any]]] = []
 
-    class _Verdict:
-        action = "POLICY_ACTION_ASK"
-
-    async def evaluator(phase: str, data: dict[str, Any]) -> _Verdict:
-        seen_policy.append((phase, data))
-        return _Verdict()
-
     async def elicitation(tool_name: str, payload: dict[str, Any]) -> bool:
         seen_card.append((tool_name, payload))
         return True
 
-    executor._policy_evaluator = evaluator  # type: ignore[attr-defined]
+    executor._policy_evaluator = _real_policy_evaluator("ASK", seen=seen_policy)  # type: ignore[attr-defined]
     executor._elicitation_handler = elicitation  # type: ignore[assignment]
     _run(_collect(executor))
 
@@ -969,14 +1026,7 @@ def test_policy_ask_without_elicitation_handler_rejects_immediately() -> None:
         ]
     )
     executor = _executor(peer)
-
-    class _Verdict:
-        action = "POLICY_ACTION_ASK"
-
-    async def evaluator(_phase: str, _data: dict[str, Any]) -> _Verdict:
-        return _Verdict()
-
-    executor._policy_evaluator = evaluator  # type: ignore[attr-defined]
+    executor._policy_evaluator = _real_policy_evaluator("ASK")  # type: ignore[attr-defined]
     _run(_collect(executor))
 
     assert peer.answers[0]["result"] == {"outcome": "rejected"}
@@ -1158,31 +1208,106 @@ def test_a_followup_reaches_the_live_session() -> None:
 
 
 def test_followup_translates_inline_images_and_rejects_remote_urls() -> None:
+    """Real ExecutorAdapter injections preserve multimodal blocks and refuse remote URLs."""
+    from omnigent.inner.native_attachments import framework_text_notice_block
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.server.schemas import CreateResponseRequest, InjectionConsumedEvent
+
     peer = _ScriptedPeer(events=[_assistant(text="ok"), _TURN_END])
     executor = _executor(peer)
+    assert executor.preserves_message_content_blocks() is True
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="s1")
 
-    async def scenario() -> tuple[bool, bool]:
+    class _QueueCtx:
+        def __init__(self, items: list[CreateResponseRequest]) -> None:
+            self._items = list(items)
+            self.emitted: list[Any] = []
+            self.response_id = "resp_ds"
+            self.session_id = "sess_ds"
+            self.cancelled = asyncio.Event()
+
+        async def next_injection(self, timeout: float | None = None) -> Any:
+            del timeout
+            if not self._items:
+                return None
+            return self._items.pop(0)
+
+        def emit(self, event: Any) -> None:
+            self.emitted.append(event)
+
+    async def scenario() -> list[Any]:
         await _collect(executor)
-        ok_img = await executor.enqueue_session_message(
-            "s1",
+        ctx = _QueueCtx(
             [
-                {"type": "text", "text": "look at this"},
-                {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
-            ],
+                CreateResponseRequest(
+                    model="m",
+                    injection_id="inj_text_img",
+                    input=[
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                framework_text_notice_block("Sender: alice"),
+                                {"type": "input_text", "text": "look at this"},
+                                {
+                                    "type": "input_image",
+                                    "image_url": "data:image/png;base64,iVBORw0KGgo=",
+                                },
+                            ],
+                        }
+                    ],
+                ),
+                CreateResponseRequest(
+                    model="m",
+                    injection_id="inj_img_only",
+                    input=[
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_image",
+                                    "image_url": "data:image/png;base64,AAAA",
+                                }
+                            ],
+                        }
+                    ],
+                ),
+                CreateResponseRequest(
+                    model="m",
+                    injection_id="inj_bad_url",
+                    input=[
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "input_image",
+                                    "image_url": "https://example.com/pic.png",
+                                }
+                            ],
+                        }
+                    ],
+                ),
+            ]
         )
-        bad_url = await executor.enqueue_session_message(
-            "s1",
-            [{"type": "input_image", "image_url": "https://example.com/pic.png"}],
-        )
-        return ok_img, bad_url
+        await adapter._watch_injections(ctx, executor)  # type: ignore[arg-type]
+        return ctx.emitted
 
-    ok_img, bad_url = _run(scenario())
-    assert ok_img is True
-    assert bad_url is False
+    emitted = _run(scenario())
+    consumed_ids = [e.injection_id for e in emitted if isinstance(e, InjectionConsumedEvent)]
+    # Both inline-image injections were consumed; the remote URL injection was refused.
+    assert consumed_ids == ["inj_text_img", "inj_img_only"]
+
     prompts = [r for r in peer.requests if r["method"] == "session/prompt"]
-    blocks = prompts[-1]["params"]["contentBlocks"]
-    assert blocks[0] == {"type": "text", "text": "look at this"}
-    assert blocks[1] == {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}
+    assert len(prompts) == 3  # initial turn + 2 accepted injections
+    first_inj_blocks = prompts[1]["params"]["contentBlocks"]
+    assert first_inj_blocks == [
+        {"type": "text", "text": "Sender: alice\n\nlook at this"},
+        {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
+    ]
+    second_inj_blocks = prompts[2]["params"]["contentBlocks"]
+    assert second_inj_blocks == [{"type": "image", "data": "AAAA", "mimeType": "image/png"}]
 
 
 def test_interrupt_drops_the_session_because_the_wire_cannot_cancel() -> None:
@@ -1227,6 +1352,7 @@ def test_interrupt_drops_the_session_because_the_wire_cannot_cancel() -> None:
     assert second is True
     assert first_peer.terminated is True
     assert isinstance(stream_events[-1], ExecutorError)
+    assert stream_events[-1].preserve_session is True
     assert any(isinstance(e, TextChunk) and e.text == "recovered" for e in next_events)
     assert isinstance(next_events[-1], TurnComplete)
 
