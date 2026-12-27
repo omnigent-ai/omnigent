@@ -3689,6 +3689,7 @@ async def test_reserved_review_refusal_is_final_per_session(
     worker = FactoryNotifications(
         board.factory,
         board.sent,
+        clock=board.worker._clock,
         batch_writes_enabled=lambda: True,
         agent_role_mentions_enabled=lambda: enabled,
     )
@@ -9670,13 +9671,6 @@ async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
     in_review = case == "relay-limit"
     ordinary_limit = ticket_store.TICKET_EVENT_CAP - ticket_store.STAGE_MOVE_RESERVE
     boundary = ordinary_limit - 100
-    worker = FactoryNotifications(
-        board.factory,
-        board.sent,
-        batch_writes_enabled=lambda: True,
-        agent_role_mentions_enabled=lambda: True,
-        undelivered_notices_enabled=lambda: True,
-    )
     names = ["Support", "Design", "QA"]
     if in_review:
         monkeypatch.setattr(notifications, "RELAY_LIMIT", 1)
@@ -9703,6 +9697,14 @@ async def test_notice_limit_preserves_mention_order_and_counts_every_miss(
     for name in reversed(names):
         board.role(project, name, running=False)
     text = " ".join(f"@{name}" for name in names)
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=board.worker._clock,
+        batch_writes_enabled=lambda: True,
+        agent_role_mentions_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
     if in_review:
         await worker.run_pass()
         board.comment(project, ticket, "Pushed 4f9c2aa.", by=author)
