@@ -235,16 +235,11 @@ def test_user_opencode_api_keys_keep_v2_keys_convert_legacy_and_skip_oauth(
     }
 
 
-@pytest.mark.parametrize(
-    ("row_count", "updated"),
-    [(oc._MAX_CREDENTIAL_ROWS, 2), (1, "invalid")],
-    ids=["overflow", "invalid-timestamp"],
-)
-def test_credential_history_requires_a_complete_snapshot(
-    tmp_path: Path, row_count: int, updated: int | str
-) -> None:
-    """A partial or unordered history cannot establish precedence over OAuth."""
+@pytest.mark.parametrize("failure", ["overflow", "invalid-timestamp", "incompatible-schema"])
+def test_credential_history_requires_a_complete_snapshot(tmp_path: Path, failure: str) -> None:
+    """An incomplete, unreadable, or unordered history cannot establish precedence."""
     _write_auth(tmp_path, {"anthropic": {"type": "api", "key": "legacy"}})
+    row_count = oc._MAX_CREDENTIAL_ROWS if failure == "overflow" else 1
     path = write_credential_db(
         oc.opencode_data_dir(),
         [("anthropic", {"type": "key", "key": "saved"}, 1, 1)]
@@ -252,10 +247,13 @@ def test_credential_history_requires_a_complete_snapshot(
     )
     assert oc.user_opencode_api_keys() == {"anthropic": oc.OpenCodeApiKey("x", "saved")}
     with sqlite3.connect(path) as conn:
+        updated = "invalid" if failure == "invalid-timestamp" else 2
         conn.execute(
             "INSERT INTO credential VALUES ('z', 'anthropic', 'x', ?, NULL, NULL, 1, 0, ?)",
             (json.dumps({"type": "oauth", "refresh": "r", "access": "a", "expires": 99}), updated),
         )
+        if failure == "incompatible-schema":
+            conn.execute("ALTER TABLE credential RENAME COLUMN active TO enabled")
     # Neither the saved key nor the legacy key can safely override the OAuth row.
     assert oc.stored_v2_credentials() == {}
     assert oc.user_opencode_credentials() == oc.OpenCodeCredentials({}, {})
@@ -263,12 +261,13 @@ def test_credential_history_requires_a_complete_snapshot(
 
 
 def test_stored_v2_credentials_empty_without_db_or_table(tmp_path: Path) -> None:
+    """A database without a credential table still permits legacy keys."""
     assert oc.stored_v2_credentials() == {}
-    assert oc.user_opencode_api_keys() == {}
+    _write_auth(tmp_path, {"anthropic": {"type": "api", "key": "legacy"}})
     path = oc.opencode_data_dir() / "opencode.db"
-    path.parent.mkdir(parents=True, exist_ok=True)
     sqlite3.connect(path).close()  # a v1 DB without the credential table
     assert oc.stored_v2_credentials() == {}
+    assert oc.user_opencode_api_keys() == {"anthropic": oc.OpenCodeApiKey("API key", "legacy")}
 
 
 def test_host_imports_and_reads_no_stored_credentials_without_sqlite(tmp_path: Path) -> None:

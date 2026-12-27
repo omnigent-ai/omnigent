@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
+from contextlib import suppress
 from dataclasses import dataclass
 from operator import itemgetter
 from pathlib import Path
@@ -126,21 +128,28 @@ def _v2_credential_rows(db_path: Path | None) -> list[_CredentialRow] | None:
         db_path: Optional database path. The default follows OpenCode's settings.
 
     Returns:
-        The rows with an integration ID, an empty list for an unavailable store,
-        or None when the history is too large or cannot be ordered.
+        The rows with an integration ID, an empty list for an absent database
+        or table, or None when the full history cannot be read and ordered.
     """
     path = db_path or opencode_db_path()
-    if path is None or not path.is_file():
+    if path is None:
         return []
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            return None
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
     try:
         # Lazy import: some Python builds lack ``_sqlite3``.
         import sqlite3
     except ImportError:
-        return []
+        return None
     try:
         conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
-    except sqlite3.Error:
-        return []
+    except (OSError, sqlite3.Error):
+        return None
     try:
         # Walk the primary key without filtering. Even unassigned rows count
         # toward the limit, and SQLite never sorts the entire history.
@@ -149,8 +158,16 @@ def _v2_credential_rows(db_path: Path | None) -> list[_CredentialRow] | None:
             " FROM credential ORDER BY id LIMIT ?",
             (_MAX_CREDENTIAL_ROWS + 1,),
         ).fetchall()
-    except sqlite3.Error:
-        return []
+    except sqlite3.Error as exc:
+        # A v1 database has no credential table. Check the schema only after
+        # a SQL error, without retrying a busy database or parsing error text.
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR:
+            with suppress(sqlite3.Error):
+                columns = conn.execute("SELECT 1 FROM pragma_table_info('credential') LIMIT 1")
+                if columns.fetchone() is None:
+                    return []
+        _logger.warning("Could not read OpenCode credential history")
+        return None
     finally:
         conn.close()
     if len(rows) > _MAX_CREDENTIAL_ROWS:
