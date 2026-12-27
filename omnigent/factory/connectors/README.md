@@ -17,9 +17,8 @@ Linear creation uses createdAt and immutable issue and team ids. Request nodes
 and pageInfo, and follow endCursor while hasNextPage is true. Issue renames do not
 change identity. Only visible, retained issues can be observed.
 
-GitHub creation uses created_at. Check whether each PR in the issues feed has
-a pull representation with the same repository-local number, then keep the
-immutable pull id for PR identity. Missing pull representations report a gap. Read each pull's issue events or timeline. Pass history keyed by
+GitHub creation uses created_at. Skip PRs in the issues feed; the pulls feed carries
+them under their immutable pull id, which is their identity. Read each pull's issue events or timeline. Pass history keyed by
 the pull's numeric id. Review request history uses event id and created_at;
 every re-request is distinct. Missing per-pull history reports a coverage gap;
 an explicit empty history means no requests. Outstanding requested_reviewers
