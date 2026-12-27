@@ -1,20 +1,20 @@
 // Guards Factory flows and bounded sharing through real hooks and HTTP adapters.
 import { useState, type ReactNode } from "react";
+import { Toaster, toast } from "sonner";
+import { MANAGED_CONNECTION_MESSAGE } from "@/hooks/useFactoryWatcher";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
-import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
-import { SCHEDULED_TASKS_KEY, useScheduledTask } from "@/hooks/useScheduledTasks";
+import { SCHEDULED_TASKS_KEY } from "@/hooks/useScheduledTasks";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import type { ProjectSummary } from "@/hooks/useConversations";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { TaskDetailPage } from "@/pages/TaskDetailPage";
 import { TasksPage } from "@/pages/TasksPage";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
-import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, resolveServerInfo, type ServerInfo } from "@/lib/capabilities";
@@ -52,6 +52,7 @@ import {
   stripTriggerHeader,
 } from "@/components/scheduled/triggerTemplates";
 import { listScheduledTasks } from "@/lib/scheduledTasksApi";
+import { FactoryProjectAutomations } from "./FactoryProjectAutomations";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryOptInField } from "./FactoryOptInField";
 import { FactoryShareDialog } from "./FactoryShareDialog";
@@ -71,8 +72,8 @@ const PROJECT = `/v1/projects/${PROJECT_ID}`;
 const TICKET = `${PROJECT}/tickets/${TICKET_ID}`;
 const LINKS = `${PROJECT}/slack/links`;
 const CONNECTIONS = `${PROJECT}/factory/connections`;
-const OWNER = "owner@example.test";
-const PERSON = "reader@example.test";
+const OWNER = "owner@example.com";
+const PERSON = "reader@example.com";
 const PR = "https://github.com/example/repo/pull/7";
 const INFO = {
   ...FALLBACK_SERVER_INFO,
@@ -186,6 +187,9 @@ function serve({
     taskCreates: [] as Record<string, unknown>[],
     taskEdits: [] as Record<string, unknown>[],
     refuseTasks: false,
+    cloneConflict: null as string | null,
+    shareConflict: null as string | null,
+    runConflict: "This watcher is being repaired; retry when repair finishes.",
     refuseLinks: false,
     missingLinks: false,
     connectionsError: null as "unsupported" | "resource" | null,
@@ -275,6 +279,20 @@ function serve({
       const row = { ...body, id: "created-task", state: "active", owner_user_id: OWNER };
       state.taskRows.push(row);
       return json(row);
+    }
+    if (path.startsWith("/v1/scheduled-tasks/") && path.endsWith("/permissions")) {
+      return method === "GET"
+        ? json({ permissions: [], next_cursor: null })
+        : json({ error: { code: "forbidden", message: state.shareConflict } }, 403);
+    }
+    if (path.startsWith("/v1/scheduled-tasks/") && path.endsWith("/clone") && method === "POST")
+      return json({ error: { code: "conflict", message: state.cloneConflict } }, 409);
+    if (path.startsWith("/v1/scheduled-tasks/") && path.endsWith("/run") && method === "POST")
+      return json({ error: { code: "conflict", message: state.runConflict } }, 409);
+    if (path.startsWith("/v1/scheduled-tasks/") && method === "GET") {
+      if (path.endsWith("/runs")) return json({ runs: [] });
+      const row = state.taskRows.find((task) => task.id === path.split("/").at(-1));
+      return row ? json(row) : json({ detail: "Not found" }, 404);
     }
     if (path.startsWith("/v1/scheduled-tasks/") && method === "PATCH") {
       state.taskEdits.push(body);
@@ -1080,6 +1098,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  toast.dismiss();
   setOmnigentHostConfig({});
   clients.splice(0).forEach((client) => client.clear());
   clearFactoryDraftsForTests();
@@ -3689,176 +3708,6 @@ it.each([
   expect(server.enabled).toBe(false);
 });
 
-// Current and retiring watchers stay read-only; unbound automations retain their editor.
-it.each([
-  ...[
-    "generated",
-    "pending",
-    "unavailable",
-    "factory-off",
-    "opted-out",
-    "foreign",
-    "missing",
-    "unbound",
-  ].map((mode) => ({ mode, automationsV2: true })),
-  { mode: "generated", automationsV2: false },
-  { mode: "pending", automationsV2: false },
-  { mode: "opted-out", automationsV2: false },
-  { mode: "missing", automationsV2: false },
-])(
-  "opens stored watcher ownership safely: $mode, automations_v2=$automationsV2",
-  async ({ mode, automationsV2 }) => {
-    const server = serve();
-    const factoryFetch = globalThis.fetch;
-    const task = {
-      ...factorySlackManager,
-      id: "factory-manager",
-      owner_user_id: OWNER,
-      created_at: 1,
-      updated_at: 2,
-      name: "Slack manager",
-      agent_id: "manager-agent",
-      timezone: "UTC",
-      session_id: "manager-session",
-      execution_target: "connected_host",
-      session_mode: mode === "pending" ? "new" : "continue",
-      state: "active",
-      workspace: null,
-      host_id: null,
-      model_override: null,
-      reasoning_effort: null,
-      permission_mode: null,
-    };
-    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      const path = new URL(String(input), "http://localhost").pathname;
-      if (path === "/v1/scheduled-tasks/factory-manager") return Promise.resolve(json(task));
-      if (path === "/v1/scheduled-tasks/factory-manager/runs")
-        return Promise.resolve(json({ runs: [] }));
-      if (path === `/v1/projects/${"1".repeat(32)}/slack/links`) {
-        server.requests.push(`GET ${path}`);
-        // The server hides links of another owner's or an opted-out project.
-        return Promise.resolve(
-          mode === "foreign" || mode === "opted-out"
-            ? json({ error: { code: "not_found", message: "Project not found" } }, 404)
-            : mode === "unavailable"
-              ? json({ error: { code: "unavailable", message: "Binding unavailable" } }, 503)
-              : mode === "missing"
-                ? json(page([]))
-                : json(
-                    page([
-                      {
-                        ...slackLink("2".repeat(32), "C0FACTORY", "demo"),
-                        manager_task_id:
-                          mode === "pending" || mode === "unbound" ? "replacement-task" : task.id,
-                        created_manager_task_id:
-                          mode === "pending" || mode === "unbound" ? "replacement-task" : task.id,
-                        ...(mode === "pending" ? { retiring_manager_task_id: task.id } : {}),
-                        desired_state: "active",
-                      },
-                    ]),
-                  ),
-        );
-      }
-      return factoryFetch(input, init);
-    });
-    function WatcherEditor() {
-      const { data: loadedTask } = useScheduledTask("factory-manager");
-      return (
-        loadedTask && (
-          <CreateScheduledTaskDialog open onOpenChange={() => undefined} editingTask={loadedTask} />
-        )
-      );
-    }
-    const view = mount(
-      <SidebarDataProvider>
-        <WatcherEditor />
-      </SidebarDataProvider>,
-      undefined,
-      {
-        ...CONNECTIONS_INFO,
-        features: { ...CONNECTIONS_INFO.features, factory: mode !== "factory-off" },
-      },
-    );
-    if (mode !== "factory-off" && mode !== "missing" && mode !== "unbound") {
-      await screen.findByRole("heading", { name: "Slack watcher" });
-      await waitFor(() => expect(view.client.isFetching()).toBe(0));
-      expect(screen.queryByTestId("task-name-input")).toBeNull();
-      expect(screen.queryByTestId("create-scheduled-task-submit")).toBeNull();
-    } else {
-      expect(await screen.findByTestId("task-name-input")).toHaveValue("Slack manager");
-    }
-    if (mode === "factory-off")
-      expect(
-        server.requests.filter((request) => request.includes(`/projects/${"1".repeat(32)}/`)),
-      ).toEqual([]);
-    view.unmount();
-    server.taskRows = [task];
-    const list = mount(
-      <SidebarDataProvider>
-        <Routes>
-          <Route path="/tasks" element={<TasksPage />} />
-          <Route path="/tasks/:taskId" element={<TaskDetailPage watcherOnly={!automationsV2} />} />
-        </Routes>
-      </SidebarDataProvider>,
-      "/tasks",
-      {
-        ...CONNECTIONS_INFO,
-        features: {
-          ...CONNECTIONS_INFO.features,
-          factory: mode !== "factory-off",
-          automations_v2: automationsV2,
-          quick_pick_palette: true,
-        },
-      },
-    );
-    await screen.findByTestId("scheduled-task-row");
-    await waitFor(() => expect(list.client.isFetching()).toBe(0));
-    if (
-      mode === "generated" ||
-      mode === "pending" ||
-      mode === "opted-out" ||
-      mode === "unavailable" ||
-      mode === "foreign"
-    ) {
-      fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
-      for (const control of ["task-edit", "task-delete", "task-pause-toggle"]) {
-        const item = screen.getByTestId(control);
-        expect(item).toHaveAttribute("aria-disabled", "true");
-        if (mode === "generated") fireEvent.click(item);
-      }
-      expect(screen.queryByTestId("task-name-input")).toBeNull();
-      if (mode === "pending") {
-        expect(screen.getByTestId("task-run-now")).toHaveAttribute("aria-disabled", "true");
-        fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-        await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-        const edit = registeredPaletteCommands().find(
-          (command) => command.label === "Edit “Slack manager”…",
-        );
-        expect(edit).toBeDefined();
-        act(() => edit!.run());
-      } else {
-        fireEvent.click(screen.getByRole("menuitem", { name: "Open watcher" }));
-      }
-      await screen.findByTestId("task-detail-page");
-      expect(screen.getByTestId("task-detail-edit")).toBeDisabled();
-      expect(screen.getByTestId("task-detail-delete")).toBeDisabled();
-      expect(screen.getByTestId("task-detail-pause-toggle")).toBeDisabled();
-      if (mode === "pending") expect(screen.getByTestId("task-detail-run-now")).toBeDisabled();
-      await screen.findByText("No runs yet.");
-    } else {
-      const edit = registeredPaletteCommands().find(
-        (command) => command.label === "Edit “Slack manager”…",
-      );
-      expect(edit).toBeDefined();
-      act(() => edit!.run());
-      expect(await screen.findByTestId("task-name-input")).toHaveValue("Slack manager");
-      expect(screen.queryByTestId("task-detail-page")).toBeNull();
-    }
-    usePaletteCommandsStore.setState({ groups: {} });
-    expect(server.requests.some((request) => /^(PATCH|DELETE|POST) /.test(request))).toBe(false);
-  },
-);
-
 function slackLink(id: string, channelId: string, name: string | null): SlackLink {
   return {
     id,
@@ -3975,4 +3824,330 @@ it("keeps mixed PR links usable while GitLab status fails and recovers", async (
   expect(await within(region).findByText("Pipeline success")).toBeVisible();
   expect(within(region).queryByText("Status unavailable: timed out.")).not.toBeInTheDocument();
   expect(within(region).getByText("Unavailable: private or no access")).toBeVisible();
+});
+
+const WATCHER_PROVIDERS = ["slack", "jira", "linear", "github", "pagerduty"] as const;
+function managedWatcherRow(provider: (typeof WATCHER_PROVIDERS)[number]) {
+  const prompt = encodeTriggerPrompt(
+    {
+      source: provider,
+      ...emptyTriggerFields(provider),
+      factoryTarget: { projectId: PROJECT_ID, bindingId: "a".repeat(32) },
+      scope: "demo",
+      instructions: "Triage demo requests.",
+      worker: { placement: "same_host", agentId: null, model: "", effort: "", permissionMode: "" },
+    },
+    { sessionLink: "https://example.com/c/demo" },
+  );
+  return {
+    ...sourceAutomation(),
+    id: "managed-watcher",
+    name: "Demo watcher",
+    prompt,
+    timezone: "UTC",
+    created_at: 1,
+    updated_at: 2,
+    viewer_role: "owner",
+    managed_by: {
+      kind: provider === "slack" ? "slack_binding" : "connection_rule",
+      provider,
+      project_id: PROJECT_ID,
+      connection_id: "connection-1",
+      watcher: "current",
+      slack_channel_id: provider === "slack" ? "C0DEMO" : null,
+      run_blocked_reason: "Manage this watcher from Connections.",
+    },
+  };
+}
+function watcherPage() {
+  return (
+    <SidebarDataProvider>
+      <Routes>
+        <Route path="/tasks" element={<TasksPage />} />
+        <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
+      </Routes>
+    </SidebarDataProvider>
+  );
+}
+function inOrder<Value>(values: readonly Value[], visit: (value: Value) => Promise<void>) {
+  return values.reduce((previous, value) => previous.then(() => visit(value)), Promise.resolve());
+}
+
+it.each([
+  ...WATCHER_PROVIDERS.flatMap((provider) =>
+    (["menu", "detail"] as const).flatMap((surface) =>
+      (["active", "paused"] as const).flatMap((state) =>
+        ["verified", "unverified"].map((ownership) => ({
+          provider,
+          surface,
+          state,
+          ownership,
+          viewerRole: "owner",
+        })),
+      ),
+    ),
+  ),
+  {
+    provider: "jira" as const,
+    surface: "context" as const,
+    state: "active",
+    ownership: "verified",
+    viewerRole: "owner",
+  },
+  ...["verified", "unverified"].map((ownership) => ({
+    provider: "jira" as const,
+    surface: "detail" as const,
+    state: "active",
+    ownership,
+    viewerRole: "viewer",
+  })),
+  ...(["menu", "context"] as const).map((surface) => ({
+    provider: "jira" as const,
+    surface,
+    state: "active",
+    ownership: "verified",
+    viewerRole: "viewer",
+  })),
+])(
+  "locks $ownership $provider actions on $surface for $viewerRole when $state without extra reads",
+  async ({ provider, surface, state, ownership, viewerRole }) => {
+    const server = serve();
+    const user = userEvent.setup();
+    const row = managedWatcherRow(provider);
+    server.taskRows = [
+      {
+        ...row,
+        state,
+        viewer_role: viewerRole,
+        managed_by: ownership === "unverified" ? { kind: "unverified" } : row.managed_by,
+      },
+    ];
+    const detail = surface === "detail";
+    await resolveIdentity();
+    const view = mount(watcherPage(), detail ? "/tasks/managed-watcher" : "/tasks", {
+      ...CONNECTIONS_INFO,
+      scheduled_task_clone: true,
+      scheduled_task_sharing: true,
+      single_user: false,
+      sharing_mode: "on",
+      features: { ...CONNECTIONS_INFO.features, quick_pick_palette: true },
+    });
+    await screen.findByTestId(detail ? "task-detail-page" : "scheduled-task-row");
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    screen
+      .queryAllByText(/This automation is (run|managed) by/)
+      .forEach((node) => expect(node).not.toBeVisible());
+    expect(screen.queryByTestId("task-detail-clone")).toBeNull();
+    const before = server.requests.length;
+    if (surface === "context") fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
+    else if (!detail) fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    screen
+      .queryAllByText(/This automation is (run|managed) by/)
+      .forEach((node) => expect(node).not.toBeVisible());
+    const actions = [
+      "edit",
+      "delete",
+      "pause-toggle",
+      "run-now",
+      "share",
+      ...(!detail ? ["clone"] : []),
+    ];
+    await inOrder(actions, async (action) => {
+      const control = screen.getByTestId(`${detail ? "task-detail" : "task"}-${action}`);
+      if (detail) expect(control).toBeDisabled();
+      else expect(control).toHaveAttribute("aria-disabled", "true");
+      if (!detail && provider === "jira" && ownership === "verified" && action === "edit") {
+        control.focus();
+        expect(control).toHaveAccessibleDescription(
+          viewerRole === "owner"
+            ? "This automation is run by the project's Jira connection. Use Connections to pause, resume, repair or disconnect it."
+            : "This automation is run by the project's Jira connection. Ask the project owner to manage it.",
+        );
+      }
+      const target = detail ? control.parentElement! : control;
+      await user.click(target);
+      expect(await screen.findByRole("tooltip")).toBeVisible();
+      if (viewerRole !== "owner" && action === "run-now") {
+        expect(screen.getByRole("tooltip")).toHaveTextContent(
+          "Ask the project owner to manage it.",
+        );
+        expect(screen.getByRole("tooltip")).not.toHaveTextContent("Connections");
+      }
+      if (ownership === "unverified" && viewerRole === "owner")
+        expect(screen.getByRole("tooltip")).toHaveTextContent(MANAGED_CONNECTION_MESSAGE);
+      await user.keyboard("{Escape}");
+      if (
+        provider === "jira" &&
+        ownership === "verified" &&
+        state === "active" &&
+        viewerRole === "owner"
+      ) {
+        await inOrder(["{Enter}", " "], async (key) => {
+          target.focus();
+          await user.keyboard(key);
+          expect(await screen.findByRole("tooltip")).toBeVisible();
+          await user.keyboard("{Escape}");
+        });
+      }
+    });
+    if (!detail) await user.keyboard("{Escape}");
+    const commands = registeredPaletteCommands().filter(
+      (command) =>
+        command.id.startsWith(detail ? "automation." : "automations-list.") &&
+        /(?:Edit|Pause|Resume|Share|Clone|Run)/.test(command.label),
+    );
+    expect(commands.length).toBeGreaterThan(0);
+    commands.forEach((command) => {
+      expect(command.availability?.available).toBe(false);
+      act(() => command.run());
+    });
+    expect(screen.queryByTestId("task-name-input")).toBeNull();
+    expect(server.requests.slice(before)).toEqual([]);
+    expect(server.requests.filter((request) => request.includes("/slack/links"))).toEqual([]);
+    expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
+  },
+);
+
+it.each(
+  WATCHER_PROVIDERS.flatMap((provider) =>
+    ["omitted", "null"].map((ownership) => ({ provider, ownership })),
+  ),
+)(
+  "leaves $provider with $ownership ownership editable without Slack link reads",
+  async ({ provider, ownership }) => {
+    const server = serve();
+    const { managed_by: _managed, ...row } = managedWatcherRow(provider);
+    server.taskRows = [{ ...row, ...(ownership === "null" ? { managed_by: null } : {}) }];
+    const view = mount(watcherPage(), "/tasks", CONNECTIONS_INFO);
+    await screen.findByTestId("scheduled-task-row");
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    expect(screen.getByTestId("task-edit")).not.toHaveAttribute("aria-disabled");
+    fireEvent.click(screen.getByTestId("task-edit"));
+    expect(await screen.findByTestId("task-name-input")).toHaveValue("Demo watcher");
+    expect(server.requests).not.toContain(`GET ${LINKS}`);
+  },
+);
+
+it("treats a future ownership kind as unverified without adding detail controls", async () => {
+  const server = serve();
+  server.taskRows = [{ ...managedWatcherRow("jira"), managed_by: { kind: "future" } }];
+  mount(watcherPage(), "/tasks/managed-watcher", CONNECTIONS_INFO);
+  const edit = await screen.findByTestId("task-detail-edit");
+  expect(edit).toBeDisabled();
+  expect(screen.queryByTestId("task-detail-clone")).toBeNull();
+  const user = userEvent.setup();
+  await user.click(edit.parentElement!);
+  expect(await screen.findByText(MANAGED_CONNECTION_MESSAGE)).toBeVisible();
+  expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
+});
+
+it.each(["clone", "share"])(
+  "shows a server-refused %s when Factory is off and ownership is omitted",
+  async (action) => {
+    const server = serve();
+    const { managed_by: _managed, ...row } = managedWatcherRow("slack");
+    server.taskRows = [{ ...row, session_mode: "new" }];
+    const message =
+      action === "clone" ? "Slack managers cannot be cloned" : "Slack managers must remain private";
+    server.cloneConflict = message;
+    server.shareConflict = message;
+    await resolveIdentity();
+    const view = mount(
+      <>
+        {watcherPage()}
+        <Toaster />
+      </>,
+      "/tasks",
+      {
+        ...CONNECTIONS_INFO,
+        scheduled_task_clone: true,
+        scheduled_task_sharing: true,
+        single_user: false,
+        sharing_mode: "on",
+        features: { ...CONNECTIONS_INFO.features, factory: false },
+      },
+    );
+    await screen.findByTestId("scheduled-task-row");
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    fireEvent.click(screen.getByTestId(`task-${action}`));
+    if (action === "share") {
+      const dialog = await screen.findByRole("dialog", { name: "Share this automation" });
+      fireEvent.change(within(dialog).getByPlaceholderText("alice@example.com"), {
+        target: { value: "reader@example.com" },
+      });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Grant" }));
+      expect(await within(dialog).findByText(message)).toBeVisible();
+    } else
+      expect(await screen.findByText(`Couldn't clone the automation: ${message}`)).toBeVisible();
+  },
+);
+
+// Run eligibility comes from the response, but a later server refusal remains authoritative.
+it.each(["detail", "menu", "project"])(
+  "shows a managed run refusal from %s after an eligible watcher changes on the server",
+  async (surface) => {
+    const server = serve();
+    const row = managedWatcherRow("jira");
+    server.taskRows = [{ ...row, managed_by: { ...row.managed_by, run_blocked_reason: null } }];
+    mount(
+      <>
+        {surface === "project" ? (
+          <FactoryProjectAutomations
+            projectId={PROJECT_ID}
+            projectName="Payments"
+            owner
+            focusOnOpen={false}
+            onClose={() => {}}
+          />
+        ) : (
+          watcherPage()
+        )}
+        <Toaster />
+      </>,
+      surface === "detail" ? "/tasks/managed-watcher" : "/tasks",
+      CONNECTIONS_INFO,
+    );
+    if (surface !== "detail") {
+      await screen.findByTestId("scheduled-task-row");
+      fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+    }
+    const run = await screen.findByTestId(
+      surface === "detail" ? "task-detail-run-now" : "task-run-now",
+    );
+    expect(run).toBeEnabled();
+    fireEvent.click(run);
+    expect(await screen.findByText(server.runConflict)).toBeVisible();
+  },
+);
+
+// Ownership wording must not tell collaborators to manage the connection themselves.
+it("tells a watcher viewer to ask the project owner", async () => {
+  const server = serve();
+  server.taskRows = [{ ...managedWatcherRow("jira"), viewer_role: "viewer" }];
+  mount(watcherPage(), "/tasks/managed-watcher", CONNECTIONS_INFO);
+  const edit = await screen.findByTestId("task-detail-edit");
+  await userEvent.click(edit.parentElement!);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(
+    "Ask the project owner to manage it.",
+  );
+  expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
+});
+
+// Unavailable features must stay absent even when ownership locks other actions.
+it("hides watcher Share and Clone when their features are disabled", async () => {
+  const server = serve();
+  server.taskRows = [managedWatcherRow("jira")];
+  await resolveIdentity();
+  const view = mount(watcherPage(), "/tasks", {
+    ...CONNECTIONS_INFO,
+    scheduled_task_sharing: false,
+    scheduled_task_clone: false,
+  });
+  await screen.findByTestId("scheduled-task-row");
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
+  fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+  expect(screen.queryByTestId("task-share")).toBeNull();
+  expect(screen.queryByTestId("task-clone")).toBeNull();
 });
