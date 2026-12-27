@@ -2120,27 +2120,25 @@ def runner_tunnel_is_up(
 async def _apply_liveness_to_items(
     items: list[SessionListItem],
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
+    *,
+    prefetched: Mapping[str, SessionLiveness] | None = None,
 ) -> None:
     """
     Attach runner + host liveness to session-list items when a lookup is
     wired.
 
-    Both ``GET /v1/sessions`` and ``WS /v1/sessions/updates`` use this so
-    HTTP reconciliation preserves the same ``runner_online`` /
-    ``host_online`` fields that push frames patch into the web cache.
-
     :param items: Session-list rows to annotate.
-    :param liveness_lookup: Bulk liveness lookup from session id to a
-        :class:`SessionLiveness` pair, e.g.
-        ``{"conv_abc123": SessionLiveness(runner_online=True,
-        host_online=None)}``. ``None`` means this server cannot compute
-        liveness for list rows, in which case both fields are left
-        ``None``.
+    :param liveness_lookup: Bulk lookup by id when the frame has no liveness yet.
+    :param prefetched: Liveness read alongside the watched rows for this frame.
     :returns: ``None``. Mutates ``items`` in place.
     """
-    if liveness_lookup is None or not items:
+    if not items:
         return
-    liveness = await asyncio.to_thread(liveness_lookup, [item.id for item in items])
+    liveness = prefetched
+    if liveness is None:
+        if liveness_lookup is None:
+            return
+        liveness = await asyncio.to_thread(liveness_lookup, [item.id for item in items])
     for item in items:
         result = liveness[item.id]
         item.runner_online = result.runner_online
