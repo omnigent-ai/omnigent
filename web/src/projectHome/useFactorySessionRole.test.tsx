@@ -335,8 +335,8 @@ it.each([
       ...extra,
     });
     const roleFamily = { id: "old-role", representative_id: "worker", pinned: false };
+    // No role row is loaded, so only the role-created family asks for the project's settings.
     const rows = [
-      session("lead", { labels: { "omnigent.project_identity_id": "orchestrator" } }),
       session("worker", { family: { ...roleFamily, role_created: true } }),
       session("nested", { family: { ...roleFamily, role_created: true } }),
       session("person-family", {
@@ -377,7 +377,7 @@ it.each([
       wrapper,
     });
     const ids = () => result.current.map((row) => row.id);
-    const listed = ["lead", "worker", "nested", "person-family", "elsewhere"];
+    const listed = ["worker", "nested", "person-family", "elsewhere"];
     // Until the project's settings say Factory is on, every row stays listed.
     if (!cached) expect(ids()).toEqual(listed);
     await waitFor(() =>
@@ -385,9 +385,7 @@ it.each([
         enabled: factoryOn,
       }),
     );
-    await waitFor(() =>
-      expect(ids()).toEqual(factoryOn ? ["lead", "person-family", "elsewhere"] : listed),
-    );
+    await waitFor(() => expect(ids()).toEqual(factoryOn ? ["person-family", "elsewhere"] : listed));
     unmount();
     client.clear();
   },

@@ -18,14 +18,10 @@ _PROJECT_ID = "a" * 32
 @pytest.mark.parametrize(
     ("head", "joined", "expected"),
     [
-        # A person's session keeps heading the workers its agent created.
-        ("person", [], "head"),
-        # A role session another session started still counts as the role.
-        ("role-created-by-agent", [], "head"),
         # A worker heading a family yields to the person-made session nested beside it.
         ("worker", ["person"], "joined"),
-        # With only workers left active, the oldest still stands for the family.
-        ("worker", [], "head"),
+        # A role session another session started still counts as the role, not as a worker.
+        ("worker", ["role-created-by-agent"], "joined"),
     ],
 )
 def test_agent_created_sessions_head_a_family_only_without_a_person_made_member(

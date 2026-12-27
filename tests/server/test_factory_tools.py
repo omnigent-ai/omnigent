@@ -1605,35 +1605,36 @@ async def test_restarted_role_takes_its_source_place_beside_its_workers(restart_
 
 
 async def test_restart_completes_when_the_replacement_cannot_join_the_family(
-    restart_case, monkeypatch: pytest.MonkeyPatch
+    restart_case,
 ) -> None:
     """The replacement keeps the work and lists on its own; the worker marks the role's family."""
     from omnigent.server.session_families import project_families
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
 
     async with restart_case() as case:
         source = case.store.get_conversation(case.source)
-        worker = case.store.create_conversation(
-            title="Worker",
-            project_id=source.project_id,
-            labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
-        )
-        case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
-
-        def refuse(*_args: Any, **_kwargs: Any) -> None:
-            raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
-
-        monkeypatch.setattr(SqlAlchemyConversationStore, "set_session_nest", refuse)
+        # A family full of active workers has no room to admit the replacement.
+        workers = [
+            case.store.create_conversation(
+                title="Worker",
+                project_id=source.project_id,
+                labels={CREATED_BY_SESSION_LABEL_KEY: case.source},
+            )
+            for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1)
+        ]
+        for worker in workers:
+            case.store.add_new_sibling(case.source, worker.id, user_id=ALICE)
         failed, result = await case.replace()
 
         assert not failed, result
         successor = case.store.get_conversation(result["session_id"])
         assert case.store.get_conversation(case.source).archived
         assert successor.family_id is None
-        _, families = project_families(
-            case.store, None, [case.store.get_conversation(worker.id)], None
-        )
-        assert families[worker.id].representative_id == worker.id
-        assert families[worker.id].role_created is True
+        rows = [case.store.get_conversation(worker.id) for worker in workers]
+        _, families = project_families(case.store, None, rows, None)
+        (family,) = {info.representative_id: info for info in families.values()}.values()
+        assert family.representative_id in {worker.id for worker in workers}
+        assert family.role_created is True
 
 
 @pytest.mark.parametrize(
