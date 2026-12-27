@@ -121,9 +121,7 @@ def rule_view(rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool) 
         "provider": rule.provider,
         "source_label": source_label(rule),
         "events": list(rule.events),
-        "destination": {"kind": rule.destination.kind},
         "desired_state": rule.desired_state,
-        "post_ticket_link": rule.post_ticket_link,
         "health": {"state": health.state},
         "can_manage": can_manage,
     }
@@ -132,8 +130,6 @@ def rule_view(rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool) 
             provider_instance=rule.provider_instance,
             source_scope=rule.source_scope,
             filters=rule.filters,
-            destination={"kind": rule.destination.kind, "stage_id": rule.destination.stage_id},
-            destination_project_id=rule.destination_project_id,
             revision=rule.revision,
             health={"state": health.state, "action": health.action, "reason": health.reason},
             account_user_id=rule.account_ref.principal_user_id,

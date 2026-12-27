@@ -66,9 +66,7 @@ READER_KEYS = {
     "provider",
     "source_label",
     "events",
-    "destination",
     "desired_state",
-    "post_ticket_link",
     "health",
     "can_manage",
 }
@@ -76,7 +74,6 @@ OWNER_KEYS = READER_KEYS | {
     "provider_instance",
     "source_scope",
     "filters",
-    "destination_project_id",
     "revision",
     "account_user_id",
 }
@@ -215,11 +212,9 @@ def _assert_view(item: dict[str, Any], *, owner: bool) -> None:
     assert isinstance(item["events"], list)
     assert all(isinstance(event, str) for event in item["events"])
     assert item["can_manage"] is owner
-    assert item["post_ticket_link"] is False
-    assert set(item["destination"]) == ({"kind", "stage_id"} if owner else {"kind"})
     assert set(item["health"]) == ({"state", "action", "reason"} if owner else {"state"})
     if owner:
-        for key in ("provider_instance", "destination_project_id", "account_user_id"):
+        for key in ("provider_instance", "account_user_id"):
             assert isinstance(item[key], str)
         for key in ("source_scope", "filters"):
             assert isinstance(item[key], dict)
@@ -369,42 +364,21 @@ async def test_rule_misses_are_exact_and_read_only(
     assert _snapshot(db_uri) == before
 
 
-@pytest.mark.parametrize(
-    "stored", ["unset", None, False, "true", 1, {"enabled": True}, True], ids=repr
-)
-async def test_post_ticket_link_is_on_only_when_stored_true(rule_server: Any, stored: Any) -> None:
-    app, _, project, _, _, _ = rule_server
-    rule = _seed(rule_server)
-    beta = app.state.factory.beta
-    payload = dict(beta.get_doc_after_gate(project.id, "connection_rule", rule.id).payload)
-    assert payload["post_ticket_link"] is False
-    if stored == "unset":
-        payload.pop("post_ticket_link")
-    else:
-        payload["post_ticket_link"] = stored
-    assert beta.put_doc(project.id, "connection_rule", rule.id, payload)
-    for user in (OWNER, MANAGER, VIEWER):
-        listed = (await _get(rule_server, _url(project), user)).json()["data"][0]
-        individual = (await _get(rule_server, _url(project, rule), user)).json()
-        assert listed["post_ticket_link"] is individual["post_ticket_link"] is (stored is True)
-
-
-def test_post_ticket_link_codec_keeps_unknown_keys(connections: Any) -> None:
+def test_rule_codec_keeps_unknown_keys(connections: Any) -> None:
     _, project, beta, tasks, _ = connections
-    rule = replace(_rule(project, _task(tasks), "github", "current"), post_ticket_link=True)
-    rule = replace(rule, extra={"future_field": {"kept": True}})
+    # Unknown keys, removed fields included, load into extra and are written back as stored.
+    unknown = {
+        "future_field": {"kept": True},
+        "post_ticket_link": True,
+        "destination": {"kind": "lead"},
+    }
+    rule = replace(_rule(project, _task(tasks), "github", "current"), extra=unknown)
     store = ConnectionRuleStore(beta)
     assert store.put(rule, expected_revision=None)
     stored = beta.get_doc_after_gate(project, "connection_rule", rule.id).payload
-    assert stored["post_ticket_link"] is True
-    assert stored["future_field"] == {"kept": True}
+    assert {key: stored[key] for key in unknown} == unknown
     read = store.get(project, rule.id)
-    assert read == rule and read.post_ticket_link is True
-    assert read.extra == {"future_field": {"kept": True}}
-    assert (
-        ConnectionRule.from_payload({**stored, "post_ticket_link": "true"}).post_ticket_link
-        is False
-    )
+    assert read is not None and read == rule and read.extra == unknown
     # A valid next revision, so only the size limit refuses it.
     oversized = replace(rule, revision=2, filters={"padding": "x" * CONNECTION_RULE_MAX_BYTES})
     with pytest.raises(BetaStoreError, match="at most"):
@@ -418,11 +392,11 @@ def test_rule_put_drops_a_field_named_extra(connections: Any) -> None:
     _, project, beta, tasks, _ = connections
     rule = _rule(project, _task(tasks), "github", "current")
     unknown = {"future": 1, "extra": "dropped"}
-    rule = replace(rule, extra=unknown, destination=replace(rule.destination, extra=unknown))
+    rule = replace(rule, extra=unknown, account_ref=replace(rule.account_ref, extra=unknown))
     assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
     stored = beta.get_doc_after_gate(project, "connection_rule", rule.id).payload
-    assert stored["future"] == stored["destination"]["future"] == 1
-    assert "extra" not in stored and "extra" not in stored["destination"]
+    assert stored["future"] == stored["account_ref"]["future"] == 1
+    assert "extra" not in stored and "extra" not in stored["account_ref"]
 
 
 async def _walk(server: Any, user: str, *, provider: str | None, limit: int) -> list[str]:
@@ -750,11 +724,3 @@ def test_source_labels_omit_account_data(label: str) -> None:
     view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=False)
     assert view["source_label"] == "Jira"
     assert "account_ref" not in view and "account_user_id" not in view
-
-
-def test_owner_view_drops_unknown_destination_keys() -> None:
-    rule = _rule(uuid4().hex, None, "linear", "missing")
-    rule = replace(rule, destination=replace(rule.destination, extra={"routing": "private"}))
-    view = rule_view(rule, WatcherHealth("needs_repair", "repair_watcher"), can_manage=True)
-    assert view["destination"] == {"kind": "lead", "stage_id": None}
-    assert view["health"] == REPAIR

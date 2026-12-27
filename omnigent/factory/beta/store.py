@@ -1067,9 +1067,7 @@ class SqlAlchemyBetaFactoryStore:
         rule_key = _key(rule_spec, rule.id)
         authority = rule_authority_digest(rule)
         self._take_write(workspace, project, "watcher_checkpoint", checkpoint_spec)
-        self._take_write(
-            workspace, _project(rule.destination_project_id), "pending_delivery", receipt_spec
-        )
+        self._take_write(workspace, project, "pending_delivery", receipt_spec)
 
         def fences(stored: dict[str, Any]) -> bool:
             stored_rule = read_connection_rule(stored)
@@ -1085,7 +1083,7 @@ class SqlAlchemyBetaFactoryStore:
             if not payload:
                 return AcceptPageResult(stale=True)
             current = read_connection_rule(payload)
-            destination = _project(current.destination_project_id)
+            destination = _project(current.project_id)
             if not self._gate(destination):
                 return AcceptPageResult(gated=True)
             # All receipt writers serialize on the destination kind before counting.
@@ -1134,7 +1132,6 @@ class SqlAlchemyBetaFactoryStore:
                         connection_id=current.id,
                         authority_digest=authority,
                         principal_user_id=current.account_ref.principal_user_id,
-                        destination_project_id=destination,
                         provider=occurrence.provider,
                         provider_instance=occurrence.provider_instance,
                         item_id=occurrence.item_id,
@@ -1227,7 +1224,7 @@ class SqlAlchemyBetaFactoryStore:
 
     def transition_delivery(
         self,
-        destination_project_id: str,
+        project_id: str,
         dedup_key: str,
         from_state: DeliveryState,
         to_state: DeliveryTarget,
@@ -1237,7 +1234,7 @@ class SqlAlchemyBetaFactoryStore:
         current authority to still match the receipt's, compared under the locks."""
         from omnigent.factory.beta.connection_rules import read_connection_rule
 
-        destination = _project(destination_project_id)
+        destination = _project(project_id)
         spec = DOC_KINDS["pending_delivery"]
         backlog_spec = DOC_KINDS["delivery_backlog"]
         rule_spec = DOC_KINDS["connection_rule"]
@@ -1329,11 +1326,9 @@ class SqlAlchemyBetaFactoryStore:
         except _DeliveryStateMismatch:
             return TransitionDeliveryResult(mismatch=True)
 
-    def recount_delivery_backlog(
-        self, destination_project_id: str
-    ) -> RecountDeliveryBacklogResult:
+    def recount_delivery_backlog(self, project_id: str) -> RecountDeliveryBacklogResult:
         """Repair only, never per poll: rebuild every destination count in one capped scan."""
-        destination = _project(destination_project_id)
+        destination = _project(project_id)
         if not self._gate(destination):
             return RecountDeliveryBacklogResult(gated=True)
         workspace, now = current_workspace_id(), int(self._clock())
@@ -1363,7 +1358,7 @@ class SqlAlchemyBetaFactoryStore:
             return RecountDeliveryBacklogResult(incomplete=True)
 
     def disconnect_connection_deliveries(
-        self, destination_project_id: str, connection_id: str
+        self, project_id: str, connection_id: str
     ) -> DisconnectConnectionDeliveriesResult:
         """Disconnect one connection atomically: cancel its open receipts and keep every
         receipt.
@@ -1371,7 +1366,7 @@ class SqlAlchemyBetaFactoryStore:
         Receipts are the destination's dedupe history, so a connection made again for the
         same source doesn't deliver an occurrence twice.
         """
-        destination = _project(destination_project_id)
+        destination = _project(project_id)
         _key(DOC_KINDS["connection_rule"], connection_id)
         if not self._gate(destination):
             return DisconnectConnectionDeliveriesResult(gated=True)
