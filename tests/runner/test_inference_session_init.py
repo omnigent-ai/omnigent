@@ -185,6 +185,12 @@ async def test_claude_sdk_starts_in_the_mode_the_owner_chose(
             {"approvalPolicy": "never", "sandbox": "danger-full-access"},
         ),
         (None, {}, {"permission_mode": "default"}, {}),
+        (
+            None,
+            {},
+            {"permission_mode": "bypass"},
+            {"approvalPolicy": "never", "sandbox": "danger-full-access"},
+        ),
         (None, {}, {}, None),
     ],
 )

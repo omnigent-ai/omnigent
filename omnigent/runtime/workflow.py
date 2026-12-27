@@ -1815,9 +1815,10 @@ def _build_codex_spawn_env(
         env["HARNESS_CODEX_CWD"] = str(cwd)
     if workdir is not None:
         env["HARNESS_CODEX_BUNDLE_DIR"] = str(workdir)
-    mode_args = PERMISSION_LAUNCH_ARGS["codex-native"].get(
-        str(spec.executor.config.get("permission_mode"))
-    )
+    permission_mode = str(spec.executor.config.get("permission_mode"))
+    if permission_mode == "bypass":
+        permission_mode = "full-access"
+    mode_args = PERMISSION_LAUNCH_ARGS["codex-native"].get(permission_mode)
     if mode_args is not None:
         from omnigent.harnesses.codex_native.app_server import codex_permission_params
 
