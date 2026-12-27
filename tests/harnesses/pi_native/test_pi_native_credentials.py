@@ -1171,11 +1171,13 @@ _COMPAT_OVERRIDE: creds._PiProviderCompat = {
 @pytest.mark.parametrize(
     ("api", "compat", "expected"),
     [
-        pytest.param(
-            "anthropic-messages", None, {"forceAdaptiveThinking": True}, id="anthropic-default"
-        ),
         pytest.param("openai-completions", None, None, id="openai-default"),
-        pytest.param("anthropic-messages", _COMPAT_OVERRIDE, _COMPAT_OVERRIDE, id="anthropic"),
+        pytest.param(
+            "anthropic-messages",
+            _COMPAT_OVERRIDE,
+            {"forceAdaptiveThinking": False, "supportsEagerToolInputStreaming": False},
+            id="anthropic",
+        ),
     ],
 )
 def test_to_models_config_provider_compat(

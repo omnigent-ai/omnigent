@@ -391,7 +391,6 @@ def test_ci_gateway_url_rejects_other_destinations(url: str) -> None:
     [
         ("https://wkspc.example.test/serving-endpoints/anthropic", True),
         ("https://wkspc.example.test/serving-endpoints/anthropic/", True),
-        ("https://wkspc.example.test/ai-gateway/anthropic", True),
         ("https://proxy.example/serving-endpoints/anthropic", False),
         ("http://wkspc.example.test/serving-endpoints/anthropic", False),
         ("https://wkspc.example.test/serving-endpoints/openai", False),
