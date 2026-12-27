@@ -22,6 +22,7 @@
       "opentelemetry-exporter-http-transport",
       "opentelemetry-exporter-otlp-common",
       "opentelemetry-instrumentation",
+      "opentelemetry-instrumentation-logging",
       "opentelemetry-instrumentation-aiohttp-client",
       "opentelemetry-instrumentation-asgi",
       "opentelemetry-instrumentation-fastapi",

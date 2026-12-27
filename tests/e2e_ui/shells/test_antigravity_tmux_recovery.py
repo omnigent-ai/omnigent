@@ -221,6 +221,10 @@ def _create_session(base_url: str, directory: Path) -> str:
                         UI_MODE_LABEL_KEY: UI_MODE_TERMINAL_VALUE,
                     },
                     "workspace": str(directory),
+                    "terminal_launch_args": [
+                        "--settings",
+                        json.dumps({"trustedWorkspaces": [str(directory.resolve())]}),
+                    ],
                 }
             )
         },

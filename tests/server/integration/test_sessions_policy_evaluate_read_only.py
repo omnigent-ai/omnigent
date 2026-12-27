@@ -22,7 +22,7 @@ import pytest
 
 from omnigent.runtime import get_caps
 from omnigent.runtime.caps import RuntimeCaps
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef, Phase
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -65,6 +65,19 @@ def _ask_on_request(event: dict[str, Any]) -> dict[str, Any]:
     return {
         "result": "ASK",
         "reason": "Prompt requires approval",
+    }
+
+
+def _deny_on_request(event: dict[str, Any]) -> dict[str, Any]:
+    """
+    Policy that denies every REQUEST-phase event outright, with no approval gate.
+
+    :param event: V0 event dict.
+    :returns: DENY with a reason.
+    """
+    return {
+        "result": "DENY",
+        "reason": "Prompt is blocked by admin policy.",
     }
 
 
@@ -162,19 +175,23 @@ def _get_labels(db_uri: str, session_id: str) -> dict[str, str]:
 # ── Tests ────────────────────────────────────────────────────────
 
 
+# Comment is stored as 5, above Edit's 2, but can't edit.
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_COMMENT], ids=["read", "comment"])
 async def test_read_only_caller_gets_verdict_but_no_label_mutation(
     auth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     db_uri: str,
+    level: int,
 ) -> None:
     """
-    A LEVEL_READ collaborator receives the policy verdict but session
+    A collaborator below Edit receives the policy verdict but session
     labels are NOT persisted.
 
     The label-writing policy returns ``set_labels: {"evaluated": "true"}``.
-    The LEVEL_READ caller sees ALLOW in the response, but the session's
-    persisted ``conversation_labels`` remains empty afterward. This
-    verifies the ``read_only`` guard in the route and the engine.
+    A LEVEL_READ or LEVEL_COMMENT caller sees ALLOW in the response, but
+    the session's persisted ``conversation_labels`` remains empty
+    afterward. This verifies the ``read_only`` guard in the route and the
+    engine.
     """
     labeling_policy = FunctionPolicySpec(
         name="admin__labeler",
@@ -195,8 +212,8 @@ async def test_read_only_caller_gets_verdict_but_no_label_mutation(
     agent = await create_test_agent(auth_client, user=OWNER)
     session_id = await _create_session_as(auth_client, OWNER, agent["id"])
 
-    # Grant LEVEL_READ to reader.
-    _grant_access(db_uri, READER, session_id, LEVEL_READ)
+    # Grant the sub-Edit level to reader.
+    _grant_access(db_uri, READER, session_id, level)
 
     # Snapshot labels before.
     labels_before = _get_labels(db_uri, session_id)
@@ -215,7 +232,7 @@ async def test_read_only_caller_gets_verdict_but_no_label_mutation(
     # Labels must NOT have been persisted.
     labels_after = _get_labels(db_uri, session_id)
     assert labels_after.get("evaluated") is None, (
-        "LEVEL_READ caller must not mutate session labels via policy evaluate"
+        f"level {level} caller must not mutate session labels via policy evaluate"
     )
 
 
@@ -431,6 +448,93 @@ async def test_request_phase_skips_gate_when_web_prompt_pending(
     # Skipped → clean ALLOW, and the ASK gate was never entered.
     assert resp.json()["result"] == "POLICY_ACTION_ALLOW"
     assert gate_ran["called"] is False, "dedup must skip the gate when a web prompt is pending"
+
+
+@pytest.mark.parametrize(
+    "steps, expected_result",
+    [
+        # A runner-held input is still queued behind a slow Codex startup, so it stays exempt.
+        pytest.param(
+            [(400, "hold"), (400, "hold")], "POLICY_ACTION_ALLOW", id="held-past-ttl-exempt"
+        ),
+        # Heartbeats keep the entry visible but must not exempt a later TUI prompt.
+        pytest.param(
+            [(400, "heartbeat"), (400, "heartbeat")],
+            "POLICY_ACTION_DENY",
+            id="heartbeat-only-gated",
+        ),
+        # A failed persist drains the held entry and restores it; its last hold still counts.
+        pytest.param(
+            [(400, "hold"), (0, "drain_restore"), (300, None)],
+            "POLICY_ACTION_ALLOW",
+            id="restored-held-past-ttl-exempt",
+        ),
+    ],
+)
+async def test_request_phase_dedup_recency_follows_record_or_runner_hold(
+    steps: list[tuple[float, str | None]],
+    expected_result: str,
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """
+    The request-phase dedup exempts a web prompt by record time or runner hold, not heartbeats.
+
+    Each step advances the clock, then applies a runner hold report, a heartbeat
+    renewal, or a drain followed by a restore. The prompt arrives 700 to 800 s
+    after recording. A real DENY policy shows the outcome: exempt prompts return
+    ALLOW, gated ones DENY.
+    """
+    from omnigent.runtime import pending_inputs
+
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    deny_policy = FunctionPolicySpec(
+        name="admin__deny",
+        on=None,
+        function=FunctionRef(path=f"{__name__}._deny_on_request"),
+    )
+    original_caps = get_caps()
+    monkeypatch.setattr(
+        "omnigent.server.routes.sessions.get_caps",
+        lambda: RuntimeCaps(
+            execution_timeout=original_caps.execution_timeout,
+            default_policies=[deny_policy],
+        ),
+    )
+
+    agent = await create_test_agent(auth_client, user=OWNER)
+    session_id = await _create_session_as(auth_client, OWNER, agent["id"])
+
+    stable_id = "a" * 32
+    queued = pending_inputs.record(
+        session_id, [{"type": "input_text", "text": "delete prod"}], stable_id=stable_id
+    )
+    try:
+        for advance_s, action in steps:
+            clock[0] += advance_s
+            if action == "hold":
+                assert pending_inputs.mark_delivery_held(session_id, stable_id) == queued
+            elif action == "heartbeat":
+                pending_inputs.renew_queued(session_id)
+            elif action == "drain_restore":
+                drained = pending_inputs.resolve_oldest(session_id)
+                assert drained is not None and drained.pending_id == queued
+                pending_inputs.restore(session_id, drained)
+        assert [entry["pending_id"] for entry in pending_inputs.snapshot_for(session_id)] == [
+            queued
+        ]
+        resp = await auth_client.post(
+            f"/v1/sessions/{session_id}/policies/evaluate",
+            json=_request_request("typed in the terminal"),
+            headers={"X-Forwarded-Email": OWNER},
+        )
+    finally:
+        pending_inputs.reset_for_tests()
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["result"] == expected_result
 
 
 async def test_request_phase_gate_runs_when_the_only_queued_web_prompt_was_interrupted(

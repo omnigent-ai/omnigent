@@ -8,15 +8,17 @@ import json
 import re
 import tarfile
 import threading
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar
 
 import click
 import httpx
+import pytest
 import yaml
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
+from starlette.requests import Request
 
 from omnigent.host.frames import HostFrame, decode_host_frame
 from omnigent.onboarding.sandboxes import (
@@ -28,10 +30,43 @@ from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 from omnigent.runtime import session_stream
+from omnigent.server.activity_logging import ActivityLog, install_server_activity_observer
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.smart_routing import RoutingResult, RoutingSettings
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
+
+
+def session_create_request(app: FastAPI) -> Request:
+    """A POST request for calling the app's session creation handler directly."""
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/",
+            "query_string": b"",
+            "headers": [],
+            "app": app,
+        }
+    )
+
+
+def all_session_ids(db_uri: str) -> set[str]:
+    """Every stored session, side chats and children included."""
+    from sqlalchemy import select
+
+    from omnigent.db.db_models import SqlConversation, current_workspace_id
+    from omnigent.db.utils import get_or_create_engine
+
+    with get_or_create_engine(db_uri).connect() as connection:
+        return set(
+            connection.execute(
+                select(SqlConversation.id).where(
+                    SqlConversation.workspace_id == current_workspace_id()
+                )
+            ).scalars()
+        )
+
 
 # Sentinel ready event so a stream collector's registration is a
 # deterministic sync point (first delivered item) rather than a
@@ -80,13 +115,16 @@ class SessionStreamCollector:
     queue: asyncio.Queue[dict[str, Any]]
     task: asyncio.Task[None]
 
-    async def next_event(self, timeout: float = 2.0) -> dict[str, Any]:
+    async def next_event(self, timeout: float | None = None) -> dict[str, Any]:
         """
         Await the next published event.
 
-        :param timeout: Seconds before failing the test, e.g. ``2.0``.
+        :param timeout: Explicit seconds before failing; defaults to ``budget(2.0)``.
+            Caller-supplied timeouts are not scaled again.
         :returns: The event dict as published.
         """
+        if timeout is None:
+            timeout = budget(2.0)
         return await asyncio.wait_for(self.queue.get(), timeout)
 
     async def assert_no_event(self, within: float) -> None:
@@ -252,6 +290,14 @@ class FakeSandboxLauncher(SandboxLauncher):
         self.idle_timeout_s: int | None = None
         self.network: str | None = None
         self.host_ports: list[int] | None = None
+        # Daytona ctor wiring (captured by install_fake_daytona_launcher).
+        self.snapshot: str | None = None
+        self.cpu: int | None = None
+        self.memory: int | None = None
+        self.disk: int | None = None
+        self.auto_stop_minutes: int | None = None
+        self.auto_delete_interval: int | None = None
+        self.daytona_secrets: dict[str, str] | None = None
         # Kubernetes ctor wiring (captured by install_fake_kubernetes_launcher).
         self.namespace: str | None = None
         self.secret_name: str | None = None
@@ -426,18 +472,36 @@ def install_fake_daytona_launcher(
     Substitute the fake for ``DaytonaSandboxLauncher`` at its public seam.
 
     The managed flow constructs ``DaytonaSandboxLauncher(image=…,
-    env=…)``; the shim records both on the fake and hands the fake
-    back, so production code runs unmodified against it.
+    env=…, cpu=…, …)``; the shim records each on the fake and hands the
+    fake back, so production code runs unmodified against it.
 
     :param monkeypatch: The test's ``pytest.MonkeyPatch``.
     :param fake: The fake launcher to substitute.
     """
     import omnigent.onboarding.sandboxes.daytona as daytona_mod
 
-    def _ctor(*, image: str | None = None, env: list[str] | None = None) -> FakeSandboxLauncher:
+    def _ctor(
+        *,
+        image: str | None = None,
+        snapshot: str | None = None,
+        env: list[str] | None = None,
+        cpu: int | None = None,
+        memory: int | None = None,
+        disk: int | None = None,
+        auto_stop_minutes: int | None = None,
+        auto_delete_interval: int | None = None,
+        secrets: dict[str, str] | None = None,
+    ) -> FakeSandboxLauncher:
         """Stand-in constructor recording the construction wiring."""
         fake.image = image
         fake.env = env
+        fake.cpu = cpu
+        fake.snapshot = snapshot
+        fake.memory = memory
+        fake.disk = disk
+        fake.auto_stop_minutes = auto_stop_minutes
+        fake.auto_delete_interval = auto_delete_interval
+        fake.daytona_secrets = secrets
         return fake
 
     monkeypatch.setattr(daytona_mod, "DaytonaSandboxLauncher", _ctor)
@@ -1344,3 +1408,101 @@ async def sent_to_host(
             f"the route answered {response.status_code} without asking the host: {response.text}"
         )
     raise AssertionError(f"the route didn't ask the host within {timeout:g}s")
+
+
+@dataclass
+class RecordingRunner:
+    """The one runner every server runner lookup returns, and what it was asked."""
+
+    client: httpx.AsyncClient
+    # Each request the server sent it, as ``(method, path)``.
+    requests: list[tuple[str, str]] = field(default_factory=list)
+    # Each lookup, as ``(session_id, routed runner_id, for_control)``.
+    lookups: list[tuple[str, str | None, bool]] = field(default_factory=list)
+
+
+def install_recording_runner(
+    monkeypatch: Any,  # pytest.MonkeyPatch — Any avoids importing pytest in a helpers module
+    answer: Callable[[httpx.Request], Awaitable[httpx.Response]] | None = None,
+) -> RecordingRunner:
+    """Route the server's runner lookups to one client that records each call.
+
+    :param monkeypatch: The test's ``pytest.MonkeyPatch``.
+    :param answer: Builds the response to each recorded request. By default the
+        runner queues it with a 202.
+    :returns: The runner. The test closes its ``client``.
+    """
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        runner.requests.append((request.method, request.url.path))
+        if answer is not None:
+            return await answer(request)
+        return httpx.Response(202, json={"queued": True})
+
+    runner = RecordingRunner(
+        httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://runner")
+    )
+
+    async def get_runner_client(
+        session_id: str,
+        *_: Any,
+        conversation: Any = None,
+        for_control: bool = False,
+        **__: Any,
+    ) -> httpx.AsyncClient:
+        runner.lookups.append((session_id, getattr(conversation, "runner_id", None), for_control))
+        return runner.client
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", get_runner_client)
+    return runner
+
+
+def record_calling_threads(
+    monkeypatch: pytest.MonkeyPatch,
+    target: object,
+    *method_names: str,
+) -> list[int]:
+    """Wrap instance methods so every call records the thread it runs on.
+
+    Lets a test assert that a store or artifact call made from an async handler ran
+    off the event loop thread, e.g. ``assert loop_thread not in recorded``.
+
+    :param monkeypatch: Pytest fixture that restores the original methods after the test.
+    :param target: The store instance whose methods are wrapped.
+    :param method_names: Names of the methods to record, e.g. ``"list"``.
+    :returns: The list the wrappers append thread identifiers to, in call order.
+    """
+    calling_threads: list[int] = []
+    for method_name in method_names:
+        real_method = getattr(target, method_name)
+
+        def recording(*args: Any, _real: Callable[..., Any] = real_method, **kwargs: Any) -> Any:
+            calling_threads.append(threading.get_ident())
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(target, method_name, recording)
+    return calling_threads
+
+
+class RecordingObserver:
+    """A server activity observer that records every log it's handed."""
+
+    def __init__(self) -> None:
+        self.logs: list[ActivityLog] = []
+
+    def handle(self, activity: ActivityLog) -> None:
+        self.logs.append(activity)
+
+    def named(self, name: str) -> list[ActivityLog]:
+        """The recorded logs of the operation *name*, in the order they were logged."""
+        return [r for r in self.logs if r.name == name]
+
+
+def observe_activity(observer: RecordingObserver | None = None) -> RecordingObserver:
+    """Install *observer*, or a new one, to record the server's activity logs.
+
+    ``create_app`` installs the observer it was passed, so call this once the app is built.
+    """
+    observer = observer if observer is not None else RecordingObserver()
+    install_server_activity_observer(observer)
+    return observer

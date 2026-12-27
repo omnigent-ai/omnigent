@@ -719,7 +719,11 @@ describe("AgentInfoButton per-model usage breakdown", () => {
 // (no popover trigger needed) with the policies data layer mocked.
 // ---------------------------------------------------------------------------
 
-function renderContent(sessionId: string, permissionLevel: number | null = LEVEL_OWNER) {
+function renderContent(
+  sessionId: string,
+  permissionLevel: number | null = LEVEL_OWNER,
+  onSubdialogOpenChange?: (open: boolean) => void,
+) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -730,6 +734,7 @@ function renderContent(sessionId: string, permissionLevel: number | null = LEVEL
           agent={AGENT_WITH_BOTH}
           sessionId={sessionId}
           permissionLevel={permissionLevel}
+          onSubdialogOpenChange={onSubdialogOpenChange}
         />
       </TooltipProvider>
     </QueryClientProvider>,
@@ -750,6 +755,18 @@ describe("SessionPoliciesSection", () => {
     policiesData.current = [{ id: "p_spec", name: "spec_one", handler: "h.spec", source: "spec" }];
     renderContent("conv_pol");
     expect(screen.getByText("No policies added")).toBeInTheDocument();
+  });
+
+  it("reports the Add Policy dialog opening and closing to the enclosing popover", () => {
+    // WHY: the popover treats clicks in the dialog as outside clicks and
+    // dismisses (unmounting the dialog) unless it knows a subdialog is open.
+    const onSubdialogOpenChange = vi.fn();
+    renderContent("conv_pol", LEVEL_OWNER, onSubdialogOpenChange);
+
+    fireEvent.click(screen.getByTitle("Add policy"));
+    expect(onSubdialogOpenChange).toHaveBeenLastCalledWith(true);
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(onSubdialogOpenChange).toHaveBeenLastCalledWith(false);
   });
 
   it("lists user policies and deletes one via the popover Remove button", () => {

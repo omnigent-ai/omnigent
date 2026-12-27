@@ -261,23 +261,20 @@ function source(shared: WorkingCopyChanges, overrides: Partial<LocalComparisonIn
       {
         id: "compare-automatic",
         label: "Automatic",
-        name: "Automatic",
         checked: false,
         unavailableReason: null,
         run: vi.fn(),
       },
       {
         id: "compare-head",
-        label: "Uncommitted Changes",
-        name: "Uncommitted changes",
+        label: "Uncommitted changes",
         checked: true,
         unavailableReason: null,
         run: vi.fn(),
       },
       {
         id: "refresh-changes",
-        label: "Refresh Changes",
-        name: "Refresh changes",
+        label: "Refresh changes",
         unavailableReason: null,
         run: vi.fn(),
       },
@@ -471,6 +468,10 @@ describe("ChangesReview", () => {
     renderReview();
     expect(screen.getByText("Comparing with the branch point…")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Change compared revisions" })).toBeInTheDocument();
+    // The loading toolbar draws the tree's icon at the right, where its toggle will be.
+    const toolbar = screen.getByRole("toolbar", { name: "Diff review" });
+    expect(toolbar.lastElementChild).toBe(screen.getByTestId("diff-review-tree-placeholder"));
+    expect(screen.getByTestId("diff-review-tree-placeholder")).toHaveClass("ml-auto");
   });
 
   it("offers Resume while the sandbox sleeps, never calling an unread working copy clean", () => {
@@ -942,8 +943,8 @@ describe("the Commits and Changes tabs", () => {
       const toolbar = render(
         <TooltipProvider>{props.presentation!.toolbar!(toolbarProps)}</TooltipProvider>,
       );
-      fireEvent.pointerDown(screen.getByRole("button", { name: "Diff options" }), { button: 0 });
-      fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Wrap long lines" }));
+      fireEvent.click(screen.getByRole("button", { name: "Diff options" }));
+      fireEvent.click(screen.getByRole("switch", { name: "Wrap long lines" }));
       toolbar.unmount();
     };
     const lastBody = () => mocks.body.mock.lastCall![0] as WorkingCopyDiffReviewBodyProps;

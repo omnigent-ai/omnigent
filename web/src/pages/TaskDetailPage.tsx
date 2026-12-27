@@ -3,7 +3,8 @@
  * card on the `/tasks` list. Shows the task's header (title + share / edit /
  * delete / Run now), a status line (pause-resume toggle + Active/Paused pill + the
  * human-readable schedule + relative next-run), the Prompt, a Configuration
- * block with saved launch settings, and the run history.
+ * block with saved launch settings, and the run history: a chart of runs per
+ * day by outcome, where the server enables it, above the list of runs.
  *
  * All data + mutations come from the existing scheduled-tasks hooks; editing
  * reuses `CreateScheduledTaskDialog` in its edit mode. For an automation shared
@@ -15,6 +16,7 @@
  * an invented summary line.
  */
 
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   CalendarOffIcon,
@@ -31,25 +33,30 @@ import {
 import { Link, useNavigate, useParams, useRebasePath, useSearchParams } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
 import { PageScroll } from "@/components/PageScroll";
+import { NotFoundPage } from "@/pages/NotFoundPage";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { showToast } from "@/components/ui/toast";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { AutomationPaletteCommands } from "@/components/scheduled/AutomationPaletteCommands";
+import { OVERLAP_MODE_LABELS } from "@/components/scheduled/AutomationOverlapField";
+import { retrySummary } from "@/components/scheduled/AutomationRetryField";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
+import { RunHistoryChart } from "@/components/scheduled/RunHistoryChart";
 import { RunPullRequests } from "@/components/scheduled/RunPullRequests";
 import {
   type AutomationDetailActionId,
   automationDetailActionAvailable,
   automationDetailActions,
+  automationAction,
 } from "@/components/scheduled/automationDetailActions";
 import {
   automationOwnerName,
   isSharedWithViewer,
   OWNER_ONLY_REASONS,
 } from "@/components/scheduled/ownerOnlyActions";
-import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
+import { FactoryWatcherAction } from "@/components/scheduled/FactoryWatcherAction";
 import { PermissionsModal } from "@/components/PermissionsModal";
 import {
   decodeTriggerPrompt,
@@ -75,6 +82,7 @@ import {
   scheduledTaskRunsKey,
   useScheduledTaskRunPullRequests,
   useScheduledTaskRuns,
+  useScheduledTaskRunStats,
   useScheduledTaskRunSteps,
   useUpdateScheduledTask,
 } from "@/hooks/useScheduledTasks";
@@ -96,6 +104,7 @@ import { nativeCodingAgentForAvailableAgent } from "@/lib/nativeCodingAgents";
 import { canonicalNativeHarness, nativePermissionOptions } from "@/lib/nativeHarnessModes";
 import { formatStatusEffortLabel, formatStatusModelLabel } from "@/lib/composerModelLabel";
 import { formatSessionCostUsd } from "@/lib/formatCost";
+import { DEFAULT_RUN_HISTORY_DAYS } from "@/lib/runHistory";
 import { groupRunsBySession } from "@/lib/runSessionGroups";
 import {
   describeRunFailure,
@@ -104,11 +113,12 @@ import {
   formatRunDuration,
   formatRunTimestamp,
 } from "@/lib/scheduleText";
+import { describeOmnigentEventTrigger } from "@/lib/omnigentEventTriggers";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { AUTOMATION_SHARE_PARAM } from "@/lib/automationFromSession";
 import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
 import { automationShareDisabledReason, canShareAutomation } from "@/lib/permissionsApi";
-import { ScheduledTaskApiError } from "@/lib/scheduledTasksApi";
+import { isRunStatsUnsupported, ScheduledTaskApiError } from "@/lib/scheduledTasksApi";
 import type {
   ScheduledTaskRun,
   ScheduledTaskRunPullRequest,
@@ -120,20 +130,56 @@ import {
   WAITING_FOR_YOU,
   type StepStatus,
 } from "@/lib/sessionJournal";
+import {
+  FactoryWatcherProvider,
+  useFactoryWatcher,
+  runNowErrorMessage,
+  showScheduledTaskActionFailed,
+} from "@/hooks/useFactoryWatcher";
+import { isCommandListed } from "@/store/paletteCommands";
 import { cn } from "@/lib/utils";
 
 const RUN_HIGHLIGHT_DURATION_MS = 3_000;
 const RUN_HIGHLIGHT_WAIT_MS = 120_000;
 
-export function TaskDetailPage() {
+export function TaskDetailPage({ watcherOnly = false }: { watcherOnly?: boolean }) {
   const { taskId = "" } = useParams<{ taskId: string }>();
   // Remount per task: the run-tracking state below belongs to one task's
   // history, and moving between tasks in browser history can keep this route
   // mounted.
-  return <TaskDetail key={taskId} taskId={taskId} />;
+  return <TaskDetail key={taskId} taskId={taskId} watcherOnly={watcherOnly} />;
 }
 
-function TaskDetail({ taskId }: { taskId: string }) {
+function TaskDetail({ taskId, watcherOnly }: { taskId: string; watcherOnly: boolean }) {
+  const taskQuery = useScheduledTask(taskId);
+  return (
+    <FactoryWatcherProvider task={taskQuery.data}>
+      <TaskDetailAccess taskId={taskId} taskQuery={taskQuery} watcherOnly={watcherOnly} />
+    </FactoryWatcherProvider>
+  );
+}
+
+function TaskDetailAccess({
+  taskId,
+  taskQuery,
+  watcherOnly,
+}: {
+  taskId: string;
+  taskQuery: ReturnType<typeof useScheduledTask>;
+  watcherOnly: boolean;
+}) {
+  const watcher = useFactoryWatcher();
+  if (watcherOnly && taskQuery.data && !watcher.restricted) return <NotFoundPage />;
+  return <TaskDetailContent taskId={taskId} taskQuery={taskQuery} />;
+}
+
+function TaskDetailContent({
+  taskId,
+  taskQuery,
+}: {
+  taskId: string;
+  taskQuery: ReturnType<typeof useScheduledTask>;
+}) {
   const navigate = useNavigate();
   const info = useServerInfo();
   const now = useNow();
@@ -152,7 +198,9 @@ function TaskDetail({ taskId }: { taskId: string }) {
   const pendingRunHighlightRef = useRef<{ runId: string; until: number } | null>(null);
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 
-  const { data: task, isLoading, isError, error, refetch } = useScheduledTask(taskId);
+  const { data: task, isLoading, isError, error, refetch } = taskQuery;
+  useDocumentTitle(joinTitle(task?.name, "Automations"));
+  const watcher = useFactoryWatcher();
   // Run history only fetches once we have a real id.
   const {
     data: runs,
@@ -171,6 +219,14 @@ function TaskDetail({ taskId }: { taskId: string }) {
     info.scheduled_task_run_pull_requests === true &&
     !(task != null && isSharedWithViewer(task));
   const runPullRequests = useScheduledTaskRunPullRequests(taskId, runs, runPullRequestsEnabled);
+  // Run counts hold no session content, so a viewer gets the chart too. An
+  // automation that has never run has nothing to chart.
+  const runHistoryChartEnabled =
+    isFeatureEnabled(info, "automation_run_history_chart") && (runs?.length ?? 0) > 0;
+  const [runHistoryDays, setRunHistoryDays] = useState(DEFAULT_RUN_HISTORY_DAYS);
+  const runStats = useScheduledTaskRunStats(taskId, runHistoryDays, runs, runHistoryChartEnabled);
+  // An older server, or a store that can't count runs, gets the run list alone.
+  const showRunHistoryChart = runHistoryChartEnabled && !isRunStatsUnsupported(runStats.error);
 
   const updateMutation = useUpdateScheduledTask();
   const deleteMutation = useDeleteScheduledTask();
@@ -373,7 +429,9 @@ function TaskDetail({ taskId }: { taskId: string }) {
     !task.permissionMode || (permissionOption?.value === "default" && harness !== "claude-native")
       ? "Agent default"
       : (permissionOption?.label ?? task.permissionMode);
-  const scheduleSummary = describeSchedule(task.rrule, task.timezone);
+  const scheduleSummary = task.triggerConfig
+    ? describeOmnigentEventTrigger(task.triggerConfig)
+    : describeSchedule(task.rrule, task.timezone);
   const readOnly = isSharedWithViewer(task);
   const canShare = canShareAutomation(info, viewerId, task.ownerUserId);
   // As for sessions, a reason such as sharing off disables Share rather than hiding it.
@@ -391,18 +449,28 @@ function TaskDetail({ taskId }: { taskId: string }) {
     paused,
     canShare,
     shareDisabledReason,
+    watcherLock: watcher.lock,
   });
   const actionAvailable = (id: AutomationDetailActionId) =>
     automationDetailActionAvailable(actions, id);
+  const shareAvailability = automationAction(actions, "share").availability;
 
   function handlePauseToggle() {
-    updateMutation.mutate({
-      id: task!.id,
-      input: { state: paused ? "active" : "paused" },
-    });
+    if (!actionAvailable(paused ? "resume" : "pause")) return;
+    updateMutation.mutate(
+      { id: task!.id, input: { state: paused ? "active" : "paused" } },
+      {
+        onError: (err) =>
+          showScheduledTaskActionFailed(
+            paused ? "resume the automation" : "pause the automation",
+            err,
+          ),
+      },
+    );
   }
 
   function handleRunNow() {
+    if (!actionAvailable("run-now")) return;
     pendingRunHighlightRef.current = null;
     // Snapshot the pre-fire newest run id so the awaiting effect knows what
     // "a new row appeared" means.
@@ -427,13 +495,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
       onError: (err) => {
         pendingRunHighlightRef.current = null;
         clearAwaitingRunRow();
-        // A 409 (CONFLICT) means a run for this task is already in flight — the
-        // run is fine. Show a truthful, non-alarming message.
-        if (err instanceof ScheduledTaskApiError && err.status === 409) {
-          showToast("This run is already in progress");
-        } else {
-          showToast("Couldn't start the run");
-        }
+        showToast(runNowErrorMessage(task!, err));
       },
     });
   }
@@ -453,10 +515,12 @@ function TaskDetail({ taskId }: { taskId: string }) {
   }
 
   function handleDelete() {
+    if (!actionAvailable("delete")) return;
     // Optimistic navigation: on success return to the list (the row is already
     // gone from the invalidated list cache).
     deleteMutation.mutate(task!.id, {
       onSuccess: () => navigate("/tasks"),
+      onError: (err) => showScheduledTaskActionFailed("delete the automation", err),
     });
   }
 
@@ -507,8 +571,14 @@ function TaskDetail({ taskId }: { taskId: string }) {
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {readOnly ? (
-            <DisabledActionTooltip reason={OWNER_ONLY_REASONS.share} label="Share automation">
+          {(watcher.lock || readOnly) &&
+          !shareAvailability.available &&
+          isCommandListed(shareAvailability) ? (
+            <FactoryWatcherAction
+              restricted={watcher.restricted}
+              reason={shareAvailability.available ? undefined : shareAvailability.reason}
+              label="Share automation"
+            >
               <Button
                 variant="ghost"
                 size="icon-sm"
@@ -518,7 +588,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
               >
                 <ShareIcon className="size-4" />
               </Button>
-            </DisabledActionTooltip>
+            </FactoryWatcherAction>
           ) : (
             canShare &&
             (shareDisabledReason ? (
@@ -556,7 +626,12 @@ function TaskDetail({ taskId }: { taskId: string }) {
               </Button>
             ))
           )}
-          <OwnerOnly readOnly={readOnly} label="Edit automation" reason={OWNER_ONLY_REASONS.edit}>
+          <OwnerOnly
+            readOnly={readOnly}
+            watcherRestricted={watcher.restricted}
+            label="Edit automation"
+            reason={OWNER_ONLY_REASONS.edit}
+          >
             <Button
               variant="ghost"
               size="icon-sm"
@@ -570,6 +645,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
           </OwnerOnly>
           <OwnerOnly
             readOnly={readOnly}
+            watcherRestricted={watcher.restricted}
             label="Delete automation"
             reason={OWNER_ONLY_REASONS.delete}
           >
@@ -584,8 +660,14 @@ function TaskDetail({ taskId }: { taskId: string }) {
               <Trash2Icon className="size-4" />
             </Button>
           </OwnerOnly>
-          {!triggerMode && (
-            <OwnerOnly readOnly={readOnly} label="Run now" reason={OWNER_ONLY_REASONS.runNow}>
+          {isCommandListed(automationAction(actions, "run-now").availability) && (
+            <OwnerOnly
+              readOnly={readOnly}
+              watcherRestricted={watcher.restricted && !watcher.canRun}
+              watcherReason={watcher.runBlockedReason}
+              label="Run now"
+              reason={OWNER_ONLY_REASONS.runNow}
+            >
               <Button
                 data-testid="task-detail-run-now"
                 disabled={!actionAvailable("run-now")}
@@ -614,6 +696,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
         {/* ON = active. handlePauseToggle derives the next state from `paused`. */}
         <OwnerOnly
           readOnly={readOnly}
+          watcherRestricted={watcher.restricted}
           label={paused ? "Resume automation" : "Pause automation"}
           reason={paused ? OWNER_ONLY_REASONS.resume : OWNER_ONLY_REASONS.pause}
         >
@@ -637,8 +720,8 @@ function TaskDetail({ taskId }: { taskId: string }) {
           {paused ? "Paused" : "Active"}
         </span>
         <span className="text-muted-foreground" data-testid="task-detail-schedule">
-          {triggerMode ? "Runs when new items match" : scheduleSummary}
-          {!triggerMode && nextRun && ` · Next run ${nextRun}`}
+          {triggerMode && !task.triggerConfig ? "Runs when new items match" : scheduleSummary}
+          {!triggerMode && !task.triggerConfig && nextRun && ` · Next run ${nextRun}`}
         </span>
       </div>
 
@@ -750,6 +833,20 @@ function TaskDetail({ taskId }: { taskId: string }) {
               value={task.maxCostUsd == null ? "No limit" : formatSessionCostUsd(task.maxCostUsd)}
               testId="task-detail-cost-limit"
             />
+            {(task.maxRetries ?? 0) > 0 && (
+              <ConfigField
+                label="Retries"
+                value={retrySummary(task.maxRetries ?? 0)}
+                testId="task-detail-retries"
+              />
+            )}
+            {(task.overlapMode ?? "allow") !== "allow" && (
+              <ConfigField
+                label="Overlapping runs"
+                value={OVERLAP_MODE_LABELS[task.overlapMode ?? "allow"]}
+                testId="task-detail-overlap"
+              />
+            )}
           </dl>
           {task.sessionMode === "continue" && task.sessionId && (
             <p className="mt-3 text-xs text-muted-foreground">
@@ -778,28 +875,39 @@ function TaskDetail({ taskId }: { taskId: string }) {
           No runs yet.
         </p>
       ) : (
-        <ul className="flex flex-col gap-1" data-testid="task-detail-runs">
-          {groupRunsBySession(
-            runs ?? [],
-            task.sessionMode === "continue" ? (task.sessionId ?? null) : null,
-          ).map((entry) =>
-            entry.kind === "run" ? (
-              renderRun(entry.run, true)
-            ) : (
-              <RunSessionGroup
-                key={`session:${entry.sessionId}`}
-                sessionId={entry.sessionId}
-                runs={entry.runs}
-                readOnly={readOnly}
-              >
-                {entry.runs.map((run) => renderRun(run, false))}
-              </RunSessionGroup>
-            ),
+        <>
+          {showRunHistoryChart && (
+            <RunHistoryChart
+              stats={runStats.data}
+              isError={runStats.isError}
+              isStale={runStats.isPlaceholderData}
+              days={runHistoryDays}
+              onDaysChange={setRunHistoryDays}
+            />
           )}
-        </ul>
+          <ul className="flex flex-col gap-1" data-testid="task-detail-runs">
+            {groupRunsBySession(
+              runs ?? [],
+              task.sessionMode === "continue" ? (task.sessionId ?? null) : null,
+            ).map((entry) =>
+              entry.kind === "run" ? (
+                renderRun(entry.run, true)
+              ) : (
+                <RunSessionGroup
+                  key={`session:${entry.sessionId}`}
+                  sessionId={entry.sessionId}
+                  runs={entry.runs}
+                  readOnly={readOnly}
+                >
+                  {entry.runs.map((run) => renderRun(run, false))}
+                </RunSessionGroup>
+              ),
+            )}
+          </ul>
+        </>
       )}
 
-      {!readOnly && (
+      {!watcher.lock && !readOnly && (
         <CreateScheduledTaskDialog
           open={editOpen}
           onOpenChange={setEditOpen}
@@ -807,7 +915,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
           sessionLink={sessionLink}
         />
       )}
-      {canShare && !shareDisabledReason && (
+      {!watcher.lock && !readOnly && canShare && !shareDisabledReason && (
         <PermissionsModal
           automation={task}
           open={shareOpen || shareRequested}
@@ -818,23 +926,30 @@ function TaskDetail({ taskId }: { taskId: string }) {
   );
 }
 
-/** Shows an owner-only control disabled, with a tooltip saying why, to a viewer. */
+/** Explain why an action is disabled without changing its focus target. */
 function OwnerOnly({
   readOnly,
+  watcherRestricted = false,
+  watcherReason,
   label,
   reason,
   children,
 }: {
   readOnly: boolean;
+  watcherRestricted?: boolean;
+  watcherReason?: string;
   label: string;
   reason: string;
   children: ReactNode;
 }) {
-  if (!readOnly) return children;
   return (
-    <DisabledActionTooltip reason={reason} label={label}>
+    <FactoryWatcherAction
+      restricted={watcherRestricted}
+      reason={watcherRestricted ? watcherReason : readOnly ? reason : undefined}
+      label={label}
+    >
       {children}
-    </DisabledActionTooltip>
+    </FactoryWatcherAction>
   );
 }
 
@@ -1088,6 +1203,11 @@ function RunRow({
           style={summaryWidth ? { paddingRight: summaryWidth } : undefined}
         >
           <span className="text-sm font-normal">{timestamp ?? "—"}</span>
+          {(run.retryAttempt ?? 0) > 0 && (
+            <span className="text-xs text-muted-foreground" data-testid="run-retry-attempt">
+              Retry {run.retryAttempt}
+            </span>
+          )}
           {duration && (
             <span className="text-xs text-muted-foreground" data-testid="run-duration">
               {duration}

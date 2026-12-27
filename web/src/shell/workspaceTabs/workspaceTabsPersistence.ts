@@ -141,7 +141,7 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
       };
     }
     case "pulls":
-      return { kind: "pulls" };
+      return value.chosen === true ? { kind: "pulls", chosen: true } : { kind: "pulls" };
     case "pull": {
       if (!nonEmptyString(value.url)) return null;
       const view = PULL_REQUEST_VIEWS.find((candidate) => candidate === value.view) ?? "summary";
@@ -154,6 +154,7 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         ...optional("path", path),
         ...(path === undefined ? {} : optional("line", parseLine(value.line))),
         ...(value.list === true ? { list: true as const } : {}),
+        ...(value.app === true ? { app: true as const } : {}),
       };
     }
     case "terminal":
@@ -172,6 +173,10 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
         : { kind: "search" };
     case "web":
       return nonEmptyString(value.url) ? { kind: "web", url: value.url } : { kind: "web" };
+    case "chrome":
+      return { kind: "chrome" };
+    case "space":
+      return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
       return "unknown";
   }
@@ -184,6 +189,8 @@ function parseBinding(value: unknown): TabBinding | null | "unknown" {
       return nonEmptyString(value.viewKey)
         ? { kind: "browser-view", viewKey: value.viewKey }
         : null;
+    case "chrome":
+      return { kind: "chrome" };
     case "terminal":
       return nonEmptyString(value.key) ? { kind: "terminal", key: value.key } : null;
     case "agent":
@@ -193,6 +200,8 @@ function parseBinding(value: unknown): TabBinding | null | "unknown" {
       return nonEmptyString(value.id)
         ? { kind: "chat", id: value.id, draftKey: value.draftKey }
         : { kind: "chat", draftKey: value.draftKey };
+    case "space":
+      return nonEmptyString(value.id) ? { kind: "space", id: value.id } : { kind: "space" };
     default:
       return "unknown";
   }
@@ -207,6 +216,15 @@ export function parseTab(value: unknown): WorkspaceTabRecord | null {
   const binding = value.binding === undefined ? undefined : parseBinding(value.binding);
   if (place === "unknown" || binding === "unknown") return { id: value.id, unknown: value };
   if (place === null || binding === null) return null;
+  // A space tab is bound to its space for life; one that isn't was saved wrong.
+  if (
+    (place.kind === "space" || binding?.kind === "space") &&
+    !(place.kind === "space" && binding?.kind === "space" && binding.id === place.id)
+  )
+    return null;
+  // So is the Chrome browser's tab, which is never pinned.
+  const chrome = place.kind === "chrome";
+  if (chrome !== (binding?.kind === "chrome")) return null;
   const tab: WorkspaceTab = {
     id: value.id,
     place,
@@ -215,7 +233,7 @@ export function parseTab(value: unknown): WorkspaceTabRecord | null {
   if (binding) tab.binding = binding;
   if (value.role === "files" && !binding) tab.role = "files";
   if (value.unseen === true) tab.unseen = true;
-  if (value.pinned === true) tab.pinned = true;
+  if (value.pinned === true && !chrome) tab.pinned = true;
   if (isRecord(value.entry) && Number.isInteger(value.entry.index)) {
     tab.entry = { index: value.entry.index as number };
   }

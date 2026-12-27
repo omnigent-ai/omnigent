@@ -5,10 +5,11 @@
 // "is the runner asleep vs. is the host down vs. is this not host-bound"
 // inline at every render site.
 
-import { useRef } from "react";
+import { useEffect, useReducer, useRef } from "react";
 
 import type { Conversation } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
+import { isOwnerLevel } from "@/lib/permissionsApi";
 import { useSessionHostOnline, useSessionRunnerOnline } from "@/hooks/RunnerHealthProvider";
 
 /**
@@ -146,11 +147,10 @@ export type SessionLiveness =
  * True when the viewer owns `conv`. Mirrors the convention used by the
  * sidebar and header action gates (`Sidebar`/`AppShell`): a `null`
  * permission level means the session isn't shared (so the viewer is the
- * owner), and level >= 4 is the owner grant.
+ * owner); otherwise only the owner grant counts.
  */
 function isOwner(conv: Pick<Conversation, "permission_level"> | null | undefined): boolean {
-  const level = conv?.permission_level;
-  return level === null || level === undefined || level >= 4;
+  return isOwnerLevel(conv?.permission_level ?? null);
 }
 
 /**
@@ -234,6 +234,34 @@ function livenessEqual(a: SessionLiveness, b: SessionLiveness): boolean {
   return true;
 }
 
+/**
+ * Re-render the caller when a startup grace lapses. That moment changes no
+ * state, so without this "starting" lasts until something unrelated happens
+ * to re-render the caller. Shared with the sidebar's idle-stopped rows, whose
+ * grace expiry has the same shape.
+ */
+export function useRenderWhenGraceEnds(
+  createdGraceEndsAt: number,
+  launchGraceEndsAt: number,
+  // Callers that gate other work on the same grace pass the clock sample they
+  // already took, so one render can't straddle the deadline.
+  nowMs: number = Date.now(),
+): void {
+  const [lapsed, markLapsed] = useReducer((count: number) => count + 1, 0);
+  // Chosen during render, so a grace this render still honors always gets its
+  // timer, even when the window lapses before the effect below runs.
+  const pendingEndsAt = Math.min(
+    createdGraceEndsAt > nowMs ? createdGraceEndsAt : Infinity,
+    launchGraceEndsAt > nowMs ? launchGraceEndsAt : Infinity,
+  );
+  useEffect(() => {
+    if (pendingEndsAt === Infinity) return;
+    const timer = setTimeout(markLapsed, Math.max(0, pendingEndsAt - Date.now()));
+    return () => clearTimeout(timer);
+    // `lapsed` re-arms the timer when it fired a moment early.
+  }, [pendingEndsAt, lapsed]);
+}
+
 function useSessionLivenessRaw(
   sessionId: string | undefined,
   conv: LivenessRow | null | undefined,
@@ -262,6 +290,17 @@ function useSessionLivenessRaw(
   if (runnerOnline === true) everOnlineRef.current.seen = true;
   const runnerEverOnline = everOnlineRef.current.seen;
 
+  // Epoch ms at which each startup grace below ends; 0 when it cannot apply.
+  const createdAt = conv?.created_at;
+  const launchedAt = opts?.launchedAt;
+  const waitingForRunner = runnerOnline !== true;
+  useRenderWhenGraceEnds(
+    waitingForRunner && typeof createdAt === "number" && createdAt > 0
+      ? (createdAt + STARTING_GRACE_S) * 1000
+      : 0,
+    waitingForRunner && typeof launchedAt === "number" ? launchedAt + STARTING_GRACE_S * 1000 : 0,
+  );
+
   // 1. A live runner tunnel is the only thing that means "chat normally".
   if (runnerOnline === true) return { kind: "online" };
 
@@ -276,7 +315,6 @@ function useSessionLivenessRaw(
   // session whose host hasn't registered yet doesn't flash "host offline"
   // either. `created_at` is Unix seconds; a missing/zero value (older
   // snapshot) yields a large delta and harmlessly skips the grace.
-  const createdAt = conv?.created_at;
   if (
     !runnerEverOnline &&
     !conv?.imported &&
@@ -292,7 +330,6 @@ function useSessionLivenessRaw(
   // `runnerEverOnline`: the point of a switch is that the previous runner
   // WAS online and is now gone, so the session genuinely re-enters cold
   // boot. Epoch ms, unlike `created_at`.
-  const launchedAt = opts?.launchedAt;
   if (typeof launchedAt === "number" && Date.now() - launchedAt < STARTING_GRACE_S * 1000) {
     return { kind: "starting" };
   }

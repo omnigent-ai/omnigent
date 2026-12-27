@@ -319,12 +319,16 @@ def _validate_mcp_servers(spec: AgentSpec, result: ValidationResult) -> None:
     :param spec: The agent spec to check.
     :param result: Accumulator for any validation errors found.
     """
+    from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+
     seen_names: set[str] = set()
     for i, mcp in enumerate(spec.mcp_servers):
         prefix = f"mcp_servers[{i}]"
         # Duplicate names
         if mcp.name in seen_names:
             result.add(f"{prefix}.name", f"duplicate MCP server name: {mcp.name!r}")
+        if mcp.name.casefold() == FACTORY_MCP_SERVICE:
+            result.add(f"{prefix}.name", f"{mcp.name!r} is reserved for the server's tools")
         seen_names.add(mcp.name)
         if mcp.transport == "http":
             if mcp.url is None:

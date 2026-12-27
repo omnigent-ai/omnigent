@@ -13,17 +13,35 @@ from omnigent.db.cockroachdb import (
     _CRDB_BOOTSTRAP_MARKER_TABLE,
     _CRDB_BOOTSTRAP_MARKER_TOKEN,
     CRDB_BASELINE_REVISION,
+    _crdb_revision_is_supported,
     _crdb_server_version,
     _prepare_crdb_schema_transaction,
 )
 from omnigent.db.utils import (
     _build_alembic_config,
+    _ensure_conversation_tables,
     _get_current_db_revision,
     _get_head_db_revision,
     _initialize_or_verify_schema,
+    get_or_create_conversation_engine,
     get_or_create_engine,
     is_cockroachdb,
 )
+from tests._helpers.migrations import migration_connection
+
+
+@pytest.mark.parametrize(
+    ("branches", "supported"),
+    [
+        (("086cb9e32408", "8e1a06fad781"), True),
+        (("8a4f1e9c2b07", "8e1a06fad781"), False),
+    ],
+)
+def test_cockroachdb_requires_every_branch_above_its_baseline(
+    branches: tuple[str, ...], supported: bool
+) -> None:
+    uri = "sqlite://"
+    assert _crdb_revision_is_supported(uri, branches, _get_head_db_revision(uri)) is supported
 
 
 def _crdb_engine(db_uri: str) -> Engine:
@@ -53,6 +71,27 @@ def test_cockroachdb_uses_read_committed(db_uri: str) -> None:
     assert str(isolation).lower() == "read committed"
 
 
+@pytest.mark.parametrize("entrypoint", ["primary", "conversation", "cached-conversation"])
+def test_verification_rejects_serializable_isolation(db_uri: str, entrypoint: str) -> None:
+    # A live driver can silently substitute isolation even when the schema revision matches.
+    engine = _crdb_engine(db_uri)
+    if entrypoint == "cached-conversation":
+        # The prepared engine is already cached under this URI; change its real pool policy.
+        engine.update_execution_options(isolation_level="SERIALIZABLE")
+        try:
+            with pytest.raises(RuntimeError, match="requires READ COMMITTED"):
+                get_or_create_conversation_engine(db_uri, schema_policy="verify")
+        finally:
+            engine.update_execution_options(isolation_level="READ COMMITTED")
+    else:
+        serializable = engine.execution_options(isolation_level="SERIALIZABLE")
+        with pytest.raises(RuntimeError, match="requires READ COMMITTED"):
+            if entrypoint == "primary":
+                _initialize_or_verify_schema(serializable, db_uri, schema_policy="verify")
+            else:
+                _ensure_conversation_tables(serializable, schema_policy="verify")
+
+
 def test_cockroachdb_search_indexes_exist(db_uri: str) -> None:
     engine = _crdb_engine(db_uri)
     expected = {"ix_conversations_title_trgm"}
@@ -74,16 +113,21 @@ def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
         pytest.skip("requires a migration after the CRDB baseline")
 
     config = _build_alembic_config(db_uri)
-    with engine.connect() as connection:
-        _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+    with migration_connection(engine) as connection:
         config.attributes["connection"] = connection
         command.downgrade(config, CRDB_BASELINE_REVISION)
-        connection.commit()
 
     assert _get_current_db_revision(engine) == CRDB_BASELINE_REVISION
 
     _initialize_or_verify_schema(engine, db_uri)
 
+    assert _get_current_db_revision(engine) == head
+
+    with migration_connection(engine) as connection:
+        config.attributes["connection"] = connection
+        command.downgrade(config, "086cb9e32408")
+    assert _get_current_db_revision(engine) == ("086cb9e32408", "8e1a06fad781")
+    _initialize_or_verify_schema(engine, db_uri)
     assert _get_current_db_revision(engine) == head
 
 
@@ -144,11 +188,10 @@ def test_account_generation_backfill_resumes_after_schema_commit(db_uri) -> None
         created_at=100,
     )
     config = _build_alembic_config(db_uri)
-    with engine.connect() as connection:
-        _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+    # Let Alembic commit each revision so catalog reads don't span unrelated schema changes.
+    with engine.connect().execution_options(isolation_level="SERIALIZABLE") as connection:
         config.attributes["connection"] = connection
         command.downgrade(config, "hh1b2c3d4e5f")
-        connection.commit()
 
     def interrupt_backfill(conn, cursor, statement, parameters, context, executemany):
         if statement.startswith("UPDATE users SET account_generation"):
@@ -184,11 +227,9 @@ def test_project_preferences_copy_retries_serialization_failures(
     accounts = SqlAlchemyAccountStore(db_uri)
     accounts.create_user_with_password("ordering-user", "existing-password-hash")
     config = _build_alembic_config(db_uri)
-    with engine.connect() as connection:
-        _prepare_crdb_schema_transaction(connection, _crdb_server_version(engine))
+    with migration_connection(engine) as connection:
         config.attributes["connection"] = connection
         command.downgrade(config, "ii1a2b3c4d5e")
-        connection.commit()
 
     payload = b"legacy project order bytes"
     with engine.begin() as connection:

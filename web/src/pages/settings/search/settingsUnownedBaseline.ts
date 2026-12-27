@@ -4,6 +4,32 @@
  * may find no more than the baseline allows.
  */
 export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: string }>> = {
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Button": {
+    count: 14,
+    reason:
+      "Settings controls take ownership through attributes; editing controls are unavailable in Settings.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Checkbox": {
+    count: 1,
+    reason: "Memory row action's ownership comes through attributes, which the guard can't read.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › DialogContent": {
+    count: 2,
+    reason:
+      "Delete overlay's owner comes through attributes; the editing overlay is unavailable in Settings.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Input": {
+    count: 1,
+    reason: "Memory editing is unavailable in Settings, which supplies no save operation.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › Textarea": {
+    count: 1,
+    reason: "Memory editing is unavailable in Settings, which supplies no save operation.",
+  },
+  "src/components/memory/MemoryManager.tsx › MemoryManager › input": {
+    count: 2,
+    reason: "Memory control's ownership comes through attributes, which the guard can't read.",
+  },
   "src/components/ModelValueCombobox.tsx › ModelValueCombobox › button": {
     count: 1,
     reason: 'Model field\'s combobox; its accessible name includes "*".',
@@ -45,5 +71,30 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason:
       "Credential card's button; its control is passed in as a prop, which the guard can't read.",
+  },
+  "src/shell/CliCommandBlock.tsx › CliCommandBlock › Button": {
+    count: 1,
+    reason:
+      "Copy button of the CLI command block the session import panel shows; not in the upstream Settings catalog.",
+  },
+  "src/shell/CliCommandBlock.tsx › InlineCliCode › button": {
+    count: 1,
+    reason:
+      "Copy button of an inline CLI command in the session import panel's error text; not in the upstream Settings catalog.",
+  },
+  "src/shell/ImportSessionsPanel.tsx › ImportErrorDetails › summary": {
+    count: 1,
+    reason:
+      "Session import panel's error details disclosure; not in the upstream Settings catalog.",
+  },
+  "src/shell/ImportSessionsPanel.tsx › ImportSessionsPanel › Link": {
+    count: 1,
+    reason:
+      "Session import panel's link to each newly imported session; not in the upstream Settings catalog.",
+  },
+  "src/shell/ImportSessionsPanel.tsx › ImportSkippedNotice › summary": {
+    count: 1,
+    reason:
+      "Session import panel's skipped-sessions disclosure; not in the upstream Settings catalog.",
   },
 };

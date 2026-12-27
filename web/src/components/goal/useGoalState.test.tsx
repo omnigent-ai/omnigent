@@ -622,25 +622,56 @@ describe("useGoalState", () => {
     },
   );
 
-  it("resumes bounded backoff when native setup remains unavailable after activity", async () => {
+  it("backs off repeated empty goals and resumes fast polling when a goal appears", async () => {
     vi.useFakeTimers();
-    mockGetGoal.mockResolvedValue({ available: false });
+    mockGetGoal.mockResolvedValue({ goal: null });
     const { result } = renderHook(() => useGoalState("conv", true));
     await act(async () => {});
-
-    await act(async () => result.current.refreshGoalAfterActivity());
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
     expect(mockGetGoal).toHaveBeenCalledTimes(2);
-    await act(() => vi.advanceTimersByTimeAsync(180_000));
-    const readsAfterSetupWindow = mockGetGoal.mock.calls.length;
-    await act(() => vi.advanceTimersByTimeAsync(9_999));
-    expect(mockGetGoal).toHaveBeenCalledTimes(readsAfterSetupWindow);
-    await act(() => vi.advanceTimersByTimeAsync(1));
-    expect(mockGetGoal).toHaveBeenCalledTimes(readsAfterSetupWindow + 1);
-    await act(() => vi.advanceTimersByTimeAsync(19_999));
-    expect(mockGetGoal).toHaveBeenCalledTimes(readsAfterSetupWindow + 1);
-    await act(() => vi.advanceTimersByTimeAsync(1));
-    expect(mockGetGoal).toHaveBeenCalledTimes(readsAfterSetupWindow + 2);
+
+    /* oxlint-disable no-await-in-loop */
+    for (const [index, delay] of [10_000, 20_000, 40_000, 60_000, 60_000].entries()) {
+      await act(() => vi.advanceTimersByTimeAsync(delay - 1));
+      expect(mockGetGoal).toHaveBeenCalledTimes(index + 2);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(mockGetGoal).toHaveBeenCalledTimes(index + 3);
+      expect(result.current.goal).toBeNull();
+    }
+    /* oxlint-enable no-await-in-loop */
+
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(mockGetGoal).toHaveBeenCalledTimes(8);
+    mockGetGoal.mockResolvedValue({ goal: GOAL });
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(result.current.goal).toEqual(GOAL);
+    expect(mockGetGoal).toHaveBeenCalledTimes(9);
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(mockGetGoal).toHaveBeenCalledTimes(10);
   });
+
+  it.each(["unavailable", "empty"])(
+    "resumes bounded backoff when a goal remains %s after activity",
+    async (state) => {
+      vi.useFakeTimers();
+      mockGetGoal.mockResolvedValue(state === "empty" ? { goal: null } : { available: false });
+      const { result } = renderHook(() => useGoalState("conv", true));
+      await act(async () => {});
+
+      await act(async () => result.current.refreshGoalAfterActivity());
+      expect(mockGetGoal).toHaveBeenCalledTimes(2);
+      await act(() => vi.advanceTimersByTimeAsync(180_000));
+      const readsAfterSetupWindow = mockGetGoal.mock.calls.length;
+      await act(() => vi.advanceTimersByTimeAsync(9_999));
+      expect(mockGetGoal).toHaveBeenCalledTimes(readsAfterSetupWindow);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(mockGetGoal).toHaveBeenCalledTimes(readsAfterSetupWindow + 1);
+      await act(() => vi.advanceTimersByTimeAsync(19_999));
+      expect(mockGetGoal).toHaveBeenCalledTimes(readsAfterSetupWindow + 1);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(mockGetGoal).toHaveBeenCalledTimes(readsAfterSetupWindow + 2);
+    },
+  );
 
   it("ignores a previous session's reads and dialog updates", async () => {
     let resolveRead!: (response: { goal: Goal | null }) => void;

@@ -23,13 +23,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 from mcp.types import Tool as McpToolDef
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from omnigent.runner import mcp_manager as _mcp_manager_module
+from omnigent.runner import mcp_metrics
 from omnigent.runner.mcp_manager import (
     _POOL_SPEC_CAPACITY,
     McpSchemasResult,
@@ -141,12 +145,42 @@ def patch_connection(
     return conns
 
 
+@pytest.fixture()
+def connection_metrics(monkeypatch: pytest.MonkeyPatch) -> Iterator[InMemoryMetricReader]:
+    """Collect real SDK metrics without installing a global provider or exporting."""
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "true")
+    monkeypatch.setattr(mcp_metrics.otel_metrics, "get_meter", provider.get_meter)
+    mcp_metrics._connection_attempts.cache_clear()
+    try:
+        yield reader
+    finally:
+        mcp_metrics._connection_attempts.cache_clear()
+        provider.shutdown()
+
+
+def _connection_counts(reader: InMemoryMetricReader) -> dict[tuple[str, str], int]:
+    data = reader.get_metrics_data()
+    if data is None:
+        return {}
+    return {
+        (point.attributes["mcp.transport"], point.attributes["outcome"]): point.value
+        for resource in data.resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+        if metric.name == mcp_metrics.CONNECTION_ATTEMPTS_METRIC_NAME
+        for point in metric.data.data_points
+    }
+
+
 # ── Tests ─────────────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
 async def test_partial_failure_surfaces_healthy_servers(
     patch_connection: dict[str, Any],
+    connection_metrics: InMemoryMetricReader,
 ) -> None:
     """One MCP failing at connect must not poison the others.
 
@@ -169,11 +203,13 @@ async def test_partial_failure_surfaces_healthy_servers(
     assert "bad" in result.failures, "Broken server must appear in failures"
     assert "upstream down" in result.failures["bad"]
     assert "good" not in result.failures
+    assert _connection_counts(connection_metrics) == {("http", "success"): 1, ("http", "error"): 1}
 
 
 @pytest.mark.asyncio
 async def test_pool_reuses_connection_for_same_spec(
     patch_connection: dict[str, Any],
+    connection_metrics: InMemoryMetricReader,
 ) -> None:
     """schemas_for called twice with the same spec connects each server once.
 
@@ -196,6 +232,23 @@ async def test_pool_reuses_connection_for_same_spec(
     assert patch_connection["jira"].connect_calls == 1, (
         f"expected 1 connect, got {patch_connection['jira'].connect_calls}"
     )
+    assert _connection_counts(connection_metrics) == {("http", "success"): 1}
+
+
+@pytest.mark.asyncio
+async def test_connection_metrics_are_opt_in(
+    patch_connection: dict[str, Any],
+    connection_metrics: InMemoryMetricReader,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_TELEMETRY_ENABLED")
+    manager = RunnerMcpManager()
+    try:
+        await manager.schemas_for(_make_spec(_make_config("example")))
+    finally:
+        await manager.shutdown()
+    assert patch_connection["example"].connect_calls == 1
+    assert _connection_counts(connection_metrics) == {}
 
 
 @pytest.mark.asyncio
@@ -596,6 +649,7 @@ async def test_prewarm_registers_without_connecting(
 @pytest.mark.asyncio
 async def test_shutdown_cancels_in_flight_schema_connect(
     monkeypatch: pytest.MonkeyPatch,
+    connection_metrics: InMemoryMetricReader,
 ) -> None:
     """shutdown() cancels on-demand connect tasks that never completed.
 
@@ -648,6 +702,7 @@ async def test_shutdown_cancels_in_flight_schema_connect(
     schemas_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await schemas_task
+    assert _connection_counts(connection_metrics) == {("http", "cancelled"): 1}
 
 
 @pytest.mark.asyncio

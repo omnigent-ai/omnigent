@@ -3,7 +3,7 @@ import {
   HarnessPickerConfigRow,
   HarnessPickerConfigPage,
 } from "@/components/composer/HarnessPicker";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { WandSparklesIcon } from "lucide-react";
 import { CompactShortcutKeys } from "@/components/KeyboardShortcut";
 import { ComposerConfigTooltipRows } from "@/components/composer/ComposerControls";
@@ -63,7 +63,7 @@ function hasSessionConfig({
   return showModels || showEffort;
 }
 
-export function SessionHarnessPicker({
+export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   sessionId,
   appearance = "composer",
   busy,
@@ -241,12 +241,13 @@ export function SessionHarnessPicker({
   const changeModel = async (modelId: string | null, nextEffort?: string) => {
     const store = useChatStore.getState();
     const sourceSessionId = currentConversationId();
-    await store.setModel(modelId, {
+    const landed = await store.setModel(modelId, {
       expectConfirmation:
         (modelPickerKind === "claude" || modelPickerKind === "codex") && !modelsFromLaunchPreview,
       ...(sessionId === undefined ? {} : { sessionId }),
     });
-    if (currentConversationId() !== sourceSessionId) return;
+    // A newer pick replaced this one, so the effort and routing steps below are its call.
+    if (!landed || currentConversationId() !== sourceSessionId) return;
     if (
       selectedEffort !== null &&
       (isFusionModelUid(modelId) ||
@@ -621,7 +622,7 @@ export function SessionHarnessPicker({
       {picker}
     </>
   );
-}
+});
 
 /**
  * Label/value rows summarizing the session's live run-config, for the gear

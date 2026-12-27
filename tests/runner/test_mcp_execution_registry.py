@@ -108,6 +108,23 @@ async def test_live_operation_lease_survives_result_eviction(
 
 
 @pytest.mark.asyncio
+async def test_operation_admission_scope_rejects_a_different_session() -> None:
+    registry = McpExecutionRegistry()
+    registry.retain_operation("session-one", "operation-one")
+
+    async def work() -> McpExecutionResult:
+        assert registry.current_operation_can_execute("session-one")
+        assert not registry.current_operation_can_execute("session-two")
+        return McpExecutionResult(status_code=200, content={})
+
+    await registry.execute(
+        session_id="session-one", operation_id="operation-one", step="call", params={}, run=work
+    )
+    registry.release_operation("session-one", "operation-one")
+    assert registry.current_operation_can_execute("session-two")
+
+
+@pytest.mark.asyncio
 async def test_reattach_rejects_changed_execution_parameters() -> None:
     """One operation id cannot be reused to execute different external work."""
     registry = McpExecutionRegistry()

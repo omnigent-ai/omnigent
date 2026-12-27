@@ -29,12 +29,15 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
+from omnigent.server.activity_logging import activity_log
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
     AuthProvider,
+    canonical_grantee_id,
 )
 from omnigent.server.routes._auth_helpers import (
     get_session_owner_id as _get_session_owner_id,
@@ -61,8 +64,10 @@ from omnigent.server.schemas import (
     PermissionObject,
     PolicySummary,
     SkillSummary,
+    mcp_server_summary,
 )
 from omnigent.server.session_sharing import (
+    require_comment_sharing_allows_grant,
     require_public_grant_allowed,
     require_sharing_mode_allows_grant,
 )
@@ -71,7 +76,11 @@ from omnigent.spec.types import (
     PolicySpec,
 )
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.permission_store import MAX_GRANTS_PAGE_SIZE, PermissionStore
+from omnigent.stores.permission_store import (
+    MAX_GRANTS_PAGE_SIZE,
+    PermissionStore,
+    require_grantee_id_fits,
+)
 
 
 class _ManagingAutomation(TypedDict):
@@ -128,56 +137,75 @@ def register_permissions_routes(
         :raises OmnigentError: 404 if no session or no access,
             401 if unauthenticated.
         """
-        user_id = _require_user(request, auth_provider)
-        await _require_access(
-            user_id, session_id, LEVEL_MANAGE, permission_store, conversation_store
-        )
-        # Server-wide sharing policy (see SharingMode), for new grants only. Runs off
-        # the event loop in every mode: the mode callable can read a file, and
-        # RESTRICTED_READ_ONLY also loads the session's workspace from the store.
-        await asyncio.to_thread(
-            require_sharing_mode_allows_grant,
-            request.app.state,
-            level=body.level,
-            load_workspace=lambda: _session_workspace(conversation_store, session_id),
-        )
-        if permission_store is None:
-            raise OmnigentError(
-                "Permissions not enabled",
-                code=ErrorCode.INTERNAL_ERROR,
+        with activity_log(
+            "session.permission_changed",
+            session_id=session_id,
+            http_status=200,
+            request=request,
+            body=body,
+        ) as activity:
+            user_id = _require_user(request, auth_provider)
+            await _require_access(
+                user_id, session_id, LEVEL_MANAGE, permission_store, conversation_store
             )
-        if body.user_id == user_id:
-            raise OmnigentError(
-                "Cannot modify your own permissions",
-                code=ErrorCode.FORBIDDEN,
+            # Server-wide sharing policy (see SharingMode), for new grants only. Runs off
+            # the event loop in every mode: the mode callable can read a file, and
+            # RESTRICTED_READ_ONLY also loads the session's workspace from the store.
+            await asyncio.to_thread(
+                require_sharing_mode_allows_grant,
+                request.app.state,
+                level=body.level,
+                load_workspace=lambda: _session_workspace(conversation_store, session_id),
             )
-        if body.user_id == RESERVED_USER_PUBLIC:
-            require_public_grant_allowed(request.app.state, level=body.level)
-        target = await asyncio.to_thread(permission_store.get_user, body.user_id)
-        with target_account_scope(body.user_id, target.account_generation if target else None):
-            existing = await asyncio.to_thread(permission_store.get, body.user_id, session_id)
-            if existing is not None and existing.level == LEVEL_OWNER:
+            require_comment_sharing_allows_grant(request.app.state, level=body.level)
+            if permission_store is None:
                 raise OmnigentError(
-                    "Cannot modify owner permissions",
+                    "Permissions not enabled",
+                    code=ErrorCode.INTERNAL_ERROR,
+                )
+            grantee = canonical_grantee_id(auth_provider, body.user_id)
+            require_grantee_id_fits(grantee)
+            if grantee == user_id:
+                raise OmnigentError(
+                    "Cannot modify your own permissions",
                     code=ErrorCode.FORBIDDEN,
                 )
-            await asyncio.to_thread(permission_store.ensure_user, body.user_id)
-            perm = await asyncio.to_thread(
-                permission_store.grant,
-                body.user_id,
-                session_id,
-                body.level,
-                ensure_minimum=body.ensure_minimum,
+            if grantee == RESERVED_USER_PUBLIC:
+                if body.user_id != RESERVED_USER_PUBLIC:
+                    raise OmnigentError(
+                        "Public access requires the exact public grantee ID",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+                # Reads the admin's public-sharing override files, so it runs off the event loop.
+                await asyncio.to_thread(
+                    require_public_grant_allowed, request.app.state, level=body.level
+                )
+            target = await asyncio.to_thread(permission_store.get_user, grantee)
+            with target_account_scope(grantee, target.account_generation if target else None):
+                existing = await asyncio.to_thread(permission_store.get, grantee, session_id)
+                if existing is not None and existing.level == LEVEL_OWNER:
+                    raise OmnigentError(
+                        "Cannot modify owner permissions",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+                await asyncio.to_thread(permission_store.ensure_user, grantee)
+                perm = await asyncio.to_thread(
+                    permission_store.grant,
+                    grantee,
+                    session_id,
+                    body.level,
+                    ensure_minimum=body.ensure_minimum,
+                )
+            # Push the now-shared session to the GRANTEE's open tabs so it
+            # appears in their sidebar without a list poll.
+            _announce_session_added(grantee, session_id)
+            add_audit_attrs(target_user_id=grantee, level=perm.level)
+            activity.attributes.update(grantee=grantee, level=perm.level)
+            return PermissionObject(
+                user_id=perm.user_id,
+                conversation_id=perm.conversation_id,
+                level=perm.level,
             )
-        # Push the now-shared session to the GRANTEE's open tabs so it
-        # appears in their sidebar without a list poll.
-        _announce_session_added(body.user_id, session_id)
-        add_audit_attrs(target_user_id=body.user_id, level=perm.level)
-        return PermissionObject(
-            user_id=perm.user_id,
-            conversation_id=perm.conversation_id,
-            level=perm.level,
-        )
 
     @router.delete(
         "/sessions/{session_id}/permissions/{target_user_id}",
@@ -211,64 +239,69 @@ def register_permissions_routes(
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Session to revoke access from,
             e.g. ``"conv_abc123"``.
-        :param target_user_id: User whose grant to revoke, or the caller's
-            own id to leave, e.g. ``"alice@example.com"``.
+        :param target_user_id: The grantee ID returned by the grant or list
+            response, or the caller's own ID to leave, e.g. ``"alice@example.com"``.
         :returns: 204 No Content.
         :raises OmnigentError: 404 if no session or no access, 403 when the
             target holds the owner grant, 400 when leaving a sub-agent
             session, 401 if unauthenticated.
         """
-        user_id = _require_user(request, auth_provider)
-        # Leaving is self-service; revoking someone else is management. Read
-        # access is the floor for the self case — enough to prove the session
-        # exists and is visible to the caller without leaking others' via
-        # 403/404.
-        leaving_self = target_user_id == user_id
-        await _require_access(
-            user_id,
-            session_id,
-            LEVEL_READ if leaving_self else LEVEL_MANAGE,
-            permission_store,
-            conversation_store,
-        )
-        if permission_store is None:
-            raise OmnigentError(
-                "Permissions not enabled",
-                code=ErrorCode.INTERNAL_ERROR,
+        with activity_log(
+            "session.permission_changed",
+            session_id=session_id,
+            http_status=204,
+            request=request,
+            grantee=target_user_id,
+            level=None,
+        ):
+            user_id = _require_user(request, auth_provider)
+            # Leaving needs only read access; revoking someone else needs manage.
+            leaving_self = target_user_id == user_id
+            await _require_access(
+                user_id,
+                session_id,
+                LEVEL_READ if leaving_self else LEVEL_MANAGE,
+                permission_store,
+                conversation_store,
             )
-        # Single-user mode has one identity that owns everything, so a
-        # self-revoke there could only strand the local user's own sessions.
-        if leaving_self and user_id is None:
-            raise OmnigentError(
-                "Cannot leave a session on a single-user server.",
-                code=ErrorCode.FORBIDDEN,
-            )
-        # A sub-agent holds no grant of its own — access delegates to its
-        # parent — so revoking here would delete nothing and still report
-        # success, leaving the row in place. Scoped to the self case: the
-        # manager path is unchanged.
-        if leaving_self:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
-            if conv is not None and conv.parent_conversation_id is not None:
+            if permission_store is None:
                 raise OmnigentError(
-                    "This is a sub-agent session; its access comes from its parent. "
-                    f"Leave the parent session {conv.parent_conversation_id!r} instead.",
-                    code=ErrorCode.INVALID_INPUT,
+                    "Permissions not enabled",
+                    code=ErrorCode.INTERNAL_ERROR,
                 )
-        existing = await asyncio.to_thread(permission_store.get, target_user_id, session_id)
-        if existing is not None and existing.level == LEVEL_OWNER:
-            raise OmnigentError(
-                "Cannot leave a session you own. Delete or archive it instead."
-                if leaving_self
-                else "Cannot revoke owner permissions",
-                code=ErrorCode.FORBIDDEN,
-            )
-        await asyncio.to_thread(permission_store.revoke, target_user_id, session_id)
-        # The leaver's own tab drops the row via the client mutation's success
-        # handler; their other tabs converge on the next watch-set diff, which
-        # reports the now-inaccessible id as removed. No extra push needed.
-        add_audit_attrs(target_user_id=target_user_id, left_self=leaving_self)
-        return Response(status_code=204)
+            # Single-user mode has one identity that owns everything, so a
+            # self-revoke there could only strand the local user's own sessions.
+            if leaving_self and user_id is None:
+                raise OmnigentError(
+                    "Cannot leave a session on a single-user server.",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            # A sub-agent holds no grant of its own — access delegates to its
+            # parent — so revoking here would delete nothing and still report
+            # success, leaving the row in place. Scoped to the self case: the
+            # manager path is unchanged.
+            if leaving_self:
+                conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if conv is not None and conv.parent_conversation_id is not None:
+                    raise OmnigentError(
+                        "This is a sub-agent session; its access comes from its parent. "
+                        f"Leave the parent session {conv.parent_conversation_id!r} instead.",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+            existing = await asyncio.to_thread(permission_store.get, target_user_id, session_id)
+            if existing is not None and existing.level == LEVEL_OWNER:
+                raise OmnigentError(
+                    "Cannot leave a session you own. Delete or archive it instead."
+                    if leaving_self
+                    else "Cannot revoke owner permissions",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            await asyncio.to_thread(permission_store.revoke, target_user_id, session_id)
+            # The leaver's own tab drops the row via the client mutation's success
+            # handler; their other tabs converge on the next watch-set diff, which
+            # reports the now-inaccessible id as removed. No extra push needed.
+            add_audit_attrs(target_user_id=target_user_id, left_self=leaving_self)
+            return Response(status_code=204)
 
     @router.get(
         "/sessions/{session_id}/owner",
@@ -455,16 +488,15 @@ def _to_agent_object(
             loads_user_settings = loaded.spec.loads_user_settings
             from omnigent.mcp_selection import selected_mcp_spec
 
+            # Only a caller who may edit this session's own agent sees full
+            # endpoints; READ viewers and operator agents get origins.
+            reveal_endpoint = (
+                mcp_servers_editable
+                and agent.session_id is not None
+                and not agent.operator_authored
+            )
             mcp_servers = [
-                MCPServerSummary(
-                    name=srv.name,
-                    transport=srv.transport,
-                    description=srv.description,
-                    url=srv.url,
-                    headers=dict.fromkeys(srv.headers, "[REDACTED]") if srv.headers else {},
-                    command=srv.command,
-                    args=srv.args,
-                )
+                mcp_server_summary(srv, reveal_endpoint=reveal_endpoint)
                 for srv in selected_mcp_spec(loaded.spec, mcp_selection or {}).mcp_servers
             ]
             if loaded.spec.guardrails and loaded.spec.guardrails.policies:

@@ -31,9 +31,15 @@ export function hasCommandModifier(
   return isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
 }
 
-/** True while keyboard focus is in a dialog or menu, which keeps its own keys. */
-export function isFocusInDialogOrMenu(): boolean {
-  return !!document.activeElement?.closest('[role="dialog"], [role="alertdialog"], [role="menu"]');
+/**
+ * True while keyboard focus is in a dialog or menu, which keeps its own keys.
+ * @param owner An element whose own enclosing dialog doesn't count (a form inside a popover).
+ */
+export function isFocusInDialogOrMenu(owner?: Element | null): boolean {
+  const dialog = document.activeElement?.closest(
+    '[role="dialog"], [role="alertdialog"], [role="menu"]',
+  );
+  return Boolean(dialog && (!owner || !dialog.contains(owner)));
 }
 
 /**

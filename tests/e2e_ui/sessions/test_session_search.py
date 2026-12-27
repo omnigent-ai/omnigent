@@ -48,7 +48,7 @@ def test_session_search_and_general_search(
 
     picker = page.get_by_role("dialog", name="Switch session", exact=True)
     expect(picker).to_be_visible()
-    search_input = picker.get_by_placeholder("Search sessions by name…")
+    search_input = picker.get_by_placeholder("Search by session name or PR number…")
     search_input.fill(f"fxprs {suffix}")
     expect(picker.get_by_role("option").filter(has_text=target_title)).to_be_visible()
     expect(picker.get_by_role("option")).to_have_count(1)

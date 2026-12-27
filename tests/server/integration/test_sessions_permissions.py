@@ -24,6 +24,8 @@ import httpx
 import pytest
 import pytest_asyncio
 from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from starlette.types import Message, Send
 
 from omnigent.entities import SessionPermission
 from omnigent.host.frames import HostHelloFrame
@@ -31,7 +33,7 @@ from omnigent.runtime import inflight_text, session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import presence
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -43,6 +45,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from tests.budgets import budget
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import (
     build_agent_bundle,
@@ -622,6 +625,224 @@ async def test_read_grant_allows_get_but_blocks_post_events(
     )
 
 
+async def test_header_mode_grant_keeps_the_grantee_case(
+    auth_client: httpx.AsyncClient,
+) -> None:
+    """The proxy's identity is used as-is, so a grant drops outer space but keeps its case."""
+    session_id = (await _create_session_as(auth_client, "", "owner@example.com"))["id"]
+    resp = await _grant_permission(
+        auth_client,
+        session_id,
+        granter="owner@example.com",
+        target_user="  Bob@Example.com ",
+        level=LEVEL_READ,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["user_id"] == "Bob@Example.com"
+    for identity, status in (("Bob@Example.com", 200), ("bob@example.com", 404)):
+        resp = await auth_client.get(
+            f"/v1/sessions/{session_id}", headers={"X-Forwarded-Email": identity}
+        )
+        assert resp.status_code == status, (identity, resp.text)
+
+
+async def test_context_breakdown_requires_read_access(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The context breakdown is readable with a read grant and hidden otherwise."""
+    from omnigent.entities import NewConversationItem
+    from omnigent.entities.conversation import MessageData
+    from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+    from omnigent.server.routes.sessions import routes_context
+
+    agent = await create_test_agent(auth_client, user="bryan")
+    session_id = (await _create_session_as(auth_client, agent["id"], "user-a"))["id"]
+    unrelated_session_id = (await _create_session_as(auth_client, agent["id"], "user-c"))["id"]
+    unrelated_file = SqlAlchemyFileStore(db_uri).create(
+        "private.png", 900, "image/png", session_id=unrelated_session_id
+    )
+    path = f"/v1/sessions/{session_id}/context-breakdown"
+    # Three items over two-item pages exercise the newest-first paging.
+    monkeypatch.setattr(routes_context, "_SCAN_PAGE_SIZE", 2)
+    store = SqlAlchemyConversationStore(db_uri)
+    store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_1",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "abcd"}]
+                    + (
+                        [{"type": "input_image", "file_id": unrelated_file.id}]
+                        if index == 0
+                        else []
+                    ),
+                ),
+            )
+            for index in range(3)
+        ],
+    )
+
+    resp = await auth_client.get(path, headers={"X-Forwarded-Email": "user-b"})
+    assert resp.status_code == 404
+
+    resp = await _grant_permission(
+        auth_client, session_id, granter="user-a", target_user="user-b", level=LEVEL_READ
+    )
+    assert resp.status_code == 200
+    resp = await auth_client.get(path, headers={"X-Forwarded-Email": "user-b"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["session_id"] == session_id
+    rows = {row["kind"]: row for row in body["categories"]}
+    # The spec loaded through the real agent cache, so the prompt row is filled.
+    assert rows["system_prompt"]["tokens"] > 0
+    assert rows["history"] == {
+        "kind": "history",
+        "tokens": 3,
+        "source": "estimated",
+        "origin": "server",
+        "count": 3,
+        "detail": "3 messages and tool calls",
+    }
+    # No turn has reported usage, so there is no total to take a remainder from.
+    assert body["measured"] is None
+    assert "other" not in rows
+    assert body["attachments"] == [
+        {
+            "file_id": unrelated_file.id,
+            "filename": None,
+            "content_type": None,
+            "bytes": None,
+            "delivery": "missing",
+            "estimated_tokens": None,
+        }
+    ]
+
+    store.set_labels(session_id, {"omnigent.last_context_tokens": "9000"})
+    headers = {"X-Forwarded-Email": "user-b"}
+    snapshot = (await auth_client.get(f"/v1/sessions/{session_id}", headers=headers)).json()
+    breakdown = (await auth_client.get(path, headers=headers)).json()
+    assert breakdown["measured"]["context_window"] == snapshot["context_window"]
+
+    store.set_labels(
+        session_id,
+        {"omnigent.last_context_tokens": "9000", "omnigent.last_context_window": "200000"},
+    )
+    body = (await auth_client.get(path, headers=headers)).json()
+    assert body["measured"] == {"total_tokens": 9000, "context_window": 200000}
+    rows = {row["kind"]: row for row in body["categories"]}
+    assert rows["other"]["tokens"] == 9000 - rows["system_prompt"]["tokens"] - 3
+    assert rows["free"]["tokens"] == 191000
+
+    store.set_labels(session_id, {f"{MCP_SELECTION_PREFIX}example": "maybe"})
+    resp = await auth_client.get(path, headers=headers)
+    assert resp.status_code == 200, resp.text
+    tools = next(row for row in resp.json()["categories"] if row["kind"] == "tools")
+    assert (tools["source"], tools["detail"]) == (
+        "unknown",
+        "The agent's configuration could not be loaded",
+    )
+
+
+async def test_context_breakdown_reads_one_item_past_the_scan_cap(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The last page is trimmed to the cap plus one item that marks the history partial."""
+    from omnigent.entities import NewConversationItem
+    from omnigent.entities.conversation import MessageData
+    from omnigent.server.routes.sessions import routes_context
+
+    agent = await create_test_agent(auth_client, user="bryan")
+    session_id = (await _create_session_as(auth_client, agent["id"], "user-a"))["id"]
+    monkeypatch.setattr(routes_context, "_SCAN_PAGE_SIZE", 2)
+    monkeypatch.setattr(routes_context, "MAX_SCANNED_ITEMS", 2)
+    SqlAlchemyConversationStore(db_uri).append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="resp_1",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "abcd"}]),
+            )
+            for _ in range(6)
+        ],
+    )
+    limits: list[int] = []
+    list_items = SqlAlchemyConversationStore.list_items
+
+    def recording_list_items(self: SqlAlchemyConversationStore, *args: Any, **kwargs: Any) -> Any:
+        limits.append(kwargs["limit"])
+        return list_items(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "list_items", recording_list_items)
+
+    resp = await auth_client.get(
+        f"/v1/sessions/{session_id}/context-breakdown",
+        headers={"X-Forwarded-Email": "user-a"},
+    )
+
+    assert resp.status_code == 200, resp.text
+    # A second full page would read four items; the cap needs two plus one sentinel.
+    assert limits == [2, 1]
+    history = {row["kind"]: row for row in resp.json()["categories"]}["history"]
+    assert (history["count"], history["detail"]) == (2, "At least 2 messages and tool calls")
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+        {"type": "slash_command", "data": {"kind": "skill", "name": "review"}},
+    ],
+    ids=["message", "slash_command"],
+)
+async def test_only_the_owner_can_send_input_to_an_archived_session(
+    auth_client: httpx.AsyncClient, event: dict[str, Any]
+) -> None:
+    """Archiving keeps edit grants, so an editor's input is refused until a restore."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a")
+    session_id = session["id"]
+    granted = await _grant_permission(
+        auth_client, session_id, granter="user-a", target_user="user-b", level=LEVEL_EDIT
+    )
+    assert granted.status_code == 200
+
+    async def send(user: str) -> httpx.Response:
+        return await auth_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json=event,
+            headers={"X-Forwarded-Email": user},
+        )
+
+    async def set_archived(archived: bool) -> None:
+        patched = await auth_client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"archived": archived},
+            headers={"X-Forwarded-Email": "user-a"},
+        )
+        assert patched.status_code == 200, patched.text
+
+    await set_archived(True)
+    refused = await send("user-b")
+    assert refused.status_code == 403, refused.text
+    assert "archived" in refused.text
+    # Whatever the runner does with them, the archive refusal does not apply.
+    assert "archived" not in (await send("user-a")).text
+    await set_archived(False)
+    assert "archived" not in (await send("user-b")).text
+
+
 async def test_edit_grant_blocked_from_stop_session_requires_owner(
     auth_client: httpx.AsyncClient,
 ) -> None:
@@ -982,6 +1203,57 @@ async def test_cost_control_override_patch_requires_edit_access(
 
 
 # ── Public access via __public__ sentinel ────────────────────
+
+
+async def test_public_grant_policy_check_runs_off_the_event_loop(
+    auth_client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``__public__`` grant reads the public-sharing policy on a worker thread.
+
+    The policy reads the admin's override files, so it must not block the event loop.
+    """
+    from omnigent.server.routes.sessions import routes_permissions
+
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a", title="public-off-loop")
+    policy_threads: list[threading.Thread] = []
+    real_check = routes_permissions.require_public_grant_allowed
+
+    def recording_check(*args: Any, **kwargs: Any) -> None:
+        policy_threads.append(threading.current_thread())
+        return real_check(*args, **kwargs)
+
+    monkeypatch.setattr(routes_permissions, "require_public_grant_allowed", recording_check)
+    resp = await _grant_permission(
+        auth_client,
+        session["id"],
+        granter="user-a",
+        target_user="__public__",
+        level=LEVEL_READ,
+    )
+    assert resp.status_code == 200, resp.text
+    assert len(policy_threads) == 1
+    # The ASGI app runs on this test's event loop, i.e. this thread.
+    assert threading.current_thread() not in policy_threads
+
+
+async def test_public_grant_refused_by_kill_switch_off_the_event_loop(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+) -> None:
+    """The public-sharing kill switch still refuses a ``__public__`` grant after the hop."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a", title="public-killed")
+    auth_app.state.public_sharing = lambda: False
+    resp = await _grant_permission(
+        auth_client,
+        session["id"],
+        granter="user-a",
+        target_user="__public__",
+        level=LEVEL_READ,
+    )
+    assert resp.status_code == 403, resp.text
 
 
 async def test_public_grant_hides_from_list_but_allows_direct_access(
@@ -2632,6 +2904,34 @@ async def test_list_sessions_includes_owner_for_own_session(
     )
 
 
+async def test_commenter_listed_first_is_not_the_owner(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    A Comment grant is never reported as the session's owner.
+
+    Comment is stored as 5, above Owner's 4, and Amy's grant sorts before
+    Bryan's. An owner lookup that uses ``level >= LEVEL_OWNER`` would name
+    Amy; it must match ``LEVEL_OWNER``.
+    """
+    agent = await create_test_agent(auth_client, user="bryan")
+    session_id = (await _create_session_as(auth_client, agent["id"], "bryan"))["id"]
+    perm = SqlAlchemyPermissionStore(db_uri)
+    perm.ensure_user("amy")
+    perm.grant("amy", session_id, LEVEL_COMMENT)
+
+    resp = await auth_client.get(
+        f"/v1/sessions/{session_id}/owner", headers={"X-Forwarded-Email": "amy"}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["owner"] == "bryan"
+
+    for user in ("amy", "bryan"):
+        row = next(s for s in await _list_sessions_as(auth_client, user) if s["id"] == session_id)
+        assert row["owner"] == "bryan", f"{user}'s list row names {row['owner']!r} as owner"
+
+
 async def test_list_sessions_shared_with_others_is_owner_only(
     auth_client: httpx.AsyncClient,
 ) -> None:
@@ -3224,6 +3524,38 @@ async def test_bob_cannot_clean_up_alice_worktree_via_delete(
     )
 
 
+async def test_comment_grant_cannot_delete_the_session(
+    host_perm_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    A Comment grant is refused the owner-only session delete with 403.
+
+    Comment is stored as 5, above Owner's 4, so an ordered check such as
+    ``level < LEVEL_OWNER`` would let a commenter delete the session. The
+    gate must match ``LEVEL_OWNER`` exactly. The session survives the attempt.
+    """
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv = conv_store.create_conversation(agent_id=None)
+    perm = SqlAlchemyPermissionStore(db_uri)
+    perm.ensure_user("alice@example.com")
+    perm.ensure_user("bob@example.com")
+    perm.grant("alice@example.com", conv.id, LEVEL_OWNER)
+    perm.grant("bob@example.com", conv.id, LEVEL_COMMENT)
+
+    resp = await host_perm_client.delete(
+        f"/v1/sessions/{conv.id}",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+    )
+
+    assert resp.status_code == 403, (
+        f"A Comment grant deleting the session should be 403, got {resp.status_code}: {resp.text}"
+    )
+    assert conv_store.get_conversation(conv.id) is not None, (
+        "A refused delete must leave the session in place."
+    )
+
+
 # ── child_sessions: enumeration is gated on parent READ ──────
 
 
@@ -3491,6 +3823,49 @@ async def test_nested_parent_skips_owner_chain_without_settle_candidates(
         event.remove(Engine, "before_cursor_execute", count_sql)
 
 
+async def test_a_commenter_listing_children_leaves_an_orphan_running(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    Only the parent's owner settles an orphaned running child; a commenter doesn't.
+
+    Comment is stored as 5, above Owner's 4, so an ordered check on the level
+    the commenter's read displays would let them settle it. The owner's own read
+    then settles the same child, so it was a candidate.
+    """
+    import time
+
+    agent = await create_test_agent(auth_client, user="user-a")
+    parent_id = (await _create_session_as(auth_client, agent["id"], "user-a"))["id"]
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    runner_id = f"runner_orphan_{parent_id}"
+    child = conv_store.create_conversation(
+        kind="sub_agent",
+        title="worker:orphan",
+        parent_conversation_id=parent_id,
+        agent_id=agent["id"],
+        runner_id=runner_id,
+    )
+    conv_store.set_session_live_status(child.id, "running")
+    conv_store.touch_runner_liveness([runner_id], int(time.time()) - 3600)
+    perm = SqlAlchemyPermissionStore(db_uri)
+    perm.ensure_user("user-b")
+    perm.grant("user-b", parent_id, LEVEL_COMMENT)
+
+    async def child_status_after_listing_as(user: str) -> str | None:
+        resp = await auth_client.get(
+            f"/v1/sessions/{parent_id}/child_sessions", headers={"X-Forwarded-Email": user}
+        )
+        assert resp.status_code == 200, resp.text
+        settled = conv_store.get_conversation(child.id)
+        assert settled is not None
+        return settled.live_status
+
+    assert await child_status_after_listing_as("user-b") == "running"
+    assert await child_status_after_listing_as("user-a") != "running"
+
+
 # ── SSE stream presence (who-is-viewing circles) ─────────────
 #
 # The ASGI in-process transport buffers streaming responses, so these
@@ -3623,6 +3998,83 @@ async def test_stream_disconnect_broadcasts_leave_after_grace(
         await collector.stop()
 
 
+async def test_stream_disconnect_during_send_broadcasts_leave(
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled send must close the suspended generator, not wait for garbage collection."""
+    monkeypatch.setattr(presence, "_LEAVE_GRACE_S", 0.05)
+    agent = await create_test_agent(auth_client, user="alice@example.com")
+    session_id = (await _create_session_as(auth_client, agent["id"], "alice@example.com"))["id"]
+    collector = await start_session_stream_collector(session_id)
+    send_blocked = asyncio.Event()
+    resume_send = asyncio.Event()
+    disconnected = asyncio.Event()
+    stream_response = StreamingResponse.stream_response
+
+    async def stream_with_blocked_send(response: StreamingResponse, send: Send) -> None:
+        async def blocked_send(message: Message) -> None:
+            if message["type"] == "http.response.body":
+                send_blocked.set()
+                await resume_send.wait()
+            await send(message)
+
+        await stream_response(response, blocked_send)
+
+    monkeypatch.setattr(StreamingResponse, "stream_response", stream_with_blocked_send)
+    request_received = False
+
+    async def receive() -> Message:
+        nonlocal request_received
+        if not request_received:
+            request_received = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await disconnected.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            assert message["status"] == 200
+        else:
+            assert message["type"] == "http.response.body"
+            assert message["more_body"] is False
+
+    task = asyncio.create_task(
+        auth_app(
+            {
+                "type": "http",
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": f"/v1/sessions/{session_id}/stream",
+                "query_string": b"",
+                "headers": [(b"host", b"test"), (b"x-forwarded-email", b"alice@example.com")],
+                "server": ("test", 80),
+                "client": ("127.0.0.1", 123),
+                "root_path": "",
+            },
+            receive,
+            send,
+        )
+    )
+    try:
+        join = await collector.next_event()
+        assert [viewer["user_id"] for viewer in join["viewers"]] == ["alice@example.com"]
+        await asyncio.wait_for(send_blocked.wait(), 2.0)
+        disconnected.set()
+        await asyncio.wait_for(task, 2.0)
+        leave = await collector.next_event()
+        assert leave["type"] == "session.presence"
+        assert leave["viewers"] == []
+        assert presence.snapshot(session_id, session_id)["viewers"] == []
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await collector.stop()
+
+
 async def test_stream_local_single_user_not_tracked(
     local_auth_client: httpx.AsyncClient,
 ) -> None:
@@ -3700,7 +4152,7 @@ async def test_stream_presence_spans_subagent_conversations(
         )
     )
     try:
-        join = await root_collector.next_event()
+        join = await root_collector.next_event(timeout=budget(2.0))
         assert join["type"] == "session.presence"
         assert [v["user_id"] for v in join["viewers"]] == ["alice@example.com"]
 
@@ -3717,7 +4169,7 @@ async def test_stream_presence_spans_subagent_conversations(
             # Alice's root stream learns of Bob. Pre-fix this never
             # fired: Bob's registration lived under the child id and
             # the root stream got no presence event at all.
-            both = await root_collector.next_event()
+            both = await root_collector.next_event(timeout=budget(2.0))
             assert both["type"] == "session.presence"
             assert both["conversation_id"] == parent_id
             assert [v["user_id"] for v in both["viewers"]] == [
@@ -3726,7 +4178,7 @@ async def test_stream_presence_spans_subagent_conversations(
             ]
             # Bob's child stream gets the SAME tree-wide list, stamped
             # with the child id his client guards incoming events by.
-            child_event = await child_collector.next_event()
+            child_event = await child_collector.next_event(timeout=budget(2.0))
             assert child_event["type"] == "session.presence"
             assert child_event["conversation_id"] == child.id
             assert [v["user_id"] for v in child_event["viewers"]] == [

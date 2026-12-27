@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -534,10 +535,16 @@ def scenario_tool_dispatch(ctx: Ctx) -> Result:
     return res
 
 
-# Common marker both deny formats share — ``[Denied by policy: <name>] {json}``
-# for SDK function tools and ``{"error": "Denied by policy: <reason>"}`` for the
-# bridged ``sys_*`` tools the orchestrator uses.
-_DENY_MARKER = "Denied by policy:"
+# Deny formats: ``[Denied by policy: <name>] {json}`` for SDK function tools,
+# ``{"error": "Denied by policy: <reason>"}`` (legacy) and
+# ``{"error": "Denied by policy '<name>': <reason>"}`` (named) for the bridged
+# ``sys_*`` tools the orchestrator uses.
+_DENY_MARKER = re.compile(r"Denied by policy(?::| ')")
+
+
+def _is_policy_denial(outputs: str, expect: str) -> bool:
+    """Whether *outputs* hold a policy denial (named or legacy) and the expected reason."""
+    return _DENY_MARKER.search(outputs) is not None and expect in outputs
 
 
 def _guardrail_scenario(
@@ -572,7 +579,7 @@ def _guardrail_scenario(
         return res
     outs = _tool_outputs(_session_items(s.server_url, sid))
     combined = "\n".join(outs)
-    denied = _DENY_MARKER in combined and expect in combined
+    denied = _is_policy_denial(combined, expect)
     detail = f"denied={denied} ({len(outs)} tool outputs)"
     if not denied:
         detail += f" | outputs={combined[:600]!r}"
