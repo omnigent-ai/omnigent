@@ -18,6 +18,8 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     require_decoded_limit,
 )
+from omnigent.factory.connectors.types import RuleProvider
+from omnigent.factory.managed_tasks import RULE_PROVIDERS
 from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
@@ -50,7 +52,7 @@ class ConnectionDestination:
 class ConnectionRule:
     id: str
     project_id: str
-    provider: Literal["jira", "linear", "github", "pagerduty"]
+    provider: RuleProvider
     provider_instance: str
     source_scope: dict[str, Any]
     scope_key: str
@@ -133,7 +135,7 @@ def _require_field_types(rule: ConnectionRule) -> None:
     )
     if not (
         all(isinstance(text, str) for text in texts)
-        and rule.provider in ("jira", "linear", "github", "pagerduty")
+        and rule.provider in RULE_PROVIDERS
         and rule.desired_state in ("active", "paused")
         and rule.destination.kind in ("lead", "factory_ticket")
         and (rule.destination.stage_id is None or isinstance(rule.destination.stage_id, str))

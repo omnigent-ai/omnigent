@@ -27,6 +27,7 @@ from omnigent.factory.access import (
     require_project,
 )
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
+from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
     FactorySettingsSnapshot,
@@ -69,7 +70,8 @@ from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 SHARED_PROJECTS_PAGE = 100
 CONNECTION_TASK_PAGE = 100
 CONNECTION_TASK_SCAN_MAX = 200
-CONNECTION_SOURCES = {"Jira", "Linear", "GitHub", "PagerDuty"}
+#: Each rule provider's display name, as trigger templates write it, and its source.
+CONNECTION_SOURCES = {PROVIDERS[source].name: source for source in RULE_PROVIDERS}
 SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
 SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
 
@@ -282,11 +284,11 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             slack_more = slack_page.next_cursor is not None
         sources = [
             {
-                "provider": service.lower(),
+                "provider": provider,
                 "automation_count": counts[service],
                 "states": sorted(states[service]),
             }
-            for service in ("Jira", "Linear", "GitHub", "PagerDuty")
+            for service, provider in CONNECTION_SOURCES.items()
             if service in counts
         ]
         count = sum(counts.values()) + slack_count

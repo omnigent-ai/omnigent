@@ -8,7 +8,7 @@ from typing import Any, Literal
 
 from omnigent.util.http_retry import is_rate_limited
 
-Provider = Literal["jira", "linear", "github", "pagerduty"]
+RuleProvider = Literal["jira", "linear", "github", "pagerduty"]
 
 
 @dataclass(frozen=True)
@@ -20,7 +20,7 @@ class Capability:
     filters: frozenset[str] = frozenset()
 
 
-CAPABILITIES: dict[Provider, dict[str, Capability]] = {
+CAPABILITIES: dict[RuleProvider, dict[str, Capability]] = {
     "jira": {
         "issue_created": Capability(True, "Visible issue creation"),
         "assignee_changed": Capability(
@@ -44,7 +44,7 @@ CAPABILITIES: dict[Provider, dict[str, Capability]] = {
 
 @dataclass(frozen=True)
 class WatchSpec:
-    provider: Provider
+    provider: RuleProvider
     provider_instance: str
     source_ids: frozenset[str]
     events: frozenset[str]
@@ -67,7 +67,7 @@ class WatchSpec:
 
 @dataclass(frozen=True)
 class SourceOccurrence:
-    provider: Provider
+    provider: RuleProvider
     provider_instance: str
     source_id: str
     item_id: str
