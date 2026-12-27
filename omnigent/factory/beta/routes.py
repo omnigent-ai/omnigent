@@ -12,6 +12,7 @@ gives 429 with ``Retry-After``, and a cipher that can't be reached right now giv
 # No ``from __future__ import annotations``: FastAPI reads the dependency annotations.
 import asyncio
 from collections.abc import Awaitable, Callable, Coroutine
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -20,6 +21,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from sqlalchemy.exc import StatementError
 
+from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
@@ -63,6 +65,17 @@ class BetaCaller:
     def is_owner(self) -> bool:
         """Whether the caller owns the project, by ``projects.user_id``."""
         return self.project.user_id == self.user_id
+
+
+async def owner_scope(
+    request: Request, caller: BetaCaller, needed: bool
+) -> AbstractContextManager[object]:
+    """The owner's account scope for a reader who reads the owner's watchers, when *needed*."""
+    if needed and not caller.is_owner and current_account_user() is not None:
+        return await asyncio.to_thread(
+            request.app.state.factory_owner_scope, caller.project.user_id
+        )
+    return nullcontext()
 
 
 def _not_found() -> OmnigentError:

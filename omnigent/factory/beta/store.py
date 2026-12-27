@@ -546,6 +546,13 @@ def _limit(limit: int) -> int:
     return min(limit, PAGE_MAX)
 
 
+def _metadata_changed(current: dict[str, Any], expected: dict[str, Any] | None) -> bool:
+    """Whether a locked document no longer holds the metadata its caller expected."""
+    return expected is not None and any(
+        current.get(name) != value for name, value in expected.items()
+    )
+
+
 def _require_version(payload: dict[str, Any]) -> None:
     if not isinstance(payload, dict) or type(payload.get("v")) is not int:
         raise BetaStoreError('a payload is a dict with an integer "v"')
@@ -1487,9 +1494,7 @@ class SqlAlchemyBetaFactoryStore:
             current = _locked_payload(session, pk)
             if current is None or current.get("v") != 1:
                 return False
-            if expected_metadata is not None and any(
-                current.get(key) != value for key, value in expected_metadata.items()
-            ):
+            if _metadata_changed(current, expected_metadata):
                 return False
             changed = {**current, **metadata}
             _require_version(changed)
@@ -1619,9 +1624,7 @@ class SqlAlchemyBetaFactoryStore:
             current = _locked_payload(session, pk)
             if current is None:
                 return None
-            if expected_metadata is not None and any(
-                current.get(name) != value for name, value in expected_metadata.items()
-            ):
+            if _metadata_changed(current, expected_metadata):
                 raise BetaRevisionConflictError("The document changed before deletion")
             self._release(
                 session, workspace, (project, key), pair, current.get(pair.key_field), now
