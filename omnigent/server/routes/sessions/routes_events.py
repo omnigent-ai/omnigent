@@ -3411,7 +3411,7 @@ def register_events_routes(
                         permission_store=permission_store,
                     )
                 )
-            await _resolve_elicitation(
+            resolution = await _resolve_elicitation(
                 session_id,
                 body.data,
                 runner_router,
@@ -3421,6 +3421,10 @@ def register_events_routes(
                 person_permission_choice=person_choice_allowed,
                 factory=getattr(request.app.state, "factory", None),
             )
+            if resolution == "in_flight":
+                return {"queued": False, "already_answered": True}
+            if resolution in ("stale", "expired"):
+                return {"queued": False}
             await settle_pending_count_writes()
             # Apply any policy writes deferred by the relay tool-call ASK gate
             # (e.g. a cost-budget checkpoint) now that the verdict is in.
