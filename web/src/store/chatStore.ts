@@ -4749,11 +4749,34 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     elicitationVerdictsInFlight.add(elicitationId);
     bumpElicitationVerdictRevision(sessionId, elicitationId);
     try {
-      await approveElicitation(targetSessionId, elicitationId, {
+      const reply = await approveElicitation(targetSessionId, elicitationId, {
         action,
         ...(content === undefined ? {} : { content }),
         ...(meta === undefined ? {} : { _meta: meta }),
       });
+      if (reply.alreadyAnswered) {
+        cancelLocalElicitationResolution(elicitationId, holdToken);
+        write((s) => ({
+          blocks: s.blocks.map((b) =>
+            b.type === "elicitation" &&
+            b.elicitationId === elicitationId &&
+            b.response === responseValue
+              ? {
+                  ...b,
+                  status: "pending",
+                  response: null,
+                  ...(b.nativeDelivery ? { nativeDelivery: originalBlock?.nativeDelivery } : {}),
+                }
+              : b,
+          ),
+        }));
+        toast.info(
+          "Another answer to this prompt is being delivered. Reload if it's still pending.",
+        );
+        if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
+        await recheckAnsweredElicitation(sessionId, elicitationId);
+        return;
+      }
       acknowledgeLocalElicitationResolution(elicitationId, holdToken);
       if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
       clearAskUserQuestionDraft(elicitationId);

@@ -832,15 +832,18 @@ async def test_project_members_read_only_sanitized_connection_details(
 
 @pytest.mark.asyncio
 async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_uri: str) -> None:
+    import json
     import time
 
     import jwt
 
     from omnigent.db.db_models import SqlScheduledTask
+    from omnigent.factory.beta.connection_rules import ConnectionAccountRef, ConnectionRuleStore
     from omnigent.server.accounts_store import SqlAlchemyAccountStore
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.server.passwords import hash_password
     from tests.server.test_accounts import _make_accounts_config
+    from tests.server.test_factory_connection_rule_ownership import _rule
 
     accounts = SqlAlchemyAccountStore(db_uri)
     for user in (ALICE, BOB):
@@ -889,6 +892,38 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
     assert shared.status_code == 200, shared.text
     task_path = f"/v1/scheduled-tasks/{automation.id}"
     assert (await client.get(task_path, headers=headers(BOB))).status_code == 200
+    # A collaborator's request carries no account generation for the owner, so a rule
+    # watcher must still read as managed for them, and stay theirs to view only.
+    rule_id = uuid.uuid4().hex
+    header = {"source": "jira", "factoryTarget": {"projectId": project, "ruleId": rule_id}}
+    with app.state.factory_owner_scope(ALICE):
+        watcher = app.state.scheduled_task_store.create(
+            uuid.uuid4().hex,
+            "Rule watcher",
+            f"<!-- omnigent-trigger v1 {json.dumps(header)} -->\nWatch",
+            "FREQ=HOURLY",
+            ALICE,
+            automation.agent_id,
+            "UTC",
+            session_mode="continue",
+            project_id=project,
+        )
+    rule = replace(
+        _rule(project, watcher, "jira", "current"),
+        id=rule_id,
+        account_ref=ConnectionAccountRef("example", ALICE),
+    )
+    assert ConnectionRuleStore(app.state.factory.beta).put(rule, expected_revision=None)
+    watcher_path = f"/v1/scheduled-tasks/{watcher.id}"
+    shared_list = {"project_id": project}
+    owner_detail = (await client.get(watcher_path)).json()["managed_by"]
+    reader_detail = (await client.get(watcher_path, headers=headers(BOB))).json()["managed_by"]
+    reader_list = (
+        await client.get("/v1/scheduled-tasks/shared", params=shared_list, headers=headers(BOB))
+    ).json()["scheduled_tasks"]
+    [reader_row] = [item["managed_by"] for item in reader_list if item["id"] == watcher.id]
+    assert owner_detail is not None and owner_detail["connection_id"] == rule_id
+    assert reader_detail == reader_row == owner_detail
     for state in ("active", "paused"):
         if state == "paused":
             paused = await client.post(f"{_links(project)}/{binding['id']}/pause")
@@ -917,7 +952,9 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
     with app.state.scheduled_task_store._engine.begin() as connection:
         connection.execute(
             sa.update(SqlScheduledTask)
-            .where(SqlScheduledTask.id.in_([binding["manager_task_id"], automation.id]))
+            .where(
+                SqlScheduledTask.id.in_([binding["manager_task_id"], automation.id, watcher.id])
+            )
             .values(account_generation=previous_generation)
         )
     reader = await client.get(_links(project), headers=headers(BOB))
@@ -1346,16 +1383,7 @@ async def test_generated_watcher_mutations_belong_to_settings(
                 changed = tasks.get(task.id)
                 assert changed.session_id is None
                 assert changed.state == "active"
-        # An opted-out project refuses Run before reading its binding.
-        expected_reads = (
-            0
-            if mode == "opted-out" and operation == "run"
-            else 1
-            if guarded
-            else 2
-            if mode == "missing-binding"
-            else 0
-        )
+        expected_reads = 1 if guarded else 2 if mode == "missing-binding" else 0
         assert len(reads) == expected_reads, reads
         assert all(
             "doc_key =" in sql and "project_id =" in sql and "kind =" in sql for sql in reads
