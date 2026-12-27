@@ -32,6 +32,7 @@ from omnigent.harnesses.opencode_native.bridge import update_active_message_id
 from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
     OpenCodeEvent,
+    OpenCodeListenerOwnershipError,
 )
 from omnigent.harnesses.opencode_native.permissions import (
     OpenCodePermissionRequest,
@@ -151,6 +152,10 @@ class _SessionTurn:
     tool_output: dict[str, str] = field(default_factory=dict)
     # Retry notice currently shown on the running edge.
     retry_label: str | None = None
+    # Observed terminal status and extra payload once _end_turn begins, so ownership-loss
+    # cancellation preserves a completed/failed turn's outcome instead of overwriting it.
+    terminal_status: str | None = None
+    terminal_extra: _JsonObject | None = None
 
 
 def _str_field(data: Mapping[str, Any], key: str) -> str | None:
@@ -552,6 +557,74 @@ class OpenCodeNativeForwarder:
         self._pending_children: dict[str, _PendingChild] = {}
         # Newest history message known settled; the reconnect catch-up cursor.
         self._last_seen_message_id: str | None = None
+        # Set when any request or stream observes listener-ownership loss so an
+        # open SSE stream and detached reply tasks terminate together.
+        self._ownership_lost: asyncio.Event = asyncio.Event()
+        self._stream_task: asyncio.Task[None] | None = None
+
+    def _signal_ownership_lost(self) -> None:
+        """Record terminal listener-ownership loss and interrupt any active SSE stream."""
+        self._ownership_lost.set()
+        task = self._stream_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _finalize_turns_on_ownership_loss(self) -> None:
+        """End any active mirrored turns as failed when ownership loss stops the forwarder."""
+        for turn in list(self._turns.values()):
+            if not turn.turn_active:
+                continue
+            turn.generation += 1
+            for step in (self._flush_pending_text, self._persist_partial_text):
+                try:
+                    await step(turn)
+                except Exception:
+                    _logger.warning(
+                        "OpenCode forwarder best-effort flush failed on ownership loss "
+                        "for session=%s",
+                        self._session_id,
+                        exc_info=True,
+                    )
+            if self._bridge_dir is not None and self._is_root(turn):
+                try:
+                    await asyncio.to_thread(
+                        update_active_message_id, self._bridge_dir, None, status="idle"
+                    )
+                except Exception:
+                    _logger.warning(
+                        "OpenCode forwarder bridge-state update failed on ownership loss "
+                        "for session=%s",
+                        self._session_id,
+                        exc_info=True,
+                    )
+            terminal_id = turn.running_response_id or turn.assistant_message_id
+            observed_status = turn.terminal_status
+            final_status = observed_status or _STATUS_FAILED
+            merged: _JsonObject = {"response_id": terminal_id or turn.session_id}
+            if turn.terminal_extra:
+                merged.update(turn.terminal_extra)
+            elif observed_status is None:
+                merged["error"] = "OpenCode server exited or lost listener ownership"
+            try:
+                await self._post_status(turn, final_status, extra=merged)
+            except Exception:
+                _logger.warning(
+                    "OpenCode forwarder failed to post terminal %s status on ownership loss "
+                    "for session=%s",
+                    final_status,
+                    self._session_id,
+                    exc_info=True,
+                )
+            finally:
+                turn.turn_active = False
+                turn.terminal_status = None
+                turn.terminal_extra = None
+                turn.delta_index.clear()
+                turn.reasoning_started.clear()
+                turn.tool_output.clear()
+                turn.retry_label = None
+                turn.assistant_message_id = None
+                turn.running_response_id = None
 
     async def run(self, *, max_reconnects: int | None = None) -> None:
         """
@@ -567,18 +640,43 @@ class OpenCodeNativeForwarder:
         attempt = 0
         backoff = 0.5
         try:
-            while True:
+            while not self._ownership_lost.is_set():
                 prime = self._seed_once if attempt == 0 else self._catch_up_once
+                stream_task = asyncio.create_task(self._consume_once(prime=prime))
+                self._stream_task = stream_task
                 try:
-                    await self._consume_once(prime=prime)
+                    await stream_task
                 except asyncio.CancelledError:
+                    if self._ownership_lost.is_set():
+                        _logger.warning(
+                            "OpenCode server lost listener ownership for session=%s; "
+                            "stopping forwarder",
+                            self._session_id,
+                        )
+                        return
+                    if not stream_task.done():
+                        stream_task.cancel()
+                        await asyncio.gather(stream_task, return_exceptions=True)
                     raise
+                except OpenCodeListenerOwnershipError:
+                    self._ownership_lost.set()
+                    _logger.warning(
+                        "OpenCode server no longer owns its listener for session=%s; "
+                        "stopping forwarder",
+                        self._session_id,
+                    )
+                    return
                 except Exception:  # reconnect on any transient SSE failure.
                     _logger.warning(
                         "OpenCode forwarder SSE error for session=%s; reconnecting",
                         self._session_id,
                         exc_info=True,
                     )
+                finally:
+                    if self._stream_task is stream_task:
+                        self._stream_task = None
+                if self._ownership_lost.is_set():
+                    return
                 attempt += 1
                 if max_reconnects is not None and attempt > max_reconnects:
                     return
@@ -586,6 +684,8 @@ class OpenCodeNativeForwarder:
                 backoff = min(backoff * 2, 5.0)
         finally:
             await self._cancel_background_tasks()
+            if self._ownership_lost.is_set():
+                await self._finalize_turns_on_ownership_loss()
 
     async def _cancel_background_tasks(self) -> None:
         """Cancel and await every parked permission and form task."""
@@ -620,7 +720,7 @@ class OpenCodeNativeForwarder:
                 prime = None
             try:
                 await self.handle_event(event)
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, OpenCodeListenerOwnershipError):
                 raise
             except Exception:  # a bad event must not tear down the stream.
                 _logger.error(
@@ -738,6 +838,8 @@ class OpenCodeNativeForwarder:
         the same id, which lets the web render in-flight tool calls live.
         """
         turn.turn_active = True
+        turn.terminal_status = None
+        turn.terminal_extra = None
         if turn.running_response_id is None and turn.assistant_message_id is not None:
             turn.running_response_id = turn.assistant_message_id
             await self._post_status(
@@ -753,22 +855,44 @@ class OpenCodeNativeForwarder:
     ) -> None:
         """Post the terminal edge stamped with the turn's id and reset per-turn state."""
         turn.generation += 1
+        turn.terminal_status = status
+        turn.terminal_extra = dict(extra) if extra else None
         await self._flush_pending_text(turn)
         await self._persist_partial_text(turn)
-        turn.turn_active = False
-        turn.delta_index.clear()
-        turn.reasoning_started.clear()
-        turn.tool_output.clear()
-        turn.retry_label = None
         terminal_id = turn.running_response_id or turn.assistant_message_id
         merged: _JsonObject = {"response_id": terminal_id or turn.session_id}
         if extra:
             merged.update(extra)
         if self._bridge_dir is not None and self._is_root(turn):
-            update_active_message_id(self._bridge_dir, None, status="idle")
-        await self._post_status(turn, status, extra=merged)
-        turn.assistant_message_id = None
-        turn.running_response_id = None
+            try:
+                await asyncio.to_thread(
+                    update_active_message_id, self._bridge_dir, None, status="idle"
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.warning(
+                    "OpenCode forwarder bridge-state update failed ending turn for session=%s",
+                    self._session_id,
+                    exc_info=True,
+                )
+        cancelled = False
+        try:
+            await self._post_status(turn, status, extra=merged)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            if not cancelled:
+                turn.turn_active = False
+                turn.terminal_status = None
+                turn.terminal_extra = None
+                turn.delta_index.clear()
+                turn.reasoning_started.clear()
+                turn.tool_output.clear()
+                turn.retry_label = None
+                turn.assistant_message_id = None
+                turn.running_response_id = None
 
     async def _finish_turn(self, turn: _SessionTurn) -> None:
         """End an active turn as idle; a second terminal signal is a no-op."""
@@ -822,7 +946,9 @@ class OpenCodeNativeForwarder:
         turn.step_model = _model_ref(event.data.get("model"))
         if self._is_root(turn):
             if self._bridge_dir is not None:
-                update_active_message_id(self._bridge_dir, message_id, status="busy")
+                await asyncio.to_thread(
+                    update_active_message_id, self._bridge_dir, message_id, status="busy"
+                )
             await self._observe_model(turn.step_model, explicit=False)
         await self._begin_turn_if_needed(turn)
         if turn.retry_label is not None:
@@ -1484,6 +1610,9 @@ class OpenCodeNativeForwarder:
             )
         except asyncio.CancelledError:
             raise
+        except OpenCodeListenerOwnershipError:
+            self._signal_ownership_lost()
+            return
         except Exception:
             _logger.warning(
                 "OpenCode permission reply failed for request=%s",
@@ -1647,6 +1776,9 @@ class OpenCodeNativeForwarder:
             await self._opencode.reply_form(session_id, form_id, answer)
         except asyncio.CancelledError:
             raise
+        except OpenCodeListenerOwnershipError:
+            self._signal_ownership_lost()
+            return
         except Exception:
             _logger.warning(
                 "OpenCode form handling failed for session=%s form=%s",
@@ -1670,6 +1802,8 @@ class OpenCodeNativeForwarder:
             await self._opencode.cancel_form(session_id, form_id)
         except asyncio.CancelledError:
             raise
+        except OpenCodeListenerOwnershipError:
+            self._signal_ownership_lost()
         except Exception:
             _logger.debug("OpenCode form cancel for form=%s failed", form_id, exc_info=True)
 
@@ -1804,6 +1938,8 @@ class OpenCodeNativeForwarder:
         """
         try:
             messages = await self._opencode.list_messages(self._opencode_session_id)
+        except OpenCodeListenerOwnershipError:
+            raise
         except Exception:
             _logger.debug("OpenCode forwarder could not seed dedupe from history", exc_info=True)
             return
@@ -1819,6 +1955,8 @@ class OpenCodeNativeForwarder:
                 settled_prefix = False
         try:
             await self._post_session_usage()
+        except OpenCodeListenerOwnershipError:
+            raise
         except Exception:
             _logger.debug(
                 "OpenCode forwarder could not re-post usage after seeding", exc_info=True
@@ -1870,6 +2008,8 @@ class OpenCodeNativeForwarder:
             messages = await self._opencode.list_messages(
                 self._opencode_session_id, after_id=self._last_seen_message_id
             )
+        except OpenCodeListenerOwnershipError:
+            raise
         except Exception:
             _logger.debug("OpenCode forwarder could not catch up from history", exc_info=True)
             return
@@ -1889,6 +2029,8 @@ class OpenCodeNativeForwarder:
                 settled_prefix = False
         try:
             await self._post_session_usage()
+        except OpenCodeListenerOwnershipError:
+            raise
         except Exception:
             _logger.debug(
                 "OpenCode forwarder could not re-post usage after catch-up", exc_info=True
@@ -1995,6 +2137,8 @@ class OpenCodeNativeForwarder:
             try:
                 permissions = await self._opencode.list_pending_permissions(session_id)
                 forms = await self._opencode.list_pending_forms(session_id)
+            except OpenCodeListenerOwnershipError:
+                raise
             except Exception:
                 _logger.debug(
                     "OpenCode forwarder could not list pending requests for %s",

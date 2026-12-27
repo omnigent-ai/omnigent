@@ -9,6 +9,11 @@ events in pages across workspaces and settles each one:
   once the first one, the Reviewer, can take it. While the ticket is there, an agent's
   comment passes between the Reviewer and the worker. The Reviewer's comments don't go to
   the other reviewers. Their comments are relayed to the worker, not to the first Reviewer.
+- With batch writes and role mentions enabled, a worker's explicit role mentions
+  get at most one attempt each, independently of the Reviewer's relay. An optional
+  acceptance never completes an outstanding review.
+  Without a review relay, mentioned roles get comments that would otherwise be skipped.
+  Asks, final updates, comments clearing needs-human and router mentions keep their digest.
 - Anything else waits for the router's digest (``DIGEST_PENDING``).
 
 Each project's events are read in their workspace and as the project's owner, and only
@@ -103,6 +108,7 @@ from omnigent.factory.responder import (
 from omnigent.factory.signoffs import APPROVED_LABEL, label_values
 from omnigent.factory.stages import project_stages, review_stage
 from omnigent.factory.ticket_store import (
+    AGENT_MENTIONS_KEY,
     BATCH_PAYLOAD_KEY,
     HANDOFF_PAYLOAD_KEY,
     NOTIFICATION_AWAITING_WORKER,
@@ -241,6 +247,11 @@ def _delivery_deadline() -> float:
 #: Most comments relayed on one ticket in review per window, so two agents can't loop.
 RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
+# A separate mention window admits one last fan-out up to RELAY_LIMIT + AGENT_MENTION_LIMIT - 1.
+AGENT_MENTION_LIMIT = 3
+# At most 32,768 timestamps remain idle per notifier until the next admission prunes them.
+# Workspaces share this cap, so one can temporarily crowd out new tickets on this notifier.
+MENTION_TICKETS_MAX = 1024
 _RECENT_COMMENTS = 20
 # Linked candidates examined for one event per pass; cursors are bounded per worker.
 CANDIDATES_PER_PASS = 100
@@ -327,6 +338,12 @@ class DeliverTurn(Protocol):
 def owner_account_scope(owner_id: str | None) -> AbstractContextManager[None]:
     """The owner's account scope, without a saved generation."""
     return account_authority_scope(owner_id, None)
+
+
+def mention_delivery_id(event: TicketEvent, session_id: str) -> str:
+    """Optional turns cannot serve as receipts for a later primary ask."""
+    key = f"factory-ticket-mention:{event.workspace_id}:{event.id}:{session_id}"
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
 def delivery_id(event: TicketEvent, session_id: str) -> str:
@@ -487,6 +504,12 @@ _PUSH_SESSIONS: contextvars.ContextVar[
     dict[tuple[int, str], dict[str, Conversation | _Unread | None] | None] | None
 ] = contextvars.ContextVar("factory_push_sessions", default=None)
 
+# A context follows the event into worker threads, isolating concurrent reads while
+# keeping all primary state, including scalar budgets, on the same notifier.
+_OBSERVED_ROLE_SESSIONS: contextvars.ContextVar[
+    dict[tuple[str, str | None], Conversation | None] | None
+] = contextvars.ContextVar("factory_observed_role_sessions", default=None)
+
 # Set while a project's first planning unit of a pass runs, so it may pass the lookup cap.
 _SESSION_CAP_EXEMPT: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "factory_session_cap_exempt", default=False
@@ -499,9 +522,11 @@ class FactoryNotifications:
     :param runtime: The server's Factory runtime.
     :param deliver: Hands a turn to a session.
     :param owner_scope: Binds an owner for notification passes, request pushes and BoardScan.
-    :param default_owner_scope: Scope for pushes and BoardScan when no owner hook is supplied.
+        Without it, passes and BoardScan bind the owner's tickets-store generation.
+    :param default_owner_scope: Scope for request pushes when no owner hook is supplied.
     :param owned_projects: Resolve ownership once per distinct project each tick.
     :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
+    :param agent_role_mentions_enabled: Whether agents can address project roles directly.
     :param interval_scale: Multiplies the loop's waits between passes (``POLL_SECONDS``,
         ``DIGEST_POLL_SECONDS`` and ``LEASE_POLL_SECONDS`` together), read once per tick.
         A negative value turns delivery off: the loop runs no passes, writes no lease, and
@@ -538,6 +563,7 @@ class FactoryNotifications:
         board_scan_delivery: BoardScanDelivery | None = None,
         elect_scanner: Callable[[], bool] = lambda: False,
         batch_writes_enabled: Callable[[], bool] = lambda: False,
+        agent_role_mentions_enabled: Callable[[], bool] = lambda: False,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
         interval_scale: Callable[[], float] | None = None,
         scan_interval: Callable[[], float] | None = None,
@@ -564,6 +590,7 @@ class FactoryNotifications:
         self._election_at = 0.0
         self._legacy_polling = False
         self._batch_writes_enabled = batch_writes_enabled
+        self._agent_role_mentions_enabled = agent_role_mentions_enabled
         self._interval_scale = interval_scale
         # The scale read at the start of this tick; 1.0 until the first read, None when off.
         self._scale: float | None = 1.0
@@ -571,7 +598,7 @@ class FactoryNotifications:
         self._board_deliveries = 0
         self._board_scan = BoardScan(
             runtime,
-            self._owner_scope,
+            self._project_owner_scope,
             batch_writes_enabled,
             self._scan_router,
             clock=clock,
@@ -592,6 +619,10 @@ class FactoryNotifications:
         # Delivery ids a held event already handed off, so its retries skip them.
         self._held_deliveries: OrderedDict[str, None] = OrderedDict()
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
+        self._mention_relays: OrderedDict[tuple[int, str, str], deque[float]] = OrderedDict()
+        self._mention_retry_at: OrderedDict[tuple[int, str, str], tuple[int, float]] = (
+            OrderedDict()
+        )
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[tuple[int, str], _HopRoles] = {}
         # The deployment's session lookup, and what it reported this pass by workspace and
@@ -768,6 +799,8 @@ class FactoryNotifications:
             )
             if project is None:
                 return
+            # A pass may have read the project's roles before one moved to another session.
+            self._pass_roles.pop((workspace_id, project.id), None)
             owner_scope = await asyncio.to_thread(self._owner_scope, project.user_id)
             with owner_scope:
                 if not await asyncio.to_thread(self._runtime.project_active, project):
@@ -1803,6 +1836,52 @@ class FactoryNotifications:
         return retry_at, min(hard_deadline, retry_at + DELIVERY_RETRY_WINDOW)
 
     async def _event(
+        self,
+        project: Project,
+        event: TicketEvent,
+        load_roles: _HopRoles | None = None,
+    ) -> tuple[TicketEvent, int] | None:
+        metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
+        if (
+            AGENT_MENTIONS_KEY in metadata
+            or metadata.get("immediate_route", {}).get("current")
+            or event.kind != "comment"
+            or not _agent_authored(event)
+            or event.notification_state != NOTIFICATION_PENDING
+            or self._clock() >= event.created_at + PENDING_MAX_AGE_SECONDS
+            or "@" not in str(event.payload.get("text") or "")
+        ):
+            return await self._primary_event(project, event, load_roles)
+        if not await asyncio.to_thread(self._mentions_enabled):
+            return await self._primary_event(project, event, load_roles)
+
+        retry_key = None
+        retry = None
+        if self._mention_retry_at and not metadata.get("immediate_route"):
+            retry_key = self._singleton_retry_key(event)
+            retry = self._mention_retry_at.get(retry_key)
+            if retry and self._clock() < min(retry[1], event.created_at + PENDING_MAX_AGE_SECONDS):
+                return None
+
+        sessions: dict[tuple[str, str | None], Conversation | None] = {}
+        token = None
+        if self._resolve_sessions is None and not metadata.get("immediate_route"):
+            if "_role_session" not in self.__dict__:
+                self._role_session = self._observed_role_session
+            token = _OBSERVED_ROLE_SESSIONS.set(sessions)
+        try:
+            result = await self._primary_event(project, event, load_roles)
+        finally:
+            if token is not None:
+                _OBSERVED_ROLE_SESSIONS.reset(token)
+        # The primary transport can outlast either gate.
+        if await asyncio.to_thread(self._mentions_enabled):
+            result = await self._agent_mentions(project, event, load_roles, result, sessions)
+        if retry_key is not None and self._mention_retry_at.get(retry_key) == retry:
+            self._mention_retry_at.pop(retry_key, None)
+        return result
+
+    async def _primary_event(
         self,
         project: Project,
         event: TicketEvent,
@@ -2913,3 +2992,370 @@ class FactoryNotifications:
         )
         if not any(event_id == event.id for event_id, _ in relays):
             relays.append((event.id, self._clock()))
+
+    def _observed_role_session(
+        self, project: Project, role: ProjectIdentity | None
+    ) -> Conversation | None:
+        session = FactoryNotifications._role_session(self, project, role)
+        sessions = _OBSERVED_ROLE_SESSIONS.get()
+        if sessions is not None and role is not None:
+            sessions[role.id, role.active_session_id] = session
+        return session
+
+    def _mentions_enabled(self) -> bool:
+        # Every API reader must hide notification_batch before we can store claims.
+        return self._agent_role_mentions_enabled() and self._batch_writes_enabled()
+
+    def _defer_mention(self, event: TicketEvent) -> None:
+        key = self._singleton_retry_key(event)
+        attempts = self._mention_retry_at.get(key, (0, 0.0))[0] + 1
+        delay = retry_delay(attempts, base_seconds=RETRY_SECONDS, max_seconds=RETRY_MAX_SECONDS)
+        self._mention_retry_at[key] = (attempts, self._clock() + delay)
+        self._mention_retry_at.move_to_end(key)
+        if len(self._mention_retry_at) > CANDIDATE_CURSORS_MAX:
+            self._mention_retry_at.popitem(last=False)
+
+    def _mention_candidates(
+        self,
+        project: Project,
+        event: TicketEvent,
+        state: int | None,
+        load_roles: _HopRoles,
+    ) -> tuple[TicketEvent, bool, list[tuple[ProjectIdentity, str]]] | None:
+        """Resolve the comment afresh without re-entering primary routing."""
+        roles = load_roles.read_so_far()
+        if roles is None:
+            return None
+        settings = factory_settings(project.config)
+        names = {role.id: role.name for role in roles.values()}
+        router = effective_router(settings, list(roles))
+        reviewers = reviewer_identities(settings)
+        author = event.actor.session_id
+        assert author is not None
+        # Only a skipped comment without a route can address roles outside review.
+        route = event.payload.get(BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
+        review_only = state != NOTIFICATION_SKIPPED or bool(route)
+        reviewer_author = any(
+            roles[r].active_session_id == author for r in reviewers if r in roles
+        )
+        stages = project_stages(settings)
+        review = review_stage(settings, stages)
+        if review_only and (reviewer_author or not reviewers or review is None):
+            return None
+
+        kind = _relay_author(roles, author, router)
+        text = str(event.payload.get("text") or "")
+        first = roles.get(reviewers[0]) if reviewers else None
+        blocked = {author}
+        if router is not None and (session := roles[router].active_session_id):
+            blocked.add(session)
+        targets = []
+        review_targets = []
+        for identity_id in mentioned_roles(text, names, strict=True):
+            role = roles[identity_id]
+            session = role.active_session_id
+            if identity_id == router or session in blocked:
+                continue
+            if session:
+                blocked.add(session)
+            targets.append(role)
+            if first and (role.id == first.id or (session and session == first.active_session_id)):
+                continue
+            review_targets.append(role)
+        if not targets or (review_only and not review_targets):
+            return None
+        if state is None:
+            # A held primary returns no event, even when it wrote a reservation or refusal.
+            saved = self._runtime.tickets.notification_event(event)
+            if saved is None or saved.notification_state != NOTIFICATION_PENDING:
+                return None
+            event = saved
+            metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
+            if AGENT_MENTIONS_KEY in metadata:
+                return None
+            route = metadata.get("immediate_route", {})
+
+        # The store verifies this complete route under lock before committing any claim.
+        current = (route.get("current") or {}).get("deliveries", [])
+        primary = {item["session"] for item in current} | set(route.get("done", {}))
+        live = {role.active_session_id for role in roles.values()}
+        limit = AGENT_MENTION_LIMIT - len(primary & live)
+        if limit <= 0:
+            return None
+        if primary:
+            review_targets = [
+                role for role in review_targets if role.active_session_id not in primary
+            ]
+            if not review_targets:
+                return None
+
+        # An empty claim prevents repeated ticket checks when a held review fails revalidation.
+        invalidated = (event, False, []) if state is None else None
+        ticket = self._runtime.tickets.get_ticket(project.id, event.ticket_id)
+        if (
+            ticket is None
+            or turn_level(self._runtime, project, TurnActor(event.actor.user_id)) is None
+        ):
+            return invalidated
+        stage = stages.get(ticket.stage_id)
+        if stage is None or stage.is_complete:
+            return invalidated
+        # Comments carry no stage snapshot, so any later update invalidates optional routing.
+        if ticket.next_event_position > event.position + 1:
+            latest = self._runtime.tickets.latest_event(project.id, ticket.id, "updated")
+            if latest and latest.position > event.position:
+                _logger.info(
+                    "Skipping mentions on ticket %s at position %d after update at %d",
+                    ticket.id,
+                    event.position,
+                    latest.position,
+                )
+                return invalidated
+
+        # Outside review, a listed Reviewer can send or receive a standalone mention.
+        if review is None or review.id != stage.id:
+            reviewers = []
+        standalone = True
+        if reviewers:
+            if reviewer_author or not review_targets:
+                return None
+            targets = review_targets
+            labels = label_values(ticket.labels)
+            ask = relay_ask(
+                text,
+                author=kind,
+                reviewed=[labels.get(key, "") for key in _REVIEWED_LABELS],
+                mentioned=reviewers[0] in mentioned_roles(text, names),
+            )
+            standalone = kind in ("worker", "reviewer") and ask == "info"
+        if standalone and review_only:
+            return None
+
+        return (
+            event,
+            standalone,
+            [
+                (
+                    role,
+                    relay_turn(
+                        ticket,
+                        author,
+                        text,
+                        author=kind,
+                        ask="review" if role.id in reviewers else "read",
+                    )
+                    if reviewers
+                    else comment_turn(ticket, f"Session `{author}`", text, MENTIONED),
+                )
+                # Cap before liveness checks so offline targets cannot amplify session reads.
+                for role in targets[:limit]
+            ],
+        )
+
+    async def _agent_mentions(
+        self,
+        project: Project,
+        event: TicketEvent,
+        load_roles: _HopRoles | None,
+        result: tuple[TicketEvent, int] | None,
+        sessions: dict[tuple[str, str | None], Conversation | None],
+    ) -> tuple[TicketEvent, int] | None:
+        observed, state = result if result else (event, None)
+        if (
+            AGENT_MENTIONS_KEY in observed.payload.get(BATCH_PAYLOAD_KEY, {})
+            or self._clock() >= event.created_at + PENDING_MAX_AGE_SECONDS
+        ):
+            return result
+        try:
+            prepared = await asyncio.to_thread(
+                self._mention_candidates,
+                project,
+                observed,
+                state,
+                load_roles or self._pass_roles_for(project),
+            )
+        except Exception:  # noqa: BLE001 - Optional routing must preserve the primary result.
+            _logger.warning(
+                "Lost optional routing for project %s, ticket %s, event %s",
+                project.id,
+                event.ticket_id,
+                event.id,
+            )
+            if result is not None:
+                return result
+            prepared = observed, False, []
+        if prepared is None:
+            return result
+        observed, standalone, candidates = prepared
+        deliveries: dict[str, _Delivery] = {}
+        lost = False
+        if not self._mention_allowed(event, RELAY_LIMIT):
+            candidates = []
+        for role, text in candidates:
+            try:
+                # A primary turn can outlive the session or its assignment.
+                key = (role.id, role.active_session_id)
+                if state == NOTIFICATION_SKIPPED and key in sessions:
+                    session = sessions[key]
+                else:
+                    session = await asyncio.to_thread(self._role_session, project, role)
+            except (
+                _SessionLookupBudgetError,
+                SessionLookupUnavailableError,
+                SQLAlchemyError,
+                EnvelopeCipherUnavailableError,
+            ) as error:
+                if standalone:
+                    if isinstance(
+                        error, (_SessionLookupBudgetError, SessionLookupUnavailableError)
+                    ):
+                        raise
+                    _logger.warning(
+                        "Optional lookup unavailable for event %s, identity %s", event.id, role.id
+                    )
+                    if self._resolve_sessions is None:
+                        self._defer_mention(event)
+                    return None
+                _logger.warning(
+                    "Lost optional delivery for project %s, ticket %s, event %s, identity %s",
+                    project.id,
+                    event.ticket_id,
+                    event.id,
+                    role.id,
+                )
+                lost = True
+                deliveries.clear()
+                break
+            except Exception:  # noqa: BLE001 - Lookup errors may contain private input.
+                _logger.warning(
+                    "Lost optional lookup for project %s, ticket %s, event %s, identity %s",
+                    project.id,
+                    event.ticket_id,
+                    event.id,
+                    role.id,
+                )
+                if result is not None:
+                    return result
+                deliveries.clear()
+                break
+            if session is not None:
+                deliveries[mention_delivery_id(event, session.id)] = _Delivery(session, text)
+        if not deliveries and result is not None and not lost:
+            return result
+        try:
+            return await self._send_mentions(observed, standalone, deliveries, result)
+        except Exception:  # noqa: BLE001 - A claim failure cannot reopen primary delivery.
+            _logger.warning("Optional delivery failed for event %s", event.id)
+            return result
+
+    async def _send_mentions(
+        self,
+        event: TicketEvent,
+        standalone: bool,
+        deliveries: dict[str, _Delivery],
+        result: tuple[TicketEvent, int] | None,
+    ) -> tuple[TicketEvent, int] | None:
+        def enabled() -> bool:
+            return (
+                self._clock() < event.created_at + PENDING_MAX_AGE_SECONDS
+                and self._mentions_enabled()
+            )
+
+        save = self._runtime.tickets.save_agent_mentions
+        claimed = await to_thread_joined(save, event, list(deliveries), enabled=enabled)
+        if claimed is None:
+            return result
+        accepted = []
+        for key, delivery in deliveries.items():
+            if not self._mention_allowed(
+                event, RELAY_LIMIT + AGENT_MENTION_LIMIT - 1
+            ) or not await asyncio.to_thread(enabled):
+                break
+            taken = await self._send_mention(event, delivery, key)
+            if taken == "cancelled":
+                break
+            if taken:
+                self._record_mention(event)
+                accepted.append(key)
+        if not result:
+            return None
+        if standalone and accepted:
+            if await asyncio.to_thread(enabled):
+                saved = await to_thread_joined(
+                    save, claimed, accepted, accepted=True, enabled=enabled
+                )
+                if saved is None:
+                    return result
+                claimed = saved
+            return claimed, NOTIFICATION_QUEUED
+        return claimed, result[1]
+
+    async def _send_mention(
+        self, event: TicketEvent, delivery: _Delivery, stable_id: str
+    ) -> bool | Literal["cancelled"] | None:
+        attempt = asyncio.create_task(
+            self._deliver(
+                delivery.session,
+                delivery.text,
+                actor=TurnActor(event.actor.user_id),
+                stable_id=stable_id,
+                automatic=None,
+            )
+        )
+        if _DELIVERY_DEADLINE.get() is None:
+            self._poll_delivery_tasks[attempt] = event.project_id
+        else:
+            self._push_delivery_tasks.add(attempt)
+        attempt.add_done_callback(self._delivery_finished)
+        try:
+            accepted = await asyncio.wait_for(
+                asyncio.shield(attempt), timeout=_delivery_deadline()
+            )
+        except asyncio.CancelledError:
+            caller = asyncio.current_task()
+            if attempt.cancelled() and caller is not None and not caller.cancelling():
+                return "cancelled"
+            raise
+        except FactoryDeliveryDeferred:
+            return None
+        except Exception:  # noqa: BLE001 - Transport errors can contain private input.
+            _record_outcome("failed")
+            _logger.warning("Optional delivery failed for event %s", event.id)
+            return None
+        finally:
+            if not attempt.done():
+                attempt.cancel()
+        if accepted is not None:
+            _record_outcome("delivered" if accepted else "failed")
+        return accepted
+
+    def _expire_mentions(self, now: float) -> None:
+        # Latest admission orders the windows, so the first live one ends the sweep.
+        while self._mention_relays:
+            oldest = next(iter(self._mention_relays.values()))
+            if now - oldest[-1] < RELAY_WINDOW_SECONDS:
+                break
+            self._mention_relays.popitem(last=False)
+
+    def _mention_allowed(self, event: TicketEvent, limit: int) -> bool:
+        now = self._clock()
+        self._expire_mentions(now)
+        key = (event.workspace_id, event.project_id, event.ticket_id)
+        turns = self._mention_relays.get(key)
+        if turns is None:
+            return len(self._mention_relays) < MENTION_TICKETS_MAX
+        while turns and now - turns[0] >= RELAY_WINDOW_SECONDS:
+            turns.popleft()
+        if not turns:
+            del self._mention_relays[key]
+        return len(turns) < limit
+
+    def _record_mention(self, event: TicketEvent) -> None:
+        key = (event.workspace_id, event.project_id, event.ticket_id)
+        turns = self._mention_relays.get(key)
+        if turns is None:
+            if len(self._mention_relays) >= MENTION_TICKETS_MAX:
+                return
+            turns = self._mention_relays[key] = deque()
+        turns.append(self._clock())
+        self._mention_relays.move_to_end(key)
