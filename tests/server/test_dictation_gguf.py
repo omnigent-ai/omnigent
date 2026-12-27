@@ -33,7 +33,7 @@ def test_gguf_inference(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     """Exercise the registry and session lifecycle without loading native code."""
     model = tmp_path / "model.gguf"
     model.touch()
-    monkeypatch.setenv(dictation.ENGINE_ENV, "gguf")
+    monkeypatch.delenv(dictation.ENGINE_ENV, raising=False)
     monkeypatch.setenv(dictation.MODEL_DIR_ENV, str(model))
     monkeypatch.setattr(dictation, "_engine", None)
     monkeypatch.setattr(

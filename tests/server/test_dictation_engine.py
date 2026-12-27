@@ -17,7 +17,7 @@ from omnigent.server import dictation
 @pytest.fixture(autouse=True)
 def _clean_engine_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Isolate each test from ambient dictation env configuration."""
-    monkeypatch.delenv(dictation.ENGINE_ENV, raising=False)
+    monkeypatch.setenv(dictation.ENGINE_ENV, dictation.ENGINE_SHERPA)
     monkeypatch.delenv(dictation.MODEL_DIR_ENV, raising=False)
     monkeypatch.delenv(dictation.PUNCT_DIR_ENV, raising=False)
     monkeypatch.delenv(dictation.MAX_STREAMS_ENV, raising=False)
