@@ -3706,7 +3706,7 @@ async def test_reserved_review_refusal_is_final_per_session(
             assert all("PROJECT_TICKET_EVENTS" in sql for sql in locks)
             # Re-planning and locking the event must not re-read the specialist.
             if board.db_uri.startswith("sqlite"):
-                assert len(selects) == 23
+                assert len(selects) == 18
                 assert sum("FROM CONVERSATIONS" in sql for sql in selects) == 1
         return sum("PAYLOAD" in sql for sql in updates)
 
@@ -8039,6 +8039,62 @@ async def test_skipped_agent_activity_is_not_carried_into_a_persons_wake(
     await board.worker.run_pass()
     texts = "\n".join(turn.text for turn in board.sent.turns)
     assert "Can you check the login flow?" in texts and "Login." not in texts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("by_agent", [False, True], ids=["person", "agent"])
+async def test_not_due_digest_polls_do_not_open_the_project(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, by_agent: bool
+) -> None:
+    """Repeated pre-due polls spend only scan reads, then deliver at the original boundary."""
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    project = board.project()
+    lead = board.lead(project)
+    agent = board.session(project) if by_agent else None
+    ticket = board.ticket(project)
+    board.factory.tickets.append_event(
+        project.id,
+        ticket,
+        kind="execution",
+        actor=EventActor(user_id=OWNER, session_id=agent),
+        payload={"text": "Progress to digest"},
+        notification_state=NOTIFICATION_DIGEST_PENDING,
+    )
+    window = (
+        notifications.BACKGROUND_DIGEST_SECONDS
+        if by_agent
+        else notifications.PERSON_UPDATE_SECONDS
+    )
+    due_at = (clock[0] // window + 1) * window
+    counts = []
+    group_reads = []
+    for now in (clock[0], clock[0] + notifications.DIGEST_POLL_SECONDS, due_at):
+        clock[0] = now
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            await board.worker.run_pass()
+        selects = [sql for sql in statements if sql.startswith("SELECT")]
+        writes = [sql for sql in statements if sql.startswith(("INSERT", "UPDATE", "DELETE"))]
+        counts.append((len(selects), len(writes), len(statements) - len(selects) - len(writes)))
+        group_reads.append(
+            tuple(
+                sum(fragment in sql for sql in selects)
+                for fragment in (
+                    "FROM projects ",
+                    "FROM project_identities ",
+                    "FROM users ",
+                    "project_ticket_events.payload",
+                )
+            )
+        )
+        assert board.sent.to() == ([lead] if now == due_at else [])
+    assert "Progress to digest" in board.sent.turns[0].text
+    assert board.states(project, ticket, "execution") == [NOTIFICATION_QUEUED]
+    if board.db_uri.startswith("sqlite"):
+        assert counts == [(7, 0, 6), (7, 0, 6), (21, 2, 28)], (counts, group_reads)
+    assert group_reads[:2] == [(0, 0, 0, 0), (0, 0, 0, 0)]
+    assert group_reads[2] == (1, 3, 1, 2)
 
 
 @pytest.mark.asyncio
