@@ -129,13 +129,17 @@ class HostLivenessTest(ImportPatchTestCase):
                     _host_launch.configure_host_liveness_ttl(None)
 
     async def _offline_scenario(self, age_s: int, expected: str) -> None:
+        store = self.new_store()
+        before_stamp = int(time.time())
+        host_store = self.stores.host_store(name="studio-mac", age_s=age_s)
         app = imports_app(
-            self.new_store(),
+            store,
             host_registry=HostRegistry(),
-            host_store=self.stores.host_store(name="studio-mac", age_s=age_s),
+            host_store=host_store,
         )
         async with client(app) as http:
             response = await http.post("/v1/imports/local/stream", json=_stream_body())
+            after_response = int(time.time())
         assert response.status_code == 409
         error = response.json()["error"]
         # Old clients key on the global code; new ones on import_code.
@@ -143,7 +147,7 @@ class HostLivenessTest(ImportPatchTestCase):
         assert error["import_code"] == ImportErrorCode.HOST_OFFLINE
         assert error["retryable"] is True
         assert error["host_name"] == "studio-mac"
-        assert abs(error["last_seen_seconds"] - age_s) <= 2
+        assert age_s <= error["last_seen_seconds"] <= age_s + (after_response - before_stamp)
         assert "studio-mac" in error["message"] and expected in error["message"]
 
     # ── Disconnects end the stream immediately ───────────────────────────────────
