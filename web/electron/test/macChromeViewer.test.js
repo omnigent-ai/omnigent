@@ -33,6 +33,9 @@ function fakeChrome() {
   let onClose = () => {};
   const sessionsByTarget = new Map();
   const titles = { [TAB_A]: "Page A", [TAB_B]: "Page B" };
+  // A tab's address, when not its own `https://<id>.example/`, and what Runtime.evaluate answers.
+  const urls = {};
+  const page = { evaluate: null };
   const transport = {
     send(text) {
       const message = JSON.parse(text);
@@ -98,7 +101,9 @@ function fakeChrome() {
         const target = [...sessionsByTarget].find(([, session]) => session === sessionId)?.[0];
         return {
           currentIndex: 0,
-          entries: [{ id: 1, url: `https://${target}.example/`, title: titles[target] }],
+          entries: [
+            { id: 1, url: urls[target] ?? `https://${target}.example/`, title: titles[target] },
+          ],
         };
       }
       case "Page.getLayoutMetrics":
@@ -109,6 +114,8 @@ function fakeChrome() {
         };
       case "Page.captureScreenshot":
         return { data: JPEG };
+      case "Runtime.evaluate":
+        return { result: { value: page.evaluate } };
       default:
         return {};
     }
@@ -116,6 +123,8 @@ function fakeChrome() {
   return {
     connection: new CdpConnection(transport),
     commands,
+    urls,
+    page,
     sent: (method) => commands.filter((command) => command.method === method),
     sessionOf: (targetId) => sessionsByTarget.get(targetId),
     event: (method, params, sessionId) =>
@@ -176,6 +185,17 @@ function fakePort() {
   return port;
 }
 
+const until = async (check, ms = 2000) => {
+  const deadline = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error("timed out");
+    // oxlint-disable-next-line no-await-in-loop -- polls the viewer's own timer
+    await new Promise((resolve) => {
+      setTimeout(resolve, 5);
+    });
+  }
+};
+
 const settle = async (rounds = 8) => {
   for (let round = 0; round < rounds; round += 1) {
     // oxlint-disable-next-line no-await-in-loop -- each round lets one hop of replies land
@@ -185,7 +205,14 @@ const settle = async (rounds = 8) => {
   }
 };
 
-async function attached({ tabs = fakeTabs(), now, viewport, chrome = fakeChrome() } = {}) {
+async function attached({
+  tabs = fakeTabs(),
+  now,
+  viewport,
+  chrome = fakeChrome(),
+  openOktaVerify,
+  wallPollMs,
+} = {}) {
   const port = fakePort();
   const viewer = await attachMacChromeViewer({
     connection: chrome.connection,
@@ -194,6 +221,8 @@ async function attached({ tabs = fakeTabs(), now, viewport, chrome = fakeChrome(
     port,
     ...(now && { now }),
     ...(viewport && { viewport }),
+    ...(openOktaVerify && { openOktaVerify }),
+    ...(wallPollMs && { wallPollMs }),
   });
   await settle();
   return { chrome, port, tabs, viewer };
@@ -236,9 +265,20 @@ describe("macChromeViewer attach", () => {
   });
 
   it("opens a blank tab for a session that has none", async () => {
-    const tabs = fakeTabs([]);
-    const { chrome } = await attached({ tabs });
-    assert.equal(chrome.sent("Target.attachToTarget")[0].params.targetId, "C".repeat(32));
+    const chrome = fakeChrome();
+    const tabs = new MacChromeTabs(chrome.connection);
+    await tabs.start();
+    const { port } = await attached({ tabs, chrome });
+    const [created] = tabs.sessionTabs("conv_1").map((tab) => tab.targetId ?? tab);
+    assert.ok(created);
+    assert.equal(chrome.sent("Target.attachToTarget")[0].params.targetId, created);
+    assert.equal(
+      port
+        .json()
+        .filter((message) => message.type === "state")
+        .at(-1).tab_id,
+      created,
+    );
   });
 });
 
@@ -296,15 +336,11 @@ describe("macChromeViewer frame pacing", () => {
     });
     // At most one restart is queued behind the one running.
     assert.ok(chrome.sent("Page.startScreencast").length - startsBefore <= 2);
-  });
-
-  it("clamps the viewport to sane bounds", async () => {
-    const { chrome, port } = await attached();
+    // Sizes past sane bounds are clamped.
     port.send({ type: "resize", width: 10, height: 99999 });
     await settle(20);
-    const [override] = chrome.sent("Emulation.setDeviceMetricsOverride");
-    assert.equal(override.params.width, 200);
-    assert.equal(override.params.height, 2160);
+    const clamped = chrome.sent("Emulation.setDeviceMetricsOverride").at(-1).params;
+    assert.deepEqual([clamped.width, clamped.height], [200, 2160]);
   });
 });
 
@@ -329,6 +365,19 @@ describe("macChromeViewer input", () => {
       "Input.insertText",
     ]);
     assert.ok(sent.every((method) => VIEWER_INPUT_METHODS.includes(method)));
+    // Mapped as the runner maps them: a release has no buttons held and one click.
+    assert.deepEqual(
+      mouseEventParams({ event: "up", x: 1, y: 2, button: "right", buttons: 99, click_count: 9 }),
+      {
+        type: "mouseReleased",
+        x: 1,
+        y: 2,
+        button: "right",
+        buttons: 0,
+        modifiers: 0,
+        clickCount: 1,
+      },
+    );
   });
 
   it("runs Mac editing commands for Cmd and Option chords", () => {
@@ -360,6 +409,9 @@ describe("macChromeViewer input", () => {
       keyEventParams({ event: "down", key: "a", modifiers: 0, text: "a" }).commands,
       undefined,
     );
+    assert.equal(keyEventParams({ event: "down", key: "Enter", code: "Enter" }).type, "rawKeyDown");
+    assert.equal(keyEventParams({ event: "down", key: "x".repeat(65) }).key, "");
+    assert.equal(keyEventParams({ event: "press" }), null);
   });
 
   it("always sends a release, even with the input cap reached", async () => {
@@ -378,24 +430,6 @@ describe("macChromeViewer input", () => {
     assert.equal(chrome.sent("Input.dispatchMouseEvent").at(-1).params.type, "mouseReleased");
     chrome.release("Input.dispatchKeyEvent");
     chrome.release("Input.dispatchMouseEvent");
-  });
-
-  it("maps pane messages as the runner does", () => {
-    assert.deepEqual(
-      mouseEventParams({ event: "up", x: 1, y: 2, button: "right", buttons: 99, click_count: 9 }),
-      {
-        type: "mouseReleased",
-        x: 1,
-        y: 2,
-        button: "right",
-        buttons: 0,
-        modifiers: 0,
-        clickCount: 1,
-      },
-    );
-    assert.equal(keyEventParams({ event: "down", key: "Enter", code: "Enter" }).type, "rawKeyDown");
-    assert.equal(keyEventParams({ event: "down", key: "x".repeat(65) }).key, "");
-    assert.equal(keyEventParams({ event: "press" }), null);
   });
 
   it("keeps one pointer move in flight, sends the newest, and sums wheel turns", async () => {
@@ -482,6 +516,55 @@ describe("macChromeViewer tabs", () => {
     );
   });
 
+  it("ends on the latest pick when the user picks again while a switch is under way", async () => {
+    const { chrome, port, tabs } = await attached();
+    chrome.hold("Page.stopScreencast");
+    port.send({ type: "select_tab", id: TAB_B });
+    await settle();
+    // Back to A before the switch to B has left A.
+    port.send({ type: "select_tab", id: TAB_A });
+    await settle();
+    chrome.release("Page.stopScreencast");
+    await settle(40);
+    chrome.release("Page.stopScreencast");
+    await settle(40);
+    assert.equal(tabs.shown, TAB_A);
+    assert.deepEqual(chrome.sent("Target.activateTarget").at(-1).params, { targetId: TAB_A });
+    assert.equal(
+      port
+        .json()
+        .filter((message) => message.type === "state")
+        .at(-1).tab_id,
+      TAB_A,
+    );
+  });
+
+  it("still loads a new tab's page when a later pick shows another tab first", async () => {
+    const { chrome, port, tabs } = await attached({ tabs: fakeTabs([TAB_A]) });
+    // A resize is under way, so the new tab's switch waits behind it.
+    chrome.hold("Emulation.setDeviceMetricsOverride");
+    port.send({ type: "resize", width: 900, height: 600 });
+    await settle();
+    port.send({ type: "new_tab", url: "https://example.com/new", request_id: "r1" });
+    await settle();
+    port.send({ type: "select_tab", id: TAB_A });
+    await settle();
+    chrome.release("Emulation.setDeviceMetricsOverride");
+    await settle(40);
+    chrome.release("Emulation.setDeviceMetricsOverride");
+    await settle(40);
+    assert.equal(tabs.shown, TAB_A);
+    // The new tab got its page in a session of its own, though it isn't shown.
+    const [navigate] = chrome.sent("Page.navigate");
+    assert.equal(navigate.params.url, "https://example.com/new");
+    assert.equal(navigate.sessionId, chrome.sessionOf(TAB_B));
+    const state = port
+      .json()
+      .filter((message) => message.type === "state")
+      .at(-1);
+    assert.deepEqual([state.tab_id, state.opened_requests], [TAB_A, { r1: TAB_B }]);
+  });
+
   it("refuses a tab the session doesn't own", async () => {
     const { port } = await attached({ tabs: fakeTabs([TAB_A]) });
     port.send({ type: "select_tab", id: TAB_B });
@@ -492,8 +575,22 @@ describe("macChromeViewer tabs", () => {
   });
 
   it("opens one tab per request id and reports it in state", async () => {
-    const { chrome, port, tabs } = await attached({ tabs: fakeTabs([TAB_A]) });
+    const tabs = fakeTabs([TAB_A]);
+    // The first request's tab is still opening when the same request comes again.
+    let finishOpening;
+    const opening = new Promise((resolve) => {
+      finishOpening = resolve;
+    });
+    const openTab = tabs.openTab;
+    tabs.openTab = async (...args) => {
+      await opening;
+      return openTab(...args);
+    };
+    const { chrome, port } = await attached({ tabs });
     port.send({ type: "new_tab", url: "https://example.com/", request_id: "r1" });
+    port.send({ type: "new_tab", url: "https://example.com/", request_id: "r1" });
+    await settle();
+    finishOpening();
     await settle(20);
     port.send({ type: "new_tab", url: "https://example.com/", request_id: "r1" });
     await settle(20);
@@ -521,22 +618,6 @@ describe("macChromeViewer tabs", () => {
       .filter((message) => message.type === "state")
       .at(-1);
     assert.deepEqual(state.failed_requests, ["r2"]);
-  });
-
-  it("shows another of the session's tabs once the shown one closes", async () => {
-    const { chrome, port, tabs } = await attached();
-    port.send({ type: "close_tab", id: TAB_A });
-    await settle(20);
-    assert.deepEqual(tabs.closed, [TAB_A]);
-    chrome.event("Target.detachedFromTarget", { sessionId: chrome.sessionOf(TAB_A) });
-    await settle(20);
-    assert.equal(
-      port
-        .json()
-        .filter((message) => message.type === "state")
-        .at(-1).tab_id,
-      TAB_B,
-    );
   });
 });
 
@@ -737,6 +818,121 @@ describe("macChromeViewer recovering from a lost tab", () => {
         .at(-1).tab_id,
       second,
     );
+  });
+});
+
+describe("macChromeViewer notices", () => {
+  it("answers a page's dialog, which a screencast can't show, and says so", async () => {
+    const { chrome, port } = await attached();
+    const session = chrome.sessionOf(TAB_A);
+    chrome.event("Page.javascriptDialogOpening", { type: "alert", message: "hi" }, session);
+    chrome.event("Page.javascriptDialogOpening", { type: "confirm", message: "sure?" }, session);
+    await settle();
+    assert.deepEqual(
+      chrome.sent("Page.handleJavaScriptDialog").map((command) => command.params.accept),
+      [true, false],
+    );
+    assert.deepEqual(
+      port
+        .json()
+        .filter((message) => message.type === "notice")
+        .map((message) => message.message),
+      [
+        "The page opened a dialog (alert), which was accepted.",
+        "The page opened a dialog (confirm), which was dismissed.",
+      ],
+    );
+  });
+
+  it("says when the shown page's download was blocked, its frames' too, and no other tab's", async () => {
+    const { chrome, port } = await attached();
+    chrome.event(
+      "Page.frameAttached",
+      { frameId: "CHILD_A", parentFrameId: TAB_A },
+      chrome.sessionOf(TAB_A),
+    );
+    await settle();
+    const notices = () =>
+      port
+        .json()
+        .filter((message) => message.type === "notice")
+        .map((message) => message.message);
+    const rows = [
+      [TAB_B, 0],
+      ["CHILD_OF_B", 0],
+      [TAB_A, 1],
+      ["CHILD_A", 1],
+    ];
+    for (const [frameId, more] of rows) {
+      const before = notices().length;
+      chrome.event("Browser.downloadWillBegin", { frameId, guid: frameId });
+      // oxlint-disable-next-line no-await-in-loop -- one download at a time
+      await settle();
+      assert.equal(notices().length - before, more, frameId);
+    }
+    assert.equal(notices()[0], "The page tried to download a file; the desktop blocked it.");
+  });
+});
+
+describe("macChromeViewer sign-ins it can't finish in the picture", () => {
+  const notices = (port) =>
+    port
+      .json()
+      .filter((message) => message.type === "notice")
+      .map((message) => message.message);
+
+  it("hands the shown page's Okta Verify link to this Mac, and no other link", async () => {
+    const asked = [];
+    const { chrome, port, viewer } = await attached({
+      openOktaVerify: async (url) => {
+        asked.push(url);
+        return "opened";
+      },
+    });
+    const session = chrome.sessionOf(TAB_A);
+    const link = "com-okta-authenticator:/deviceChallenge?challengeRequest=abc";
+    for (const url of ["zoommtg://zoom.us/join", "https://example.com/next", link]) {
+      chrome.event(
+        "Page.frameRequestedNavigation",
+        { url, reason: "initialFrameNavigation" },
+        session,
+      );
+    }
+    await settle();
+    assert.deepEqual(asked, [link]);
+    assert.deepEqual(notices(port), ["Opening Okta Verify on this Mac…"]);
+    viewer.close();
+  });
+
+  it("tells the pane when an Okta page refuses this Chrome profile, and when it stops", async () => {
+    const chrome = fakeChrome();
+    chrome.urls[TAB_A] = "https://example.okta.com/oauth2/v1/authorize?x=1";
+    chrome.page.evaluate = "managed_profile";
+    const { port, viewer } = await attached({ chrome, wallPollMs: 5 });
+    const walls = () => port.json().filter((message) => message.type === "sign_in_wall");
+    await until(() => walls().length === 1);
+    chrome.page.evaluate = null;
+    await until(() => walls().length === 2);
+    assert.deepEqual(
+      walls().map((message) => message.reason),
+      ["managed_profile", null],
+    );
+    const [evaluate] = chrome.sent("Runtime.evaluate");
+    assert.equal(evaluate.params.returnByValue, true);
+    viewer.close();
+  });
+
+  it("never reads a page off the walls' sites", async () => {
+    const { chrome, port, viewer } = await attached({ wallPollMs: 5 });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    assert.deepEqual(chrome.sent("Runtime.evaluate"), []);
+    assert.deepEqual(
+      port.json().filter((message) => message.type === "sign_in_wall"),
+      [],
+    );
+    viewer.close();
   });
 });
 

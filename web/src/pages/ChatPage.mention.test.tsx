@@ -165,6 +165,8 @@ vi.mock("@/hooks/RunnerHealthProvider", async (importOriginal) => ({
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useBrainHarnessLabels: () => ({
     "claude-sdk": "Claude SDK",
     codex: "Codex",

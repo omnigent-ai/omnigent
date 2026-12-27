@@ -119,6 +119,9 @@ const SAVED_ROW_FIELDS: { [Field in keyof Conversation]-?: FieldCheck } = {
   comments_count: optional(isNumber),
   comments_updated_at: nullable(isNumber),
   pull_request: nullable(isPullRequest),
+  additional_pull_request_numbers: nullable(
+    (value) => Array.isArray(value) && value.every(isNumber),
+  ),
   pull_requests_synced: nullable(isBoolean),
   shared_with_others: nullable(isBoolean),
   viewer_last_seen: nullable(isNumber),

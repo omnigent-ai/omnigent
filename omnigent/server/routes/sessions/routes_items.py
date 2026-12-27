@@ -39,6 +39,7 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     AuthProvider,
+    level_satisfies,
 )
 from omnigent.server.message_sender import runner_message_content, session_sender_context
 from omnigent.server.permissions import check_session_access
@@ -77,7 +78,11 @@ from omnigent.server.schemas import (
     SideChatSummary,
 )
 from omnigent.stores import AgentStore, ConversationStore
-from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP, runner_seen_is_fresh
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY,
+    SPAWN_TREE_READ_CAP,
+    runner_seen_is_fresh,
+)
 from omnigent.stores.permission_store import PermissionStore
 
 # ``?descendants=true`` depth: the default matches the CLI tree and the web
@@ -136,11 +141,7 @@ def register_items_routes(
         """
         if permission_store is None:
             return True
-        if (
-            parent.parent_conversation_id is None
-            and displayed_level is not None
-            and displayed_level >= LEVEL_OWNER
-        ):
+        if parent.parent_conversation_id is None and level_satisfies(displayed_level, LEVEL_OWNER):
             return True
         return await asyncio.to_thread(
             check_session_access,
@@ -643,6 +644,9 @@ def register_items_routes(
                     id=side_id,
                     created_at=rows[side_id].created_at,
                     title=rows[side_id].title,
+                    source_response_id=(rows[side_id].labels or {}).get(
+                        SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY
+                    ),
                 )
                 for side_id in ids
                 if side_id in rows

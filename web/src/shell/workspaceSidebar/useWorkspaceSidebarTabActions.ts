@@ -3,13 +3,15 @@
 // the sidebar after a keyboard close. A host adds only what its tabs need, such as the
 // session's shells closing as one split.
 
-import type { KeyboardEvent } from "react";
+import { type KeyboardEvent, useLayoutEffect, useRef } from "react";
 
 import type { DesktopCommandEvent } from "@/lib/desktopCommands";
 import { matchesShortcut, type ShortcutId } from "@/lib/shortcuts/registry";
+import type { DefaultWorkspaceTab } from "@/lib/workspaceTabPreferences";
 import { type CommandAvailability, isCommandAvailable } from "@/store/paletteCommands";
 
 import {
+  FULL_STRIP_REOPEN_REASON,
   FULL_STRIP_SWITCH_APP_REASON,
   PINNED_SWITCH_APP_REASON,
   UNSUPPORTED_SWITCH_APP_REASON,
@@ -32,6 +34,7 @@ import type { TabStripWidth } from "../workspaceTabs/useTabStripWidth";
 import { isPinnedTab } from "../workspaceTabs/pinnedTabs";
 import { groupClosesOf, type TabGroupId } from "../workspaceTabs/tabGroups";
 import { useWorkspaceTabStepping } from "../workspaceTabs/useWorkspaceTabStepping";
+import { setPinnedForEverySession } from "../workspaceTabs/workspaceTabSettings";
 import type { StripTabMenuItem } from "../workspaceTabs/WorkspaceStripTab";
 import type { TabId } from "../workspaceTabs/workspacePlace";
 import { isUnknownTab, type WorkspaceTab } from "../workspaceTabs/workspaceTab";
@@ -63,6 +66,8 @@ export interface WorkspaceSidebarTabActionsOptions {
   entryIds: readonly TabId[];
   /** The entry the strip shows selected. */
   selectedEntryId: TabId | null;
+  /** The tab strip entry `entryId` shows, where one tab shows as several; itself otherwise. */
+  tabOfEntry?: (entryId: TabId) => TabId;
   /** The selected tab's name, so Close names what it closes. */
   selectedLabel?: string;
   /** Why a tab can't close; absent when it can. */
@@ -84,6 +89,11 @@ export interface WorkspaceSidebarTabActionsOptions {
    * false to move it as a tab. Used by Move Tab Left and Right, their chords and the menu.
    */
   moveEntry?: (tabId: TabId, delta: -1 | 1) => boolean;
+  /**
+   * Selects strip entry `entryId` where the host shows one tab as several entries, such as the
+   * Chrome browser's own tabs; true once handled, false to select it as a tab.
+   */
+  selectEntry?: (entryId: TabId) => boolean;
   /** The actions only some hosts offer. */
   offers?: {
     newTab?: () => void;
@@ -93,6 +103,8 @@ export interface WorkspaceSidebarTabActionsOptions {
   };
   /** Offers Pin and Unpin, for a strip that shows pinned tabs; `refusalFor` says why a tab can't. */
   pinning?: { refusalFor?: (tabId: TabId) => string | undefined };
+  /** Offers pinning a settings page's tab for every session, for a strip that follows Settings. */
+  settingsPins?: { pinned: readonly DefaultWorkspaceTab[] };
   /**
    * Offers closing a group of tabs at once, for a tab list that groups them: the group each
    * tab is listed under, and whether a pull request tab's PR has merged.
@@ -135,6 +147,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     sidebarOpen,
     entryIds,
     selectedEntryId,
+    tabOfEntry = (entryId) => entryId,
     selectedLabel,
     closeRefusalFor,
     canClose = () => true,
@@ -142,14 +155,21 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     releaseFor,
     closeEntry,
     moveEntry,
+    selectEntry,
     offers = {},
     pinning,
+    settingsPins,
     tabGroups,
     onReveal,
     isHidden = () => false,
   } = options;
   const snapshot = store.snapshot();
   const { canReopen } = snapshot;
+  // The entry the strip shows selected as it last rendered, which a keyboard close focuses.
+  const shownEntryId = useRef(selectedEntryId);
+  useLayoutEffect(() => {
+    shownEntryId.current = selectedEntryId;
+  });
   const tabs = snapshot.tabs.filter((tab) => !isHidden(tab.id));
   const selectedTabId =
     snapshot.selectedTabId !== null && !isHidden(snapshot.selectedTabId)
@@ -175,7 +195,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     if (source === "pointer") return;
     void keepSidebarFocusAfterClose(
       closing,
-      () => store.snapshot().selectedTabId,
+      () => shownEntryId.current ?? store.snapshot().selectedTabId,
       fromSidebar ?? isFocusInWorkspaceSidebar(),
     );
   };
@@ -189,8 +209,13 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   // Shells stay: closing others shouldn't end every shell with a dialog each.
   const closeOtherTabs = (keepTabId: TabId) => {
     if (isHidden(keepTabId)) return;
-    // Only the tabs this sidebar shows: one shown as a pane stays with its pane.
-    void store.closeOthers(keepTabId, releaseFor ?? (() => undefined), isHidden);
+    // Only the tabs this sidebar shows and this user may close: one shown as a pane stays with
+    // its pane, and the Chrome browser stays while Draw holds it.
+    const spared = (tabId: TabId) => {
+      const tab = store.findTab(tabId);
+      return isHidden(tabId) || (tab !== undefined && !canClose(tab));
+    };
+    void store.closeOthers(keepTabId, releaseFor ?? (() => undefined), spared);
   };
   // Past its neighbour in the strip, stepping over tabs the sidebar doesn't show.
   const moveTab = (tabId: TabId, delta: -1 | 1) => {
@@ -265,16 +290,23 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     void store.closeMany(targetIds, releaseFor ?? (() => undefined));
   };
 
-  // Moves and Close Others go by the strip's entries, a split being one.
-  const selectedIndex = selectedEntryId === null ? -1 : entryIds.indexOf(selectedEntryId);
+  // Moves and Close Others go by the strip's tabs, a split being one, as do a tab's entries.
+  const entryTabIds = [...new Set(entryIds.map(tabOfEntry))];
+  const tabIndexOf = (entryId: TabId) =>
+    entryIds.includes(entryId) ? entryTabIds.indexOf(tabOfEntry(entryId)) : -1;
+  const selectedIndex = selectedEntryId === null ? -1 : tabIndexOf(selectedEntryId);
   const selectedTab = selectedTabId === null ? undefined : store.findTab(selectedTabId);
   const facts: WorkspaceTabListFacts = {
     canReopen,
+    // A full strip has no room for a closed tab, which may well be there.
+    ...(snapshot.tabs.length >= MAX_WORKSPACE_TABS
+      ? { reopenRefusal: FULL_STRIP_REOPEN_REASON }
+      : {}),
     pinnedCount: tabs.filter(isPinnedTab).length,
     selectedPinned: selectedTab !== undefined && isPinnedTab(selectedTab),
     selectedPinRefusal: selectedTabId === null ? undefined : pinning?.refusalFor?.(selectedTabId),
     selectedIndex,
-    tabCount: entryIds.length,
+    tabCount: entryTabIds.length,
     sidebarOpen,
     selectedCloseRefusal: selectedTabId === null ? undefined : closeRefusalFor?.(selectedTabId),
     selectedIsOnlyEmptyNewTab: selectedTabId !== null && isOnlyEmptyNewTab(tabs, selectedTabId),
@@ -358,25 +390,38 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   useWorkspaceTabStepping({
     entryIds,
     selectedId: selectedEntryId,
-    onSelect: (tabId) => {
-      store.select(tabId);
+    onSelect: (entryId) => {
+      if (!selectEntry?.(entryId)) store.select(entryId);
       onReveal?.();
     },
     enabled: scopeId !== null,
   });
 
   // ── Strip keyboard: ⌥⇧←/→ moves the focused tab ──
-  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, tabId: TabId) => {
+  // `entryId` is the strip entry with focus where one tab shows as several.
+  const handleTabKeyDown = (
+    event: KeyboardEvent<HTMLButtonElement>,
+    tabId: TabId,
+    entryId: TabId = tabId,
+  ) => {
     const left = matchesShortcut(event.nativeEvent, "workspace.moveTabLeft");
     if (!left && !matchesShortcut(event.nativeEvent, "workspace.moveTabRight")) return;
     event.preventDefault();
     event.stopPropagation();
     moveTab(tabId, left ? -1 : 1);
-    requestAnimationFrame(() => focusStripTab(tabId));
+    requestAnimationFrame(() => focusStripTab(entryId));
   };
 
-  /** The menu every ordinary tab shows: close it or the others, move it, reopen one. */
-  const menuItemsFor = (tabId: TabId, label: string, closable: boolean): StripTabMenuItem[] => {
+  /**
+   * The menu every ordinary tab shows: close it or the others, move it, reopen one. From strip
+   * entry `entryId` of a tab shown as several, Close closes that entry.
+   */
+  const menuItemsFor = (
+    tabId: TabId,
+    label: string,
+    closable: boolean,
+    entryId: TabId = tabId,
+  ): StripTabMenuItem[] => {
     // A tab the sidebar doesn't show has no sidebar menu: its pane has its own.
     if (isHidden(tabId)) return [];
     // This tab's own commands, so its rows read as the menus and ⌘K do, and Close names it
@@ -384,8 +429,8 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
     const rowTab = store.findTab(tabId);
     const rowCommands = workspaceTabActionCommands({
       ...facts,
-      // Its place among the strip's entries, which Move Left and Right go by, a split being one.
-      selectedIndex: entryIds.indexOf(tabId),
+      // Its place among the strip's tabs, which Move Left and Right go by, a split being one.
+      selectedIndex: tabIndexOf(entryId),
       selectedLabel: label,
       selectedPinned: rowTab !== undefined && isPinnedTab(rowTab),
       selectedPinRefusal: pinning?.refusalFor?.(tabId),
@@ -393,6 +438,9 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
       selectedSwitchAppRefusal: switchAppRefusalForId(tabId),
     });
     const rowCommand = (action: WorkspaceTabAction) => tabActionCommandFor(rowCommands, action);
+    const settingsPage = settingsPins ? store.settingsPageOf(tabId) : undefined;
+    const pinnedInSettings =
+      settingsPage !== undefined && settingsPins?.pinned.includes(settingsPage) === true;
     const menuLabel = (action: WorkspaceTabAction) =>
       tabActionCommandFor(rowCommands, action).menuLabel;
     return [
@@ -402,7 +450,7 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
         disabled: !closable,
         shortcut: shortcutFor("close-tab"),
         // From the tab's own menu, which has focus as it runs: the close is the sidebar's.
-        onSelect: () => closeTab(tabId, undefined, true),
+        onSelect: () => closeVisibleTab(entryId, undefined, true),
       },
       {
         id: "close-others",
@@ -443,6 +491,17 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
               disabled: false,
               onSelect: () => togglePin(tabId),
               separatorBefore: true,
+            },
+          ]
+        : []),
+      // A page with a Sidebar tabs setting changes that setting, as Settings does.
+      ...(settingsPage !== undefined
+        ? [
+            {
+              id: "toggle-settings-pin",
+              label: pinnedInSettings ? "Unpin for every session" : "Pin for every session",
+              disabled: false,
+              onSelect: () => setPinnedForEverySession(settingsPage, !pinnedInSettings),
             },
           ]
         : []),

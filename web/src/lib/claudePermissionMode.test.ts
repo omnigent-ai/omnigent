@@ -103,6 +103,12 @@ describe("claudePermissionMode", () => {
       // the session into a mode that never reaches terminal_launch_args, so
       // guessing would display a mode the session isn't in. Callers hide the
       // picker instead.
+      expect(
+        claudePermissionModeFromSession({
+          labels: { "omnigent.claude_native.permission_mode": "unknown" },
+          terminalLaunchArgs: ["--permission-mode", "auto"],
+        }),
+      ).toBeNull();
       expect(claudePermissionModeFromSession({})).toBeNull();
       expect(claudePermissionModeFromSession(null)).toBeNull();
       // A trailing flag with no value must not read past the end of the args.

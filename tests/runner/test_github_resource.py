@@ -1173,8 +1173,12 @@ def test_github_file_diff_missing_base_in_single_branch_clone(
     assert diff["after"] == "A changed"
 
 
-def test_github_file_diff_partial_blob_fetch_failure(repo: Path) -> None:
+def test_github_file_diff_partial_blob_fetch_failure(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """An unavailable promised blob must not turn a modification into an addition."""
+    # Panel reads fetch missing blobs only when the operator opts in; this test covers that path.
+    monkeypatch.setenv("OMNIGENT_GIT_READS_ALLOW_FETCH", "1")
     _run(["git", "config", "uploadpack.allowFilter", "true"], repo)
     clone = repo / "partial-clone"
     _run(["git", "clone", "--filter=blob:none", repo.as_uri(), str(clone)], repo)

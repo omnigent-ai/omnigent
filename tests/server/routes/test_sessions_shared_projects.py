@@ -2,7 +2,7 @@
 
 Projects are a "My sessions"-only sidebar surface — filing a session into a
 project is owner-only. When someone shares a session that happens to carry a
-project label, the recipient should see it under "Shared with me", NOT as one
+project id, the recipient should see it under "Shared with me", NOT as one
 of their own project folders under "My sessions".
 
 The sidebar builds project folders from two owner-scoped server surfaces:
@@ -38,7 +38,6 @@ from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStor
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
-PROJECT_LABEL_KEY = "omni_project"
 
 
 def _multi_user_app(db_uri: str) -> FastAPI:
@@ -59,6 +58,7 @@ def _multi_user_app(db_uri: str) -> FastAPI:
             agent_store=SqlAlchemyAgentStore(db_uri),
             auth_provider=UnifiedAuthProvider(source="header"),
             permission_store=SqlAlchemyPermissionStore(db_uri),
+            project_store=SqlAlchemyProjectStore(db_uri),
         ),
         prefix="/v1",
     )
@@ -80,7 +80,8 @@ def _seed_shared_project_session(db_uri: str) -> str:
     conv = conv_store.create_conversation(
         title="Bob's session", agent_id="087b7cb7ac30abf4debfaa578d052ec6"
     )
-    conv_store.set_labels(conv.id, {PROJECT_LABEL_KEY: "Bob Project"})
+    project = SqlAlchemyProjectStore(db_uri).create("b" * 32, "Bob Project", BOB)
+    conv_store.set_conversation_project(conv.id, project.id)
     for user in (ALICE, BOB):
         perms.ensure_user(user)
     perms.grant(BOB, conv.id, LEVEL_OWNER)
@@ -94,11 +95,18 @@ def test_shared_project_not_listed_as_recipients_own_project(db_uri: str) -> Non
     _seed_shared_project_session(db_uri)
     app = _multi_user_app(db_uri)
 
-    # Bob owns it, so it's his project. Label-only (no first-class row here),
-    # so it lists with id=None.
+    # Bob owns the project row, so it appears in his folders.
     bob = TestClient(app).get("/v1/sessions/projects", headers={"X-Forwarded-Email": BOB})
     assert bob.status_code == 200
-    assert bob.json() == [{"id": None, "name": "Bob Project", "icon": None, "muted": False}]
+    assert bob.json() == [
+        {
+            "id": "b" * 32,
+            "name": "Bob Project",
+            "icon": None,
+            "muted": False,
+            "factory_enabled": False,
+        }
+    ]
 
     # Alice can access the session, but doesn't own it — no folder for her.
     alice = TestClient(app).get("/v1/sessions/projects", headers={"X-Forwarded-Email": ALICE})
@@ -138,8 +146,8 @@ def test_shared_session_still_visible_in_flat_list(db_uri: str) -> None:
     assert resp.status_code == 200
     items = {s["id"]: s for s in resp.json()["data"]}
     assert conv_id in items
-    # Below LEVEL_OWNER, so the frontend files it under "Shared with me".
-    assert items[conv_id]["permission_level"] < LEVEL_OWNER
+    # A direct READ grant with no project access; the frontend files it under "Shared with me".
+    assert items[conv_id]["permission_level"] == LEVEL_READ
 
 
 @pytest.mark.parametrize(
@@ -187,7 +195,7 @@ def test_client_scopes_preserve_owned_projects_and_shared_archives(
         ("shared_archived", BOB, True),
     ]:
         conv = conv_store.create_conversation(title=name, agent_id=shared.agent_id)
-        conv_store.set_labels(conv.id, {PROJECT_LABEL_KEY: "Bob Project"})
+        conv_store.set_conversation_project(conv.id, project.id if owner == ALICE else "b" * 32)
         perms.grant(owner, conv.id, LEVEL_OWNER)
         if owner != ALICE:
             perms.grant(ALICE, conv.id, LEVEL_READ)

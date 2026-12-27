@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { getMe, login, logout, signOutOfBrowserSession } from "./accountsApi";
 
+const revokePullRequestMetadata = vi.hoisted(() => vi.fn(async () => {}));
+vi.mock("@/lib/pullRequestMetadata/lifecycle", () => ({ revokePullRequestMetadata }));
+
 const fetchMock = vi.fn();
 
 beforeEach(() => {
@@ -55,6 +58,19 @@ describe("signOutOfBrowserSession", () => {
     await signOutOfBrowserSession(true);
     expect(fetchMock.mock.calls[0]).toEqual(["/proxy/6767/auth/logout", { method: "POST" }]);
     expect(window.location.href).toBe("/proxy/6767/login");
+  });
+
+  it("revokes the pull request catalog before it navigates, and goes ahead if that fails", async () => {
+    fetchMock.mockResolvedValue(jsonResponse(null));
+    revokePullRequestMetadata.mockImplementationOnce(async () => {
+      expect(window.location.href).toBe("");
+    });
+    await signOutOfBrowserSession(true);
+    expect(revokePullRequestMetadata).toHaveBeenCalled();
+
+    revokePullRequestMetadata.mockRejectedValueOnce(new Error("IndexedDB is unavailable"));
+    await signOutOfBrowserSession(false);
+    expect(window.location.href).toBe("/proxy/6767/auth/logout");
   });
 
   it("OIDC follows the server's logout redirect", async () => {

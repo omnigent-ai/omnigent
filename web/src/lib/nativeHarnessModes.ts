@@ -2,9 +2,8 @@
 // new-session dialog and the fork dialog so the option lists, CLI-flag
 // mappings, and default values can't drift between the two surfaces.
 //
-// Each entry's `args` are the `terminal_launch_args` the runner passes to the
-// native CLI; a mode whose `args` are empty sends no flags (the CLI keeps its
-// own configured default). Keep in sync with each CLI's `--help`.
+// Native CLI entries map to `terminal_launch_args`; empty args keep the CLI default.
+// Genie uses typed session-create and automation fields instead.
 
 import {
   CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE,
@@ -49,6 +48,11 @@ const PERMISSION_MODE_CONCEPTS: Record<string, Record<string, PermissionModeConc
   "antigravity-native": {
     default: "manual",
     skip: "full-access",
+  },
+  genie: {
+    "ask-for-approval": "manual",
+    "approve-for-me": "automatic",
+    "full-access": "full-access",
   },
 };
 
@@ -200,6 +204,18 @@ export const DEVIN_NATIVE_PERMISSION_MODES: NativeHarnessMode[] = [
   },
 ];
 
+// Pi has no approval of its own; Omnigent's ask mode (Factory roles only) adds it.
+// Keep aligned with PERMISSION_LAUNCH_ARGS in omnigent/native/permission_modes.py.
+export const PI_NATIVE_PERMISSION_MODES: NativeHarnessMode[] = [
+  {
+    value: "ask",
+    label: "Ask before Pi’s changes",
+    description:
+      "Asks before Pi’s tools that change things, every shell command, new sessions and filing on another board; other tools follow Omnigent policy",
+    args: ["--omnigent-approval=ask"],
+  },
+];
+
 // Create-time Codex approval presets. "default" sends no flags, so Codex uses
 // its built-in default or the user's Codex config. The others use the labels of
 // Codex's `/permissions` popup (omnigent/codex_approval_modes.py), so the
@@ -253,6 +269,41 @@ export const CODEX_NATIVE_APPROVAL_MODES: NativeHarnessMode[] = [
   },
 ];
 
+// Genie's own `/permissions` rows. A session with no mode runs in Full Access.
+// The server maps a typed create mode to launch args in permission_modes.py.
+export const GENIE_DEFAULT_PERMISSION_MODE = "full-access";
+export const GENIE_PERMISSION_MODES: NativeHarnessMode[] = [
+  {
+    value: "ask-for-approval",
+    label: "Ask for approval",
+    description: "Edit and run in the workspace; asks before internet access or edits elsewhere",
+    args: ["--genie-permission-mode", "ask-for-approval"],
+  },
+  {
+    value: "approve-for-me",
+    label: "Approve for me",
+    description: "Genie's reviewer approves low-risk actions outside the workspace for you",
+    args: ["--genie-permission-mode", "approve-for-me"],
+  },
+  {
+    value: "full-access",
+    label: "Full Access",
+    description: "Edit any file and access the internet without approval",
+    args: ["--genie-permission-mode", "full-access"],
+  },
+];
+
+/**
+ * The `permission_mode` a session create sends for a Genie pick, or undefined for Full Access.
+ * Codex shares the picker state, so a value that isn't a Genie row asks rather than widening.
+ */
+export function genieCreatePermissionMode(mode: string): string | undefined {
+  const picked = GENIE_PERMISSION_MODES.some((option) => option.value === mode)
+    ? mode
+    : "ask-for-approval";
+  return picked === GENIE_DEFAULT_PERMISSION_MODE ? undefined : picked;
+}
+
 // Conversation-label key for the DANGEROUS codex full-bypass opt-in. When
 // set to "1" the runner launches Codex with
 // `--dangerously-bypass-approvals-and-sandbox` (no approval prompts, no
@@ -295,6 +346,8 @@ export const APPROVAL_SKIPPING_PERMISSION_MODES: ReadonlySet<string> = new Set([
 export const NEW_AUTOMATION_PERMISSION_MODES: Readonly<Record<string, string>> = {
   "claude-native": "auto",
   "codex-native": "approve-for-me",
+  // Genie's reviewer needs Genie 0.6.0 or later; an older Genie asks instead.
+  genie: "approve-for-me",
 };
 
 /** Create-time permission choices shared by New Chat and automations. */
@@ -310,6 +363,8 @@ export function nativePermissionOptions(harness: string | null | undefined) {
       return AGY_NATIVE_SKIP_MODES;
     case "devin-native":
       return DEVIN_NATIVE_PERMISSION_MODES;
+    case "genie":
+      return GENIE_PERMISSION_MODES;
     default:
       return [];
   }
@@ -328,6 +383,8 @@ export function nativeDefaultPermissionMode(harness: string | null | undefined):
       return AGY_NATIVE_DEFAULT_SKIP_MODE;
     case "devin-native":
       return DEVIN_NATIVE_DEFAULT_PERMISSION_MODE;
+    case "genie":
+      return GENIE_DEFAULT_PERMISSION_MODE;
     default:
       return null;
   }

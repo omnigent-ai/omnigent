@@ -1590,6 +1590,52 @@ def test_pi_native_model_options_default_row_is_the_no_selection_launch(
     assert args[:4] == ["--provider", "omnigent-openai", "--model", "system.ai.gpt-5"]
 
 
+def test_picker_leaves_output_cap_probes_to_the_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Clients poll the picker, so only a launch may send the cap probes the gateway rejects."""
+    from omnigent.models import model_catalog
+    from omnigent.models.model_metadata import ModelMetadata
+
+    model_id = "system.ai.kimi-k3"
+    limits = ModelMetadata(context_window=1048576, max_output_tokens=1048576)
+    monkeypatch.setattr(
+        model_catalog,
+        "catalog_model_entries",
+        lambda provider: (model_catalog.ModelEntry(id=model_id, family=None, metadata=limits),),
+    )
+    probed: list[str] = []
+
+    def _workspace(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/model-services"):
+            service = {
+                "name": f"model-services/{model_id}",
+                "supported_api_types": ["mlflow/v1/chat/completions"],
+            }
+            return httpx.Response(200, json={"model_services": [service]})
+        probed.append(json.loads(request.content)["model"])
+        return httpx.Response(400, text="max_tokens (100000000) cannot exceed 65536.")
+
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **_: real_client(transport=httpx.MockTransport(_workspace))
+    )
+    config = _databricks_openai_gateway_config()
+
+    options = creds.pi_native_model_options(config_loader=lambda: config)
+    assert any(str(option["id"]).endswith(model_id) for option in options)
+    assert probed == []
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+    assert provider is not None
+    assert probed == [model_id]
+    served = [
+        model
+        for payload in provider.additional_providers.values()
+        for model in payload["models"]
+        if model["id"] == model_id
+    ]
+    assert [model["maxTokens"] for model in served] == [65536]
+
+
 def test_openai_chat_wire_api_resolves_to_completions(monkeypatch: pytest.MonkeyPatch) -> None:
     """An OpenAI family with wire_api: chat → openai-completions API.
 
@@ -4765,9 +4811,12 @@ def test_global_agent_root_uses_launch_environment_and_workspace(
     assert creds.global_pi_agent_dir(env=env, workspace=tmp_path) == expected
 
 
-def test_uncataloged_gpt_without_none_effort_maps_levels(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("model_id", ["databricks-gpt-6-2-astra", "system.ai.gpt-6-1-sol"])
+def test_uncataloged_gpt_without_none_effort_maps_levels(
+    monkeypatch: pytest.MonkeyPatch, model_id: str
+) -> None:
     """The family fallback entry carries the same level map as a cataloged one."""
-    provider = _databricks_provider_without_catalog(monkeypatch, "databricks-gpt-6-2-astra")
+    provider = _databricks_provider_without_catalog(monkeypatch, model_id)
 
     cfg = provider.to_models_config()
 
@@ -4775,7 +4824,7 @@ def test_uncataloged_gpt_without_none_effort_maps_levels(monkeypatch: pytest.Mon
         model
         for payload in cfg["providers"].values()
         for model in payload["models"]
-        if model["id"] == "databricks-gpt-6-2-astra"
+        if model["id"] == model_id
     ]
     assert entry["reasoning"] is True
     assert entry["thinkingLevelMap"] == {
