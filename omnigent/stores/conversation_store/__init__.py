@@ -2728,7 +2728,6 @@ class ConversationStore(ABC):
         conversation_id: str,
         runner_id: str,
         *,
-        expected_project_id: str | None = None,
         launch_binding: Conversation | None = None,
     ) -> bool:
         """
@@ -2744,9 +2743,9 @@ class ConversationStore(ABC):
             ``"conv_abc123"``.
         :param runner_id: Runner id to bind to, e.g.
             ``"runner_abc123"``.
-        :param expected_project_id: Require this placement; cleanup's archive refuses the bind.
-        :param launch_binding: The session as its launch read it; an owner's archive since
-            then binds, while cleanup's archive or completion certificate refuses.
+        :param launch_binding: The session as its launch read it. While Factory guards its
+            project, the session must still be filed there; an owner's archive since then
+            binds, while cleanup's archive or completion certificate refuses.
         :returns: ``True`` if this call won the bind (NULL → runner_id);
             ``False`` if already bound or the row doesn't exist.
         :raises CleanupArchivedLaunchError: If project cleanup archived the session.
@@ -3095,7 +3094,6 @@ class ConversationStore(ABC):
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
         expected_host_id: str | None = None,
-        expected_project_id: str | None = None,
         launch_binding: Conversation | None = None,
     ) -> ProfileHostBinding:
         """

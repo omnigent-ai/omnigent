@@ -13335,19 +13335,30 @@ def test_runner_write_checks_expected_binding(
 
 
 @pytest.mark.parametrize(
-    "binding_state", ["missing", "matching", "profile_conflict", "host_conflict"]
+    ("binding_state", "guarded"),
+    [
+        ("missing", False),
+        ("matching", False),
+        ("profile_conflict", False),
+        ("host_conflict", False),
+        # A Factory launch on split stores accepts the profile in the guard's transaction.
+        ("missing", True),
+    ],
 )
 def test_reassign_runner_accepts_profile_and_host_atomically(
-    conversation_store: SqlAlchemyConversationStore, db_uri: str, binding_state: str
+    db_uri: str, tmp_path: Path, binding_state: str, guarded: bool
 ) -> None:
     from omnigent.stores.sandbox_profile_store import SandboxProfileStore
 
-    store = conversation_store
+    store = SqlAlchemyConversationStore(
+        db_uri, f"sqlite:///{tmp_path / 'history.db'}" if guarded else None
+    )
+    factory = _enable_factory_binding(store, "c" * 32) if guarded else None
     profiles = SandboxProfileStore(store)
     host_id = "a" * 32
     _register_host(db_uri, host_id)
     store.create_conversation(runner_id="profile-runner", host_id=host_id, workspace="/trusted")
-    target = store.create_conversation()
+    target = store.create_conversation(project_id="c" * 32 if guarded else None)
     snapshot = {**_ACCEPTED_PROFILE, "revision": "accepted"}
     if binding_state != "missing":
         profiles.bind_session(
@@ -13359,6 +13370,7 @@ def test_reassign_runner_accepts_profile_and_host_atomically(
         store.set_host_id(target.id, "b" * 32, "/other")
         target = store.get_conversation(target.id)
     target = store.get_conversation(target.id)
+    assert target is not None
     before_profile = profiles.get_session_snapshot(target.id)
     before_host = profiles.get_session_host_id(target.id)
 
@@ -13369,6 +13381,7 @@ def test_reassign_runner_accepts_profile_and_host_atomically(
             "profile-runner",
             expected_runner_id=None,
             profile_snapshot=snapshot,
+            launch_binding=target if guarded else None,
         )
 
     if binding_state.endswith("conflict"):
@@ -13378,12 +13391,30 @@ def test_reassign_runner_accepts_profile_and_host_atomically(
         assert profiles.get_session_snapshot(target.id) == before_profile
         assert profiles.get_session_host_id(target.id) == before_host
     else:
+        if guarded:
+            from omnigent.db import current_query_name
+
+            def fail_history_commit(_connection) -> None:
+                if (current_query_name() or "").endswith("claim_factory_runner"):
+                    raise RuntimeError("history commit failed")
+
+            # The profile labels commit before metadata, so their failure binds no runner.
+            event.listen(store._conv_engine, "commit", fail_history_commit)
+            try:
+                with pytest.raises(RuntimeError, match="history commit failed"):
+                    rotate()
+            finally:
+                event.remove(store._conv_engine, "commit", fail_history_commit)
+            assert store.get_conversation(target.id) == target
+            assert profiles.get_session_snapshot(target.id) == before_profile
         rotate()
         saved = store.get_conversation(target.id)
         assert saved is not None and saved.runner_id == "profile-runner"
         assert saved.host_id == host_id and saved.workspace == "/trusted"
         assert profiles.get_session_snapshot(target.id) == snapshot
         assert profiles.get_session_host_id(target.id) == host_id
+    if factory is not None:
+        factory.close()
 
 
 def test_clear_host_binding_requires_the_expected_host(
@@ -13500,40 +13531,74 @@ def test_profiled_host_binding_recovers_after_shared_host_deletion(
         assert profiles.get_session_snapshot(conversation.id) == _ACCEPTED_PROFILE
 
 
-@pytest.mark.parametrize("failure_table", ["omnigent_conversation_metadata"])
-def test_profiled_host_binding_commits_atomically(conversation_store, db_uri, failure_table):
+@pytest.mark.parametrize("failure", ["metadata_update", "guarded_split_history_commit"])
+def test_profiled_host_binding_commits_atomically(db_uri, tmp_path, failure):
     from sqlalchemy import event
 
-    from omnigent.db.utils import get_or_create_engine
+    from omnigent.db import current_query_name
     from omnigent.stores.sandbox_profile_store import SandboxProfileStore
 
-    engine = get_or_create_engine(db_uri)
+    # A guarded bind on split stores commits history first, so its failure binds nothing.
+    guarded = failure == "guarded_split_history_commit"
+    conversation_store = SqlAlchemyConversationStore(
+        db_uri, f"sqlite:///{tmp_path / 'history.db'}" if guarded else None
+    )
+    factory = _enable_factory_binding(conversation_store, "c" * 32) if guarded else None
     profiles = SandboxProfileStore(conversation_store)
-    conversation = conversation_store.create_conversation()
+    conversation = conversation_store.create_conversation(project_id="c" * 32 if guarded else None)
     snapshot = _ACCEPTED_PROFILE
     profiles.bind_session(conversation.id, snapshot)
     conversation = conversation_store.get_conversation(conversation.id)
+    assert conversation is not None
+    runner_id = "d" * 32 if guarded else None
     host_id = uuid.uuid4().hex
     writes = []
 
     def interrupt(connection, cursor, statement, parameters, context, executemany):
-        if statement.startswith("UPDATE ") and failure_table in statement:
+        if statement.startswith("UPDATE ") and "omnigent_conversation_metadata" in statement:
             writes.append(statement)
             raise RuntimeError("interrupted binding transaction")
 
-    event.listen(engine, "after_cursor_execute", interrupt)
+    def fail_history_commit(_connection) -> None:
+        if (current_query_name() or "").endswith("accept_sandbox_profile"):
+            writes.append("COMMIT")
+            raise RuntimeError("interrupted binding transaction")
+
+    engine, name, listener = (
+        (conversation_store._conv_engine, "commit", fail_history_commit)
+        if guarded
+        else (conversation_store._engine, "after_cursor_execute", interrupt)
+    )
+    event.listen(engine, name, listener)
     try:
         with pytest.raises(RuntimeError, match="interrupted binding"):
-            conversation_store.bind_profiled_host(conversation.id, host_id, "/workspace", snapshot)
+            conversation_store.bind_profiled_host(
+                conversation.id,
+                host_id,
+                "/workspace",
+                snapshot,
+                runner_id=runner_id,
+                launch_binding=conversation if guarded else None,
+            )
     finally:
-        event.remove(engine, "after_cursor_execute", interrupt)
+        event.remove(engine, name, listener)
     assert writes
     assert conversation_store.get_conversation(conversation.id) == conversation
     assert profiles.get_session_snapshot(conversation.id) == snapshot
     assert profiles.get_session_host_id(conversation.id) is None
-    conversation_store.bind_profiled_host(conversation.id, host_id, "/workspace", snapshot)
+    conversation_store.bind_profiled_host(
+        conversation.id,
+        host_id,
+        "/workspace",
+        snapshot,
+        runner_id=runner_id,
+        launch_binding=conversation if guarded else None,
+    )
     bound = conversation_store.get_conversation(conversation.id)
+    assert bound is not None and bound.runner_id == runner_id
     assert bound.host_id == profiles.get_session_host_id(conversation.id) == host_id
+    if factory is not None:
+        factory.close()
 
 
 @pytest.mark.parametrize("accepted", [False, True])
@@ -14663,21 +14728,12 @@ def test_cleanup_and_role_withdrawals_keep_each_others_value(
     assert ROLE_LAUNCH_WITHDRAWN_LABEL_KEY not in store.get_conversation(cleaned.id).labels
 
 
-@pytest.mark.parametrize("shape", ["standalone", "family"])
-def test_failed_move_on_split_stores_keeps_the_certified_session_guarded(
-    split_db_conversation_store: SqlAlchemyConversationStore, shape: str
-) -> None:
-    from omnigent.db import current_query_name
+def _enable_factory_binding(store: SqlAlchemyConversationStore, *project_ids: str):
+    """Create Factory-enabled projects and resolve launches through cleanup's real resolver."""
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.share_provider import SqlProjectShareProvider
     from omnigent.server.project_session_cleanup import runner_binding_project
-    from omnigent.stores.conversation_store import (
-        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
-        CleanupArchivedLaunchError,
-        project_cleanup_certificate,
-    )
 
-    store = split_db_conversation_store
     location = store.storage_location
     projects = SqlAlchemyProjectStore(location)
     factory = FactoryRuntime(
@@ -14688,13 +14744,29 @@ def test_failed_move_on_split_stores_keeps_the_certified_session_guarded(
         conversation_store=store,
         project_store=projects,
     )
-    certified, elsewhere = "a" * 32, "b" * 32
-    for project_id in (certified, elsewhere):
+    for project_id in project_ids:
         projects.create(project_id, f"Board {project_id[0]}", None)
         factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
     store.runner_binding_project = lambda member: runner_binding_project(
         factory, member, refuse_missing=True
     )
+    return factory
+
+
+@pytest.mark.parametrize("shape", ["standalone", "family"])
+def test_failed_move_on_split_stores_keeps_the_certified_session_guarded(
+    split_db_conversation_store: SqlAlchemyConversationStore, shape: str
+) -> None:
+    from omnigent.db import current_query_name
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        CleanupArchivedLaunchError,
+        project_cleanup_certificate,
+    )
+
+    store = split_db_conversation_store
+    certified, elsewhere = "a" * 32, "b" * 32
+    factory = _enable_factory_binding(store, certified, elsewhere)
     members = [store.create_conversation(project_id=certified)]
     if shape == "family":
         members.append(store.create_conversation(project_id=certified))

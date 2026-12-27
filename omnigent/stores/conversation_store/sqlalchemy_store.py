@@ -8861,10 +8861,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         project_id: str | None,
         launch: Conversation | None,
-    ) -> Iterator[str | None]:
+    ) -> Iterator[tuple[str | None, Session | None]]:
         if project_id is None:
-            yield None
+            yield None, None
             return
+        # History commits first. Cleanup's archive also locks metadata before history, so
+        # the metadata lock, held until the caller commits, keeps it and this bind in order.
         with self._profile_label_session(metadata, operation="claim_factory_runner") as labels:
             refusal = _factory_bind_refusal(
                 labels,
@@ -8872,17 +8874,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 launch_archived=launch is not None and launch.archived,
                 project_id=project_id,
             )
-            yield refusal
-            if refusal is None and metadata is not labels:
-                # Keep the history lock until the guarded metadata claim commits.
-                metadata.commit()
+            yield refusal, labels
 
     def set_runner_id(
         self,
         conversation_id: str,
         runner_id: str,
         *,
-        expected_project_id: str | None = None,
         launch_binding: Conversation | None = None,
     ) -> bool:
         """
@@ -8905,8 +8903,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``False`` if the row was already pinned or doesn't
             exist.
         """
-        if launch_binding is not None:
-            expected_project_id = self._live_binding_project(launch_binding)
+        expected_project_id = self._live_binding_project(launch_binding)
 
         from sqlalchemy import update
 
@@ -8937,7 +8934,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(SqlConversationMetadata.project_id == expected_project_id)
             with self._runner_binding_scope(
                 session, conversation_id, expected_project_id, launch_binding
-            ) as refusal:
+            ) as (refusal, _labels):
                 if refusal == _BIND_CLEANUP_ARCHIVED:
                     raise CleanupArchivedLaunchError(conversation_id)
                 if refusal is not None:
@@ -9293,7 +9290,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError("The session binding changed; retry the request")
             with self._runner_binding_scope(
                 session, conversation_id, expected_project_id, previous
-            ) as refusal:
+            ) as (refusal, _labels):
                 if refusal is not None:
                     raise ValueError(
                         "The session binding or archive state changed; retry the request"
@@ -9815,12 +9812,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             with self._runner_binding_scope(
                 session, conversation_id, expected_project_id, launch_binding
-            ) as refusal:
+            ) as (refusal, guarded_labels):
                 if refusal is not None:
                     raise ValueError(
                         "The session binding or archive state changed; retry the request"
                     )
-                if profile_snapshot is not None:
+                if profile_snapshot is not None and guarded_labels is not None:
+                    # A second immediate history transaction would wait on the guard's own.
+                    self._accept_profile_labels(guarded_labels, conversation_id, profile_snapshot)
+                elif profile_snapshot is not None:
                     with self._profile_label_session(session) as labels:
                         self._accept_profile_labels(labels, conversation_id, profile_snapshot)
                 if runner_id is not None and not keep_hostless:
@@ -9875,12 +9875,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
         expected_host_id: str | None = None,
-        expected_project_id: str | None = None,
         launch_binding: Conversation | None = None,
     ) -> ProfileHostBinding:
         """Check a host pin under the metadata lock before accepting any profile labels."""
-        if launch_binding is not None:
-            expected_project_id = self._live_binding_project(launch_binding)
+        expected_project_id = self._live_binding_project(launch_binding)
         host_id = uuid_to_bytes(host_id).hex()
 
         def write(session: Session) -> ProfileHostBinding:
@@ -9944,8 +9942,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if runner_id is not None:
                     _bind_runner(meta, runner_id)
                     meta.runner_last_seen = None
-                if expected_project_id is not None and labels is not session:
-                    session.commit()
             return previous
 
         return run_write_transaction(self._session_immediate, "bind_profiled_host", write)
