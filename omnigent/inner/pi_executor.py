@@ -20,7 +20,7 @@ OpenAI Completions for others) and ``PI_CODING_AGENT_DIR`` is set so Pi
 picks it up.
 
 Requirements:
-    The ``pi`` CLI must be installed and on PATH. Pi >= 0.80.4 reports
+    The ``pi`` CLI must be installed. Pi >= 0.80.4 reports
     ``agent_settled``, which this executor uses as the turn boundary; older
     builds end a turn at ``agent_end`` and can return before an automatic
     retry or compaction finishes.
@@ -56,7 +56,7 @@ from importlib.resources import files
 from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse as _urlparse
 
-from omnigent._platform import IS_WINDOWS
+from omnigent._platform import IS_WINDOWS, resolve_cli_binary
 from omnigent.databricks_ai_gateway import PI_AGENT, gateway_attribution_headers, is_ug_route
 from omnigent.debug_logging import debug_event
 from omnigent.harnesses.pi_native.credentials import (
@@ -807,8 +807,30 @@ module.exports = function(pi) {{
 
 
 def _find_pi_cli() -> str | None:
-    """Find the ``pi`` CLI on PATH."""
-    return shutil.which("pi")
+    """Find the ``pi`` CLI on PATH or in common global install directories."""
+    return resolve_cli_binary("pi")
+
+
+def _pi_rpc_command(pi_path: str) -> list[str]:
+    """Return an executable argv prefix for Pi, including npm Windows shims."""
+    if not IS_WINDOWS or pathlib.Path(pi_path).suffix.lower() != ".cmd":
+        return [pi_path]
+
+    shim = pathlib.Path(pi_path)
+    package_parent = (
+        shim.parent.parent if shim.parent.name.lower() == ".bin" else shim.parent / "node_modules"
+    )
+    package_root = package_parent / "@earendil-works" / "pi-coding-agent"
+    for entrypoint in (
+        package_root / "dist" / "cli.js",
+        package_root / "dist" / "bundle" / "cli.js",
+    ):
+        if entrypoint.is_file():
+            node = shutil.which("node") or str(shim.parent / "node.exe")
+            if not pathlib.Path(node).is_file():
+                raise FileNotFoundError("Pi's Windows npm shim requires node.exe")
+            return [node, str(entrypoint)]
+    raise FileNotFoundError(f"Cannot locate the Pi entrypoint for Windows shim {pi_path!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -1361,7 +1383,7 @@ class _PiRpcSession:
         :param extra_args: Extra CLI tokens (``--extension``,
             ``--tools``, ...). ``None`` appends nothing.
         """
-        args = [pi_path, "--mode", "rpc", "--no-session"]
+        args = [*_pi_rpc_command(pi_path), "--mode", "rpc", "--no-session"]
         if model:
             pi_coding_agent_dir = env.get("PI_CODING_AGENT_DIR")
             args.extend(
@@ -1386,6 +1408,7 @@ class _PiRpcSession:
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=env,
+            **spawn_kwargs(),
         )
         self._read_task = asyncio.create_task(self._reader())
         self._stderr_task = asyncio.create_task(self._stderr_reader())
@@ -2266,7 +2289,7 @@ class PiExecutor(Executor):
         :param model: Override the model name, e.g. ``"gateway-model-id"``.
         :param preserve_model_ids: Keep exact IDs from a saved inference profile.
         :param pi_path: Absolute path to a ``pi`` CLI binary.  When ``None``
-            the executor searches ``PATH``.
+            the executor searches ``PATH`` and common global install directories.
         :param gateway: When ``True``, write a ``models.json`` pointing Pi
             at a vendor-neutral gateway. The Databricks Unity Gateway is one
             producer of this transport; generic providers are another.
@@ -2331,7 +2354,7 @@ class PiExecutor(Executor):
         resolved_pi = pi_path or _find_pi_cli()
         if not resolved_pi:
             raise ImportError(
-                "PiExecutor requires the 'pi' CLI on PATH. "
+                "PiExecutor requires the 'pi' CLI. "
                 "Install it with: npm install -g @earendil-works/pi-coding-agent"
             )
         self._pi_path = resolved_pi
@@ -2394,6 +2417,8 @@ class PiExecutor(Executor):
         self._env: dict[str, str] = _clean_pi_env(
             os_env.sandbox.env_passthrough if os_env is not None and os_env.sandbox else None
         )
+        pi_bin_dir = str(pathlib.Path(self._pi_path).absolute().parent)
+        self._env["PATH"] = os.pathsep.join(filter(None, (pi_bin_dir, self._env.get("PATH"))))
         bundle_args = [
             *_resolve_pi_skill_args(skills_filter, bundle_dir),
             *_resolve_pi_bundle_extension_args(bundle_dir),
