@@ -111,6 +111,10 @@ def _record_ticket_write_fallback(operation: str, code_class: str) -> None:
 class HttpTicketWrites(_HttpPlaneClient):
     """Send once; signal proven refusals so callers can run their original local action."""
 
+    # The plane runs the write's push before it responds. The push is capped at
+    # factory.notifications.PUSH_TIMEOUT_SECONDS (5 s); the rest is headroom for the write.
+    _timeout = 15.0
+
     def __init__(
         self,
         *,

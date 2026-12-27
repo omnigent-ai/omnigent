@@ -741,9 +741,12 @@ def test_configured_kind_policy_grid() -> None:
         question=f"@{EDITOR} please check the release",
     )
     assert named.reason == "approved" and named.responders == (OWNER, EDITOR)
+    assert named.view(owner=OWNER)["deciders"] == [OWNER]
+    assert named.view(owner=OWNER)["responders"] == [OWNER, EDITOR]
     project = Project(id="a" * 32, name="Review", user_id=OWNER, created_at=0)
     assert not answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), named)
     assert answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), named)
+    assert not answers(FactoryCaller(OWNER, project, LEVEL_MANAGE), replace(named, asker=OWNER))
     choice = route_ask(
         [{"key": "needs-human"}],
         **moving,
@@ -754,6 +757,7 @@ def test_configured_kind_policy_grid() -> None:
         choice_question=True,
     )
     assert choice.reason == "question" and choice.responders == (EDITOR,)
+    assert "deciders" not in choice.view(owner=OWNER)
     assert answers(FactoryCaller(EDITOR, project, LEVEL_EDIT), choice)
     human = route_ask(
         [{"key": "needs-human"}],
