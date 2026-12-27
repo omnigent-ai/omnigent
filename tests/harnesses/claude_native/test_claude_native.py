@@ -84,8 +84,8 @@ def _isolate_provider_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolate_ambient_anthropic_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A developer shell's own gateway env must not reach the no-config catalog probes."""
+def _isolate_ambient_anthropic_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A developer's own gateway env or Claude user settings must not reach no-config probes."""
     for name in (
         "ANTHROPIC_BASE_URL",
         "ANTHROPIC_AUTH_TOKEN",
@@ -93,6 +93,7 @@ def _isolate_ambient_anthropic_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "ANTHROPIC_CUSTOM_HEADERS",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "isolated-home"))
 
 
 def _test_bridge_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
