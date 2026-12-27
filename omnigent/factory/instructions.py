@@ -378,6 +378,7 @@ class FactoryInstructionsProvider:
             try:
                 harness = role_permission_harness(conversation)
                 spec, spec_ready, permission_agent = None, True, None
+                agents = None
                 if (
                     harness in ROLE_PERMISSION_MODE_LABELS
                     and conversation.parent_conversation_id is None
@@ -417,6 +418,18 @@ class FactoryInstructionsProvider:
                                     project_mode,
                                     person_choice=choice,
                                 )
+                                if resolved_mode is None and agents is not None:
+                                    spec, spec_ready, _ = agents.session_permission_spec(
+                                        identity, conversation, memory_only=False
+                                    )
+                                    if spec_ready and spec is not None:
+                                        resolved_mode = role_saved_permission_mode(
+                                            harness,
+                                            mode,
+                                            project_mode,
+                                            spec=spec,
+                                            person_choice=choice,
+                                        )
                         except UnsupportedRolePermissionMode:
                             resolved_mode = None
                     if resolved_mode is not None:

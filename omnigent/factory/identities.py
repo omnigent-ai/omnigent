@@ -439,9 +439,13 @@ class _RoleAgents:
         )
 
     def session_permission_spec(
-        self, identity: ProjectIdentity, conversation: Conversation
+        self,
+        identity: ProjectIdentity,
+        conversation: Conversation,
+        *,
+        memory_only: bool = True,
     ) -> tuple[AgentSpec | None, bool, Agent | None]:
-        """Resolve an init's agent with one bounded read and only cached spec metadata."""
+        """Reuse agent rows and read the cached spec, loading its bundle only when requested."""
         explicit, automatic = split_agent_reference(self.project, identity.id, identity.agent_id)
         candidates = (
             explicit or automatic,
@@ -472,7 +476,7 @@ class _RoleAgents:
                 explicit or automatic,
                 identity.session_overrides,
                 identity.name,
-                memory_only=True,
+                memory_only=memory_only,
                 has_own_agent=identity.agent_id is not None
                 and not agent_is_role_copy(self.project, identity),
             )

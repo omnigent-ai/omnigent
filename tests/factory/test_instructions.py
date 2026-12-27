@@ -1179,6 +1179,60 @@ async def test_role_init_reapplies_saved_mode(
                     saved.terminal_launch_args
                 )
 
+            # An invalidated person choice resolves the definition with either cache state.
+            from unittest.mock import patch
+
+            artifacts.put(
+                agent.bundle_location,
+                bundle_files(
+                    {
+                        "config.yaml": (
+                            "spec_version: 1\nname: pinned-role\nexecutor:\n  config:\n"
+                            f"    harness: {harness}\n    permission_mode: default\n"
+                        ).encode()
+                    }
+                ),
+            )
+            identities.update_identity(
+                project_id, role.id, actor_user_id=None, session_overrides={}
+            )
+            for phase in ("warm-invalidated-choice", "cold-invalidated-choice"):
+                cache.evict(agent.id)
+                if phase.startswith("warm"):
+                    cache.load_spec(agent.id, agent.bundle_location)
+                store.update_conversation(
+                    session.id, terminal_launch_args=role_permission_args(harness, "auto")
+                )
+                current = store.get_conversation(session.id)
+                assert current is not None
+                store.set_labels(
+                    session.id,
+                    {
+                        **role_person_permission_labels(current, "auto", fresh="plan"),
+                        "omnigent.claude_native.launch_permission_mode": "auto",
+                    },
+                )
+                before = store.get_conversation(session.id)
+                assert before is not None
+                with (
+                    patch.object(cache, "load_spec", wraps=cache.load_spec) as spec_loads,
+                    recorded_statements(engines=store_engines) as statements,
+                ):
+                    sent = await initialize()
+                saved = store.get_conversation(session.id)
+                assert saved is not None
+                assert saved.terminal_launch_args == role_permission_args(harness, "default"), (
+                    phase
+                )
+                assert saved.labels["omnigent.claude_native.launch_permission_mode"] == "default"
+                assert sent[SESSION_INIT_PAYLOAD_KEY]["snapshot"]["terminal_launch_args"] == (
+                    saved.terminal_launch_args
+                )
+                for key in (mode_label, ROLE_PERMISSION_MODE_LABEL_KEY, revision_key):
+                    assert saved.labels.get(key) == before.labels.get(key), phase
+                assert spec_loads.call_count == int(phase.startswith("cold")), phase
+                assert sum("FROM agents" in sql for sql in statements) == 1, phase
+
             for saved_mode, fresh, edit, expected in (
                 ("plan", "plan", None, "auto"),
                 ("default", "plan", None, "default"),
