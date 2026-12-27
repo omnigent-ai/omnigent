@@ -17275,18 +17275,10 @@ def _create_session_from_bundle(
         git_branch=git_branch,
         created_by=created_by,
     )
-    # Warm the agent cache from the bundle we just stored — AFTER the agent row
-    # commits, so the cache only ever publishes specs for committed agents: a
-    # failed persist raises above and leaves no orphaned entry (and no
-    # cross-agent overwrite on an id collision). Lets the create-time harness
-    # lookup (via _resolve_harness) and the session's first turn resolve the
-    # spec from cache instead of reading back the freshly written artifact,
-    # which an eventually consistent artifact store may not serve yet.
-    # Best-effort; never break a create. expand_env=False: a session-scoped
-    # tenant bundle never expands ${VAR}.
+    # Warm the runtime cache, which the first turn's harness lookup reads, only after
+    # the agent row commits, so a failed persist leaves no entry. Artifact reads can
+    # lag a successful write. Best-effort; a tenant bundle never expands ${VAR}.
     try:
-        # Import at call time, as _resolve_session_provider_entry does, so a
-        # test patching ``omnigent.runtime.get_agent_cache`` is honored.
         from omnigent.runtime import get_agent_cache
 
         get_agent_cache().replace(agent_id, agent_bundle_location, bundle_bytes, expand_env=False)

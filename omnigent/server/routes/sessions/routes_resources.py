@@ -4851,7 +4851,8 @@ def register_resources_routes(
     async def _refresh_session_pull_requests(session_id: str) -> None:
         """Read a session's PR info from its runner or host, which stores what it reports."""
         # Check locality from the session's connectivity fields before the full
-        # read, so a session whose runner and host aren't here costs one light query.
+        # read, so a session whose runner and host aren't here costs only that
+        # batched read (two small queries).
         found = await asyncio.to_thread(conversation_store.get_session_connectivity, [session_id])
         connectivity = next(iter(found.values()), None)
         if connectivity is None or not tunnel_is_local(connectivity, host_registry):
