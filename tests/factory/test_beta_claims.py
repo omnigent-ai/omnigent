@@ -28,6 +28,7 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import run_sweep
+from omnigent.factory.managed_tasks import SLACK
 from omnigent.factory.runtime import BETA_RETENTION_INTERVAL_SECONDS, FactoryRuntime
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
@@ -337,7 +338,7 @@ def test_displaced_watcher_cleanup_deletes_only_its_generated_watcher(
     runtime.slack_manager_tasks = lambda: tasks
     if kind == "retargeted":
         task = tasks.update(original, prompt="Owner's unrelated work")
-    cleanup_pending_manager(runtime, project, binding, payload, actor=None)
+    cleanup_pending_manager(runtime, project, binding, payload, actor=None, provider=SLACK)
     assert tasks.get(original) == (task if kind == "retargeted" else None)
     assert store.get_doc(project, BINDING, binding).payload["manager_pending_retirement"] is None
     runtime._stores.pop("beta")
@@ -383,7 +384,7 @@ def test_slack_unlink_stops_only_the_owners_manager(
         "created_manager_task_id": task_id if created_by_link else None,
     }
     with pytest.raises(OmnigentError):
-        stop_manager(store, project_id, binding, actor="other@example.com")
+        stop_manager(store, project_id, binding, actor="other@example.com", provider=SLACK)
     assert store.get(task_id).state == "active"
 
     # A database outage during grant deletion must not undo an owner's manager retirement.
@@ -395,7 +396,12 @@ def test_slack_unlink_stops_only_the_owners_manager(
         event.listen(permissions._engine, "do_execute", refuse_cleanup)
     try:
         action = stop_manager(
-            store, project_id, binding, actor="owner@example.com", permissions=permissions
+            store,
+            project_id,
+            binding,
+            actor="owner@example.com",
+            permissions=permissions,
+            provider=SLACK,
         )
     finally:
         if cleanup_fails:
@@ -413,7 +419,12 @@ def test_slack_unlink_stops_only_the_owners_manager(
         assert permissions.list_for_scheduled_task(task_id)[0]
         assert store.get(task_id) is None
         stop_manager(
-            store, project_id, binding, actor="owner@example.com", permissions=permissions
+            store,
+            project_id,
+            binding,
+            actor="owner@example.com",
+            permissions=permissions,
+            provider=SLACK,
         )
     assert not permissions.list_for_scheduled_task(task_id)[0]
     saved = store.get(task_id)
