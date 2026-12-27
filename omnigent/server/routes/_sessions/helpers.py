@@ -7901,6 +7901,14 @@ async def _launch_runner_on_host_locked(
             new_runner_id,
             **binding_options,
         )
+    except ConversationNotFoundError:
+        if expected_host_id is None:
+            raise
+        return _HostLaunchAttempt(
+            runner_id=conv.runner_id or "",
+            error_code="session_not_found",
+            error="session was deleted before its runner could start",
+        )
     except ValueError:
         return _HostLaunchAttempt(
             runner_id=conv.runner_id or "",

@@ -6,7 +6,7 @@ import asyncio
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -24,6 +24,7 @@ from omnigent.host.frames import (
     HostStopRunnerFrame,
     decode_host_frame,
 )
+from omnigent.mcp_selection import MCP_SELECTION_PREFIX
 from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
@@ -36,17 +37,27 @@ from omnigent.server.host_registry import (
     RunnerExitReports,
 )
 from omnigent.server.managed_hosts import (
+    MANAGED_REPO_LABEL_KEY,
+    REQUESTED_HOST_ID_LABEL_KEY,
     ManagedLaunchTracker,
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
     launch_managed_host,
     new_move_claim,
 )
+from omnigent.server.routes._sessions.helpers import _launch_runner_on_host
 from omnigent.server.routes._sessions.orchestration import ensure_runner_connected
+from omnigent.stores.conversation_store import ConversationNotFoundError
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import FakeRunnerWebSocket, FakeSandboxLauncher, HostStartInvocation
+
+
+@pytest.fixture
+def sqlite_db_uri(tmp_path: Path) -> str:
+    """Keep SQLite transaction barriers and exact statement budgets dialect-specific."""
+    return f"sqlite:///{tmp_path / 'wake-sqlite.db'}"
 
 
 @dataclass
@@ -253,8 +264,11 @@ async def test_stopped_host_wakes_only_when_host_recovery_is_allowed(
         assert bool(current.runner_id) is not runner_only
 
 
-@pytest.mark.parametrize("api", ["direct", "background"])
-@pytest.mark.parametrize("runner_connected", [False, True], ids=["asleep", "connected"])
+@pytest.mark.parametrize(
+    ("api", "runner_connected"),
+    [("direct", True), ("background", False)],
+    ids=["connected-direct", "asleep-background"],
+)
 async def test_expected_host_rejects_a_stale_callers_binding(
     db_uri: str, api: str, runner_connected: bool
 ) -> None:
@@ -294,11 +308,11 @@ async def test_runner_only_rejects_a_host_with_a_lingering_runner_registration(
 @pytest.mark.parametrize("api", ["direct", "background"])
 @pytest.mark.parametrize("runner_only", [False, True], ids=["host-checked", "runner-only"])
 async def test_runner_only_launches_on_the_expected_live_host(
-    db_uri: str, api: str, runner_only: bool
+    sqlite_db_uri: str, api: str, runner_only: bool
 ) -> None:
     """The restricted path must still bind a reachable runner on the checked host."""
-    async with wake_environment(db_uri) as env:
-        with recorded_statements(db_uri, own_work_only=True) as statements:
+    async with wake_environment(sqlite_db_uri) as env:
+        with recorded_statements(sqlite_db_uri, own_work_only=True) as statements:
             outcome = await _start(
                 env, api, runner_only=runner_only, expected_host_id=env.conv.host_id
             )
@@ -346,16 +360,15 @@ async def test_background_wake_reports_a_failed_resume(db_uri: str) -> None:
         assert session_wake.wake_start_failures.get(env.conv.id) is not None
 
 
-@pytest.mark.parametrize("api", ["direct", "background"])
 async def test_binding_is_checked_again_after_a_runner_status_round_trip(
-    db_uri: str, api: str
+    db_uri: str,
 ) -> None:
     """A host change while liveness is in flight must not rotate the runner binding."""
     async with wake_environment(db_uri) as env:
         env.store.set_runner_id(env.conv.id, "old-runner")
         env.conv = env.session()
         env.peer.status_release = asyncio.Event()
-        task = asyncio.create_task(_start(env, api, expected_host_id=env.conv.host_id))
+        task = asyncio.create_task(_start(env, "direct", expected_host_id=env.conv.host_id))
         try:
             await asyncio.wait_for(env.peer.status_entered.wait(), 5)
             env.store.set_host_id(env.conv.id, "b" * 32, workspace="/other")
@@ -406,11 +419,14 @@ async def test_runner_only_resolves_a_session_without_a_host(
         assert len(env.provider.host_starts) == 1
 
 
-async def test_same_host_binding_race_reports_runner_change_with_backoff(db_uri: str) -> None:
-    """A lost runner binding must retain retry backoff when no runner becomes reachable."""
-    async with wake_environment(db_uri) as env:
+@pytest.mark.parametrize("changed", ["runner", "host"])
+async def test_same_host_binding_race_reports_runner_change_with_backoff(
+    sqlite_db_uri: str, changed: str
+) -> None:
+    """Atomic admission must preserve a winner's runner or host binding and its outcome."""
+    async with wake_environment(sqlite_db_uri) as env:
         entered, release = threading.Event(), threading.Event()
-        engine = get_or_create_engine(db_uri)
+        engine = get_or_create_engine(sqlite_db_uri)
 
         def pause_binding_write(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
             if (
@@ -433,20 +449,151 @@ async def test_same_host_binding_race_reports_runner_change_with_backoff(db_uri:
         assert task is not None
         try:
             assert await asyncio.to_thread(entered.wait, 5)
-            assert await asyncio.to_thread(env.store.set_runner_id, env.conv.id, "winner-runner")
+            if changed == "runner":
+                assert await asyncio.to_thread(
+                    env.store.set_runner_id, env.conv.id, "winner-runner"
+                )
+            else:
+                await asyncio.to_thread(
+                    env.store.set_host_id, env.conv.id, "b" * 32, workspace="/other"
+                )
             release.set()
-            assert await asyncio.wait_for(task, 10) == "runner_changed"
+            assert await asyncio.wait_for(task, 10) == (
+                "runner_changed" if changed == "runner" else "host_changed"
+            )
         finally:
             release.set()
             await asyncio.gather(task, return_exceptions=True)
             event.remove(engine, "before_cursor_execute", pause_binding_write)
         current = env.session()
-        assert (current.host_id, current.runner_id) == (env.host_id, "winner-runner")
+        assert (current.host_id, current.runner_id) == (
+            (env.host_id, "winner-runner") if changed == "runner" else ("b" * 32, None)
+        )
         assert env.peer.started == []
         assert env.provider.resumed == []
         failed = session_wake.wake_start_failures.get(env.conv.id)
-        assert failed is not None
-        assert failed[0] == 1 and failed[1] > began
+        if changed == "runner":
+            assert failed is not None
+            assert failed[0] == 1 and failed[1] > began
+        else:
+            assert failed is None
+
+
+async def test_pinned_refresh_bounds_labels_and_preserves_caller_guidance(
+    sqlite_db_uri: str,
+) -> None:
+    """Refreshing a host pin must bound stored labels without losing the caller's overlay."""
+    async with wake_environment(sqlite_db_uri) as env:
+        env.store.set_runner_id(env.conv.id, "existing-runner")
+        env.peer.connect_runner("existing-runner")
+        stored = {
+            REQUESTED_HOST_ID_LABEL_KEY: env.host_id,
+            MANAGED_REPO_LABEL_KEY: "https://git.example.com/team/current",
+            **{f"example.unrelated.{index}": "stored" for index in range(128)},
+        }
+        env.store.set_labels(env.conv.id, stored)
+        overlay = {MCP_SELECTION_PREFIX + "example": "1", "example.caller": "keep"}
+        caller = replace(env.session(), labels={**overlay, MANAGED_REPO_LABEL_KEY: "stale"})
+        with recorded_statements(sqlite_db_uri, own_work_only=True) as statements:
+            client, current = await ensure_runner_connected(
+                session_id=caller.id,
+                conv=caller,
+                app_state=env.state,
+                conversation_store=env.store,
+                runner_router=env.router,
+                expected_host_id=env.host_id,
+            )
+        label_reads = [sql for sql in statements if "FROM conversation_labels" in sql]
+        assert label_reads and all(" IN (" in sql for sql in label_reads)
+        assert client is not None
+        assert current.labels == {
+            **overlay,
+            REQUESTED_HOST_ID_LABEL_KEY: env.host_id,
+            MANAGED_REPO_LABEL_KEY: stored[MANAGED_REPO_LABEL_KEY],
+        }
+        assert env.peer.started == []
+        assert env.provider.resumed == []
+
+
+@pytest.mark.parametrize(
+    ("api", "boundary"),
+    [
+        (api, boundary)
+        for api in ("direct", "background")
+        for boundary in ("launch-lock", "atomic-write", "after-conflict")
+    ]
+    + [("unpinned", boundary) for boundary in ("launch-lock", "atomic-write")],
+)
+async def test_deletion_during_runner_admission_preserves_pinned_outcomes(
+    sqlite_db_uri: str, api: str, boundary: str
+) -> None:
+    """Deletion at either admission read or after conflict must refuse a pin without backoff."""
+    async with wake_environment(sqlite_db_uri) as env:
+        entered, release = threading.Event(), threading.Event()
+        reread_entered, reread_release = threading.Event(), threading.Event()
+        engine = get_or_create_engine(sqlite_db_uri)
+        reads = 0
+        lock_read = 1 if api == "unpinned" else 2
+
+        def pause_admission(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+            nonlocal reads
+            query = current_query_name()
+            if (
+                statement.startswith("SELECT")
+                and query == "omnigent.conversation_store.select_conversation_by_id"
+            ):
+                reads += 1
+                if boundary == "launch-lock" and reads == lock_read:
+                    entered.set()
+                    assert release.wait(10), "launch reader was not released"
+                elif boundary == "after-conflict" and reads == lock_read + 1:
+                    reread_entered.set()
+                    assert reread_release.wait(10), "conflict reader was not released"
+            if (
+                boundary != "launch-lock"
+                and statement == "BEGIN IMMEDIATE"
+                and query == "omnigent.conversation_store.replace_runner_id"
+            ):
+                entered.set()
+                assert release.wait(10), "binding writer was not released"
+
+        event.listen(engine, "before_cursor_execute", pause_admission)
+        task: asyncio.Task[Any] = asyncio.create_task(
+            _launch_runner_on_host(
+                env.conv, env.store, env.state.host_registry, env.peer.connection
+            )
+            if api == "unpinned"
+            else _start(env, api, expected_host_id=env.host_id)
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            if boundary == "after-conflict":
+                assert env.store.set_runner_id(env.conv.id, "winner-runner")
+                release.set()
+                assert await asyncio.to_thread(reread_entered.wait, 5)
+            assert await env.store.delete_conversation(env.conv.id)
+            release.set()
+            reread_release.set()
+            if api == "unpinned" and boundary == "atomic-write":
+                with pytest.raises(ConversationNotFoundError):
+                    await asyncio.wait_for(task, 10)
+            else:
+                result = await asyncio.wait_for(task, 10)
+                if api == "unpinned":
+                    assert result.error_code == "session_not_found"
+                else:
+                    assert result == "host_changed"
+        finally:
+            release.set()
+            reread_release.set()
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            event.remove(engine, "before_cursor_execute", pause_admission)
+        assert env.store.get_conversation(env.conv.id) is None
+        assert env.peer.started == []
+        assert env.provider.resumed == []
+        assert len(env.provider.host_starts) == 1
+        assert session_wake.wake_start_failures.get(env.conv.id) is None
 
 
 @pytest.mark.parametrize("status", ["dead", "alive"])

@@ -7697,10 +7697,20 @@ async def ensure_runner_connected(
         refreshed = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         return refreshed if refreshed is not None else conv
 
+    async def _read_pinned_binding() -> Conversation | None:
+        current = await asyncio.to_thread(
+            conversation_store.get_conversation, session_id, label_keys=WAKE_LABEL_KEYS
+        )
+        if current is None:
+            return None
+        labels = {key: value for key, value in conv.labels.items() if key not in WAKE_LABEL_KEYS}
+        labels.update(current.labels)
+        return replace(current, labels=labels)
+
     if expected_host_id is not None:
         current = _checked_host_binding
         if current is None or current is not conv or current.id != session_id:
-            current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            current = await _read_pinned_binding()
         if current is None or current.host_id != expected_host_id:
             report(SessionWakeOutcome.HOST_CHANGED)
             return None, current if current is not None else conv
@@ -7810,17 +7820,19 @@ async def ensure_runner_connected(
                 host_conn,
                 **launch_options,
             )
-            if (
-                expected_host_id is not None
-                and launch_attempt.error_code == "session_binding_changed"
-            ):
-                conv = await _reread()
+            if expected_host_id is not None and launch_attempt.error_code in {
+                "session_binding_changed",
+                "session_not_found",
+            }:
+                current = await _read_pinned_binding()
                 report(
                     SessionWakeOutcome.HOST_CHANGED
-                    if conv.host_id != expected_host_id
+                    if launch_attempt.error_code == "session_not_found"
+                    or current is None
+                    or current.host_id != expected_host_id
                     else SessionWakeOutcome.RUNNER_CHANGED
                 )
-                return None, conv
+                return None, current if current is not None else conv
             attempted_launch = True
             if launch_attempt.error is not None or launch_attempt.error_code is not None:
                 outcome = SessionWakeOutcome.FAILED
