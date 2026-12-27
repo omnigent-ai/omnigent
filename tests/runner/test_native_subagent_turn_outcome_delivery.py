@@ -431,8 +431,10 @@ def _patch_claude_interrupt(monkeypatch: pytest.MonkeyPatch, *, grace_s: float) 
     import omnigent.harnesses.claude_native.bridge as claude_bridge
     from omnigent.runner.native import interrupt as interrupt_mod
 
-    async def _fake_bridge_id(*, server_client: Any, session_id: str) -> str:
-        del server_client
+    async def _fake_bridge_id(
+        *, server_client: Any, session_id: str, session_labels: Any = None
+    ) -> str:
+        del server_client, session_labels
         return session_id
 
     monkeypatch.setattr(interrupt_mod, "_claude_native_bridge_id_for_session", _fake_bridge_id)
