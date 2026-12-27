@@ -13,6 +13,7 @@ import type { InfiniteData, QueryClient, QueryFilters } from "@tanstack/react-qu
 import { scopeBoundaryRow } from "@/lib/sidebarData";
 import type { Conversation, ConversationsPage, SessionSortBy } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
+import { getOmnigentSidebarCacheTtlSeconds } from "@/lib/host";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 
 /** Cache value shape for a `useConversations` infinite query. */
@@ -417,13 +418,32 @@ export function mergeItemsIntoPages(
 // optimistic-create writer) can reach it without an import cycle.
 export const recentlyCreatedSessions = new Map<string, Conversation>();
 
-/** Grace window for the server's async create reindex. */
-const CREATED_KEEPALIVE_MS = 60_000;
+/** Grace window for the server's async create reindex when the host sets none. */
+const DEFAULT_KEEPALIVE_MS = 60_000;
+/** Upper bound, so a mis-set host window can't pin rows for hours. */
+const MAX_KEEPALIVE_MS = 3_600_000;
 
-/** Keep a just-created session in the first-page list fetch until it's indexed. */
+/**
+ * The keep-alive window (ms): the host's `sidebarCacheTtlSeconds` capped at an
+ * hour, or the default when it's absent, negative or non-finite. `0` turns the
+ * keep-alive off. Read each time a row is marked, so a new host value applies
+ * without a reload.
+ */
+function keepAliveMs(): number {
+  const secs = getOmnigentSidebarCacheTtlSeconds();
+  if (typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) return DEFAULT_KEEPALIVE_MS;
+  return Math.min(secs * 1000, MAX_KEEPALIVE_MS);
+}
+
+/**
+ * Keep a just-created session in the first-page list fetch until it's indexed,
+ * for the {@link keepAliveMs} window. With the window off, the row isn't kept.
+ */
 export function markRecentlyCreated(conv: Conversation): void {
+  const ttlMs = keepAliveMs();
+  if (ttlMs <= 0) return;
   recentlyCreatedSessions.set(conv.id, conv);
-  setTimeout(() => recentlyCreatedSessions.delete(conv.id), CREATED_KEEPALIVE_MS);
+  setTimeout(() => recentlyCreatedSessions.delete(conv.id), ttlMs);
 }
 
 /** Clear the keep-alive map — exported for test cleanup (mirrors `unmarkSessionsDeleting`). */
