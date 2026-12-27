@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReviewTextEvent } from "@/components/diff-review/useReviewTextLayer";
 import type * as CommentsModule from "@/hooks/useComments";
 import type { Comment } from "@/hooks/useComments";
+import type * as SessionModule from "@/hooks/useSession";
+import type * as SidebarDataModule from "@/hooks/useSidebarData";
+import { LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import { useChatStore } from "@/store/chatStore";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import type { ActiveSelection } from "./codeViewerHelpers";
@@ -21,8 +24,20 @@ vi.mock("@/hooks/useComments", async (importOriginal) => ({
     return { data: sessionId ? sessionComments.list : undefined };
   },
 }));
-const permission = vi.hoisted(() => ({ canEdit: true }));
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: () => permission.canEdit }));
+// The viewer's level, read by the real permission hooks from the session's snapshot.
+const permission = vi.hoisted(() => ({ level: null as number | null }));
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionModule>()),
+  useSession: () => ({
+    session: { permissionLevel: permission.level },
+    isLoading: false,
+    error: null,
+  }),
+}));
+vi.mock("@/hooks/useSidebarData", async (importOriginal) => ({
+  ...(await importOriginal<typeof SidebarDataModule>()),
+  useLoadedConversations: () => ({ data: undefined }),
+}));
 
 function comment(id: string, path: string, start: number, end: number): Comment {
   return {
@@ -92,7 +107,7 @@ const selection: ReviewTextEvent = {
 beforeEach(() => {
   sessionComments.list = [otherComment];
   sessionComments.read = [];
-  permission.canEdit = true;
+  permission.level = LEVEL_EDIT;
 });
 afterEach(() => useChatStore.setState({ sessionHarness: null }));
 
@@ -142,12 +157,12 @@ describe("useReviewCommentLayer", () => {
     expect(result.current.actions).toBeNull();
   });
 
-  it("offers nothing without edit permission or where the viewer can't comment", () => {
-    permission.canEdit = false;
+  it("offers nothing to a reader or where the viewer can't comment", () => {
+    permission.level = LEVEL_READ;
     const readOnly = setup();
     readOnly.send(selection);
     expect(readOnly.result.current.actions).toBeNull();
-    permission.canEdit = true;
+    permission.level = LEVEL_EDIT;
     const elsewhere = setup({ canCommentOn: (path) => path !== "a.ts" });
     elsewhere.send(selection);
     expect(elsewhere.result.current.actions).toBeNull();
@@ -305,6 +320,54 @@ describe("useReviewCommentLayer with actions only", () => {
       isDir: false,
       lineRange: { start: 2, end: 2 },
     });
+  });
+
+  it.each([
+    ["an editor", LEVEL_EDIT, ["Add comment", "Attach to agent"]],
+    ["a commenter", LEVEL_COMMENT, ["Add comment"]],
+    ["a reader", LEVEL_READ, []],
+  ])("offers %s the selection actions of their level", (_viewer, level, offered) => {
+    permission.level = level;
+    useChatStore.setState({ sessionHarness: "claude-native" });
+    const { send, result, onAddComment } = actionsOnly();
+    send(selection);
+    for (const name of ["Add comment", "Attach to agent"]) {
+      expect(paletteLabels().includes(name)).toBe(offered.includes(name));
+    }
+    if (offered.length === 0) {
+      expect(result.current.actions).toBeNull();
+      return;
+    }
+    const { getByRole, queryByRole } = render(result.current.actions as React.ReactElement);
+    expect(queryByRole("button", { name: "Attach to agent" }) !== null).toBe(
+      offered.includes("Attach to agent"),
+    );
+    act(() => {
+      getByRole("button", { name: "Add comment" }).dispatchEvent(
+        new MouseEvent("click", { bubbles: true }),
+      );
+    });
+    expect(onAddComment).toHaveBeenCalledWith(
+      "a.ts",
+      { start_index: 6, end_index: 7, anchor_content: "a" },
+      "const a = 1;\nconst b = 2;\n",
+    );
+  });
+
+  it("withdraws a commenter's pending actions once their comment access is revoked", () => {
+    permission.level = LEVEL_COMMENT;
+    const { send, result, rerender } = actionsOnly();
+    send(selection);
+    expect(result.current.actions).not.toBeNull();
+    expect(paletteLabels()).toContain("Add comment");
+    permission.level = LEVEL_READ;
+    rerender({ activeSelection: null });
+    expect(result.current.actions).toBeNull();
+    expect(paletteLabels()).not.toContain("Add comment");
+    // The withdrawn selection stays gone if access comes back.
+    permission.level = LEVEL_COMMENT;
+    rerender({ activeSelection: null });
+    expect(result.current.actions).toBeNull();
   });
 
   it("withdraws a pending selection's actions and commands when commenting stops", () => {
