@@ -40,7 +40,6 @@ from websockets.frames import Close
 from omnigent._runner_startup import RunnerStartupProgress
 from omnigent._startup_profile import StartupProfiler
 from omnigent._terminal_picker_theme import PICKER_ACCENT, PICKER_MUTED
-from omnigent.databricks_ai_gateway import DATABRICKS_TRUSTED_HOST_SUFFIXES
 from omnigent.harnesses.claude_native import main as claude_native
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
@@ -14846,12 +14845,26 @@ def test_catalog_fingerprint_tracks_the_ambient_credential(
     with_header = claude_native.claude_catalog_fingerprint(None)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-api")
     with_api_key = claude_native.claude_catalog_fingerprint(None)
+    (tmp_path / "claude-config").mkdir()
+    (tmp_path / "claude-config" / "settings.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": "sk-user"}})
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    user_credential = claude_native.claude_catalog_fingerprint(None)
     managed = tmp_path / "managed-settings.json"
     managed.write_text(json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": "sk-managed"}}))
     monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
     managed_credential = claude_native.claude_catalog_fingerprint(None)
 
-    keys = [without_credential, first, second, with_header, with_api_key, managed_credential]
+    keys = [
+        without_credential,
+        first,
+        second,
+        with_header,
+        with_api_key,
+        user_credential,
+        managed_credential,
+    ]
     assert len(set(keys)) == len(keys)
     assert "sk-" not in "".join(keys)
 
@@ -14914,10 +14927,10 @@ async def test_claude_model_catalog_filters_canonical_ids_for_ambient_gateway(
         )
 
     monkeypatch.setattr(claude_native, "probe_claude_model_options", _fake_probe)
-    monkeypatch.setenv(
-        "ANTHROPIC_BASE_URL",
-        f"https://workspace{DATABRICKS_TRUSTED_HOST_SUFFIXES[0]}/ai-gateway/anthropic",
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
     )
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://workspace.example.test/ai-gateway/anthropic")
 
     rows = await claude_native.claude_model_catalog(None)
 

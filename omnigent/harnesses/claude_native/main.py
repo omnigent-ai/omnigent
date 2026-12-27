@@ -564,21 +564,46 @@ _AMBIENT_CREDENTIAL_ENV = (
 )
 
 
+def _effective_claude_settings_env(
+    names: Sequence[str], user_settings: Mapping[str, object] | None
+) -> dict[str, str]:
+    """Each named variable as Claude Code applies it at launch.
+
+    A value comes from managed settings ``env``, else user ``settings.json``
+    ``env``, else the process env. Project settings are not read.
+
+    :param names: Variables to resolve, e.g. ``("ANTHROPIC_BASE_URL",)``.
+    :param user_settings: Parsed user ``settings.json``, or ``None`` when absent.
+    :returns: The non-empty, stripped values; unset names are omitted.
+    """
+    from omnigent.onboarding.ambient import read_claude_managed_settings
+
+    layers: list[Mapping[str, object]] = []
+    for settings in (read_claude_managed_settings(_managed_settings_paths()), user_settings):
+        env = settings.get("env") if settings is not None else None
+        layers.append(env if isinstance(env, dict) else {})
+    layers.append(os.environ)
+    effective: dict[str, str] = {}
+    for name in names:
+        values = (str(layer.get(name) or "").strip() for layer in layers)
+        value = next((value for value in values if value), None)
+        if value is not None:
+            effective[name] = value
+    return effective
+
+
 def _ambient_claude_env() -> dict[str, str]:
     """The endpoint and credential values Claude Code applies with no resolved config.
 
-    Managed settings win at Claude Code's actual launch, so a managed ``env``
-    value takes precedence over the process env for each variable. User settings
-    are not read, so a gateway named only there is never asked for its listing
-    and the CLI's own rows stay.
+    Each value follows Claude Code's own precedence
+    (:func:`_effective_claude_settings_env`), so discovery asks the gateway
+    Claude Code launches against, with the credential it sends there.
     """
-    from omnigent.onboarding.ambient import claude_managed_env
+    from omnigent.onboarding.ambient import read_claude_user_settings
 
-    managed = claude_managed_env(_managed_settings_paths())
-    return {
-        name: managed.get(name) or os.environ.get(name, "")
-        for name in (_ANTHROPIC_BASE_URL_ENV, *_AMBIENT_CREDENTIAL_ENV)
-    }
+    names = (_ANTHROPIC_BASE_URL_ENV, *_AMBIENT_CREDENTIAL_ENV)
+    effective = _effective_claude_settings_env(names, read_claude_user_settings())
+    return {name: effective.get(name, "") for name in names}
 
 
 def _ambient_claude_base_url() -> str:
@@ -595,7 +620,7 @@ def _is_non_anthropic_host(base_url: str) -> bool:
 
 
 def _ambient_env_is_non_anthropic_gateway(configured_base_url: str | None = None) -> bool:
-    """Whether managed settings or the process env route through a gateway.
+    """Whether Claude Code's effective settings env routes through a gateway.
 
     The ``claude_config is None`` counterpart to
     :func:`_serves_canonical_anthropic_ids`, except that a gateway host alone
@@ -1143,22 +1168,14 @@ def claude_ambient_transport() -> ClaudeAmbientTransport:
     :returns: The effective transport settings across managed settings, user
         settings, and the process env.
     """
-    from omnigent.onboarding.ambient import read_claude_managed_settings, read_claude_user_settings
+    from omnigent.onboarding.ambient import read_claude_user_settings
 
     user_settings = read_claude_user_settings() or {}
-    layers: list[Mapping[str, object]] = []
-    for settings in (read_claude_managed_settings(_managed_settings_paths()), user_settings):
-        env = settings.get("env") if settings is not None else None
-        layers.append(env if isinstance(env, dict) else {})
-    layers.append(os.environ)
-    effective: list[tuple[str, str]] = []
-    for name in (_ANTHROPIC_BASE_URL_ENV, *_CLAUDE_TRANSPORT_FLAGS):
-        values = (str(layer.get(name) or "").strip() for layer in layers)
-        value = next((value for value in values if value), None)
-        if value is not None:
-            effective.append((name, value))
+    effective = _effective_claude_settings_env(
+        (_ANTHROPIC_BASE_URL_ENV, *_CLAUDE_TRANSPORT_FLAGS), user_settings
+    )
     return ClaudeAmbientTransport(
-        env=tuple(effective), user_api_key_helper=bool(user_settings.get("apiKeyHelper"))
+        env=tuple(effective.items()), user_api_key_helper=bool(user_settings.get("apiKeyHelper"))
     )
 
 

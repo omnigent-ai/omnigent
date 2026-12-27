@@ -18,7 +18,6 @@ import httpx
 import psutil
 import pytest
 
-from omnigent.databricks_ai_gateway import DATABRICKS_TRUSTED_HOST_SUFFIXES
 from omnigent.harnesses.claude_native import main as claude_native
 from omnigent.inner import _proc
 from omnigent.models import model_catalog_store
@@ -322,10 +321,11 @@ _AMBIENT_ANTHROPIC_ENV = (
 
 
 @pytest.fixture(autouse=True)
-def _isolate_ambient_anthropic_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A developer shell's own gateway env must not reach the no-config probes."""
+def _isolate_ambient_anthropic_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A developer's own gateway env or Claude user settings must not reach no-config probes."""
     for name in _AMBIENT_ANTHROPIC_ENV:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
 
 
 def _stub_picker(
@@ -620,9 +620,7 @@ _PASSTHROUGH_PICKER: list[dict[str, Any]] = [
 ]
 _PASSTHROUGH_ROWS = ["opus[1m]", "sonnet", "haiku"]
 _LITELLM_URL = "http://litellm.litellm.svc.cluster.local"
-_DATABRICKS_GATEWAY_URL = (
-    f"https://workspace.ai-gateway{DATABRICKS_TRUSTED_HOST_SUFFIXES[0]}/anthropic"
-)
+_DATABRICKS_GATEWAY_URL = "https://workspace.ai-gateway.example.test/anthropic"
 _LITELLM_CREDENTIAL = {
     "ANTHROPIC_AUTH_TOKEN": "sk-ant-oat01-subscription",
     "ANTHROPIC_CUSTOM_HEADERS": "x-litellm-api-key: sk-litellm-virtual",
@@ -789,6 +787,9 @@ async def test_catalog_lets_the_ambient_gateway_decide_the_clis_bare_rows(
     unreadable listing keeps them (Claude Code's own picker beats an empty one)
     except on a Databricks Unity Gateway, which routes only its own ids.
     """
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
     requests = _ambient_gateway(monkeypatch, respond, url=url, env=env)
     _stub_picker(monkeypatch, _PASSTHROUGH_PICKER, default="claude-opus-5-5[1m]")
 
@@ -865,21 +866,53 @@ async def test_launch_catalog_reprobes_when_the_ambient_credential_changes(
     assert [row["id"] for row in rows] == _PASSTHROUGH_ROWS
 
 
-async def test_catalog_asks_the_managed_settings_gateway_over_the_shell_env(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+_MANAGED_GATEWAY_ENV = {
+    "ANTHROPIC_BASE_URL": "http://managed.gateway.example",
+    "ANTHROPIC_AUTH_TOKEN": "sk-managed",
+}
+_USER_GATEWAY_ENV = {
+    "ANTHROPIC_BASE_URL": "http://user.gateway.example",
+    "ANTHROPIC_AUTH_TOKEN": "sk-user",
+}
+
+
+@pytest.mark.parametrize(
+    ("managed_env", "user_env", "asked_host", "bearer"),
+    [
+        pytest.param(
+            _MANAGED_GATEWAY_ENV,
+            {},
+            "managed.gateway.example",
+            "Bearer sk-managed",
+            id="managed-over-shell",
+        ),
+        pytest.param(
+            {}, _USER_GATEWAY_ENV, "user.gateway.example", "Bearer sk-user", id="user-over-shell"
+        ),
+        pytest.param(
+            _MANAGED_GATEWAY_ENV,
+            _USER_GATEWAY_ENV,
+            "managed.gateway.example",
+            "Bearer sk-managed",
+            id="managed-over-user",
+        ),
+    ],
+)
+async def test_catalog_asks_the_settings_gateway_over_the_shell_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    managed_env: dict[str, str],
+    user_env: dict[str, str],
+    asked_host: str,
+    bearer: str,
 ) -> None:
-    """Managed settings win at Claude Code's launch: their gateway is asked, with their key."""
+    """Discovery asks the gateway Claude Code launches against: managed, else user, else shell."""
     managed = tmp_path / "managed-settings.json"
-    managed.write_text(
-        json.dumps(
-            {
-                "env": {
-                    "ANTHROPIC_BASE_URL": "http://managed.gateway.example",
-                    "ANTHROPIC_AUTH_TOKEN": "sk-managed",
-                }
-            }
-        )
-    )
+    managed.write_text(json.dumps({"env": managed_env}))
+    user_config = tmp_path / "user-claude-config"
+    user_config.mkdir()
+    (user_config / "settings.json").write_text(json.dumps({"env": user_env}))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user_config))
     requests = _ambient_gateway(
         monkeypatch,
         _lists("anthropic/claude-sonnet-5"),
@@ -891,8 +924,8 @@ async def test_catalog_asks_the_managed_settings_gateway_over_the_shell_env(
 
     assert await claude_native.claude_model_catalog(None) == []
     (request,) = requests
-    assert request.url.host == "managed.gateway.example"
-    assert request.headers["authorization"] == "Bearer sk-managed"
+    assert request.url.host == asked_host
+    assert request.headers["authorization"] == bearer
 
 
 async def test_catalog_sends_an_api_key_only_credential_as_x_api_key(
