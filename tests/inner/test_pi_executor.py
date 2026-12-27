@@ -1902,7 +1902,7 @@ class TestPiExecutorConstructor(unittest.TestCase):
 
             with (
                 patch("omnigent._platform._cli_fallback_dirs", return_value=(install,)),
-                patch.dict(os.environ, {"PATH": ""}),
+                patch.dict("os.environ", {"PATH": ""}),
             ):
                 executor = PiExecutor()
                 self.assertEqual(executor._pi_version, (0, 80, 4))
