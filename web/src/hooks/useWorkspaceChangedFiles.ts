@@ -14,8 +14,9 @@
 // gracefully when the runner has no OS environment for the session
 // (e.g. cloud-only agents).
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import {
+  type DefaultOptions,
   type QueryClient,
   type UseQueryResult,
   useQueries,
@@ -28,7 +29,9 @@ import { isFeatureEnabled } from "@/lib/capabilities";
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { livenessRowFromSession, useSessionLiveness } from "@/hooks/useSessionLiveness";
+import { apiErrorFromResponse } from "@/lib/apiError";
 import { authenticatedFetch } from "@/lib/identity";
+import { isRetryableRequestError } from "@/lib/queryRetry";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { useChatStore } from "@/store/chatStore";
@@ -316,18 +319,8 @@ async function fetchWorkspaceChangedFiles(
   if (await isRunnerNotConnected(res)) {
     throw new RunnerOfflineError();
   }
-  if (!res.ok) {
-    // Surface the server's reason (e.g. "git status timed out after 30s") so
-    // the panel shows what actually went wrong rather than a bare status code.
-    let message = `${res.status} ${res.statusText}`;
-    try {
-      const body = (await res.json()) as { error?: { message?: string } };
-      if (body?.error?.message) message = body.error.message;
-    } catch {
-      // Non-JSON body (gateway/front-door error) — keep the status line.
-    }
-    throw new Error(message);
-  }
+  // Proxied runner failures arrive as a 502 `{detail}`, not `{error}`.
+  if (!res.ok) throw await apiErrorFromResponse(res);
   const json = (await res.json()) as ChangedFilesResponse;
   const data: WorkspaceChangedFile[] = json.data.map((e) => ({
     path: e.path,
@@ -974,7 +967,7 @@ async function fetchWorkspaceDirectory(
     const res = await authenticatedFetch(listingPageUrl(conversationId, target, after), {
       signal,
     });
-    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    if (!res.ok) throw await apiErrorFromResponse(res);
     return (await res.json()) as FilesystemListResponse;
   }, signal);
   // The tree addresses children relative to the location it is rooted at, one
@@ -1041,8 +1034,8 @@ export interface ChatFileResolution {
  * (``src/app.tsx``), absolute (``/home/u/ws/foo.md``), or home-relative
  * (``~/ws/foo.md``). This maps each onto what the filesystem API speaks:
  *
- *  - plain relative → returned unchanged (the caller's path-shape heuristic
- *    still gates it).
+ *  - plain relative → returned unchanged apart from any leading ``./`` (the
+ *    caller's path-shape heuristic still gates it).
  *  - ``~``-prefixed → expanded with ``home``, then resolved like an absolute.
  *  - absolute under ``root`` → stripped to workspace-relative, matching the
  *    changed-files list and relative filesystem routes.
@@ -1089,9 +1082,11 @@ export function resolveChatFilePath(
     p = home.replace(/\/+$/, "") + p.slice(1);
   }
   if (!p.startsWith("/")) {
+    // A leading "./" names the working folder itself, so it cannot traverse.
+    const rel = p.replace(/^(\.\/)+/, "");
     // A leftover "~" means home-relative with no home to expand → unresolvable.
-    if (p.startsWith("~")) return null;
-    return hasUnsafeSegments(p) ? null : { path: p, trusted: false };
+    if (rel.startsWith("~")) return null;
+    return hasUnsafeSegments(rel) ? null : { path: rel, trusted: false };
   }
   // Absolute: with the root unknown, inside and outside the workspace are
   // indistinguishable — resolve nothing rather than guess (re-resolved once
@@ -1126,6 +1121,8 @@ interface DirListingPage {
   /** True when the listing was truncated (`has_more`), so a file missing
    * from `files` may simply live past the page limit — absence unproven. */
   truncated: boolean;
+  /** True when kept from an earlier listing while the runner was unavailable. */
+  fromCache?: true;
 }
 
 const FILE_EXISTENCE_SCAN_LIMIT = 10_000;
@@ -1200,7 +1197,8 @@ export interface WorkspaceFileExistence {
    * unavailable runner, skipped because the candidate isn't path-shaped, or
    * when a truncated (`has_more`) page missed the file (it may live past the
    * page limit) — in all of those the check never ran to a verified answer,
-   * so callers must not treat the file as known-missing.
+   * so callers must not treat the file as known-missing. An earlier completed
+   * listing still answers while the workspace is unavailable.
    */
   settled: boolean;
 }
@@ -1233,6 +1231,7 @@ export function useWorkspaceFileExists(
   trusted = false,
 ): WorkspaceFileExistence {
   const serveable = useWorkspaceServeable(conversationId);
+  const runnerOnline = useSessionRunnerOnline(conversationId);
   const candidate = path && (trusted || looksLikeWorkspaceFilePath(path)) ? path : null;
   // Parent of a root-level file (no slash) is "" — the workspace root
   // listing. For an absolute candidate the parent keeps its leading slash
@@ -1244,17 +1243,25 @@ export function useWorkspaceFileExists(
         ? candidate.slice(0, candidate.lastIndexOf("/"))
         : ""
     : null;
+  const queryClient = useQueryClient();
+  const queryKey = ["workspace-dir-listing", conversationId, parentDir];
   const query = useQuery({
     // Distinct prefix from `useWorkspaceDirectory` ("workspace-dir") because
     // this query tolerates 404 and that one throws — they must not share a
     // cache entry with conflicting queryFns.
-    queryKey: ["workspace-dir-listing", conversationId, parentDir],
-    queryFn: () => fetchDirEntriesTolerant(conversationId!, parentDir!),
+    queryKey,
+    queryFn: async () => {
+      const listing = await fetchDirEntriesTolerant(conversationId!, parentDir!);
+      if (listing) return listing;
+      // An unavailable runner keeps the last listing's hits, so a verified file stays a
+      // link; marked truncated, its misses no longer prove absence.
+      const cached = queryClient.getQueryData<DirListingPage | null>(queryKey);
+      return cached ? { ...cached, truncated: true, fromCache: true } : null;
+    },
     enabled: !!conversationId && parentDir !== null && serveable !== false,
-    // Longer TTL than the root/changed-files queries (5s): a referenced file's
-    // existence rarely changes mid-conversation, and this fires per inline
-    // path span, so a 30s cache keeps repeated mentions from re-listing.
-    staleTime: 30_000,
+    // 30s, as existence rarely changes and this fires per path span. A kept listing goes
+    // stale once the runner reports online and re-lists at the next natural trigger.
+    staleTime: (q) => (q.state.data?.fromCache && runnerOnline === true ? 0 : 30_000),
   });
   // No candidate = the check was SKIPPED (not path-shaped and untrusted),
   // not run-and-found-nothing — it must never read as "verified absent".
@@ -1374,8 +1381,10 @@ export function useWorkspaceDirectory(
   location = "",
 ) {
   const serveable = useWorkspaceServeable(conversationId);
+  const retry = useFolderListingRetry();
   return useQuery({
     ...workspaceDirectoryQuery(conversationId ?? "", dirPath ?? "", location),
+    retry,
     enabled: !!conversationId && !!dirPath && serveable !== false,
   });
 }
@@ -1401,6 +1410,41 @@ export function workspaceDirectoryQuery(
       fetchWorkspaceDirectory(conversationId, dirPath, location, hideIgnored, signal),
     staleTime: 5_000,
   };
+}
+
+/** A query client's default `retry`: a count, a yes/no, a decision per failure, or unset. */
+type ClientRetry = NonNullable<DefaultOptions<Error>["queries"]>["retry"];
+
+/**
+ * A folder listing's `retry` option: a refusal, such as a folder outside the session's reach,
+ * answers the same way every time, so it shows at once. Anything another attempt might change
+ * (a server or network failure, throttling) follows the client's own retry policy.
+ *
+ * @param clientRetry - The query client's default `retry`; `undefined` is TanStack's 3 tries.
+ */
+export function folderListingRetry(
+  clientRetry: ClientRetry,
+): (failureCount: number, error: Error) => boolean {
+  return (failureCount, error) => {
+    if (!isRetryableRequestError(error)) return false;
+    if (typeof clientRetry === "function") return clientRetry(failureCount, error);
+    if (typeof clientRetry === "number") return failureCount < clientRetry;
+    return clientRetry ?? failureCount < 3;
+  };
+}
+
+/**
+ * Why a folder listing was refused, e.g. that the folder is outside what the session can open,
+ * or `null` for a failure another attempt might change, whose status line says nothing useful.
+ */
+export function folderListingRefusal(error: Error | null | undefined): string | null {
+  return error && !isRetryableRequestError(error) ? error.message : null;
+}
+
+/** {@link folderListingRetry} over the current query client's default. */
+export function useFolderListingRetry(): (failureCount: number, error: Error) => boolean {
+  const clientRetry: ClientRetry = useQueryClient().getDefaultOptions().queries?.retry;
+  return useMemo(() => folderListingRetry(clientRetry), [clientRetry]);
 }
 
 /** How many entries of one folder the breadcrumb picker reads, a page at a time. */
@@ -1442,7 +1486,7 @@ export async function fetchWorkspaceFolderListing(
     params.set("limit", String(Math.min(FOLDER_PAGE_SIZE, limit - entries.length)));
     if (after) params.set("after", after);
     const res = await authenticatedFetch(`${url}?${params}`);
-    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    if (!res.ok) throw await apiErrorFromResponse(res);
     const body = (await res.json()) as FilesystemListResponse;
     entries.push(...mapFilesystemEntries(body, target, dirPath));
     if (!body.has_more) return { entries, hasMore: false };
@@ -1472,6 +1516,8 @@ export interface DirectoryResult {
   data: WorkspaceFile[] | undefined;
   isLoading: boolean;
   isError: boolean;
+  /** Why the listing failed, when it did. */
+  error?: Error | null;
 }
 
 /**
@@ -1495,6 +1541,7 @@ export function useWorkspaceDirectories(
   const serveable = useWorkspaceServeable(conversationId);
   const enabled = !!conversationId && serveable !== false;
   const queryClient = useQueryClient();
+  const retry = useFolderListingRetry();
   // `combine` lets TanStack memoize the assembled Map. Its recompute gate is a
   // reference check on the combine fn (`combine !== lastCombine`), so the
   // callback must be stable — an inline closure is a fresh fn every render and
@@ -1502,13 +1549,21 @@ export function useWorkspaceDirectories(
   // memo + widening effect) on every render, including every scroll frame.
   // Keyed on `dirPaths`, which the caller holds stable at its widening fixpoint.
   const combine = useCallback(
-    (results: { data?: WorkspaceFile[]; isLoading: boolean; isError: boolean }[]) => {
+    (
+      results: {
+        data?: WorkspaceFile[];
+        isLoading: boolean;
+        isError: boolean;
+        error: Error | null;
+      }[],
+    ) => {
       const map = new Map<string, DirectoryResult>();
       dirPaths.forEach((dirPath, i) => {
         map.set(dirPath, {
           data: results[i]?.data,
           isLoading: results[i]?.isLoading ?? false,
           isError: results[i]?.isError ?? false,
+          error: results[i]?.error ?? null,
         });
       });
       return map;
@@ -1536,6 +1591,7 @@ export function useWorkspaceDirectories(
             !hideIgnored,
           ).queryKey,
         ),
+      retry,
       enabled,
     })),
     combine,

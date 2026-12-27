@@ -12,7 +12,9 @@ from omnigent.cli_auth import (
     OMNIGENT_SLICE_KEY_HEADER,
     UNKEYED_REQUEST_EXTENSION,
     databricks_request_headers,
+    project_routing_key,
 )
+from omnigent.factory.slack_manager_routing import route_manager_setup
 from omnigent.util.uuid import uuid_to_bytes
 
 # Local httpx metadata naming the host a request was addressed to; never sent as a header.
@@ -127,7 +129,7 @@ def _readdress_to_refused_host(request: httpx.Request, base_url: str, host_id: s
 
 
 def _split_session_path(request: httpx.Request) -> tuple[str, str] | None:
-    """Return the path before ``/v1/sessions`` and the route after it, or None."""
+    """Find the session addressed by a session route."""
     try:
         path = request.url.raw_path.split(b"?", 1)[0].decode("ascii")
     except UnicodeDecodeError:
@@ -212,6 +214,9 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
       and cached, and retried once if it differs from the cached host. Whatever
       remains is one keyless attempt, and nothing else is retried.
 
+    A manager alias (``lead``, ``orchestrator``) event is never cached; a refusal's
+    named key is retried once, then a null key from that host means one keyless send.
+
     A create whose JSON body or ``REQUEST_HOST_EXTENSION`` names a host id is keyed
     by it and never retried.
     Timeouts and other failures propagate unchanged, because delivery is uncertain.
@@ -236,7 +241,12 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         parts = _split_session_path(request)
         if parts is None:
-            return await self._send(request)
+            # Auth supplies the default host key. Leave unsharded requests unkeyed.
+            if OMNIGENT_SLICE_KEY_HEADER in request.headers:
+                project_id = project_routing_key(request.url, request.method)
+                if project_id is not None:
+                    request.headers[OMNIGENT_SLICE_KEY_HEADER] = project_id
+            return await route_manager_setup(request, self._send)
         if not _resends_from_its_files(request.stream):
             # Read the body once so a retry can resend it; only session routes need that.
             await request.aread()
@@ -259,17 +269,27 @@ class SessionRoutingTransport(httpx.AsyncBaseTransport):
                 "/lead/events",
                 "/orchestrator/events",
             ):
-                # The server resolves each manager alias. Retry only an explicit
-                # routing refusal, and never cache an alias across projects.
+                # The server resolves each manager alias. Retry only explicit routing
+                # refusals, and never cache an alias across projects.
                 response = await self._send(request)
                 refusal = await _wrong_replica_refusal(response)
-                if refusal is not None and "slice_key" in refusal:
-                    named = refusal["slice_key"]
-                    if isinstance(named, str) or named is None:
-                        await response.aclose()
-                        _readdress_to_refused_host(request, base_url, named or "")
-                        return await self._send(request)
-                return response
+                if refusal is None or "slice_key" not in refusal:
+                    return response
+                named = refusal["slice_key"]
+                if not (isinstance(named, str) or named is None):
+                    return response
+                await response.aclose()
+                _readdress_to_refused_host(request, base_url, named or "")
+                response = await self._send(request)
+                if not named:
+                    return response
+                # The named host may answer that the alias must go keyless: send that once.
+                refusal = await _wrong_replica_refusal(response)
+                if refusal is None or refusal.get("slice_key", "") is not None:
+                    return response
+                await response.aclose()
+                address_request(request, base_url, "")
+                return await self._send(request)
             return await self._send(request)
 
         caller_headers = request.headers.copy()

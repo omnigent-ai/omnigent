@@ -1,5 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
-import { useProjects } from "@/hooks/useConversations";
+import { queryOptions, useQuery } from "@tanstack/react-query";
+import { useProjects, useProjectNameResolution } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import {
@@ -7,7 +7,11 @@ import {
   factoryKeys,
   getFactorySettings,
   listSharedFactoryProjects,
+  type FactoryStage,
 } from "@/lib/factoryApi";
+import { useSearchParams } from "@/lib/routing";
+import { PROJECT_ID_PARAM } from "./projectHomeNavigation";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { dropDraftsOnRefusal, factoryDraftSender } from "./factoryTicketDrafts";
 
@@ -29,7 +33,16 @@ export class AmbiguousFactoryProjectError extends Error {
   }
 }
 
-async function findSharedProject(
+/** The shared project a name-only lookup resolved to: its last result, unless the name is ambiguous. */
+export function resolvedSharedProjectId(lookup: {
+  data?: string | null;
+  error: unknown;
+}): string | null {
+  return lookup.error instanceof AmbiguousFactoryProjectError ? null : (lookup.data ?? null);
+}
+
+/** Finds the one shared project with this name, walking every page; a second match is ambiguous. */
+export async function findSharedProject(
   projectName: string,
   after: string | null = null,
   cursors = new Set<string>(),
@@ -46,6 +59,19 @@ async function findSharedProject(
   if (cursors.has(page.next_cursor)) throw new Error("Shared project paging did not advance");
   cursors.add(page.next_cursor);
   return findSharedProject(projectName, page.next_cursor, cursors, projectId);
+}
+
+/**
+ * The shared-project lookup by name. Every observer of it uses these options, so a refetch
+ * that one of them drives never retries and always runs the real lookup.
+ */
+export function sharedProjectLookupOptions(projectName: string) {
+  return queryOptions({
+    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
+    queryFn: () => findSharedProject(projectName),
+    retry: false,
+    staleTime: 30_000,
+  });
 }
 
 /**
@@ -66,53 +92,71 @@ export async function readFactorySettings(projectId: string) {
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
   canEdit: boolean;
+  /** Beta availability from the existing Factory settings read. */
+  betaAvailable?: boolean;
+  /** Whether the server reports `home_space_id` on owner Factory settings. */
+  homeSpaceSupported?: boolean;
+  /** Initial stage from the same gated settings read as projectId. */
+  initialStage?: FactoryStage;
   /** The caller's level on the project, as its Factory settings report it, once read. */
   permissionLevel: number | null;
+  /** Review stage from the existing settings observer, withheld when access is refused. */
+  reviewStage?: string | null;
+  /** Mandate from the same settings observer, withheld when access is refused. */
+  mandate?: string;
   canCreateSession: boolean;
   owner: boolean;
   pending: boolean;
   error: Error | null;
   retry: () => void;
 } {
+  const [searchParams] = useSearchParams();
+  const requestedId = searchParams.get(PROJECT_ID_PARAM);
   const featureOn = useFactoryFeature();
   const serverInfo = useServerInfo();
   const ownerFeatureOn = isFeatureEnabled(serverInfo, "factory");
   const projects = useProjects({ enabled: featureOn });
+  const namedProject = useProjectNameResolution(projectName, projects.data);
   const ownProject = featureOn
-    ? projects.data?.find((project) => project.name === projectName)
+    ? requestedId
+      ? projects.data?.find((project) => project.id === requestedId)
+      : namedProject
     : undefined;
   const ownId = ownerFeatureOn ? (ownProject?.id ?? null) : null;
-  const lookShared = featureOn && projects.data !== undefined && ownProject === undefined;
-  const shared = useQuery({
-    queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
-    queryFn: () => findSharedProject(projectName),
-    enabled: lookShared,
-    retry: false,
-    staleTime: 30_000,
-  });
+  const lookShared =
+    featureOn && !requestedId && projects.data !== undefined && ownProject === undefined;
+  const shared = useQuery({ ...sharedProjectLookupOptions(projectName), enabled: lookShared });
   const sharedAmbiguous = shared.error instanceof AmbiguousFactoryProjectError;
   const sharedLookupFailed =
     lookShared &&
     shared.isError &&
     (shared.data === undefined || shared.data === null || sharedAmbiguous);
-  const candidateId = ownId ?? (lookShared && !sharedAmbiguous ? shared.data : null) ?? null;
+  const candidateId =
+    featureOn && ownProject?.factory_enabled !== false
+      ? (requestedId ?? ownId ?? (lookShared ? resolvedSharedProjectId(shared) : null))
+      : null;
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
     queryFn: () => readFactorySettings(candidateId!),
-    enabled: featureOn && candidateId !== null,
+    enabled: candidateId !== null && !projects.isPending,
     retry: false,
     staleTime: 30_000,
   });
   const unavailable = settings.error instanceof ApiError && settings.error.status === 404;
-  const denied =
-    settings.error instanceof ApiError && [401, 403, 404].includes(settings.error.status);
+  const unownedRequestedProject =
+    requestedId !== null && projects.data !== undefined && ownProject === undefined;
+  const denied = isLastingRefusal(settings.error);
   return {
     owner: ownProject !== undefined,
+    betaAvailable: featureOn && !denied && settings.data?.beta_available === true,
+    homeSpaceSupported:
+      featureOn && !denied && settings.data !== undefined && "home_space_id" in settings.data,
+    initialStage: featureOn && !denied ? settings.data?.stages.stages[0] : undefined,
     projectId: featureOn && settings.data !== undefined && !denied ? candidateId : null,
     // Session filing resolves personal project names, independently of ticket permissions.
     canCreateSession:
       serverInfo !== "loading" &&
-      (!featureOn ||
+      ((!featureOn && !requestedId) ||
         ownProject !== undefined ||
         (lookShared &&
           projects.isSuccess &&
@@ -126,17 +170,24 @@ export function useFactoryProject(projectName: string): {
       canEditBoard(settings.data.permission_level),
     permissionLevel:
       featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
+    reviewStage: featureOn && !denied ? settings.data?.review_stage : undefined,
+    mandate: featureOn && !denied ? settings.data?.mandate : undefined,
     pending:
       serverInfo === "loading" ||
       (featureOn &&
         (projects.isPending ||
           (lookShared && shared.isPending) ||
           (candidateId !== null && settings.isPending))),
-    error: featureOn
-      ? ((projects.data === undefined ? projects.error : null) ??
-        (sharedLookupFailed ? shared.error : null) ??
-        (!unavailable && (settings.data === undefined || denied) ? settings.error : null))
-      : null,
+    error:
+      requestedId && !featureOn && serverInfo !== "loading"
+        ? new Error("This shared project is unavailable.")
+        : featureOn
+          ? ((projects.data === undefined ? projects.error : null) ??
+            (sharedLookupFailed ? shared.error : null) ??
+            ((!unavailable || unownedRequestedProject) && (settings.data === undefined || denied)
+              ? settings.error
+              : null))
+          : null,
     retry: () => {
       if (projects.data === undefined && projects.isError) void projects.refetch();
       else if (sharedLookupFailed) void shared.refetch();

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { currentVisit } from "./workspaceHistory";
 import { placeIdentity, type WorkspacePlace } from "./workspacePlace";
-import type { WorkspaceTab } from "./workspaceTab";
+import type { TabBinding, WorkspaceTab } from "./workspaceTab";
 import {
   MAX_WORKSPACE_TABS,
   parseSessionState,
@@ -258,6 +258,24 @@ describe("opening", () => {
     expect(store.findTab("A")).toMatchObject({ place: file("b.ts") });
     expect(store.findTab("A")?.attention).toBeUndefined();
     expectInvariant(store);
+  });
+
+  it.each<[string, WorkspacePlace]>([
+    ["a space", { kind: "space", id: "board" }],
+    ["the Chrome browser", { kind: "chrome" }],
+  ])("opens %s in its own bound tab, which another place can't take over", async (_name, place) => {
+    const { store } = makeStore();
+    await store.open({ place }, { opener: "user" });
+    const tab = store.selectedTab()!;
+    expect(tab.binding).toEqual(place);
+    // The same place reuses its tab; a file opened over it gets its own.
+    await store.open({ place }, { opener: "user" });
+    expect(store.selectedTabId()).toBe(tab.id);
+    expect(
+      store.tabs().filter((other) => "place" in other && other.place.kind === place.kind),
+    ).toHaveLength(1);
+    await store.open({ place: file("a.ts") }, { opener: "user", disposition: "current" });
+    expect(store.findTab(tab.id)?.place).toEqual(place);
   });
 });
 
@@ -1036,16 +1054,32 @@ describe("pinned tabs", () => {
   });
 
   it.each([
-    ["an app in place", { kind: "changes" } as const],
-    ["a shell in its slot", { kind: "terminal", key: "k" } as const],
-  ])("keeps a pinned New tab pinned once it turns into %s", async (_name, place) => {
+    ["an app in place", { kind: "changes" } as const, true],
+    ["a shell in its slot", { kind: "terminal", key: "k" } as const, true],
+    ["the Chrome browser, which can't be pinned", { kind: "chrome" } as const, false],
+  ])("keeps a pinned New tab's pin once it turns into %s", async (_name, place, pinned) => {
     const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
     const { store } = makeStore({ initial: initial([a, blank], "N") });
     store.setPinned(["N"], true);
     const filled = store.fillNewTab("N", place)!;
-    expect(pinnedIds(store)).toEqual([filled]);
+    expect(pinnedIds(store)).toEqual(pinned ? [filled] : []);
     await store.closeOthers("A", () => undefined);
-    expect(order(store)).toEqual([filled, "A"]);
+    expect(order(store)).toEqual(pinned ? [filled, "A"] : ["A"]);
+    expectInvariant(store);
+  });
+
+  it("shows the open Chrome browser's tab from a New tab, rather than a second one", () => {
+    const chromeTab: WorkspaceTab = {
+      id: "C",
+      place: { kind: "chrome" },
+      binding: { kind: "chrome" },
+      openedBy: "user",
+    };
+    const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
+    const { store } = makeStore({ initial: initial([a, chromeTab, blank], "N") });
+    expect(store.fillNewTab("N", { kind: "chrome" })).toBe("C");
+    expect(order(store)).toEqual(["A", "C"]);
+    expect(store.selectedTabId()).toBe("C");
     expectInvariant(store);
   });
 
@@ -1359,6 +1393,91 @@ describe("restored resources", () => {
     await store.close("C");
     store.setSessionState("child", "gone");
     expect(store.reopenClosed()).toBeNull();
+  });
+});
+
+describe("space tabs", () => {
+  const board: WorkspaceTab = {
+    id: "S",
+    place: { kind: "space", id: "board" },
+    binding: { kind: "space", id: "board" },
+    openedBy: "restore",
+  };
+  const draft: WorkspaceTab = {
+    id: "D",
+    place: { kind: "space" },
+    binding: { kind: "space" },
+    openedBy: "user",
+  };
+
+  it("removes the tabs of spaces no longer shown, landing as a close, and can't reopen them", () => {
+    const { store } = makeStore({ initial: initial([files, board, draft], "S") });
+    store.removeSpaceTabs(["board", undefined]);
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F"]);
+    expect(store.selectedTabId()).toBe("F");
+    expect(store.reopenClosed()).toBeNull();
+    expectInvariant(store);
+  });
+
+  it("reopens a space tab the viewer closed", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    expect(store.findTab(store.reopenClosed()!)?.place).toEqual({ kind: "space", id: "board" });
+  });
+
+  it("puts a closed space tab back where it was, unselected, and takes it off the closed list", async () => {
+    const { store } = makeStore({ initial: initial([board, files], "F") });
+    await store.close("S");
+    expect(store.restoreClosedSpaceTab("board")).toBe(true);
+    const [restored, other] = store.tabs();
+    expect(restored).toMatchObject({ place: { kind: "space", id: "board" } });
+    expect(other.id).toBe("F");
+    expect(store.selectedTabId()).toBe("F");
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expectInvariant(store);
+  });
+
+  it("forgets the closed tab of a space no longer shown, so nothing brings it back", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    expect(store.snapshot().canReopen).toBe(true);
+    store.removeSpaceTabs(["board"]);
+    expect(store.snapshot().canReopen).toBe(false);
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.recentPlaces("F").map((recent) => recent.place.kind)).not.toContain("space");
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+  });
+
+  it("doesn't put a closed space tab back past the tab cap", async () => {
+    const many = Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, index) => ({
+      id: `t${index}`,
+      place: file(`f${index}.ts`),
+      openedBy: "restore" as const,
+    }));
+    const { store } = makeStore({ initial: initial([...many, board], "S") });
+    await store.close("S");
+    await store.open({ place: file("last.ts") }, { opener: "user", disposition: "background" });
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+
+  it("doesn't reopen or restore a closed space tab whose space has a tab again", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    await store.open(
+      { place: { kind: "space", id: "board" } },
+      { opener: "restore", disposition: "background", position: "end" },
+    );
+    // Neither Reopen closed tab nor the refused-hide restore brings back a second tab, and Reopen
+    // closed tab isn't offered.
+    expect(store.snapshot().canReopen).toBe(false);
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expect(store.tabs().filter((tab) => "place" in tab && tab.place.kind === "space")).toHaveLength(
+      1,
+    );
   });
 });
 
@@ -1842,5 +1961,156 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     expect(ids(store)).toEqual([newTabId, "P"]);
     expect(store.findTab(newTabId)?.place).toEqual(file("src/tree.ts"));
     expectInvariant(store);
+  });
+});
+
+describe("the Pull Requests app on the session's only pull request", () => {
+  const ONLY = "https://github.com/o/r/pull/7";
+  const appOnOnly: WorkspacePlace = {
+    kind: "pull",
+    url: ONLY,
+    view: "summary",
+    list: true,
+    app: true,
+  };
+  const blank: WorkspaceTab = { id: "N", place: { kind: "new" }, openedBy: "user" };
+  /** The place `id` reloads with, from the last save. */
+  const savedPlace = (save: ReturnType<typeof makeStore>["save"], id: string) => {
+    const saved = parseSessionState(JSON.parse(JSON.stringify(save.mock.lastCall![0])));
+    const tab = saved?.tabs.find((each) => each.id === id);
+    return tab && "place" in tab ? tab.place : undefined;
+  };
+
+  it("is still the app: opening the app again, by ⌘K or a New tab, finds its tab", async () => {
+    const { store, save } = makeStore({ initial: initial([files, pulls, blank], "P") });
+    await store.navigate("P", appOnOnly, { replace: true });
+    for (let time = 0; time < 2; time += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- each open follows the one before
+      const opened = await store.open(
+        { place: { kind: "pulls" } },
+        { opener: "user", disposition: "focus" },
+      );
+      expect(opened).toMatchObject({ ok: true, tabId: "P", created: false });
+    }
+    expect(store.fillNewTab("N", { kind: "pulls" })).toBe("P");
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F", "P"]);
+    // It reloads as the app.
+    expect(savedPlace(save, "P")).toEqual(appOnOnly);
+  });
+
+  it("keeps a pull request opened on its own apart from the app", async () => {
+    const { store } = makeStore({ initial: initial([files, pulls], "P") });
+    await store.navigate("P", appOnOnly, { replace: true });
+    const opened = await store.open(
+      { place: { kind: "pull", url: ONLY, view: "summary" } },
+      { opener: "user", disposition: "focus" },
+    );
+    expect(opened).toMatchObject({ ok: true, created: true });
+  });
+
+  it.each([
+    ["an unchosen list in another tab", initial([files, pulls], "F"), false],
+    ["the unchosen list on screen", initial([files, pulls], "P"), false],
+    ["the app's tab on its only pull request", initial([files, pulls], "F"), true],
+  ])(
+    "shows the list asked for from %s, marked so in its visit and its save",
+    async (_case, state, onOnly) => {
+      const { store, save } = makeStore({ initial: state });
+      if (onOnly) {
+        await store.navigate("P", appOnOnly, { replace: true });
+        store.select("F");
+      }
+      const visits = store.history.serialize().visits.length;
+      await store.open(
+        { place: { kind: "pulls", chosen: true } },
+        { opener: "user", disposition: "focus" },
+      );
+      const chosen = { kind: "pulls", chosen: true };
+      expect(store.selectedTabId()).toBe("P");
+      expect(store.findTab("P")?.place).toEqual(chosen);
+      expect(currentVisit(store.history.state)?.place).toEqual(chosen);
+      // The list on screen is marked in place, with no step of its own.
+      if (state.selectedTabId === "P")
+        expect(store.history.serialize().visits).toHaveLength(visits);
+      expect(savedPlace(save, "P")).toEqual(chosen);
+      expectInvariant(store);
+    },
+  );
+});
+
+describe("the Chrome browser tab", () => {
+  const chrome: WorkspaceTab = {
+    id: "B",
+    place: { kind: "chrome" },
+    binding: { kind: "chrome" },
+    openedBy: "user",
+  };
+
+  const chat: WorkspaceTab = {
+    id: "C",
+    place: { kind: "chat", id: "child" },
+    binding: { kind: "chat", id: "child", draftKey: "child" },
+    openedBy: "user",
+  };
+  const many = Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, index) => ({
+    id: `t${index}`,
+    place: file(`f${index}.ts`),
+    openedBy: "restore" as const,
+  }));
+  const noChrome = (binding: TabBinding) => binding.kind !== "chrome";
+  type Store = ReturnType<typeof makeStore>["store"];
+  it.each<[string, WorkspaceTab[], (store: Store) => unknown, boolean]>([
+    ["a closed tab that can show", [files, pulls], () => {}, true],
+    ["a closed Chrome browser tab the check refuses", [files, chrome], () => {}, false],
+    [
+      "a closed side chat whose session is gone",
+      [files, chat],
+      (store) => store.setSessionState("child", "gone"),
+      false,
+    ],
+    [
+      "a full strip",
+      [files, ...many],
+      (store) =>
+        store.open({ place: file("last.ts") }, { opener: "user", disposition: "background" }),
+      false,
+    ],
+  ])("agrees with Reopen on %s", async (_name, tabs, after, reopens) => {
+    const { store } = makeStore({ initial: initial(tabs, tabs[1].id) });
+    store.setShowsClosed(noChrome);
+    await store.close(tabs[1].id);
+    // The strip fills, or the chat's session goes, after the close.
+    await after(store);
+    expect(store.snapshot().canReopen).toBe(reopens);
+    expect(store.reopenClosed() !== null).toBe(reopens);
+  });
+
+  it("publishes whether Reopen can bring a tab back as a host's check comes and goes", async () => {
+    const { store } = makeStore({ initial: initial([files, chrome], "B") });
+    await store.close("B");
+    // Record canReopen at each notification.
+    const heard: boolean[] = [];
+    store.subscribe(() => heard.push(store.snapshot().canReopen));
+    const stop = store.setShowsClosed(noChrome);
+    stop();
+    expect(heard).toEqual([false, true]);
+  });
+
+  it("discards its tab as a close lands, with nothing to reopen", () => {
+    const { store } = makeStore({ initial: initial([files, chrome], "B") });
+    store.discard("B");
+    expect(store.tabs().map((tab) => tab.id)).toEqual(["F"]);
+    expect(store.selectedTabId()).toBe("F");
+    expect(store.snapshot().canReopen).toBe(false);
+    expectInvariant(store);
+  });
+
+  it("reopens a closed Chrome browser tab only while there's no other", async () => {
+    const { store } = makeStore({ initial: initial([files, chrome], "B") });
+    await store.close("B");
+    await store.open({ place: { kind: "chrome" } }, { opener: "user" });
+    expect(store.snapshot().canReopen).toBe(false);
+    await store.close(store.selectedTabId()!);
+    expect(store.findTab(store.reopenClosed()!)?.place).toEqual({ kind: "chrome" });
   });
 });

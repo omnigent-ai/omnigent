@@ -76,6 +76,23 @@ describe("useApproveHotkey", () => {
     expect(submitApproval).not.toHaveBeenCalled();
   });
 
+  it.each(["claude_native_mcp_elicitation", "claude_sdk_mcp_elicitation"])(
+    "does not accept a %s URL request with the approval chord",
+    (policyName) => {
+      blocks = [
+        {
+          ...pending,
+          requestedSchema: {},
+          policyName,
+          url: "https://example.com/authorize",
+        },
+      ];
+      renderHook(() => useApproveHotkey(true));
+      press();
+      expect(submitApproval).not.toHaveBeenCalled();
+    },
+  );
+
   it("does not reach past a form to accept an older binary prompt", () => {
     // The newest prompt is the one on screen. Accepting an older one while
     // someone fills in a form approves something they cannot see.
@@ -110,6 +127,13 @@ describe("useApproveHotkey", () => {
     renderHook(() => useApproveHotkey(true));
     press();
     expect(submitApproval).toHaveBeenCalledWith("e1", "accept");
+  });
+
+  it("does not accept a pending approval when disabled", () => {
+    blocks = [pending];
+    renderHook(() => useApproveHotkey(true, true));
+    press();
+    expect(submitApproval).not.toHaveBeenCalled();
   });
 
   it("Cmd+Enter accepts the pending approval (macOS)", () => {
@@ -405,6 +429,20 @@ describe("useApproveHotkey Esc", () => {
     } finally {
       window.removeEventListener("keydown", onWindowEscape);
     }
+  });
+
+  it("leaves Escape to a panel covering an inert one, as a tool covering a ticket's chat", () => {
+    blocks = [pending];
+    renderHook(() => useApproveHotkey(true));
+    document.body.innerHTML =
+      '<aside data-escape-owner="" inert><button>Covered</button></aside>' +
+      '<section data-escape-owner=""><button>Team</button></section>';
+    pressEscapeFrom(screen.getByRole("button", { name: "Team" }));
+    expect(submitApproval).not.toHaveBeenCalled();
+    // The inert panel alone doesn't hold Escape, so without the covering owner it declines.
+    document.querySelector("section")!.removeAttribute("data-escape-owner");
+    pressEscapeFrom(screen.getByRole("button", { name: "Team" }));
+    expect(submitApproval).toHaveBeenCalledWith("e1", "decline");
   });
 
   it("embedded, declines only for Escape pressed inside the app", () => {

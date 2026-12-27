@@ -214,6 +214,12 @@ function openDiffOptions(scope: HTMLElement = document.body) {
   return screen.getByRole("menu", { name: "Diff options" });
 }
 
+/** Opens a toolbar's Diff options panel of view settings, outside a gathered narrow review. */
+function openDiffOptionsPanel(scope: HTMLElement = document.body) {
+  fireEvent.click(within(scope).getByRole("button", { name: "Diff options" }));
+  return screen.getByRole("dialog", { name: "Diff options" });
+}
+
 const lineScrolls = () => codeView.scrolls.filter((target) => target.type === "line");
 
 // Every case starts from the same state, whatever order the cases run in.
@@ -377,6 +383,39 @@ describe("DiffReview placement", () => {
   });
 });
 
+describe("DiffReview rendered files", () => {
+  it("reports the files it renders as the reader scrolls, once per change", async () => {
+    const paths = ["src/a.ts", "src/b.ts", "src/c.ts"];
+    const onRenderedFilesChange = vi.fn();
+    const shown = (...shownPaths: string[]) => (
+      <DiffReview
+        {...props(ready, {
+          files: paths.map((path) => reviewFile(path, "modified", { additions: 1, deletions: 1 })),
+          contents: new Map(shownPaths.map((path) => [path, contentFor(path)])),
+          revealPath: paths[0]!,
+          onRenderedFilesChange,
+        })}
+      />
+    );
+    const view = render(shown("src/a.ts", "src/b.ts"));
+    await settle();
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+    expect(onRenderedFilesChange.mock.calls).toEqual([[["src/a.ts", "src/b.ts"]]]);
+
+    // The same files on screen report nothing new; another one does.
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+    view.rerender(shown("src/b.ts", "src/c.ts"));
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+    expect(onRenderedFilesChange.mock.calls).toEqual([
+      [["src/a.ts", "src/b.ts"]],
+      [["src/b.ts", "src/c.ts"]],
+    ]);
+  });
+});
+
 describe("DiffReview layout", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -422,18 +461,22 @@ describe("DiffReview toolbar", () => {
       />,
     );
     const toolbar = screen.getByRole("toolbar", { name: "Diff review" });
-    fireEvent.click(within(toolbar).getByRole("button", { name: "Switch to split view" }));
-    // Wrapping sits in the Diff options menu, not as a toolbar button.
-    expect(within(toolbar).queryByRole("button", { name: "Wrap lines" })).toBeNull();
-    openDiffOptions(toolbar);
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Wrap long lines" }));
-    fireEvent.click(within(toolbar).getByRole("button", { name: "Hide whitespace changes" }));
+    // The view settings sit in the Diff options panel, not as toolbar buttons.
+    for (const name of ["Switch to split view", "Hide whitespace changes", "Wrap lines"]) {
+      expect(within(toolbar).queryByRole("button", { name })).toBeNull();
+    }
+    const panel = openDiffOptionsPanel(toolbar);
+    fireEvent.click(within(panel).getByRole("radio", { name: "Side by side" }));
+    fireEvent.click(within(panel).getByRole("switch", { name: "Wrap long lines" }));
+    fireEvent.click(within(panel).getByRole("switch", { name: "Hide whitespace changes" }));
+    // The panel stays open while its settings change.
+    expect(screen.getByRole("dialog", { name: "Diff options" })).toBeVisible();
     expect(onLayoutChange).toHaveBeenCalledWith("split");
     expect(onWrapLinesChange).toHaveBeenCalledWith(true);
     expect(onIgnoreWhitespaceChange).toHaveBeenCalledWith(true);
   });
 
-  it("shows each setting's state as a pressed button", () => {
+  it("shows each setting's state in the Diff options panel", () => {
     render(
       <DiffReview
         {...props(ready, {
@@ -446,23 +489,25 @@ describe("DiffReview toolbar", () => {
         })}
       />,
     );
-    for (const name of ["Switch to unified view", "Show whitespace changes"]) {
-      expect(screen.getByRole("button", { name })).toHaveAttribute("aria-pressed", "true");
+    const panel = openDiffOptionsPanel();
+    expect(within(panel).getByRole("radio", { name: "Side by side" })).toBeChecked();
+    expect(within(panel).getByRole("radio", { name: "Inline" })).not.toBeChecked();
+    for (const name of ["Hide whitespace changes", "Wrap long lines"]) {
+      expect(within(panel).getByRole("switch", { name })).toBeChecked();
     }
-    openDiffOptions();
-    expect(screen.getByRole("menuitemcheckbox", { name: "Wrap long lines" })).toBeChecked();
   });
 
   it("hides the layout choice while too narrow to split, keeping the saved layout", () => {
     const resize = installResizableWidth(600);
     const onLayoutChange = vi.fn();
     render(<DiffReview {...props(ready, { layout: "split", onLayoutChange })} />);
-    const toggle = () => screen.queryByRole("button", { name: "Switch to unified view" });
-    expect(toggle()).toBeNull();
+    const panel = openDiffOptionsPanel();
+    const choice = () => within(panel).queryByRole("radiogroup", { name: "Diff layout" });
+    expect(choice()).toBeNull();
     resize(900);
-    expect(toggle()).toBeInTheDocument();
+    expect(choice()).toBeInTheDocument();
     resize(600);
-    expect(toggle()).toBeNull();
+    expect(choice()).toBeNull();
     expect(onLayoutChange).not.toHaveBeenCalled();
   });
 
@@ -484,14 +529,15 @@ describe("DiffReview toolbar", () => {
       within(menu)
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
-    ).toEqual(["Skip test files", "Hide whitespace changes", "Collapse all files"]);
+    ).toEqual(["Skip test files", "Collapse all files"]);
     // A toggle keeps the menu open and shows the setting's new action.
-    fireEvent.click(within(menu).getByRole("menuitem", { name: "Hide whitespace changes" }));
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Skip test files" }));
     expect(screen.getByRole("menu")).toBeInTheDocument();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
-    // Wrapping and sorting keep their own menu while narrow.
-    openDiffOptions(toolbar);
-    fireEvent.click(screen.getByRole("menuitemcheckbox", { name: "Wrap long lines" }));
+    // The view settings keep their own panel while narrow.
+    const panel = openDiffOptionsPanel(toolbar);
+    expect(within(panel).getByRole("switch", { name: "Hide whitespace changes" })).toBeVisible();
+    fireEvent.click(within(panel).getByRole("switch", { name: "Wrap long lines" }));
     expect(onWrapLinesChange).toHaveBeenCalledWith(true);
 
     resize(900);
@@ -598,14 +644,17 @@ describe("DiffReview toolbar", () => {
     const view = render(<DiffReview {...sizedProps} />);
     expect(shownOrder()).toEqual(["diff:big/b.ts", "diff:a.ts", "diff:c.ts"]);
 
-    // The menu is named after its button, so a screen reader says what opened.
-    expect(openDiffOptions()).toBeVisible();
-    expect(screen.getByRole("menuitemradio", { name: "By path" })).toBeChecked();
-    fireEvent.click(screen.getByRole("menuitemradio", { name: "By size, largest first" }));
+    // The panel is named after its button, so a screen reader says what opened.
+    const panel = openDiffOptionsPanel();
+    expect(panel).toBeVisible();
+    expect(within(panel).getByRole("radio", { name: "By path" })).toBeChecked();
+    // The segment reads short, and keeps the choice's full name.
+    const bySize = within(panel).getByRole("radio", { name: "By size, largest first" });
+    expect(bySize).toHaveTextContent("By size");
+    fireEvent.click(bySize);
     expect(shownOrder()).toEqual(["diff:big/b.ts", "diff:c.ts", "diff:a.ts"]);
     // Wrapping is untouched by sorting.
-    openDiffOptions();
-    expect(screen.getByRole("menuitemcheckbox", { name: "Wrap long lines" })).not.toBeChecked();
+    expect(within(panel).getByRole("switch", { name: "Wrap long lines" })).not.toBeChecked();
     expect(onWrapLinesChange).not.toHaveBeenCalled();
 
     // Another review opened later starts in the order chosen here.
@@ -643,15 +692,17 @@ describe("DiffReview toolbar", () => {
     expect(
       codeView.items.filter((item) => item.id.startsWith("diff:")).map((item) => item.id),
     ).toEqual(["diff:z.ts", "diff:a.ts"]);
-    openDiffOptions();
-    expect(screen.getByRole("menuitemradio", { name: "By size, largest first" })).toBeChecked();
+    const panel = openDiffOptionsPanel();
+    expect(within(panel).getByRole("radio", { name: "By size, largest first" })).toBeChecked();
   });
 
   it("leaves out the controls a source doesn't offer", () => {
     render(<DiffReview {...props(ready)} />);
-    expect(screen.queryByRole("button", { name: "Switch to split view" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Wrap lines" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Hide whitespace changes" })).toBeNull();
+    // Diff options keeps only what the source offers: here, sorting.
+    const panel = openDiffOptionsPanel();
+    expect(within(panel).getByRole("radiogroup", { name: "Sort changed files" })).toBeVisible();
+    expect(within(panel).queryByRole("radiogroup", { name: "Diff layout" })).toBeNull();
+    expect(within(panel).queryAllByRole("switch")).toEqual([]);
   });
 
   it("offers the same commands in ⌘K under the source's heading, and withdraws them on unmount", () => {
@@ -668,6 +719,7 @@ describe("DiffReview toolbar", () => {
       "Filter changed files",
       "Show changes by language",
       "Show hidden matches",
+      "Viewed files",
       "Test files",
       "Wrap long lines",
       "Sort changed files",
@@ -738,9 +790,15 @@ describe("DiffReview changed-files tree", () => {
     expect(toggle).not.toHaveAttribute("aria-haspopup");
     expect(toggle).not.toHaveAttribute("aria-expanded");
     expect(toggle).not.toHaveAttribute("aria-controls");
-    // The toggle sits over the tree, and what changed reads first.
+    // The toggle sits over the tree; the filters lead, so they keep their place as counts change.
     expect(toolbar.lastElementChild).toContainElement(toggle);
-    expect(toolbar.firstElementChild).toBe(screen.getByTestId("diff-review-file-count"));
+    expect([...toolbar.children].slice(0, 5)).toEqual([
+      screen.getByRole("button", { name: "Filter changed files" }),
+      screen.getByRole("button", { name: "Skip test files" }),
+      screen.getByRole("button", { name: "Collapse all files" }),
+      toolbar.querySelector('[data-slot="separator"]'),
+      screen.getByTestId("diff-review-file-count"),
+    ]);
     const column = document.querySelector("[data-diff-review-tree-column]")!;
     const content = document.querySelector("[data-diff-review-content]")!;
     // Showing or hiding a tree at the right leaves the code's left edge where it is.
@@ -949,8 +1007,17 @@ describe("DiffReview source layer", () => {
     const hovered = () => ({ lineNumber: 4, side: "deletions" });
     recorded().renderGutterUtility!(hovered, diffItem());
     expect(renderGutterUtility).toHaveBeenCalledWith(hovered, PATH);
-    render(<TooltipProvider>{recorded().renderHeaderMetadata!(diffItem())}</TooltipProvider>);
-    expect(screen.getByText(`extras for ${PATH}`)).toBeInTheDocument();
+    // The extras end the title, before the library's line counts, so those line up across files.
+    const header = render(
+      <TooltipProvider>{recorded().renderHeaderFilenameSuffix!(diffItem())}</TooltipProvider>,
+    );
+    expect(within(header.container).getByText(`extras for ${PATH}`)).toBeInTheDocument();
+    header.unmount();
+    const metadata = render(
+      <TooltipProvider>{recorded().renderHeaderMetadata!(diffItem())}</TooltipProvider>,
+    );
+    expect(within(metadata.container).queryByText(`extras for ${PATH}`)).toBeNull();
+    metadata.unmount();
     expect(screen.getByRole("button", { name: "Next conversation" })).toBeInTheDocument();
     expect(screen.getByText("Earlier conversations")).toBeInTheDocument();
     // The source's footer comes before the end space, so it stays reachable.
@@ -1131,6 +1198,25 @@ describe("DiffReview rich Markdown diff", () => {
     releasePresentation();
     await settle();
     expect(item().type).toBe("file");
+  });
+
+  it("keeps an added or deleted Markdown file's mark beside its chevron in the rich diff", () => {
+    const prefix = () =>
+      within(render(<div>{codeView.props!.renderHeaderPrefix!(item())}</div>).container);
+    for (const [change, label] of [
+      ["added", "Added"],
+      ["deleted", "Deleted"],
+    ] as const) {
+      render(<DiffReview {...markdownProps({ files: [reviewFile(MARKDOWN, change)] })} />);
+      // The source diff's own header icon shows the change, so the prefix adds none.
+      expect(prefix().queryByRole("img")).toBeNull();
+      clickRichToggle();
+      expect(item().type).toBe("file");
+      expect(prefix().getByRole("img", { name: label })).toBeInTheDocument();
+      expect(prefix().getByRole("button", { name: `Collapse ${MARKDOWN}` })).toBeInTheDocument();
+      cleanup();
+      window.localStorage.clear();
+    }
   });
 
   it("switches a Markdown file to its rendered diff from the header and back", async () => {
@@ -1376,6 +1462,41 @@ describe("the current file's actions in ⌘K", () => {
       available: false,
       reason: "It was deleted.",
     });
+  });
+
+  it("selects the file the reader scrolls to in the tree, its header pinned at the top", async () => {
+    HTMLElement.prototype.scrollBy = () => undefined;
+    render(<DiffReview {...twoFiles()} />);
+    const selected = async (path: string) =>
+      (await findTreeRow(path)).getAttribute("aria-selected") === "true";
+    await waitFor(async () => expect(await selected(FIRST)).toBe(true));
+
+    // The second file's header reaches the viewport's top.
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const item = this.dataset.reviewItem ?? "";
+      const [top, bottom] = item.endsWith(FIRST)
+        ? [-400, -5]
+        : item.endsWith(SECOND)
+          ? [-5, 600]
+          : [0, 600];
+      return {
+        top,
+        bottom,
+        left: 0,
+        right: 0,
+        width: 0,
+        height: bottom - top,
+        x: 0,
+        y: top,
+      } as DOMRect;
+    });
+    fireEvent.scroll(screen.getByTestId("code-view"));
+    await settle();
+
+    await waitFor(async () => expect(await selected(SECOND)).toBe(true));
+    expect(await selected(FIRST)).toBe(false);
   });
 
   const folderCommands = () =>
@@ -1773,6 +1894,82 @@ describe("file headers", () => {
     expect(itemFor(SECOND).collapsed).toBe(false);
   });
 
+  it("hides the files marked viewed from the filter menu, which is on by default", () => {
+    render(<DiffReview {...review()} />);
+    const listed = () =>
+      codeView.items.filter((item) => item.id.startsWith("diff:")).map((item) => item.id);
+    clickViewed(SECOND);
+    expect(listed()).toEqual([`diff:${FIRST}`, `diff:${SECOND}`]);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Filter changed files" }), {
+      button: 0,
+    });
+    const showViewed = screen.getByRole("menuitemcheckbox", { name: /^Show viewed files/ });
+    expect(showViewed).toBeChecked();
+    expect(showViewed).toHaveTextContent("Show viewed files1");
+    fireEvent.click(showViewed);
+    expect(listed()).toEqual([`diff:${FIRST}`]);
+    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent(
+      "1 / 2 viewed · 1 shown",
+    );
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    expect(screen.getByRole("button", { name: "Filter changed files" })).toHaveAttribute(
+      "data-state",
+      "on",
+    );
+  });
+
+  it("keeps a file marked while viewed files are hidden listed, folded, until a filter changes", () => {
+    render(<DiffReview {...review()} />);
+    const listed = () =>
+      codeView.items.filter((item) => item.id.startsWith("diff:")).map((item) => item.id);
+    const viewedFiles = () => settingIn(toolbarCommandGroups()[0]!.commands, "Viewed files");
+    act(() => void chooseSettingValue(viewedFiles(), "Hide"));
+    // The reader marks the file they're on: it folds but stays where it is.
+    clickViewed(FIRST);
+    expect(listed()).toEqual([`diff:${FIRST}`, `diff:${SECOND}`]);
+    expect(itemFor(FIRST).collapsed).toBe(true);
+    expect(viewedToggle(FIRST)).toHaveAttribute("aria-pressed", "true");
+    clickViewed(SECOND);
+    expect(listed()).toEqual([`diff:${FIRST}`, `diff:${SECOND}`]);
+    // Changing a filter applies it to every viewed file.
+    act(() => void chooseSettingValue(viewedFiles(), "Show"));
+    act(() => void chooseSettingValue(viewedFiles(), "Hide"));
+    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent(
+      "2 / 2 viewed · 0 shown",
+    );
+  });
+
+  it("keeps every file Mark all marks while viewed files are hidden listed, folded, as one", () => {
+    render(<DiffReview {...review({ commandHeading: "Changes" })} />);
+    const listed = () =>
+      codeView.items.filter((item) => item.id.startsWith("diff:")).map((item) => item.id);
+    const viewedFiles = () => settingIn(toolbarCommandGroups()[0]!.commands, "Viewed files");
+    act(() => void chooseSettingValue(viewedFiles(), "Hide"));
+    act(() => paletteCommand("mark-all-viewed")!.run());
+    expect(listed()).toEqual([`diff:${FIRST}`, `diff:${SECOND}`]);
+    expect(itemFor(FIRST).collapsed).toBe(true);
+    expect(itemFor(SECOND).collapsed).toBe(true);
+    act(() => void chooseSettingValue(viewedFiles(), "Show"));
+    act(() => void chooseSettingValue(viewedFiles(), "Hide"));
+    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent(
+      "2 / 2 viewed · 0 shown",
+    );
+  });
+
+  it("offers Viewed files in ⌘K wherever files can be marked, without the filter commands", () => {
+    // A pull request's review marks files viewed but offers no generated or language rows.
+    render(<DiffReview {...review({ presentation: {} })} />);
+    const listed = () =>
+      codeView.items.filter((item) => item.id.startsWith("diff:")).map((item) => item.id);
+    const commands = () => toolbarCommandGroups()[0]!.commands;
+    expect(commands().map((command) => command.label)).not.toContain("Generated files");
+    clickViewed(SECOND);
+    expectSetting(commands(), "Viewed files", { current: "Show", choices: ["Show", "Hide"] });
+    act(() => void chooseSettingValue(settingIn(commands(), "Viewed files"), "Hide"));
+    expect(listed()).toEqual([`diff:${FIRST}`]);
+    expectSetting(commands(), "Viewed files", { current: "Hide" });
+  });
+
   it("leaves a viewed file out of the toolbar's line counts, and counts it again once cleared", () => {
     render(<DiffReview {...review()} />);
     const lineCounts = () => screen.getByTestId("diff-review-line-counts");
@@ -1996,21 +2193,36 @@ describe("an opt-in presentation", () => {
     expect(given.setFiltersOpen).toBeTypeOf("function");
   });
 
-  it("marks added and deleted files by icon only with fileBadges icons", () => {
-    const added = props(ready, {
-      files: [reviewFile(PATH, "added", { additions: 1, deletions: 0 })],
-    });
+  it("marks added and deleted files by their icon alone, with no label beside the counts", () => {
     const header = () =>
       render(
         <TooltipProvider>
           {codeView.props?.renderHeaderMetadata?.(codeView.items[0])}
         </TooltipProvider>,
       ).container;
-    render(<DiffReview {...added} />);
-    expect(header()).toHaveTextContent("Added");
-    cleanup();
-    render(<DiffReview {...added} presentation={{ fileBadges: "icons" }} />);
-    expect(header()).not.toHaveTextContent("Added");
+    for (const change of ["added", "deleted"] as const) {
+      render(<DiffReview {...props(ready, { files: [reviewFile(PATH, change)] })} />);
+      expect(header()).not.toHaveTextContent(/Added|Deleted/);
+      cleanup();
+    }
+  });
+
+  it("keeps an added or deleted file's mark in a header with no diff to draw", () => {
+    const prefix = () =>
+      render(<div>{codeView.props?.renderHeaderPrefix?.(codeView.items[0])}</div>).container;
+    // An added binary file, and a deleted one whose diff is still loading.
+    const cases = [
+      { file: reviewFile(PATH, "added", { isBinary: true }), content: ready, label: "Added" },
+      { file: reviewFile(PATH, "deleted"), content: loading, label: "Deleted" },
+    ];
+    for (const { file, content, label } of cases) {
+      render(<DiffReview {...props(content, { files: [file] })} />);
+      expect(within(prefix()).getByRole("img", { name: label })).toBeInTheDocument();
+      cleanup();
+    }
+    // A modified file's placeholder keeps the plain spacer.
+    render(<DiffReview {...props(loading, { files: [reviewFile(PATH, "modified")] })} />);
+    expect(within(prefix()).queryByRole("img")).toBeNull();
   });
 
   it("uses its code size and line height, and the Appearance font's without", () => {

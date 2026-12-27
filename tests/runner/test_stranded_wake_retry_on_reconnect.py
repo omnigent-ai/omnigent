@@ -153,6 +153,9 @@ async def test_reconnect_redelivers_wake_stranded_by_server_outage(
                 f"Expected exactly one re-delivered wake, got "
                 f"{len(server_client.delivered_posts)}."
             )
+            # Reconnect must reuse the failed trigger's identity, not mint a second message.
+            retried = server_client.failed_posts + server_client.delivered_posts
+            assert len({post["data"]["stable_id"] for post in retried}) == 1
             notice_text = str(server_client.delivered_posts[0])
             assert "waiting in inbox" in notice_text, (
                 f"Re-delivered POST is not a wake notice: {notice_text!r}"

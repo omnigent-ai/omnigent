@@ -159,6 +159,13 @@ export function createGitHubPollIdle({
     return isIdle() ? IDLE_POLL_FACTOR : 1;
   }
 
+  /** Stop holding `poll`, as when it no longer follows idle pacing: input won't read it. */
+  function forget(poll: HeldPoll): void {
+    polling.release(poll);
+    slowed.release(poll);
+    due.delete(poll);
+  }
+
   /** Back to how a fresh page starts, for tests, which share this module across a whole file. */
   function resetForTests() {
     lifecycle += 1;
@@ -177,7 +184,7 @@ export function createGitHubPollIdle({
     lastInputAt = 0;
   }
 
-  return { pollFactor, factor, subscribe, resetForTests };
+  return { pollFactor, factor, subscribe, forget, resetForTests };
 }
 
 export type GitHubPollIdle = ReturnType<typeof createGitHubPollIdle>;

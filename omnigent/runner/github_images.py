@@ -45,12 +45,17 @@ _HOP_TIMEOUT_SECONDS = 10.0
 # Reading the account's token shares the gh deadline other PR actions use.
 _READ_TOKEN_SECONDS = 15.0
 _REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-# Where github.com's attachment URLs redirect: signed, short-lived image URLs.
-_GITHUB_SIGNED_IMAGE_HOST = "private-user-images.githubusercontent.com"
+# Where github.com's attachment URLs redirect: signed, short-lived image URLs, on its private
+# image host or, for a public repository's attachments, its user-asset bucket on S3.
+_GITHUB_SIGNED_IMAGE_HOSTS = frozenset(
+    {
+        "private-user-images.githubusercontent.com",
+        "github-production-user-asset-6210df.s3.amazonaws.com",
+    }
+)
 # Encoded dots and slashes in the path could reach one the allowlist never checked. A query
 # may carry them: GitHub's signed image URLs do.
 _ENCODED_TRAVERSAL = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
-_UNKNOWN_HOST = "Sign in to this GitHub host with gh, or set GH_HOST to it, before viewing its PRs"
 _AUTHENTICATION_TIMED_OUT = "GitHub authentication timed out. Try again."
 _IMAGE_MESSAGES = {
     "host_not_allowed": "GitHub won't show images from that address.",
@@ -150,14 +155,15 @@ def _redirect_target(current: httpx.URL, location: str, pr_host: str) -> httpx.U
 def _signed_image_url(url: httpx.URL, pr_host: str) -> bool:
     """Whether ``url`` is on the signed image host ``pr_host``'s attachments redirect to.
 
-    That is ``private-user-images.githubusercontent.com`` for github.com. An Enterprise
+    For github.com that is ``private-user-images.githubusercontent.com`` or its user-asset
+    bucket, ``github-production-user-asset-6210df.s3.amazonaws.com``. An Enterprise
     Server serves them from ``media.<host>``, or under ``/storage/user/`` on itself.
     """
     host = url.raw_host.decode("ascii", "replace")
     if not _plain_hostname(host):
         return False
     if pr_host == "github.com":
-        return host == _GITHUB_SIGNED_IMAGE_HOST
+        return host in _GITHUB_SIGNED_IMAGE_HOSTS
     if host == pr_host:
         return url.raw_path.split(b"?", 1)[0].startswith(b"/storage/user/")
     return host == f"media.{pr_host}"
@@ -374,7 +380,7 @@ def read_pull_request_image(
     """
     url = checked_image_url(image_url, reference.host)
     if not github._known_github_host(reference.host):
-        raise ValueError(_UNKNOWN_HOST)
+        raise ValueError(github.unknown_github_host_message(reference.host))
     with (
         github._one_pr_account(root, reference, timed_out=_AUTHENTICATION_TIMED_OUT),
         github._gh_deadline_scope(time.monotonic() + _READ_TOKEN_SECONDS),

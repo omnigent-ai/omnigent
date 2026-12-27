@@ -30,12 +30,15 @@ def _load_setup_module() -> ModuleType:
     setuptools_command = ModuleType("setuptools.command")
     setuptools_build_py = ModuleType("setuptools.command.build_py")
     setuptools_build_py.build_py = type("build_py", (), {})  # type: ignore[attr-defined]
+    setuptools_sdist = ModuleType("setuptools.command.sdist")
+    setuptools_sdist.sdist = type("sdist", (), {})  # type: ignore[attr-defined]
     with mock.patch.dict(
         sys.modules,
         {
             "setuptools": setuptools,
             "setuptools.command": setuptools_command,
             "setuptools.command.build_py": setuptools_build_py,
+            "setuptools.command.sdist": setuptools_sdist,
         },
     ):
         spec.loader.exec_module(module)

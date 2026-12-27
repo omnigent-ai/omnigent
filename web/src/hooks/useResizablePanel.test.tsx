@@ -248,3 +248,33 @@ describe("useResizablePanel persistence", () => {
     restored.unmount();
   });
 });
+
+describe("useResizablePanel separator", () => {
+  it("reports its current width as the separator value before its bounds are measured", () => {
+    const { result } = renderHook(() => useResizablePanel(true, 50, 200, "pushPanelWidthPx"));
+
+    const {
+      "aria-valuemin": min,
+      "aria-valuenow": now,
+      "aria-valuemax": max,
+    } = result.current.handleProps;
+    expect(now).toBe(result.current.panelWidth);
+    expect(min).toEqual(expect.any(Number));
+    expect(max).toEqual(expect.any(Number));
+    expect(Number(min)).toBeLessThanOrEqual(Number(now));
+    expect(Number(now)).toBeLessThanOrEqual(Number(max));
+  });
+
+  it("keeps the reported range ordered when the window is narrower than the minimum", () => {
+    setInnerWidth(600);
+    const { result } = renderHook(() => useResizablePanel(true, 50, 720, "pushPanelWidthPx"));
+    const {
+      "aria-valuemin": min,
+      "aria-valuenow": now,
+      "aria-valuemax": max,
+    } = result.current.handleProps;
+
+    expect(Number(min)).toBeLessThanOrEqual(Number(now));
+    expect(Number(now)).toBeLessThanOrEqual(Number(max));
+  });
+});

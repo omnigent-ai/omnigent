@@ -11,6 +11,8 @@ import {
   GitPullRequestIcon,
   ListChecksIcon,
   GlobeIcon,
+  MonitorPlayIcon,
+  PanelsTopLeftIcon,
   MessageSquarePlusIcon,
   SquareTerminalIcon,
   TextSearchIcon,
@@ -29,6 +31,7 @@ import {
   shellChoiceEntries,
   type NewTabAction,
   type NewTabEntry,
+  type NewTabSpace,
 } from "./newTabEntries";
 import type { WorkspacePlace } from "./workspacePlace";
 
@@ -42,7 +45,9 @@ const ICONS: Record<string, LucideIcon> = {
   tasks: ListChecksIcon,
   "side-chat": MessageSquarePlusIcon,
   browser: GlobeIcon,
+  "chrome-browser": MonitorPlayIcon,
   search: TextSearchIcon,
+  space: PanelsTopLeftIcon,
 };
 
 export type NewTabPlace = Extract<WorkspacePlace, { kind: "new" }>;
@@ -101,6 +106,8 @@ export interface NewTabPageProps {
   commands: readonly WorkspaceCommand[];
   /** Whether "Search text" can open the workspace text search on this session. */
   textSearch: boolean;
+  /** New space and the spaces the session can show, where the server has spaces. */
+  spaces?: readonly NewTabSpace[];
   /** Open the workspace text search; this tab stays as it is. */
   onTextSearch: () => void;
   /** Show `place` in this tab, such as the Files tree or a blank browser page. */
@@ -127,12 +134,18 @@ interface PageState {
 
 const FRESH_PAGE: PageState = { query: "", activeId: null };
 
+function iconIdOf(id: string): string {
+  if (id.startsWith("shell:")) return "terminal";
+  if (id.startsWith("space:")) return "space";
+  return id;
+}
+
 function toItem(
   entry: NewTabEntry,
   grouped = false,
   sandbox: SandboxResumeStatus = "none",
 ): QuickPickItem<PageAction> {
-  const Icon = ICONS[entry.id.startsWith("shell:") ? "terminal" : entry.id] ?? SquareTerminalIcon;
+  const Icon = ICONS[iconIdOf(entry.id)] ?? SquareTerminalIcon;
   const shortcut = entry.shortcut ? shortcutKeys(entry.shortcut) : undefined;
   return {
     id: entry.id,
@@ -173,6 +186,7 @@ export function NewTabPage({
   onPlaceChange,
   commands,
   textSearch,
+  spaces,
   onTextSearch,
   onOpenPlace,
   onRunCommand,
@@ -191,8 +205,8 @@ export function NewTabPage({
   const setCurrent = onShells ? setShells : setApps;
 
   const rootEntries = useMemo(
-    () => newTabEntries({ commands, textSearch }),
-    [commands, textSearch],
+    () => newTabEntries({ commands, textSearch, spaces }),
+    [commands, textSearch, spaces],
   );
   const items = useMemo(() => {
     if (onShells) return shellChoiceEntries(commands).map((entry) => toItem(entry));

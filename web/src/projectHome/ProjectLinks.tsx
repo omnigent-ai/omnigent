@@ -46,6 +46,8 @@ export function ProjectLinkCreate({
   projectName,
   onCreateFolder,
   triggerRef,
+  compact = false,
+  disabled = false,
 }: {
   projectId: string;
   ticketId?: string;
@@ -53,6 +55,8 @@ export function ProjectLinkCreate({
   projectName?: string;
   onCreateFolder?: () => void;
   triggerRef?: Ref<HTMLButtonElement>;
+  compact?: boolean;
+  disabled?: boolean;
 }) {
   const [dialogInstance, setDialogInstance] = useState<object | null>(null);
   const available = useSavedLinksAvailable(projectId);
@@ -81,21 +85,22 @@ export function ProjectLinkCreate({
                 onCreateFolder();
               }}
             >
-              <FolderPlusIcon className="size-4" /> Folder…
+              <FolderPlusIcon className="size-4" /> Folder
             </DropdownMenuItem>
             <DropdownMenuItem disabled={!available} onSelect={() => setDialogInstance({})}>
-              <LinkIcon className="size-4" /> Link…
+              <LinkIcon className="size-4" /> Link
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
       ) : (
         <Button
+          type="button"
           size="sm"
-          variant="outline"
-          disabled={!available}
+          variant={compact ? "ghost" : "outline"}
+          disabled={disabled || !available}
           onClick={() => setDialogInstance({})}
         >
-          <LinkIcon className="size-4" /> Add link
+          <LinkIcon className="size-4" /> {compact ? "Attach link" : "Add link"}
         </Button>
       )}
       {!available && !dialogInstance && (
@@ -191,6 +196,7 @@ export function ProjectLinkForm({
       className="contents"
       onSubmit={(event) => {
         event.preventDefault();
+        event.stopPropagation();
         if (!save.isPending && (file || available)) save.mutate();
       }}
     >

@@ -296,6 +296,7 @@ async def test_ticket_attachments_come_from_the_tickets_output_events(
         if change.ticket_id == ticket["id"]
     ] == [(project_id, event["position"]) for event in outputs]
     assert outputs[1]["payload"] == {
+        "ticket_owner_id": ALICE,
         "type": "file",
         "file_id": second["id"],
         "filename": "shot.png",
@@ -796,3 +797,305 @@ async def test_saved_link_validation_and_failed_attachment_leave_no_file(
     )
     assert oversized.status_code == 400
     assert _ok(await client.get(f"{url}/{saved['id']}", headers=AS_ALICE))["description"] == ""
+
+
+@pytest.mark.parametrize("kind", ["file", "link"])
+async def test_replacement_save_keeps_identity_and_refuses_foreign_or_person_items(
+    board: Any, db_uri: str, kind: str
+) -> None:
+    """A real route journey guards duplicate saves and authorization before storage."""
+    client, app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    agent = _from_agent(db_uri, ALICE)
+
+    async def save(headers: dict[str, str], version: str, **fields: str) -> httpx.Response:
+        if kind == "file":
+            return await _upload(client, url, content=version.encode(), headers=headers, **fields)
+        return await client.post(
+            url + "/links",
+            headers=headers,
+            json={"title": version, "link_url": f"https://example.com/{version}", **fields},
+        )
+
+    person = _created(await save(AS_ALICE, "person"))
+    original = _created(await save(agent, "first", folder="reports", description="Keep this note"))
+    store = app.state.factory.file_store
+    before = store.get(original["id"])
+    if kind == "file":
+        # A stable replacement URL must revalidate cached downloads, even before its first edit.
+        downloaded = await client.get(original["url"], headers=AS_ALICE)
+        assert downloaded.status_code == 200, downloaded.text
+        assert downloaded.content == b"first"
+        old_etag = downloaded.headers["etag"]
+        assert downloaded.headers["cache-control"] == "private, no-cache"
+    for _ in range(2):
+        replaced = _created(await save(agent, "revised", replace_id=original["id"]))
+        assert replaced["id"] == original["id"] and replaced["url"] == original["url"]
+        assert replaced["folder"] == "reports"
+        assert replaced["description"] == "Keep this note"
+        assert replaced["session_id"] == original["session_id"]
+    if kind == "file":
+        response = await client.get(
+            original["url"], headers={**AS_ALICE, "If-None-Match": old_etag}
+        )
+        assert response.status_code == 200, response.text
+        assert response.content == b"revised"
+        assert response.headers["etag"] != old_etag
+        assert response.headers["cache-control"] == "private, no-cache"
+        cached = await client.get(
+            original["url"], headers={**AS_ALICE, "If-None-Match": response.headers["etag"]}
+        )
+        assert cached.status_code == 304, cached.text
+        assert cached.headers["etag"] == response.headers["etag"]
+        assert cached.headers["cache-control"] == response.headers["cache-control"]
+        assert not _blobs(app).exists(before.blob_key or before.id)
+    else:
+        assert replaced["link_url"] == "https://example.com/revised"
+
+    # Project membership alone never authorizes an agent to overwrite a person's upload.
+    refused = await save(agent, "refused", replace_id=person["id"])
+    assert refused.status_code == 403, refused.text
+    other_project = await _project(client, db_uri)
+    foreign = _created(await _upload(client, f"/v1/projects/{other_project}/files"))
+    refused = await save(agent, "refused", replace_id=foreign["id"])
+    assert refused.status_code == 404, refused.text
+    listed = _ok(await client.get(url, headers=AS_ALICE))["data"]
+    assert {item["id"] for item in listed} == {original["id"], person["id"]}
+    assert app.state.factory.file_lifecycle._page(project_id, "pending", limit=10) == []
+    assert app.state.factory.file_lifecycle._page(project_id, "deleting", limit=10) == []
+
+
+@pytest.mark.parametrize("window", ["before-get", "before-open"])
+@pytest.mark.parametrize("replacements", [1, 2, 4], ids=["one-swap", "two-swaps", "busy"])
+async def test_content_read_refreshes_metadata_when_replacement_removes_captured_blob(
+    board: Any, monkeypatch: pytest.MonkeyPatch, replacements: int, window: str
+) -> None:
+    """A paused real-store read must survive replacement and return the current ETag."""
+    import asyncio
+    import threading
+
+    client, app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    original = _created(await _upload(client, url))
+    blobs = _blobs(app)
+    get = blobs.get
+    from tests._helpers.polling import poll_until_async
+
+    captured = [threading.Event() for _ in range(replacements)]
+    resume = [threading.Event() for _ in range(replacements)]
+    reads = 0
+
+    def pause() -> None:
+        nonlocal reads
+        index = reads
+        reads += 1
+        if index < replacements:
+            captured[index].set()
+            assert resume[index].wait(10), "The replacement did not release the paused read"
+
+    if window == "before-get":
+
+        def pause_old_read(key: str) -> bytes:
+            pause()
+            return get(key)
+
+        monkeypatch.setattr(blobs, "get", pause_old_read)
+    else:
+        # Exercise the real local store's existence-check/open race at the filesystem boundary.
+        open_file = Path.open
+        paused_paths = {blobs._resolve(original["id"])}
+
+        def pause_open(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if mode == "rb" and path in paused_paths:
+                pause()
+            return open_file(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", pause_open)
+    reading = asyncio.create_task(client.get(original["url"], headers=AS_ALICE))
+    try:
+        for index in range(replacements):
+            await poll_until_async(
+                lambda index=index: captured[index].is_set() or reading.done(), timeout_s=10
+            )
+            if reading.done():
+                break
+            _created(
+                await _upload(
+                    client,
+                    url,
+                    name="revised.txt",
+                    content=f"Revised content {index}".encode(),
+                    content_type="text/plain",
+                    replace_id=original["id"],
+                )
+            )
+            if window == "before-open":
+                stored = app.state.factory.file_store.get(
+                    original["id"], session_id=file_lifecycle.scope(project_id)
+                )
+                assert stored is not None
+                paused_paths.add(blobs._resolve(stored.blob_key or stored.id))
+            resume[index].set()
+    finally:
+        for event in resume:
+            event.set()
+        response = await asyncio.wait_for(reading, timeout=10)
+    assert response.status_code == (503 if replacements == 4 else 200), response.text
+    if replacements == 4:
+        assert response.headers["retry-after"] == "1"
+        response = await client.get(original["url"], headers=AS_ALICE)
+        assert response.status_code == 200, response.text
+    assert not blobs.exists(original["id"])
+    assert response.content == f"Revised content {replacements - 1}".encode()
+    assert "revised.txt" in response.headers["content-disposition"]
+    current = await client.get(original["url"], headers=AS_ALICE)
+    assert response.headers["etag"] == current.headers["etag"]
+    cached = await client.get(
+        original["url"], headers={**AS_ALICE, "If-None-Match": response.headers["etag"]}
+    )
+    assert cached.status_code == 304
+
+
+@pytest.mark.parametrize("replacement", ["text-to-image", "small-to-oversized"])
+async def test_file_view_rechecks_replacement_before_image_admission_and_read(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, replacement: str
+) -> None:
+    """Replacement retries admit newly eligible images and skip oversized blobs."""
+    import asyncio
+    import base64
+    import json
+    import threading
+
+    from omnigent.factory.tools import FactoryTools
+    from omnigent.planes import image_admission
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.runtime.content_resolver import IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+    from omnigent.runtime.mcp_tool_result import mcp_response_from_tool_result
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.polling import poll_until_async
+    from tests._image_fixtures import _TINY_PNG_BASE64
+
+    client, app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    image = base64.b64decode(_TINY_PNG_BASE64)
+    was_text = replacement == "text-to-image"
+    original = _created(
+        await _upload(client, url)
+        if was_text
+        else await _upload(client, url, "small.png", image, "image/png")
+    )
+    headers = _from_agent(db_uri, ALICE)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    session_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    assert conversations.set_conversation_project(session_id, project_id)
+    source = conversations.get_conversation(session_id)
+    assert source is not None
+    blobs = _blobs(app)
+    get = blobs.get
+    captured, resume = threading.Event(), threading.Event()
+    read_keys: list[str] = []
+
+    def pause_old_read(key: str) -> bytes:
+        read_keys.append(key)
+        if key == original["id"]:
+            captured.set()
+            assert resume.wait(10), "The replacement did not release the paused read"
+        return get(key)
+
+    monkeypatch.setattr(blobs, "get", pause_old_read)
+    # Leave a permit for the replacement upload while the original image read is paused.
+    gate = asyncio.Semaphore(2)
+    monkeypatch.setattr(image_admission, "_image_compression_gate", gate)
+    reading = asyncio.create_task(
+        FactoryTools(app.state.factory).call(
+            source, "file_view", {"file_id": original["id"]}, {"run_as": ALICE}
+        )
+    )
+    held = 0
+    try:
+        await poll_until_async(lambda: captured.is_set() or reading.done(), timeout_s=10)
+        assert captured.is_set(), await reading if reading.done() else "read not captured"
+        content = image if was_text else image + b"\0" * IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+        revised = _created(
+            await _upload(
+                client, url, "replacement.png", content, "image/png", replace_id=original["id"]
+            )
+        )
+        current = app.state.factory.file_store.get(
+            original["id"], session_id=file_lifecycle.scope(project_id)
+        )
+        assert current is not None
+        assert current.blob_key and not blobs.exists(original["id"])
+        while not gate.locked():
+            await gate.acquire()
+            held += 1
+        resume.set()
+        if was_text:
+            await poll_until_async(lambda: bool(gate._waiters) or reading.done(), timeout_s=10)
+            assert not reading.done(), "The replacement image bypassed admission"
+            assert current.blob_key not in read_keys
+        else:
+            viewed = await asyncio.wait_for(asyncio.shield(reading), timeout=10)
+            assert not viewed["isError"], viewed
+            assert current.blob_key not in read_keys
+    finally:
+        resume.set()
+        for _ in range(held):
+            gate.release()
+        viewed = await asyncio.wait_for(reading, timeout=10)
+    assert not viewed["isError"], viewed
+    output = viewed["result"]["output"]
+    if was_text:
+        native = mcp_response_from_tool_result(json.loads(output))
+        blocks = native["content"]
+        assert isinstance(blocks, list)
+        assert blocks[1] == {"type": "image", "mimeType": "image/png", "data": _TINY_PNG_BASE64}
+        assert "replacement.png" in blocks[0]["text"]
+    else:
+        assert revised["bytes"] > IMAGE_UNCOMPRESSED_UPLOAD_BYTES
+        assert '"text": null' in output and "without their content" in output
+        assert "replacement.png" in output
+
+
+async def _attach(
+    client: httpx.AsyncClient, url: str, name: str, content: bytes, content_type: str
+) -> httpx.Response:
+    return await _upload(client, url, name, content, content_type)
+
+
+async def test_person_text_attachments_are_accepted(board: Any) -> None:
+    """Critical property: people can attach Markdown and plain-text files to a ticket."""
+    client, _app, project_id = board
+    ticket = _ok(
+        await client.post(
+            f"/v1/projects/{project_id}/tickets", json={"title": "Long notes"}, headers=AS_ALICE
+        )
+    )
+    attach = f"/v1/projects/{project_id}/tickets/{ticket['id']}/attachments"
+    notes = _created(await _attach(client, attach, "notes.md", b"# Notes\n", "text/markdown"))
+    assert notes["filename"] == "notes.md" and notes["content_type"] == "text/markdown"
+    plain = _created(await _attach(client, attach, "log.txt", b"plain text", "text/plain"))
+    assert plain["content_type"] == "text/plain"
+    listed = _ok(await client.get(attach, headers=AS_ALICE))["data"]
+    assert [entry["file"]["filename"] for entry in listed] == ["log.txt", "notes.md"]
+
+
+async def test_html_and_svg_uploads_are_accepted_as_on_main(board: Any) -> None:
+    """HTML and SVG uploads are accepted, as on main."""
+    client, _app, project_id = board
+    ticket = _ok(
+        await client.post(
+            f"/v1/projects/{project_id}/tickets", json={"title": "Long notes"}, headers=AS_ALICE
+        )
+    )
+    attach = f"/v1/projects/{project_id}/tickets/{ticket['id']}/attachments"
+    page = _created(await _attach(client, attach, "page.html", b"<p>Hi</p>", "text/html"))
+    assert page["content_type"] == "text/html"
+    icon = _created(await _attach(client, attach, "icon.svg", b"<svg/>", "image/svg+xml"))
+    assert icon["content_type"] == "image/svg+xml"
+    project_page = _created(
+        await _upload(
+            client, f"/v1/projects/{project_id}/files", "page.html", b"<p>Hi</p>", "text/html"
+        )
+    )
+    assert project_page["content_type"] == "text/html"

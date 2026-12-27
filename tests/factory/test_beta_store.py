@@ -1,4 +1,4 @@
-"""Document/event journeys and connection-pool isolation run against real storage."""
+"""Document/event journeys and shared-engine lifetime run against real storage."""
 
 from __future__ import annotations
 
@@ -17,13 +17,14 @@ from omnigent.db.beta_factory_models import (
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import slack_reply
 from omnigent.factory.beta import store as beta_store
+from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
 from omnigent.factory.beta.store import (
-    POOL_SIZE,
     BetaStoreError,
     SqlAlchemyBetaFactoryStore,
     WorkerLease,
     day_of,
 )
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.db.test_migration_beta_factory_tables import _imported_modules
 from tests.factory._beta_helpers import FakeClock
@@ -92,12 +93,52 @@ def test_documents_replace_by_key_and_list_in_key_order(
     store.put_doc(project, "seen", "x", {"v": 1})
     seen = store.get_doc(project, "seen", "x")
     assert seen is not None and seen.expires_day == day_of(clock.now) + 30
+    clock.now += 86_400
+    assert store.update_doc(project, "seen", "x", lambda current: {**current, "n": 1})
+    assert store.get_doc(project, "seen", "x").expires_day == seen.expires_day
+    assert store.update_doc(project, "seen", "x", lambda current: {**current, "n": 2}, renew=True)
+    assert store.get_doc(project, "seen", "x").expires_day == day_of(clock.now) + 30
+    assert not store.update_doc(project, "seen", "y", lambda current: current)
+    assert store.update_doc(project, "seen", "y", lambda _current: None, create={"v": 1, "n": 0})
+    created = store.get_doc(project, "seen", "y")
+    assert created is not None and created.payload == {"v": 1, "n": 0}
+    assert created.expires_day == day_of(clock.now) + 30
+    assert not store.update_doc(project, "seen", "y", lambda _current: None, create={"v": 1})
+    assert store.get_doc(project, "seen", "y").payload == {"v": 1, "n": 0}
+    # A claim holder is created only together with its claim.
+    with pytest.raises(BetaStoreError, match="create can't"):
+        store.update_doc(
+            project,
+            "slack_binding",
+            "a" * 32,
+            lambda current: current,
+            create={"v": 1},
+            claim_kind="slack_channel",
+        )
     assert store.delete_doc(project, "note", "b") is True
     assert store.delete_doc(project, "note", "b") is False
     with pytest.raises(BetaStoreError):
         store.put_doc(project, "note", "d", {"text": "unversioned"})
     with pytest.raises(BetaStoreError):
         store.put_doc(project, "unknown", "d", {"v": 1})
+
+
+def test_generic_locked_reads_apply_the_kind_decode_limit(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    """A connection rule over its kind's decoded limit never reaches an update callback."""
+    seen: list[dict[str, Any]] = []
+
+    def change(current: dict[str, Any]) -> None:
+        seen.append(current)
+
+    small = {"v": 1, "filters": {}}
+    oversized = {"v": 1, "filters": {"padding": "x" * CONNECTION_RULE_MAX_BYTES}}
+    for key, payload in (("a" * 32, small), ("b" * 32, oversized)):
+        assert store.put_doc(project, "connection_rule", key, payload)
+    for key in ("a" * 32, "b" * 32):
+        assert not store.update_doc(project, "connection_rule", key, change)
+    assert seen == [small]
 
 
 def test_events_append_to_their_day_and_read_in_bounded_pages(
@@ -145,22 +186,21 @@ def test_events_append_to_their_day_and_read_in_bounded_pages(
     )
 
 
-def test_beta_pool_saturation_leaves_the_core_pool_free(
+def test_beta_and_main_store_share_an_engine_that_survives_beta_close(
     store: SqlAlchemyBetaFactoryStore, project: str, db_uri: str
 ) -> None:
-    """Saturating beta connections leaves the independent core database pool available."""
-    core = get_or_create_engine(db_uri)
-    pool: Any = store._engine.pool
-    assert store._engine is not core and pool.size() == POOL_SIZE
-    held = [store._engine.connect() for _ in range(POOL_SIZE)]
-    try:
-        with pytest.raises(sa.exc.TimeoutError):
-            store.get_doc(project, "note", "k")
-        with core.connect() as connection:
-            assert connection.execute(sa.text("SELECT 1")).scalar() == 1
-    finally:
-        for connection in held:
-            connection.close()
+    """Sharing preserves deployment connection settings and other stores' live pool."""
+    main = SqlAlchemyProjectStore(db_uri)
+    assert store._engine is main._engine
+    main.create(project, "Shared engine", None)
+    assert store.put_doc(project, "note", "k", {"v": 1}) is True
+    pool = main._engine.pool
+
+    store.close()
+
+    assert main._engine.pool is pool
+    saved = main.get(project, user_id=None)
+    assert saved is not None and saved.name == "Shared engine"
 
 
 def test_a_closed_gate_drops_every_call_without_a_query(
@@ -240,3 +280,32 @@ def test_importing_the_server_app_does_not_load_the_beta_package() -> None:
         cwd=Path(omnigent.__file__).parent.parent,
     )
     assert result.stdout.strip().splitlines()[-1] == "[]"
+
+
+def test_a_stream_kept_as_long_as_the_longest_is_left_to_the_catch_all_purge(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stream kept as long as the longest retention adds no purge step of its own."""
+    from functools import partial
+
+    from omnigent.factory.beta import kinds
+
+    longest = max(
+        beta_store.UNKNOWN_STREAM_TTL_DAYS,
+        *(stream.ttl_days for stream in kinds.EVENT_STREAMS.values()),
+    )
+    monkeypatch.setitem(kinds.EVENT_STREAMS, "long", kinds.EventStream(code=950, ttl_days=longest))
+    monkeypatch.setitem(kinds.EVENT_STREAMS, "short", kinds.EventStream(code=951, ttl_days=7))
+    assert store.append_events(project, "long", [{"v": 1}]) == 1
+    clock.now += (longest + 1) * 86_400
+    event_steps = {
+        step.args: step
+        for step in store.purge_steps()
+        if isinstance(step, partial) and step.func == store._purge_events
+    }
+    assert (950, longest) not in event_steps
+    assert (951, 7) in event_steps
+    assert event_steps[(None, longest)]() == 1

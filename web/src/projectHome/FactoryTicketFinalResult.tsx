@@ -9,11 +9,17 @@ import {
   ticketFinalResultKey,
   type TicketFinalResult,
 } from "@/lib/factoryTicketResults";
-import { QUERY_RETRY_AFTER_MAX_MS, isRetryableRequestError } from "@/lib/queryRetry";
+import {
+  QUERY_RETRY_AFTER_MAX_MS,
+  isLastingRefusal,
+  isRetryableRequestError,
+} from "@/lib/queryRetry";
 import { absoluteTime } from "@/lib/relativeTime";
 import { ApiError } from "@/lib/sessionsApi";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { useSessionReadable } from "./FactoryTicketRoles";
+
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 export function FactoryTicketFinalResult({
   projectId,
@@ -38,11 +44,7 @@ export function FactoryTicketFinalResult({
       try {
         return await getTicketFinalResult(projectId, ticket.id, signal);
       } catch (error) {
-        if (
-          !signal.aborted &&
-          error instanceof ApiError &&
-          [401, 403, 404].includes(error.status)
-        ) {
+        if (!signal.aborted && isLastingRefusal(error)) {
           // A missing route and a permission refusal can both be 404. Erase old
           // results and let the ordinary ticket read confirm continued access.
           client.setQueriesData({ queryKey: prefix }, () => null);
@@ -73,7 +75,18 @@ export function FactoryTicketFinalResult({
   const [, tick] = useState(0);
   useEffect(() => {
     if (retryAt <= Date.now()) return;
-    const timer = setTimeout(() => tick((value) => value + 1), retryAt - Date.now());
+    let timer = setTimeout(
+      function recheckRetryWindow() {
+        const remaining = retryAt - Date.now();
+        if (remaining > 0) {
+          // Timers can wake before the wall clock reaches the retry deadline.
+          timer = setTimeout(recheckRetryWindow, Math.min(MAX_TIMER_MS, Math.max(5, remaining)));
+        } else {
+          tick((value) => value + 1);
+        }
+      },
+      Math.min(MAX_TIMER_MS, retryAt - Date.now()),
+    );
     return () => clearTimeout(timer);
   }, [retryAt]);
 
@@ -93,7 +106,7 @@ export function FactoryTicketFinalResult({
 
   // Older settings readers cannot establish freshness, so omit the optional pin.
   if (!active || fingerprint === null) return null;
-  if (query.error instanceof ApiError && [401, 403, 404].includes(query.error.status)) return null;
+  if (isLastingRefusal(query.error)) return null;
   const data = query.data;
   const matches =
     data?.stage_id === ticket.stage_id &&

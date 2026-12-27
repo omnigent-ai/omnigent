@@ -3,6 +3,8 @@ import { describe, expect, it } from "vitest";
 import {
   terminalFileItemsLabel,
   terminalFilesNotice,
+  terminalFilesRefusedNotice,
+  terminalFilesSendingNotice,
   terminalPastedFiles,
 } from "./terminalFileInput";
 
@@ -159,5 +161,27 @@ describe("terminalPastedFiles on long text", () => {
     const files = Array.from({ length: 500 }, (_, index) => file(`f${index}.png`));
     const text = files.map((item) => `/tmp/${item.name}`).join("\n");
     expect(terminalPastedFiles(clipboard(files, text))).toEqual(files);
+  });
+});
+
+describe("notices for files sent to another computer", () => {
+  const files = [new File(["a"], "a.png"), new File(["b"], "b.png")];
+
+  it("carries the server's reason", () => {
+    expect(terminalFilesRefusedNotice(files.slice(0, 1), "Not in this sandbox.")).toEqual({
+      title: "Couldn't add to the terminal",
+      description: "a.png wasn't added. Not in this sandbox.",
+    });
+  });
+
+  it("shows which file is going, and how much of the drop has gone", () => {
+    expect(terminalFilesSendingNotice(files, { index: 1, count: 2, sent: 3, total: 4 })).toEqual({
+      title: "Adding 2 of 2",
+      description: "Sending b.png to the terminal's computer… 75%",
+    });
+    expect(
+      terminalFilesSendingNotice(files.slice(0, 1), { index: 0, count: 1, sent: 0, total: 0 })
+        .title,
+    ).toBe("Adding file");
   });
 });

@@ -72,36 +72,6 @@ def _default_workspace() -> Iterator[None]:
         yield
 
 
-def test_grant_pages_are_capped_and_resume_without_losing_a_share(
-    provider: SqlProjectShareProvider, make_project: Any
-) -> None:
-    """Grant pagination enforces its public cap and resumes after the last returned row."""
-    project = make_project()
-    users = [
-        f"reader-{index:03d}@example.test" for index in range(share_provider.SHARE_PAGE_MAX + 1)
-    ]
-    with provider._engine.begin() as connection:
-        connection.execute(
-            sa.insert(SqlProjectShare),
-            [
-                {
-                    "workspace_id": current_workspace_id(),
-                    "project_id": project.id,
-                    "user_id": user,
-                    "level": LEVEL_READ,
-                    "created_at": 0,
-                }
-                for user in users
-            ],
-        )
-    first = provider.grants(project, after=None, limit=share_provider.SHARE_PAGE_MAX + 10)
-    assert len(first.items) == share_provider.SHARE_PAGE_MAX
-    assert first.next_cursor == users[-2]
-    rest = provider.grants(project, after=first.next_cursor, limit=share_provider.SHARE_PAGE_MAX)
-    assert [grant.user_id for grant in first.items + rest.items] == users
-    assert rest.next_cursor is None
-
-
 def _refused(code: str, call: Any, *args: Any, **kwargs: Any) -> None:
     with pytest.raises(OmnigentError) as caught:
         call(*args, **kwargs)
@@ -176,12 +146,16 @@ def test_listings_page_by_key_and_skip_grants_that_dont_apply(
     assert provider.grants(project, after=None, limit=10).items == []
     assert provider.level(shared[1], VIEWER) == LEVEL_READ
 
-    for index in range(100):
-        _store_share(provider, shared[1], f"member{index:03}@example.com", LEVEL_READ)
-    clamped = provider.grants(shared[1], after=None, limit=101)
-    assert len(clamped.items) == 100
+    users = [f"member{index:03}@example.com" for index in range(100)] + [VIEWER]
+    for user in users[:-1]:
+        _store_share(provider, shared[1], user, LEVEL_READ)
+    clamped = provider.grants(shared[1], after=None, limit=share_provider.SHARE_PAGE_MAX + 10)
+    assert len(clamped.items) == share_provider.SHARE_PAGE_MAX == 100
     assert clamped.next_cursor == "member099@example.com"
-    remainder = provider.grants(shared[1], after=clamped.next_cursor, limit=101)
+    remainder = provider.grants(
+        shared[1], after=clamped.next_cursor, limit=share_provider.SHARE_PAGE_MAX
+    )
+    assert [grant.user_id for grant in clamped.items + remainder.items] == users
     assert [grant.user_id for grant in remainder.items] == [VIEWER]
     assert remainder.next_cursor is None
 

@@ -85,6 +85,7 @@ _DIAGNOSTIC_LIMIT = 4096
 _DIAGNOSTIC_SESSION_LIMIT = 8
 _DIAGNOSTIC_SNAPSHOT_BUDGET_S = 2.0
 _STATUS_PUBLICATION_LIMIT = 40
+_STATUS_PUBLICATION_LOOKBACK_S = 30.0
 _STATUS_LOG_TAIL_BYTES = 256 * 1024
 _STATUS_PUBLICATION = re.compile(
     r"(?P<stamp>\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+"
@@ -456,7 +457,7 @@ class Lab:
     def status_publications(
         self, session_id: str, observations: list[Observation], failed_at: float
     ) -> list[dict[str, Any]]:
-        """Project publications from the last completion before a failed check."""
+        """Project publications around the last completion before a failed check."""
         if not observations or not _DIAGNOSTIC_ID.fullmatch(session_id):
             return []
         start = min(obs.wall for obs in observations)
@@ -471,7 +472,9 @@ class Lab:
             and start <= hook.get("recorded_at", -1) <= before
         ]
         idles = [obs.wall for obs in observations if obs.status == "idle" and obs.wall <= before]
-        start = max(stops, default=max(idles, default=start))
+        completion = max(stops, default=max(idles, default=start))
+        # Reconnect can deliver statuses that were published before the turn completed.
+        start = max(start, completion - _STATUS_PUBLICATION_LOOKBACK_S)
         paths = sorted((self.root / "data" / "logs" / "runner").glob("runner-*.log"))[-16:]
         paths.append(self.root / "logs" / "runner-process.log")
         publications: list[dict[str, Any]] = []
@@ -1027,17 +1030,30 @@ class Lab:
 
     def _start_model(self) -> None:
         env = self._base_env()
-        # The lab's proxies have bound their listeners before this release.
-        self._model_port_reservation.close()
-        self._spawn(
-            "model",
-            [sys.executable, "-m", "tests.e2e.resilience.lab.model_server", str(self._model_port)],
-            env,
-        )
+        try:
+            model = self._spawn(
+                "model",
+                [
+                    sys.executable,
+                    "-m",
+                    "tests.e2e.resilience.lab.model_server",
+                    str(self._model_port),
+                ],
+                env,
+                listener=self._model_port_reservation,
+            )
+        finally:
+            self._model_port_reservation.close()
         self.model = MockModel(self._model_url)
         probe = self._client(self._model_url, timeout=2.0)
+
+        def _healthy() -> bool | None:
+            if not model.running:
+                raise RuntimeError(f"mock model server exited:\n{model.log_tail()}")
+            return True if _ok(probe, "/stats") else None
+
         wait_for(
-            lambda: True if _ok(probe, "/stats") else None,
+            _healthy,
             timeout=30,
             what="the mock model server",
         )

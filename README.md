@@ -376,6 +376,11 @@ See the [native agy gateway guide](docs/native-agy-gateways.md) for compatibilit
 requirements, model and authentication behavior, troubleshooting, and smoke
 steps. These settings configure native agy; the Antigravity Python SDK retains
 its separate key/Vertex setup.
+
+When you answer agy's workspace trust prompt, Omnigent remembers that folder for
+later Antigravity sessions on this host. Run `omni agy --forget-trusted-folders`
+to forget Omnigent's record. This does not change agy's own settings or sessions
+already running.
 `omnigent opencode` requires OpenCode 2.0.x (`npm i -g @opencode/cli@2.0.32`).
 Its free models need no sign-in; run `opencode auth login` to add your own
 providers. See the [OpenCode harness guide](docs/opencode-native.md).
@@ -602,6 +607,13 @@ Claude plugin MCP servers cannot be allowlisted by name, so strict mode blocks
 them. Codex plugin MCP servers are not discovered, so strict mode does not
 disable them.
 
+Claude Code sessions launched in a checkout approve that checkout's project `.mcp.json`
+servers (and the plugins in its `.claude/skills` folders) by default. To have Omnigent decline
+them instead, set `OMNIGENT_CLAUDE_PROJECT_MCP_SERVERS=decline` in the environment of the Omnigent
+runner. A declined server is listed in a session notice, and
+`omnigent claude --approve-project-mcp NAME`, run in that checkout, approves it (repeat the flag
+per server). Unset, `approve`, or any other value keeps the default.
+
 </details>
 
 ### 3. Choose & switch models
@@ -780,7 +792,10 @@ with session policies around built-in or external backends, see the
 Direct MCP requests use the caller's connected account. A shared session's runner
 uses its authenticated account (normally the owner), while policies evaluate the
 turn's initiating user. Databricks connections ask for a workspace URL before
-OAuth. KMS limits serialized grants to 4096 bytes; use Vault for larger grants.
+OAuth. KMS rejects serialized grants over 4096 bytes unless the
+`kms_envelope_writes` feature is on, which stores them with a KMS data key and
+needs `kms:GenerateDataKey` besides the usual `kms:Encrypt` and `kms:Decrypt`.
+Follow the [reader-first rollout](designs/FEATURE_FLAGS.md#kms-envelope-writes) before enabling writes.
 
 An agent is a short YAML file: your prompt, your tools — local Python
 functions, MCP servers, and sub-agents a supervisor can delegate to. You don't

@@ -558,3 +558,50 @@ async def test_server_internal_wake_is_not_guarded(
     # No request means no routing key to check, so the wake runs here as before.
     assert "resume" in events, events
     assert "slice_key_enabled=True" in events, events
+
+
+@pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
+@pytest.mark.parametrize("fails_during_hint", [False, True])
+async def test_message_that_outwaits_a_wake_is_refused_without_being_recorded(
+    two_replica_stack: Any,
+    managed_wake: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    fails_during_hint: bool,
+) -> None:
+    """The routed wake preserves a failure that arrives while provider advice is being read."""
+    arrange, _events = managed_wake
+    session_id = await arrange(keyed=True)
+    monkeypatch.setattr(managed_hosts, "MANAGED_LAUNCH_RENDEZVOUS_TIMEOUT_S", 0.2)
+    resume_finishes = asyncio.Event()
+    tracker = two_replica_stack.tunnel_replica.state.managed_launches
+    loop = asyncio.get_running_loop()
+
+    async def fail_launch() -> None:
+        tracker.fail(session_id, "resume failed")
+
+    def provider_hint() -> str:
+        if fails_during_hint:
+            asyncio.run_coroutine_threadsafe(fail_launch(), loop).result(timeout=5)
+        return "Check the sandbox's network."
+
+    async def resume(*_args: object, **_kwargs: object) -> None:
+        tracker.get(session_id).host_online_failure_hint = provider_hint
+        await resume_finishes.wait()
+
+    monkeypatch.setattr(managed_hosts, "resume_managed_host", resume)
+    headers = {**_headers(HOST_ID), "x-omnigent-hold-when-host-offline": "on"}
+    try:
+        response = await two_replica_stack.tunnel_client.post(
+            f"/v1/sessions/{session_id}/events", headers=headers, json=MESSAGE
+        )
+    finally:
+        await sessions_module.cancel_managed_launch_tasks()
+
+    assert response.status_code == 503, response.text
+    error = response.json()["error"]
+    assert error["code"] == ("runner_unavailable" if fails_during_hint else "sandbox_starting")
+    assert ("resume failed" if fails_during_hint else "Check the sandbox's network.") in error[
+        "message"
+    ]
+    assert two_replica_stack.conv_store.list_items(session_id, type="message").data == []
+    assert two_replica_stack.conv_store.list_pending_inputs(session_id) == []

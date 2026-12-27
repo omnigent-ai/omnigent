@@ -100,4 +100,35 @@ describe("useResizableCommentsPanel drag overlay", () => {
     unmount();
     expect(overlaySelector()).toBeNull();
   });
+
+  it("ends a drag on window blur and allows another resize", () => {
+    const { result } = renderHook(() => useResizableCommentsPanel());
+    const panel = document.createElement("div");
+    vi.spyOn(panel, "getBoundingClientRect").mockReturnValue({ right: 1000 } as DOMRect);
+    result.current.containerRef.current = panel;
+    const start = () =>
+      act(() =>
+        result.current.handleProps.onMouseDown({ preventDefault: () => {} } as React.MouseEvent),
+      );
+
+    start();
+    expect(overlaySelector()).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 700 }));
+      window.dispatchEvent(new Event("blur"));
+    });
+    expect(overlaySelector()).toBeNull();
+    expect(document.body.style.cursor).toBe("");
+    expect(document.body.style.userSelect).toBe("");
+    expect(readPanelSizePreference("commentsPanelWidthPx")).toBe(300);
+
+    start();
+    expect(overlaySelector()).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(new MouseEvent("mousemove", { clientX: 600 }));
+      window.dispatchEvent(new MouseEvent("mouseup"));
+    });
+    expect(overlaySelector()).toBeNull();
+    expect(readPanelSizePreference("commentsPanelWidthPx")).toBe(400);
+  });
 });

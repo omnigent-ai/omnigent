@@ -1,6 +1,12 @@
 import type { ReactNode } from "react";
 import { cleanup, renderHook, waitFor } from "@testing-library/react";
-import { QueryCache, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import {
+  QueryCache,
+  QueryClient,
+  QueryClientProvider,
+  useInfiniteQuery,
+  useQuery,
+} from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/lib/sessionsApi";
 import { STALE_CURSOR_MAX_RESTARTS, useRestartOnStaleCursor } from "./staleCursor";
@@ -19,6 +25,26 @@ function useWatchedList(queryFn: () => Promise<string>, scope = "all") {
   const queryKey = ["list", { scope }];
   useRestartOnStaleCursor(queryKey);
   return useQuery({ queryKey, queryFn });
+}
+
+interface SnapshotPage {
+  rows: string[];
+  next: string | null;
+}
+
+// Mirrors the archived sidebar list: an infinite query that never refetches on its own.
+function useWatchedSnapshot(
+  queryFn: (context: { pageParam: string | undefined }) => Promise<SnapshotPage>,
+) {
+  const queryKey = ["archived-snapshot"];
+  useRestartOnStaleCursor(queryKey);
+  return useInfiniteQuery({
+    queryKey,
+    queryFn,
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (lastPage) => lastPage.next ?? undefined,
+    staleTime: "static",
+  });
 }
 
 async function settle(client: QueryClient) {
@@ -71,6 +97,23 @@ describe("useRestartOnStaleCursor", () => {
     await waitFor(() => expect(hook.result.current.isError).toBe(true));
     await settle(client);
     expect(queryFn).toHaveBeenCalledTimes(1 + STALE_CURSOR_MAX_RESTARTS + 1);
+  });
+
+  it("restarts a static snapshot whose continuation went stale", async () => {
+    const queryFn = vi.fn(
+      async ({ pageParam }: { pageParam: string | undefined }): Promise<SnapshotPage> => {
+        if (pageParam === undefined) return { rows: ["newest"], next: "cursor-1" };
+        throw staleCursor();
+      },
+    );
+    const { client, wrapper } = harness();
+    const hook = renderHook(() => useWatchedSnapshot(queryFn), { wrapper });
+    await waitFor(() => expect(hook.result.current.data?.pages).toHaveLength(1));
+    void hook.result.current.fetchNextPage();
+    await waitFor(() => expect(queryFn).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(hook.result.current.data?.pages).toHaveLength(1));
+    await settle(client);
+    expect(queryFn).toHaveBeenCalledTimes(3);
   });
 
   it("leaves other queries with a stale cursor alone", async () => {

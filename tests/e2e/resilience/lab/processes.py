@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 import subprocess
+import time
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
@@ -196,6 +197,20 @@ def frozen(processes: Sequence[psutil.Process], events: EventLog) -> Iterator[No
                 proc.send_signal(signal.SIGSTOP)
                 stopped.append(proc)
         events.emit("lab", "freeze", pids=[p.pid for p in stopped])
+        deadline = time.monotonic() + 5.0
+        for proc in stopped:
+            with contextlib.suppress(psutil.NoSuchProcess):
+                while (state := proc.status()) not in {
+                    psutil.STATUS_STOPPED,
+                    psutil.STATUS_ZOMBIE,
+                    psutil.STATUS_DEAD,
+                }:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"process {proc.pid} did not stop within 5s (state: {state})"
+                        )
+                    time.sleep(min(0.01, remaining))
         yield
     finally:
         for proc in reversed(stopped):

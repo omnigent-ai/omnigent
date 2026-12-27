@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from typing import Any, cast
 
 import httpx
@@ -20,7 +21,10 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
-    invalidate_server_workflow_flag,
+    invalidate_server_features,
+    record_server_features,
+    server_features_all_on,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.tool_dispatch import (
@@ -119,6 +123,98 @@ async def test_workflow_tool_advertisement_follows_the_server_not_the_host(
     assert "sys_session_list" in names
 
 
+async def test_the_session_triggers_answer_follows_a_live_flag_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.runner import journal_tools
+
+    clock = [1_000.0]
+    monkeypatch.setattr(journal_tools.time, "monotonic", lambda: clock[0])
+    answers = iter([False, True, False])
+    reads: list[bool] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        reads.append(True)
+        return httpx.Response(200, json={"features": {"session_triggers": next(answers)}})
+
+    async with _client(respond) as client:
+        assert await server_session_triggers_enabled(client) is False
+        # Within a minute the answer is reused, on or off.
+        clock[0] += 30
+        journal_tools.record_server_features(client, {"chrome_browser": True})
+        assert await server_session_triggers_enabled(client) is False
+        # Unrelated stamps on messages don't postpone the next read.
+        clock[0] += 31
+        journal_tools.record_server_features(client, {"chrome_browser": True})
+        assert await server_session_triggers_enabled(client) is True
+        for _ in range(3):
+            clock[0] += 30
+            journal_tools.record_server_features(client, {"chrome_browser": True})
+        assert await server_session_triggers_enabled(client) is False
+    assert len(reads) == 3
+
+
+@pytest.mark.parametrize(
+    ("info", "enabled"),
+    [
+        ({}, False),
+        ({"features": {"session_triggers": False}}, False),
+        ({"features": {"session_triggers": True}}, True),
+    ],
+)
+async def test_the_orchestrator_skill_follows_the_servers_session_triggers(
+    info: dict, enabled: bool
+) -> None:
+    async with _client(lambda request: httpx.Response(200, json=info)) as client:
+        assert await server_session_triggers_enabled(client) is enabled
+
+
+async def test_answers_keep_until_reconnect_or_a_stamp_and_failed_reads_are_spaced() -> None:
+    features = {"a": True, "b": True}
+    failing = False
+    requests: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if failing:
+            return httpx.Response(503)
+        return httpx.Response(200, json={"features": dict(features)})
+
+    async def both_on(retry_failed_after_s: float) -> bool:
+        return await server_features_all_on(
+            client,
+            ("a", "b"),
+            keep_last_on_failure=False,
+            retry_failed_after_s=retry_failed_after_s,
+        )
+
+    async with _client(respond) as client:
+        assert await both_on(0) is True
+        # Kept, on or off, until the runner reconnects or the server stamps a change.
+        features["b"] = False
+        assert await both_on(0) is True
+        assert len(requests) == 1
+        record_server_features(client, {"b": False})
+        assert await both_on(0) is False
+        features["b"] = True
+        record_server_features(client, {"b": True})
+        assert await both_on(0) is True
+        assert len(requests) == 1
+        # A read after a reconnect that fails answers off, and isn't retried within the spacing...
+        failing = True
+        invalidate_server_features(client)
+        assert await both_on(3600) is False
+        assert await both_on(3600) is False
+        assert len(requests) == 2
+        # ...but is once past it.
+        failing = False
+        assert await both_on(0) is True
+        assert len(requests) == 3
+        # Workflows, read without a spacing, keep their answer as before.
+        assert await server_workflows_enabled(client) is False
+        assert len(requests) == 3
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "invalid_json", "offline", "read_timeout"])
 async def test_failed_workflow_flag_probes_retry_and_preserve_last_success(failure: str) -> None:
     unavailable, enabled = True, True
@@ -139,7 +235,7 @@ async def test_failed_workflow_flag_probes_retry_and_preserve_last_success(failu
 
     async with _client(respond) as client:
         client.timeout = httpx.Timeout(5.0, read=None)
-        invalidate_server_workflow_flag(client)
+        invalidate_server_features(client)
         assert not requests
         assert await server_workflows_enabled(client) is False
         unavailable = False
@@ -148,7 +244,7 @@ async def test_failed_workflow_flag_probes_retry_and_preserve_last_success(failu
         unavailable = True
         assert await server_workflows_enabled(client) is True
         assert len(requests) == 2
-        invalidate_server_workflow_flag(client)
+        invalidate_server_features(client)
         assert len(requests) == 2
         assert await server_workflows_enabled(client) is True
         assert len(requests) == 3
@@ -157,7 +253,7 @@ async def test_failed_workflow_flag_probes_retry_and_preserve_last_success(failu
         assert await server_workflows_enabled(client) is False
         assert len(requests) == 4
         enabled = True
-        invalidate_server_workflow_flag(client)
+        invalidate_server_features(client)
         assert len(requests) == 4
         assert await server_workflows_enabled(client) is True
         assert len(requests) == 5
@@ -597,7 +693,13 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
     assert messages == [
         {
             "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": notice}]},
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": notice}],
+                "stable_id": uuid.uuid5(
+                    uuid.NAMESPACE_URL, f"workflow-answer:{SESSION}:{elicitation_id}"
+                ).hex,
+            },
         }
     ]
     # A late dismissal doesn't interrupt what the agent is doing by then.
@@ -714,7 +816,13 @@ async def test_a_late_answer_outlasts_a_failed_delivery(
             await journal_tools.cancel_session_questions(SESSION)
     expected = {
         "type": "message",
-        "data": {"role": "user", "content": [{"type": "input_text", "text": _ANSWERED_NOTICE}]},
+        "data": {
+            "role": "user",
+            "content": [{"type": "input_text", "text": _ANSWERED_NOTICE}],
+            "stable_id": uuid.uuid5(
+                uuid.NAMESPACE_URL, f"workflow-answer:{SESSION}:{elicitation_id}"
+            ).hex,
+        },
     }
     assert messages == ([expected] if then == "server_back" else [])
     assert not journal_tools.answer_arrives_as_message(elicitation_id)
@@ -845,7 +953,8 @@ async def test_a_save_posts_the_workflow_as_the_session_and_returns_its_id() -> 
     assert result == {"id": _WORKFLOW_ID, "name": "Triage flaky tests"}
     request = seen[0]
     assert (request.method, request.url.path) == ("POST", "/v1/workflows")
-    # The server refuses a save from a session shared with edit access, so the call names it.
+    # The server refuses a save from a session shared with edit or comment access, so the
+    # call names it.
     assert request.headers[ORCHESTRATION_SOURCE_HEADER] == SESSION
     body = json.loads(request.content)
     assert body["name"] == "Triage flaky tests"
@@ -1088,3 +1197,182 @@ async def test_an_older_server_without_workflows_says_so() -> None:
     assert save["error"] == "sys_workflow_save: this Omnigent server has no saved workflows"
     assert load["error"] == "sys_workflow_load: this Omnigent server has no saved workflows"
     assert listed["error"] == "sys_workflow_list: this Omnigent server has no saved workflows"
+
+
+async def test_orchestrator_skills_flags_share_one_cold_info_read() -> None:
+    """A cold read of both flags asks the server once and answers both from it."""
+    from omnigent.runner.journal_tools import server_orchestrator_skills_enabled
+
+    requests: list[httpx.Request] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        await asyncio.sleep(0.05)
+        return httpx.Response(
+            200, json={"features": {"workflows": True, "session_triggers": False}}
+        )
+
+    async with _client(respond) as client:
+        assert await server_orchestrator_skills_enabled(client) == (True, False)
+        assert len(requests) == 1
+        assert await server_orchestrator_skills_enabled(client) == (True, False)
+
+
+async def test_a_failed_shared_info_read_is_not_cached_for_later_callers() -> None:
+    """The shared read ends with its callers; the next ask reads the server again."""
+    from omnigent.runner.journal_tools import server_orchestrator_skills_enabled
+
+    answers = iter([500, 200])
+    requests: list[httpx.Request] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        await asyncio.sleep(0.01)
+        if next(answers) == 500:
+            return httpx.Response(500)
+        return httpx.Response(
+            200, json={"features": {"workflows": True, "session_triggers": True}}
+        )
+
+    async with _client(respond) as client:
+        assert await server_orchestrator_skills_enabled(client) == (False, False)
+        assert await server_orchestrator_skills_enabled(client) == (True, True)
+    assert len(requests) == 2
+
+
+async def test_a_cancelled_reader_does_not_cancel_or_fail_the_reads_waiting_on_it() -> None:
+    """Waiters on a cancelled first reader read again; nothing is left unhandled."""
+    from omnigent.runner.journal_tools import read_server_info_response
+
+    started = asyncio.Event()
+    gate = asyncio.Event()
+    requests: list[httpx.Request] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            started.set()
+            await gate.wait()
+        return httpx.Response(200, json={"n": len(requests)})
+
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict[str, Any]] = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        async with _client(respond) as client:
+            first = asyncio.create_task(read_server_info_response(client))
+            await started.wait()
+            waiter = asyncio.create_task(read_server_info_response(client))
+            await asyncio.sleep(0)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert (await waiter).json() == {"n": 2}
+            assert not journal_tools._server_info_reads[client]
+    finally:
+        loop.set_exception_handler(previous)
+    assert unhandled == []
+
+
+async def test_a_failed_read_reaches_every_waiter_and_is_not_left_unhandled() -> None:
+    from omnigent.runner.journal_tools import read_server_info_response
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.01)
+        raise httpx.ReadTimeout("slow", request=request)
+
+    async with _client(respond) as client:
+        results = await asyncio.gather(
+            read_server_info_response(client),
+            read_server_info_response(client),
+            return_exceptions=True,
+        )
+    assert all(isinstance(r, httpx.ReadTimeout) for r in results)
+
+
+async def test_info_reads_with_different_timeouts_are_not_shared() -> None:
+    """A 5 s caller times out on a slow server while a 30 s caller on the same one succeeds."""
+    from omnigent.runner.journal_tools import read_server_info_response
+
+    requests: list[httpx.Request] = []
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        timeout = request.extensions["timeout"]["read"]
+        if timeout < 6:
+            raise httpx.ReadTimeout("slow", request=request)
+        return httpx.Response(200, json={"memory": True})
+
+    async with _client(slow) as client:
+        short, long_ = await asyncio.gather(
+            read_server_info_response(client, timeout=5.0),
+            read_server_info_response(client, timeout=30.0),
+            return_exceptions=True,
+        )
+        assert isinstance(short, httpx.ReadTimeout)
+        assert isinstance(long_, httpx.Response) and long_.json() == {"memory": True}
+        assert len(requests) == 2
+
+
+async def test_a_reconnect_detaches_a_pending_info_read() -> None:
+    """A read begun before reconnect is not reused, nor cached over the new answer."""
+    gate = asyncio.Event()
+    first_started = asyncio.Event()
+    requests: list[httpx.Request] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        n = len(requests)
+        if n == 1:
+            first_started.set()
+            await gate.wait()
+        return httpx.Response(200, json={"features": {"workflows": n == 2}})
+
+    async with _client(respond) as client:
+        old = asyncio.create_task(server_workflows_enabled(client))
+        await first_started.wait()
+        invalidate_server_features(client)
+        assert await server_workflows_enabled(client) is True
+        assert len(requests) == 2
+        gate.set()
+        assert await old is False
+        await asyncio.sleep(0)
+        # The old completion neither refilled the cache nor removed a newer slot.
+        assert await server_workflows_enabled(client) is True
+        assert len(requests) == 2
+
+
+async def test_a_null_info_body_after_reconnect_answers_off_and_replaces_the_cache() -> None:
+    """A 200 whose body is JSON ``null`` is an answer (no features), not a failed read."""
+    body = b'{"features": {"workflows": true}}'
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body)
+
+    async with _client(respond) as client:
+        assert await server_workflows_enabled(client) is True
+        body = b"null"
+        invalidate_server_features(client)
+        assert await server_workflows_enabled(client) is False
+        body = b'{"features": {"workflows": true}}'
+        assert await server_workflows_enabled(client) is False
+
+
+async def test_an_unshared_info_read_does_not_yield_to_the_loop_before_the_request() -> None:
+    """A lone read must schedule like a direct ``get``: session launch ordering depends on it."""
+    from omnigent.runner.journal_tools import read_server_info_response
+
+    ran_elsewhere = False
+
+    def mark() -> None:
+        nonlocal ran_elsewhere
+        ran_elsewhere = True
+
+    class _Instant:
+        async def get(self, url: str, **kwargs: Any) -> httpx.Response:
+            return httpx.Response(200, json={})
+
+    asyncio.get_running_loop().call_soon(mark)
+    await read_server_info_response(cast(httpx.AsyncClient, _Instant()))
+    assert ran_elsewhere is False

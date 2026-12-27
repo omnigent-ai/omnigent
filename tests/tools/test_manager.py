@@ -67,6 +67,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_session_get_history",
         "sys_session_list",
         "sys_session_get_info",
+        "sys_session_compact",
         "sys_session_rename",
         # Peer messaging is advertised unless the runner disables
         # peer_session_messaging; the server enforces its own flags.
@@ -96,10 +97,13 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        "sys_trigger_subscription_update",
         # Timers register unless the spec sets ``timers: false``, so a workflow
         # run can keep its progress timer.
         "sys_timer_set",
         "sys_timer_cancel",
+        "sys_watch_set",
+        "sys_watch_cancel",
         # The session journal's tools are always auto-registered so every
         # agent can keep a plan, step statuses and notes, and ask about a
         # task; runner-dispatched.
@@ -1524,11 +1528,35 @@ def test_async_inbox_tools_not_registered_when_async_disabled() -> None:
 
 
 def test_timer_tools_registered_when_enabled() -> None:
-    mgr = ToolManager(AgentSpec(spec_version=1, timers=True))
+    from omnigent.runner.tool_dispatch import (
+        build_native_relay_tool_schemas,
+        should_dispatch_locally,
+    )
+
+    mgr = ToolManager(AgentSpec(spec_version=1, timers=True, async_enabled=True))
     names = {schema["function"]["name"] for schema in mgr.get_tool_schemas()}
 
     assert "sys_timer_set" in names
     assert "sys_timer_cancel" in names
+    assert "sys_watch_set" in names
+    assert "sys_watch_cancel" in names
+    assert "sys_read_inbox" in names
+    assert should_dispatch_locally("sys_watch_set") is True
+    assert should_dispatch_locally("sys_watch_cancel") is True
+
+    relay_names = {s["name"] for s in build_native_relay_tool_schemas(AgentSpec(spec_version=1))}
+    assert {"sys_watch_set", "sys_watch_cancel"} <= relay_names
+
+    disabled_timers = ToolManager(AgentSpec(spec_version=1, timers=False, async_enabled=True))
+    disabled_names = {schema["function"]["name"] for schema in disabled_timers.get_tool_schemas()}
+    assert "sys_watch_set" not in disabled_names
+    assert "sys_watch_cancel" not in disabled_names
+
+    disabled_async = ToolManager(AgentSpec(spec_version=1, timers=True, async_enabled=False))
+    no_async_names = {schema["function"]["name"] for schema in disabled_async.get_tool_schemas()}
+    assert "sys_read_inbox" not in no_async_names
+    assert "sys_watch_set" not in no_async_names
+    assert "sys_watch_cancel" not in no_async_names
 
 
 def test_unknown_builtin_logs_warning_and_skips(caplog: pytest.LogCaptureFixture) -> None:
@@ -1839,6 +1867,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
             "sys_scheduled_task_update",
             "sys_scheduled_task_delete",
             "sys_reminder_set",
+            "sys_trigger_subscription_update",
         }
     ),
     "comments": frozenset({"list_comments", "update_comment"}),
@@ -1885,13 +1914,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
 
 def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
-    With every group off, the 37 gated tools are gone but the session
+    With every group off, the 38 gated tools are gone but the session
     reads, ``sys_session_rename`` and ``sys_cancel_task`` stay: multi-agent
     participation and async handles depend on them, so they have no key.
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 37
+    assert len(gated) == 38
     assert not (gated & names)
     assert {
         "sys_session_list",

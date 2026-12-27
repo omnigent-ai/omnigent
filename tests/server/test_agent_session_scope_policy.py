@@ -15,6 +15,7 @@ from omnigent.runner.identity import (
 from omnigent.server.agent_session_scope import _MAX_LINEAGE, AgentSessionScope
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -60,9 +61,16 @@ def policy():
 
     def get(value, *, label_keys):
         assert label_keys in (
-            (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
+            (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY, _TURN_LEVEL_CAP_LABEL),
+            (_TURN_LEVEL_CAP_LABEL,),
             (),
             (CLOSED_LABEL_KEY, SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY),
+            (
+                _TURN_LEVEL_CAP_LABEL,
+                CLOSED_LABEL_KEY,
+                SIDE_CHAT_LABEL_KEY,
+                SIDE_CHAT_SOURCE_LABEL_KEY,
+            ),
         )
         row = next((row for row in sessions.values() if row.id == value), None)
         return (
@@ -132,10 +140,10 @@ def policy():
         ("named", "peer", (200, 200, 403)),
         ("named", "foreign", (404, 404, 404)),
         ("named", "started_foreign", (200, 403, 403)),
-        ("named", "unfiled", (200, 403, 403)),
+        ("named", "unfiled", (404, 404, 404)),
         ("named", "started_unfiled", (200, 403, 403)),
         ("named", "hosted_foreign", (404, 404, 404)),
-        ("named", "hosted_unfiled", (200, 403, 403)),
+        ("named", "hosted_unfiled", (404, 404, 404)),
         ("named", "broken", (404, 404, 404)),
         ("mixed", "source", (200, 200, 200)),
         ("allowed", "source", (200, 200, 200)),
@@ -146,7 +154,7 @@ def policy():
         ("single", "peer", (200, 200, 403)),
         ("mixed", "peer", (404, 404, 404)),
         ("single", "foreign", (404, 404, 404)),
-        ("single", "unfiled", (200, 403, 403)),
+        ("single", "unfiled", (404, 404, 404)),
         ("mixed", "started_foreign", (200, 403, 403)),
         ("single", "started_foreign", (404, 404, 404)),
         ("overflow", "overflow_0", (200, 200, 200)),
@@ -186,7 +194,9 @@ def test_permission_parent_reads_use_an_empty_label_projection(policy, monkeypat
     permissions.is_admin.return_value = False
     permissions.check_access.return_value = True
     scope._permission_store = permissions
-    monkeypatch.setattr(scope, "_calling_sessions", lambda connection, cache: [sessions["source"]])
+    monkeypatch.setattr(
+        scope, "_calling_sessions", lambda connection, cache, **_: [sessions["source"]]
+    )
     scope.require(connection("named"), child.id)
     store.get_conversation.assert_any_call(sessions["peer"].id, label_keys=())
     assert all(
@@ -268,7 +278,7 @@ def test_automation_targets_keep_the_callers_scope(policy, actor, target, status
         ("named", "peer", None, False, "P"),
         ("named", "foreign", None, False, 404),
         ("named", "started_foreign", None, False, 403),
-        ("named", "unfiled", None, False, 403),
+        ("named", "unfiled", None, False, 404),
         ("named", "broken", None, False, 404),
         ("single", None, None, False, "P"),
         ("mixed", None, None, False, 403),
@@ -282,6 +292,8 @@ def test_automation_targets_keep_the_callers_scope(policy, actor, target, status
         ("named_broken", "broken_source", None, False, 403),
         ("unknown", None, None, False, 403),
         ("invalid_named", None, None, False, 403),
+        ("unknown", "foreign", "Q", True, 404),
+        ("named_broken", "foreign", "Q", True, 404),
         ("named_unfiled", None, "Q", True, "Q"),
         ("unfiled", None, "Q", True, "Q"),
         ("named_unfiled", "foreign", None, False, "Q"),
@@ -314,6 +326,9 @@ def test_unresolved_ancestry_is_bounded(policy, shape):
             parent = session(f"ancestor_{index}")
             node.parent_conversation_id = parent.id
             node = parent
+    assert not scope.ordinary_fork(connection("named"), target)
+    assert store.get_conversation.call_count <= _MAX_LINEAGE + 3
+    store.get_conversation.reset_mock()
     with pytest.raises(OmnigentError) as error:
         scope.require(connection("named"), target.id, "read")
     assert error.value.http_status == 404
@@ -324,6 +339,43 @@ def test_hosted_target_does_not_enumerate_runner_origins(policy):
     scope, sessions, store, connection, _ = policy
     store.list_conversations_by_runner_id.side_effect = AssertionError("must check target first")
     scope.require(connection("overflow"), sessions["overflow_0"].id, "own")
+
+
+@pytest.mark.parametrize("check", ["create", "placement"])
+async def test_an_ordinary_check_verifies_its_origin_and_reads_each_session_once(policy, check):
+    """Naming another ordinary project costs no second lookup of the caller or the target."""
+    import json
+    from collections import Counter
+
+    from starlette.requests import Request
+
+    scope, sessions, store, connection, create = policy
+    scope._projects = Mock()
+    scope._projects.get_for_access.side_effect = lambda ids: {
+        project_id: SimpleNamespace(config={}) for project_id in ids
+    }
+    caller = connection("named")
+    if check == "create":
+        # A session under the caller itself, filed in another ordinary project.
+        assert scope.project_for_create(caller, sessions["source"].id, "Q", True) == "Q"
+    else:
+        child = create("child", parent=sessions["peer"].id)
+        state = dict(caller.scope)
+        state.update(
+            method="PATCH",
+            path=f"/v1/sessions/{child.id}",
+            query_string=b"",
+            path_params={"session_id": child.id},
+        )
+
+        async def receive():
+            return {"type": "http.request", "body": json.dumps({"project_id": "Q"}).encode()}
+
+        await scope.dependency()(Request(state, receive))
+    reads = Counter(
+        (call.args[0], call.kwargs["label_keys"]) for call in store.get_conversation.call_args_list
+    )
+    assert set(reads.values()) == {1}, reads
 
 
 def test_factory_off_never_reads_storage(policy):
@@ -343,6 +395,7 @@ def test_factory_off_never_reads_storage(policy):
     [
         ("/items", "GET", {}, "read"),
         ("/mcp", "POST", {}, "own"),
+        ("/mcp/pi-ask", "POST", {}, "own"),
         ("/policies/evaluate", "POST", {}, "own"),
         ("/hooks/route-turn", "POST", {}, "own"),
         ("/recovery/admit", "POST", {}, "own"),
@@ -386,29 +439,93 @@ async def test_route_classification(policy, path, method, body, expected, monkey
     checked.assert_called_once_with(request, sessions["source"].id, expected)
 
 
-@pytest.mark.parametrize(
-    "actor,target,status",
-    [
-        ("named", "source", 403),
-        ("mixed", "source", 403),
-        ("named_unfiled", "source", 403),
-        ("unfiled", "source", 403),
-        ("unknown", "source", 404),
-        ("named", "foreign", 404),
-        ("named", "unfiled", 403),
-        ("named", "missing", 404),
-    ],
-)
-@pytest.mark.parametrize("field", ["project_id", "nest_source_id", "runner_id"])
-async def test_filing_and_rebinding_are_refused_after_read_scope(
-    policy, actor, target, status, field
-):
-    import json
-
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/pi-ask"])
+@pytest.mark.parametrize(("target", "status"), [("source", 200), ("peer", 403)])
+async def test_a_session_runs_tools_only_as_itself(policy, path, target, status):
+    """A session can change a peer in its project, but can't run that peer's tools."""
     from starlette.requests import Request
 
     scope, sessions, _, connection, _ = policy
+    session_id = sessions[target].id
+    state = dict(connection("named").scope)
+    state.update(
+        method="POST",
+        path=f"/v1/sessions/{session_id}{path}",
+        query_string=b"",
+        path_params={"session_id": session_id},
+    )
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}"}
+
+    try:
+        await scope.dependency()(Request(state, receive))
+        answered = 200
+    except OmnigentError as exc:
+        answered = exc.http_status
+    assert answered == status
+
+
+@pytest.mark.parametrize(
+    "actor,target,status,field",
+    [
+        (actor, target, status, field)
+        for actor, target, status in (
+            ("named", "source", 403),
+            ("mixed", "source", 403),
+            ("named_unfiled", "source", 403),
+            ("unfiled", "source", 403),
+            ("unknown", "source", 404),
+            ("named", "foreign", 404),
+            ("named", "unfiled", 404),
+            ("named", "missing", 404),
+        )
+        for field in ("project_id", "nest_source_id", "runner_id")
+    ]
+    + [
+        ("named", "source", 200, "confirmation"),
+        ("mixed", "source", 200, "confirmation"),
+        ("named", "peer", 403, "confirmation"),
+        ("mixed", "source", 403, "different_runner"),
+        ("mixed", "source", 403, "mixed_fields"),
+        ("mixed", "source", 403, "uncapped_confirmation"),
+    ],
+)
+async def test_filing_and_rebinding_are_refused_after_read_scope(
+    policy, actor, target, status, field, monkeypatch
+):
+    import json
+    import threading
+
+    from starlette.requests import Request
+
+    scope, sessions, store, connection, _ = policy
+    loop_thread = threading.get_ident()
+    get = store.get_conversation.side_effect
+    own_target = scope._own_target
+
+    def get_off_loop(*args, **kwargs):
+        assert threading.get_ident() != loop_thread, "Session storage ran on the event loop"
+        return get(*args, **kwargs)
+
+    def own_target_off_loop(*args, **kwargs):
+        assert threading.get_ident() != loop_thread, "Ownership checks ran on the event loop"
+        return own_target(*args, **kwargs)
+
+    store.get_conversation.side_effect = get_off_loop
+    monkeypatch.setattr(scope, "_own_target", own_target_off_loop)
     target_id = sessions[target].id if target != "missing" else "e" * 32
+    if field in {"confirmation", "different_runner", "mixed_fields", "uncapped_confirmation"}:
+        sessions[target].runner_id = sessions["source"].runner_id
+        if field != "uncapped_confirmation":
+            sessions[target].labels[_TURN_LEVEL_CAP_LABEL] = "2"
+        patch = {"runner_id": sessions[target].runner_id}
+        if field == "different_runner":
+            patch["runner_id"] = "runner_other"
+        if field == "mixed_fields":
+            patch["project_id"] = None
+    else:
+        patch = {field: None}
     state = dict(connection(actor).scope)
     state.update(
         method="PATCH",
@@ -418,11 +535,19 @@ async def test_filing_and_rebinding_are_refused_after_read_scope(
     )
 
     async def receive():
-        return {"type": "http.request", "body": json.dumps({field: None}).encode()}
+        return {"type": "http.request", "body": json.dumps(patch).encode()}
 
-    with pytest.raises(OmnigentError) as error:
-        await scope.dependency()(Request(state, receive))
-    assert error.value.http_status == status
+    if status == 200:
+        request = Request(state, receive)
+        await scope.dependency()(request)
+        assert request.scope["agent_runner_confirmation"] == (
+            target_id,
+            sessions[target].runner_id,
+        )
+    else:
+        with pytest.raises(OmnigentError) as error:
+            await scope.dependency()(Request(state, receive))
+        assert error.value.http_status == status
 
 
 def test_event_classification_uses_explicit_contract_examples(policy, monkeypatch):
@@ -438,7 +563,7 @@ def test_event_classification_uses_explicit_contract_examples(policy, monkeypatc
         ("external_conversation_item", "own"),
         ("external_btw_dismiss", "own"),
         ("message", "change"),
-        ("session_message", "change"),
+        ("session_message", "peer_message"),
         ("unrecognized_event", "change"),
     ]:
         checked.reset_mock()
@@ -498,3 +623,13 @@ def test_side_chat_ancestry_preserves_project_scope(policy, source_kind, legacy)
     else:
         assert lineage is not None
         assert next(row.project_id for row in lineage if row.project_id) == "P"
+
+
+def test_a_websocket_resolves_its_agent_source_on_every_check(policy):
+    """A long-lived connection sees its agent source's current project."""
+    scope, sessions, _, connection, _ = policy
+    http = connection("named_unfiled")
+    websocket = HTTPConnection({**http.scope, "type": "websocket"})
+    assert scope.source(websocket) is None
+    sessions["unfiled_source"].project_id = "P"
+    assert scope.source(websocket) is not None

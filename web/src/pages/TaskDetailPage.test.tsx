@@ -107,7 +107,9 @@ vi.mock("@/components/ui/toast", () => ({ showToast: (...args: unknown[]) => sho
 const defaultSessionSnapshot = (sessionId: string | null | undefined) =>
   sessionId ? { title: "Weekly rubric copy" } : null;
 const sessionSnapshot = vi.fn(defaultSessionSnapshot);
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useSession: (sessionId: string | null | undefined) => ({
     session: sessionSnapshot(sessionId),
     isLoading: false,
@@ -461,6 +463,7 @@ describe("header, prompt, configuration", () => {
     renderPage();
     openConfiguration();
     expect(screen.getByTestId("task-detail-title")).toHaveTextContent("Nightly triage");
+    expect(document.title).toBe("Nightly triage · Automations");
     expect(screen.getByTestId("task-detail-prompt")).toHaveTextContent(
       "Triage the inbox and summarize.",
     );
@@ -636,6 +639,7 @@ describe("loading / not-found states", () => {
     setTask(undefined, { isLoading: true });
     renderPage();
     expect(screen.getByTestId("task-detail-loading")).toBeInTheDocument();
+    expect(document.title).toBe("Automations");
   });
 
   it("renders a friendly not-found with a back link when the task 404s", () => {
@@ -712,7 +716,7 @@ describe("header actions", () => {
     setTask(task());
     renderPage();
     fireEvent.click(screen.getByTestId("task-detail-run-now"));
-    expect(showToast).toHaveBeenCalledWith("This run is already in progress");
+    expect(showToast).toHaveBeenCalledWith("This run is already in progress.");
   });
 
   it("Run now button shows spinner + 'In progress' while pending and re-enables after", () => {
@@ -918,14 +922,46 @@ describe("header actions", () => {
     renderPage();
     // Clicking the Switch fires onCheckedChange → handlePauseToggle.
     fireEvent.click(screen.getByTestId("task-detail-pause-toggle"));
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
   });
 
   it("toggling the Switch on resumes a paused task (update to active)", () => {
     setTask(task({ state: "paused" }));
     renderPage();
     fireEvent.click(screen.getByTestId("task-detail-pause-toggle"));
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "active" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "active" } },
+      expect.anything(),
+    );
+  });
+
+  it.each([
+    [
+      "pause",
+      "active",
+      "update",
+      "Couldn't pause the automation: rate limited. Try again shortly.",
+    ],
+    [
+      "delete",
+      "active",
+      "delete",
+      "Couldn't delete the automation: rate limited. Try again shortly.",
+    ],
+  ])("a %s the server refuses says so", (_action, state, mutation, message) => {
+    setTask(task({ state: state as "active" }));
+    const mutate = mutation === "update" ? updateMutate : deleteMutate;
+    mutate.mockImplementation((_vars: unknown, opts?: { onError?: (err: unknown) => void }) =>
+      opts?.onError?.(new ScheduledTaskApiError("Too many requests", 429, "rate_limited")),
+    );
+    renderPage();
+    fireEvent.click(
+      screen.getByTestId(mutation === "update" ? "task-detail-pause-toggle" : "task-detail-delete"),
+    );
+    expect(showToast).toHaveBeenCalledWith(message, expect.anything());
   });
 
   // An automation that starts from a session deletes right away, like any other.
@@ -959,7 +995,10 @@ describe("header actions", () => {
         .flatMap((group) => group.commands)
         .find((candidate) => candidate.label === label)!;
     act(() => command("Pause automation").run());
-    expect(updateMutate).toHaveBeenCalledWith({ id: "st_1", input: { state: "paused" } });
+    expect(updateMutate).toHaveBeenCalledWith(
+      { id: "st_1", input: { state: "paused" } },
+      expect.anything(),
+    );
     act(() => command("Edit automation…").run());
     expect(screen.getByTestId("edit-dialog-open")).toHaveAttribute("data-editing-id", "st_1");
     usePaletteCommandsStore.setState({ groups: {} });
@@ -1829,6 +1868,28 @@ describe("auto-mark runs unread", () => {
 
     expect(seedRunUnreadBaseline).not.toHaveBeenCalled();
   });
+});
+
+it("names an event trigger's events in place of its server-kept rule and next run", () => {
+  setTask(
+    task({
+      rrule: "FREQ=WEEKLY",
+      sessionMode: "continue",
+      nextRunAt: "2026-03-10T14:00:00Z",
+      triggerConfig: { provider: "omnigent", events: ["turn.completed", "turn.failed"] },
+    }),
+  );
+  render(
+    <CapabilitiesProvider
+      info={{ ...SERVER_INFO_OFFLINE_FALLBACK, features: { automations_v2: true } }}
+    >
+      {pageTree()}
+    </CapabilitiesProvider>,
+  );
+  const schedule = screen.getByTestId("task-detail-schedule");
+  expect(schedule).toHaveTextContent("Runs on Turn completed, Turn failed");
+  expect(schedule).not.toHaveTextContent("Next run");
+  expect(schedule).not.toHaveTextContent("Weekly");
 });
 
 it.each(["continue", "new"] as const)(

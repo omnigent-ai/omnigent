@@ -481,6 +481,23 @@ export const SPACE_INTERACTION_HELPERS = `
     return map;
   }
 
+  // Why an interrupted action stopped, in the viewer's words. Only the reasons listed here are shown;
+  // any other reason, including an inherited property name, shows no text.
+  var ACTION_REASON_TEXT = {
+    not_delivered: "Not sent",
+    not_started: "Didn't start",
+    runner_offline: "Lost its session's host",
+    session_unavailable: "Its session is gone",
+  };
+  function actionReasonText(action) {
+    if (action.status !== "interrupted" || !Object.prototype.hasOwnProperty.call(ACTION_REASON_TEXT, action.reason)) return "";
+    return ACTION_REASON_TEXT[action.reason];
+  }
+  // A finished action's status line: interrupted actions say why, in those words.
+  function actionEndedText(action) {
+    return actionReasonText(action) || "Ended: " + String(action.status || "unknown").replace(/_/g, " ");
+  }
+
   function createActionTools(options) {
     const { client, actions, tracked, recent, busy, unresolved, errs, scheduleRender, isDisabled, isProtected, blockedKey, openStatuses } = options;
     const OPEN = openStatuses;
@@ -545,7 +562,7 @@ export const SPACE_INTERACTION_HELPERS = `
         const prev = actions.get(it.id);
         // A slower watch can return an older open state after another saw completion.
         if (prev && !OPEN.includes(prev.status) && OPEN.includes(it.status)) continue;
-        if (!prev || prev.status !== it.status || prev.summary !== it.summary) changed = true;
+        if (!prev || prev.status !== it.status || prev.summary !== it.summary || prev.reason !== it.reason) changed = true;
         actions.set(it.id, it);
         const index = tracked.indexOf(it.id);
         if (index !== -1 && !OPEN.includes(it.status)) { tracked.splice(index, 1); finished = true; }
@@ -753,8 +770,15 @@ export const SPACE_TASK_HELPERS = `
       const v = t.value;
       const flashing = ui.flash && ui.flash.id === t.id && ui.flash.until > Date.now();
       const hasAsk = typeof v.ask === "string" && !!v.ask.trim();
+      const canChipAnswer =
+        !ui.demo &&
+        !!v.session_id &&
+        (pending.status !== "watching" || pending.waits(v.session_id));
+      const statusChip =
+        (canChipAnswer && pending.chip && pending.chip(t.id, v.session_id, TASK[v.status][0])) ||
+        badge(TASK[v.status][0], "warn");
       return h("div", Object.assign({ class: "needs-item" + (flashing ? " flash" : ""), id: "needs-" + t.id }, refAttrs(t, v.title)),
-        h("div", { class: "row" }, badge(TASK[v.status][0], "warn"), h("span", { class: "t" }, v.title)),
+        h("div", { class: "row" }, statusChip, h("span", { class: "t" }, v.title)),
         hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : h("p", { class: "sub small-text" }, typeof v.session_id === "string" && v.session_id ? "Open its session to see what it needs." : "No question was recorded for this task."),
         v.detail && (hasAsk || v.status !== "blocked") ? h("details", {}, h("summary", {}, "Details"), md(v.detail, "small-text")) : null,
         h("div", { class: "row", style: "margin-top:6px" }, answerControls(t)),
@@ -782,8 +806,14 @@ export const SPACE_TASK_HELPERS = `
       list.sort((a, b) => p(a) - p(b) || (a.value.order || 0) - (b.value.order || 0) || (b.updatedAt || "").localeCompare(a.updatedAt || ""));
       const activeList = list.filter((t) => !["done", "skipped"].includes(t.value.status));
       const finished = list.filter((t) => ["done", "skipped"].includes(t.value.status));
+      // A task whose observed session request ended keeps its old record status until the agent
+      // rewrites the record; the row says the agent is continuing instead.
+      const settled = (t) => !!(pending.settled && pending.settled(t));
       const counts = {};
-      for (const t of list) counts[t.value.status] = (counts[t.value.status] || 0) + 1;
+      for (const t of list) {
+        const key = settled(t) ? "answered" : t.value.status;
+        counts[key] = (counts[key] || 0) + 1;
+      }
       const row = (t) => {
         const v = t.value, sx = TASK[v.status] || [v.status, ""];
         const hy = getRelated(t);
@@ -791,7 +821,7 @@ export const SPACE_TASK_HELPERS = `
         return h("div", Object.assign({ class: "item" }, refAttrs(t, v.title)),
           h("div", { class: "row" }, waits
             ? h("button", { type: "button", class: "badge warn badge-button", title: "Go to it in Waiting on you", onclick: () => goToAnswer(t) }, h("span", { class: "dot" }), sx[0] + " ↑")
-            : badge(sx[0], sx[1]), v.status === "running" ? h("span", { class: "spinner", "aria-hidden": "true" }) : null,
+            : settled(t) ? h("span", { class: "muted small-text" }, "Answered · the agent is continuing") : badge(sx[0], sx[1]), v.status === "running" ? h("span", { class: "spinner", "aria-hidden": "true" }) : null,
             h("span", { class: "t" }, v.title), h("span", { class: "muted small-text", style: "margin-left:auto" }, rel(v.updated_at || t.updatedAt))),
           hy ? h("div", { class: "muted small-text" }, "For: " + hy.value.title) : null,
           v.result ? h("div", { class: "sub small-text" }, v.result) : (v.detail && !NEEDS.includes(v.status) ? h("div", { class: "sub small-text" }, v.detail) : null),
@@ -819,22 +849,76 @@ export const SPACE_TASK_HELPERS = `
     const supported = !!(sessions && sessions.canList && sessions.onPendingInputChange && sessions.showPendingInput);
     let status = supported ? "off" : "unsupported";
     let waitingIds = new Set();
+    // The record version each task was last rendered with, and the session it named then. A
+    // rendered version is what the viewer saw before the request was answered.
+    const seenTask = new Map();
+    // The version of each task that was current when its session's answered request ended. A
+    // record rewritten after that (even one the next render has not read yet) is not settled.
+    const settledTask = new Map();
+    // Whether Omnigent has reported the viewer's waiting sessions since watching began.
+    let reported = false;
     let stop = null;
+    function observe(task) {
+      const sessionId = task.value.session_id;
+      if (typeof sessionId === "string" && sessionId) seenTask.set(task.id, { sessionId, version: task.version });
+      else seenTask.delete(task.id);
+    }
+    const TERMINAL = ["done", "skipped", "failed"];
+    // Settled only when the report said the viewer answered the session (not evicted from the
+    // sidebar's loaded rows), and this record version is the one rendered while it waited.
+    function isSettled(task) {
+      const sessionId = task.value.session_id;
+      if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return false;
+      if (waitingIds.has(sessionId)) return false;
+      if (TERMINAL.includes(task.value.status)) return false;
+      const recorded = settledTask.get(task.id);
+      return !!recorded && recorded.sessionId === sessionId && recorded.version === task.version;
+    }
     return {
       get status() { return status; },
       waits: (sessionId) => waitingIds.has(sessionId),
+      settled(task) {
+        observe(task);
+        return isSettled(task);
+      },
+      // Prefer live waiting; otherwise use the record unless this task version was settled.
+      taskWaits(task, recordWaits) {
+        observe(task);
+        const sessionId = task.value.session_id;
+        if (TERMINAL.includes(task.value.status)) return false;
+        if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return recordWaits;
+        if (waitingIds.has(sessionId)) return true;
+        if (isSettled(task)) return false;
+        return recordWaits;
+      },
       start() {
         if (status !== "off" && status !== "denied") return;
         status = "watching";
+        reported = false;
         scheduleRender();
-        stop = sessions.onPendingInputChange((items) => {
+        stop = sessions.onPendingInputChange((items, change) => {
           waitingIds = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
+          const answered = new Set(change && Array.isArray(change.answeredSessionIds) ? change.answeredSessionIds : []);
+          for (const [taskId, recorded] of settledTask) {
+            if (waitingIds.has(recorded.sessionId)) settledTask.delete(taskId);
+          }
+          // Only a confirmed answer settles (even when the item already left the optimistic list
+          // while in flight). Eviction from the loaded rows sends no answered ID and keeps records.
+          for (const id of answered) {
+            if (waitingIds.has(id)) continue;
+            for (const [taskId, seen] of seenTask) {
+              if (seen.sessionId === id) settledTask.set(taskId, { sessionId: id, version: seen.version });
+            }
+          }
+          reported = true;
           scheduleRender();
         }, () => {
           if (stop) stop();
           stop = null;
           status = "denied";
+          reported = false;
           waitingIds = new Set();
+          settledTask.clear();
           scheduleRender();
         });
       },
@@ -843,6 +927,21 @@ export const SPACE_TASK_HELPERS = `
         return sessions.showPendingInput(sessionId, { anchor: button }).then(() => scheduleRender(), (error) => {
           errs.set("answer:" + taskId, { message: "Could not show what it asks: " + msg(error) });
           scheduleRender();
+        });
+      },
+      chip(taskId, sessionId, label) {
+        if (!sessions || !sessions.canList || typeof sessions.pendingInputChip !== "function") return null;
+        return sessions.pendingInputChip(sessionId, {
+          label,
+          alwaysShow: true,
+          onClose: () => {
+            errs.delete("answer:" + taskId);
+            scheduleRender();
+          },
+          onError: (error) => {
+            errs.set("answer:" + taskId, { message: "Could not show what it asks: " + msg(error) });
+            scheduleRender();
+          },
         });
       },
     };

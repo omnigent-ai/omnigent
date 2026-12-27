@@ -18,6 +18,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type { CommentQuoteDestination } from "@/lib/commentQuote";
+import { hasCommandModifier } from "@/lib/hotkeys";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 
 export type CommentActionId =
@@ -315,4 +316,20 @@ export function commentPermalink(url: string | null, pullRequestUrl: string | nu
   if (!href) return null;
   const pullRequestHref = pullRequestUrl ? parseHttpUrl(pullRequestUrl)?.href : undefined;
   return href === pullRequestHref ? null : href;
+}
+
+/** The parts of a click that decide whether it opens a comment's link. */
+export type CommentLinkClick = Pick<
+  MouseEvent,
+  "defaultPrevented" | "button" | "shiftKey" | "altKey" | "metaKey" | "ctrlKey"
+>;
+
+/**
+ * Whether a click on a comment's time opens its link the way Open in browser does: a plain
+ * primary click or the platform's command-click. Shift, Option and other buttons keep the
+ * browser's own link handling, such as a new window or a download.
+ */
+export function opensCommentLink(click: CommentLinkClick, isMac?: boolean): boolean {
+  if (click.defaultPrevented || click.button !== 0 || click.shiftKey || click.altKey) return false;
+  return !(click.metaKey || click.ctrlKey) || hasCommandModifier(click, isMac);
 }

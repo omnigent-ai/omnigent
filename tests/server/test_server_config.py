@@ -9,9 +9,11 @@ for ``admins`` / ``allowed_domains``.
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from PIL import Image
@@ -189,6 +191,124 @@ def test_load_server_config_non_mapping_is_empty(
     _pin_data_dir(monkeypatch, tmp_path)
     (tmp_path / "config.yaml").write_text("- a\n- b\n")
     assert load_server_config() == {}
+
+
+def _count_parses(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Record each YAML parse the loader runs; return the list of parsed streams."""
+    parses: list[object] = []
+    parse = server_config_module.yaml.safe_load
+
+    def _counted(stream: object) -> object:
+        parses.append(stream)
+        return parse(stream)
+
+    monkeypatch.setattr(server_config_module.yaml, "safe_load", _counted)
+    return parses
+
+
+def test_load_server_config_parses_an_unchanged_file_once(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """An unchanged file is parsed and logged once, and each caller gets its own copy."""
+    _pin_data_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 0)
+    (tmp_path / "config.yaml").write_text("admins: [a@example.com]\nsandbox: {ttl: 5}\n")
+    parses = _count_parses(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=server_config_module.logger.name):
+        first = load_server_config()
+        first["admins"].append("mutated@example.com")
+        first["sandbox"]["ttl"] = 99
+        second = load_server_config()
+        third = load_server_config()
+
+    assert len(parses) == 1
+    assert second == third == {"admins": ["a@example.com"], "sandbox": {"ttl": 5}}
+    assert second is not third
+    assert second["admins"] is not third["admins"]
+    # Only the real read logs "loaded server config".
+    loaded = [r for r in caplog.records if r.getMessage().startswith("loaded server config")]
+    assert len(loaded) == 1
+
+
+def test_load_server_config_rereads_the_file_after_an_edit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An edit applies on the next call, even one that keeps the file's size."""
+    _pin_data_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 0)
+    config = tmp_path / "config.yaml"
+    config.write_text("copy_max_files: 3\n")
+    parses = _count_parses(monkeypatch)
+    assert load_server_config() == {"copy_max_files": 3}
+    # Backdate the edit: a settled timestamp that differs from the cached one.
+    edited_at = config.stat().st_mtime_ns - 10_000_000_000
+
+    config.write_text("copy_max_files: 1\n")
+    os.utime(config, ns=(edited_at, edited_at))
+
+    assert load_server_config() == {"copy_max_files": 1}
+    assert load_server_config() == {"copy_max_files": 1}
+    assert len(parses) == 2
+
+
+def test_load_server_config_rereads_a_file_changed_moments_ago(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file written within the settle window isn't cached yet.
+
+    Its timestamps may not change on a second write in the same clock tick,
+    so caching it could hide that write.
+    """
+    _pin_data_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 3_600 * 1_000_000_000)
+    (tmp_path / "config.yaml").write_text("copy_max_files: 3\n")
+    parses = _count_parses(monkeypatch)
+
+    assert load_server_config() == {"copy_max_files": 3}
+    assert load_server_config() == {"copy_max_files": 3}
+    assert len(parses) == 2
+
+
+def test_load_server_config_does_not_cache_a_recent_file_that_parses_slowly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file unsettled when read stays uncached even if its parse outlasts the window.
+
+    Here a same-size edit lands in the same timestamp tick, so the file's
+    metadata doesn't change, while the first parse runs past the settle window.
+    The next call must still see the edit.
+    """
+    _pin_data_dir(monkeypatch, tmp_path)
+    monkeypatch.setattr(server_config_module, "_CONFIG_SETTLE_NS", 1_000_000_000)
+    config = tmp_path / "config.yaml"
+    config.write_text("copy_max_files: 3\n")
+    frozen = config.stat()
+    written_at_ns = max(frozen.st_mtime_ns, frozen.st_ctime_ns)
+    clock = {"now": written_at_ns + 100_000_000}
+    monkeypatch.setattr(
+        server_config_module, "time", SimpleNamespace(time_ns=lambda: clock["now"])
+    )
+    # Identical metadata for both reads: the edit can't change the file's identity.
+    real_stat = os.stat
+    monkeypatch.setattr(
+        server_config_module.os,
+        "stat",
+        lambda path, *args, **kwargs: (
+            frozen if Path(path) == config else real_stat(path, *args, **kwargs)
+        ),
+    )
+    parse = server_config_module.yaml.safe_load
+
+    def _slow_parse(stream: object) -> object:
+        clock["now"] += 2_000_000_000
+        return parse(stream)
+
+    monkeypatch.setattr(server_config_module.yaml, "safe_load", _slow_parse)
+
+    assert load_server_config() == {"copy_max_files": 3}
+    config.write_text("copy_max_files: 1\n")
+    assert load_server_config() == {"copy_max_files": 1}
 
 
 # ── config_str_list ───────────────────────────────────────────────

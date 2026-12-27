@@ -407,14 +407,16 @@ def test_quick_pick_marks_all_read_and_filters_the_inbox(
     run_palette_command(page, "inbox filter", "Inbox filter")
     heading = page.locator('[data-slot="quick-pick-heading"]')
     expect(heading).to_have_text("Inbox filter")
-    page.get_by_role("dialog").get_by_role("combobox").fill("unread")
-    expect(page.get_by_role("dialog").get_by_role("option").first).to_contain_text("Unread")
+    page.get_by_role("dialog").get_by_role("combobox").fill("awaiting")
+    expect(page.get_by_role("dialog").get_by_role("option").first).to_contain_text(
+        "Awaiting response"
+    )
     page.keyboard.press("Enter")
     # Choosing a value returns to the command list; close it to see the page.
     expect(heading).to_have_count(0)
     page.keyboard.press("Escape")
     expect(page.get_by_role("combobox", name="Command palette")).to_have_count(0)
-    expect(page.get_by_role("tab", name="Unread")).to_have_attribute(
+    expect(page.get_by_role("tab", name="Awaiting response")).to_have_attribute(
         "aria-selected", "true", timeout=10_000
     )
 
@@ -556,7 +558,7 @@ def test_quick_pick_deletes_the_project_a_new_session_starts_in(
 def test_quick_pick_switches_the_session_lists_display(
     request: pytest.FixtureRequest, seeded_session_pair: tuple[str, str, str]
 ) -> None:
-    """⌘K's Session List: Display lists archived sessions, as the filter menu's choice does."""
+    """⌘K's Session List: Archived lists archived sessions, as the filter menu's choice does."""
     base_url, open_id, archived_id = seeded_session_pair
     patch_session(base_url, archived_id, title="Heron archive", archived=True)
     page: Page = request.getfixturevalue("page")
@@ -568,8 +570,8 @@ def test_quick_pick_switches_the_session_lists_display(
     )
     expect(archived_row).to_have_count(0)
 
-    run_palette_command(page, "session list display", "Session List: Display")
-    page.get_by_role("dialog").get_by_role("option", name="Archived sessions").click()
+    run_palette_command(page, "session list archived", "Session List: Archived")
+    page.get_by_role("dialog").get_by_role("option", name="On", exact=True).click()
     expect(archived_row.first).to_be_visible(timeout=10_000)
 
 

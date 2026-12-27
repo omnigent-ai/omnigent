@@ -20,7 +20,7 @@ import "react-pdf/dist/Page/TextLayer.css";
 import { MessageSquarePlusIcon, MinusIcon, PlusIcon } from "lucide-react";
 import { fileContentToBlob, type FileContentResponse } from "@/hooks/useFileContent";
 import type { Comment } from "@/hooks/useComments";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment } from "@/hooks/usePermissions";
 import { Button } from "@/components/ui/button";
 import { getEmbedRoot } from "@/lib/host";
 import { cn } from "@/lib/utils";
@@ -35,6 +35,7 @@ import {
   highlightRectsForPage,
 } from "./pdfCommentHelpers";
 import { TruncatedBanner } from "./TruncatedBanner";
+import { getSelectionActionPosition } from "./selectionActionPosition";
 import "./pdfViewer.css";
 
 // Point pdf.js at its worker via a real Worker instance, mirroring
@@ -78,7 +79,7 @@ export interface PdfViewerProps {
 
 /** Workspace PDFs derive commenting access from their session. */
 export function PdfViewer(props: PdfViewerProps) {
-  const canComment = useCanEdit(props.conversationId);
+  const canComment = useCanComment(props.conversationId);
   return <PdfDocumentViewer {...props} canComment={canComment} />;
 }
 
@@ -140,12 +141,14 @@ export function PdfDocumentViewer({
   comments = EMPTY_COMMENTS,
   activeSelection = null,
   onSetActiveSelection,
-  canComment: canEdit,
+  canComment,
   selectionActionContainer,
+  onTextLayerReady,
 }: Omit<PdfViewerProps, "conversationId" | "data"> & {
   data: FileContentResponse | Blob;
   canComment: boolean;
   selectionActionContainer?: HTMLElement | null;
+  onTextLayerReady?: (page: number, element: HTMLElement) => void;
 }) {
   const [numPages, setNumPages] = useState(0);
   const [errored, setErrored] = useState(false);
@@ -153,6 +156,23 @@ export function PdfDocumentViewer({
   const containerRef = useRef<HTMLDivElement>(null);
   const [containerWidth, setContainerWidth] = useState<number | null>(null);
   const [floating, setFloating] = useState<FloatingAnchor | null>(null);
+  const documentVersion = useRef({ data, generation: 0 });
+  if (documentVersion.current.data !== data)
+    documentVersion.current = { data, generation: documentVersion.current.generation + 1 };
+  const generation = documentVersion.current.generation;
+  const pageTextReady = useMemo(
+    () =>
+      onTextLayerReady
+        ? Array.from({ length: numPages }, (_, i) => () => {
+            if (documentVersion.current.generation !== generation) return;
+            const page = containerRef.current?.querySelector<HTMLElement>(
+              `[data-page-number="${i + 1}"]`,
+            );
+            if (page) onTextLayerReady(i + 1, page);
+          })
+        : [],
+    [numPages, onTextLayerReady, generation],
+  );
 
   const commentsRef = useRef(comments);
   commentsRef.current = comments;
@@ -253,7 +273,7 @@ export function PdfDocumentViewer({
         return;
       }
 
-      if (!canEdit) return;
+      if (!canComment) return;
       if (!container.contains(range.commonAncestorContainer)) return;
       const text = sel.toString();
       if (!text.trim()) return;
@@ -281,28 +301,15 @@ export function PdfDocumentViewer({
       }
 
       const firstRect = range.getClientRects()[0] ?? range.getBoundingClientRect();
-      // Modal actions stay inside their focus/pointer boundary, in local coordinates.
-      const target = selectionActionContainer;
-      const bounds = target?.getBoundingClientRect();
-      const scaleX = bounds?.width && target?.offsetWidth ? bounds.width / target.offsetWidth : 1;
-      const scaleY =
-        bounds?.height && target?.offsetHeight ? bounds.height / target.offsetHeight : 1;
       setFloating({
-        x:
-          target && bounds
-            ? (firstRect.left - bounds.left) / scaleX - target.clientLeft + target.scrollLeft
-            : firstRect.left,
-        y:
-          target && bounds
-            ? (firstRect.top - 6 - bounds.top) / scaleY - target.clientTop + target.scrollTop
-            : firstRect.top - 6,
+        ...getSelectionActionPosition(firstRect.left, firstRect.top - 6, selectionActionContainer),
         selection,
       });
     };
 
     container.addEventListener("mouseup", handleMouseUp);
     return () => container.removeEventListener("mouseup", handleMouseUp);
-  }, [canEdit, onSetActiveSelection, selectionActionContainer]);
+  }, [canComment, onSetActiveSelection, selectionActionContainer]);
 
   // Dismiss the floating button on mousedown outside or scroll.
   useEffect(() => {
@@ -383,6 +390,7 @@ export function PdfDocumentViewer({
       <div ref={containerRef} className="pdf-viewer min-h-0 flex-1 overflow-auto bg-muted/30 p-4">
         {pdfFile && (
           <Document
+            key={generation}
             file={pdfFile}
             onLoadSuccess={(doc) => setNumPages(doc.numPages)}
             onLoadError={() => setErrored(true)}
@@ -399,6 +407,7 @@ export function PdfDocumentViewer({
                   width={pageWidth}
                   className="shadow-md"
                   loading=""
+                  onRenderTextLayerSuccess={pageTextReady[i]}
                 >
                   <PdfCommentHighlights
                     page={pageNumber}
@@ -414,7 +423,7 @@ export function PdfDocumentViewer({
       </div>
 
       {floating &&
-        canEdit &&
+        canComment &&
         onSetActiveSelection &&
         createPortal(
           <button

@@ -141,6 +141,18 @@ def test_the_tree_keeps_its_share_in_full_screen(
         interval_s=0.1,
     )
 
+    # Start the drag only after the full-screen transition settles.
+    previous_box: dict[str, float] | None = None
+
+    def handle_is_stable() -> bool:
+        nonlocal previous_box
+        current_box = handle.bounding_box()
+        stable = current_box is not None and current_box == previous_box
+        previous_box = current_box
+        return stable
+
+    poll_until(handle_is_stable, timeout_s=10, interval_s=0.1)
+
     # A wider tree dragged in full screen is kept as its share of the page.
     box = handle.bounding_box()
     assert box is not None

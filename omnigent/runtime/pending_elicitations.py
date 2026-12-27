@@ -39,15 +39,22 @@ Limitations:
 
 from __future__ import annotations
 
+import contextvars
 import copy
+import math
+import secrets
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from cachetools import LRUCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.errors import ErrorCode, OmnigentError
 
 # Per-conversation mapping of outstanding elicitation_id → original
 # event payload. Storing the full event (not just the id) lets
@@ -59,6 +66,22 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 # SSE chokepoint). Empty inner dicts are popped eagerly so
 # :func:`count_for` doesn't see stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScopedCache()
+_answer_generations: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
+
+
+@dataclass(frozen=True)
+class _AnswerClaim:
+    router: bool
+    released: threading.Event = field(default_factory=threading.Event)
+    completion: Future[None] = field(default_factory=Future)
+
+
+_answer_claims: WorkspaceScopedCache[tuple[str, str], _AnswerClaim] = WorkspaceScopedCache()
+_answer_attempts: WorkspaceScopedCache[tuple[str, str], str] = WorkspaceScopedCache()
+# Each pending session's root conversation, recorded by the ancestor mirror so a
+# snapshot can skip other trees' sessions unread. Dropped with the session's
+# ``_pending`` entry.
+_roots: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 # Absence from the pending index is not proof of confirmation. Keep recent
 # resolution evidence for polling clients, bounded across all workspaces.
 _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
@@ -77,11 +100,19 @@ _lock = threading.Lock()
 # Optional observer (``subagent_block_notifier``) run synchronously on every
 # tracked event — must be cheap + non-blocking. ``None`` (runner, tests) skips it.
 _observer: Callable[[str, dict[str, Any]], None] | None = None
+_observer_revision: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "pending_observer_revision", default=0
+)
+
+
+def observer_revision() -> int:
+    """Return the revision captured by the current observer notification."""
+    return _observer_revision.get()
 
 
 def set_elicitation_observer(
     observer: Callable[[str, dict[str, Any]], None] | None,
-) -> None:
+) -> Callable[[str, dict[str, Any]], None] | None:
     """
     Register (or clear) the elicitation-event observer.
 
@@ -90,10 +121,12 @@ def set_elicitation_observer(
         ``response.elicitation_resolved`` event passing through
         :func:`record_publish`. Pass ``None`` to clear (e.g. test
         teardown). Replaces any previously registered observer.
-    :returns: None.
+    :returns: The previously registered observer, for scoped restoration.
     """
     global _observer
+    previous = _observer
     _observer = observer
+    return previous
 
 
 # Optional per-session count sink, fired with the new count whenever the
@@ -101,6 +134,9 @@ def set_elicitation_observer(
 # conversation row so replicas that don't hold this session's runner
 # tunnel still show parked approvals. Must be cheap + non-blocking.
 _count_persist_hook: Callable[[str, int], None] | None = None
+_count_notification_revision: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "pending_count_notification_revision", default=0
+)
 
 
 def set_count_persist_hook(hook: Callable[[str, int], None] | None) -> None:
@@ -108,21 +144,77 @@ def set_count_persist_hook(hook: Callable[[str, int], None] | None) -> None:
     Register (or clear) the pending-count persist hook.
 
     :param hook: Callback invoked as ``hook(conversation_id, count)``
-        after every index mutation (publish adds, resolve drops), with
-        the session's new outstanding count. Pass ``None`` to clear.
+        after an index mutation, with the session's outstanding count.
+        Pass ``None`` to clear.
     """
     global _count_persist_hook
     _count_persist_hook = hook
 
 
-def _notify_count_hook(conversation_id: str, count: int) -> None:
-    """Fire the count persist hook, if any (read-once, like the observer)."""
+def count_notification_revision() -> int:
+    """Return the index revision of the current count callback, or 0 outside one."""
+    return _count_notification_revision.get()
+
+
+def _notify_count_hook(conversation_id: str, count: int, revision: int) -> None:
+    """Fire the count callback outside the index lock with its captured revision."""
     hook = _count_persist_hook
     if hook is not None:
-        hook(conversation_id, count)
+        token = _count_notification_revision.set(revision)
+        try:
+            hook(conversation_id, count)
+        finally:
+            _count_notification_revision.reset(token)
 
 
-def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
+def _same_bounded_params(left: Any, right: Any) -> bool:
+    """Treat unprovable equality as a new opening, without walking unrestricted payloads."""
+    pending = [(left, right, 0)]
+    nodes, text = 512, 8192
+    while pending:
+        first, second, depth = pending.pop()
+        nodes -= 1
+        if nodes < 0 or depth > 16 or type(first) is not type(second):
+            return False
+        if first is second:
+            continue
+        if isinstance(first, dict):
+            if len(first) != len(second) or 2 * len(first) + len(pending) > nodes:
+                return False
+            nodes -= len(first)
+            for key, value in first.items():
+                if not isinstance(key, str) or len(key) > text:
+                    return False
+                text -= len(key)
+                if key not in second:
+                    return False
+                pending.append((value, second[key], depth + 1))
+        elif isinstance(first, list):
+            if len(first) != len(second) or len(first) + len(pending) > nodes:
+                return False
+            pending.extend((a, b, depth + 1) for a, b in zip(first, second, strict=True))
+        elif isinstance(first, str):
+            if len(first) != len(second) or len(first) > text:
+                return False
+            text -= len(first)
+            if first != second:
+                return False
+        elif first is None or isinstance(first, (bool, int, float)):
+            if isinstance(first, int) and first.bit_length() > 1024:
+                return False
+            if first != second:
+                return False
+        else:
+            return False
+    return True
+
+
+def record_publish(
+    conversation_id: str,
+    event: dict[str, Any],
+    *,
+    condition: Callable[[dict[str, Any] | None], bool] | None = None,
+) -> bool:
     """
     Update the index when an SSE event is published.
 
@@ -157,26 +249,50 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
         :func:`omnigent.runtime.session_stream.publish`. Reads
         ``event["type"]`` to dispatch and ``event["elicitation_id"]``
         for both event types.
+    :param condition: Optional bounded predicate on the current pending event,
+        checked under the mutation lock. It must not mutate or publish.
+    :returns: False when the condition refused the event; True otherwise.
     """
     event_type = event.get("type")
     if event_type == "response.elicitation_request":
         elicitation_id = event.get("elicitation_id")
         if not isinstance(elicitation_id, str) or not elicitation_id:
-            return
+            return True
+        key = (conversation_id, elicitation_id)
         with _lock:
+            previous = _pending.get(conversation_id, {}).get(elicitation_id)
+            tracked = key in _answer_generations or key in _answer_attempts
+        # Ordinary publication pays no payload-comparison cost, including with Factory off.
+        same_opening = (
+            tracked
+            and previous is not None
+            and _same_bounded_params(previous.get("params"), event.get("params"))
+        )
+        with _lock:
+            current = _pending.get(conversation_id, {}).get(elicitation_id)
+            if condition is not None and not condition(current):
+                return False
+            if not same_opening or current is not previous:
+                # Changed or unbounded parameters require a fresh router read; an old answer
+                # must not carry into an opening that cannot be proved identical.
+                _answer_generations.pop((conversation_id, elicitation_id), None)
+                _answer_attempts.pop((conversation_id, elicitation_id), None)
             ids = _pending.setdefault(conversation_id, {})
             ids[elicitation_id] = event
             _native_resolutions.pop((conversation_id, elicitation_id), None)
-            _bump_revision_locked(conversation_id)
+            revision = _bump_revision_locked(conversation_id)
             count = len(ids)
-        _notify_count_hook(conversation_id, count)
-        _notify_observer(conversation_id, event)
-        return
+        _notify_count_hook(conversation_id, count, revision)
+        _notify_observer(conversation_id, event, revision)
+        return True
     if event_type == "response.elicitation_resolved":
         elicitation_id = event.get("elicitation_id")
         if not isinstance(elicitation_id, str) or not elicitation_id:
-            return
+            return True
         with _lock:
+            current = _pending.get(conversation_id, {}).get(elicitation_id)
+            if condition is not None and not condition(current):
+                return False
             key = (conversation_id, elicitation_id)
             pending = _pending.get(conversation_id, {}).get(elicitation_id, {})
             params = pending.get("params")
@@ -186,11 +302,14 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> None:
                 _native_resolutions[key] = (
                     "unanswered" if event.get("reason") == "unanswered" else "confirmed"
                 )
-        resolve(conversation_id, elicitation_id)
-        _notify_observer(conversation_id, event)
+            count, revision, removed = _resolve_locked(conversation_id, elicitation_id)
+        if removed:
+            _notify_count_hook(conversation_id, count, revision)
+        _notify_observer(conversation_id, event, revision)
+    return True
 
 
-def _notify_observer(conversation_id: str, event: dict[str, Any]) -> None:
+def _notify_observer(conversation_id: str, event: dict[str, Any], revision: int) -> None:
     """
     Invoke the registered elicitation observer, if any.
 
@@ -205,7 +324,27 @@ def _notify_observer(conversation_id: str, event: dict[str, Any]) -> None:
     """
     observer = _observer
     if observer is not None:
-        observer(conversation_id, event)
+        token = _observer_revision.set(revision)
+        try:
+            observer(conversation_id, event)
+        finally:
+            _observer_revision.reset(token)
+
+
+def _resolve_locked(conversation_id: str, elicitation_id: str) -> tuple[int, int, bool]:
+    """Remove one request while the registry lock is held."""
+    ids = _pending.get(conversation_id)
+    removed = ids is not None and ids.pop(elicitation_id, None) is not None
+    _answer_generations.pop((conversation_id, elicitation_id), None)
+    _answer_attempts.pop((conversation_id, elicitation_id), None)
+    count = len(ids) if ids is not None else 0
+    if ids is not None and not ids:
+        _pending.pop(conversation_id, None)
+        _roots.pop(conversation_id, None)
+    revision = (
+        _bump_revision_locked(conversation_id) if removed else _revisions.get(conversation_id, 0)
+    )
+    return count, revision, removed
 
 
 def resolve(conversation_id: str, elicitation_id: str) -> None:
@@ -233,17 +372,14 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
         approval payload, e.g. ``"elicit_abc123"``.
     """
     with _lock:
-        ids = _pending.get(conversation_id)
-        if ids is None:
-            return
-        removed = ids.pop(elicitation_id, None) is not None
-        count = len(ids)
-        if not ids:
-            _pending.pop(conversation_id, None)
-        if removed:
-            _bump_revision_locked(conversation_id)
+        count, revision, removed = _resolve_locked(conversation_id, elicitation_id)
     if removed:
-        _notify_count_hook(conversation_id, count)
+        _notify_count_hook(conversation_id, count, revision)
+        _notify_observer(
+            conversation_id,
+            {"type": "response.elicitation_resolved", "elicitation_id": elicitation_id},
+            revision,
+        )
 
 
 def count_for(conversation_id: str) -> int:
@@ -260,15 +396,17 @@ def count_for(conversation_id: str) -> int:
         return len(ids) if ids is not None else 0
 
 
-def _bump_revision_locked(conversation_id: str) -> None:
+def _bump_revision_locked(conversation_id: str) -> int:
     """
     Give a session a new pending revision. Call with ``_lock`` held.
 
     :param conversation_id: Session whose outstanding prompts just changed.
+    :returns: The new revision.
     """
     global _last_revision
     _last_revision = max(_last_revision + 1, time.time_ns() // 1000)
     _revisions[conversation_id] = _last_revision
+    return _last_revision
 
 
 def revision_for(conversation_id: str) -> int:
@@ -360,7 +498,39 @@ def pending_session_ids() -> list[str]:
         return list(_pending.keys())
 
 
-def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
+def record_root(conversation_id: str, root_conversation_id: str) -> None:
+    """
+    Record the root conversation of a session with outstanding prompts.
+
+    A no-op when the session has none, e.g. when its prompt resolved before
+    the recording mirror ran, so nothing outlives the session's entry.
+
+    :param conversation_id: Session with outstanding prompts, e.g.
+        ``"conv_child123"``.
+    :param root_conversation_id: The session's ``root_conversation_id``,
+        e.g. ``"conv_root123"``.
+    """
+    with _lock:
+        if conversation_id in _pending:
+            _roots[conversation_id] = root_conversation_id
+
+
+def roots_for(conversation_ids: list[str]) -> dict[str, str]:
+    """
+    Return the recorded root conversations of the given sessions.
+
+    :param conversation_ids: Session ids to look up, e.g.
+        ``["conv_child123", "conv_other456"]``.
+    :returns: Mapping from each id with a recorded root to that root. Ids
+        without one are omitted.
+    """
+    with _lock:
+        return {conv_id: _roots[conv_id] for conv_id in conversation_ids if conv_id in _roots}
+
+
+def snapshot_for(
+    conversation_id: str, *, include_generation: bool = False
+) -> list[dict[str, Any]]:
     """
     Return outstanding elicitation event payloads for one session.
 
@@ -387,7 +557,99 @@ def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
         ids = _pending.get(conversation_id)
         if ids is None:
             return []
-        return [copy.deepcopy(event) for event in ids.values()]
+        result = []
+        for elicitation_id, event in ids.items():
+            copied = copy.deepcopy(event)
+            if include_generation:
+                # These are opening identifiers, not capabilities: answering still
+                # requires the live router binding, grants, and generation check.
+                params = event.get("params") or {}
+                target = params.get("target_session_id") or conversation_id
+                if elicitation_id in _pending.get(target, {}):
+                    key = (target, elicitation_id)
+                    if key not in _answer_generations:
+                        _answer_generations[key] = secrets.token_hex(16)
+                    copied["generation"] = _answer_generations[key]
+            result.append(copied)
+        return result
+
+
+@contextmanager
+def claim_answer(
+    session_id: str,
+    elicitation_id: str,
+    generation: str | None = None,
+    *,
+    wait_timeout: float = 0,
+):
+    """Serialize UI and Factory answers; strict callers can only claim a known opening."""
+    # A lost router receipt fences router retries only. A human can still answer;
+    # the live claim serializes delivery and the runner retains its first verdict.
+    key = (session_id, elicitation_id)
+    owned_claim = None
+
+    def acquire() -> _AnswerClaim | None:
+        nonlocal owned_claim
+        with _lock:
+            previous = _answer_claims.get(key)
+            if previous is None and (
+                generation is None
+                or (
+                    _answer_generations.get(key) == generation
+                    and _answer_attempts.get(key) != generation
+                    and elicitation_id in _pending.get(session_id, {})
+                )
+            ):
+                owned_claim = _AnswerClaim(router=generation is not None)
+                _answer_claims[key] = owned_claim
+            return previous
+
+    previous = acquire()
+    if owned_claim is None and wait_timeout > 0 and previous is not None and not previous.router:
+        # Parent handoffs can win before a UI holder observes its conflict.
+        previous.released.wait(wait_timeout)
+        acquire()
+    try:
+        yield owned_claim is not None
+    finally:
+        if owned_claim is not None:
+            with _lock:
+                if _answer_claims.get(key) is owned_claim:
+                    _answer_claims.pop(key)
+            owned_claim.released.set()
+            owned_claim.completion.set_result(None)
+
+
+def answer_claim_release(session_id: str, elicitation_id: str) -> Future[None] | None:
+    """Expose release without keeping a worker blocked while a human answer waits."""
+    with _lock:
+        claim = _answer_claims.get((session_id, elicitation_id))
+        return claim.completion if claim is not None else None
+
+
+def router_answer_in_flight(session_id: str, elicitation_id: str) -> bool:
+    """Distinguish a competing strict router claim from an ordinary UI retry."""
+    with _lock:
+        claim = _answer_claims.get((session_id, elicitation_id))
+        return claim is not None and claim.router
+
+
+def begin_answer_attempt(session_id: str, elicitation_id: str, generation: str) -> bool:
+    """Fence an ambiguous send until this opening leaves the pending index."""
+    key = (session_id, elicitation_id)
+    with _lock:
+        if _answer_generations.get(key) != generation or _answer_attempts.get(key) == generation:
+            return False
+        _answer_attempts[key] = generation
+        return True
+
+
+def generation_is_current(session_id: str, elicitation_id: str, generation: str) -> bool:
+    """Recheck an opening without creating a generation or a verdict."""
+    with _lock:
+        return _answer_generations.get(
+            (session_id, elicitation_id)
+        ) == generation and elicitation_id in _pending.get(session_id, {})
 
 
 def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
@@ -436,8 +698,71 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
+def identity_for(conversation_id: str, elicitation_id: str) -> dict[str, Any] | None:
+    """Retain an opening's identity without copying; callers must never mutate the event."""
+    with _lock:
+        return _pending.get(conversation_id, {}).get(elicitation_id)
+
+
+def require_bounded_answer_event(event: dict[str, Any]) -> bool:
+    """Bound the entire copy before a router reads it, including fields outside params."""
+    refusal = OmnigentError(
+        "Pending prompt exceeds the router validation budget; answer it in person",
+        code=ErrorCode.FORBIDDEN,
+    )
+    nodes, text = 2048, 65536
+    pending: list[tuple[Any, int]] = [(event, 0)]
+    while pending:
+        value, depth = pending.pop()
+        nodes -= 1
+        if nodes < 0 or depth > 16:
+            raise refusal
+        if isinstance(value, dict):
+            if 2 * len(value) + len(pending) > nodes:
+                raise refusal
+            for key, child in value.items():
+                if not isinstance(key, str):
+                    raise refusal
+                pending.extend(((key, depth + 1), (child, depth + 1)))
+        elif isinstance(value, list):
+            if len(value) + len(pending) > nodes:
+                raise refusal
+            pending.extend((child, depth + 1) for child in value)
+        elif isinstance(value, str):
+            text -= len(value)
+            if text < 0:
+                raise refusal
+        elif isinstance(value, int):
+            if value.bit_length() > 1024:
+                raise refusal
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                raise refusal
+        elif value is not None:
+            raise refusal
+    return True
+
+
+@dataclass
+class AnswerEventIdentity:
+    """Bind a bounded snapshot to the exact index entry checked before its copy."""
+
+    _event: dict[str, Any] | None = field(default=None, init=False, repr=False)
+
+    def capture(self, event: dict[str, Any]) -> bool:
+        require_bounded_answer_event(event)
+        self._event = event
+        return True
+
+    def matches(self, current: dict[str, Any] | None) -> bool:
+        return self._event is not None and current is self._event
+
+
 def lookup(
-    elicitation_id: str, *, conversation_id: str | None = None
+    elicitation_id: str,
+    *,
+    conversation_id: str | None = None,
+    condition: Callable[[dict[str, Any]], bool] | None = None,
 ) -> tuple[str, dict[str, Any]] | None:
     """
     Look up a single outstanding elicitation by its correlation id.
@@ -454,6 +779,8 @@ def lookup(
     :param conversation_id: Restrict lookup to this session. Callers that
         know the session must pass it: ancestor mirrors share the same id,
         so the first global match does not establish ownership.
+    :param condition: Optional bounded check under the lock, before copying.
+        It must not mutate or publish.
     :returns: ``(conversation_id, event_dict)`` when found, ``None``
         otherwise. The event dict is a deep copy so callers cannot
         mutate the index.
@@ -461,9 +788,11 @@ def lookup(
     with _lock:
         if conversation_id is not None:
             event = _pending.get(conversation_id, {}).get(elicitation_id)
+            if event is not None and condition is not None and not condition(event):
+                return None
             return (conversation_id, copy.deepcopy(event)) if event is not None else None
         for conv_id, ids in _pending.items():
-            if elicitation_id in ids:
+            if elicitation_id in ids and (condition is None or condition(ids[elicitation_id])):
                 return conv_id, copy.deepcopy(ids[elicitation_id])
     return None
 
@@ -489,6 +818,13 @@ def reset_for_tests() -> None:
     global _observer
     with _lock:
         _pending.clear()
+        _roots.clear()
         _native_resolutions.clear()
         _revisions.clear()
+        _answer_generations.clear()
+        _answer_claims.clear()
+        _answer_attempts.clear()
     _observer = None
+    from omnigent.runner import pending_approvals
+
+    pending_approvals.reset_for_tests()

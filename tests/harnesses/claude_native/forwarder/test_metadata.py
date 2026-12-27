@@ -22,6 +22,7 @@ from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
     write_tmux_target,
 )
+from omnigent.util.http_retry import RateLimitGate
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS, EFFORT_CLEAR_VALUES
 from tests.harnesses.claude_native.forwarder._support import (
     _CapturedRequest,
@@ -107,6 +108,45 @@ async def test_model_reports_keep_generation_and_context_marker(tmp_path: Path) 
         "databricks-claude-opus-4-9[1m]",
     ]
     assert dedupe.observed_model == "databricks-claude-opus-4-9[1m]"
+
+
+async def test_a_model_change_waits_out_the_sessions_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model change seen while rate limited posts once the gate opens, not every poll."""
+    monkeypatch.setattr("omnigent.util.http_retry.random.random", lambda: 1.0)
+    now = [100.0]
+    monkeypatch.setattr("omnigent.util.http_retry._clock", lambda: now[0])
+    statuses = iter([429, 202])
+    requests: list[str] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content.decode("utf-8"))["data"]["model"])
+        return httpx.Response(next(statuses), json={})
+
+    gate = RateLimitGate()
+    dedupe = forwarder._ForwardDedupeState()
+    transport = httpx.MockTransport(_handle_request)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+
+        async def _poll() -> None:
+            await forwarder._post_model_change_if_new(
+                client,
+                session_id="conv_abc",
+                dedupe=dedupe,
+                model="databricks-claude-opus-4-9",
+                rate_limit_gate=gate,
+            )
+
+        await _poll()  # 429: closes the gate for 1 s
+        for _ in range(4):  # later polls while the gate is closed
+            now[0] += 0.2
+            await _poll()
+        now[0] += 1.0
+        await _poll()  # the gate is open again
+
+    assert requests == ["databricks-claude-opus-4-9", "databricks-claude-opus-4-9"]
+    assert dedupe.posted_model == "databricks-claude-opus-4-9"
 
 
 @pytest.mark.asyncio
@@ -206,6 +246,110 @@ async def test_forwarder_reports_the_launch_model_then_a_switch(
     assert len(model_posts) == 1
     assert model_posts[0]["data"] == {"model": "claude-sonnet-5"}
     assert dedupe.posted_model == "claude-sonnet-5"
+
+
+async def _forward_hooks_without_status_line(
+    bridge_dir: Path,
+    handler: Callable[[httpx.Request], httpx.Response],
+    dedupe: forwarder._ForwardDedupeState,
+) -> None:
+    """Forward the bridge's hook records, then run the per-poll statusLine model check."""
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await forwarder._forward_available_status_events(
+            client=client,
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            state=forwarder.HookForwardState(event_cursor=0, byte_offset=0),
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+        await forwarder._forward_model_from_status(
+            client, session_id="conv_abc", bridge_dir=bridge_dir, dedupe=dedupe
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("hook", "observed_model", "expected_posts"),
+    [
+        pytest.param({"source": "startup"}, None, ["claude-haiku-4-5-20251001"], id="startup"),
+        pytest.param({"source": "startup"}, "claude-opus-4-8", [], id="already-observed"),
+        pytest.param({"source": "startup", "agent_id": "a1"}, None, [], id="subagent"),
+    ],
+)
+async def test_session_start_reports_the_launch_model_without_a_status_line(
+    tmp_path: Path,
+    hook: dict[str, str],
+    observed_model: str | None,
+    expected_posts: list[str],
+) -> None:
+    """
+    A pane whose statusLine never runs reports its launch model from ``SessionStart``.
+
+    The web holds a new session's first message until the launch model is
+    reported. A model already seen from the statusLine or transcript is newer,
+    so the hook never overrides it.
+    """
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "parent-session",
+            "model": "claude-haiku-4-5-20251001",
+            **hook,
+        },
+    )
+    posts: list[str] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["type"] == "external_model_change":
+            posts.append(body["data"]["model"])
+        return httpx.Response(202, json={})
+
+    dedupe = forwarder._ForwardDedupeState(
+        observed_model=observed_model, posted_model=observed_model
+    )
+    await _forward_hooks_without_status_line(bridge_dir, _handle_request, dedupe)
+
+    assert posts == expected_posts
+
+
+@pytest.mark.asyncio
+async def test_session_start_model_post_is_retried_without_a_status_line(
+    tmp_path: Path,
+) -> None:
+    """A failed ``SessionStart`` model report is retried by the per-poll model check."""
+    bridge_dir = tmp_path / "bridge"
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "session_id": "parent-session",
+            "model": "claude-haiku-4-5-20251001",
+        },
+    )
+    statuses = iter([503, 202])
+    posts: list[str] = []
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if body["type"] != "external_model_change":
+            return httpx.Response(202, json={})
+        posts.append(body["data"]["model"])
+        return httpx.Response(next(statuses), json={})
+
+    dedupe = forwarder._ForwardDedupeState()
+    await _forward_hooks_without_status_line(bridge_dir, _handle_request, dedupe)
+
+    assert posts == ["claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"]
+    assert dedupe.posted_model == "claude-haiku-4-5-20251001"
 
 
 @pytest.mark.asyncio
@@ -473,7 +617,7 @@ async def test_relay_permission_mode_mirrors_switch_and_dedupes() -> None:
     mirrored. The launch mode is posted as well: a manual-mode session has no
     mode label and no launch flag, so skipping it would leave the web picker
     with nothing to render. An unchanged footer stays quiet, and a footerless
-    (``None``) read must not post a reversal.
+    (``None``) read reports unknown after three consecutive polls.
     """
     dedupe = forwarder._ForwardDedupeState()
     posts: list[dict[str, Any]] = []
@@ -514,10 +658,14 @@ async def test_relay_permission_mode_mirrors_switch_and_dedupes() -> None:
         await _relay("auto")
         assert len(posts) == 2
 
-        # A footerless pane reads as unknown and must not post a reversal.
+        # A footerless pane reports unknown rather than keeping a stale mode;
+        # the first two unreadable polls post nothing (the debounce).
+        await _relay(None)
         await _relay(None)
         assert len(posts) == 2
-        assert dedupe.posted_permission_mode == "auto"
+        await _relay(None)
+        assert posts[-1]["data"] == {"permission_mode": "unknown", "initial_observation": True}
+        assert dedupe.posted_permission_mode == "unknown"
 
 
 @pytest.mark.asyncio

@@ -33,7 +33,9 @@ vi.mock("@/lib/routing", async (importOriginal) => ({
   ...(await importOriginal<typeof RoutingModule>()),
   useParams: () => ({ conversationId: loaded.activeId }),
 }));
-vi.mock("@/hooks/useSession", () => ({
+vi.mock("@/hooks/useSession", async (importOriginal) => ({
+  sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
+    .sessionQueryOptions,
   useActiveRootSessionId: () => loaded.activeRootId,
 }));
 vi.mock("@/hooks/useUnseenConversations", async (importOriginal) => ({

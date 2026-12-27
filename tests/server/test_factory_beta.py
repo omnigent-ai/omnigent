@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -13,9 +14,13 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.account_authority import account_authority_scope, current_account_user
+from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, workspace_scope
 from omnigent.factory.beta import (
     hooks,
+    tools,
 )
+from omnigent.factory.beta import pr_metrics as metrics
+from omnigent.factory.beta.tools import BetaTool, BetaToolCall
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -23,16 +28,18 @@ from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.budgets import budget
 from tests.server.helpers import create_test_session
-from tests.server.test_factory_tools_and_hooks import TOKEN
+from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc
 
 ALICE, BOB = "alice@example.com", "bob@example.com"
 KPI_DEFINITION = {
@@ -45,7 +52,17 @@ KPI_DEFINITION = {
 ROLE_KPI_DEFINITION = {**KPI_DEFINITION, "name": "Builder deliveries", "target": 5}
 
 
-def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False) -> FastAPI:
+def beta_app(
+    db_uri: str,
+    tmp_path: Path,
+    features: str,
+    *,
+    people: bool = False,
+    local_owner: bool = False,
+    plane: str = "all",
+    auth_provider: UnifiedAuthProvider | None = None,
+    account_store: Any = None,
+) -> FastAPI:
     """A server with Factory's stores; *people* signs callers in by header, with permissions."""
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     accounts: dict[str, Any] = (
@@ -54,8 +71,16 @@ def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False
             "auth_provider": UnifiedAuthProvider(source="header"),
         }
         if people
+        else {"auth_provider": UnifiedAuthProvider(source="header")}
+        if local_owner
         else {}
     )
+    if auth_provider is not None:
+        accounts.update(
+            auth_provider=auth_provider,
+            account_store=account_store,
+            permission_store=SqlAlchemyPermissionStore(db_uri),
+        )
     return create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
@@ -65,6 +90,7 @@ def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False
         project_store=SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         project_access_provider=SqlProjectShareProvider(db_uri),
+        plane=plane,
         **accounts,
     )
 
@@ -76,19 +102,40 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
     async def build(
-        features: str, *, opted_in: bool, people: bool = False
+        features: str,
+        *,
+        opted_in: bool,
+        people: bool = False,
+        local_owner: bool = False,
+        plane: str = "all",
+        auth_provider: UnifiedAuthProvider | None = None,
+        account_store: Any = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[FastAPI, httpx.AsyncClient, str, str]:
-        app = beta_app(db_uri, tmp_path, features, people=people)
+        app = beta_app(
+            db_uri,
+            tmp_path,
+            features,
+            people=people,
+            local_owner=local_owner,
+            plane=plane,
+            auth_provider=auth_provider,
+            account_store=account_store,
+        )
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
-            headers={"X-Forwarded-Email": ALICE} if people else {},
+            headers=headers
+            if headers is not None
+            else {"X-Forwarded-Email": ALICE}
+            if people
+            else {},
         )
         opened.append((app, client))
         project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
         if opted_in:
             settings = SqlAlchemyFactorySettingsStore(db_uri)
-            owner = ALICE if people else None
+            owner = ALICE if people else "local" if local_owner else None
             settings.update(project, actor_user_id=owner, changes={"enabled": True})
         if people:
             return app, client, project, ""
@@ -103,6 +150,47 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
         await client.aclose()
         app.state.factory.close()
     assert session_hooks._worker is None
+
+
+def _text(result: dict[str, Any]) -> str:
+    return " ".join(part["text"] for part in result["content"])
+
+
+@pytest.mark.asyncio
+async def test_beta_tools_act_at_the_sessions_level_cap(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[BetaToolCall] = []
+
+    def record(call: BetaToolCall) -> str:
+        calls.append(call)
+        return "edited"
+
+    edit = BetaTool("Edit", {}, record, min_level=LEVEL_EDIT)
+    monkeypatch.setattr(tools, "TOOLS", {"sample_edit": edit})
+    _, client, _, session_id = await make("factory", opted_in=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    params = {"name": "sample_edit", "arguments": {}}
+    # The session's cap, written here as creating a capped session writes it, lowers the
+    # user's level and never raises it; one that can't be read refuses the call.
+    for cap, refusal in (
+        (None, None),
+        (str(LEVEL_EDIT), None),
+        (str(LEVEL_READ), "You need more access"),
+        (str(LEVEL_MANAGE), "can't be read"),
+    ):
+        if cap is None:
+            conversations.delete_label(session_id, _TURN_LEVEL_CAP_LABEL)
+        else:
+            conversations.set_labels(session_id, {_TURN_LEVEL_CAP_LABEL: cap})
+        calls.clear()
+        result = (await _rpc(client, session_id, "tools/call", params)).json()["result"]
+        if refusal is None:
+            assert not result.get("isError") and _text(result) == "edited", (cap, result)
+            assert len(calls) == 1 and calls[0].conversation.id == session_id
+        else:
+            assert result["isError"] and refusal in _text(result), (cap, result)
+            assert calls == [], cap
 
 
 @pytest.fixture
@@ -193,7 +281,7 @@ async def _turn_end(session_id: str, db_uri: str) -> None:
     await session_hooks.notify_stored_turn_end(
         session_id, "completed", conversations, before_position=conversation.next_position
     )
-    assert session_hooks.flush_session_hooks()
+    assert session_hooks.flush_session_hooks(timeout=budget(5.0))
 
 
 @pytest.mark.asyncio
@@ -365,7 +453,7 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             )
             session_hooks.notify_turn_end(conversation, owner, "completed")
             runtime.stored_turn_end(conversation, owner, "completed", conversations)
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
         assert statements == []
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended", 0) == 0
 
@@ -377,7 +465,7 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             await session_hooks.notify_stored_turn_end(
                 session_id, "completed", conversations, owner_id=owner
             )
-        assert session_hooks.flush_session_hooks()
+        assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
 
     # Closing only the background gate must stop usage even with Factory still on.
@@ -388,20 +476,24 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
             await session_hooks.notify_stored_turn_end(
                 session_id, "completed", conversations, owner_id=owner
             )
-            assert session_hooks.flush_session_hooks()
+            assert session_hooks.flush_session_hooks(timeout=budget(5.0))
         assert statements == []
     assert usage.telemetry(runtime.beta, project)["counts"].get("turn.ended") == 1
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     with recorded_statements(engines=[sa.Engine]) as statements:
         session_hooks.notify_turn_end(conversation, None, "completed")
-        assert session_hooks.flush_session_hooks()
+        assert session_hooks.flush_session_hooks(timeout=budget(5.0))
     assert statements == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lead", [False, True], ids=["role", "lead"])
-async def test_role_working_state_survives_a_session_replacement(make: Any, lead: bool) -> None:
+@pytest.mark.parametrize("operation", ["write", "delete"])
+async def test_role_working_state_survives_a_session_replacement(
+    make: Any, lead: bool, operation: str
+) -> None:
     # A real tool write and session-init envelope guard against losing work across role sessions.
+    from omnigent.factory.beta.memory import ProjectMemory
     from omnigent.factory.beta.tools import BetaToolProvider
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.factory.instructions import FactoryInstructionsProvider
@@ -427,11 +519,47 @@ async def test_role_working_state_survives_a_session_replacement(make: Any, lead
     sessions.set_labels(old_id, {PROJECT_IDENTITY_LABEL_KEY: role.id})
     assert factory.identities.set_active_session(project_id, role.id, old_id, expected=None)
     old = sessions.get_conversation(old_id)
+    tools = BetaToolProvider(factory)
+    memory = ProjectMemory(factory.beta, project_id)
+    memory_role = "orchestrator" if lead else role.id
+    for path in (
+        "/project/notes",
+        "project/notes",
+        "/project/gotchas/api",
+        "/project/gotchas-old/api",
+        f"/identities/{memory_role}/notes",
+    ):
+        resolved_path = "/" + path.lstrip("/")
+        if operation == "delete":
+            memory.write(resolved_path, "Keep this entry.")
+        before = memory.read(resolved_path)
+        arguments = {"path": path, **({"text": "Updated notes."} if operation == "write" else {})}
+        result = await tools.call(old, f"memory_{operation}", arguments, None)
+        if not lead and resolved_path.startswith("/project/"):
+            assert result.get("isError"), result
+            assert result["result"]["output"] == (
+                "Refused: Only the Lead writes shared memory; send it a suggestion."
+            )
+            assert memory.read(resolved_path) == before
+        else:
+            assert not result.get("isError"), result
+            assert memory.read(resolved_path) == (
+                {"path": resolved_path, "text": "Updated notes."} if operation == "write" else None
+            )
+            if operation == "write":
+                expected = "Memory saved."
+                if resolved_path.startswith("/project/") and path != "/project/gotchas/api":
+                    expected += (
+                        "\nSuggested /project/ folders: key_design_docs, "
+                        "team_architecture_principles, code_preferences, product_priorities, "
+                        "human_area_experts, decisions, gotchas, workflows, resources, glossary. "
+                        "Consider moving this entry to one of them."
+                    )
+                assert result["result"]["output"] == expected
     text = "The release is waiting for approval; keep the current review open."
-    result = await BetaToolProvider(factory).call(
-        old, "memory_write", {"path": "working-state", "text": text}, None
-    )
+    result = await tools.call(old, "memory_write", {"path": "working-state", "text": text}, None)
     assert not result.get("isError"), result
+    assert result["result"]["output"] == "Memory saved."
     replacement = sessions.create_conversation(
         project_id=project_id,
         agent_id=old.agent_id,
@@ -440,7 +568,6 @@ async def test_role_working_state_survives_a_session_replacement(make: Any, lead
     assert factory.identities.set_active_session(
         project_id, role.id, replacement.id, expected=old_id
     )
-    tools = BetaToolProvider(factory)
     ordinary = sessions.create_conversation(project_id=project_id, agent_id=old.agent_id)
     other = factory.identities.create_identity(project_id, actor_user_id=None, name="Other")
     for author, path in (
@@ -602,3 +729,82 @@ async def test_ticket_cost_viewer_scope_and_missing_snapshot(make: Any, db_uri: 
     assert (await client.get(path.replace(ticket["id"], "a" * 32))).status_code == 404
     app.state.factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": False})
     assert (await client.get(path)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_merged_pr_rebuild_flags_an_unbuilt_list_and_a_busy_refresh(make: Any) -> None:
+    """An unbuilt list says whether a build runs, and a held refresh lease gets its own code."""
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    path = f"/v1/projects/{project}/factory/beta/merged-prs"
+    unbuilt = await client.get(path)
+    assert unbuilt.status_code == 409
+    assert unbuilt.json()["error"]["building"] is False
+    with workspace_scope(DEFAULT_WORKSPACE_ID):
+        held = app.state.factory.beta.acquire_lease(
+            metrics._writer_name(project), "other-holder", 60
+        )
+    assert held is not None
+    busy = await client.post(f"{path}/refresh")
+    assert busy.status_code == 409
+    assert busy.json()["error"]["code"] == "refresh_busy"
+    with workspace_scope(DEFAULT_WORKSPACE_ID):
+        app.state.factory.beta.put_doc(
+            project, "merged_prs_refresh", "refresh", {"v": 1, "complete": False, "building": True}
+        )
+    building = await client.get(path)
+    assert building.status_code == 409
+    assert building.json()["error"]["building"] is True
+
+
+@pytest.mark.asyncio
+async def test_ticket_activity_reaches_project_telemetry(make: Any) -> None:
+    """Successful HTTP writes are countable without exposing ticket or comment text."""
+    from omnigent.factory.beta import usage
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    root = f"/v1/projects/{project}"
+    filed = await client.post(
+        root + "/tickets",
+        json={"title": "Private title", "description": "Private description"},
+    )
+    assert filed.status_code == 200, filed.text
+    path = root + "/tickets/" + filed.json()["id"]
+    updated = await client.patch(
+        path,
+        json={
+            "stage_id": "in_progress",
+            "add_labels": [{"key": "needs-human", "value": "Private question"}],
+            "comment": "Private update comment",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    commented = await client.post(
+        path + "/comments", json={"text": "Private reply", "audience": "human"}
+    )
+    assert commented.status_code == 200, commented.text
+    assert await asyncio.to_thread(app.state.factory._stores["usage_delivery"].flush)
+    before = await client.get(root + "/telemetry?days=1")
+    assert before.status_code == 200, before.text
+    usage.count_dropped("busy_lock")
+    response = await client.get(root + "/telemetry?days=1")
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["counts"] == {
+        "ticket.filed": 1,
+        "ticket.updated": 1,
+        "ticket.asked": 1,
+        "ticket.commented": 2,
+    }
+    assert result["by_day"] == [
+        {
+            "day": result["last_day"],
+            "counts": result["counts"],
+            "ticket_changes": {"labels": 1, "stage": 1},
+        }
+    ]
+    assert result["dropped"]["count"] == before.json()["dropped"]["count"] + 1
+    assert (
+        result["dropped"].items()
+        >= {"scope": "server", "since": "startup", "approximate": True}.items()
+    )
+    assert "Private" not in response.text

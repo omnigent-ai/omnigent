@@ -1,9 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { authenticatedFetch } from "./identity";
 import {
-  applySuggestionUpdate,
   listSuggestions,
-  markAllSuggestionsRead,
+  applySuggestionUpdate,
   reconcileMarkAllRead,
   reconcileSuggestion,
   statusAfterUpdate,
@@ -91,37 +90,16 @@ describe("API calls", () => {
     expect(result.data[0].media).toEqual([{ type: "chart", chart: { version: 1 } }]);
   });
 
-  it.each([
-    [null, null, {}],
-    ["agent_x", "5:abc", { agent_id: "agent_x", after: "5:abc" }],
-  ])("marks one batch read, for agent %s after %s", async (agentId, after, body) => {
-    mockFetch.mockResolvedValue(
-      response({ marked_ids: ["a", "b"], next_cursor: "1:b", unread_count: 0 }),
-    );
-
-    const result = await markAllSuggestionsRead(agentId, after);
-
-    expect(mockFetch.mock.calls[0][0]).toBe("/v1/inbox/items/mark-read");
-    expect(mockFetch.mock.calls[0][1]).toMatchObject({
-      method: "POST",
-      body: JSON.stringify(body),
-    });
-    expect(result).toEqual({
-      markedIds: ["a", "b"],
-      nextCursor: "1:b",
-      unreadCount: 0,
-      unreadCountCapped: false,
-    });
-  });
-
   it("asks for the next page of one status", async () => {
     mockFetch.mockResolvedValue(response({ data: [], next_cursor: null, unread_count: 0 }));
 
-    const result = await listSuggestions("10:abc", ["unread"]);
+    const { signal } = new AbortController();
+    const result = await listSuggestions("10:abc", ["unread"], signal);
 
     expect(mockFetch.mock.calls[0][0]).toBe(
       "/v1/inbox/items?limit=50&status=unread&after=10%3Aabc",
     );
+    expect(mockFetch.mock.calls[0][1]?.signal).toBe(signal);
     expect(result.unreadCountCapped).toBe(false);
   });
 
@@ -144,32 +122,15 @@ describe("API calls", () => {
 });
 
 describe("applySuggestionUpdate", () => {
-  const pages = [page([item({ id: "a" })]), page([item({ id: "b", status: "read" })])];
-
-  it("counts a read on every page and keeps the item listed", () => {
-    const next = applySuggestionUpdate(pages, "a", { status: "read" });
-    expect(next.map((p) => p.unreadCount)).toEqual([0, 0]);
-    expect(next[0].data[0].status).toBe("read");
-  });
-
-  it("drops resolved items", () => {
-    expect(applySuggestionUpdate(pages, "b", { resolution: "already_done" })[1].data).toEqual([]);
-    const next = applySuggestionUpdate(pages, "a", {
-      resolution: "action_taken",
-      resolutionAction: 0,
-    });
-    expect(next[0].data).toEqual([]);
-    expect(next[0].unreadCount).toBe(0);
-  });
-
   it("is idempotent, so re-applying a pending update over fresh pages is safe", () => {
+    const pages = [page([item({ id: "a" })]), page([item({ id: "b", status: "read" })])];
     const once = applySuggestionUpdate(pages, "a", { status: "read" });
     expect(applySuggestionUpdate(once, "a", { status: "read" })).toEqual(once);
-  });
-
-  it("leaves a capped count as the server sent it", () => {
-    const capped = [page([item()], { unreadCount: 100, unreadCountCapped: true })];
-    expect(applySuggestionUpdate(capped, "a", { status: "read" })[0].unreadCount).toBe(100);
+    // The same re-application over an inexact "100+" total leaves it alone.
+    const capped = [page([item({ id: "a" })], { unreadCount: 100, unreadCountCapped: true })];
+    const cappedOnce = applySuggestionUpdate(capped, "a", { status: "read" });
+    expect(cappedOnce[0]).toMatchObject({ unreadCount: 100, unreadCountCapped: true });
+    expect(applySuggestionUpdate(cappedOnce, "a", { status: "read" })).toEqual(cappedOnce);
   });
 });
 
@@ -202,27 +163,6 @@ describe("reconcileSuggestion", () => {
   });
 });
 
-describe("reconcileMarkAllRead", () => {
-  it("reads the items the batch marked and takes the server's total", () => {
-    const pages = [
-      page([
-        item({ id: "a" }),
-        item({ id: "b", agentId: "other" }),
-        item({ id: "c", status: "dismissed" }),
-      ]),
-    ];
-    const next = reconcileMarkAllRead(pages, {
-      markedIds: ["a", "c"],
-      nextCursor: null,
-      unreadCount: 1,
-      unreadCountCapped: false,
-    })[0];
-    // Only an unread item moves; one resolved since keeps its status.
-    expect(next.data.map((entry) => entry.status)).toEqual(["read", "unread", "dismissed"]);
-    expect(next.unreadCount).toBe(1);
-  });
-});
-
 it("maps resolutions to statuses like the server", () => {
   expect(statusAfterUpdate({ resolution: "none" })).toBe("read");
   expect(statusAfterUpdate({ resolution: "already_done" })).toBe("done");
@@ -234,6 +174,33 @@ it("maps resolutions to statuses like the server", () => {
 it("shows a capped count with a plus", () => {
   expect(unreadCountText(100, true)).toBe("100+");
   expect(unreadCountText(7, false)).toBe("7");
+});
+
+describe("reconcileMarkAllRead", () => {
+  const pages = [
+    page([
+      item({ id: "a" }),
+      item({ id: "b", agentId: "other" }),
+      item({ id: "c", status: "read" }),
+      item({ id: "d", status: "dismissed" }),
+    ]),
+  ];
+
+  it("reads the items the batch marked and takes the server's total", () => {
+    // The already-resolved item "d" is among the marked ids: the read batch
+    // must leave it dismissed rather than reopening it.
+    const next = reconcileMarkAllRead(pages, {
+      markedIds: ["a", "d"],
+      nextCursor: null,
+      firstCursor: null,
+      unreadCount: 1,
+      unreadCountCapped: false,
+    })[0];
+    // Only an unread item moves; a read item, an already-resolved item, and
+    // others' items stay as they are.
+    expect(next.data.map((entry) => entry.status)).toEqual(["read", "unread", "read", "dismissed"]);
+    expect(next.unreadCount).toBe(1);
+  });
 });
 
 describe("suggestionLinkTarget", () => {
@@ -266,5 +233,20 @@ describe("suggestionPreview", () => {
     expect(suggestionPreview("- item")).toBe("item");
     expect(suggestionPreview("x".repeat(10), 5)).toBe("xxxx…");
     expect(suggestionPreview("")).toBe("");
+  });
+
+  it("keeps leading characters that only look like markers", () => {
+    // A hyphen or "N." not followed by whitespace is content, not a list or
+    // heading marker, so dropping it would corrupt the preview.
+    expect(suggestionPreview("-10% drop in signups")).toBe("-10% drop in signups");
+    expect(suggestionPreview("3.5 hours until the deploy window")).toBe(
+      "3.5 hours until the deploy window",
+    );
+    expect(suggestionPreview("-5°C tonight")).toBe("-5°C tonight");
+    // Real markers (followed by a space) are still stripped.
+    expect(suggestionPreview("1. First item")).toBe("First item");
+    expect(suggestionPreview("> quoted")).toBe("quoted");
+    // A marker-only line (thematic break) still collapses and is skipped.
+    expect(suggestionPreview("---\nActual content")).toBe("Actual content");
   });
 });

@@ -3,6 +3,7 @@
  * template**, which makes the viewer's own space from its published code and defaults. Opening
  * it also lists another person's template under New space's Shared with you.
  */
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useId, useState } from "react";
 import { Loader2Icon } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -64,7 +65,7 @@ function UseTemplate({ template }: { template: SpaceTemplateSummary }) {
       });
       invalidateSpaces(queryClient);
       if (startSession) {
-        await openSpaceFullScreen(space, openSpace, { keepSidebar: true });
+        await openSpaceFullScreen(space, openSpace);
       } else {
         // Opening a space starts its session, so without one the space waits in the list.
         navigate("/space");
@@ -189,6 +190,7 @@ export function SpaceTemplatePage() {
     queryFn: ({ signal }) => getSpaceTemplate(templateId, signal),
     retry: false,
   });
+  useDocumentTitle(joinTitle(template.data?.name, "Spaces"));
 
   let content;
   if (template.isPending) {

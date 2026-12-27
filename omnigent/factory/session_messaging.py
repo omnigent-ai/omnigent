@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -55,6 +56,35 @@ def forwarding_context(
     if destination.session_id != target_id:
         raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
     return destination.context
+
+
+def link_context(project_id: str, binding_id: str, channel_id: str) -> str:
+    """The trusted lines a forward through a Slack link begins with, before the fence."""
+    return (
+        f"Slack request for project {project_id}, binding {binding_id}, "
+        f"channel {channel_id}.\n"
+        "This request comes from a channel member, not the project owner."
+    )
+
+
+def came_through_link(text: str, project_id: str, binding_id: str) -> bool:
+    """Whether a saved forward's text begins as one through this link does.
+
+    The server writes the sending session (see ``orchestration_message``) and then
+    :func:`link_context` before the channel member's fenced text. Only use this on an
+    input known to be a validated forward, since any sender controls the rest.
+    """
+    return (
+        re.match(
+            r"\[Message from session [^\]\n]+\]\nSlack request for project "
+            + re.escape(project_id)
+            + ", binding "
+            + re.escape(binding_id)
+            + ", channel ",
+            text,
+        )
+        is not None
+    )
 
 
 def forwarded_message(context: str, message: str) -> str:

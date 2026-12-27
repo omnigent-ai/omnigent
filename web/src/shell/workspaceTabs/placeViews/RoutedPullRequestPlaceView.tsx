@@ -3,7 +3,7 @@
 
 import type { ComponentType, ReactNode } from "react";
 
-import { usePullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
+import { usePullRequestNewPage } from "@/pullRequestPage/pullRequestPageRoute";
 
 import type { PullRequestPlace } from "./placeViewActions";
 import { PullRequestPlaceView as NewPullRequestPlaceView } from "./PullRequestPlaceView";
@@ -12,8 +12,8 @@ import type { WorkspacePlaceViewProps } from "./WorkspacePlaceView";
 type PullRequestPlaceViewProps = WorkspacePlaceViewProps & { place: PullRequestPlace };
 
 /**
- * The new page where the session's route serves the PR methods, else `classic`; `pending` while
- * the route is asked, so neither flashes.
+ * The new page where the session's route serves the PR methods or its host is offline, else
+ * `classic`; `pending` while the route is asked, so neither flashes.
  */
 export default function RoutedPullRequestPlaceView({
   classic: ClassicPullRequestPlaceView,
@@ -23,9 +23,9 @@ export default function RoutedPullRequestPlaceView({
   classic: ComponentType<PullRequestPlaceViewProps>;
   pending: ReactNode;
 }) {
-  const route = usePullRequestPageRoute(props.conversationId);
-  if (route === "loading") return pending;
-  return route ? (
+  const newPage = usePullRequestNewPage(props.conversationId);
+  if (newPage === "loading") return pending;
+  return newPage ? (
     <NewPullRequestPlaceView {...props} />
   ) : (
     <ClassicPullRequestPlaceView {...props} />

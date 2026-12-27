@@ -12,7 +12,9 @@ vi.mock("./CommandPalette", () => ({
   ),
 }));
 vi.mock("@/components/KeyboardShortcutsDialog", () => ({ KeyboardShortcutsDialog: () => null }));
-vi.mock("@/components/onboarding/HostImportReview", () => ({ ImportReviewGate: () => null }));
+vi.mock("@/components/onboarding/HostImportReview", () => ({
+  ImportReviewGate: () => <div data-testid="import-review-gate" />,
+}));
 vi.mock("./RecentSessionsSwitcher", () => ({
   RecentSessionsSwitcher: ({ enabled }: { enabled: boolean }) => (
     <div data-testid="recent-sessions-switcher" data-enabled={String(enabled)} />
@@ -81,7 +83,6 @@ async function renderOverlays(
   const serverInfo =
     features === "loading" ? ("loading" as const) : ({ features } as unknown as ServerInfo);
   const props: AppShellOverlaysProps = {
-    isEmbedded: false,
     serverInfo,
     sessionSearch,
     commandPaletteOpen: true,
@@ -192,5 +193,13 @@ describe("AppShellOverlays pull request link picker", () => {
     });
     expect(queryByTestId("pull-request-link-overlays")).toBeNull();
     expect([...loaded]).toEqual([]);
+  });
+});
+
+describe("AppShellOverlays import review", () => {
+  // Embedded pages too: the desktop app shows a managed server inside the workspace UI.
+  it("always mounts the import review gate", async () => {
+    const { getByTestId } = await renderOverlays({});
+    expect(getByTestId("import-review-gate")).toBeTruthy();
   });
 });

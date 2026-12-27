@@ -90,6 +90,31 @@ def test_merge_keeps_order_bridge_controls_and_caller_status_metadata(tmp_path: 
     assert "printf custom # comment\n" in merged["statusLine"]["command"]
 
 
+def test_merge_preserves_config_guard_with_caller_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.claude_native.bridge import build_hook_settings
+
+    monkeypatch.delenv("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", raising=False)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    baseline = build_hook_settings(tmp_path)
+    caller = {
+        "disableAllHooks": True,
+        "env": {"PATH": "/caller/bin", "CLAUDE_CODE_SIMPLE": "1"},
+        "permissions": {"ask": ["Edit(other)"]},
+        "statusLine": {"type": "command", "command": "custom-status"},
+    }
+    merged = settings._merge_caller_settings(baseline, [caller], tmp_path)
+    assert merged["disableAllHooks"] is False
+    assert merged["env"]["PATH"] == "/caller/bin"
+    assert merged["env"]["CLAUDE_CODE_SIMPLE"] == ""
+    assert "Edit(other)" in merged["permissions"]["ask"]
+    assert "Edit(.claude/settings*.json)" in merged["permissions"]["ask"]
+    status = merged["statusLine"]["command"]
+    assert status.startswith('_omnigent_session_path="$PATH"; PATH=/usr/bin:/bin; export PATH; ')
+    assert 'PATH="$_omnigent_session_path"; export PATH; custom-status' in status
+
+
 @pytest.mark.parametrize(
     "caller",
     [

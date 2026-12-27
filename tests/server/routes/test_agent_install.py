@@ -11,6 +11,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import random
 import tarfile
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -591,13 +592,20 @@ async def test_oversized_streamed_bundle_is_rejected_before_it_is_all_read(
     assert sent < 200, "the server kept reading past the cap"
 
 
-async def test_invalid_bundle_is_rejected_without_a_row(client, agent_store) -> None:
+@pytest.mark.parametrize("damage", ["not-a-tarball", "truncated-body"])
+async def test_invalid_bundle_is_rejected_without_a_row(client, agent_store, damage: str) -> None:
+    bundle = b"not a tarball"
+    if damage == "truncated-body":
+        bundle = bundle_files({"payload.bin": random.Random(0).randbytes(200_000)})
+        bundle = bundle[: len(bundle) // 2]
     resp = await client.post(
         "/v1/agents",
         headers=ALICE,
-        files={"bundle": ("bundle.tar.gz", b"not a tarball", "application/gzip")},
+        files={"bundle": ("bundle.tar.gz", bundle, "application/gzip")},
     )
     assert resp.status_code == 400, resp.text
+    if damage == "truncated-body":
+        assert resp.json()["error"] == "cannot read bundle: uploaded bundle"
     assert await _my_names(client, ALICE) == []
 
 
