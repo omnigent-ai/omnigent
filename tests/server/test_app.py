@@ -28,6 +28,7 @@ from omnigent.native.native_coding_agents import (
     QWEN_NATIVE_AGENT_NAME,
 )
 from omnigent.planes.routes import iter_effective_routes
+from omnigent.process_logging import _log_once_seen
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as server_app
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME
@@ -558,11 +559,14 @@ def _build_branding_app(
         pytest.param(
             failure, async_resolver, id=f"{failure}-{'async' if async_resolver else 'sync'}"
         )
-        for failure in ("valid", "raises", "none", "string", "mixed", "tuple")
+        for failure in ("valid", "raises")
         for async_resolver in (False, True)
     ]
-    + [pytest.param(failure, True, id=f"{failure}-async") for failure in ("hang", "delayed")]
-    + [pytest.param(bad, False, id=f"{bad}-sync") for bad in ("surrogate", "unknown", "overcap")],
+    + [pytest.param(fail, True, id=f"{fail}-async") for fail in ("hang", "delayed", "cancelled")]
+    + [
+        pytest.param(bad, False, id=f"{bad}-sync")
+        for bad in ("none", "string", "mixed", "tuple", "surrogate", "unknown", "overcap")
+    ],
 )
 async def test_info_resolves_factory_connection_providers_per_request(
     db_uri: str,
@@ -571,33 +575,35 @@ async def test_info_resolves_factory_connection_providers_per_request(
     resolver_failure: str,
     async_resolver: bool,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     default_providers = ["slack", "jira", "linear", "github", "pagerduty"]
     visible = {"first": ["slack", "jira", "slack"], "second": ["github"]}
     release = asyncio.Event()
+    delayed = resolver_failure == "delayed"
+    resolver_calls = 0
     if resolver_failure in ("hang", "delayed"):
         monkeypatch.setattr(server_app, "_FACTORY_CONNECTION_PROVIDERS_TIMEOUT_SECONDS", 0.01)
-        monkeypatch.setattr(server_app, "_FACTORY_CONNECTION_PROVIDERS_MAX_ABANDONED", 1)
+        monkeypatch.setattr(server_app, "_FACTORY_CONNECTION_PROVIDERS_MAX_RUNNING", 1 + delayed)
 
     def providers(request: Request) -> Any:
         if resolver_failure == "raises":
             raise RuntimeError("Provider policy is unavailable")
-        if resolver_failure == "none":
-            return None
-        if resolver_failure == "string":
-            return "slack"
-        if resolver_failure == "mixed":
-            return ["slack", None]
-        if resolver_failure == "tuple":
-            return ("jira",)
-        invalid = {"surrogate": [chr(0xD800)], "unknown": ["example"], "overcap": ["slack"] * 33}
+        invalid = {"none": None, "string": "slack", "mixed": ["slack", None], "tuple": ("jira",)}
+        invalid |= {"surrogate": [chr(0xD800)], "unknown": ["example"], "overcap": ["slack"] * 33}
         if resolver_failure in invalid:
             return invalid[resolver_failure]
         return visible.get(request.headers.get("x-example-workspace", ""), default_providers)
 
     async def async_providers(request: Request) -> Any:
+        nonlocal resolver_calls
+        resolver_calls += 1
         if resolver_failure == "hang":
             await asyncio.Event().wait()
+        if resolver_failure == "cancelled":
+            cancelled = asyncio.get_running_loop().create_future()
+            cancelled.cancel()
+            await cancelled  # Ends the call cancelled while nothing cancels the request.
         if resolver_failure == "delayed":
             try:
                 await asyncio.Event().wait()
@@ -619,21 +625,30 @@ async def test_info_resolves_factory_connection_providers_per_request(
         response = await client.get("/v1/info")
         assert response.status_code == 200
         assert response.json()["factory_connection_providers"] == default_providers
+    _log_once_seen.clear()
+    caplog.set_level(logging.WARNING, logger=server_app.__name__)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
-        if resolver_failure in ("hang", "delayed"):
-            response = await asyncio.wait_for(client.get("/v1/info"), timeout=0.5)
-        else:
-            response = await client.get("/v1/info")
-        assert response.status_code == 200
-        assert response.json()["factory_connection_providers"] == default_providers
-        delayed = resolver_failure == "delayed"
+        await client.get("/health")  # App setup on first request stays outside the bound below.
+        burst = 4 if delayed else 1  # Delayed calls hold both slots, so two of four skip.
+        responses = await asyncio.wait_for(
+            asyncio.gather(*(client.get("/v1/info") for _ in range(burst))), timeout=0.5
+        )
+        assert [response.status_code for response in responses] == [200] * burst
+        for response in responses:
+            assert response.json()["factory_connection_providers"] == default_providers
         resolver_failure = "valid"
         if delayed:
-            # The still-cancelling call fills the cap, so this request skips the resolver.
+            assert resolver_calls == 2
+            # The still-cancelling calls fill the cap, so this request skips the resolver.
             response = await client.get("/v1/info", headers={"x-example-workspace": "first"})
             assert response.json()["factory_connection_providers"] == default_providers
+            # Repeats of one outcome log once; a different outcome logs again.
+            line = "factory_connection_providers resolver %s; using defaults"
+            logged = [message for message in caplog.messages if "providers resolver" in message]
+            skipped, timed_out = "skipped: earlier calls still running", "timed out"
+            assert sorted(logged) == [line % skipped, line % timed_out]
             release.set()
             await asyncio.sleep(0.05)
         for workspace, expected in [("first", ["slack", "jira"]), ("second", ["github"])]:
