@@ -216,10 +216,11 @@ async def test_catch_up_passes_cursor_as_after_id() -> None:
     opencode.messages = [
         {"id": "msg_u", "type": "user", "text": "hi", "time": {"created": 1}},
         _assistant("msg_1", _text("answer")),
+        _idle("msg_idle"),
     ]
     fwd = _forwarder(server, opencode)
     await _run(fwd, max_reconnects=1)
-    assert opencode.after_ids == [None, "msg_1"]
+    assert opencode.after_ids == [None, "msg_idle"]
 
 
 async def test_catch_up_called_on_reconnect_not_initial_connect() -> None:
@@ -307,11 +308,17 @@ async def test_catch_up_keeps_cursor_before_unfinished_execution() -> None:
     assert fwd._history_cursors[_SESSION] == "msg_idle"
 
 
-async def test_catch_up_leaves_an_execution_unfinished_at_startup_to_live_events() -> None:
+@pytest.mark.parametrize("settled_start", [False, True], ids=["unfinished-reply", "settled-start"])
+async def test_catch_up_leaves_an_execution_unfinished_at_startup_to_live_events(
+    settled_start: bool,
+) -> None:
     """History still running at startup may be a shutdown leftover that never gets an ``idle``."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
-    leftover = [_assistant("msg_1", _text("partial"), completed=False)]
+    leftover = [_assistant("msg_3", _text("partial"), completed=False)]
+    if settled_start:
+        # The cursor must not slice off the settled start of that execution.
+        leftover[:0] = [_user("msg_1", "hello"), _assistant("msg_2", _text("step"))]
     opencode.message_snapshots = [leftover, leftover]
     opencode._event_batches = [[], []]
     await _run(fwd, max_reconnects=1)

@@ -2622,6 +2622,7 @@ async def test_seed_cursor_stops_at_first_unsettled_message() -> None:
         {"id": "msg_u", "type": "user", "text": "hi", "time": {"created": 1}},
         _assistant_message("msg_1"),
         _assistant_message("msg_2", completed=False),
+        {"id": "msg_idle", "type": "idle", "outcome": "interrupted", "time": {"created": 3}},
         {"id": "msg_u2", "type": "user", "text": "more", "time": {"created": 3}},
     ]
     fwd = _forwarder(server, opencode)

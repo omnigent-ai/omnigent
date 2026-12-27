@@ -2108,18 +2108,24 @@ class OpenCodeNativeForwarder:
         listed: list[Mapping[str, Any]] = [
             message for message in messages if isinstance(message, Mapping)
         ]
-        settled_prefix = True
-        for message in listed:
-            self._mark_history_message(message)
-            message_id = _str_field(message, "id")
-            if settled_prefix and message_id is not None and _history_message_settled(message):
-                self._history_cursors[self._opencode_session_id] = message_id
-            else:
-                settled_prefix = False
         # An execution unfinished at startup may be a shutdown leftover; only live events open it.
         in_flight = _in_flight_message_id(listed)
         if in_flight is not None:
             self.state.mark(self._key("in-flight", in_flight))
+        settled_prefix = True
+        for message in listed:
+            self._mark_history_message(message)
+            message_id = _str_field(message, "id")
+            # Like catch-up, keep the cursor before that execution so it is re-read whole.
+            if (
+                settled_prefix
+                and message_id is not None
+                and message_id != in_flight
+                and _history_message_settled(message)
+            ):
+                self._history_cursors[self._opencode_session_id] = message_id
+            else:
+                settled_prefix = False
         try:
             await self._post_session_usage()
         except OpenCodeListenerOwnershipError:

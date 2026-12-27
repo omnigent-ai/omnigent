@@ -1127,20 +1127,19 @@ class NativeInterruptRunner:
             )
         )
         failure: OpenCodeClientError | httpx.HTTPError | None = None
+        missing: OpenCodeClientError | None = None
+        interrupted = False
         try:
-            # Record before closing the client: the forwarder publishes the idle edge
-            # from session.execution.interrupted, usually within milliseconds.
-            await client.interrupt(state.opencode_session_id)
-            self._defer_parent_wake_after_native_interrupt(conv_id)
             # Every mirrored root's turn shares the web turn, so Stop tries each of them.
-            for root_session_id in state.root_session_ids:
-                if root_session_id == state.opencode_session_id:
-                    continue
+            for root_session_id in dict.fromkeys(
+                (state.opencode_session_id, *state.root_session_ids)
+            ):
                 try:
                     await client.interrupt(root_session_id)
                 except (OpenCodeClientError, httpx.HTTPError) as exc:
                     # A deleted root has no turn left to stop.
                     if isinstance(exc, OpenCodeClientError) and exc.status_code == 404:
+                        missing = exc
                         continue
                     self._logger.warning(
                         "OpenCode-native interrupt failed for session=%s opencode_session=%s",
@@ -1149,17 +1148,17 @@ class NativeInterruptRunner:
                         exc_info=True,
                     )
                     failure = exc
-        except (OpenCodeClientError, httpx.HTTPError) as exc:
-            self._logger.warning(
-                "OpenCode-native interrupt failed for session=%s opencode_session=%s",
-                conv_id,
-                state.opencode_session_id,
-                exc_info=True,
-            )
-            failure = exc
+                    continue
+                if not interrupted:
+                    interrupted = True
+                    # Record before closing the client: the forwarder publishes the idle edge
+                    # from session.execution.interrupted, usually within milliseconds.
+                    self._defer_parent_wake_after_native_interrupt(conv_id)
         finally:
             with contextlib.suppress(Exception):
                 await client.aclose()
+        if failure is None and not interrupted:
+            failure = missing
         if failure is None:
             return Response(status_code=204)
         return JSONResponse(

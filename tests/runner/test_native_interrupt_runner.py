@@ -478,6 +478,7 @@ _OPENCODE_STATE = SimpleNamespace(
     opencode_session_id="ses_oc",
     auth_secret="secret",
     workspace="/ws",
+    root_session_ids=(),
 )
 
 
@@ -544,8 +545,27 @@ def _patch_opencode_bridge(
             ["ses_oc", "ses_down", "ses_new"],
             503,
         ),
+        (
+            ("ses_new", "ses_oc"),
+            {"ses_oc": OpenCodeClientError("gone", status_code=404)},
+            ["ses_oc", "ses_new"],
+            204,
+        ),
+        (
+            ("ses_new", "ses_oc"),
+            {"ses_oc": httpx.ConnectError("refused")},
+            ["ses_oc", "ses_new"],
+            503,
+        ),
     ],
-    ids=["launch-root", "tui-created-root", "deleted-tui-root", "unreachable-tui-root"],
+    ids=[
+        "launch-root",
+        "tui-created-root",
+        "deleted-tui-root",
+        "unreachable-tui-root",
+        "deleted-selected-root",
+        "unreachable-selected-root",
+    ],
 )
 async def test_opencode_interrupt_stops_native_turn(
     monkeypatch: pytest.MonkeyPatch,
@@ -598,6 +618,12 @@ async def test_opencode_interrupt_stops_native_turn(
     [
         pytest.param(None, None, None, id="no-bridge-state"),
         pytest.param(_OPENCODE_STATE, OpenCodeClientError("boom"), 503, id="client-error"),
+        pytest.param(
+            _OPENCODE_STATE,
+            OpenCodeClientError("gone", status_code=404),
+            503,
+            id="only-root-deleted",
+        ),
         pytest.param(_OPENCODE_STATE, httpx.ReadTimeout("slow"), 503, id="transport-error"),
     ],
 )
