@@ -8,6 +8,8 @@ import dataclasses
 import functools
 import hashlib
 import json
+import math
+import numbers
 import re
 import secrets
 import time
@@ -1078,6 +1080,41 @@ def _grant_continuation(permission_store: Any, session_id: str, grants: dict[str
     """Give *session_id* each of *grants* (grantee to level), in one worker call."""
     for user_id, level in grants.items():
         permission_store.grant(user_id, session_id, level)
+
+
+def _session_updates_rescan_interval_s(app_state: object) -> float:
+    """The ``WS /sessions/updates`` rescan cadence, from the optional hook.
+
+    A deployment may set ``app.state.session_updates_rescan_interval_s`` to a
+    callable returning seconds. Each open stream reads it before every rescan, so
+    it must be cheap and must not block, and a change applies without a restart.
+    A hook that raises, or returns anything but a positive finite number (a string
+    or a bool doesn't count), logs a warning and uses
+    ``_SESSION_UPDATES_RESCAN_INTERVAL_S``. A rescan slower than the heartbeat
+    interval still sends an idle stream's heartbeat on time.
+
+    :param app_state: The app's ``state``, e.g. ``websocket.app.state``.
+    :returns: The interval in seconds, e.g. ``4.0``.
+    """
+    from omnigent.server.routes import sessions as _sf
+
+    interval_fn = getattr(app_state, "session_updates_rescan_interval_s", None)
+    if interval_fn is None:
+        return _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+    try:
+        value = interval_fn()
+        # Only a number counts; float() would also take "5", b"5" or True.
+        is_number = isinstance(value, numbers.Real) and not isinstance(value, bool)
+        interval_s = float(value) if is_number else math.nan
+    except Exception:  # A deployment hook must not stop the stream.
+        _logger.warning(
+            "session_updates_rescan_interval_s raised; using the default", exc_info=True
+        )
+        return _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+    if not math.isfinite(interval_s) or interval_s <= 0:
+        _logger.warning("session_updates_rescan_interval_s returned %r; using the default", value)
+        return _sf._SESSION_UPDATES_RESCAN_INTERVAL_S
+    return interval_s
 
 
 def register_core_routes(
@@ -4934,11 +4971,29 @@ def register_core_routes(
                             await _emit_extension(snapshot=True)
 
         async def _ticker() -> None:
-            """Emit deltas / heartbeats on a fixed interval."""
-            while True:
-                from omnigent.server.routes import sessions as _sf
+            """Emit deltas / heartbeats each rescan interval.
 
-                await asyncio.sleep(_sf._SESSION_UPDATES_RESCAN_INTERVAL_S)
+            A rescan slower than the heartbeat interval also wakes when an idle
+            stream's heartbeat falls due before it, a heartbeat interval after the
+            last frame, and sends that heartbeat without reading any session, so a
+            client's liveness check doesn't drop the socket.
+            """
+            from omnigent.server.routes import sessions as _sf
+
+            while True:
+                wait_s = _session_updates_rescan_interval_s(websocket.app.state)
+                heartbeat_s = _sf._SESSION_UPDATES_HEARTBEAT_INTERVAL_S
+                if wait_s > heartbeat_s:
+                    rescan_at = time.monotonic() + wait_s
+                    while last_send_monotonic + heartbeat_s < rescan_at:
+                        await asyncio.sleep(
+                            max(last_send_monotonic + heartbeat_s - time.monotonic(), 0)
+                        )
+                        async with emit_lock:
+                            if time.monotonic() - last_send_monotonic >= heartbeat_s:
+                                await _send({"type": "heartbeat"})
+                    wait_s = max(rescan_at - time.monotonic(), 0)
+                await asyncio.sleep(wait_s)
                 async with emit_lock:
                     try:
                         await _emit_deltas()
