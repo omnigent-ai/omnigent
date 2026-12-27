@@ -1491,7 +1491,75 @@ def install_harness_cli(key: str) -> bool:
     return try_install_harness_cli(key).installed
 
 
-def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S) -> bool:
+# Login-probe budget for a launcher's first (cold) attempt; see harness_cli_logged_in.
+LAUNCHER_PROBE_TIMEOUT_S = 30.0
+
+
+class _LauncherFirstProbe:
+    """A launcher's first login probe, whose verdict concurrent callers share."""
+
+    def __init__(self) -> None:
+        self.finished = threading.Event()
+        self.logged_in = False
+
+
+# Each launcher's first probe in this process; later probes use the caller's budget.
+_LAUNCHER_FIRST_PROBES: dict[str, _LauncherFirstProbe] = {}
+
+
+def _claude_launcher_override(key: str) -> str | None:
+    """Return the ``OMNIGENT_CLAUDE_PATH`` launcher for Claude's login probe, if set.
+
+    Sessions start Claude through ``OMNIGENT_CLAUDE_PATH`` when it is set (a
+    wrapper that may supply credentials per launch, e.g. an enterprise gateway).
+    The login probe must ask the same launcher, or a host whose credentials come
+    only from that wrapper reads "needs-auth" although every launch would work.
+
+    :param key: A harness family, e.g. ``"anthropic"``.
+    :returns: The absolute launcher path when *key* is Claude's family and the
+        variable resolves to an executable other than the plain CLI, else ``None``.
+    """
+    if key != ANTHROPIC_FAMILY:
+        return None
+    if not os.environ.get("OMNIGENT_CLAUDE_PATH", "").strip():
+        return None
+    # Same resolution sessions use, so a bare launcher name on PATH also counts.
+    resolved = resolve_cli_binary("claude", env_var="OMNIGENT_CLAUDE_PATH")
+    if resolved is None or resolved == shutil.which("claude"):
+        return None
+    return os.path.abspath(resolved)
+
+
+def _status_json(stdout: str) -> object:
+    """Parse a CLI status JSON object, skipping any banner lines printed before it.
+
+    A launcher wrapper may print its own lines before the CLI's JSON, so when the
+    whole output is not JSON, parse from the first line that starts with ``{``.
+
+    :param stdout: The status command's standard output.
+    :returns: The parsed value, or ``None`` when no JSON object is found.
+    """
+    try:
+        return json.loads(stdout)
+    except (json.JSONDecodeError, ValueError):
+        pass
+    decoder = json.JSONDecoder()
+    lines = stdout.splitlines()
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("{"):
+            try:
+                return decoder.raw_decode("\n".join(lines[i:]).lstrip())[0]
+            except (json.JSONDecodeError, ValueError):
+                continue
+    return None
+
+
+def harness_cli_logged_in(
+    key: str,
+    timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
+    *,
+    via_launcher: bool = False,
+) -> bool:
     """Return whether the harness CLI itself reports a usable login.
 
     Asks the CLI's own status command (``claude auth status`` /
@@ -1512,12 +1580,18 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     Positive verdicts are cached for :data:`_LOGIN_PROBE_CACHE_TTL_S`
     seconds per ``(key, binary)`` so readiness refreshes don't exec the
     vendor CLI on every pass; negative verdicts are never cached, and
-    :func:`harness_logout` invalidates the key's entries.
+    :func:`harness_logout` invalidates the key's entries. A launcher's first
+    probe gets :data:`LAUNCHER_PROBE_TIMEOUT_S`; concurrent callers wait for
+    it and share its verdict instead of starting their own.
 
     :param key: A harness family, e.g. ``"anthropic"`` (Claude),
         ``"openai"`` (Codex), or ``"gemini"`` (Antigravity, via ``agy models``).
     :param timeout: Seconds to wait for the status subprocess, e.g. ``10.0`` on
         the readiness path where a hung CLI must not stall the refresh.
+    :param via_launcher: Ask the ``OMNIGENT_CLAUDE_PATH`` launcher instead of the
+        plain CLI (Claude only), i.e. "would a launched session be logged in?".
+        Readiness passes ``True``; login, logout and ambient detection keep the
+        default, because they are about the plain CLI's own stored login.
     :returns: ``True`` when the CLI reports a usable login; ``False`` when the
         key has no status command, the CLI binary is missing, the status
         process failed to spawn, or the CLI reports no login.
@@ -1525,7 +1599,10 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     spec = harness_install_spec(key)
     if spec is None or spec.status_args is None:
         return False
-    binary = resolve_cli_binary(spec.binary) if key == GEMINI_FAMILY else shutil.which(spec.binary)
+    launcher = _claude_launcher_override(key) if via_launcher else None
+    binary = launcher or (
+        resolve_cli_binary(spec.binary) if key == GEMINI_FAMILY else shutil.which(spec.binary)
+    )
     if binary is None:
         return False
     probe_cwd = _cli_probe_cwd()
@@ -1539,12 +1616,57 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     # refresh is the ambient storm. Negatives always re-probe so a login
     # made a moment ago is seen immediately.
     cache_key = (key, binary)
+    first_probe: _LauncherFirstProbe | None = None
+    owns_first_probe = False
     with _PROBE_CACHE_LOCK:
         if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
+        if launcher is not None:
+            first_probe = _LAUNCHER_FIRST_PROBES.get(launcher)
+            if first_probe is None:
+                first_probe = _LAUNCHER_FIRST_PROBES[launcher] = _LauncherFirstProbe()
+                owns_first_probe = True
+    if owns_first_probe:
+        # A launcher's first run may set itself up (auth refresh, local proxy) before
+        # answering; only that attempt gets the longer budget, even if it times out.
+        timeout = max(timeout, LAUNCHER_PROBE_TIMEOUT_S)
+    elif first_probe is not None and not first_probe.finished.is_set():
+        # Readiness probes several Claude harness keys at once; they share that attempt.
+        first_probe.finished.wait()
+        return first_probe.logged_in
+    logged_in = False
+    try:
+        logged_in = _status_command_reports_login(
+            [binary, *spec.status_args], spec.login_status_key, timeout, probe_cwd
+        )
+        if logged_in:
+            with _PROBE_CACHE_LOCK:
+                if len(_LOGIN_PROBE_CACHE) >= _PROBE_CACHE_MAX_ENTRIES:
+                    _LOGIN_PROBE_CACHE.clear()
+                _LOGIN_PROBE_CACHE[cache_key] = time.monotonic() + _LOGIN_PROBE_CACHE_TTL_S
+    finally:
+        if owns_first_probe and first_probe is not None:
+            first_probe.logged_in = logged_in
+            first_probe.finished.set()
+    return logged_in
+
+
+def _status_command_reports_login(
+    command: list[str], status_key: str | None, timeout: float, probe_cwd: str | None
+) -> bool:
+    """Run a harness CLI's login status command once and return its verdict.
+
+    :param command: The executable and its status arguments, e.g.
+        ``["claude", "auth", "status"]``.
+    :param status_key: The spec's ``login_status_key``, or ``None`` when the
+        exit code decides.
+    :param timeout: Seconds to wait for the status subprocess.
+    :param probe_cwd: Working directory for the probe, or ``None`` to inherit it.
+    :returns: ``True`` when the status command reports a usable login.
+    """
     try:
         result = run_isolated(
-            [binary, *spec.status_args],
+            command,
             timeout=timeout,
             # Concurrent probes must not change or restore a shared terminal's input mode.
             stdin=subprocess.DEVNULL,
@@ -1560,20 +1682,11 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     # harness has no JSON verdict (Codex's human line, agy's model list), so the
     # exit code is authoritative and stdout is never parsed — output that merely
     # happens to be JSON can't flip the verdict.
-    status_key = spec.login_status_key
     logged_in = result.returncode == 0
     if status_key is not None:
-        try:
-            payload = json.loads(result.stdout)
-        except (json.JSONDecodeError, ValueError):
-            payload = None
+        payload = _status_json(result.stdout)
         if isinstance(payload, dict) and status_key in payload:
             logged_in = bool(payload[status_key])
-    if logged_in:
-        with _PROBE_CACHE_LOCK:
-            if len(_LOGIN_PROBE_CACHE) >= _PROBE_CACHE_MAX_ENTRIES:
-                _LOGIN_PROBE_CACHE.clear()
-            _LOGIN_PROBE_CACHE[cache_key] = time.monotonic() + _LOGIN_PROBE_CACHE_TTL_S
     return logged_in
 
 
