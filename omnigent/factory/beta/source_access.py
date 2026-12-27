@@ -3,7 +3,8 @@
 A source is granted only on positive evidence from the call, revoked only on definitive
 evidence, and otherwise unknown with a reason. Nothing here raises on a provider or store
 failure, retries, sleeps or caches a result. A check makes one read-only provider request
-and a fetch at most two, sharing one deadline. Log lines name only the provider and outcome.
+and a fetch at most two; the gate and credential reads share their one deadline. Log lines
+name only the provider and outcome.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import httpx
 from omnigent.connections import ConnectionStore, usable_token
 from omnigent.factory.beta.connection_rules import SOURCE_ID_FIELDS, source_scope_key
 from omnigent.factory.connectors import github, jira, linear, pagerduty
-from omnigent.factory.connectors.types import Item, ResponseClass, classify_response
+from omnigent.factory.connectors.types import Item, ResponseClass
 from omnigent.server import github_pr_status, provider_reads
 
 if TYPE_CHECKING:
@@ -251,49 +252,48 @@ async def _read(
 ) -> Item | NotVisible | Granted | Revoked | Unknown:
     provider, provider_instance = ask["provider"], ask["provider_instance"]
     try:
-        # Off the event loop: a stale gate entry reads the project from the database.
-        factory_open = await asyncio.to_thread(ask["runtime"].beta_open, ask["project_id"])
-    except Exception:  # noqa: BLE001 — a gate that can't be read stays closed
-        factory_open = False
-    if not factory_open:
-        return Unknown("factory_disabled")
-    definition = _PROVIDERS.get(provider)
-    api_base = definition.api_base(provider_instance) if definition is not None else None
-    key = source_scope_key(provider, ask["source_scope"])
-    if definition is None or api_base is None or key != ask["scope_key"]:
-        return Unknown("binding_mismatch")
-    credential = await _credential(definition, ask)
-    if not isinstance(credential, tuple):
-        return credential
-    connection, pause_scope = credential
-    headers = {"Accept": definition.accept, "Authorization": f"Bearer {connection.access_token}"}
-    source_id = str(ask["source_scope"][SOURCE_ID_FIELDS[provider]])
-    try:
-        async with (
-            # Both reads share the bound a batch of GitHub PR-status reads gets.
-            asyncio.timeout(github_pr_status.STATUS_DEADLINE_S),
-            provider_reads.client(api_base, transport=ask.get("transport")) as http,
-        ):
-            outcome, body, _ = await _ask(
-                http, definition.scope_read(source_id), headers, pause_scope
-            )
-            if outcome != "ok":
-                return _refused(outcome, not_found=Revoked("scope_not_found"))
-            binding = definition.scope_binding(body, source_id)
-            if binding is None:
-                return Unknown("provider_error")
-            if item_id is None:
-                return Granted()
-            request = definition.item_read(source_id, item_id)
-            outcome, body, status = await _ask(http, request, headers, pause_scope)
-            # A readable source can still hide one item, as Jira's issue security does;
-            # only a 401 says the credential itself was refused.
-            if outcome == "denied" and status != 401:
-                return NotVisible()
-            if outcome != "ok":
-                return _refused(outcome, not_found=NotVisible())
-            item_binding, item = definition.item(body, connection)
-            return item if item_binding == binding else NotVisible()
+        # The gate, the credential and both reads share one deadline per check.
+        async with asyncio.timeout(provider_reads.READ_DEADLINE_S):
+            try:
+                # Off the event loop: a stale gate entry reads the project from the database.
+                runtime = ask["runtime"]
+                factory_open = await asyncio.to_thread(runtime.beta_open, ask["project_id"])
+            except Exception:  # noqa: BLE001 — a gate that can't be read stays closed
+                factory_open = False
+            if not factory_open:
+                return Unknown("factory_disabled")
+            definition = _PROVIDERS.get(provider)
+            api_base = definition.api_base(provider_instance) if definition is not None else None
+            key = source_scope_key(provider, ask["source_scope"])
+            if definition is None or api_base is None or key != ask["scope_key"]:
+                return Unknown("binding_mismatch")
+            credential = await _credential(definition, ask)
+            if not isinstance(credential, tuple):
+                return credential
+            connection, pause_scope, token = credential
+            headers = {"Accept": definition.accept, "Authorization": f"Bearer {token}"}
+            source_id = str(ask["source_scope"][SOURCE_ID_FIELDS[provider]])
+            async with provider_reads.client(api_base, transport=ask.get("transport")) as http:
+                outcome, body, _ = await _ask(
+                    http, definition.scope_read(source_id), headers, pause_scope
+                )
+                if outcome != "ok":
+                    return _refused(outcome, not_found=Revoked("scope_not_found"))
+                binding = definition.scope_binding(body, source_id)
+                if binding is None:
+                    return Unknown("provider_error")
+                if item_id is None:
+                    return Granted()
+                request = definition.item_read(source_id, item_id)
+                outcome, body, status = await _ask(http, request, headers, pause_scope)
+                # A readable source can still hide one item, as Jira's issue security does;
+                # only a 401 says the credential itself was refused.
+                if outcome == "denied" and status != 401:
+                    return NotVisible()
+                if outcome != "ok":
+                    return _refused(outcome, not_found=NotVisible())
+                item_binding, item = definition.item(body, connection)
+                return item if item_binding == binding else NotVisible()
     except TimeoutError:
         return Unknown("provider_unavailable")
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
@@ -302,8 +302,8 @@ async def _read(
 
 async def _credential(
     definition: _SourceProvider, ask: SourceAsk
-) -> tuple[Any, str] | Revoked | Unknown:
-    """The Owner's own usable connection and rate-limit scope, or why there's none."""
+) -> tuple[Any, str, str] | Revoked | Unknown:
+    """The Owner's own usable connection, rate-limit scope and token, or why there's none."""
     owner, store = ask["principal_user_id"], ask["connections"].get(ask["provider"])
     if store is None:
         return Unknown("credential_store_unavailable")
@@ -326,7 +326,7 @@ async def _credential(
         return Unknown(
             "credential_expired" if usable == "expired" else "credential_store_unavailable"
         )
-    return connection, usable[0]
+    return connection, *usable
 
 
 async def _ask(
@@ -334,21 +334,14 @@ async def _ask(
 ) -> tuple[ResponseClass, Any, int]:
     """The outcome, the JSON body and the status of one request; status 0 without an answer."""
     try:
-        response = await provider_reads.send(
+        answer = await provider_reads.send(
             http, request.path, headers=headers, scope=pause_scope, query=request.query
         )
     except provider_reads.ProviderReadError as error:
         return ("rate_limited" if error.reason == "rate_limited" else "unavailable"), None, 0
-    if response is None:
+    if answer is None:
         return "unavailable", None, 0
-    try:
-        body = response.json()
-    except ValueError:
-        body = None
-    outcome = classify_response(body, response.status_code, headers=response.headers)
-    if outcome == "ok" and (response.status_code != 200 or body is None):
-        return "failed", body, response.status_code
-    return outcome, body, response.status_code
+    return answer.outcome, answer.body, answer.status
 
 
 def _refused(
