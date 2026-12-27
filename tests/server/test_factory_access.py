@@ -900,6 +900,38 @@ async def test_a_project_grant_lets_its_editors_comment(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller-on", "caller-off"])
+async def test_an_access_check_shares_one_connection_only_for_a_caller_with_factory(
+    runtime_init: None, db_uri: str, tmp_path: Path, caller_on: bool
+) -> None:
+    """With the caller's own flag off, each store call has its own connection, as on main."""
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE, BOB} if caller_on else {ALICE}))
+    try:
+        async with _client(app) as client:
+            session_id, _ = await _seed(db_uri, client, opted_in=True, level=LEVEL_READ)
+        permissions = SqlAlchemyPermissionStore(db_uri)
+        conversations = SqlAlchemyConversationStore(db_uri)
+        engine = get_or_create_engine(db_uri)
+        checkouts: list[object] = []
+
+        def count(dbapi_connection: object, *_args: object) -> None:
+            checkouts.append(dbapi_connection)
+
+        sa.event.listen(engine, "checkout", count)
+        try:
+            with project_session_access_scope(app.state.factory):
+                allowed = check_session_access(
+                    BOB, session_id, LEVEL_READ, permissions, conversations
+                )
+        finally:
+            sa.event.remove(engine, "checkout", count)
+        assert allowed
+        assert (len(checkouts) == 1) is caller_on, len(checkouts)
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
 async def test_runtime_session_levels_reuse_rows_for_sharing_policy(
     runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1498,6 +1530,94 @@ async def test_session_move_rechecks_factory_opt_in_inside_the_write(
                 None,
                 "Alice's session",
             )
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "factory_users", [{ALICE}, set(), None], ids=["owner-on", "everyone-off", "factory-off"]
+)
+async def test_a_patch_refused_after_its_checks_leaves_the_session_filed(
+    runtime_init: None, db_uri: str, tmp_path: Path, factory_users: set[str] | None
+) -> None:
+    """A PATCH refused while a sandbox move holds the session doesn't move it either."""
+    from omnigent.server.managed_hosts import new_move_claim
+
+    app, _ = _app(db_uri, tmp_path, "" if factory_users is None else _factory_for(factory_users))
+    sessions = SqlAlchemyConversationStore(db_uri)
+    try:
+        async with _client(app) as client:
+            source_id, target_id = [
+                (await client.post("/v1/projects", json={"name": name}, headers=AS_ALICE)).json()[
+                    "id"
+                ]
+                for name in ("Source", "Target")
+            ]
+            session_id = _seed_session(db_uri, ALICE)
+            await _file(client, session_id, source_id)
+            assert sessions.set_runner_id(session_id, new_move_claim())
+            refused = await client.patch(
+                f"/v1/sessions/{session_id}",
+                json={"project_id": target_id, "runner_id": ""},
+                headers=AS_ALICE,
+            )
+            assert refused.status_code == 409, refused.text
+            filed = sessions.get_conversation(session_id)
+            assert filed is not None and filed.project_id == source_id
+    finally:
+        app.state.factory.close()
+
+
+@pytest.mark.asyncio
+async def test_a_nest_refuses_a_session_filed_elsewhere_during_the_write(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """A session filed into a live Factory project after the nest's checks stays there."""
+    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE}, "sibling_sessions"))
+    sessions = SqlAlchemyConversationStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+    armed = False
+
+    def refile_before_the_write(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        nonlocal armed
+        # After the nest read the session's project, before the write locks it.
+        if armed and (current_query_name() or "").endswith("prepare_sibling_membership"):
+            armed = False
+            with engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlConversationMetadata)
+                    .where(SqlConversationMetadata.id == session_id)
+                    .values(project_id=factory_id)
+                )
+
+    try:
+        async with _client(app) as client:
+            source_id, target_id, factory_id = [
+                (await client.post("/v1/projects", json={"name": name}, headers=AS_ALICE)).json()[
+                    "id"
+                ]
+                for name in ("Source", "Target", "Factory")
+            ]
+            _set_opt_in(db_uri, factory_id, enabled=True)
+            session_id = _seed_session(db_uri, ALICE)
+            await _file(client, session_id, source_id)
+            nest_id = _seed_session(db_uri, ALICE)
+            await _file(client, nest_id, target_id)
+            armed = True
+            sa.event.listen(engine, "after_cursor_execute", refile_before_the_write)
+            try:
+                nested = await client.patch(
+                    f"/v1/sessions/{session_id}",
+                    json={"nest_source_id": nest_id},
+                    headers=AS_ALICE,
+                )
+            finally:
+                sa.event.remove(engine, "after_cursor_execute", refile_before_the_write)
+            assert not armed
+            assert nested.status_code == 409, nested.text
+            after = sessions.get_conversation(session_id)
+            assert after is not None and (after.project_id, after.family_id) == (factory_id, None)
     finally:
         app.state.factory.close()
 

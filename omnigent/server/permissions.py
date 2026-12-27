@@ -27,7 +27,7 @@ from omnigent.server.auth import (
 )
 from omnigent.server.session_sharing import (
     FactorySessionPolicy,
-    factory_session_policy_enabled,
+    factory_session_policy_enabled_for,
     factory_session_policy_scope,
     project_policy_read_scope,
     remember_session_root,
@@ -233,8 +233,13 @@ def check_session_access(
         incomplete walks deny access. None keeps unrestricted parent delegation.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
-    # With Factory off, each store call checks out its own connection, as before.
-    shared = shared_read_scope() if factory_session_policy_enabled() else contextlib.nullcontext()
+    # Unless the caller's own Factory flag is on, each store call checks out its own
+    # connection, as before.
+    shared = (
+        shared_read_scope()
+        if factory_session_policy_enabled_for(user_id)
+        else contextlib.nullcontext()
+    )
     with shared, project_policy_read_scope():
         allowed = _check_session_access(
             user_id,

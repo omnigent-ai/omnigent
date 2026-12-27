@@ -3727,9 +3727,17 @@ async def test_a_saved_timer_follows_live_project_access(
                 assert [name for name, _ in extra] == policy_reads
                 assert all(sql.lstrip().upper().startswith("SELECT") for _, sql in extra)
             # An allowed tick adds only these four reads; a refusal also retires the timer.
+            # With Bob's flag on, his grant read reuses the access check's connection.
             assert [
                 (name, sql) for name, sql in allowed_statements if name not in policy_reads
-            ] == baseline_statements
+            ] == [
+                (name, sql)
+                for name, sql in baseline_statements
+                if not (
+                    name == "omnigent.permission_store.select_permission"
+                    and sql.startswith("PRAGMA")
+                )
+            ]
     finally:
         app.state.factory.close()
 

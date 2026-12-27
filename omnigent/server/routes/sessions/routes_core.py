@@ -1212,6 +1212,8 @@ class _UnreturnedCreate:
 
 # Most files a continuation fork copies, refused beyond that rather than copied in part.
 FORK_CONTINUATION_MAX_FILES = 1000
+# PATCH fields with no refusal between an early Factory move and the move's usual place.
+_EARLY_MOVE_FIELDS = frozenset({"project_id", "title", "archived", "delete_worktree"})
 
 
 def _continuation_needs_project_policy(
@@ -6289,8 +6291,15 @@ def register_core_routes(
             if not filed:
                 raise _session_not_found()
 
-        # A move its write may still refuse for Factory runs before any other change.
-        move_first = set_project and recheck_factory_project is not None
+        # A move its write may still refuse for Factory runs before other changes, but only for
+        # a caller whose flag is on and a PATCH nothing later refuses; otherwise it runs last.
+        move_first = (
+            set_project
+            and recheck_factory_project is not None
+            and factory_session_policy_enabled_for(user_id)
+            and body.model_fields_set <= _EARLY_MOVE_FIELDS
+            and conv.agent_id is not None
+        )
         if move_first:
             await move_membership()
         previous_runner_id = conv.runner_id
@@ -7292,12 +7301,14 @@ def register_core_routes(
             )
         user_id = acting_user_id or _get_user_id(request, auth_provider)
         # A continuation is shared as the source is, so only the source's owner may ask.
+        source_ancestry: dict[str, Conversation | None] = {}
         access = await _require_access_and_level(
             user_id,
             source_id,
             LEVEL_OWNER if body.continuation else LEVEL_READ,
             permission_store,
             conversation_store,
+            ancestry=source_ancestry,
         )
         source = access.conversation
         if source is None:
@@ -8165,7 +8176,10 @@ def register_core_routes(
                 if factory_session_policy_enabled() and any(
                     level != LEVEL_OWNER for level in grants.values()
                 ):
-                    root = session_access_roots(conversation_store, [source]).get(source.id)
+                    # The owner check above already read a child's root, unless an admin asked.
+                    root = session_access_roots(conversation_store, [source], source_ancestry).get(
+                        source.id
+                    )
                     project_id = root.project_id if root is not None else source.project_id
                     if _continuation_needs_project_policy(project_id, fork_project_id, user_id):
                         grants = drop_factory_session_grants(

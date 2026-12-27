@@ -9038,7 +9038,7 @@ async def test_role_sessions_stay_in_their_project_on_single_family_and_bulk_mov
     # An exact real-route SQL budget: the off path reads no session owner. Five are the
     # Mac Chrome write middleware's one-time look at this session's provenance stamp on a
     # fresh app, which it then remembers.
-    assert len(statements) == 65, statements
+    assert len(statements) == 71, statements
     # Only the destination ownership check reads a project while Factory is off.
     assert sum("FROM projects" in sql for sql in statements) == 1, statements
     unfiled = await move(off, plain, "")
