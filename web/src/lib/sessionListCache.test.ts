@@ -1023,4 +1023,30 @@ describe("markRecentlyCreated keep-alive window", () => {
     expect(kept("before")).toBe(false);
     expect(kept("after")).toBe(true);
   });
+
+  it("doesn't end a kept row's new mark early when it's marked again at a window of 0", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 300 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(100 * SECOND);
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(200 * SECOND - 1);
+    expect(kept("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(kept("new")).toBe(false);
+  });
+
+  it("doesn't let an earlier mark's timer end the row's next mark", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(30 * SECOND);
+    unmarkRecentlyCreated("new");
+    markRecentlyCreated(conv("new"));
+    vi.advanceTimersByTime(60 * SECOND - 1);
+    expect(isMarkedNew("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(isMarkedNew("new")).toBe(false);
+  });
 });

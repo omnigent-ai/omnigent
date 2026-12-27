@@ -434,11 +434,22 @@ function keepAliveMs(): number {
 }
 
 /**
- * Ids this tab marked as created, for ordering only. They last as long as the
- * keep-alive, or the default window while it's off, so an off window still
- * orders a new row as new.
+ * Ids this tab marked as created, for ordering only, each with the time its
+ * mark ends. A mark lasts as long as the keep-alive, or the default window
+ * while it's off, so an off window still orders a new row as new. Marking an
+ * id again never ends its mark sooner, and an older mark's timer can't end a
+ * newer one, so a kept row always counts as new.
  */
-const markedNew = new Set<string>();
+const markedNew = new Map<string, number>();
+
+function markNew(id: string, ms: number): void {
+  const until = Date.now() + ms;
+  if ((markedNew.get(id) ?? -Infinity) >= until) return;
+  markedNew.set(id, until);
+  setTimeout(() => {
+    if (markedNew.get(id) === until) markedNew.delete(id);
+  }, ms);
+}
 
 /** Whether this tab marked the session as just created, even with the keep-alive off. */
 export function isMarkedNew(id: string): boolean {
@@ -451,16 +462,10 @@ export function isMarkedNew(id: string): boolean {
  */
 export function markRecentlyCreated(conv: Conversation): void {
   const ttlMs = keepAliveMs();
-  markedNew.add(conv.id);
-  if (ttlMs <= 0) {
-    setTimeout(() => markedNew.delete(conv.id), DEFAULT_KEEPALIVE_MS);
-    return;
-  }
+  markNew(conv.id, ttlMs > 0 ? ttlMs : DEFAULT_KEEPALIVE_MS);
+  if (ttlMs <= 0) return;
   recentlyCreatedSessions.set(conv.id, conv);
-  setTimeout(() => {
-    recentlyCreatedSessions.delete(conv.id);
-    markedNew.delete(conv.id);
-  }, ttlMs);
+  setTimeout(() => recentlyCreatedSessions.delete(conv.id), ttlMs);
 }
 
 /** Clear the keep-alive state — exported for test cleanup (mirrors `unmarkSessionsDeleting`). */
