@@ -31,12 +31,14 @@ from omnigent.runner.app import (
     _resolved_workdir_for_spec,
     _session_labels_for_runner_spawn,
 )
+from omnigent.runner.busy_check import RunnerBusyCheck
 from omnigent.runner.native import NativeLaunchContext, _resolve_native_spawn_env
 from omnigent.runner.resource_registry import (
     SessionResourceRegistry,
 )
 from omnigent.spec.types import AgentSpec, ExecutorSpec, LocalToolInfo
 from tests._helpers.providers import isolate_provider_resolution
+from tests.budgets import budget
 from tests.runner.conftest import (
     _build_app_for_spec,
     _build_app_with_mcp_tool,
@@ -461,6 +463,8 @@ def _launch_ctx(**overrides: Any) -> NativeLaunchContext:
                 "server_client",
                 "session_init",
                 "ensure_comment_relay",
+                "auto_compact_window",
+                "auto_compact_disabled",
             },
         ),
     ],
@@ -837,6 +841,42 @@ def _terminal_view(name: str, terminal_id: str = "terminal_goose_main") -> Sessi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "expected_attempts"),
+    [
+        ("thread 019e already has an active writer", 2),
+        ("thread-store internal error: failed to read thread", 1),
+    ],
+    ids=["active_writer_retried", "other_refusal_raised"],
+)
+async def test_launch_codex_retries_once_when_another_writer_holds_the_thread(
+    monkeypatch: pytest.MonkeyPatch, message: str, expected_attempts: int
+) -> None:
+    """A resume refused by a racing app-server is retried once; other refusals raise."""
+    from omnigent.harnesses.codex_native.app_server import CodexAppServerResponseError
+    from omnigent.runner.native import orchestration
+
+    attempts: list[str] = []
+    created = _terminal_view("codex", terminal_id="terminal_codex_main")
+
+    async def _fake_create(session_id: str, *_args: object, **_kwargs: object) -> object:
+        attempts.append(session_id)
+        if len(attempts) == 1:
+            raise CodexAppServerResponseError({"code": -32600, "message": message})
+        return created
+
+    monkeypatch.setattr(orchestration, "_auto_create_codex_terminal", _fake_create)
+    ctx = _ensure_ctx(_FakeEnsureRegistry())
+
+    if expected_attempts == 2:
+        assert await orchestration._launch_codex(ctx) is created
+    else:
+        with pytest.raises(CodexAppServerResponseError):
+            await orchestration._launch_codex(ctx)
+    assert attempts == ["conv_e"] * expected_attempts
+
+
+@pytest.mark.asyncio
 async def test_ensure_native_terminal_returns_existing_without_creating(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -933,6 +973,34 @@ async def test_ensure_native_terminal_missing_workspace_returns_410_without_stac
     assert all(record.exc_info is None for record in caplog.records)
     assert "resource unavailable" in caplog.text
     assert "agent unavailable" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_ensure_native_terminal_rate_limited_returns_429_without_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A launch rate limited past its wait is not a startup defect: a 429, no stack."""
+    from omnigent.runner.native import _ensure_native_terminal
+
+    async def _rate_limited(ctx: NativeLaunchContext) -> object:
+        raise OmnigentError("rate limited by the server.", code=ErrorCode.RATE_LIMITED)
+
+    monkeypatch.setattr("omnigent.runner.native._launch_goose", _rate_limited)
+    with caplog.at_level(logging.INFO, logger="omnigent.runner.app"):
+        resp = await _ensure_native_terminal(
+            "goose", _ensure_ctx(_FakeEnsureRegistry(existing=None)), ensure_locks={}
+        )
+
+    assert resp is not None and resp.status_code == 429
+    assert json.loads(bytes(resp.body))["error"]["code"] == ErrorCode.RATE_LIMITED
+    failure_records = [
+        record
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "terminal_start_failed"
+    ]
+    assert failure_records == []
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -2215,7 +2283,8 @@ async def test_sessions_native_path_injects_mcp_schemas() -> None:
 
 
 @pytest.mark.asyncio
-async def test_action_required_marker_round_trips_to_relayed_frame() -> None:
+@pytest.mark.parametrize("opening_id", ["a" * 32, None])
+async def test_action_required_marker_round_trips_to_relayed_frame(opening_id: str | None) -> None:
     """The runner stamps ``omnigent_runner_dispatched`` on action_required frames.
 
     The Omnigent executor's ``_runner_dispatches`` predicate reads this marker
@@ -2234,6 +2303,7 @@ async def test_action_required_marker_round_trips_to_relayed_frame() -> None:
                 "content": [{"type": "input_text", "text": "hi"}],
                 "harness": "openai-agents",
                 "has_mcp_servers": True,
+                "persisted_item_id": opening_id,
             },
         )
         relayed = []
@@ -2250,6 +2320,11 @@ async def test_action_required_marker_round_trips_to_relayed_frame() -> None:
     assert server_client.call_tool_invocations == [("jira_search_issues", {})], (
         f"runner must dispatch the MCP tool via ProxyMcpManager (AP server); "
         f"got {server_client.call_tool_invocations}"
+    )
+    [headers] = server_client.call_tool_headers
+    assert headers.get("X-Omnigent-Turn-Id") == ("resp_abc" if opening_id == "a" * 32 else None)
+    assert headers.get("X-Omnigent-Turn-Item-Id") == (
+        opening_id if opening_id == "a" * 32 else None
     )
 
 
@@ -2474,6 +2549,7 @@ async def test_create_session_envelope_is_single_flight_and_skips_metadata_callb
     resolver_entered = asyncio.Event()
     release_resolver = asyncio.Event()
     resolver_calls = 0
+    resource_registry = SessionResourceRegistry(terminal_registry=None)
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
         nonlocal resolver_calls
@@ -2487,7 +2563,7 @@ async def test_create_session_envelope_is_single_flight_and_skips_metadata_callb
         process_manager=pm,  # type: ignore[arg-type]
         spec_resolver=_resolver,
         server_client=server_client,  # type: ignore[arg-type]
-        resource_registry=SessionResourceRegistry(terminal_registry=None),
+        resource_registry=resource_registry,
     )
     session_id = "initv2_8e32600337d08f59ad381caf96a90659"
     agent_id = "agentv2_880b5afda28ad55ff74cbeb9b5fc67fb"
@@ -2505,7 +2581,7 @@ async def test_create_session_envelope_is_single_flight_and_skips_metadata_callb
                 "created_at": 1234,
                 "updated_at": 1234,
                 "workspace": None,
-                "labels": {},
+                "labels": {"omnigent.client_surface": "desktop"},
             },
         },
     }
@@ -2523,6 +2599,11 @@ async def test_create_session_envelope_is_single_flight_and_skips_metadata_callb
     assert first_response.json()["session_init_protocol_version"] == 2
     assert resolver_calls == 1
     assert len(pm.get_client_calls) == 1
+    assert resource_registry.client_surface_env(session_id) == {
+        "OMNIGENT_CLIENT_SURFACE": "desktop",
+        # This envelope names no provenance, so the launch can't claim interactive.
+        "OMNIGENT_EXECUTION_SOURCE": "unknown",
+    }
     # The envelope supplies session metadata, so the only snapshot-style
     # callback is the history read; restart recovery adds one read of the
     # durable child-session list, which is empty here.
@@ -2593,6 +2674,53 @@ async def test_has_active_work_reports_process_manager_turns() -> None:
     pm.mark_turn_active("8e32600337d08f59ad381caf96a90659")
 
     assert app.state.has_active_work() is True
+
+
+@pytest.mark.asyncio
+async def test_turn_finished_between_busy_checks_still_reports_busy_once() -> None:
+    """A turn that starts and ends between two busy checks is still reported.
+
+    The sandbox keepalive samples busy on each tunnel pong, so a short turn can
+    fall entirely between two samples; its published events must still count.
+
+    :returns: None.
+    """
+    harness_client = _ScriptedHarnessClient(
+        [_sse({"type": "response.completed", "response": {"id": "resp_1"}})]
+    )
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(harness_client),  # type: ignore[arg-type]
+        server_client=_FakeFileServerClient(),  # type: ignore[arg-type]
+    )
+    busy = RunnerBusyCheck(app.state.has_sandbox_work, app.state.last_event_published_at)
+    assert busy.check() is False
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            "/v1/sessions/5b0f3a9d2c7e4f1a8b6d0c9e3f2a1b4c/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "agent_id": "0e36e3219954d2deaef06b8e2a936f38",
+                "model": "test-agent",
+                "content": [{"type": "input_text", "text": "hi"}],
+            },
+        )
+        assert resp.status_code == 202
+        async with asyncio.timeout(budget(5)):
+            while app.state.has_active_work():
+                await asyncio.sleep(0.01)
+
+    assert busy.check() is True, "the finished turn's events must count as work"
+    assert busy.check() is False, "no further work, so the next check is idle"
+
+    # Notifications are not agent work: a tunnel reconnect republishes every status
+    # edge, and a plain shell's output publishes terminal activity.
+    registry = app.state.session_resource_registry
+    registry._session_status_publisher("5b0f3a9d2c7e4f1a8b6d0c9e3f2a1b4c", "idle", None)
+    assert busy.check() is False, "a republished status edge must not count as work"
+    registry._terminal_activity_publisher("5b0f3a9d2c7e4f1a8b6d0c9e3f2a1b4c", "terminal_bash_main")
+    assert busy.check() is False, "plain-shell terminal output must not count as work"
 
 
 @pytest.mark.asyncio

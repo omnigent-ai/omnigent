@@ -127,7 +127,10 @@ vi.mock("./TipTapHtmlPassthrough", () => ({ HtmlPassthrough: {} }));
 vi.mock("./tiptapMarkdownPatches", () => ({
   installMarkdownSerializerPatch: vi.fn(),
   installMarkdownParserPatch: vi.fn(),
+  // The fake editor has no source blocks, so a save serialises everything.
+  markdownKeepingSource: (editor: { getMarkdown: () => string }) => editor.getMarkdown(),
 }));
+vi.mock("./markdownSourceBlocks", () => ({ rememberSourceBlocks: vi.fn() }));
 vi.mock("./TipTapWorkspaceImage", () => ({
   createWorkspaceImageExtension: vi.fn().mockReturnValue({}),
   ImageAwareLink: { configure: vi.fn().mockReturnValue({}) },
@@ -138,7 +141,10 @@ vi.mock("./TipTapCommentExtension", () => ({
 }));
 vi.mock("./MarkdownCommentPlugin", () => ({ MarkdownCommentPlugin: () => null }));
 vi.mock("./MarkdownEditorToolbar", () => ({ ToolbarPlugin: () => null }));
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn().mockReturnValue(true) }));
+vi.mock("@/hooks/usePermissions", () => ({
+  useCanEdit: vi.fn().mockReturnValue(true),
+  useCanComment: vi.fn().mockReturnValue(true),
+}));
 vi.mock("@/hooks/useWriteFileContent", () => ({ useWriteFileContent: vi.fn() }));
 // The pre-write conflict check GETs the live file before every save.
 vi.mock("@/hooks/useFileContent", async (importOriginal) => ({

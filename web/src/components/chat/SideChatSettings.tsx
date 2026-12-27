@@ -11,6 +11,7 @@ import { ComposerConfigSections } from "@/components/composer/ComposerConfigSect
 import {
   compactModelTriggerLabel,
   defaultModelLabel,
+  findModelLabelOption,
   formatStatusEffortLabel,
   formatStatusModelLabel,
   nativeModelLabel,
@@ -23,7 +24,7 @@ import { useConversationEntryState } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
 import { useHostModelOptions } from "@/hooks/useHosts";
-import { useHarnessEffortFamilies } from "@/lib/agentLabels";
+import { useAcpHarnessIds, useHarnessEffortFamilies } from "@/lib/agentLabels";
 import {
   effortAfterModelChange,
   effortLevelsForConv,
@@ -32,12 +33,12 @@ import {
   modelPickerKindForConv,
   shouldShowEffortPicker,
 } from "@/lib/composerCapabilities";
-import { findNativeModelOption } from "@/lib/codexNativeModels";
 import { isEditorLevel } from "@/lib/permissionsApi";
 import { updateSession } from "@/lib/sessionsApi";
 import { parentIdFromLabels } from "@/lib/sessionHost";
 import { sideChatSettingsMutationKey, type SideChatModelSettings } from "@/lib/sideChat";
 import type { Session } from "@/lib/types";
+import { isSupersededWrite } from "@/lib/supersededWrite";
 
 /** Model controls always address this pane's session, independent of the active main chat. */
 export function SideChatSettings({
@@ -76,6 +77,7 @@ export function SideChatSettings({
   const { session: parent } = useSession(sourceId);
   const parentState = useConversationEntryState(nativeSide ? sourceId : null);
   const families = useHarnessEffortFamilies();
+  const acpHarnessIds = useAcpHarnessIds();
   const isMobile = useIsMobileViewport();
   const [menuOpen, setMenuOpen] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
@@ -92,6 +94,8 @@ export function SideChatSettings({
       }));
     },
     onError: (cause) => {
+      // A newer change replaced this one while it waited out a rate limit; it reports for itself.
+      if (isSupersededWrite(cause)) return;
       const message =
         cause instanceof Error ? cause.message : "Couldn't update side chat settings.";
       setError(message);
@@ -104,7 +108,7 @@ export function SideChatSettings({
     ? { ...session, labels: { ...session.labels, "omnigent.wrapper": "codex-native-ui" } }
     : session;
   const sessionOptions = catalogs.find((catalog) => catalog?.length) ?? [];
-  const kind = modelPickerKindForConv(capabilities, sessionOptions);
+  const kind = modelPickerKindForConv(capabilities, sessionOptions, acpHarnessIds);
   const probeHarness =
     kind === "codex" || kind === "claude" || kind === "devin" ? `${kind}-native` : null;
   const { data: hostOptions } = useHostModelOptions(
@@ -128,16 +132,12 @@ export function SideChatSettings({
     reportedModel;
   const fusionModel =
     kind === "devin" && isFusionModelUid(model) ? fusionOption(options) : undefined;
-  const selectedModel = fusionModel ?? findNativeModelOption(options, model);
+  const selectedModel = fusionModel ?? findModelLabelOption(options, model);
   const nativeAgent =
     nativeCodingAgentForHarness(session.harness) ??
     (kind ? nativeCodingAgentForHarness(`${kind}-native`) : undefined);
   const harnessLabel = nativeAgent?.displayName ?? session.agentName ?? "Session";
-  const modelLabel =
-    (fusionModel ? formatStatusModelLabel(model, options) : null) ??
-    (selectedModel ? nativeModelLabel(selectedModel) : null) ??
-    model ??
-    defaultModelLabel(options);
+  const modelLabel = formatStatusModelLabel(model, options) ?? defaultModelLabel(options);
   const effort =
     draft?.settings?.reasoningEffort !== undefined
       ? draft.settings.reasoningEffort
@@ -204,6 +204,7 @@ export function SideChatSettings({
                     });
                   },
                   data: { "data-model-id": option.id },
+                  modelOption: option,
                 })),
               }
             : undefined

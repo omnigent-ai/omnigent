@@ -251,6 +251,8 @@ class MCPTool(Tool):
         ``command`` is used.
     :param headers: Extra HTTP headers for the ``url`` transport.
     :param registry: Resolve the tool's registry key through the server catalog.
+    :param cwd: Operator-declared working directory for a stdio server, absolute and outside
+        the agent workspace. ``None`` uses the runner's default.
     """
 
     registry: bool = False
@@ -263,6 +265,7 @@ class MCPTool(Tool):
     profile: str | None = None
     databricks_server: str | None = None
     headers: dict[str, str] | None = None
+    cwd: str | None = None
 
 
 @dataclass

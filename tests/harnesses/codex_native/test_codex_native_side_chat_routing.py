@@ -2,7 +2,7 @@
 
 Covers the two pure-ish seams that carry a user's follow-up turn into the side
 chat's Codex thread: the server redirect (`_forward_codex_side_chat_turn`) and
-the runner's message-text extraction (`_side_chat_text_from_content`).
+the runner's message-text extraction (`side_chat_text_from_content`).
 """
 
 from __future__ import annotations
@@ -16,7 +16,9 @@ _JsonObject = dict[str, Any]
 
 
 def test_side_chat_text_from_content_joins_text_blocks() -> None:
-    from omnigent.runner.app import _side_chat_text_from_content
+    from omnigent.harnesses.codex_native.side_chat import (
+        side_chat_text_from_content as _side_chat_text_from_content,
+    )
 
     assert _side_chat_text_from_content([{"type": "input_text", "text": "and why?"}]) == "and why?"
     assert (
@@ -29,7 +31,8 @@ def test_side_chat_text_from_content_joins_text_blocks() -> None:
         )
         == "a\nb"
     )
-    assert _side_chat_text_from_content("nope") == ""  # not a list
+    assert _side_chat_text_from_content("typed  ") == "typed"  # plain text is typed text
+    assert _side_chat_text_from_content(None) == ""
     assert _side_chat_text_from_content([]) == ""
 
 
@@ -113,6 +116,7 @@ async def test_forward_side_chat_turn_falls_through_without_thread_or_parent() -
             "cannot take direct input",
         ),
         (404, {"detail": "thread not found: t"}, "not_found", "thread not found"),
+        (400, {"detail": "side chat message had no text"}, "invalid_input", "had no text"),
         (
             503,
             {"detail": "The Codex app-server connection was lost"},

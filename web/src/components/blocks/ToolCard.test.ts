@@ -1,10 +1,18 @@
 import { createElement } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import userEvent from "@testing-library/user-event";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import type { RenderItem } from "@/lib/renderItems";
 import { writeTerminalThemeMode } from "@/lib/terminalThemePreferences";
+import {
+  CODE_BLOCK_WORD_WRAP_STORAGE_KEY,
+  readCodeBlockWordWrap,
+  writeCodeBlockWordWrap,
+} from "@/lib/codeWrapPreferences";
 import { ToolCard, ToolGroupSummary, formatToolDuration } from "./ToolCard";
 import { getOutputPreview } from "./ToolCodePanel";
 import type * as ToolViewsModule from "./toolViews";
@@ -17,6 +25,7 @@ vi.mock("./toolViews", () => ({ toolViewFor: (name: string) => registeredViews.g
 afterEach(() => {
   cleanup();
   registeredViews.clear();
+  localStorage.removeItem(CODE_BLOCK_WORD_WRAP_STORAGE_KEY);
 });
 
 // Render helper: ToolCard reads a Tooltip (trigger title) so it needs the
@@ -113,8 +122,116 @@ describe("getOutputPreview", () => {
   });
 });
 
+describe("Tool collapsible presence", () => {
+  it.each(["card", "summary"])(
+    "mounts %s content on keyboard open and retains it through the exit animation",
+    async (kind) => {
+      const computedStyle = window.getComputedStyle.bind(window);
+      const styleSpy = vi.spyOn(window, "getComputedStyle").mockImplementation((element) => {
+        const styles = computedStyle(element);
+        if (
+          !(element instanceof HTMLElement) ||
+          element.getAttribute("data-slot") !== "collapsible-content"
+        )
+          return styles;
+        // Model live computed styles: jsdom snapshots `display` at the hidden mount,
+        // and animation names must follow data-state and Radix's inline suppression.
+        return new Proxy(styles, {
+          get(target, property) {
+            if (property === "animationName") {
+              if (element.style.animationName === "none") return "none";
+              return element.getAttribute("data-state") === "closed" ? "exit" : "enter";
+            }
+            if (property === "display") return "block";
+            const value = Reflect.get(target, property);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      });
+      onTestFinished(() => styleSpy.mockRestore());
+      const tool = createElement(ToolCard, {
+        name: "custom_tool",
+        arguments: {},
+        output: "tool result",
+        state: "output-available",
+      });
+      const summary = createElement(ToolGroupSummary, {
+        tools: [
+          {
+            kind: "native_tool",
+            itemId: "tool_1",
+            toolType: "custom_tool",
+            label: "Custom tool",
+            data: {},
+          },
+        ],
+      });
+      const { container } = render(
+        createElement(TooltipProvider, null, kind === "card" ? tool : summary),
+      );
+      const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+      expect(trigger).not.toHaveAttribute("aria-controls");
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(container.querySelector('[data-slot="collapsible-content"]')).toBeNull();
+
+      const user = userEvent.setup();
+      await user.tab();
+      expect(trigger).toHaveFocus();
+      await user.keyboard("{Enter}");
+      const contentId = trigger.getAttribute("aria-controls")!;
+      expect(contentId).toBeTruthy();
+      const body = document.getElementById(contentId)!;
+      expect(body).toBeVisible();
+      expect(body).not.toBeEmptyDOMElement();
+      expect(trigger).toHaveAttribute("aria-expanded", "true");
+      // The first open must play the fade-in: Radix suppresses the enter
+      // animation with an inline animation-name when a body mounts already open.
+      expect(body.style.animationName).not.toBe("none");
+      // Model the browser's frame between open and close: Radix lifts its
+      // mount-open suppression on the first animation frame, and the enter
+      // animation starts. Radix registered its rAF first, so it runs before ours.
+      await new Promise<void>((resolve) => {
+        requestAnimationFrame(() => resolve());
+      });
+      fireEvent(
+        body,
+        Object.assign(new Event("animationstart", { bubbles: true }), { animationName: "enter" }),
+      );
+
+      await user.keyboard(" ");
+      expect(trigger).toHaveFocus();
+      expect(trigger).toHaveAttribute("aria-expanded", "false");
+      expect(body).toHaveAttribute("data-state", "closed");
+      expect(body).not.toHaveAttribute("hidden");
+      expect(body).not.toBeEmptyDOMElement();
+      fireEvent(
+        body,
+        Object.assign(new Event("animationend", { bubbles: true }), { animationName: "exit" }),
+      );
+      expect(document.getElementById(contentId)).toBe(body);
+      expect(body).toHaveAttribute("hidden");
+      expect(body).toBeEmptyDOMElement();
+      // Collapsed again: aria-controls must never reference a missing id.
+      const controls = trigger.getAttribute("aria-controls");
+      expect(controls === null || document.getElementById(controls) !== null).toBe(true);
+
+      await user.keyboard("{Enter}");
+      expect(document.getElementById(contentId)).toBe(body);
+      expect(body).toBeVisible();
+      expect(trigger).toHaveAttribute("aria-controls", contentId);
+      // The reopen reuses the retained body, so its animation must be live too.
+      expect(body.style.animationName).not.toBe("none");
+      if (kind === "card") {
+        expect(body).toHaveTextContent("tool result");
+      } else {
+        expect(body.querySelector('[data-slot="collapsible-trigger"]')).not.toBeNull();
+      }
+    },
+  );
+});
+
 describe("ToolCard rendering", () => {
-  it("renders an unknown tool's humanized title, result line and duration", () => {
+  it("renders an unknown tool's humanized title and duration, with no line under a success", () => {
     // WHY: the always-visible trigger shows a humanized title and key argument values.
     const { container } = renderCard({
       name: "manage_todo_list",
@@ -127,16 +244,16 @@ describe("ToolCard rendering", () => {
     expect(screen.getByText("Manage todo list")).toBeInTheDocument();
     expect(trigger.textContent).toContain("write · 1 item");
     expect(trigger).toHaveAttribute("title", "Manage todo list write · 1 item (manage_todo_list)");
-    expect(screen.getByTestId("tool-result-line").textContent).toBe("Task plan updated (1 task).");
+    // WHY: a successful call's details wait behind the expand, so the row reads as its title.
+    expect(trigger.textContent).not.toContain("Task plan updated");
     expect(screen.getByText("3.3s")).toBeInTheDocument();
-    // WHY: row text follows the Interface font size; the result line sits one caption step down.
+    // WHY: row text follows the Interface font size.
     expect(trigger).toHaveClass("text-ui");
     expect(screen.getByText("Manage todo list")).toHaveClass("font-medium");
-    expect(screen.getByTestId("tool-result-line")).toHaveClass("text-sm");
   });
 
-  it("tags an MCP tool with its server and reports its failure on the result line", () => {
-    renderCard({
+  it("tags an MCP tool with its server and shows its failure only when expanded", () => {
+    const { container } = renderCard({
       name: "mcp__github__create_pull_request",
       arguments: { owner: "omnigent-ai", repo: "omnigent", draft: true },
       output: "Error: 422 Validation Failed: A pull request already exists",
@@ -146,9 +263,13 @@ describe("ToolCard rendering", () => {
     // A known server shows its brand spelling rather than the config name.
     expect(screen.getByText("GitHub")).toBeInTheDocument();
     expect(screen.queryByText("github")).toBeNull();
-    const line = screen.getByTestId("tool-result-line");
-    expect(line.textContent).toBe("Error: 422 Validation Failed: A pull request already exists");
-    expect(line.className).toContain("text-destructive");
+    const error = "Error: 422 Validation Failed: A pull request already exists";
+    const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+    expect(screen.queryByText(error)).toBeNull();
+    fireEvent.click(trigger);
+    expect(screen.getByTestId("tool-error-box")).toHaveTextContent(error);
+    fireEvent.click(trigger);
+    expect(screen.queryByText(error)).toBeNull();
   });
 
   it("expands to labeled Input and Result fields, with the raw JSON behind a Fields | Raw switch", () => {
@@ -166,7 +287,7 @@ describe("ToolCard rendering", () => {
     expect(screen.getByText("Find workflow")).toBeInTheDocument();
     expect(screen.getByText("done")).toBeInTheDocument();
     expect(screen.getByText("Result")).toBeInTheDocument();
-    expect(screen.getAllByText("the output text").length).toBeGreaterThan(1);
+    expect(screen.getByText("the output text")).toBeInTheDocument();
     expect(screen.queryByText("Parameters")).toBeNull();
 
     // Both views stay visible, so the current one reads at a glance.
@@ -288,7 +409,7 @@ describe("ToolCard rendering", () => {
       state: "output-available",
     });
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
-    expect(screen.getAllByText(error)).toHaveLength(2);
+    expect(screen.getByTestId("tool-error-box")).toHaveTextContent(error);
     expect(screen.getByTestId("tool-value-view").textContent).toBe(fields);
   });
 
@@ -336,7 +457,7 @@ describe("ToolCard rendering", () => {
       state: "output-available",
     });
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
-    expect(screen.getAllByText("permission denied")).toHaveLength(2);
+    expect(screen.getByTestId("tool-error-box")).toHaveTextContent("permission denied");
   });
 
   it("renders a pending output placeholder while input-available with no output", () => {
@@ -350,6 +471,86 @@ describe("ToolCard rendering", () => {
     });
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     expect(screen.getByText(/Waiting for output/)).toBeInTheDocument();
+  });
+
+  it.each(["Agent", "Task"])("distinguishes a pending %s request from a started agent", (name) => {
+    const props = {
+      name,
+      arguments: { description: "Review the module", prompt: "Review the module" },
+      output: null,
+      state: "input-available" as const,
+      duration: 24,
+    };
+    const { container, rerender } = renderCard(props);
+    const trigger = screen.getByRole("button", { name: /Request pending/ });
+    expect(trigger.querySelector(".animate-spin")).toBeNull();
+    expect(screen.queryByText(/Awaiting automatic review/)).not.toBeInTheDocument();
+    expect(screen.getByText("24s")).toHaveAttribute(
+      "title",
+      "Time spent on the request, including approval",
+    );
+    fireEvent.click(trigger);
+    expect(
+      screen.getByText(/Check the Agents sidebar for agents that have started/),
+    ).toBeInTheDocument();
+
+    const denial =
+      "Permission for this action was denied by the Claude Code auto mode classifier. Reason: The requested action needs approval.";
+    rerender(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(ToolCard, {
+          ...props,
+          output: denial,
+          state: "output-available",
+        }),
+      ),
+    );
+    expect(screen.getByRole("button", { name: /Launch blocked/ })).toBeInTheDocument();
+    expect(screen.queryByText("Request pending")).not.toBeInTheDocument();
+    expect(container.querySelector(".animate-spin")).toBeNull();
+    expect(screen.getByTestId("tool-error-box")).toHaveTextContent(denial);
+  });
+
+  it.each([
+    "Permission for this action has been denied. Reason: Approval is required.",
+    JSON.stringify({
+      result: "Permission for this action has been denied. Reason: Approval is required.",
+    }),
+    JSON.stringify([
+      {
+        type: "text",
+        text: "Permission for this action has been denied. Reason: Approval is required.",
+      },
+    ]),
+    JSON.stringify({
+      error: "Permission for this action has been denied. Reason: Approval is required.",
+    }),
+  ])("shows a persisted denied launch as blocked: %s", (output) => {
+    renderCard({
+      name: "Agent",
+      arguments: { description: "Review the module" },
+      output,
+      state: "output-available",
+    });
+    expect(screen.getByRole("button", { name: /Launch blocked/ })).toBeInTheDocument();
+  });
+
+  it.each([
+    ["output-available", "Review finished."],
+    ["output-available", "Error: The sub-agent could not read a file."],
+    [
+      "output-available",
+      "The review found: Permission for this action has been denied. Reason: Missing approval.",
+    ],
+    ["cancelled", null],
+    ["no-output", null],
+    ["output-error", null],
+  ] as const)("does not infer a launch denial from %s / %s", (state, output) => {
+    renderCard({ name: "Agent", arguments: {}, output, state });
+    expect(screen.queryByText("Request pending")).not.toBeInTheDocument();
+    expect(screen.queryByText("Launch blocked")).not.toBeInTheDocument();
   });
 
   it.each([
@@ -429,9 +630,9 @@ describe("ToolCard rendering", () => {
     }
   });
 
-  it("word-wrap toggle restores the horizontal-scroll view per panel", () => {
+  it("word-wrap toggle restores the horizontal-scroll view for every panel", () => {
     // WHY: column-aligned output (tables, diffs) sometimes reads better
-    // unwrapped, so each panel's toggle must flip it back to `pre`.
+    // unwrapped; the choice is one preference shared by every code panel.
     const { container } = renderCard({
       name: "my_tool",
       arguments: {},
@@ -445,22 +646,25 @@ describe("ToolCard rendering", () => {
     expect(toggles.length).toBe(2); // Input + Result
     fireEvent.click(toggles[0]);
 
-    // Only the toggled panel unwraps; the other keeps the default.
-    const wrapped = Array.from(container.querySelectorAll("pre")).filter((pre) =>
-      pre.className.includes("whitespace-pre-wrap"),
-    );
-    expect(wrapped.length).toBe(1);
-    expect(screen.getByRole("button", { name: "Enable word wrap" })).toBeInTheDocument();
+    // Both panels unwrap together, and either toggle wraps them again.
+    const wrapped = () =>
+      Array.from(container.querySelectorAll("pre")).filter((pre) =>
+        pre.className.includes("whitespace-pre-wrap"),
+      );
+    expect(wrapped()).toHaveLength(0);
+    const enableToggles = screen.getAllByRole("button", { name: "Enable word wrap" });
+    expect(enableToggles).toHaveLength(2);
+    fireEvent.click(enableToggles[1]);
+    expect(wrapped()).toHaveLength(container.querySelectorAll("pre").length);
   });
 });
 
 describe("ToolCard registered views", () => {
-  it("uses a registered view's title, result line and body in place of the generic ones", () => {
+  it("uses a registered view's title and body in place of the generic ones", () => {
     // WHY: tool-specific renderers plug in through toolViews.ts without
     // touching ToolCard; each part replaces only its generic counterpart.
     registeredViews.set("fake_plan", {
       title: () => ({ verb: "Started 2 of 2", body: "Fetch open PRs" }),
-      summary: (call) => ({ text: `Done: ${String(call.args.done)}`, isError: false }),
       Body: ({ call }) => createElement("div", null, `Checklist for ${call.name}`),
     });
     const { container } = renderCard({
@@ -470,7 +674,6 @@ describe("ToolCard registered views", () => {
       state: "output-available",
     });
     expect(screen.getByText("Started 2 of 2")).toBeInTheDocument();
-    expect(screen.getByTestId("tool-result-line").textContent).toBe("Done: Find workflow");
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     expect(screen.getByText("Checklist for fake_plan")).toBeInTheDocument();
     expect(screen.queryByText("Input")).toBeNull();
@@ -479,7 +682,7 @@ describe("ToolCard registered views", () => {
     expect(screen.getByText("Input")).toBeInTheDocument();
   });
 
-  it("shows an edit's line counts in diff colors and its diff behind a Diff | Raw switch", async () => {
+  it("shows an edit's line counts after its title and its diff behind a Diff | Raw switch", async () => {
     await registerRealView("Edit");
     const { container } = renderCard({
       name: "Edit",
@@ -491,20 +694,20 @@ describe("ToolCard registered views", () => {
       output: "The file /repo/config.py has been updated successfully.",
       state: "output-available",
     });
-    const line = screen.getByTestId("tool-result-line");
-    expect(line.textContent).toBe("Updated with 1 addition and 2 removals");
-    expect(within(line).getByText("1")).toHaveClass("text-green-600");
-    expect(within(line).getByText("2")).toHaveClass("text-red-600");
-    expect(within(line).getByText("addition")).not.toHaveClass("text-green-600");
-    expect(line).not.toHaveClass("text-destructive");
+    const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+    const counts = screen.getByTestId("tool-line-counts");
+    expect(trigger.textContent).toBe("Edit /repo/config.py+1 -2");
+    expect(within(counts).getByText("+1")).toHaveClass("text-green-600");
+    expect(within(counts).getByText("-2")).toHaveClass("text-red-600");
 
-    fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
+    fireEvent.click(trigger);
+    const body = container.querySelector<HTMLElement>('[data-slot="collapsible-content"]')!;
     expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute("aria-selected", "true");
     // The Diff tab names the view; the panel is titled with the file and its counts instead.
     expect(screen.getAllByText("Diff")).toHaveLength(1);
-    const added = screen.getByText("+1");
+    const added = within(body).getByText("+1");
     expect(added).toHaveClass("text-green-600");
-    expect(screen.getByText("-2")).toHaveClass("text-red-600");
+    expect(within(body).getByText("-2")).toHaveClass("text-red-600");
     expect(added.parentElement?.textContent).toBe("/repo/config.py+1-2");
     expect(container.textContent).toContain("-TIMEOUT = 30");
     expect(container.textContent).toContain("+TIMEOUT = 60");
@@ -515,7 +718,7 @@ describe("ToolCard registered views", () => {
     expect(container.textContent).toContain("-RETRIES = 3");
   });
 
-  it("labels a replace-all edit's counts as each match's", async () => {
+  it("gives a replace-all edit no row counts and labels its panel's as each match's", async () => {
     await registerRealView("Edit");
     const { container } = renderCard({
       name: "Edit",
@@ -523,11 +726,50 @@ describe("ToolCard registered views", () => {
       output: "The file /repo/a.py has been updated. All occurrences were successfully replaced.",
       state: "output-available",
     });
-    expect(screen.getByTestId("tool-result-line").textContent).toBe(
-      "Updated each match with 1 addition and 1 removal",
-    );
+    expect(screen.queryByTestId("tool-line-counts")).toBeNull();
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     expect(screen.getByText("+1").parentElement?.textContent).toBe("/repo/a.py (each match)+1-1");
+  });
+
+  it("shows a write that created its file like an edit, counted and all added", async () => {
+    // WHY: a new file's every line is an addition, so it reads the same as an edit.
+    await registerRealView("Write");
+    const { container } = renderCard({
+      name: "Write",
+      arguments: { file_path: "/repo/notes.md", content: "# Notes\n\n- one\n" },
+      output: "File created successfully at: /repo/notes.md",
+      state: "output-available",
+    });
+    const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+    expect(trigger.textContent).toBe("Write /repo/notes.md+3");
+    expect(within(screen.getByTestId("tool-line-counts")).getByText("+3")).toHaveClass(
+      "text-green-600",
+    );
+    fireEvent.click(trigger);
+    expect(screen.getByRole("tab", { name: "Diff" })).toHaveAttribute("aria-selected", "true");
+    const body = container.querySelector<HTMLElement>('[data-slot="collapsible-content"]')!;
+    expect(within(body).getByText("+3").parentElement?.textContent).toBe(
+      "/repo/notes.md (new file)+3",
+    );
+    expect(body.textContent).toContain("+- one");
+    expect(screen.queryByText("Content")).toBeNull();
+  });
+
+  it("shows a write over an existing file as its content, with no counts", async () => {
+    await registerRealView("Write");
+    const { container } = renderCard({
+      name: "Write",
+      arguments: { file_path: "/repo/notes.md", content: "# Notes\n" },
+      output: "The file /repo/notes.md has been updated successfully.",
+      state: "output-available",
+    });
+    expect(screen.queryByTestId("tool-line-counts")).toBeNull();
+    fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
+    expect(screen.getByText("/repo/notes.md (whole file written)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy file" })).toBeInTheDocument();
+    const body = container.querySelector<HTMLElement>('[data-slot="collapsible-content"]')!;
+    expect(body.textContent).toContain("# Notes");
+    expect(body.textContent).not.toContain("+# Notes");
   });
 
   it.each([
@@ -560,7 +802,7 @@ describe("ToolCard registered views", () => {
       diffText: "+y",
     },
   ])(
-    "shows a $producer's error on the result line and above its diff",
+    "shows a $producer's error only inside its expanded diff",
     async ({ name, args, output, error, diffText }) => {
       await registerRealView(name);
       const { container } = renderCard({
@@ -569,9 +811,8 @@ describe("ToolCard registered views", () => {
         output,
         state: "output-available",
       });
-      const line = screen.getByTestId("tool-result-line");
-      expect(line.textContent).toBe(error);
-      expect(line).toHaveClass("text-destructive");
+      expect(screen.queryByText(error)).toBeNull();
+      expect(screen.queryByTestId("tool-line-counts")).toBeNull();
       fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
       // The expanded body repeats the error in a box, then labels the diff as not applied.
       expect(screen.getByTestId("tool-error-box")).toHaveTextContent(error);
@@ -608,7 +849,7 @@ describe("ToolCard registered views", () => {
       output,
       state: "output-available",
     });
-    expect(screen.queryByTestId("tool-result-line")).toBeNull();
+    expect(screen.queryByTestId("tool-line-counts")).toBeNull();
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     const text = container.textContent ?? "";
     expect(text).toContain(output);
@@ -719,7 +960,7 @@ describe("ToolCard registered views", () => {
   );
 
   it("falls back to the generic parts a view leaves out", () => {
-    registeredViews.set("fake_plan", { summary: () => null });
+    registeredViews.set("fake_plan", { lineCounts: () => null });
     const { container } = renderCard({
       name: "fake_plan",
       arguments: { step: "one" },
@@ -727,27 +968,9 @@ describe("ToolCard registered views", () => {
       state: "output-available",
     });
     expect(screen.getByText("Fake plan")).toBeInTheDocument();
-    expect(screen.queryByTestId("tool-result-line")).toBeNull();
+    expect(screen.queryByTestId("tool-line-counts")).toBeNull();
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     expect(screen.getByText("Input")).toBeInTheDocument();
-  });
-
-  it("renders a result line whose segments repeat a text", () => {
-    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
-    onTestFinished(() => errors.mockRestore());
-    const segments = [
-      { text: "2 additions", tone: "added" },
-      { text: " and " },
-      { text: "3 removals", tone: "removed" },
-      { text: " and " },
-      { text: "1 rename" },
-    ] as const;
-    const text = segments.map((segment) => segment.text).join("");
-    registeredViews.set("fake_plan", { summary: () => ({ text, isError: false, segments }) });
-    renderCard({ name: "fake_plan", arguments: {}, output: "ok", state: "output-available" });
-    expect(screen.getByTestId("tool-result-line")).toHaveTextContent(text);
-    const keyWarnings = errors.mock.calls.filter(([message]) => /same key/.test(String(message)));
-    expect(keyWarnings).toEqual([]);
   });
 });
 
@@ -798,6 +1021,32 @@ describe("ToolCard shell terminal panel", () => {
     expect(screen.getByRole("button", { name: "Copy result" })).toBeInTheDocument();
     expect(screen.queryByText("Parameters")).toBeNull();
     expect(container.textContent).toContain("\\u001b[1ma.txt\\u001b[0m");
+  });
+
+  it.each([
+    { name: "shell", output: "missing\n[exit code: 1]", detail: "exit 1" },
+    {
+      name: "sys_os_shell",
+      output: JSON.stringify({ stdout: "", stderr: "", exit_code: null, timed_out: true }),
+      detail: "timed out",
+    },
+    {
+      name: "Bash",
+      output: "<tool_use_error>Permission to use Bash was denied.</tool_use_error>",
+      detail: "Permission to use Bash was denied.",
+    },
+  ])("shows a $name failure only inside the expanded terminal", ({ name, output, detail }) => {
+    const { container } = renderCard({
+      name,
+      arguments: { command: "make" },
+      output,
+      state: "output-available",
+    });
+    expect(container).not.toHaveTextContent(detail);
+    expand(container);
+    expect(screen.getByTestId("shell-tool-terminal")).toHaveTextContent(detail);
+    expand(container);
+    expect(container).not.toHaveTextContent(detail);
   });
 
   it("reads the exit code in the output format of the tool that ran", () => {
@@ -859,6 +1108,11 @@ describe("ToolCard shell terminal panel", () => {
     fireEvent.click(toggle);
     expect(screen.getByRole("button", { name: "Enable word wrap" })).toBe(toggle);
     expect(document.activeElement).toBe(toggle);
+
+    // The shell card shares the code wrap preference with every other block.
+    expect(readCodeBlockWordWrap()).toBe(false);
+    act(() => writeCodeBlockWordWrap(true));
+    expect(screen.getByRole("button", { name: "Disable word wrap" })).toBe(toggle);
   });
 
   it("shows a running status while the command has no output yet", () => {
@@ -940,13 +1194,24 @@ describe("ToolCard shell terminal panel", () => {
 describe("ToolCard shell terminal theme", () => {
   afterEach(() => writeTerminalThemeMode("auto"));
 
-  function renderExpandedShell() {
-    const { container } = renderCard({
+  function renderExpandedShell({ themeColors = false } = {}) {
+    const info = {
+      ...SERVER_INFO_OFFLINE_FALLBACK,
+      features: { terminal_theme_colors: themeColors },
+    };
+    const card = createElement(ToolCard, {
       name: "Bash",
       arguments: { command: "ls" },
       output: "README.md",
       state: "output-available",
     });
+    const { container } = render(
+      createElement(
+        CapabilitiesContext.Provider,
+        { value: info },
+        createElement(TooltipProvider, null, card),
+      ),
+    );
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     return screen.getByTestId("shell-tool-terminal");
   }
@@ -966,10 +1231,22 @@ describe("ToolCard shell terminal theme", () => {
     expect(terminal.style.getPropertyValue("--background")).toBe("#0a0a0a");
     // Selected text keeps the terminal's light text, not the light app's dark one.
     expect(terminal.style.getPropertyValue("--selection-foreground")).toBe("#e4e4e7");
+    // Setting the selection tokens makes the block a highlight root, so its selections use them.
+    expect(terminal).toHaveAttribute("data-highlight-root");
 
     act(() => writeTerminalThemeMode("light"));
     expect(terminal).toHaveAttribute("data-terminal-theme", "light");
     expect(terminal.style.getPropertyValue("--background")).toBe("");
+    expect(terminal).not.toHaveAttribute("data-highlight-root");
+  });
+
+  it("repaints a pinned block in the theme's own colors with terminal_theme_colors on", () => {
+    writeTerminalThemeMode("dark");
+    const terminal = renderExpandedShell({ themeColors: true });
+    // The theme's own dark colors, here the default palette's.
+    expect(terminal.style.getPropertyValue("--background")).toBe("#0e0b19");
+    // Selected text takes the dark side's selection color, not the light app's.
+    expect(terminal.style.getPropertyValue("--selection-foreground")).toBe("#f9a8d4");
   });
 });
 
@@ -1001,6 +1278,30 @@ describe("ToolGroupSummary", () => {
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     expect(screen.getByText("Alpha tool")).toBeInTheDocument();
     expect(screen.getByText("Beta tool")).toBeInTheDocument();
+  });
+
+  it("labels cancelled commands without counting them as executed", () => {
+    const cancelled = {
+      ...toolItem("t1", "Bash"),
+      state: "cancelled",
+      explicitlyCancelled: true,
+    } as RenderItem;
+    const { container, rerender } = render(
+      createElement(TooltipProvider, null, createElement(ToolGroupSummary, { tools: [cancelled] })),
+    );
+    expect(screen.getByText("Cancelled 1 tool")).toBeInTheDocument();
+    fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
+    expect(screen.getByText("cancelled")).toBeInTheDocument();
+    rerender(
+      createElement(
+        TooltipProvider,
+        null,
+        createElement(ToolGroupSummary, {
+          tools: [cancelled, toolItem("t2", "Bash")],
+        }),
+      ),
+    );
+    expect(screen.getByText("Ran 1 shell command, cancelled 1 tool")).toBeInTheDocument();
   });
 
   it("uses the singular 'tool' for one hidden unrecognized tool", () => {
@@ -1038,5 +1339,35 @@ describe("ToolGroupSummary", () => {
       ),
     );
     expect(screen.getByText("Ran 1 shell command, read 2 files")).toBeInTheDocument();
+  });
+});
+
+describe("Antigravity ToolCard rendering", () => {
+  it("shows run_command output and Cwd without inferring a status from stdout", () => {
+    const { container } = renderCard({
+      name: "run_command",
+      arguments: { CommandLine: "pytest -q", Cwd: "/home/u/ws" },
+      output: "1 failed\n[exit code: 2]",
+      state: "output-available",
+    });
+    const trigger = container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!;
+    expect(trigger.textContent).toContain("pytest -q");
+    fireEvent.click(trigger);
+
+    const terminal = screen.getByTestId("shell-tool-terminal");
+    expect(terminal).toHaveTextContent("/home/u/ws");
+    expect(terminal).toHaveTextContent("1 failed");
+    expect(terminal).toHaveTextContent("[exit code: 2]");
+    expect(screen.queryByText("exit 2")).not.toBeInTheDocument();
+  });
+
+  it("links Antigravity file:// URIs to FileViewer as workspace-relative paths", () => {
+    const openFile = vi.fn();
+    renderFileToolCard(
+      { openFile, workspaceRoot: "/home/u/ws", workspaceHome: "/home/u" },
+      { name: "view_file", arguments: { absolutePathUri: "file:///home/u/ws/src/app.ts" } },
+    );
+    fireEvent.click(screen.getByRole("link", { name: "src/app.ts" }));
+    expect(openFile).toHaveBeenCalledWith("src/app.ts");
   });
 });

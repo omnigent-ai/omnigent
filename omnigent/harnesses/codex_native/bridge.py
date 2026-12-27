@@ -15,20 +15,25 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from omnigent.harnesses.codex_egress import CertificateFailure
-from omnigent.native import native_bridge_common
+from omnigent.native import bridge_labels, native_bridge_common, policy_allow_cache
+from omnigent.process_logging import (
+    DATA_DIR_ENV_VAR,
+    HARNESS_STDERR_ENABLED_ENV_VAR,
+    harness_stderr_capture_enabled,
+)
 
 if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
 
 _logger = logging.getLogger(__name__)
 
-CODEX_NATIVE_BRIDGE_ID_LABEL_KEY = "omnigent.codex_native.bridge_id"
+CODEX_NATIVE_BRIDGE_ID_LABEL_KEY = bridge_labels.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY
 CODEX_NATIVE_BRIDGE_DIR_ENV_VAR = "HARNESS_CODEX_NATIVE_BRIDGE_DIR"
 CODEX_NATIVE_REQUEST_SESSION_ID_ENV_VAR = "HARNESS_CODEX_NATIVE_REQUEST_SESSION_ID"
 
@@ -42,6 +47,10 @@ CODEX_NATIVE_CONFIGURED_COMMAND_STARTUP_TIMEOUT_SECONDS = 120.0
 # Give the runner time to publish bridge state or its startup error at the end
 # of the configured-command watchdog before the executor reports a generic miss.
 CODEX_NATIVE_STARTUP_PUBLICATION_GRACE_SECONDS = 5.0
+# Startup-record code for a live pane that is still starting past its budget.
+# Chat turns wait on it rather than fail; the thread start or the launch's end
+# replaces it.
+CODEX_STARTUP_PENDING_CODE = "agent_startup_pending"
 
 _CODEX_COMPOSER_GLYPH = "›"
 _CODEX_DISABLED_COMPOSER_TEXT = frozenset(
@@ -73,6 +82,10 @@ _MCP_STARTUP_FILE = "mcp_startup.json"
 # across forwarder restarts because resumed threads report their totals again.
 _CHILD_USAGE_BASELINES_FILE = "child_usage_baselines.json"
 _CHILD_USAGE_BASELINES_LOCK_FILE = "child_usage_baselines.lock"
+# Steers sent into a running turn. An interrupt drops any Codex has not read
+# yet, so they are delivered again once the turn ends.
+_STEERED_INPUTS_FILE = "steered_inputs.json"
+_STEERED_INPUTS_LOCK_FILE = "steered_inputs.lock"
 
 # Startup states mirrored from Codex's ``McpServerStartupState`` enum.
 MCP_STARTUP_STARTING = "starting"
@@ -92,7 +105,7 @@ _MCP_CONFIG_FILE = "bridge.json"
 # prep time (the Omnigent URL + auth do not change across thread rotations),
 # whereas ``state.json`` mutates on every turn/thread change.
 _POLICY_HOOK_FILE = "policy_hook.json"
-_BRIDGE_ROOT = Path.home() / ".omnigent" / "codex-native"
+_BRIDGE_ROOT = native_bridge_common.native_bridge_data_dir() / "codex-native"
 _ORPHAN_RETENTION_SECONDS = 7 * 24 * 60 * 60
 
 
@@ -190,6 +203,11 @@ class CodexNativeBridgeState:
         ``"/home/user/project"``.
     :param active_turn_id: Current Codex turn id, if one is running,
         e.g. ``"turn_abc123"``.
+    :param pending_shell_command_id: Submission awaiting authoritative turn reconciliation.
+    :param pending_shell_parent_turn_id: Turn that was active before that submission.
+    :param active_shell_turn_id: Standalone shell turn that cannot process prompts.
+    :param active_turn_revision: Incremented whenever the active turn is set or
+        cleared, so a late acknowledgement can tell that turns changed meanwhile.
     """
 
     session_id: str
@@ -198,6 +216,10 @@ class CodexNativeBridgeState:
     codex_home: str
     active_turn_id: str | None = None
     cwd: str | None = None
+    pending_shell_command_id: str | None = None
+    pending_shell_parent_turn_id: str | None = None
+    active_shell_turn_id: str | None = None
+    active_turn_revision: int = 0
 
 
 @dataclass(frozen=True)
@@ -389,6 +411,12 @@ def write_mcp_bridge_config(bridge_dir: Path) -> None:
             os.unlink(tmp_name)
 
 
+# Omnigent's tools can wait a day for a person, such as a workflow question;
+# Codex otherwise ends an MCP tool call after 60 seconds. A little over the
+# runner's wait, so the runner's own "no answer" reaches the agent first.
+OMNIGENT_MCP_TOOL_TIMEOUT_S = 86400 + 600
+
+
 def codex_mcp_config_overrides(
     bridge_dir: Path,
     *,
@@ -398,7 +426,7 @@ def codex_mcp_config_overrides(
     Return ``-c`` config overrides that register the Omnigent MCP server.
 
     The overrides configure codex to launch ``serve-mcp`` from
-    :mod:`omnigent.harnesses.claude_native.bridge` as a stdio MCP server.
+    :mod:`omnigent.harnesses.codex_native.mcp_bridge` as a stdio MCP server.
     ``serve-mcp`` reads ``tool_relay.json`` from *bridge_dir*
     dynamically on every ``tools/list`` call, so relay tools appear
     as soon as the runner writes the file.
@@ -418,7 +446,7 @@ def codex_mcp_config_overrides(
         [
             "-I",
             "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "omnigent.harnesses.codex_native.mcp_bridge",
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),
@@ -427,6 +455,9 @@ def codex_mcp_config_overrides(
     return [
         f'mcp_servers.omnigent.command="{python}"',
         f"mcp_servers.omnigent.args={args_toml}",
+        f"mcp_servers.omnigent.tool_timeout_sec={OMNIGENT_MCP_TOOL_TIMEOUT_S}",
+        f"mcp_servers.omnigent.env.{DATA_DIR_ENV_VAR}={json.dumps(str(native_bridge_common.native_bridge_data_dir()))}",
+        f'mcp_servers.omnigent.env.{HARNESS_STDERR_ENABLED_ENV_VAR}="{int(harness_stderr_capture_enabled())}"',
     ]
 
 
@@ -1062,6 +1093,10 @@ def _write_bridge_state_unlocked(bridge_dir: Path, state: CodexNativeBridgeState
                     "codex_home": state.codex_home,
                     "active_turn_id": state.active_turn_id,
                     "cwd": state.cwd,
+                    "pending_shell_command_id": state.pending_shell_command_id,
+                    "pending_shell_parent_turn_id": state.pending_shell_parent_turn_id,
+                    "active_shell_turn_id": state.active_shell_turn_id,
+                    "active_turn_revision": state.active_turn_revision,
                 },
                 handle,
                 sort_keys=True,
@@ -1082,7 +1117,24 @@ def write_bridge_state(bridge_dir: Path, state: CodexNativeBridgeState) -> None:
     :returns: None.
     """
     with _bridge_state_lock(bridge_dir):
+        current = read_bridge_state(bridge_dir)
+        if current is not None and (
+            current.session_id == state.session_id
+            and current.thread_id == state.thread_id
+            and current.socket_path == state.socket_path
+            and current.codex_home == state.codex_home
+        ):
+            state = replace(
+                state,
+                active_turn_revision=max(
+                    current.active_turn_revision
+                    + int(state.active_turn_id != current.active_turn_id),
+                    state.active_turn_revision,
+                ),
+            )
         _write_bridge_state_unlocked(bridge_dir, state)
+    # A new or rotated session's policies were never checked.
+    policy_allow_cache.invalidate(bridge_dir)
 
 
 def _validated_startup_timeout(value: object) -> float | None:
@@ -1164,6 +1216,7 @@ def clear_bridge_state(bridge_dir: Path) -> None:
             _STARTUP_TIMEOUT_FILE,
             _MCP_STARTUP_FILE,
             _EGRESS_CERTIFICATE_FILE,
+            _STEERED_INPUTS_FILE,
         ):
             try:
                 (bridge_dir / name).unlink()
@@ -1304,6 +1357,177 @@ def record_child_usage_baseline(
         )
 
 
+CodexSteerStatus = Literal["sent", "accepted", "interrupted"]
+
+
+@dataclass(frozen=True)
+class CodexSteeredInput:
+    """
+    Input sent into a running turn with ``turn/steer``.
+
+    :param turn_id: Turn the input was sent to, e.g. ``"turn_abc123"``.
+    :param client_message_id: Id Codex echoes as ``userMessage.clientId``.
+    :param turn_start_params: ``turn/start`` params that deliver the same input.
+    :param status: ``"sent"`` while Codex has not acknowledged it, ``"accepted"``
+        once it has, or ``"interrupted"`` when its turn was interrupted before
+        the acknowledgement was recorded.
+    """
+
+    turn_id: str
+    client_message_id: str
+    turn_start_params: dict[str, object]
+    status: CodexSteerStatus = "accepted"
+
+
+def _load_steered_inputs(bridge_dir: Path) -> list[CodexSteeredInput]:
+    """Load recorded steers, treating a missing or malformed file as empty."""
+    try:
+        raw = json.loads((bridge_dir / _STEERED_INPUTS_FILE).read_bytes())
+    except (FileNotFoundError, ValueError):
+        return []
+    entries = raw.get("steers") if isinstance(raw, dict) else None
+    steers: list[CodexSteeredInput] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        turn_id = entry.get("turn_id")
+        client_message_id = entry.get("client_message_id")
+        params = entry.get("turn_start_params")
+        status = entry.get("status")
+        if (
+            isinstance(turn_id, str)
+            and turn_id
+            and isinstance(client_message_id, str)
+            and client_message_id
+            and isinstance(params, dict)
+            and status in ("sent", "accepted", "interrupted")
+        ):
+            steers.append(CodexSteeredInput(turn_id, client_message_id, params, status))
+    return steers
+
+
+def _write_steered_inputs(bridge_dir: Path, steers: list[CodexSteeredInput]) -> None:
+    """Replace the recorded steers while the caller holds their lock."""
+    _replace_bridge_record(
+        bridge_dir,
+        _STEERED_INPUTS_FILE,
+        {
+            "steers": [
+                {
+                    "turn_id": steer.turn_id,
+                    "client_message_id": steer.client_message_id,
+                    "turn_start_params": steer.turn_start_params,
+                    "status": steer.status,
+                }
+                for steer in steers
+            ]
+        },
+    )
+
+
+def record_steered_input(bridge_dir: Path, steer: CodexSteeredInput) -> None:
+    """
+    Remember a steer until its turn ends (best-effort).
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param steer: The steer, replacing any record with its client id.
+    :returns: None.
+    """
+    try:
+        with _bridge_state_lock(bridge_dir, _STEERED_INPUTS_LOCK_FILE):
+            steers = [
+                existing
+                for existing in _load_steered_inputs(bridge_dir)
+                if existing.client_message_id != steer.client_message_id
+            ]
+            steers.append(steer)
+            _write_steered_inputs(bridge_dir, steers)
+    except OSError:
+        _logger.warning("Could not record a Codex steer in %s", bridge_dir, exc_info=True)
+
+
+def acknowledge_steered_input(bridge_dir: Path, client_message_id: str, turn_id: str) -> bool:
+    """
+    Record that Codex acknowledged a sent steer.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param client_message_id: The steer's client id.
+    :param turn_id: Turn Codex acknowledged it into, e.g. ``"turn_abc123"``.
+    :returns: Whether that turn was already interrupted, leaving the caller to
+        deliver the input again; its record is then removed.
+    """
+    try:
+        with _bridge_state_lock(bridge_dir, _STEERED_INPUTS_LOCK_FILE):
+            steers = _load_steered_inputs(bridge_dir)
+            for index, steer in enumerate(steers):
+                if steer.client_message_id != client_message_id:
+                    continue
+                if steer.status == "interrupted":
+                    del steers[index]
+                    _write_steered_inputs(bridge_dir, steers)
+                    return True
+                steers[index] = replace(steer, turn_id=turn_id, status="accepted")
+                _write_steered_inputs(bridge_dir, steers)
+                return False
+    except OSError:
+        _logger.warning("Could not record a Codex steer in %s", bridge_dir, exc_info=True)
+    return False
+
+
+def discard_steered_input(bridge_dir: Path, client_message_id: str) -> None:
+    """
+    Forget a steer Codex did not acknowledge (best-effort).
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param client_message_id: The steer's client id.
+    :returns: None.
+    """
+    try:
+        with _bridge_state_lock(bridge_dir, _STEERED_INPUTS_LOCK_FILE):
+            steers = _load_steered_inputs(bridge_dir)
+            kept = [steer for steer in steers if steer.client_message_id != client_message_id]
+            if len(kept) != len(steers):
+                _write_steered_inputs(bridge_dir, kept)
+    except OSError:
+        _logger.warning("Could not discard a Codex steer in %s", bridge_dir, exc_info=True)
+
+
+def take_steered_inputs(
+    bridge_dir: Path, turn_id: str, *, interrupted: bool
+) -> list[CodexSteeredInput]:
+    """
+    Remove and return the acknowledged steers recorded for one ended turn.
+
+    A steer still awaiting its acknowledgement is marked ``"interrupted"`` when
+    the turn was, so its sender delivers it again; otherwise it is removed.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param turn_id: Turn that ended, e.g. ``"turn_abc123"``.
+    :param interrupted: Whether the turn was interrupted.
+    :returns: Its acknowledged steers, oldest first; empty when none were recorded.
+    """
+    if not (bridge_dir / _STEERED_INPUTS_FILE).exists():
+        return []
+    try:
+        with _bridge_state_lock(bridge_dir, _STEERED_INPUTS_LOCK_FILE):
+            steers = _load_steered_inputs(bridge_dir)
+            kept: list[CodexSteeredInput] = []
+            taken: list[CodexSteeredInput] = []
+            for steer in steers:
+                if steer.turn_id != turn_id:
+                    kept.append(steer)
+                elif steer.status == "accepted":
+                    taken.append(steer)
+                elif interrupted or steer.status == "interrupted":
+                    kept.append(replace(steer, status="interrupted"))
+            if kept != steers:
+                _write_steered_inputs(bridge_dir, kept)
+            return taken
+    except OSError:
+        _logger.warning("Could not read Codex steers in %s", bridge_dir, exc_info=True)
+        return []
+
+
 def clear_bridge_startup_error(bridge_dir: Path) -> None:
     """
     Remove a recorded startup-failure message once startup has succeeded.
@@ -1375,6 +1599,31 @@ def record_app_server_stopped(bridge_dir: Path) -> None:
     :returns: None.
     """
     if not bridge_dir.is_dir() or read_bridge_startup_error(bridge_dir) is not None:
+        return
+    failure = CODEX_APP_SERVER_STOPPED
+    write_bridge_startup_error(
+        bridge_dir,
+        failure.message,
+        code=failure.code,
+        title=failure.title,
+        remediation=failure.remediation,
+    )
+
+
+def end_startup_pending(bridge_dir: Path) -> None:
+    """
+    Replace a still-starting record once the launch behind it has ended.
+
+    A chat turn waits while the record says Codex is still starting. Only the
+    thread start clears that record, so a launch that ends without one (its
+    pane closed, the session torn down) records that its app-server stopped,
+    and the waiting turn fails with that cause instead of waiting on.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :returns: None.
+    """
+    recorded = read_bridge_startup_failure(bridge_dir)
+    if recorded is None or recorded.code != CODEX_STARTUP_PENDING_CODE:
         return
     failure = CODEX_APP_SERVER_STOPPED
     write_bridge_startup_error(
@@ -1578,6 +1827,31 @@ def settle_pending_mcp_startup(bridge_dir: Path) -> tuple[dict[str, dict[str, st
     return servers, True
 
 
+def fail_pending_mcp_startup(
+    bridge_dir: Path, error: str
+) -> tuple[dict[str, dict[str, str | None]], bool]:
+    """
+    Mark every still-``starting`` MCP server as ``failed``.
+
+    For when the round can no longer finish (the app-server is going away), so
+    unlike :func:`settle_pending_mcp_startup` the outcome is known.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param error: Failure detail recorded on each pending server, e.g.
+        ``"Codex app-server connection ended before MCP startup finished"``.
+    :returns: ``(map_after, changed)`` — the updated map and whether any
+        entry was marked failed.
+    """
+    servers = read_mcp_startup(bridge_dir)
+    pending = pending_mcp_servers(servers)
+    if not pending:
+        return servers, False
+    for name in pending:
+        servers[name] = {"status": MCP_STARTUP_FAILED, "error": error}
+    _write_mcp_startup(bridge_dir, servers)
+    return servers, True
+
+
 def mcp_startup_waiting_detail(servers: dict[str, dict[str, str | None]]) -> str | None:
     """
     Describe the MCP servers a startup wait is still blocked on.
@@ -1648,6 +1922,20 @@ def read_bridge_state_result(bridge_dir: Path) -> CodexNativeBridgeStateRead:
             codex_home=codex_home,
             active_turn_id=parsed_active_turn_id,
             cwd=cwd if isinstance(cwd, str) and cwd else None,
+            pending_shell_command_id=(
+                value if isinstance(value := raw.get("pending_shell_command_id"), str) else None
+            ),
+            pending_shell_parent_turn_id=(
+                value
+                if isinstance(value := raw.get("pending_shell_parent_turn_id"), str)
+                else None
+            ),
+            active_shell_turn_id=(
+                value if isinstance(value := raw.get("active_shell_turn_id"), str) else None
+            ),
+            active_turn_revision=(
+                value if isinstance(value := raw.get("active_turn_revision"), int) else 0
+            ),
         ),
         "ready",
     )
@@ -1683,21 +1971,149 @@ def update_active_turn_id(bridge_dir: Path, active_turn_id: str | None) -> None:
     """
     with _bridge_state_lock(bridge_dir):
         state = read_bridge_state(bridge_dir)
-        # An accepted steer often returns the turn already saved here. Rewriting
-        # it can fail on a full disk after Codex has accepted the message.
-        if state is None or state.active_turn_id == active_turn_id:
+        if state is not None:
+            _replace_active_turn_id_unlocked(bridge_dir, state, active_turn_id)
+
+
+def record_acknowledged_turn_id(
+    bridge_dir: Path, sent_state: CodexNativeBridgeState, turn_id: str
+) -> bool:
+    """
+    Record the turn a ``turn/start`` or ``turn/steer`` response acknowledged.
+
+    While the request is in flight the forwarder may record a turn starting or
+    ending, and Codex can acknowledge ``turn/start`` on a busy thread with a
+    turn id that never starts. The forwarder's newer state wins in each case,
+    as does a relaunch, resume or thread rotation, which resets the revision.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param sent_state: Bridge state the request was sent against.
+    :param turn_id: Turn id from the response, e.g. ``"turn_abc123"``.
+    :returns: ``True`` when bridge state names *turn_id*, ``False`` when it
+        was missing or the session, thread, app-server or active turn changed
+        after *sent_state*.
+    """
+    with _bridge_state_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return False
+        if state.active_turn_id == turn_id:
+            return True
+        if (
+            state.session_id != sent_state.session_id
+            or state.thread_id != sent_state.thread_id
+            or state.socket_path != sent_state.socket_path
+            or state.codex_home != sent_state.codex_home
+            or state.active_turn_id != sent_state.active_turn_id
+            or state.active_turn_revision != sent_state.active_turn_revision
+        ):
+            return False
+        _replace_active_turn_id_unlocked(bridge_dir, state, turn_id)
+        return True
+
+
+def _replace_active_turn_id_unlocked(
+    bridge_dir: Path, state: CodexNativeBridgeState, active_turn_id: str | None
+) -> None:
+    """Set the active turn id while the caller holds the bridge state lock."""
+    # An accepted steer often returns the turn already saved here. Rewriting
+    # it can fail on a full disk after Codex has accepted the message.
+    if state.active_turn_id == active_turn_id and (
+        active_turn_id is not None or state.active_shell_turn_id is None
+    ):
+        return
+    _write_bridge_state_unlocked(
+        bridge_dir,
+        replace(
+            state,
+            active_turn_id=active_turn_id,
+            active_shell_turn_id=(
+                active_turn_id if state.active_shell_turn_id == active_turn_id else None
+            ),
+            active_turn_revision=state.active_turn_revision + 1,
+        ),
+    )
+
+
+def mark_shell_command_pending(
+    bridge_dir: Path, state: CodexNativeBridgeState, request_id: str
+) -> bool:
+    """Record a shell submission before its empty RPC acknowledgement can arrive."""
+    with _bridge_state_lock(bridge_dir):
+        current = read_bridge_state(bridge_dir)
+        if (
+            current is None
+            or current.session_id != state.session_id
+            or current.thread_id != state.thread_id
+            or current.socket_path != state.socket_path
+            or current.pending_shell_command_id is not None
+        ):
+            return False
+        _write_bridge_state_unlocked(
+            bridge_dir,
+            replace(
+                current,
+                pending_shell_command_id=request_id,
+                pending_shell_parent_turn_id=current.active_turn_id,
+            ),
+        )
+        return True
+
+
+def clear_pending_shell_command(bridge_dir: Path, request_id: str) -> None:
+    """Clear only a shell request whose non-delivery has been established."""
+    with _bridge_state_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None or state.pending_shell_command_id != request_id:
             return
         _write_bridge_state_unlocked(
             bridge_dir,
-            CodexNativeBridgeState(
-                session_id=state.session_id,
-                socket_path=state.socket_path,
-                thread_id=state.thread_id,
-                codex_home=state.codex_home,
-                active_turn_id=active_turn_id,
-                cwd=state.cwd,
-            ),
+            replace(state, pending_shell_command_id=None, pending_shell_parent_turn_id=None),
         )
+
+
+def reconcile_shell_command_state(
+    bridge_dir: Path, observed: CodexNativeBridgeState, active_turn_id: str | None
+) -> None:
+    """Reconcile captured shell markers against Codex's current active turn."""
+    with _bridge_state_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if (
+            state is None
+            or state.session_id != observed.session_id
+            or state.thread_id != observed.thread_id
+            or state.socket_path != observed.socket_path
+            or state.active_turn_revision != observed.active_turn_revision
+        ):
+            return
+        updated = state
+        if (
+            observed.pending_shell_command_id is not None
+            and state.pending_shell_command_id == observed.pending_shell_command_id
+            and (active_turn_id is None or active_turn_id == observed.pending_shell_parent_turn_id)
+        ):
+            updated = replace(
+                state,
+                pending_shell_command_id=None,
+                pending_shell_parent_turn_id=None,
+            )
+        # Older bridges persisted an observed standalone shell separately.
+        if (
+            observed.active_shell_turn_id is not None
+            and state.active_shell_turn_id == observed.active_shell_turn_id
+            and active_turn_id != observed.active_shell_turn_id
+        ):
+            updated = replace(
+                updated,
+                active_shell_turn_id=None,
+                active_turn_id=(
+                    None
+                    if state.active_turn_id == observed.active_shell_turn_id
+                    else state.active_turn_id
+                ),
+            )
+        if updated != state:
+            _write_bridge_state_unlocked(bridge_dir, updated)
 
 
 def update_thread_id(bridge_dir: Path, thread_id: str, active_turn_id: str | None = None) -> None:
@@ -1726,6 +2142,7 @@ def update_thread_id(bridge_dir: Path, thread_id: str, active_turn_id: str | Non
                 codex_home=state.codex_home,
                 active_turn_id=active_turn_id,
                 cwd=state.cwd,
+                active_turn_revision=state.active_turn_revision + 1,
             ),
         )
 
@@ -1788,17 +2205,17 @@ def clear_active_turn_id_if_matches(
             # No-id terminal mid-turn is ambiguous — ignore (clearing posts a premature idle).
             if state.active_turn_id is not None:
                 return False
-        elif state.active_turn_id != completed_turn_id:
+        elif state.active_turn_id != completed_turn_id and not (
+            state.active_turn_id is None and state.active_shell_turn_id == completed_turn_id
+        ):
             return False
         _write_bridge_state_unlocked(
             bridge_dir,
-            CodexNativeBridgeState(
-                session_id=state.session_id,
-                socket_path=state.socket_path,
-                thread_id=state.thread_id,
-                codex_home=state.codex_home,
+            replace(
+                state,
                 active_turn_id=None,
-                cwd=state.cwd,
+                active_shell_turn_id=None,
+                active_turn_revision=state.active_turn_revision + 1,
             ),
         )
         _run_on_cleared()
