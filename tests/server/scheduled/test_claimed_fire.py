@@ -3853,8 +3853,8 @@ async def test_a_timer_wake_reads_the_sandboxs_host_row_after_its_policy_check(
 @pytest.mark.parametrize("repeat", [False, True], ids=["one_shot", "repeating"])
 @pytest.mark.parametrize(
     ("claimed_route", "prompt_begun"),
-    [("workspace", False), ("workspace", True), ("host", False)],
-    ids=["prompt_unsent", "prompt_begun", "already_on_the_host_route"],
+    [("workspace", False), ("workspace", True), ("host", False), ("handed_back", False)],
+    ids=["prompt_unsent", "prompt_begun", "already_on_the_host_route", "after_a_hand_back"],
 )
 async def test_a_wake_whose_host_tunnel_moved_hands_the_firing_back_while_unsent(
     store, monkeypatch, caplog, repeat, claimed_route, prompt_begun
@@ -3862,17 +3862,21 @@ async def test_a_wake_whose_host_tunnel_moved_hands_the_firing_back_while_unsent
     """The host's tunnel came up on another replica mid-wake, so that replica claims the firing.
 
     Once the prompt may be on its way, or the firing already is on the host's route, it
-    fails as any other would rather than handing back to itself.
+    fails as any other would rather than handing back to itself. A firing handed back
+    once already waits for its next occurrence.
     """
     import omnigent.server.routes._host_launch as host_launch
     from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 
     caplog.set_level(logging.INFO, logger="omnigent.server.scheduled.dispatch_scheduler")
     monkeypatch.setattr(host_launch, "_host_sharded", True)
-    if claimed_route == "workspace":
+    if claimed_route in ("workspace", "handed_back"):
         # The host is offline here, so the workspace route runs the firing itself.
         claimed = _claim_timer(store, repeat=repeat, host_id=None)
         labels: dict[str, str] = {}
+        if claimed_route == "handed_back":
+            # As the claim marks a firing that follows a hand-back.
+            claimed.lease.run = replace(claimed.lease.run, follows_hand_back=True)
     else:
         claimed = _claim_timer(store, repeat=repeat, host_id=_SANDBOX_HOST_ID)
         labels = {REQUESTED_HOST_ID_LABEL_KEY: _SANDBOX_HOST_ID}
@@ -3902,6 +3906,14 @@ async def test_a_wake_whose_host_tunnel_moved_hands_the_firing_back_while_unsent
             assert saved is None
             return
         assert (saved.state, saved.host_id) == ("active", claimed.task.host_id)
+        assert saved.next_run_at == claimed.task.next_run_at + 30
+        return
+    if claimed_route == "handed_back":
+        assert _startup_outcomes(caplog) == [("skipped", "timer_route_bounced")]
+        if not repeat:
+            assert saved is None
+            return
+        assert (saved.state, saved.host_id) == ("active", None)
         assert saved.next_run_at == claimed.task.next_run_at + 30
         return
     assert _startup_outcomes(caplog) == [("skipped", "timer_host_moved")]

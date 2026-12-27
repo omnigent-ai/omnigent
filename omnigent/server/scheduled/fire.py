@@ -4823,6 +4823,15 @@ async def _fire_timer(
         ):
             # Unsent, so the replica that holds the host's tunnel claims it; a firing
             # already on that route fails instead of handing back to itself.
+            if recorder.follows_hand_back:
+                _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
+                await recorder.finish(
+                    "skipped",
+                    conversation_id=conv.id,
+                    error="the timer's session is on neither of its routes",
+                    error_code="timer_route_bounced",
+                )
+                return
             _logger.info("scheduled fire: timer %s handed back to host %s", task.id, exc.host_id)
             await recorder.hand_back_timer_firing(exc.host_id, due_at=None)
             return
