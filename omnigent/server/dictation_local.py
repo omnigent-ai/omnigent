@@ -49,11 +49,17 @@ from omnigent.server.dictation_cohere import (
     cohere_model_files,
     resolve_worker_topology,
 )
+from omnigent.server.dictation_gguf import (
+    GgufDictationEngine,
+    find_gguf_model,
+    find_transcribe_library,
+)
 from omnigent.server.dictation_segmenter import SpeechSegmenterStream
 
 _logger = logging.getLogger(__name__)
 
 ModelFamily = Literal[
+    "gguf_transcribe_cpp",
     "cohere_onnx",
     "sherpa_online_transducer",
     "sherpa_whisper",
@@ -81,11 +87,20 @@ def _pick_tokens_file(model_dir: Path) -> Path | None:
 
 
 def detect_model_spec(model_dir: Path) -> ModelSpec | None:
-    """Inspect *model_dir* and identify the ASR model family without loading weights."""
+    """Inspect *model_dir* (or a ``.gguf`` file) and identify the ASR model family."""
+    # 0. Native GGUF via transcribe.cpp (fastest load + highest single-stream RTFx)
+    gguf_file = find_gguf_model(model_dir)
+    if gguf_file is not None:
+        return ModelSpec(
+            family="gguf_transcribe_cpp",
+            model_dir=gguf_file.parent,
+            files={"gguf": gguf_file},
+        )
+
     if not model_dir.is_dir():
         return None
 
-    # 1. Cohere Transcribe 2 / 2 Nano ONNX (highest speed/accuracy priority)
+    # 1. Cohere Transcribe 2 / 2 Nano ONNX (highest pure-PyPI speed/accuracy)
     cohere_enc = _pick_model_file(model_dir, "cohere-encoder")
     cohere_dec = _pick_model_file(model_dir, "cohere-decoder")
     tokens = _pick_tokens_file(model_dir)
@@ -169,6 +184,8 @@ def resolve_local_model_spec() -> ModelSpec | None:
 def _runtime_installed_for(family: ModelFamily) -> bool:
     if importlib.util.find_spec("numpy") is None:
         return False
+    if family == "gguf_transcribe_cpp":
+        return find_transcribe_library() is not None
     if family == "cohere_onnx":
         return importlib.util.find_spec("onnxruntime") is not None
     return importlib.util.find_spec("sherpa_onnx") is not None
@@ -180,7 +197,8 @@ def local_available() -> tuple[bool, str | None]:
     if spec is None:
         # Distinguish missing runtime vs missing models when no model dir is populated.
         has_any_runtime = (
-            importlib.util.find_spec("onnxruntime") is not None
+            find_transcribe_library() is not None
+            or importlib.util.find_spec("onnxruntime") is not None
             or importlib.util.find_spec("sherpa_onnx") is not None
         )
         if not has_any_runtime or importlib.util.find_spec("numpy") is None:
@@ -315,6 +333,9 @@ def build_local_engine(model_dir: Path | None = None) -> DictationEngine:
         raise RuntimeError(f"dictation unavailable: {REASON_MODELS_MISSING}")
     if not _runtime_installed_for(spec.family):
         raise RuntimeError(f"dictation unavailable: {REASON_EXTRA_NOT_INSTALLED}")
+
+    if spec.family == "gguf_transcribe_cpp":
+        return GgufDictationEngine(spec.files["gguf"])
 
     if spec.family == "cohere_onnx":
         if cohere_model_files(spec.model_dir) is None:

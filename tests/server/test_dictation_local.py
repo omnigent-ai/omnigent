@@ -156,3 +156,32 @@ def test_multi_worker_offline_sherpa_engine_runs_in_parallel(tmp_path: Path) -> 
     )
     clips = [np.zeros(400, dtype=np.float32), np.zeros(400, dtype=np.float32)]
     assert engine.transcribe_batch(clips) == ["decoded", "decoded"]
+
+
+def test_detect_gguf_model_prefers_cohere_and_default_engine_is_local(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """GGUF detection prefers Cohere weights and unset engine defaults to local."""
+    from omnigent.server import dictation_gguf
+
+    (tmp_path / "whisper-tiny.gguf").touch()
+    (tmp_path / "cohere-transcribe-2.0-nano-Q8_0.gguf").touch()
+
+    spec = dictation_local.detect_model_spec(tmp_path)
+    assert spec is not None
+    assert spec.family == "gguf_transcribe_cpp"
+    assert spec.files["gguf"].name == "cohere-transcribe-2.0-nano-Q8_0.gguf"
+
+    # Default engine (unset OMNIGENT_DICTATION_ENGINE) resolves to adaptive local.
+    assert dictation._selected_engine_name() == dictation.ENGINE_LOCAL
+
+    fake_lib = tmp_path / "libtranscribe.so"
+    fake_lib.touch()
+    monkeypatch.setenv(dictation.MODEL_DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(dictation_gguf.TRANSCRIBE_LIBRARY_ENV, str(fake_lib))
+    monkeypatch.setattr(dictation_local.importlib.util, "find_spec", lambda name: object())
+    assert dictation.engine_availability() == (True, None)
+
+    monkeypatch.delenv(dictation_gguf.TRANSCRIBE_LIBRARY_ENV, raising=False)
+    monkeypatch.setattr(dictation_local, "find_transcribe_library", lambda: None)
+    assert dictation.engine_availability() == (False, dictation.REASON_EXTRA_NOT_INSTALLED)
