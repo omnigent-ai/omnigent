@@ -71,6 +71,8 @@ class DeliveryReason(str, Enum):
     ACCESS_UNAVAILABLE = "access_unavailable"
     SOURCE_ITEM_UNAVAILABLE = "source_item_unavailable"
     CONNECTION_CHANGED = "connection_changed"
+    # Only ever holds: the destination's readers grew past those the Owner accepted.
+    AUDIENCE_CHANGED = "audience_changed"
 
 
 @dataclass(frozen=True, repr=False)
