@@ -165,11 +165,13 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
   }, [open, measure]);
   // iOS places the file picker at the tap, so a touch keeps the tapped row up until it closes.
   const attachPointerTypeRef = useRef<string | null>(null);
+  const closedByPickerRef = useRef(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   useEffect(() => {
     if (!pickerOpen) return;
     const closeWithPicker = (event: Event) => {
       if (!(event.target instanceof HTMLInputElement) || event.target.type !== "file") return;
+      closedByPickerRef.current = true;
       // Close before the input's own handler runs, so the menu's focus trap is already gone.
       flushSync(() => {
         setPickerOpen(false);
@@ -189,6 +191,7 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
       open={open}
       onOpenChange={(nextOpen) => {
         if (nextOpen) {
+          closedByPickerRef.current = false;
           measure();
           onOpen?.();
         } else {
@@ -223,10 +226,13 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
       </DropdownMenuTrigger>
       <DropdownMenuContent
         onCloseAutoFocus={(event) => {
-          // Focus that already left the menu, e.g. to the composer after a pick, stays there.
+          // After a pick, focus the composer already took stays there; other closes refocus +.
+          const closedByPicker = closedByPickerRef.current;
+          closedByPickerRef.current = false;
           const focused = document.activeElement;
           const content = event.currentTarget;
           if (
+            closedByPicker &&
             focused instanceof HTMLElement &&
             focused !== document.body &&
             content instanceof Node &&
