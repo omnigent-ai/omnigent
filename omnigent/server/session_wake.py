@@ -40,6 +40,10 @@ wake_starts: WorkspaceScopedCache[str, asyncio.Task[SessionWakeOutcome]] = Works
 wake_start_failures: WorkspaceScopedCache[str, tuple[int, float]] = WorkspaceScopedCache(
     lambda: cachetools.LRUCache(maxsize=2048)
 )
+# A host can reconnect without delivering its held input, so success cannot reset this gap.
+_held_turn_wake_started_at: WorkspaceScopedCache[str, float] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=2048)
+)
 # The clock those backoffs run on.
 wake_clock = time.monotonic
 
@@ -51,6 +55,32 @@ def wake_due(session_id: str) -> bool:
         return False
     failed = wake_start_failures.get(session_id)
     return failed is None or wake_clock() >= failed[1]
+
+
+def start_held_turn_wake(
+    conv: Conversation,
+    app_state: Any,
+    conversation_store: Any,
+    runner_router: Any,
+    *,
+    failure_message: str,
+) -> asyncio.Task[SessionWakeOutcome] | None:
+    """Space held-turn wake starts without changing ordinary wakes or failure backoff.
+
+    Only a scheduled task records a start; skipped attempts never extend the gap.
+    """
+    from omnigent.server.managed_hosts import UNATTENDED_RELAUNCH_BACKOFF_BASE_S
+
+    now = wake_clock()
+    previous = _held_turn_wake_started_at.get(conv.id)
+    if previous is not None and now - previous < UNATTENDED_RELAUNCH_BACKOFF_BASE_S:
+        return None
+    task = start_session_wake(
+        conv, app_state, conversation_store, runner_router, failure_message=failure_message
+    )
+    if task is not None:
+        _held_turn_wake_started_at[conv.id] = now
+    return task
 
 
 def start_session_wake(
