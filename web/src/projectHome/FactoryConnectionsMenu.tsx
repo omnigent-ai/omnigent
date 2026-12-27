@@ -23,7 +23,7 @@ import {
 import { useAutomationsEnabled } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { useRebasePath } from "@/lib/routing";
+import { Link, useRebasePath } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
 import {
   CONNECTION_RULE_PROVIDERS,
@@ -44,6 +44,8 @@ const CreateScheduledTaskDialog = lazy(() =>
 );
 
 type ConnectionPage = "slack" | ConnectionRuleProvider;
+
+const CONNECTIONS_UNAVAILABLE = "Connection details aren’t available from this server yet.";
 
 interface ConnectionsProps {
   projectId: string;
@@ -192,7 +194,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             <DialogHeader>
               <DialogTitle>{`Connections · ${triggerServiceName(page)}`}</DialogTitle>
             </DialogHeader>
-            {!props.owner && page !== "slack" && (
+            {!props.owner && (
               <p className="text-sm text-muted-foreground">{CONNECTIONS_READ_ONLY}</p>
             )}
             {page === "slack" ? (
@@ -202,6 +204,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
                 <RuleReadView key={page} projectId={props.projectId} provider={page} />
                 {props.owner && sourcesAvailable && (
                   <RuleSetup
+                    provider={page}
                     initialStage={props.initialStage}
                     onSetup={() => {
                       setPage(null);
@@ -262,11 +265,10 @@ function ConnectionsList({
 }) {
   if (pending || error || connections === undefined)
     return <ConnectionListState pending={pending} error={error} retry={retry} />;
-  if (connections === null)
-    return <p role="status">Connection details aren’t available from this server yet.</p>;
+  if (connections === null) return <p role="status">{CONNECTIONS_UNAVAILABLE}</p>;
   return (
     <div className="space-y-1 pt-2 text-sm">
-      {CONNECTION_PAGES.map((provider) => {
+      {CONNECTION_PAGES.filter(pageAvailable).map((provider) => {
         const configured = connections.sources.find((source) => source.provider === provider);
         const states = configured?.states.map(connectionStateLabel).join(", ");
         const count = provider === "slack" ? connections.slack_count : configured?.automation_count;
@@ -282,7 +284,6 @@ function ConnectionsList({
             key={provider}
             provider={provider}
             summary={summary}
-            available={!!pageAvailable(provider)}
             onOpen={() => onOpenPage(provider)}
           />
         );
@@ -300,19 +301,17 @@ function ConnectionsList({
 function ConnectionMenuRow({
   provider,
   summary,
-  available,
   onOpen,
 }: {
   provider: ConnectionPage;
   summary: string;
-  available: boolean;
   onOpen: () => void;
 }) {
   return (
     <section aria-label={triggerServiceName(provider)} className="space-y-2 border-t py-2">
       <p className="font-medium">{triggerServiceName(provider)}</p>
       <p className="text-muted-foreground">{summary}</p>
-      <Button size="sm" variant="outline" disabled={!available} onClick={onOpen}>
+      <Button size="sm" variant="outline" onClick={onOpen}>
         Open
       </Button>
     </section>
@@ -320,12 +319,24 @@ function ConnectionMenuRow({
 }
 
 function RuleSetup({
+  provider,
   initialStage,
   onSetup,
 }: {
+  provider: ConnectionRuleProvider;
   initialStage?: { id: string; name: string };
   onSetup: () => void;
 }) {
+  const info = useServerInfo();
+  const connections = info === "loading" ? [] : (info.enabled_connections ?? []);
+  const accountPath =
+    provider === "github"
+      ? connections.includes("github")
+        ? "/settings/integrations"
+        : null
+      : connections.includes("mcp")
+        ? "/settings/mcp"
+        : null;
   const reasonId = useId();
   return (
     <div className="space-y-2 border-t pt-3 text-sm">
@@ -339,6 +350,11 @@ function RuleSetup({
       >
         Set up automation
       </Button>
+      {accountPath && (
+        <Link to={accountPath} className="ml-3 underline">
+          Account settings
+        </Link>
+      )}
     </div>
   );
 }
@@ -381,9 +397,7 @@ function RuleReadView({
         }
         errorHelp={
           rules.error instanceof ApiError &&
-          rules.error.status === 404 && (
-            <p>This server may need an update to show connection details.</p>
-          )
+          rules.error.status === 404 && <p>{CONNECTIONS_UNAVAILABLE}</p>
         }
       />
     </div>

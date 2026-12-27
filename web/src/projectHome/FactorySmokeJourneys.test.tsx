@@ -1244,15 +1244,14 @@ it.each([
     );
     return;
   }
-  await screen.findByText("1 configured · Active");
-  expect(screen.getAllByRole("region").map((region) => region.getAttribute("aria-label"))).toEqual([
-    "GitHub",
-    "Jira",
-    "Linear",
-    "PagerDuty",
-    "Slack",
-  ]);
-  expect(screen.getAllByRole("button", { name: "Open" })).toHaveLength(5);
+  const visibleProviders = ["GitHub", "Jira", "Linear", "PagerDuty", "Slack"].filter((provider) =>
+    provider === "Slack" ? slackAvailable : !owner || !mode.endsWith("off"),
+  );
+  await screen.findByRole("region", { name: visibleProviders[0] });
+  expect(screen.getAllByRole("region").map((region) => region.getAttribute("aria-label"))).toEqual(
+    visibleProviders,
+  );
+  expect(screen.getAllByRole("button", { name: "Open" })).toHaveLength(visibleProviders.length);
   expect(
     screen.queryByRole("button", {
       name: /Manage channel links|View connections|Set up automation/,
@@ -1267,7 +1266,8 @@ it.each([
   expect(trigger).toHaveTextContent("2");
   fireEvent.click(trigger);
   fireEvent.click(trigger);
-  await screen.findByText("1 configured · Active");
+  await screen.findByRole("region", { name: visibleProviders[0] });
+  await waitFor(() => expect(view.client.isFetching()).toBe(0));
   expect(reads()).toHaveLength(1);
   if (["owner", "shared"].includes(mode)) {
     server.connections.source_scan_complete = false;
@@ -1302,6 +1302,9 @@ it.each([
     }
     expect(await within(dialog).findByText("#project-updates")).toBeVisible();
     if (!owner) {
+      expect(
+        within(dialog).getAllByText("Connection settings are read-only for your project role."),
+      ).toHaveLength(1);
       expect(
         within(dialog).queryByRole("button", {
           name: /Pause|Resume|Repair|Disconnect|Link channel|Set up automation/,
@@ -1377,6 +1380,10 @@ it("opens Jira setup from its page without saving", async () => {
     }),
   );
   const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
+  expect(within(connectionPage).getByRole("link", { name: "Account settings" })).toHaveAttribute(
+    "href",
+    "/settings/mcp",
+  );
   fireEvent.click(within(connectionPage).getByRole("button", { name: "Set up automation" }));
   const dialog = await screen.findByRole("dialog", { name: "New automation" });
   fireEvent.click(within(dialog).getByRole("button", { name: /Advanced settings/ }));
@@ -3960,12 +3967,17 @@ it.each([
       const control = screen.getByTestId(`${detail ? "task-detail" : "task"}-${action}`);
       if (detail) expect(control).toBeDisabled();
       else expect(control).toHaveAttribute("aria-disabled", "true");
-      if (!detail && provider === "jira" && ownership === "verified" && action === "edit") {
+      if (
+        !detail &&
+        ["jira", "slack"].includes(provider) &&
+        ownership === "verified" &&
+        action === "edit"
+      ) {
         control.focus();
         expect(control).toHaveAccessibleDescription(
           viewerRole === "owner"
-            ? "This automation is run by the project's Jira connection. Use Connections to pause, resume, repair or disconnect it."
-            : "This automation is run by the project's Jira connection. Ask the project owner to manage it.",
+            ? `This automation is run by the project's ${triggerServiceName(provider)} connection. Use Connections to pause, resume, repair or disconnect it.`
+            : `This automation is run by the project's ${triggerServiceName(provider)} connection. Ask the project owner to manage it.`,
         );
       }
       const target = detail ? control.parentElement! : control;
@@ -4220,7 +4232,7 @@ it.each(
   });
   await waitFor(() => expect(view.client.isFetching()).toBe(0));
   expect(server.requests).toEqual([`GET ${CONNECTIONS}`]);
-  expect(screen.getAllByRole("button", { name: "Open" })).toHaveLength(5);
+  expect(screen.getAllByRole("button", { name: "Open" })).toHaveLength(4);
   expect(server.ruleQueries).toHaveLength(0);
   fireEvent.click(within(region).getByRole("button", { name: "Open" }));
   const name = `Connections · ${triggerServiceName(provider)}`;

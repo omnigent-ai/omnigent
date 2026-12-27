@@ -10,12 +10,7 @@ import {
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  ConnectionRow,
-  ConnectionList,
-  ConnectionListState,
-  CONNECTIONS_READ_ONLY,
-} from "./ConnectionRow";
+import { ConnectionRow, ConnectionList, ConnectionListState } from "./ConnectionRow";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
@@ -256,7 +251,6 @@ function EnabledSlackLinksSettings({
       <h3 id={titleId} className="sr-only">
         Slack connections
       </h3>
-      {!canManage && <p className="text-sm text-muted-foreground">{CONNECTIONS_READ_ONLY}</p>}
       {canManage && currentLinks.length > 0 && (
         <p className="text-sm text-muted-foreground">
           Disconnect this channel to connect a different one.
