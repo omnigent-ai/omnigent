@@ -114,6 +114,8 @@ def source_label(rule: ConnectionRule) -> str:
 
 def rule_view(rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool) -> dict[str, Any]:
     """Allowlist stored rule fields: the project owner's full view or every other reader's."""
+    # `destination`, `post_ticket_link` and the owner's `destination_project_id` are
+    # deprecated fixed values for older clients; remove them in 0.29.0.
     result: dict[str, Any] = {
         "object": "project.connection_rule",
         "id": rule.id,
@@ -121,9 +123,9 @@ def rule_view(rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool) 
         "provider": rule.provider,
         "source_label": source_label(rule),
         "events": list(rule.events),
-        "destination": {"kind": rule.destination.kind},
+        "destination": {"kind": "lead"},
         "desired_state": rule.desired_state,
-        "post_ticket_link": rule.post_ticket_link,
+        "post_ticket_link": False,
         "health": {"state": health.state},
         "can_manage": can_manage,
     }
@@ -132,8 +134,8 @@ def rule_view(rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool) 
             provider_instance=rule.provider_instance,
             source_scope=rule.source_scope,
             filters=rule.filters,
-            destination={"kind": rule.destination.kind, "stage_id": rule.destination.stage_id},
-            destination_project_id=rule.destination_project_id,
+            destination={"kind": "lead", "stage_id": None},
+            destination_project_id=rule.project_id,
             revision=rule.revision,
             health={"state": health.state, "action": health.action, "reason": health.reason},
             account_user_id=rule.account_ref.principal_user_id,

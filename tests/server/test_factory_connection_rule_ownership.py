@@ -24,7 +24,6 @@ from omnigent.errors import OmnigentError
 from omnigent.factory.beta.connection_rules import (
     RULE_CAP,
     ConnectionAccountRef,
-    ConnectionDestination,
     ConnectionRule,
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
@@ -96,8 +95,6 @@ def _rule(project: str, task: Any, provider: str, watcher: str) -> ConnectionRul
         account_ref=ConnectionAccountRef("example", "owner@example.test"),
         events=["updated"],
         filters={},
-        destination=ConnectionDestination("lead"),
-        destination_project_id=project,
         desired_state="active",
         revision=1,
         manager_task_id=task.id if watcher == "current" else None,
@@ -173,14 +170,12 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
             **document.payload,
             "manager_start_failure": failure,
             "account_ref": {**document.payload["account_ref"], "scope": "example"},
-            "destination": {**document.payload["destination"], "routing": {"mode": "example"}},
         },
     )
     loaded = store.get(project, rule.id)
     assert loaded is not None
     assert loaded.extra == {"manager_start_failure": failure}
     assert loaded.account_ref.extra == {"scope": "example"}
-    assert loaded.destination.extra == {"routing": {"mode": "example"}}
     rule = loaded
     saved = beta.get_doc_after_gate(project, "connection_rule", rule.id)
     assert saved is not None
@@ -200,9 +195,7 @@ def test_rule_saves_reject_stale_revisions_and_keep_newer_fields(
     assert document.payload["manager_start_failure"] == failure
     assert document.payload["desired_state"] == "paused"
     assert document.payload["account_ref"]["scope"] == "example"
-    assert document.payload["destination"]["routing"] == {"mode": "example"}
     assert "extra" not in document.payload["account_ref"]
-    assert "extra" not in document.payload["destination"]
     assert "extra" not in document.payload
     with pytest.raises(BetaRevisionConflictError):
         store.put(replace(rule, revision=2), expected_revision=1)

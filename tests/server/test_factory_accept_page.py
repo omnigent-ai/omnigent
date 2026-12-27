@@ -78,9 +78,7 @@ def receipts(beta: Any, rule: Any) -> list[Any]:
     result = []
     cursor = None
     while True:
-        page = beta.list_docs(
-            rule.destination_project_id, "pending_delivery", after=cursor, limit=100
-        )
+        page = beta.list_docs(rule.project_id, "pending_delivery", after=cursor, limit=100)
         result.extend(page.items)
         cursor = page.next_cursor
         if cursor is None:
@@ -104,7 +102,7 @@ def assert_backlog_matches_receipts(beta: Any, rule: Any) -> None:
         record = PendingDelivery.from_payload(doc.payload)
         if record.state in {"pending", "held"}:
             counts[record.connection_id] = counts.get(record.connection_id, 0) + 1
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     if backlog is None:
         assert not counts
     else:
@@ -135,7 +133,7 @@ def test_replay_and_restricted_payload(ready: Any) -> None:
     assert PendingDelivery.from_payload(legacy).authority_digest == ""
     assert rules.get(rule.project_id, rule.id) == rule
     assert rules.get(rule.project_id, rule.id).revision == 1
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     assert backlog.payload == {
         "v": 1,
         "open": 1,
@@ -166,7 +164,7 @@ def test_stale_watcher_writes_nothing(ready: Any, fence: str) -> None:
     )
     assert checkpoint(beta, rule) is None
     assert receipts(beta, rule) == []
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") is None
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") is None
 
 
 @pytest.mark.parametrize("database_error", [OperationalError, StatementError])
@@ -174,7 +172,7 @@ def test_atomicity_and_restricted_database_error(ready: Any, database_error: Any
     beta, _, rule = ready
     beta.accept_page(rule, rule.manager_task_id, PageResult(next_cursor="before"))
     before = checkpoint(beta, rule)
-    before_backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    before_backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     inserted = 0
 
     def fail_second_receipt(
@@ -205,9 +203,7 @@ def test_atomicity_and_restricted_database_error(ready: Any, database_error: Any
     assert RESTRICTED not in repr(error.value)
     assert receipts(beta, rule) == []
     assert checkpoint(beta, rule) == before
-    assert (
-        beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == before_backlog
-    )
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == before_backlog
 
 
 @pytest.mark.parametrize(
@@ -266,7 +262,7 @@ def test_backlog_refusal_rolls_back_entire_page(ready: Any, limit: str) -> None:
     beta, _, rule = ready
     if limit == "connection":
         # A page over the connection limit is refused before any database work.
-        rows = project_rows(beta, rule.destination_project_id)
+        rows = project_rows(beta, rule.project_id)
         first = PageResult(
             tuple(occurrence(str(index)) for index in range(CONNECTION_BACKLOG_LIMIT + 1))
         )
@@ -274,22 +270,22 @@ def test_backlog_refusal_rolls_back_entire_page(ready: Any, limit: str) -> None:
             with pytest.raises(ValueError, match="at most"):
                 beta.accept_page(rule, rule.manager_task_id, first)
         assert not statements
-        assert project_rows(beta, rule.destination_project_id) == rows
+        assert project_rows(beta, rule.project_id) == rows
     beta.accept_page(rule, rule.manager_task_id, PageResult(next_cursor="before"))
     count = CONNECTION_BACKLOG_LIMIT - 1 if limit == "connection" else PROJECT_BACKLOG_LIMIT - 1
     owner = rule.id if limit == "connection" else uuid.uuid4().hex
     beta.put_doc(
-        rule.destination_project_id,
+        rule.project_id,
         "delivery_backlog",
         "backlog",
         {
-            **beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload,
+            **beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload,
             "open": count,
             "by_connection": {owner: count},
         },
     )
     before = checkpoint(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     result = beta.accept_page(
         rule,
         rule.manager_task_id,
@@ -299,7 +295,7 @@ def test_backlog_refusal_rolls_back_entire_page(ready: Any, limit: str) -> None:
     assert result.accepted == result.duplicate == result.dropped == 0
     assert checkpoint(beta, rule) == before
     assert receipts(beta, rule) == []
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
     assert beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),))).accepted == 1
     full = beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("extra"),)))
     assert full.backlog_full
@@ -320,62 +316,19 @@ def test_delivery_codec_reason_roundtrip(ready: Any, state: Any) -> None:
         replace(record, state=state)
 
 
-def test_destination_project_and_authoritative_rule(ready: Any) -> None:
-    beta, rules, rule = ready
-    destination = uuid.uuid4().hex
-    current = replace(
-        rule, revision=2, destination_project_id=destination, extra={"future_field": "retained"}
-    )
-    assert rules.put(current, expected_revision=1)
-    # A page fetched before the destination changed is stale.
-    assert beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),))).stale
-    result = beta.accept_page(current, current.manager_task_id, PageResult((occurrence(),)))
-    assert result.accepted == 1
-    assert receipts(beta, rule) == []
-    payload = receipts(beta, current)[0].payload
-    assert payload["destination_project_id"] == destination
-    assert checkpoint(beta, current) is not None
-    assert rules.get(rule.project_id, rule.id) == current
-    assert beta.get_doc(destination, "delivery_backlog", "backlog").payload["open"] == 1
-
-
 def test_gate_performs_no_database_work(ready: Any, db_uri: str) -> None:
-    beta, rules, rule = ready
+    beta, _, rule = ready
     closed = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: False)
     with recorded_statements(engines=[beta._engine]) as statements:
         result = closed.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),)))
     assert result.gated
     with recorded_statements(engines=[beta._engine]) as extra_statements:
         assert closed.transition_delivery(
-            rule.destination_project_id, "0" * 64, "pending", "delivered", None
+            rule.project_id, "0" * 64, "pending", "delivered", None
         ).gated
-        assert closed.recount_delivery_backlog(rule.destination_project_id).gated
+        assert closed.recount_delivery_backlog(rule.project_id).gated
     assert not extra_statements
     assert not statements
-    # A closed destination refuses the page after its rule is read, and writes nothing.
-    destination = uuid.uuid4().hex
-    moved = replace(rule, revision=2, destination_project_id=destination)
-    assert rules.put(moved, expected_revision=1)
-    open_source = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda project: project != destination)
-    with recorded_statements(engines=[beta._engine]) as statements:
-        assert open_source.accept_page(
-            moved, moved.manager_task_id, PageResult((occurrence(),))
-        ).gated
-    assert not any(
-        sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements
-    )
-    assert checkpoint(beta, rule) is None
-    # A closed source refuses holding or delivering before its rule is read.
-    assert beta.accept_page(moved, moved.manager_task_id, PageResult((occurrence(),))).accepted
-    key = delivery_key(moved, occurrence())
-    closed_source = SqlAlchemyBetaFactoryStore(
-        db_uri, gate=lambda project: project != rule.project_id
-    )
-    with recorded_statements(engines=[beta._engine]) as statements:
-        assert closed_source.transition_delivery(destination, key, "pending", "delivered").gated
-    # Only the receipt and the backlog are read; the source's rule never is.
-    assert sum(sql.startswith("SELECT") for sql in statements) == 2
-    assert beta.get_doc(destination, "pending_delivery", key).payload["state"] == "pending"
 
 
 def test_workspace_isolation(ready: Any) -> None:
@@ -393,13 +346,13 @@ def test_workspace_isolation(ready: Any) -> None:
     assert beta.accept_page(rule, rule.manager_task_id, page).duplicate == 1
 
 
-def test_delivery_identity_includes_destination(ready: Any) -> None:
+def test_delivery_identity_includes_project(ready: Any) -> None:
     _, _, rule = ready
     item = occurrence()
     key = delivery_key(rule, item)
     assert len(key) == 64
     assert delivery_key(replace(rule, id=uuid.uuid4().hex), item) == key
-    assert delivery_key(replace(rule, destination_project_id=uuid.uuid4().hex), item) != key
+    assert delivery_key(replace(rule, project_id=uuid.uuid4().hex), item) != key
 
 
 def test_counter_invariant_after_accept_replay_stale_and_full(ready: Any) -> None:
@@ -430,13 +383,10 @@ def test_counter_invariant_after_accept_replay_stale_and_full(ready: Any) -> Non
         beta.accept_page(other, other.manager_task_id, PageResult((occurrence("other"),))).accepted
         == 1
     )
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
-    result = beta.recount_delivery_backlog(rule.destination_project_id)
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
+    result = beta.recount_delivery_backlog(rule.project_id)
     assert result.recounted and not result.incomplete
-    assert (
-        beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload
-        == backlog.payload
-    )
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload == backlog.payload
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -446,61 +396,52 @@ def test_transitions_update_counts_and_keep_terminal_receipts(ready: Any) -> Non
     assert beta.accept_page(rule, rule.manager_task_id, page).accepted == 2
     held_key = delivery_key(rule, occurrence("held"))
     delivered_key = delivery_key(rule, occurrence("delivered"))
-    original = beta.get_doc(rule.destination_project_id, "pending_delivery", held_key).payload
+    original = beta.get_doc(rule.project_id, "pending_delivery", held_key).payload
     result = beta.transition_delivery(
-        rule.destination_project_id, held_key, "pending", "held", DeliveryReason.ACCESS_UNAVAILABLE
+        rule.project_id, held_key, "pending", "held", DeliveryReason.ACCESS_UNAVAILABLE
     )
     assert result.changed and not result.mismatch
     assert_backlog_matches_receipts(beta, rule)
-    assert (
-        beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload["open"]
-        == 2
-    )
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload["open"] == 2
     assert beta.transition_delivery(
-        rule.destination_project_id,
+        rule.project_id,
         held_key,
         "held",
         "invalidated",
         DeliveryReason.CONNECTION_CHANGED,
     ).changed
-    saved = beta.get_doc(rule.destination_project_id, "pending_delivery", held_key).payload
+    saved = beta.get_doc(rule.project_id, "pending_delivery", held_key).payload
     assert saved == {**original, "state": "invalidated", "reason": "connection_changed"}
     assert_backlog_matches_receipts(beta, rule)
     assert beta.transition_delivery(
-        rule.destination_project_id, delivered_key, "pending", "delivered", None
+        rule.project_id, delivered_key, "pending", "delivered", None
     ).changed
     assert_backlog_matches_receipts(beta, rule)
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload["open"] == 0
     assert (
-        beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload["open"]
-        == 0
-    )
-    assert (
-        beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload[
-            "by_connection"
-        ]
-        == {}
+        beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload["by_connection"] == {}
     )
     before = receipts(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     assert beta.transition_delivery(
-        rule.destination_project_id, delivered_key, "pending", "delivered", None
+        rule.project_id, delivered_key, "pending", "delivered", None
     ).mismatch
     assert beta.transition_delivery(
-        rule.destination_project_id, "0" * 64, "pending", "delivered", None
+        rule.project_id, "0" * 64, "pending", "delivered", None
     ).mismatch
     assert receipts(beta, rule) == before
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
     assert beta.accept_page(rule, rule.manager_task_id, page).duplicate == 2
     assert_backlog_matches_receipts(beta, rule)
 
 
 def test_transition_missing_does_not_initialize_counters(ready: Any) -> None:
     beta, _, rule = ready
-    before = _docs(str(beta._engine.url), rule.destination_project_id, 0)
+    before = _docs(str(beta._engine.url), rule.project_id, 0)
     assert beta.transition_delivery(
-        rule.destination_project_id, "0" * 64, "pending", "delivered", None
+        rule.project_id, "0" * 64, "pending", "delivered", None
     ).mismatch
-    assert _docs(str(beta._engine.url), rule.destination_project_id, 0) == before
+    assert _docs(str(beta._engine.url), rule.project_id, 0) == before
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -513,21 +454,21 @@ def test_recount_repairs_drift_and_removes_zero_connection(ready: Any) -> None:
     )
     beta.accept_page(other, other.manager_task_id, PageResult((occurrence("other"),)))
     beta.transition_delivery(
-        rule.destination_project_id,
+        rule.project_id,
         delivery_key(rule, occurrence("one")),
         "pending",
         "held",
         DeliveryReason.ACCESS_UNAVAILABLE,
     )
     beta.transition_delivery(
-        rule.destination_project_id,
+        rule.project_id,
         delivery_key(rule, occurrence("two")),
         "pending",
         "delivered",
         None,
     )
     beta.put_doc(
-        rule.destination_project_id,
+        rule.project_id,
         "delivery_backlog",
         "backlog",
         {
@@ -536,16 +477,16 @@ def test_recount_repairs_drift_and_removes_zero_connection(ready: Any) -> None:
             "by_connection": {rule.id: 7, other.id: 8, uuid.uuid4().hex: 3, uuid.uuid4().hex: 0},
         },
     )
-    assert beta.recount_delivery_backlog(rule.destination_project_id).recounted
+    assert beta.recount_delivery_backlog(rule.project_id).recounted
     assert_backlog_matches_receipts(beta, rule)
     beta.transition_delivery(
-        rule.destination_project_id,
+        rule.project_id,
         delivery_key(rule, occurrence("one")),
         "held",
         "invalidated",
         DeliveryReason.CONNECTION_CHANGED,
     )
-    assert beta.recount_delivery_backlog(rule.destination_project_id).recounted
+    assert beta.recount_delivery_backlog(rule.project_id).recounted
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -556,29 +497,29 @@ def test_unknown_payload_keys_survive_all_writes(ready: Any) -> None:
     key = delivery_key(rule, occurrence())
     for project, kind, doc_key in (
         (rule.project_id, "watcher_checkpoint", rule.id),
-        (rule.destination_project_id, "delivery_backlog", "backlog"),
-        (rule.destination_project_id, "pending_delivery", key),
+        (rule.project_id, "delivery_backlog", "backlog"),
+        (rule.project_id, "pending_delivery", key),
     ):
         payload = beta.get_doc(project, kind, doc_key).payload
         beta.put_doc(project, kind, doc_key, {**payload, "future_field": {"enabled": True}})
     record = PendingDelivery.from_payload(
-        beta.get_doc(rule.destination_project_id, "pending_delivery", key).payload
+        beta.get_doc(rule.project_id, "pending_delivery", key).payload
     )
     assert record.extra == {"future_field": {"enabled": True}}
     assert record.to_payload()["future_field"] == {"enabled": True}
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("new"),)))
     assert checkpoint(beta, rule).payload["future_field"] == {"enabled": True}
     beta.transition_delivery(
-        rule.destination_project_id, key, "pending", "held", DeliveryReason.ACCESS_UNAVAILABLE
+        rule.project_id, key, "pending", "held", DeliveryReason.ACCESS_UNAVAILABLE
     )
     beta.transition_delivery(
-        rule.destination_project_id, key, "held", "invalidated", DeliveryReason.CONNECTION_CHANGED
+        rule.project_id, key, "held", "invalidated", DeliveryReason.CONNECTION_CHANGED
     )
-    beta.recount_delivery_backlog(rule.destination_project_id)
-    assert beta.get_doc(rule.destination_project_id, "pending_delivery", key).payload[
-        "future_field"
-    ] == {"enabled": True}
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload[
+    beta.recount_delivery_backlog(rule.project_id)
+    assert beta.get_doc(rule.project_id, "pending_delivery", key).payload["future_field"] == {
+        "enabled": True
+    }
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload[
         "future_field"
     ] == {"enabled": True}
     assert_backlog_matches_receipts(beta, rule)
@@ -594,11 +535,11 @@ def test_receipt_cap_refuses_whole_page(ready: Any, monkeypatch: pytest.MonkeyPa
     beta.accept_page(rule, rule.manager_task_id, page)
     for item in page.occurrences:
         beta.transition_delivery(
-            rule.destination_project_id, delivery_key(rule, item), "pending", "delivered", None
+            rule.project_id, delivery_key(rule, item), "pending", "delivered", None
         )
     before = receipts(beta, rule)
     saved_checkpoint = checkpoint(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     fresh = replace(rule, id=uuid.uuid4().hex)
     assert rules.put(fresh, expected_revision=None)
     assert fresh.id not in backlog.payload["project_by_connection"]
@@ -613,7 +554,7 @@ def test_receipt_cap_refuses_whole_page(ready: Any, monkeypatch: pytest.MonkeyPa
     assert checkpoint(beta, rule) == saved_checkpoint
     assert checkpoint(beta, fresh) is None
     # Nothing was written: not the counts, and not the new rule's registry entries.
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
     assert_backlog_matches_receipts(beta, rule)
     assert (
         beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("three"),))).accepted
@@ -635,7 +576,7 @@ def test_transition_rejects_invalid_reason(ready: Any, target: Any, reason: Any)
     before = receipts(beta, rule)
     with pytest.raises(BetaStoreError, match="Invalid delivery transition reason"):
         beta.transition_delivery(
-            rule.destination_project_id,
+            rule.project_id,
             delivery_key(rule, occurrence()),
             "pending",
             target,
@@ -650,7 +591,7 @@ def test_transition_rolls_back_counter_on_receipt_write_failure(ready: Any) -> N
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),)))
     key = delivery_key(rule, occurrence())
     before = receipts(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     failed = False
 
     def fail_receipt_update(
@@ -667,15 +608,13 @@ def test_transition_rolls_back_counter_on_receipt_write_failure(ready: Any) -> N
     event.listen(beta._engine, "before_cursor_execute", fail_receipt_update)
     try:
         with pytest.raises(BetaStoreError) as error:
-            beta.transition_delivery(
-                rule.destination_project_id, key, "pending", "delivered", None
-            )
+            beta.transition_delivery(rule.project_id, key, "pending", "delivered", None)
     finally:
         event.remove(beta._engine, "before_cursor_execute", fail_receipt_update)
     assert failed
     assert RESTRICTED not in str(error.value)
     assert receipts(beta, rule) == before
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -685,19 +624,17 @@ def test_terminal_delivery_cannot_be_held(ready: Any, state: Any) -> None:
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),)))
     key = delivery_key(rule, occurrence())
     reason = DeliveryReason.CONNECTION_CHANGED if state == "invalidated" else None
-    assert beta.transition_delivery(
-        rule.destination_project_id, key, "pending", state, reason
-    ).changed
+    assert beta.transition_delivery(rule.project_id, key, "pending", state, reason).changed
     before = receipts(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     with recorded_statements(engines=[beta._engine]) as statements:
         result = beta.transition_delivery(
-            rule.destination_project_id, key, state, "held", DeliveryReason.ACCESS_UNAVAILABLE
+            rule.project_id, key, state, "held", DeliveryReason.ACCESS_UNAVAILABLE
         )
     assert result.invalid_transition and not result.changed and not result.mismatch
     assert not statements
     assert receipts(beta, rule) == before
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -718,9 +655,7 @@ def test_terminal_delivery_cannot_be_held(ready: Any, state: Any) -> None:
 def test_invalid_transition_graph_writes_nothing(ready: Any, source: Any, target: Any) -> None:
     beta, _, rule = ready
     with recorded_statements(engines=[beta._engine]) as statements:
-        result = beta.transition_delivery(
-            rule.destination_project_id, "0" * 64, source, target, None
-        )
+        result = beta.transition_delivery(rule.project_id, "0" * 64, source, target, None)
     assert result.invalid_transition
     assert not statements
     assert_backlog_matches_receipts(beta, rule)
@@ -734,21 +669,21 @@ def test_recount_uses_receipt_cap_with_overflow_probe(
     beta.accept_page(rule, rule.manager_task_id, page)
     for item in page.occurrences:
         beta.transition_delivery(
-            rule.destination_project_id, delivery_key(rule, item), "pending", "delivered", None
+            rule.project_id, delivery_key(rule, item), "pending", "delivered", None
         )
     beta.put_doc(
-        rule.destination_project_id,
+        rule.project_id,
         "delivery_backlog",
         "backlog",
         {"v": 1, "open": 7, "by_connection": {rule.id: 7}},
     )
     spec = DOC_KINDS["pending_delivery"]
     monkeypatch.setitem(DOC_KINDS, "pending_delivery", replace(spec, cap=1))
-    before = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
-    assert beta.recount_delivery_backlog(rule.destination_project_id).incomplete
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == before
+    before = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
+    assert beta.recount_delivery_backlog(rule.project_id).incomplete
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == before
     monkeypatch.setitem(DOC_KINDS, "pending_delivery", replace(spec, cap=2))
-    result = beta.recount_delivery_backlog(rule.destination_project_id)
+    result = beta.recount_delivery_backlog(rule.project_id)
     assert result.recounted and not result.incomplete
     assert_backlog_matches_receipts(beta, rule)
 
@@ -758,7 +693,7 @@ def bulk_seed_receipt_rows(beta: Any, rule: Any, rows: list[dict[str, Any]]) -> 
         beta._count(
             session,
             current_workspace_id(),
-            rule.destination_project_id,
+            rule.project_id,
             DOC_KINDS["pending_delivery"],
             len(rows),
             int(beta.now()),
@@ -775,7 +710,7 @@ def receipt_count(beta: Any, rule: Any) -> int:
             .select_from(SqlBetaFactoryDoc)
             .where(
                 SqlBetaFactoryDoc.workspace_id == current_workspace_id(),
-                SqlBetaFactoryDoc.project_id == rule.destination_project_id,
+                SqlBetaFactoryDoc.project_id == rule.project_id,
                 SqlBetaFactoryDoc.kind == DOC_KINDS["pending_delivery"].code,
             )
         )
@@ -797,7 +732,7 @@ def test_recount_actual_receipt_cap_within_time_budget(ready: Any) -> None:
         batch.append(
             {
                 "workspace_id": current_workspace_id(),
-                "project_id": rule.destination_project_id,
+                "project_id": rule.project_id,
                 "kind": DOC_KINDS["pending_delivery"].code,
                 "doc_key": key.encode(),
                 "payload": {
@@ -814,7 +749,7 @@ def test_recount_actual_receipt_cap_within_time_budget(ready: Any) -> None:
     bulk_seed_receipt_rows(beta, rule, batch)
     seed_seconds = perf_counter() - seed_started
     started = perf_counter()
-    result = beta.recount_delivery_backlog(rule.destination_project_id)
+    result = beta.recount_delivery_backlog(rule.project_id)
     recount_seconds = perf_counter() - started
     print(
         f"delivery backlog benchmark: receipts={cap}, "
@@ -835,10 +770,6 @@ LIFECYCLE_FIELDS = {
     "manager_task_id",
     "manager_operation",
     "desired_state",
-    # What delivery does with an item, not which items a receipt may carry.
-    "post_ticket_link",
-    # Every connection delivers to its destination project's Lead.
-    "destination",
     "extra",
 }
 
@@ -860,17 +791,17 @@ def test_connection_change_cannot_hold_delivery(ready: Any) -> None:
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),)))
     key = delivery_key(rule, occurrence())
     before = receipts(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     with recorded_statements(engines=[beta._engine]) as statements:
         result = beta.transition_delivery(
-            rule.destination_project_id, key, "pending", "held", DeliveryReason.CONNECTION_CHANGED
+            rule.project_id, key, "pending", "held", DeliveryReason.CONNECTION_CHANGED
         )
     assert result.invalid_transition and not result.changed
     assert not statements
     assert receipts(beta, rule) == before
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
     assert beta.transition_delivery(
-        rule.destination_project_id,
+        rule.project_id,
         key,
         "pending",
         "invalidated",
@@ -891,7 +822,6 @@ def test_each_authority_field_changes_digest(ready: Any, field_name: str) -> Non
         "account_ref": replace(rule.account_ref, connection_ref="other"),
         "events": [*rule.events, "created"],
         "filters": {"labels": ["first", "second"]},
-        "destination_project_id": uuid.uuid4().hex,
     }
     assert rule_authority_digest(
         replace(rule, **{field_name: changes[field_name]})
@@ -918,8 +848,6 @@ def test_lifecycle_fields_do_not_change_digest(ready: Any) -> None:
         manager_task_id="other",
         manager_operation={"state": "pending"},
         desired_state="paused",
-        post_ticket_link=True,
-        destination=replace(rule.destination, extra={"future": True}),
         extra={"future": True},
     )
     assert rule_authority_digest(changed) == rule_authority_digest(rule)
@@ -929,7 +857,7 @@ def test_source_item_unavailable_roundtrip_and_writer(ready: Any) -> None:
     beta, _, rule = ready
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),)))
     assert beta.transition_delivery(
-        rule.destination_project_id,
+        rule.project_id,
         delivery_key(rule, occurrence()),
         "pending",
         "invalidated",
@@ -943,8 +871,8 @@ def test_real_receipt_cap_refuses_page_and_changes_nothing(ready: Any) -> None:
     beta, rules, rule = ready
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("old"),)))
     old_key = delivery_key(rule, occurrence("old"))
-    beta.transition_delivery(rule.destination_project_id, old_key, "pending", "delivered", None)
-    base = beta.get_doc(rule.destination_project_id, "pending_delivery", old_key).payload
+    beta.transition_delivery(rule.project_id, old_key, "pending", "delivered", None)
+    base = beta.get_doc(rule.project_id, "pending_delivery", old_key).payload
     cap = DOC_KINDS["pending_delivery"].cap
     assert cap == 10_000
     rows = []
@@ -954,7 +882,7 @@ def test_real_receipt_cap_refuses_page_and_changes_nothing(ready: Any) -> None:
         rows.append(
             {
                 "workspace_id": current_workspace_id(),
-                "project_id": rule.destination_project_id,
+                "project_id": rule.project_id,
                 "kind": DOC_KINDS["pending_delivery"].code,
                 "doc_key": key.encode(),
                 "payload": {
@@ -971,7 +899,7 @@ def test_real_receipt_cap_refuses_page_and_changes_nothing(ready: Any) -> None:
     bulk_seed_receipt_rows(beta, rule, rows)
     assert receipt_count(beta, rule) == cap
     before = checkpoint(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     fresh = replace(rule, id=uuid.uuid4().hex)
     assert rules.put(fresh, expected_revision=None)
     assert fresh.id not in backlog.payload["project_by_connection"]
@@ -979,10 +907,10 @@ def test_real_receipt_cap_refuses_page_and_changes_nothing(ready: Any) -> None:
     result = beta.accept_page(fresh, fresh.manager_task_id, page)
     assert result.backlog_full and result.accepted == 0
     assert receipt_count(beta, rule) == cap
-    assert beta.get_doc(rule.destination_project_id, "pending_delivery", old_key) is not None
+    assert beta.get_doc(rule.project_id, "pending_delivery", old_key) is not None
     assert checkpoint(beta, rule) == before
     assert checkpoint(beta, fresh) is None
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
 
 
 def test_disconnect_last_connection_keeps_dedupe_history_for_reconnect(ready: Any) -> None:
@@ -993,10 +921,10 @@ def test_disconnect_last_connection_keeps_dedupe_history_for_reconnect(ready: An
     beta.accept_page(rule, rule.manager_task_id, page)
     for item in page.occurrences[:2]:
         beta.transition_delivery(
-            rule.destination_project_id, delivery_key(rule, item), "pending", "delivered", None
+            rule.project_id, delivery_key(rule, item), "pending", "delivered", None
         )
     keys = {doc.key for doc in receipts(beta, rule)}
-    result = beta.disconnect_connection_deliveries(rule.destination_project_id, rule.id)
+    result = beta.disconnect_connection_deliveries(rule.project_id, rule.id)
     assert result.disconnected and result.invalidated == 1
     kept = receipts(beta, rule)
     assert {doc.key for doc in kept} == keys
@@ -1005,7 +933,7 @@ def test_disconnect_last_connection_keeps_dedupe_history_for_reconnect(ready: An
         "delivered",
         "invalidated",
     ]
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     assert backlog["project_by_connection"] == {}
     assert backlog["open"] == 0 and backlog["by_connection"] == {}
     # Remove the rule, then connect a new one for the same source and destination.
@@ -1023,7 +951,7 @@ def test_kept_history_cannot_be_reobserved_by_new_rule(ready: Any) -> None:
     old = occurrence("old")
     beta.accept_page(rule, rule.manager_task_id, PageResult((old,)))
     beta.transition_delivery(
-        rule.destination_project_id, delivery_key(rule, old), "pending", "delivered", None
+        rule.project_id, delivery_key(rule, old), "pending", "delivered", None
     )
     future = TIME + timedelta(seconds=OVERLAP_SECONDS * 2)
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("future", when=future),)))
@@ -1037,22 +965,22 @@ def test_kept_history_cannot_be_reobserved_by_new_rule(ready: Any) -> None:
     assert (result.accepted, result.duplicate, result.dropped) == (1, 1, 0)
 
 
-def test_recount_removes_deleted_cross_project_rule_from_registry(ready: Any) -> None:
+def test_recount_removes_deleted_rule_from_registry(ready: Any) -> None:
     beta, rules, rule = ready
-    other = replace(rule, id=uuid.uuid4().hex, project_id=uuid.uuid4().hex)
+    other = replace(rule, id=uuid.uuid4().hex)
     assert rules.put(other, expected_revision=None)
     beta.accept_page(rule, rule.manager_task_id, PageResult())
     beta.accept_page(other, other.manager_task_id, PageResult())
-    assert beta.recount_delivery_backlog(rule.destination_project_id).recounted
+    assert beta.recount_delivery_backlog(rule.project_id).recounted
     assert (
         other.id
-        in beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload[
+        in beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload[
             "project_by_connection"
         ]
     )
     assert beta.delete_doc(other.project_id, "connection_rule", other.id)
-    beta.recount_delivery_backlog(rule.destination_project_id)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload
+    beta.recount_delivery_backlog(rule.project_id)
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     assert backlog["project_by_connection"] == {rule.id: rule.project_id}
 
 
@@ -1064,28 +992,22 @@ def test_disconnect_capped_scan_and_gate_write_nothing(
         rule, rule.manager_task_id, PageResult((occurrence("one"), occurrence("two")))
     )
     before = receipts(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
     monkeypatch.setitem(
         DOC_KINDS, "pending_delivery", replace(DOC_KINDS["pending_delivery"], cap=1)
     )
-    assert beta.disconnect_connection_deliveries(rule.destination_project_id, rule.id).incomplete
+    assert beta.disconnect_connection_deliveries(rule.project_id, rule.id).incomplete
     assert receipts(beta, rule) == before
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
     closed = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: False)
     with recorded_statements(engines=[beta._engine]) as statements:
-        assert closed.disconnect_connection_deliveries(rule.destination_project_id, rule.id).gated
+        assert closed.disconnect_connection_deliveries(rule.project_id, rule.id).gated
     assert not statements
 
 
 @pytest.mark.parametrize("target", ["held", "delivered"])
-@pytest.mark.parametrize("cross_project", [False, True])
-def test_stored_authority_matches_under_both_locks(
-    ready: Any, target: Any, cross_project: bool
-) -> None:
-    beta, rules, rule = ready
-    if cross_project:
-        rule = replace(rule, id=uuid.uuid4().hex, project_id=uuid.uuid4().hex)
-        assert rules.put(rule, expected_revision=None)
+def test_stored_authority_matches_under_both_locks(ready: Any, target: Any) -> None:
+    beta, _, rule = ready
     item = replace(occurrence(), provider_instance=rule.provider_instance)
     beta.accept_page(rule, rule.manager_task_id, PageResult((item,)))
     key = delivery_key(rule, item)
@@ -1107,7 +1029,7 @@ def test_stored_authority_matches_under_both_locks(
     event.listen(beta._engine, "before_cursor_execute", record_lock)
     try:
         result = beta.transition_delivery(
-            rule.destination_project_id,
+            rule.project_id,
             key,
             "pending",
             target,
@@ -1119,10 +1041,7 @@ def test_stored_authority_matches_under_both_locks(
     assert locks[0] == "rule"
     destination_lock = locks.index("destination")
     assert "rule" in locks[destination_lock + 1 :]
-    assert (
-        beta.get_doc(rule.destination_project_id, "pending_delivery", key).payload["state"]
-        == target
-    )
+    assert beta.get_doc(rule.project_id, "pending_delivery", key).payload["state"] == target
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -1149,15 +1068,15 @@ def test_stored_authority_rejects_stale_decision(ready: Any, target: Any, change
     elif change == "legacy":
         # A receipt stored without an authority digest can't be held or delivered.
         key = delivery_key(rule, item)
-        stored = dict(beta.get_doc(rule.destination_project_id, "pending_delivery", key).payload)
+        stored = dict(beta.get_doc(rule.project_id, "pending_delivery", key).payload)
         del stored["authority_digest"]
-        beta.put_doc(rule.destination_project_id, "pending_delivery", key, stored)
+        beta.put_doc(rule.project_id, "pending_delivery", key, stored)
     before = receipts(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
-    counters = _docs(str(beta._engine.url), rule.destination_project_id, 0)
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
+    counters = _docs(str(beta._engine.url), rule.project_id, 0)
     with recorded_statements(engines=[beta._engine]) as statements:
         result = beta.transition_delivery(
-            rule.destination_project_id,
+            rule.project_id,
             delivery_key(rule, item),
             "pending",
             target,
@@ -1168,8 +1087,8 @@ def test_stored_authority_rejects_stale_decision(ready: Any, target: Any, change
         sql.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")) for sql in statements
     )
     assert receipts(beta, rule) == before
-    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
-    assert _docs(str(beta._engine.url), rule.destination_project_id, 0) == counters
+    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
+    assert _docs(str(beta._engine.url), rule.project_id, 0) == counters
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -1182,7 +1101,7 @@ def test_invalidation_skips_the_authority_recheck(ready: Any) -> None:
     )
     assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
     result = beta.transition_delivery(
-        rule.destination_project_id,
+        rule.project_id,
         delivery_key(rule, item),
         "pending",
         "invalidated",
@@ -1227,14 +1146,14 @@ def test_lost_acknowledgment_and_reassignment_around_watcher_repair(
         assert beta.accept_page(rule, rule.manager_task_id, first).stale
         rule = repaired_rule
     before = receipts(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     # The acknowledgment was lost, so the same page comes back.
     with recorded_statements(engines=[beta._engine]) as statements:
         retry = beta.accept_page(rule, rule.manager_task_id, first)
     assert (retry.accepted, retry.duplicate, retry.dropped) == (0, 1, 0)
     assert not any(sql.lstrip().upper().startswith("INSERT") for sql in statements)
     assert receipts(beta, rule) == before
-    after = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload
+    after = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     assert (after["open"], after["by_connection"]) == (backlog["open"], backlog["by_connection"])
     # A later reassignment to the same person is a new change to the same issue.
     later = PageResult((assignment("10002", TIME + timedelta(hours=1)),))
@@ -1293,7 +1212,7 @@ def test_distinct_occurrence_at_low_water_floor_is_accepted(ready: Any) -> None:
         result.coverage_gap == checkpoint(beta, rule).payload["coverage_gap"] == "late_occurrence"
     )
     assert beta.get_doc(
-        rule.destination_project_id,
+        rule.project_id,
         "pending_delivery",
         delivery_key(rule, occurrence("at-floor", when=floor)),
     )
@@ -1304,14 +1223,14 @@ def test_oversized_receipt_refuses_page_and_writes_nothing(ready: Any) -> None:
     assert beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("first"),)))
     before = receipts(beta, rule)
     saved = checkpoint(beta, rule)
-    backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     long_item = occurrence(RESTRICTED * 12, when=TIME + timedelta(seconds=1))
     with pytest.raises(BetaStoreError) as refused:
         beta.accept_page(rule, rule.manager_task_id, PageResult((long_item,), next_cursor="next"))
     assert RESTRICTED not in str(refused.value)
     assert receipts(beta, rule) == before
     assert checkpoint(beta, rule) == saved
-    after = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload
+    after = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     assert after == backlog
 
 
@@ -1323,10 +1242,10 @@ def test_damaged_backlog_is_unreadable_on_the_unlocked_path(ready: Any, db_uri: 
     item = replace(occurrence(), provider_instance=rule.provider_instance)
     assert beta.accept_page(rule, rule.manager_task_id, PageResult((item,))).accepted == 1
     before = receipts(beta, rule)
-    _damage(db_uri, rule.destination_project_id, "delivery_backlog")
+    _damage(db_uri, rule.project_id, "delivery_backlog")
     with pytest.raises(BetaStoreError, match="Unreadable delivery backlog"):
         beta.transition_delivery(
-            rule.destination_project_id,
+            rule.project_id,
             delivery_key(rule, item),
             "pending",
             "delivered",

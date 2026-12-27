@@ -47,14 +47,12 @@ AUTHORITY_FIELDS = frozenset(
         "account_ref",
         "events",
         "filters",
-        "destination_project_id",
     }
 )
 
 
 def rule_authority_digest(rule: ConnectionRule) -> str:
-    """Bind a receipt to source authority and destination project, excluding watcher
-    lifecycle."""
+    """Bind a receipt to the rule's project and source authority, excluding watcher lifecycle."""
     payload = {name: value for name, value in asdict(rule).items() if name in AUTHORITY_FIELDS}
     payload["events"] = sorted(set(rule.events))
     return (
@@ -78,7 +76,6 @@ class PendingDelivery:
     connection_id: str
     authority_digest: str = field(repr=False)
     principal_user_id: str
-    destination_project_id: str
     provider: str
     provider_instance: str
     item_id: str
@@ -219,7 +216,7 @@ class WatcherCheckpoint:
 
 
 def delivery_key(rule: ConnectionRule, occurrence: SourceOccurrence) -> str:
-    values = (rule.destination_project_id, occurrence.identity)
+    values = (rule.project_id, occurrence.identity)
     return hashlib.sha256(
         json.dumps(values, ensure_ascii=True, separators=(",", ":")).encode()
     ).hexdigest()
