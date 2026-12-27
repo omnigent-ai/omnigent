@@ -6,30 +6,30 @@ import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "@/compon
 import { Spinner } from "@/components/ui/spinner";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
-import { ConnectionRow, ConnectionList } from "./ConnectionRow";
+import {
+  ConnectionRow,
+  ConnectionListState,
+  connectionStateLabel,
+  connectionCount,
+  ConnectionList,
+  CONNECTIONS_READ_ONLY,
+} from "./ConnectionRow";
 import { useFactoryFeature } from "./useFactoryProject";
 import {
-  decodeTriggerPrompt,
   factoryIntakePreset,
   SESSION_LINK_ID_PLACEHOLDER,
-  triggerPromptSource,
-  triggerScope,
-  triggerScopeEntries,
   triggerServiceName,
 } from "@/components/scheduled/triggerTemplates";
 import { useAutomationsEnabled } from "@/hooks/useConversations";
-import { useScheduledTasks } from "@/hooks/useScheduledTasks";
-import { automationPagePath } from "@/lib/automationFromSession";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { Link, useRebasePath } from "@/lib/routing";
+import { useRebasePath } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
 import {
   CONNECTION_RULE_PROVIDERS,
   factoryKeys,
   getProjectConnections,
   listConnectionRules,
-  watcherStateLabel,
   type ConnectionRuleProvider,
   type ProjectConnections,
 } from "@/lib/factoryApi";
@@ -109,9 +109,11 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const connections = useQuery({
     queryKey: factoryKeys.connections(props.projectId),
     queryFn: () => getProjectConnections(props.projectId),
-    enabled: factoryOn && open && !props.owner,
+    enabled: factoryOn && open,
     retry: false,
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    refetchInterval: false,
   });
   if (page !== null && !pageAvailable(page)) setPage(null);
   if (!available) return null;
@@ -136,10 +138,14 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
               {!props.compact && (
                 <span className="hidden @3xl/project-header:inline">Connections</span>
               )}
-              {!props.owner && connections.data && connections.data.configured_count > 0 && (
+              {connections.data && connections.data.configured_count > 0 && (
                 <span aria-hidden className="rounded bg-muted px-1.5 text-xs">
-                  {connections.data.configured_count}
-                  {connections.data.configured_count_more ? "+" : ""}
+                  {
+                    connectionCount(
+                      connections.data.configured_count,
+                      connections.data.configured_count_more,
+                    ).label
+                  }
                 </span>
               )}
             </Button>
@@ -154,27 +160,17 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
           <h2 id={titleId} className="font-medium">
             Connections
           </h2>
-          {open &&
-            (props.owner ? (
-              <OwnerConnections
-                {...props}
-                sourcesAvailable={sourcesAvailable}
-                onSetup={(provider) => {
-                  setOpen(false);
-                  setSource(provider);
-                }}
-                onOpenPage={openPage}
-              />
-            ) : (
-              <ReaderConnections
-                connections={connections.data}
-                pending={connections.isPending}
-                error={connections.isError}
-                retry={() => void connections.refetch()}
-                slackAvailable={props.slackAvailable === true}
-                onOpenPage={openPage}
-              />
-            ))}
+          {open && (
+            <ConnectionsList
+              connections={connections.data}
+              pending={connections.isPending}
+              error={connections.isError}
+              retry={() => void connections.refetch()}
+              owner={props.owner}
+              pageAvailable={pageAvailable}
+              onOpenPage={openPage}
+            />
+          )}
         </PopoverContent>
       </Popover>
       {page !== null && pageAvailable(page) && (
@@ -196,10 +192,24 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             <DialogHeader>
               <DialogTitle>{`Connections · ${triggerServiceName(page)}`}</DialogTitle>
             </DialogHeader>
+            {!props.owner && page !== "slack" && (
+              <p className="text-sm text-muted-foreground">{CONNECTIONS_READ_ONLY}</p>
+            )}
             {page === "slack" ? (
               <FactorySlackLinksSettings projectId={props.projectId} canManage={props.owner} />
             ) : (
-              <RuleReadView key={page} projectId={props.projectId} provider={page} />
+              <>
+                <RuleReadView key={page} projectId={props.projectId} provider={page} />
+                {props.owner && sourcesAvailable && (
+                  <RuleSetup
+                    initialStage={props.initialStage}
+                    onSetup={() => {
+                      setPage(null);
+                      setSource(page);
+                    }}
+                  />
+                )}
+              </>
             )}
           </DialogContent>
         </Dialog>
@@ -229,253 +239,107 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   );
 }
 
-function ReaderConnections({
+const CONNECTION_PAGES = (
+  [...CONNECTION_RULE_PROVIDERS, "slack"] satisfies ConnectionPage[]
+).sort();
+
+function ConnectionsList({
   connections,
   pending,
   error,
   retry,
-  slackAvailable,
+  owner,
+  pageAvailable,
   onOpenPage,
 }: {
   connections: ProjectConnections | null | undefined;
   pending: boolean;
   error: boolean;
   retry: () => void;
-  slackAvailable: boolean;
+  owner: boolean;
+  pageAvailable: (page: ConnectionPage) => boolean | undefined;
   onOpenPage: (page: ConnectionPage) => void;
 }) {
-  if (pending) {
-    return (
-      <p role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
-        <Spinner className="size-4" /> Loading connections…
-      </p>
-    );
-  }
-  if (error || connections === undefined) {
-    return (
-      <div className="space-y-2 text-sm">
-        <p role="alert">Couldn’t load project connections.</p>
-        <Button size="sm" variant="outline" onClick={retry}>
-          Retry
-        </Button>
-      </div>
-    );
-  }
-  if (connections === null) {
+  if (pending || error || connections === undefined)
+    return <ConnectionListState pending={pending} error={error} retry={retry} />;
+  if (connections === null)
     return <p role="status">Connection details aren’t available from this server yet.</p>;
-  }
   return (
     <div className="space-y-1 pt-2 text-sm">
-      {CONNECTION_RULE_PROVIDERS.map((provider) => {
+      {CONNECTION_PAGES.map((provider) => {
         const configured = connections.sources.find((source) => source.provider === provider);
-        const state = configured?.states.map(watcherStateLabel).join(", ");
-        const stateSuffix = state ? ` · ${state}` : "";
-        let summary = connections.source_scan_complete ? "Not configured" : "Unknown";
-        if (configured) {
-          const more = connections.source_scan_complete ? "" : "+";
-          summary = `${configured.automation_count}${more} configured${stateSuffix}`;
-        }
+        const states = configured?.states.map(connectionStateLabel).join(", ");
+        const count = provider === "slack" ? connections.slack_count : configured?.automation_count;
+        const more =
+          provider === "slack" ? connections.slack_count_more : !connections.source_scan_complete;
+        const summary = count
+          ? `${connectionCount(count, more).summary}${states ? ` · ${states}` : ""}`
+          : more
+            ? "Unknown"
+            : "Not configured";
         return (
-          <section
+          <ConnectionMenuRow
             key={provider}
-            aria-label={triggerServiceName(provider)}
-            className="space-y-2 border-t py-2"
-          >
-            <div>
-              <p className="font-medium">{triggerServiceName(provider)}</p>
-              <p className="text-muted-foreground">{summary}</p>
-            </div>
-            <Button size="sm" variant="outline" onClick={() => onOpenPage(provider)}>
-              View connections
-            </Button>
-          </section>
+            provider={provider}
+            summary={summary}
+            available={!!pageAvailable(provider)}
+            onOpen={() => onOpenPage(provider)}
+          />
         );
       })}
-      <div className="flex items-center justify-between gap-3 border-t pt-2">
-        <div>
-          <p className="font-medium">Slack channels</p>
-          <p className="text-muted-foreground">
-            {connections.slack_count}
-            {connections.slack_count_more ? "+" : ""} linked
-          </p>
-        </div>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={!slackAvailable}
-          onClick={() => onOpenPage("slack")}
-        >
-          View connections
-        </Button>
-      </div>
       {!connections.source_scan_complete && (
         <p className="text-xs text-muted-foreground">More source connections may exist.</p>
       )}
-      <p className="border-t pt-2 text-xs text-muted-foreground">
-        Connection settings are read-only for your project role.
-      </p>
+      {!owner && (
+        <p className="border-t pt-2 text-xs text-muted-foreground">{CONNECTIONS_READ_ONLY}</p>
+      )}
     </div>
   );
 }
 
-function OwnerConnections({
-  projectId,
-  initialStage,
-  onSetup,
-  onOpenPage,
-  slackAvailable,
-  sourcesAvailable,
-}: ConnectionsProps & {
-  onSetup: (source: ConnectionRuleProvider) => void;
-  onOpenPage: (page: ConnectionPage) => void;
-  sourcesAvailable: boolean;
+function ConnectionMenuRow({
+  provider,
+  summary,
+  available,
+  onOpen,
+}: {
+  provider: ConnectionPage;
+  summary: string;
+  available: boolean;
+  onOpen: () => void;
 }) {
   return (
-    <>
-      {sourcesAvailable && (
-        <SourceConnections
-          projectId={projectId}
-          initialStage={initialStage}
-          onSetup={onSetup}
-          onOpenPage={onOpenPage}
-        />
-      )}
-      <section aria-label="Slack" className="space-y-2 border-t pt-3 text-sm">
-        <h3 className="font-medium">Slack</h3>
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={!slackAvailable}
-          onClick={() => onOpenPage("slack")}
-        >
-          Manage channel links
-        </Button>
-      </section>
-    </>
+    <section aria-label={triggerServiceName(provider)} className="space-y-2 border-t py-2">
+      <p className="font-medium">{triggerServiceName(provider)}</p>
+      <p className="text-muted-foreground">{summary}</p>
+      <Button size="sm" variant="outline" disabled={!available} onClick={onOpen}>
+        Open
+      </Button>
+    </section>
   );
 }
 
-function SourceConnections({
-  projectId,
+function RuleSetup({
   initialStage,
   onSetup,
-  onOpenPage,
 }: {
-  projectId: string;
   initialStage?: { id: string; name: string };
-  onSetup: (source: ConnectionRuleProvider) => void;
-  onOpenPage: (page: ConnectionPage) => void;
+  onSetup: () => void;
 }) {
-  const info = useServerInfo();
-  const tasks = useScheduledTasks();
-  const setupReasonId = useId();
-  const connections = info === "loading" ? [] : (info.enabled_connections ?? []);
+  const reasonId = useId();
   return (
-    <>
-      <p className="text-sm text-muted-foreground">Your automations · Runs use your accounts.</p>
-      {!initialStage && (
-        <p id={setupReasonId} className="text-sm text-muted-foreground">
-          Add a project stage before setting up intake.
-        </p>
-      )}
-      {tasks.isError && (
-        <div role="alert" className="text-sm">
-          <p>
-            {tasks.data === undefined
-              ? "Could not load your automations."
-              : "Could not refresh. Saved rows may be out of date."}
-          </p>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={tasks.isFetching}
-            onClick={() => void tasks.refetch()}
-          >
-            Retry
-          </Button>
-        </div>
-      )}
-      {tasks.isPending && <p role="status">Loading your automations…</p>}
-      {CONNECTION_RULE_PROVIDERS.map((provider) => {
-        const rows = (tasks.data ?? []).filter(
-          (task) =>
-            task.viewerRole !== "viewer" &&
-            task.projectId === projectId &&
-            task.sessionMode === "continue" &&
-            triggerPromptSource(task.prompt) === provider,
-        );
-        const accountPath =
-          provider === "github"
-            ? connections.includes("github")
-              ? "/settings/integrations"
-              : null
-            : connections.includes("mcp")
-              ? "/settings/mcp"
-              : null;
-        return (
-          <section
-            key={provider}
-            aria-label={triggerServiceName(provider)}
-            className="space-y-2 border-t pt-3 text-sm"
-          >
-            <h3 className="font-medium">{triggerServiceName(provider)}</h3>
-            <Button size="sm" variant="outline" onClick={() => onOpenPage(provider)}>
-              View connections
-            </Button>
-            {rows.map((task) => {
-              const config = decodeTriggerPrompt(task.prompt);
-              const scope =
-                config &&
-                triggerScopeEntries(provider, config)
-                  .map((entry) => `${triggerScope(provider, config.event).prefix}${entry}`)
-                  .join(", ");
-              const state: string = task.state;
-              const lastRun =
-                task.lastRunStatus ?? (task.lastRunAt == null ? "Never run" : "Unavailable");
-              return (
-                <div key={task.id} className="space-y-1 rounded-md border p-2">
-                  <p className="font-medium">{task.name}</p>
-                  <p className="break-words text-muted-foreground">
-                    Scope: {scope || "Unavailable"}
-                  </p>
-                  <p>State: {state ? state[0].toUpperCase() + state.slice(1) : "Unavailable"}</p>
-                  <p>
-                    Last run:{" "}
-                    {lastRun ? lastRun[0].toUpperCase() + lastRun.slice(1) : "Unavailable"}
-                  </p>
-                  <Link className="underline" to={automationPagePath(info, task)}>
-                    View settings and runs
-                  </Link>
-                </div>
-              );
-            })}
-            {tasks.isSuccess && rows.length === 0 && (
-              <p className="text-muted-foreground">No automations configured.</p>
-            )}
-            <div className="flex flex-wrap items-center gap-3">
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={!initialStage}
-                aria-describedby={initialStage ? undefined : setupReasonId}
-                onClick={() => onSetup(provider)}
-              >
-                Set up automation
-              </Button>
-              {accountPath && (
-                <Link to={accountPath} className="underline">
-                  Account settings
-                </Link>
-              )}
-            </div>
-          </section>
-        );
-      })}
-      <div className="space-y-1 border-t pt-3 text-sm text-muted-foreground">
-        <p>Verified account access: Not available yet</p>
-        <p>Confirmed ticket intake: Not available yet</p>
-      </div>
-    </>
+    <div className="space-y-2 border-t pt-3 text-sm">
+      {!initialStage && <p id={reasonId}>Add a project stage before setting up intake.</p>}
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={!initialStage}
+        aria-describedby={initialStage ? undefined : reasonId}
+        onClick={onSetup}
+      >
+        Set up automation
+      </Button>
+    </div>
   );
 }
 
