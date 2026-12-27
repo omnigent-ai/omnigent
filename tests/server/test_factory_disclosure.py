@@ -114,12 +114,15 @@ def make_change(
             record, _ = make_change(world, record, part)
         return make_change(world, record, last)
     beta, rule, principal = world.beta, world.rule, world.principal
-    if change in {"provider_mismatch", "instance_mismatch"}:
+    if change in {"provider_mismatch", "instance_mismatch", "missing_digest"}:
         if change == "provider_mismatch":
             record = replace(record, provider="linear")
-        else:
+        elif change == "instance_mismatch":
             record = replace(record, provider_instance="other")
         payload = record.to_payload()
+        if change == "missing_digest":
+            record = replace(record, authority_digest="")
+            payload.pop("authority_digest")
         assert beta.put_doc(rule.project_id, "pending_delivery", record.dedup_key, payload)
     if change in NOT_OWNER:
         level = NOT_OWNER[change]
@@ -215,6 +218,7 @@ FETCHED = {"none", "held", "repair"}
         ("none", ITEM, "disclose", None),
         ("held", ITEM, "disclose", None),
         ("delivered", BLANK, "skip", None),
+        ("invalidated", BLANK, "skip", None),
         ("missing", BLANK, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("paused", BLANK, "defer", None),
         # A paused rule waits before the account and owner checks.
@@ -227,6 +231,7 @@ FETCHED = {"none", "held", "repair"}
         ("project_moved", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("provider_mismatch", BLANK, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("instance_mismatch", BLANK, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
+        ("missing_digest", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("repair", ITEM, "disclose", None),
     ],
 )
@@ -276,6 +281,7 @@ REPLY_REACHES_SOURCE = {"none", "no_ticket"}
         # A voluntary answer needs no ticket.
         ("no_ticket", ITEM, Granted(), "post", None),
         ("pending", ITEM, Granted(), "wait", "not_delivered"),
+        ("held", ITEM, Granted(), "wait", "not_delivered"),
         ("invalidated", ITEM, Granted(), "cancel", "delivery_invalidated"),
         ("paused", ITEM, Granted(), "wait", "rule_paused"),
         ("source_manager", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
