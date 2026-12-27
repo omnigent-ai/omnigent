@@ -434,28 +434,49 @@ function keepAliveMs(): number {
 }
 
 /**
+ * Ids this tab marked as created, for ordering only. They last as long as the
+ * keep-alive, or the default window while it's off, so an off window still
+ * orders a new row as new.
+ */
+const markedNew = new Set<string>();
+
+/** Whether this tab marked the session as just created, even with the keep-alive off. */
+export function isMarkedNew(id: string): boolean {
+  return markedNew.has(id);
+}
+
+/**
  * Keep a just-created session in the first-page list fetch until it's indexed,
  * for the {@link keepAliveMs} window. With the window off, the row isn't kept.
  */
 export function markRecentlyCreated(conv: Conversation): void {
   const ttlMs = keepAliveMs();
-  if (ttlMs <= 0) return;
+  markedNew.add(conv.id);
+  if (ttlMs <= 0) {
+    setTimeout(() => markedNew.delete(conv.id), DEFAULT_KEEPALIVE_MS);
+    return;
+  }
   recentlyCreatedSessions.set(conv.id, conv);
-  setTimeout(() => recentlyCreatedSessions.delete(conv.id), ttlMs);
+  setTimeout(() => {
+    recentlyCreatedSessions.delete(conv.id);
+    markedNew.delete(conv.id);
+  }, ttlMs);
 }
 
-/** Clear the keep-alive map — exported for test cleanup (mirrors `unmarkSessionsDeleting`). */
+/** Clear the keep-alive state — exported for test cleanup (mirrors `unmarkSessionsDeleting`). */
 export function clearRecentlyCreated(): void {
   recentlyCreatedSessions.clear();
+  markedNew.clear();
 }
 
 /**
- * Drop one row from the keep-alive map — e.g. an optimistic unarchive whose
+ * Drop one row's keep-alive and new mark — e.g. an optimistic unarchive whose
  * PATCH failed, so the row must stop being re-injected and fall back to
  * archived. Safe to call for an id that isn't tracked.
  */
 export function unmarkRecentlyCreated(id: string): void {
   recentlyCreatedSessions.delete(id);
+  markedNew.delete(id);
 }
 
 /** Overlay a streamed copy onto a kept-alive row, keeping its original expiry. */

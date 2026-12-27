@@ -13,6 +13,7 @@ import {
   insertCreatedRowIntoCaches,
   parseProjectSessionsQueryKey,
   insertNewRowsIntoPages,
+  isMarkedNew,
   markRecentlyCreated,
   mergeItemsIntoPages,
   nullsToUndefined,
@@ -22,6 +23,7 @@ import {
   recentlyCreatedSessions,
   removeIdsFromPages,
   settleOpenSessionRow,
+  unmarkRecentlyCreated,
 } from "./sessionListCache";
 
 function conv(id: string, overrides: Partial<Conversation> = {}): Conversation {
@@ -986,6 +988,21 @@ describe("markRecentlyCreated keep-alive window", () => {
     expect(recentlyCreatedSessions.has("before")).toBe(true);
     vi.advanceTimersByTime(1);
     expect(recentlyCreatedSessions.has("before")).toBe(false);
+  });
+
+  it("still counts a row marked at a window of 0 as new, until unmarked or 60 seconds pass", () => {
+    vi.useFakeTimers();
+    setOmnigentHostConfig({ sidebarCacheTtlSeconds: 0 });
+    markRecentlyCreated(conv("new"));
+    markRecentlyCreated(conv("undone"));
+    expect(recentlyCreatedSessions.size).toBe(0);
+    expect([isMarkedNew("new"), isMarkedNew("undone")]).toEqual([true, true]);
+    unmarkRecentlyCreated("undone");
+    expect(isMarkedNew("undone")).toBe(false);
+    vi.advanceTimersByTime(60 * SECOND - 1);
+    expect(isMarkedNew("new")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(isMarkedNew("new")).toBe(false);
   });
 
   it("reads the window on each create, so a new host value applies without a reload", () => {
