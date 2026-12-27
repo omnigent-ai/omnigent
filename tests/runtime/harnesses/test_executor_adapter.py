@@ -28,9 +28,10 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 
-from omnigent.inner.executor import Executor, ExecutorRuntimeConnection
+from omnigent.inner.executor import Executor, ExecutorRuntimeConnection, TurnComplete
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+from tests._helpers.polling import poll_until_async
 
 _TEST_HARNESS_NAME = "executor_adapter_fixture"
 _TEST_HARNESS_MODULE = "tests.runtime.harnesses._test_executor_adapter_harness"
@@ -3705,6 +3706,98 @@ async def test_interrupt_drops_inner_session_synchronously() -> None:
     )
 
 
+class _ConfirmedStopExecutor(Executor):
+    """Executor stub whose interrupt outcome is required by its adapter."""
+
+    def __init__(self, confirmed: bool) -> None:
+        super().__init__()
+        self.confirmed = confirmed
+
+    def interrupt_requires_confirmation(self) -> bool:
+        return True
+
+    async def interrupt_session(self, session_key: str) -> bool:
+        del session_key
+        return self.confirmed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("confirmed", "expected_status"), [(True, 204), (False, 503)])
+async def test_interrupt_response_requires_confirmed_executor_stop(
+    confirmed: bool, expected_status: int
+) -> None:
+    """A harness that requires stop proof returns an error when it cannot confirm."""
+    import asyncio as _aio
+
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    executor = _ConfirmedStopExecutor(confirmed)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+    adapter._executor = executor  # type: ignore[assignment]
+    ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
+    adapter._in_flight["resp_1"] = ctx
+
+    response = await adapter._handle_interrupt_event()
+
+    assert response.status_code == expected_status
+    assert ctx.cancelled.is_set() is confirmed
+
+
+@pytest.mark.asyncio
+async def test_confirmed_already_finished_turn_is_not_cancelled() -> None:
+    """Natural completion reaches the runner without cancelling the turn context."""
+    import asyncio as _aio
+
+    from omnigent.inner.executor import InterruptOutcome
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    class _FinishedStop(_ConfirmedStopExecutor):
+        async def interrupt_session_outcome(self, session_key: str) -> InterruptOutcome:
+            return InterruptOutcome.ALREADY_FINISHED
+
+    executor = _FinishedStop(True)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+    adapter._executor = executor
+    ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
+    adapter._in_flight["resp_1"] = ctx
+
+    response = await adapter._handle_interrupt_event()
+
+    assert response.status_code == 200
+    assert not ctx.cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_confirmation_required_does_not_cancel_context_before_stop() -> None:
+    """An RPC failure must not mark the active response cancelled prematurely."""
+    import asyncio as _aio
+
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+
+    reached, release = _aio.Event(), _aio.Event()
+
+    class _BlockedStop(_ConfirmedStopExecutor):
+        async def interrupt_session(self, session_key: str) -> bool:
+            reached.set()
+            await release.wait()
+            return False
+
+    executor = _BlockedStop(False)
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+    adapter._executor = executor
+    ctx = TurnContext(response_id="resp_1", event_queue=_aio.Queue(), cancelled=_aio.Event())
+    adapter._in_flight["resp_1"] = ctx
+    task = _aio.create_task(adapter._handle_interrupt_event())
+    await reached.wait()
+    assert not ctx.cancelled.is_set()
+    release.set()
+    assert (await task).status_code == 503
+    assert not ctx.cancelled.is_set()
+
+
 # Usage that an interrupted native turn reports as it ends, e.g. the Claude CLI's final result.
 _INTERRUPTED_TURN_USAGE = {"input_tokens": 2641, "output_tokens": 512, "total_tokens": 3153}
 
@@ -4081,6 +4174,70 @@ async def test_turn_failing_after_later_unconfirmed_interrupt_reaps_only_its_exe
     second_task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await second_task
+
+
+class _BlockedTurnExecutor(Executor):
+    """Executor whose turns run until cancelled, recording interrupts and closes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.turns_started = 0
+        self.interrupted: list[str] = []
+        self.closed: list[str] = []
+
+    async def run_turn(self, messages, tools, system_prompt, config=None):  # type: ignore[override]
+        self.turns_started += 1
+        await asyncio.Event().wait()
+        yield TurnComplete(response=None)
+
+    async def interrupt_session(self, session_key: str) -> bool:
+        self.interrupted.append(session_key)
+        return True
+
+    async def close_session(self, session_key: str) -> None:
+        self.closed.append(session_key)
+
+
+@pytest.mark.asyncio
+async def test_earlier_turn_ending_abnormally_leaves_a_later_turn_its_executor() -> None:
+    """
+    An earlier turn that unwinds after a later turn started does not reap their executor.
+
+    After an interrupt the next message starts a turn while the interrupted one unwinds.
+    """
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    executor = _BlockedTurnExecutor()
+    adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="sk")
+
+    async def start_turn(response_id: str, turns_started: int) -> asyncio.Task[None]:
+        ctx = TurnContext(
+            response_id=response_id, event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        )
+        adapter._in_flight[response_id] = ctx
+        task = asyncio.create_task(
+            adapter.run_turn(CreateResponseRequest(model="test-agent", input="hello"), ctx)
+        )
+        await poll_until_async(lambda: executor.turns_started == turns_started, timeout_s=5)
+        return task
+
+    earlier = await start_turn("resp_1", 1)
+    later = await start_turn("resp_2", 2)
+    earlier.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await earlier
+    cleanup = adapter._abandoned_executor_cleanup
+    if cleanup is not None:
+        await asyncio.wait_for(cleanup, timeout=5)
+
+    assert adapter._executor is executor
+    assert executor.interrupted == []
+    assert executor.closed == []
+    later.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await later
 
 
 @pytest.mark.asyncio
