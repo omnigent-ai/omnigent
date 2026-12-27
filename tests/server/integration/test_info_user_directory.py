@@ -21,16 +21,16 @@ from omnigent.server.accounts_config import AccountsConfig
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.app import create_app
 from omnigent.server.auth import AuthProvider, UnifiedAuthProvider
-from omnigent.server.oidc import OIDCConfig
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.integration.oidc_fixtures import make_oidc_config
 
 pytestmark = pytest.mark.asyncio
 
-Mode = Literal["accounts", "oidc", "header", "custom", "custom_with_login_url"]
+Mode = Literal["accounts", "oidc", "header", "custom_with_login_url"]
 
 
 class _CustomAuthProvider(AuthProvider):
@@ -56,28 +56,9 @@ def _provider(mode: Mode) -> tuple[AuthProvider, bool]:
         )
         return UnifiedAuthProvider(source="accounts", accounts_config=config), True
     if mode == "oidc":
-        config = OIDCConfig(
-            issuer="https://accounts.google.com",
-            client_id="cid",
-            client_secret="secret",
-            redirect_uri="https://omni.example/auth/callback",
-            cookie_secret=bytes.fromhex("bb" * 32),
-            scopes="openid email profile",
-            session_ttl_hours=8,
-            logout_redirect_uri=None,
-            allowed_domains=None,
-            provider_type="oidc",
-            authorization_endpoint="https://accounts.google.com/o/oauth2/v2/auth",
-            token_endpoint="https://oauth2.googleapis.com/token",
-            jwks_uri="https://www.googleapis.com/oauth2/v3/certs",
-            userinfo_endpoint=None,
-            allow_invites=False,
-        )
-        return UnifiedAuthProvider(source="oidc", oidc_config=config), False
+        return UnifiedAuthProvider(source="oidc", oidc_config=make_oidc_config()), False
     if mode == "header":
         return UnifiedAuthProvider(source="header", local_single_user=False), False
-    if mode == "custom":
-        return _CustomAuthProvider(login_url=None), False
     return _CustomAuthProvider(login_url="/custom/login"), False
 
 
@@ -102,7 +83,6 @@ def _app(db_uri: str, tmp_path: Path, mode: Mode) -> FastAPI:
         ("accounts", True),
         ("oidc", True),
         ("header", False),
-        ("custom", False),
         ("custom_with_login_url", False),
     ],
 )

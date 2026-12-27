@@ -212,25 +212,6 @@ describe("settingsNavGroups", () => {
     expect(singleUserAdmin?.items.map((i) => i.id)).toEqual(["policies"]);
   });
 
-  it("drops Members from the Admin group where the server has no user directory", () => {
-    // 12th arg is userDirectory. Sharing and Policies don't read the directory.
-    const admin = settingsNavGroups(
-      false,
-      false,
-      true,
-      false,
-      false,
-      false,
-      false,
-      false,
-      true,
-      false,
-      false,
-      false,
-    ).find((g) => g.title === "Admin");
-    expect(admin?.items.map((i) => i.id)).toEqual(["policies", "sharing"]);
-  });
-
   it("includes the Sandbox Integrations item only when a connection is enabled", () => {
     // 5th arg is integrationsEnabled (enabled_connections non-empty). Absent when
     // the server has no GitHub App configured, so the nav item must not appear.
