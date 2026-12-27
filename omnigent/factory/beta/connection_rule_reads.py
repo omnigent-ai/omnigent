@@ -16,6 +16,7 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
 )
+from omnigent.factory.beta.reply_settings import reply_view
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
 from omnigent.factory.beta.slack_manager import (
     manager_lead_started,
@@ -25,6 +26,7 @@ from omnigent.factory.beta.slack_manager import (
 from omnigent.factory.beta.watcher_health import STARTUP_LABEL_KEYS, WatcherHealth, watcher_health
 from omnigent.factory.connectors.types import RuleProvider
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
+from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
@@ -109,8 +111,11 @@ def source_label(rule: ConnectionRule) -> str:
     return label
 
 
-def rule_view(rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool) -> dict[str, Any]:
+def rule_view(
+    rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool, factory: FactoryRuntime
+) -> dict[str, Any]:
     """Allowlist stored rule fields: the project owner's full view or every other reader's."""
+    provider = PROVIDERS[rule.provider]
     # `destination`, `post_ticket_link` and the owner's `destination_project_id` are
     # deprecated fixed values for older clients; remove them in 0.29.0.
     result: dict[str, Any] = {
@@ -125,6 +130,7 @@ def rule_view(rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool) 
         "post_ticket_link": False,
         "health": {"state": health.state},
         "can_manage": can_manage,
+        **reply_view(provider, rule.extra, factory),
     }
     if can_manage:
         result.update(
@@ -209,7 +215,7 @@ def _views(
             expected_agent=project_agent,
             can_manage=can_manage,
         )
-        result.append(rule_view(rule, health, can_manage=can_manage))
+        result.append(rule_view(rule, health, can_manage=can_manage, factory=factory))
     return result
 
 

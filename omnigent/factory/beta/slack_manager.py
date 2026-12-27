@@ -1106,7 +1106,7 @@ def ensure_manager(
     # Resume may accept a new desired state after preparation's last snapshot.
     # Once the marker is released, either this handoff or Resume applies it.
     current = synchronize_manager_state(factory, project.id, binding_id, owner=project.user_id)
-    result = _link_json(binding_id, current)
+    result = _link_json(binding_id, current, factory)
     if checkpoint is not None:
         result["manager_residual"] = CHECKPOINT_RESIDUAL
     return result
