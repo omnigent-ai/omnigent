@@ -4986,6 +4986,7 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onDenied: expect.any(Function),
       }),
     );
   });
@@ -5123,7 +5124,7 @@ describe("Set up my project", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
-    const pinned = { pinnedConversationId: "lead-1" };
+    const pinned = { pinnedConversationId: "lead-1", onDenied: expect.any(Function) };
     if (sent === "skill") {
       await waitFor(() =>
         expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
@@ -5227,7 +5228,7 @@ describe("Set up my project", () => {
           "setup-project",
           BRIEF,
           "agent-lead",
-          { pinnedConversationId: "lead-1" },
+          { pinnedConversationId: "lead-1", onDenied: expect.any(Function) },
         ),
       );
     },
@@ -5254,6 +5255,7 @@ describe("Set up my project", () => {
         "agent-lead",
         {
           pinnedConversationId: "lead-1",
+          onDenied: expect.any(Function),
         },
       ),
     );
@@ -5326,7 +5328,7 @@ describe("Set up my project", () => {
           "setup-project",
           BRIEF,
           "agent-lead",
-          { pinnedConversationId: "lead-1" },
+          { pinnedConversationId: "lead-1", onDenied: expect.any(Function) },
         );
         expect(error).not.toHaveBeenCalled();
       } else {
@@ -5501,6 +5503,7 @@ describe("Set up my project", () => {
         "agent-lead",
         {
           pinnedConversationId: "lead-1",
+          onDenied: expect.any(Function),
         },
       ),
     );
@@ -5630,7 +5633,7 @@ describe("Set up my project", () => {
         "setup-project",
         BRIEF,
         "agent-lead",
-        { pinnedConversationId: "lead-1" },
+        { pinnedConversationId: "lead-1", onDenied: expect.any(Function) },
       ),
     );
     expect(send).not.toHaveBeenCalled();
@@ -5669,6 +5672,7 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onDenied: expect.any(Function),
       }),
     );
     // The view the viewer chose stays; the Lead's chat doesn't replace it.
@@ -5711,6 +5715,7 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onDenied: expect.any(Function),
       }),
     );
     expect(starts).toBe(1);
@@ -5742,6 +5747,7 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onDenied: expect.any(Function),
       }),
     );
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
@@ -5759,9 +5765,13 @@ describe("Set up my project", () => {
     { state: "setup has gone out with no mandate", step: "send", button: null },
     { state: "a proposal arrives during setup", step: "propose", button: "Review" },
     { state: "the prompt goes without setup running", step: "add role", button: "Write a mandate" },
+    { state: "the Lead's session ends during setup", step: "end", button: "Write a mandate" },
+    { state: "another session replaces the Lead's", step: "replace", button: "Write a mandate" },
   ] as const)("shows the right prompt above the board once $state", async ({ step, button }) => {
     let proposals: Record<string, unknown>[] = [];
     let roles: Record<string, unknown>[] = [];
+    // The Lead as the roster lists it once setup has gone out, for rows that change its session.
+    let lead: Record<string, unknown> | null = null;
     const leadChat = serveLeadChat(["setup-project"]);
     serve({
       mandate: "",
@@ -5771,6 +5781,16 @@ describe("Set up my project", () => {
       override: (method, path) => {
         if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`)
           return [200, { items: proposals, next_cursor: null }];
+        if (lead !== null && path === `/v1/projects/${PROJECT_ID}/identities`)
+          return [
+            200,
+            {
+              object: "list",
+              data: [rosterIdentity(lead)],
+              next_cursor: null,
+              router_identity_id: null,
+            },
+          ];
         return serveRoster(...roles)(method, path) ?? leadChat(method, path);
       },
     });
@@ -5794,6 +5814,19 @@ describe("Set up my project", () => {
           client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
         );
       }
+      if (step === "end" || step === "replace") {
+        // The run's session is no longer the Lead's live one.
+        lead = {
+          id: "orchestrator",
+          name: "Lead",
+          is_lead: true,
+          router: true,
+          ...(step === "end"
+            ? { active_session_id: "lead-1", active_session: null }
+            : { active_session_id: "lead-2" }),
+        };
+        await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+      }
     }
     if (button === null) {
       expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
@@ -5805,6 +5838,60 @@ describe("Set up my project", () => {
     expect(screen.queryByRole("region", { name: "Project setup" })).toBeNull();
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
   });
+
+  it.each([
+    [
+      "the skill",
+      ["setup-project"],
+      { type: "slash_command", data: { name: "setup-project", arguments: BRIEF } },
+    ],
+    [
+      "the text",
+      [],
+      {
+        type: "message",
+        data: { content: [{ type: "input_text", text: `/setup-project ${BRIEF}` }] },
+      },
+    ],
+  ] as const)(
+    "ends the run and offers setup again with its brief when policy denies %s",
+    async (_case, skills, body) => {
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat([...skills]);
+      const eventsPath = "/v1/sessions/lead-1/events";
+      const recorded = serve({
+        mandate: "",
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) =>
+          method === "POST" && path === eventsPath
+            ? [200, { queued: false, denied: true }]
+            : (roster(method, path) ?? leadChat(method, path)),
+      });
+      // The real store sends, to a Lead chat whose stream is already live.
+      useChatStore.setState({ send: chat.send, sendSlashCommand: chat.sendSlashCommand });
+      conversationRegistry.acquire("lead-1").setState({ abortController: new AbortController() });
+      queueProjectSetup(PROJECT_ID, { leadSessionId: null, brief: BRIEF });
+      renderHome(true);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+      // The prompt comes back in the Lead's chat once that opens beside the board.
+      const panel = await screen.findByTestId("project-session-panel");
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again."),
+      );
+      const back = await within(panel).findByRole("region", { name: "Set up this project" });
+      expect(screen.queryByRole("region", { name: "Project setup" })).toBeNull();
+      // The retry sends the brief again.
+      fireEvent.click(within(back).getByRole("button", { name: "Set up my project" }));
+      const posts = () =>
+        recorded.filter(({ method, path }) => method === "POST" && path === eventsPath);
+      await waitFor(() => expect(posts()).toHaveLength(2));
+      for (const post of posts()) expect(post.body).toMatchObject(body);
+    },
+  );
 
   it.each([
     ["a project with a mandate", "Ship the board.", []],
@@ -6056,6 +6143,7 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onDenied: expect.any(Function),
       }),
     );
   });

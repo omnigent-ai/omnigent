@@ -4371,6 +4371,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         }),
       );
       if (postResult.denied) {
+        opts?.onDenied?.();
         // Denied commands publish no receipt, so nothing will pop the
         // optimistic echo — roll it back here alongside the status settle.
         // Targets the session the command posted to: a backgrounded

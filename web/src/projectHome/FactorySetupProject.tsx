@@ -393,7 +393,7 @@ export function FactorySetupProjectSender({ projectId }: { projectId: string }) 
  * chat's composer sends typed text: a skill invocation when the session offers the skill,
  * otherwise the text itself, in the skill syntax of the session's native terminal, which runs
  * it as its own command. A session or catalog that can't be read fails, and so does a send the
- * runner is known never to have got.
+ * runner is known never to have got or that policy denies.
  */
 function SetupCommand({
   sessionId,
@@ -476,8 +476,12 @@ function SetupCommand({
       const options = { pinnedConversationId: sessionId };
       // Only a send the runner never got can be tried again; any other may have run the command.
       const outcome: { error: { reason: string; refused: boolean } | null } = { error: null };
+      // A command policy denies never ran, so it ends the run as a refused send does.
+      const onDenied = () => {
+        outcome.error = { reason: "", refused: true };
+      };
       const sending = offered
-        ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agent, options)
+        ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agent, { ...options, onDenied })
         : // Not the composer's own message, so its retry state and restored draft stay as they are.
           chat.send(command, agent, undefined, {
             ...options,
@@ -485,6 +489,7 @@ function SetupCommand({
             onError: (reason, refused) => {
               outcome.error = { reason, refused: refused === true };
             },
+            onDenied,
           });
       onSent();
       await sending.catch(() => undefined);
