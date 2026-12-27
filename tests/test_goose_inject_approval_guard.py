@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import itertools
 import json
+import os
 import shlex
 import sqlite3
 import subprocess
@@ -141,6 +142,8 @@ class _FakeTmux:
         self.commands: list[tuple[str, ...]] = []
         self.payloads: list[bytes] = []
         self.captures = 0
+        #: The last screen captured when Enter was sent.
+        self.screen_at_enter: str | None = None
 
     def capture(self, _socket: str, _target: str, history_lines: int = 0) -> str | None:
         if history_lines:
@@ -159,6 +162,8 @@ class _FakeTmux:
     def run(self, _socket: str, *args: str) -> None:
         if args[0] == "load-buffer":
             self.payloads.append(Path(args[-1]).read_bytes())
+        if args[0] == "send-keys" and args[-1] == "Enter":
+            self.screen_at_enter = self._last
         self.commands.append(args)
 
     def buffers(self, command: str) -> list[str]:
@@ -309,9 +314,69 @@ def test_only_a_live_selector_at_the_end_of_the_pane_counts(pane: str, live: boo
 
 def test_draft_mentioning_allow_and_deny_is_not_live(fake, tmp_path: Path) -> None:
     assert bridge._pane_state(_DRAFT) == "prompt"
+    # A draft taller than its prompt line isn't the bottom of the screen, so Goose's
+    # waiting report decides.
+    _report_status(tmp_path, "waiting")
     tmux = fake([_DRAFT], after=[_typed("please continue")])
     _inject(tmp_path)
     assert tmux.submitted
+
+
+@pytest.mark.parametrize(
+    ("screen", "delivered"),
+    [
+        (_STATIC_UNDER_EARLIER_PROMPT, False),
+        (_DRAFT, False),
+        (_BUSY + _INPUT, True),
+        (_INPUT, True),
+    ],
+)
+def test_screen_alone_counts_only_a_prompt_at_the_bottom(
+    fake, tmp_path: Path, screen: str, delivered: bool
+) -> None:
+    # With no session store and no status report, output under an earlier prompt line
+    # means a tool is still running, so the message is held.
+    tmux = fake([screen], after=[_typed("please continue")])
+    if delivered:
+        _inject(tmp_path)
+    else:
+        with pytest.raises(bridge.GooseApprovalPendingError, match="still working"):
+            _inject(tmp_path, prompt_timeout_s=0.2)
+        assert tmux.commands == []
+    assert tmux.submitted is delivered
+
+
+def test_thinking_report_holds_a_turn_the_store_shows_ended(
+    fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _goose_store(
+        tmp_path, monkeypatch, [_USER_ROW, _TOOL_CALL_ROW, _TOOL_RESULT_ROW, _FINAL_REPLY_ROW]
+    )
+    _report_status(tmp_path, "thinking")
+    tmux = fake([_GOOSE_138_IDLE], after=[_GOOSE_138_BANNER + _typed("please continue")])
+    with pytest.raises(bridge.GooseApprovalPendingError, match="still working"):
+        _inject(tmp_path, prompt_timeout_s=0.2)
+    assert tmux.commands == []
+
+
+def test_output_appearing_after_the_paste_holds_the_enter_until_the_prompt_is_back(
+    fake, tmp_path: Path
+) -> None:
+    typed = _typed("please continue")
+    busy = typed + _BUSY
+    tmux = fake([_INPUT], after=[busy, busy, busy, typed])
+    _inject(tmp_path)
+    assert tmux.submitted
+    # Enter went out only once the output was gone and the typed prompt was the bottom again.
+    assert tmux.screen_at_enter == typed
+
+
+def test_output_that_stays_after_the_paste_withholds_the_enter(fake, tmp_path: Path) -> None:
+    tmux = fake([_INPUT], after=[_typed("please continue") + _BUSY])
+    with pytest.raises(bridge.GooseApprovalPendingError) as excinfo:
+        _inject(tmp_path, prompt_timeout_s=0.3)
+    assert excinfo.value.pasted
+    assert not tmux.submitted
 
 
 def test_idle_screen_with_answered_prompts_delivers(fake, tmp_path: Path) -> None:
@@ -326,7 +391,7 @@ def test_selector_appearing_before_the_enter_holds_it(fake, tmp_path: Path) -> N
     _inject(tmp_path)
     # Enter went out only after the selector was gone and the prompt was back.
     assert tmux.submitted
-    assert tmux.captures >= 4 + 1 + 3 + 4
+    assert tmux.screen_at_enter == typed
 
 
 def test_selector_that_stays_before_the_enter_withholds_it(fake, tmp_path: Path) -> None:
@@ -343,17 +408,25 @@ def test_selector_that_stays_before_the_enter_withholds_it(fake, tmp_path: Path)
 def test_overlapping_deliveries_use_separate_buffers(fake, tmp_path: Path) -> None:
     tmux = fake([_INPUT], after=[_typed("first message\nsecond message")])
 
-    async def both() -> None:
-        await asyncio.gather(
-            bridge.inject_user_message(tmp_path, content="first message"),
-            bridge.inject_user_message(tmp_path, content="second message"),
+    async def both() -> tuple[BaseException | None, BaseException | None]:
+        return await asyncio.gather(
+            bridge.inject_user_message(tmp_path, content="first message", prompt_timeout_s=0.3),
+            bridge.inject_user_message(tmp_path, content="second message", prompt_timeout_s=0.3),
+            return_exceptions=True,
         )
 
-    asyncio.run(both())
+    results = asyncio.run(both())
     loaded = tmux.buffers("load-buffer")
     assert len(set(loaded)) == 2
     assert sorted(tmux.buffers("paste-buffer")) == sorted(loaded)
     assert sorted(tmux.payloads) == [b"first message", b"second message"]
+    # Each sees the other's text in the input box, so neither sends an Enter that would
+    # submit both. The executor's inject lock keeps real deliveries from overlapping.
+    assert all(
+        isinstance(result, bridge.GooseApprovalPendingError) and result.pasted
+        for result in results
+    )
+    assert not tmux.submitted
 
 
 def test_unreadable_pane_after_the_paste_deletes_every_typed_character(
@@ -486,14 +559,98 @@ def test_turn_stopped_from_the_web_ui_counts_as_ended(
     assert tmux.submitted
 
 
-def test_stalled_open_turn_is_released_by_the_forwarder_backstop(
-    fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_stalled_open_turn_stays_held_past_the_forwarder_backstop(
+    fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
+    # A tool can run for minutes without writing a row, so a quiet open turn is not ended.
     _goose_store(tmp_path, monkeypatch, [_USER_ROW, _TOOL_CALL_ROW])
     monkeypatch.setattr(forwarder, "_STALLED_TURN_IDLE_S", 0.0)
     tmux = fake([_INPUT], after=[_typed("please continue")])
-    _inject(tmp_path)
+    with caplog.at_level("WARNING", logger=bridge.__name__):
+        with pytest.raises(bridge.GooseApprovalPendingError, match="still working"):
+            _inject(tmp_path, prompt_timeout_s=0.2)
+    assert tmux.commands == []
+    assert caplog.text.count("no new row for") == 1
+
+
+def test_open_turn_ends_once_goose_reports_waiting_after_its_latest_row(
+    fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    # A turn that died part-way keeps its tool rows open while Goose idles at its prompt.
+    now = int(time.time())
+    _goose_store(tmp_path, monkeypatch, [_USER_ROW, _TOOL_CALL_ROW], stamps=[now - 120, now - 60])
+    _report_status(tmp_path, "waiting")
+    tmux = fake([_INPUT], after=[_typed("please continue")])
+    with caplog.at_level("INFO", logger=bridge.__name__):
+        _inject(tmp_path)
     assert tmux.submitted
+    assert "after its latest stored row" in caplog.text
+
+
+def test_waiting_report_older_than_the_latest_row_still_holds(
+    fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A row written after Goose's last report means Goose went on working.
+    now = int(time.time())
+    _goose_store(tmp_path, monkeypatch, [_USER_ROW, _TOOL_CALL_ROW], stamps=[now - 120, now - 10])
+    _report_status(tmp_path, "waiting")
+    os.utime(tmp_path / bridge._STATUS_FILE, (now - 60, now - 60))
+    tmux = fake([_INPUT], after=[_typed("please continue")])
+    with pytest.raises(bridge.GooseApprovalPendingError, match="still working"):
+        _inject(tmp_path, prompt_timeout_s=0.2)
+    assert tmux.commands == []
+
+
+def test_waiting_report_in_the_latest_rows_second_is_decided_by_a_settled_prompt(
+    fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
+    # Within one second of its last row, the report can't be ordered against the row, so a
+    # prompt settled at the bottom of the screen decides.
+    stamp = int(time.time()) - 30
+    _goose_store(tmp_path, monkeypatch, [_USER_ROW, _TOOL_CALL_ROW], stamps=[stamp - 60, stamp])
+    _report_status(tmp_path, "waiting")
+    os.utime(tmp_path / bridge._STATUS_FILE, (stamp + 0.5, stamp + 0.5))
+    tmux = fake([_INPUT], after=[_typed("please continue")])
+    with caplog.at_level("INFO", logger=bridge.__name__):
+        _inject(tmp_path)
+    assert tmux.submitted
+    assert "in the second of its latest stored row" in caplog.text
+
+
+def test_waiting_report_in_the_latest_rows_second_with_output_under_the_prompt_still_holds(
+    fake, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A prompt with output under it belongs to an earlier message, so the report decides nothing.
+    stamp = int(time.time()) - 30
+    _goose_store(tmp_path, monkeypatch, [_USER_ROW, _TOOL_CALL_ROW], stamps=[stamp - 60, stamp])
+    _report_status(tmp_path, "waiting")
+    os.utime(tmp_path / bridge._STATUS_FILE, (stamp + 0.5, stamp + 0.5))
+    tmux = fake([_STATIC_UNDER_EARLIER_PROMPT], after=[_typed("please continue")])
+    with pytest.raises(bridge.GooseApprovalPendingError, match="still working"):
+        _inject(tmp_path, prompt_timeout_s=0.2)
+    assert tmux.commands == []
+
+
+def test_a_notice_above_the_typed_prompt_still_delivers(fake, tmp_path: Path) -> None:
+    # The screen changed after the paste, but only above the prompt holding the message.
+    tmux = fake(
+        [_INPUT], after=["notice: a new version is available\n" + _typed("please continue")]
+    )
+    _inject(tmp_path, prompt_timeout_s=0.5)
+    assert tmux.submitted
+
+
+def test_stale_waiting_report_does_not_release_enter_over_output_under_the_draft(
+    fake, tmp_path: Path
+) -> None:
+    # A report from before the paste says waiting, but output is drawn under the draft.
+    _report_status(tmp_path, "waiting")
+    busy = _typed("please continue") + "─── shell | developer ───\ncommand: make build\n"
+    tmux = fake([_INPUT], after=[busy])
+    with pytest.raises(bridge.GooseApprovalPendingError, match="still typed") as excinfo:
+        _inject(tmp_path, prompt_timeout_s=0.3)
+    assert excinfo.value.pasted
+    assert not tmux.submitted
 
 
 def test_message_whose_own_text_looks_like_a_selector_delivers(fake, tmp_path: Path) -> None:
@@ -683,26 +840,24 @@ def test_status_hook_is_not_set_with_the_guard_off(
     assert bridge.STATUS_HOOK_ENV_VAR not in bridge.build_goose_native_spawn_env("session-1")
 
 
-@pytest.mark.parametrize(("row_age_s", "delivered"), [(400.0, True), (0.0, False)])
+@pytest.mark.parametrize(("row_age_s", "logged"), [(400.0, True), (0.0, False)])
 def test_stall_backstop_counts_from_the_latest_rows_write_time(
     fake,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog,
     row_age_s: float,
-    delivered: bool,
+    logged: bool,
 ) -> None:
     stamp = int(time.time() - row_age_s)
     _goose_store(tmp_path, monkeypatch, [_USER_ROW, _TOOL_CALL_ROW], stamps=[stamp, stamp])
     tmux = fake([_GOOSE_138_IDLE], after=[_GOOSE_138_BANNER + _typed("please continue")])
     with caplog.at_level("WARNING", logger=bridge.__name__):
-        if delivered:
-            _inject(tmp_path, prompt_timeout_s=60.0)
-        else:
-            with pytest.raises(bridge.GooseApprovalPendingError, match="still working"):
-                _inject(tmp_path, prompt_timeout_s=0.2)
-    assert tmux.submitted is delivered
-    assert ("no new row for" in caplog.text) is delivered
+        with pytest.raises(bridge.GooseApprovalPendingError, match="still working"):
+            _inject(tmp_path, prompt_timeout_s=0.2)
+    # The stall is logged, but the open turn is still held.
+    assert not tmux.submitted
+    assert ("no new row for" in caplog.text) is logged
 
 
 def test_draft_taller_than_the_pane_ending_like_a_selector_delivers(fake, tmp_path: Path) -> None:
@@ -721,6 +876,71 @@ def test_draft_taller_than_the_pane_ending_like_a_selector_delivers(fake, tmp_pa
     tmux = fake([_GOOSE_138_IDLE], after=[_GOOSE_138_BANNER + _typed("next message")])
     _inject(tmp_path, content="next message", prompt_timeout_s=0.2)
     assert tmux.submitted
+
+
+def test_held_enter_finds_the_prompt_of_a_draft_taller_than_the_pane_in_scrollback(
+    fake, tmp_path: Path
+) -> None:
+    content = "\n".join(f"step {i} ok" for i in range(60))
+    _report_status(tmp_path, "waiting")
+    # A notice drawn above the prompt after the paste holds the Enter.
+    history = _GOOSE_138_BANNER + "notice: a new version is available\n" + _typed(content)
+    screen = "\n".join(history.splitlines()[-24:]) + "\n"
+    assert bridge._pane_state(screen) == "busy"
+    assert not bridge._only_typed_text_changed(_GOOSE_138_IDLE, history, content)
+    tmux = fake([_GOOSE_138_IDLE], after=[screen], history=history)
+    _inject(tmp_path, content=content, prompt_timeout_s=0.5)
+    assert tmux.submitted
+
+
+@pytest.mark.parametrize(
+    ("control", "shown"),
+    [
+        ("\x1b[31m", "build log: [31mfailed[31m at step 3"),
+        ("\x07", "build log: failed at step 3"),
+        ("\x00", "build log: failed at step 3"),
+        ("\x7f", "build log: failed at step 3"),
+        ("\x9b", "build log: failed at step 3"),
+    ],
+)
+def test_message_with_control_characters_gets_its_enter(
+    fake, tmp_path: Path, control: str, shown: str
+) -> None:
+    # tmux renders no control characters, so the paste drops them and the screen shows the rest.
+    content = f"build log: {control}failed{control} at step 3"
+    tmux = fake([_INPUT], after=[_typed(shown)])
+    _inject(tmp_path, content=content, prompt_timeout_s=0.5)
+    assert tmux.submitted
+    assert tmux.payloads[0].decode("utf-8") == shown
+
+
+def test_typed_text_is_the_pasted_text() -> None:
+    content = "a\r\nb\x1b[0m\tc\x07\x7fd\x85"
+    assert bridge._typed_text(content) == "a\nb[0m\tcd"
+    assert bridge._paste_payload_bytes(content) == b"a\rb[0m\tcd"
+
+
+def test_message_of_only_control_characters_is_not_typed(fake, tmp_path: Path) -> None:
+    tmux = fake([_INPUT])
+    with pytest.raises(RuntimeError, match="non-empty"):
+        _inject(tmp_path, content="\x1b\x07\r\n")
+    assert tmux.commands == []
+
+
+def test_prompt_holds_only_typed_text_finds_the_draft_row_past_quoted_lines() -> None:
+    typed = "see this:\n> quoted line\nthanks"
+    assert bridge._prompt_holds_only_typed_text(
+        "older\n> see this:\n> quoted line\nthanks\n", typed
+    )
+    assert not bridge._prompt_holds_only_typed_text(
+        "> see this:\n> quoted line\nthanks\nmore output\n", typed
+    )
+
+
+def test_draft_scrollback_read_grows_with_the_typed_text() -> None:
+    long_message = "\n".join(f"line {i}" for i in range(2600))
+    assert bridge._draft_history_lines(long_message) > 2600 + bridge._DRAFT_HISTORY_LINES
+    assert bridge._draft_history_lines("hi") == bridge._DRAFT_HISTORY_LINES
 
 
 def test_prompt_like_line_inside_the_draft_does_not_split_it(fake, tmp_path: Path) -> None:

@@ -67,6 +67,13 @@ from tests.runner.helpers import NullServerClient, make_test_terminal_instance
 _ROTATED_BRIDGE_ID = "5f1c0a9e7b2d4c36a8e4d1f0b9a72c15"
 
 
+@pytest.fixture(autouse=True)
+def _isolated_user_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the developer's own Omnigent config and agy path out of launches."""
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv("OMNIGENT_ANTIGRAVITY_PATH", raising=False)
+
+
 @pytest.mark.asyncio
 async def test_create_session_threads_cursor_bridge_dir_without_dead_guard_env(
     tmp_path: Path,
@@ -2750,6 +2757,7 @@ async def _run_antigravity_auto_create(
     from omnigent.harnesses.antigravity_native import bridge as bridge_mod
     from omnigent.runner import app as runner_app_mod
 
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
     monkeypatch.setattr(bridge_mod, "_BRIDGE_ROOT", tmp_path / "antigravity-native")
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
     monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE", str(tmp_path / "workspace"))
@@ -2979,6 +2987,27 @@ async def test_auto_create_antigravity_forwards_launch_args_to_agy_argv(
     # Bypass must come only from the pass-through args on this attended path.
     assert call["permission_mode"] is None
     assert call["headless"] is False
+
+
+@pytest.mark.asyncio
+async def test_auto_create_antigravity_runs_configured_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A web launch runs the host's ``harness.antigravity-native.command``."""
+    (tmp_path / "config.yaml").write_text(
+        "harness:\n  antigravity-native:\n    command: agy-wrapper\n", encoding="utf-8"
+    )
+    specs: list[Any] = []
+    await _run_antigravity_auto_create(
+        tmp_path,
+        monkeypatch,
+        session_id="a2b5f9222c7ac0f45ba2736b57b51f99",
+        snapshot={},
+        candidate_ports=[52550],
+        during_cold_start=specs.append,
+    )
+    assert [spec.command for spec in specs] == ["agy-wrapper"]
 
 
 @pytest.mark.asyncio

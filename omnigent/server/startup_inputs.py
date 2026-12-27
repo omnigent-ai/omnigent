@@ -684,9 +684,17 @@ async def deliver_turn_result(
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
-    def __init__(self, conversations: ConversationStore, hosts: HostRegistry) -> None:
+    def __init__(
+        self,
+        conversations: ConversationStore,
+        hosts: HostRegistry,
+        *,
+        runner_recovery_enabled: bool = True,
+    ) -> None:
         self.conversations = conversations
         self.hosts = hosts
+        #: Whether :meth:`runner_changed` scans a connecting runner's sessions.
+        self.runner_recovery_enabled = runner_recovery_enabled
         _services.add(self)
         self.dispatch: StartupDispatch | None = None
         self._workers: dict[
@@ -1306,6 +1314,8 @@ class ManagedStartupInputs:
 
     def runner_changed(self, app: Any, runner_id: str) -> None:
         """Recover saved turns in one paged pass for this runner connection."""
+        if not self.runner_recovery_enabled:
+            return
         key = (current_workspace_id(), runner_id)
         tunnels = app.state.tunnel_registry
         connection = tunnels.get(runner_id)
