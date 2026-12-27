@@ -174,13 +174,8 @@ export function getConversationAgentType(conversation: Conversation): string {
 }
 
 /**
- * Whether the viewer owns a session. The primary signal is the owner's user id
- * in ``owner``. When it is absent, use the row's permission level: a session
- * with no owner-level grant left still lists with the viewer's own grant, such
- * as read or edit, and belongs under "Shared with me". A null level is the
- * single-user / permissions-disabled case and reads as owned. ``viewerId`` is
- * null until identity resolves and is then treated as not owning rows with
- * another owner.
+ * Whether the viewer owns a session. Prefer an explicit owner; otherwise use the
+ * permission level, with null preserving single-user ownership.
  */
 export function isOwnedByViewer(
   conversation: Pick<Conversation, "owner"> & Partial<Pick<Conversation, "permission_level">>,

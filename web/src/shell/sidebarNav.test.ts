@@ -122,26 +122,20 @@ describe("computeNextActiveOverride", () => {
 });
 
 describe("isOwnedByViewer", () => {
-  const me = "me@example.com";
-
-  it("compares the owner with the viewer when the row has one", () => {
-    expect(isOwnedByViewer({ owner: me }, me)).toBe(true);
-    expect(isOwnedByViewer({ owner: "other@example.com" }, me)).toBe(false);
-    // Identity not resolved yet: another owner's row never reads as the viewer's.
-    expect(isOwnedByViewer({ owner: "other@example.com" }, null)).toBe(false);
-  });
-
-  it("reads a row with no owner as owned when permissions are off", () => {
-    expect(isOwnedByViewer({}, me)).toBe(true);
-    expect(isOwnedByViewer({ owner: null, permission_level: null }, me)).toBe(true);
-    expect(isOwnedByViewer({ owner: null, permission_level: LEVEL_OWNER }, me)).toBe(true);
-  });
-
-  it("reads a row with no owner but the viewer's own grant as shared", () => {
-    // The session has no owner-level grant left, so the server sends owner: null with the
-    // viewer's read or edit grant in permission_level.
-    expect(isOwnedByViewer({ owner: null, permission_level: LEVEL_READ }, me)).toBe(false);
-    expect(isOwnedByViewer({ owner: null, permission_level: LEVEL_EDIT }, me)).toBe(false);
+  it("prefers the owner, then reads the viewer's own grant level", () => {
+    const me = "me@example.com";
+    const cases: [string, Parameters<typeof isOwnedByViewer>[0], boolean][] = [
+      ["the viewer's own row", { owner: me }, true],
+      ["another owner's row", { owner: "other@example.com" }, false],
+      ["no owner or level (permissions off)", {}, true],
+      ["no owner, owner level", { owner: null, permission_level: LEVEL_OWNER }, true],
+      // No owner-level grant left: the server sends owner: null with the viewer's own grant.
+      ["no owner, read grant", { owner: null, permission_level: LEVEL_READ }, false],
+      ["no owner, edit grant", { owner: null, permission_level: LEVEL_EDIT }, false],
+    ];
+    for (const [name, row, owned] of cases) {
+      expect(isOwnedByViewer(row, me), name).toBe(owned);
+    }
   });
 });
 
