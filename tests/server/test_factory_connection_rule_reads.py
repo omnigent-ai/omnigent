@@ -66,7 +66,9 @@ READER_KEYS = {
     "provider",
     "source_label",
     "events",
+    "destination",
     "desired_state",
+    "post_ticket_link",
     "health",
     "can_manage",
 }
@@ -74,6 +76,7 @@ OWNER_KEYS = READER_KEYS | {
     "provider_instance",
     "source_scope",
     "filters",
+    "destination_project_id",
     "revision",
     "account_user_id",
 }
@@ -212,6 +215,10 @@ def _assert_view(item: dict[str, Any], *, owner: bool) -> None:
     assert isinstance(item["events"], list)
     assert all(isinstance(event, str) for event in item["events"])
     assert item["can_manage"] is owner
+    assert item["post_ticket_link"] is False
+    assert item["destination"] == (
+        {"kind": "lead", "stage_id": None} if owner else {"kind": "lead"}
+    )
     assert set(item["health"]) == ({"state", "action", "reason"} if owner else {"state"})
     if owner:
         for key in ("provider_instance", "account_user_id"):
@@ -219,6 +226,7 @@ def _assert_view(item: dict[str, Any], *, owner: bool) -> None:
         for key in ("source_scope", "filters"):
             assert isinstance(item[key], dict)
         assert type(item["revision"]) is int
+        assert item["destination_project_id"] == item["project_id"]
     else:
         # A reader never sees who connected the account.
         assert OWNER not in json.dumps(item)
@@ -228,6 +236,15 @@ def _assert_view(item: dict[str, Any], *, owner: bool) -> None:
 async def test_each_role_gets_its_exact_view(rule_server: Any, user: str) -> None:
     rules = [_seed(rule_server, provider) for provider in PROVIDERS]
     project = rule_server[2]
+    # Removed settings stored on a rule never reach the fixed deprecated view keys.
+    beta = rule_server[0].state.factory.beta
+    stored = beta.get_doc_after_gate(project.id, "connection_rule", rules[0].id).payload
+    legacy = {
+        "post_ticket_link": True,
+        "destination": {"kind": "factory_ticket", "stage_id": "stage"},
+        "destination_project_id": uuid4().hex,
+    }
+    assert beta.put_doc(project.id, "connection_rule", rules[0].id, {**stored, **legacy})
     response = await _get(rule_server, _url(project), user)
     assert response.status_code == 200, response.text
     page = response.json()

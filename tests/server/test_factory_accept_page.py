@@ -1006,14 +1006,8 @@ def test_disconnect_capped_scan_and_gate_write_nothing(
 
 
 @pytest.mark.parametrize("target", ["held", "delivered"])
-@pytest.mark.parametrize("cross_project", [False, True])
-def test_stored_authority_matches_under_both_locks(
-    ready: Any, target: Any, cross_project: bool
-) -> None:
-    beta, rules, rule = ready
-    if cross_project:
-        rule = replace(rule, id=uuid.uuid4().hex, project_id=uuid.uuid4().hex)
-        assert rules.put(rule, expected_revision=None)
+def test_stored_authority_matches_under_both_locks(ready: Any, target: Any) -> None:
+    beta, _, rule = ready
     item = replace(occurrence(), provider_instance=rule.provider_instance)
     beta.accept_page(rule, rule.manager_task_id, PageResult((item,)))
     key = delivery_key(rule, item)
