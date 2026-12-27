@@ -14,6 +14,7 @@ keep the prompt visible during streaming.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import io
 import logging
@@ -21,6 +22,7 @@ import os
 import pathlib
 import shlex
 import sys
+import unicodedata
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -54,6 +56,39 @@ from ._linkify import LinkifyingConsole, linkify_ansi
 from ._theme import LIGHT_THEME, TerminalTheme, get_theme
 
 _log = logging.getLogger(__name__)
+
+# OSC 7501 program status: https://www.superlogical.com/rex/docs/build/program-status
+_PROGRAM_STATUS_STATES = frozenset({"idle", "working", "done", "blocked", "error", "clear"})
+_PROGRAM_STATUS_KINDS = frozenset({"permission", "question", "auth"})
+# The protocol caps a decoded ``msg`` at 2048 bytes; one short line is all a tab needs.
+_PROGRAM_STATUS_MESSAGE_CHARS = 200
+
+
+def _program_status_report(
+    state: str, *, kind: str | None = None, message: str | None = None
+) -> str:
+    """
+    Build one OSC 7501 report for this program's root record.
+
+    :param state: ``idle``, ``working``, ``done``, ``blocked``, ``error`` or ``clear``.
+    :param kind: ``permission``, ``question`` or ``auth``; sent only with ``blocked``.
+    :param message: Optional single line shown by the terminal, e.g. ``"Approve Bash?"``.
+        Control characters become spaces, because the protocol rejects them.
+    :returns: The escape sequence, e.g. ``ESC ]7501;state=working:app=omnigent ESC \\``.
+    """
+    if state not in _PROGRAM_STATUS_STATES:
+        raise ValueError(f"unknown program status state: {state!r}")
+    pairs = [f"state={state}"]
+    if state != "clear":
+        pairs.append("app=omnigent")
+    if state == "blocked" and kind in _PROGRAM_STATUS_KINDS:
+        pairs.append(f"kind={kind}")
+    if message and state != "clear":
+        line = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in message)
+        line = " ".join(line.split())[:_PROGRAM_STATUS_MESSAGE_CHARS]
+        if line:
+            pairs.append("msg=" + base64.b64encode(line.encode()).decode())
+    return "\x1b]7501;" + ":".join(pairs) + "\x1b\\"
 
 
 class _HasToolbarText(Protocol):
@@ -1533,6 +1568,25 @@ class TerminalHost:
             self._output.clear_title()
             self._output.flush()
 
+    def set_program_status(
+        self, state: str, *, kind: str | None = None, message: str | None = None
+    ) -> None:
+        """
+        Tell the terminal what the agent is doing, with an OSC 7501 report.
+
+        Terminals that support the Program Status Protocol show it in tab
+        headers and session lists; the protocol requires every other terminal
+        to ignore the sequence. Best-effort, like the window title.
+
+        :param state: ``idle``, ``working``, ``done``, ``blocked``, ``error`` or ``clear``.
+        :param kind: With ``blocked``: ``permission``, ``question`` or ``auth``.
+        :param message: Optional one-line reason, e.g. ``"Approve Bash?"``.
+        """
+        report = _program_status_report(state, kind=kind, message=message)
+        with contextlib.suppress(Exception):
+            self._output.write_raw(report)
+            self._output.flush()
+
     async def __aenter__(self) -> TerminalHost:
         self._try_set_window_title()
         # Redirect stderr to the CLI log file so stray logging,
@@ -1593,6 +1647,7 @@ class TerminalHost:
         # Clear the title before the drain so it reverts even if a
         # handler blocks for the full 30s budget below.
         self._try_clear_window_title()
+        self.set_program_status("clear")
         # If ``exc`` indicates a real exception bubbling up, skip
         # the drain — cancel fast so the error surfaces without
         # waiting on a now-orphaned LLM call.

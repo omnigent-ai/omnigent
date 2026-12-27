@@ -148,9 +148,15 @@ class _FakeHost:
 
     def __init__(self) -> None:
         self.outputs: list[Any] = []
+        self.program_statuses: list[tuple[str, str | None]] = []
 
     def output(self, renderable: Any) -> None:
         self.outputs.append(renderable)
+
+    def set_program_status(
+        self, state: str, *, kind: str | None = None, message: str | None = None
+    ) -> None:
+        self.program_statuses.append((state, kind))
 
 
 class _FakeFmt:
@@ -219,6 +225,20 @@ def test_prompt_collects_string_and_integer() -> None:
     }
     result, _ = _run(_drive_prompt(schema, ["alice", "42"]))
     assert result == {"name": "alice", "age": 42}
+
+
+def test_prompt_reports_blocked_question_while_waiting_for_each_answer() -> None:
+    schema = {
+        "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+        "required": ["name", "age"],
+    }
+    _, host = _run(_drive_prompt(schema, ["alice", "42"]))
+    assert host.program_statuses == [
+        ("blocked", "question"),
+        ("working", None),
+        ("blocked", "question"),
+        ("working", None),
+    ]
 
 
 def test_prompt_boolean_parsing() -> None:
