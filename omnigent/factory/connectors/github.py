@@ -3,7 +3,19 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .types import PageResult, SourceOccurrence, check_response, timestamp
+from .types import Item, PageResult, SourceOccurrence, check_response, timestamp
+
+
+def issue_item(item: dict[str, Any]) -> Item:
+    """An issue's or pull's display fields and opening attributes."""
+    return Item(
+        title=item["title"],
+        url=item["html_url"],
+        attributes={
+            "author_id": (str(item["user"]["id"]),) if item.get("user") else (),
+            "label": tuple(str(label["id"]) for label in item.get("labels", [])),
+        },
+    )
 
 
 def parse_page(
@@ -41,12 +53,13 @@ def parse_page(
     occurrences = []
     for item, is_pull in items:
         item_id = str(item["id"])
+        opened = issue_item(item)
         common = {
             "provider_instance": provider_instance,
             "source_id": str(repository_id),
             "item_id": item_id,
-            "title": item["title"],
-            "url": item["html_url"],
+            "title": opened.title,
+            "url": opened.url,
         }
         occurrences.append(
             SourceOccurrence(
@@ -55,10 +68,7 @@ def parse_page(
                 occurrence_id="opened",
                 event="pr_opened" if is_pull else "issue_opened",
                 occurred_at=timestamp(item["created_at"]),
-                attributes={
-                    "author_id": (str(item["user"]["id"]),) if item.get("user") else (),
-                    "label": tuple(str(label["id"]) for label in item.get("labels", [])),
-                },
+                attributes=opened.attributes,
             )
         )
         if not is_pull:
