@@ -2040,3 +2040,50 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.blob();
 }
+
+/** A Lead edit keeps current kind ids and leaves new ones for the server to assign. */
+export interface RoleWorkRules {
+  format: 3;
+  kinds: { id?: string | null; name: string; start?: { instructions?: string } }[];
+  approvals: ApprovalRule[];
+}
+
+export type WorkRulesProposalStatus =
+  | {
+      id: string;
+      state: "pending";
+      rules: RoleWorkRules;
+      reasons: string[];
+      changes?: string[];
+      base_revision: string;
+      stale: boolean;
+    }
+  | { id: string; state: "accepted" }
+  | { id: string; state: "dismissed" }
+  | { id: string; state: "replaced" };
+
+function workRulesProposalPath(projectId: string, proposalId: string): string {
+  return projectPath(projectId, `/factory/work-rules-proposals/${encodeURIComponent(proposalId)}`);
+}
+
+export function getWorkRulesProposalState(
+  projectId: string,
+  proposalId: string,
+): Promise<WorkRulesProposalStatus> {
+  return request(workRulesProposalPath(projectId, proposalId));
+}
+
+/** Only the project owner, in person, can accept an approval change. */
+export function acceptWorkRulesProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ accepted: boolean }> {
+  return request(`${workRulesProposalPath(projectId, proposalId)}/accept`, { method: "POST" });
+}
+
+export function dismissWorkRulesProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ dismissed: boolean }> {
+  return request(`${workRulesProposalPath(projectId, proposalId)}/dismiss`, { method: "POST" });
+}
