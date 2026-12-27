@@ -18,13 +18,14 @@ and pageInfo, and follow endCursor while hasNextPage is true. Issue renames do n
 change identity. Only visible, retained issues can be observed.
 
 GitHub creation uses created_at. Skip PRs in the issues feed; the pulls feed carries
-them under their immutable pull id, which is their identity. Read each pull's issue events or timeline. Pass history keyed by
-the pull's numeric id. Review request history uses event id and created_at;
+them under the same repository-local number, which is the item's identity (the
+number the item read takes). Read each pull's issue events or timeline. Pass history
+keyed by the pull's number. Review request history uses event id and created_at;
 every re-request is distinct. Missing per-pull history reports a coverage gap;
 an explicit empty history means no requests. Outstanding requested_reviewers
 and requested_teams form a separate
 snapshot capability with unknown occurrence time; it cannot detect re-requests.
-Repository names and issue numbers are not source or item identities. The caller
+Repository names are not source identities; the repository's numeric id is. The caller
 must verify the repository's numeric id before binding feeds, follow REST Link
 pagination for every feed and every per-pull event page, and checkpoint the
 combined page only when all constituent feeds have been accepted.
