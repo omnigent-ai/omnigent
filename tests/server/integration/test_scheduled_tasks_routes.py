@@ -12709,6 +12709,63 @@ async def test_a_clones_routing_host_must_be_the_originals(
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 @pytest.mark.parametrize(
+    ("host_kind", "sharded", "keyed", "saved_host"),
+    [
+        ("sandbox", True, False, None),
+        ("sandbox", True, True, _SANDBOX_HOST),
+        ("sandbox", False, False, _SANDBOX_HOST),
+        ("connected", True, False, _HOST_ID),
+    ],
+    ids=[
+        "unkeyed_sandbox_on_shards",
+        "keyed_sandbox_on_shards",
+        "unkeyed_sandbox_unsharded",
+        "connected_host_on_shards",
+    ],
+)
+async def test_a_timer_is_saved_under_the_route_that_claims_its_session(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    host_kind: str,
+    sharded: bool,
+    keyed: bool,
+    saved_host: str | None,
+) -> None:
+    """An unkeyed sandbox on a sharded deployment is claimed by the workspace's default route."""
+    from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+    from omnigent.server.routes import _host_launch
+    from omnigent.stores.host_store import HostStore
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", sharded)
+    if host_kind == "sandbox":
+        HostStore(db_uri).reserve_sandbox_host(
+            host_id=_SANDBOX_HOST, name="sandbox", user_id="alice@example.com", provider="company"
+        )
+        host_id = _SANDBOX_HOST
+    else:
+        auth_app.state.host_store.upsert_on_connect(
+            host_id=_HOST_ID, name="laptop", user_id="alice@example.com"
+        )
+        host_id = _HOST_ID
+    labels = {REQUESTED_HOST_ID_LABEL_KEY: host_id} if keyed else {}
+    session_id = _owned_session(db_uri, host_id=host_id, labels=labels)
+
+    created = await auth_client.post(
+        f"/v1/sessions/{session_id}/timers",
+        json={"seconds": 120, "repeat": False, "note": "poll workers"},
+        headers=_headers(),
+    )
+
+    assert created.status_code == 201, created.text
+    task = SqlAlchemyScheduledTaskStore(db_uri).get(created.json()["timer_id"])
+    assert task is not None
+    assert task.host_id == saved_host
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
     "seconds,repeat,rule,interval",
     [
         (150.5, True, "FREQ=SECONDLY;INTERVAL=151", 151),

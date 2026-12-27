@@ -5,12 +5,10 @@ from __future__ import annotations
 import asyncio
 import itertools
 from collections.abc import Mapping, Sequence
-from contextlib import nullcontext
-from typing import Any, Literal, TypeGuard
+from typing import Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from omnigent.db.account_authority import current_account_user
 from omnigent.entities import Agent, Conversation, ScheduledTask, SessionPermission
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.connection_rules import (
@@ -18,13 +16,14 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
 )
-from omnigent.factory.beta.routes import BetaCaller, BetaGate
+from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
 from omnigent.factory.beta.slack_manager import (
     manager_lead_started,
     manager_session_matches,
     sole_owner_grant,
 )
 from omnigent.factory.beta.watcher_health import WatcherHealth, watcher_health
+from omnigent.factory.connectors.types import RuleProvider
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.routes.scheduled_task_permissions import (
@@ -227,19 +226,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, caller: BetaCaller, rules: list[ConnectionRule]
     ) -> list[dict[str, Any]]:
         # Health reads the owner's watchers, so a reader's request uses the owner's scope.
-        scope = (
-            await asyncio.to_thread(request.app.state.factory_owner_scope, caller.project.user_id)
-            if rules and not caller.is_owner and current_account_user() is not None
-            else nullcontext()
-        )
-        with scope:
+        with await owner_scope(request, caller, bool(rules)):
             return await asyncio.to_thread(_views, request, caller, rules)
 
     @router.get(base)
     async def list_connection_rules(
         request: Request,
         caller: BetaCaller = reader,
-        provider: Literal["jira", "linear", "github", "pagerduty"] | None = None,
+        provider: RuleProvider | None = None,
         after: str | None = Query(None, max_length=64),
         limit: int = Query(PAGE_SIZE, ge=1, le=PAGE_SIZE),
     ) -> dict[str, Any]:
