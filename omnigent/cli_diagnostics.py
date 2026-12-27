@@ -40,6 +40,7 @@ import click
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.process_logging import (
+    HTTP_CLIENT_LOGGER_NAMES,
     RedactingLogFormatter,
     effective_log_level,
     env_truthy,
@@ -286,7 +287,7 @@ def setup_cli_logging(argv: list[str]) -> CliLogContext:
         logger.propagate = False
 
     # Suppress noisy third-party loggers that are commonly present.
-    for name in ("httpx", "httpcore", "asyncio", "urllib3"):
+    for name in (*HTTP_CLIENT_LOGGER_NAMES, "asyncio", "urllib3"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
     # NOTE: stderr is NOT redirected here — that's scoped to the TUI

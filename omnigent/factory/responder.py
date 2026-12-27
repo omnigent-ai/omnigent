@@ -400,3 +400,18 @@ def relay_turn(
         f"`{ticket.id}`, which is in review.\n\n"
         f"{fenced('TICKET_COMMENT', source, _ticket_text(ticket, text))}\n\n{_RELAY_THEN[ask]}"
     )
+
+
+def relay_notice_turn(ticket: Ticket, event: TicketEvent, *, author: RelayAuthor) -> str:
+    """The router's notice that no session linked to a ticket in review took *event*."""
+    session = event.actor.session_id
+    name = f"T-{ticket.number}" if ticket.number is not None else "ticket"
+    excerpt = _quoted(str(event.payload.get("text") or ""), DIGEST_TEXT_MAX_CHARS)
+    source = f"Ticket comment from session {session}"
+    return (
+        f"Session `{session}`, {RELAY_AUTHORS[author]}, commented on {name} `{ticket.id}`, "
+        "which is in review, but no session linked to the ticket could take it. It's the "
+        f"comment at position {event.position}.\n\n"
+        f"{fenced('TICKET_COMMENT', source, _ticket_text(ticket, excerpt))}\n\n"
+        "Read it with omnigent_factory__ticket_events and get it to a session that can act on it."
+    )
