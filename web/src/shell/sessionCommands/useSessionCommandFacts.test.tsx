@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import { LEVEL_COMMENT, LEVEL_OWNER } from "@/lib/permissionsApi";
 import { clearSessionMuteState, setMutedProjects } from "@/lib/sessionMute";
 
@@ -35,9 +35,11 @@ const sidebarNamingUserA = {
 function Providers({
   children,
   factoryAvailable = false,
+  info,
 }: {
   children: ReactNode;
   factoryAvailable?: boolean;
+  info?: Partial<ServerInfo>;
 }) {
   return (
     <QueryClientProvider client={new QueryClient()}>
@@ -47,6 +49,7 @@ function Providers({
           session_mute: true,
           factory_available: factoryAvailable,
           features: { ...FALLBACK_SERVER_INFO.features, factory: false },
+          ...info,
         }}
       >
         <MemoryRouter>{children}</MemoryRouter>
@@ -118,5 +121,19 @@ describe("useSessionCommandFacts", () => {
     const commenter: Conversation = { ...filed, permission_level: LEVEL_COMMENT };
     const { result } = renderHook(() => useSessionCommandFacts(commenter), { wrapper: Providers });
     expect(result.current).toMatchObject({ owner: false, ownerUnknown: true });
+  });
+
+  // An older server omits the field, and always let a grantee leave.
+  it.each([
+    [false, true],
+    [true, false],
+    [undefined, false],
+  ])("turns Leave off only when the server reports session_leave_enabled %s", (enabled, off) => {
+    const { result } = renderHook(() => useSessionCommandFacts(filed), {
+      wrapper: ({ children }) => (
+        <Providers info={{ session_leave_enabled: enabled }}>{children}</Providers>
+      ),
+    });
+    expect(result.current?.server.leaveOff).toBe(off);
   });
 });
