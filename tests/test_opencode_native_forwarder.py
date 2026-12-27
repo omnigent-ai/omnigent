@@ -1120,8 +1120,21 @@ async def test_user_interrupt_posts_idle_only() -> None:
     assert _status_edges(server.posts)[-1] == {"status": "idle", "response_id": "msg_1"}
 
 
-@pytest.mark.parametrize("roots", [[_SESSION], [_SESSION, "ses_new"]], ids=["one", "overlapping"])
-async def test_shutdown_interrupt_posts_interrupted_then_idle(roots: list[str]) -> None:
+_SHUTDOWN = ("session.execution.interrupted", {"reason": "shutdown"})
+
+
+@pytest.mark.parametrize(
+    ("roots", "last_end"),
+    [
+        ([_SESSION], _SHUTDOWN),
+        ([_SESSION, "ses_new"], _SHUTDOWN),
+        ([_SESSION, "ses_new"], ("session.execution.succeeded", {})),
+    ],
+    ids=["one", "overlapping", "overlapping-then-succeeded"],
+)
+async def test_shutdown_interrupt_posts_interrupted_then_idle(
+    roots: list[str], last_end: tuple[str, dict[str, Any]]
+) -> None:
     """A shutdown marks the shared turn cut short once its last running root stops."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
@@ -1136,9 +1149,7 @@ async def test_shutdown_interrupt_posts_interrupted_then_idle(roots: list[str]) 
         )
         assert "external_session_interrupted" not in _types(server.posts)
         assert {edge["status"] for edge in _status_edges(server.posts)} == {"running"}
-    await fwd.handle_event(
-        _event("session.execution.interrupted", sessionID=roots[-1], reason="shutdown")
-    )
+    await fwd.handle_event(_event(last_end[0], sessionID=roots[-1], **last_end[1]))
     types = _types(server.posts)
     assert _datas(server.posts, "external_session_interrupted") == [{"response_id": "msg_1"}]
     assert types.index("external_session_interrupted") < len(types) - 1

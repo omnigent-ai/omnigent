@@ -20,7 +20,7 @@ import json
 import logging
 import math
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from io import StringIO
 from pathlib import Path
@@ -140,6 +140,8 @@ class _SessionTurn:
     assistant_message_id: str | None = None
     # Id the turn's ``running`` edge went out with; stamped on every item.
     running_response_id: str | None = None
+    # History message a reconnect found this turn's unfinished execution at.
+    replay_start_id: str | None = None
     # Model of the step in flight, ``provider/id``.
     step_model: str | None = None
     # (assistantMessageID, ordinal) -> final text awaiting the step-end flush.
@@ -172,6 +174,7 @@ class _SessionTurn:
         self.retry_label = None
         self.assistant_message_id = None
         self.running_response_id = None
+        self.replay_start_id = None
 
 
 def _str_field(data: Mapping[str, Any], key: str) -> str | None:
@@ -491,6 +494,8 @@ class _RootHistoryReplay:
     # Ids listed since the last ``idle``: an ``idle`` ends the active turn only
     # when that turn's own messages precede it, never a stale earlier one.
     since_idle: set[str] = field(default_factory=set)
+    # First message after the last listed ``idle``: its execution is still running.
+    in_flight_id: str | None = None
 
 
 def _child_session_id(response: httpx.Response | None) -> str | None:
@@ -521,6 +526,22 @@ def _history_message_settled(message: Mapping[str, Any]) -> bool:
     if kind == "compaction":
         return message.get("status") != "running"
     return True
+
+
+def _in_flight_message_id(messages: Sequence[Mapping[str, Any]]) -> str | None:
+    """Return the prompt or assistant message starting an execution with no ``idle`` yet.
+
+    OpenCode appends an ``idle`` message whenever an execution ends, except on
+    server shutdown.
+    """
+    in_flight: str | None = None
+    for message in messages:
+        kind = message.get("type")
+        if kind == "idle":
+            in_flight = None
+        elif in_flight is None and kind in ("user", "assistant"):
+            in_flight = _str_field(message, "id")
+    return in_flight
 
 
 class OpenCodeNativeForwarder:
@@ -579,9 +600,10 @@ class OpenCodeNativeForwarder:
         self._web_target_id = opencode_session_id
         self._pending_web_target: str | None = None
         # Overlapping root turns share one conversation turn: the id all their status
-        # edges carry, and the first failure among them.
+        # edges carry, the first failure among them, and whether any was cut short.
         self._root_response_id: str | None = None
         self._root_turn_failure: _JsonObject | None = None
+        self._root_turn_interrupted = False
         self._permission_tasks: dict[str, asyncio.Task[None]] = {}
         self._form_tasks: dict[str, asyncio.Task[None]] = {}
         # Permission/form ids we are answering, and those the TUI resolved meanwhile.
@@ -838,6 +860,7 @@ class OpenCodeNativeForwarder:
         """Forget the shared root turn once its terminal edge is posted."""
         self._root_response_id = None
         self._root_turn_failure = None
+        self._root_turn_interrupted = False
 
     async def _follow_session(self, session_id: str) -> None:
         """Point web prompts, interrupts and compaction at root *session_id*.
@@ -959,7 +982,7 @@ class OpenCodeNativeForwarder:
         """Post the terminal edge stamped with the turn's id and reset per-turn state.
 
         Root sessions share the conversation's turn: it ends with the last of them,
-        stamped with the first one's id, and fails if any of them failed.
+        stamped with the first one's id, and fails or is cut short if any of them was.
         """
         turn.generation += 1
         root = self._is_root(turn)
@@ -975,11 +998,12 @@ class OpenCodeNativeForwarder:
         if overlapped:
             turn.reset()
             return
-        merged: _JsonObject = {
-            "response_id": self._edge_response_id(turn, turn.assistant_message_id)
-        }
+        response_id = self._edge_response_id(turn, turn.assistant_message_id)
+        merged: _JsonObject = {"response_id": response_id}
         if extra:
             merged.update(extra)
+        if root and self._root_turn_interrupted:
+            await self._post_interrupted(turn, response_id)
         if self._bridge_dir is not None and root:
             try:
                 await asyncio.to_thread(
@@ -1535,20 +1559,26 @@ class OpenCodeNativeForwarder:
 
         A ``user`` interrupt (web Stop or TUI Esc) is an ordinary idle; any
         other reason (``shutdown``/``superseded``/``inactivity``) also posts
-        ``external_session_interrupted`` so the web marks the turn cut short,
-        unless another root still runs the shared turn.
+        ``external_session_interrupted`` so the web marks the turn cut short.
+        A root's shared turn posts it when its last running root ends.
         """
         turn = await self._active_turn(event)
         if turn is None:
             return
-        overlapped = self._is_root(turn) and self._other_root_turn_active(turn)
-        if event.data.get("reason") != "user" and not overlapped:
-            await self._post_event(
-                _EXTERNAL_SESSION_INTERRUPTED,
-                {"response_id": self._edge_response_id(turn, turn.assistant_message_id)},
-                conversation_id=turn.conversation_id,
-            )
+        if event.data.get("reason") != "user":
+            if self._is_root(turn):
+                self._root_turn_interrupted = True
+            else:
+                await self._post_interrupted(turn, turn.assistant_message_id)
         await self._end_turn(turn)
+
+    async def _post_interrupted(self, turn: _SessionTurn, response_id: str | None) -> None:
+        """Mark the turn stamped *response_id* as cut short in the web."""
+        await self._post_event(
+            _EXTERNAL_SESSION_INTERRUPTED,
+            {"response_id": response_id},
+            conversation_id=turn.conversation_id,
+        )
 
     async def _post_retry_status(
         self, turn: _SessionTurn, attempt: int | None, message: str | None
@@ -2075,16 +2105,21 @@ class OpenCodeNativeForwarder:
         except Exception:
             _logger.debug("OpenCode forwarder could not seed dedupe from history", exc_info=True)
             return
+        listed: list[Mapping[str, Any]] = [
+            message for message in messages if isinstance(message, Mapping)
+        ]
         settled_prefix = True
-        for message in messages:
-            if not isinstance(message, Mapping):
-                continue
+        for message in listed:
             self._mark_history_message(message)
             message_id = _str_field(message, "id")
             if settled_prefix and message_id is not None and _history_message_settled(message):
                 self._history_cursors[self._opencode_session_id] = message_id
             else:
                 settled_prefix = False
+        # An execution unfinished at startup may be a shutdown leftover; only live events open it.
+        in_flight = _in_flight_message_id(listed)
+        if in_flight is not None:
+            self.state.mark(self._key("in-flight", in_flight))
         try:
             await self._post_session_usage()
         except OpenCodeListenerOwnershipError:
@@ -2136,7 +2171,8 @@ class OpenCodeNativeForwarder:
         and feeds unseen content through the normal post paths; dedupe keys
         suppress anything already posted. Roots replay together in message id
         (creation) order, so overlapping turns end as they did live, and the
-        newest prompt sent during the gap moves the web target.
+        newest prompt sent during the gap moves the web target. A root whose
+        newest execution has no ``idle`` yet is running, even with no content.
         """
         replays: list[_RootHistoryReplay] = []
         for session_id in [sid for sid in self._turns if sid in self._root_session_ids]:
@@ -2155,6 +2191,11 @@ class OpenCodeNativeForwarder:
                 and self._key("user", message_id) not in self.state.seen
             ):
                 newest_prompt_root = replay.turn.session_id
+            if message_id is not None and message_id == replay.in_flight_id:
+                # Keep the cursor before the running execution so its ``idle`` ends it later.
+                replay.settled_prefix = False
+                if self.state.mark(self._key("in-flight", message_id)):
+                    await self._open_in_flight_turn(replay.turn, message)
             await self._replay_history_message(replay.turn, message, since_idle=replay.since_idle)
             if (
                 replay.settled_prefix
@@ -2186,8 +2227,11 @@ class OpenCodeNativeForwarder:
         except Exception:
             _logger.debug("OpenCode forwarder could not catch up from history", exc_info=True)
             return None
+        listed: list[Mapping[str, Any]] = [
+            message for message in messages if isinstance(message, Mapping)
+        ]
         return _RootHistoryReplay(
-            turn=turn, messages=[message for message in messages if isinstance(message, Mapping)]
+            turn=turn, messages=listed, in_flight_id=_in_flight_message_id(listed)
         )
 
     async def _replay_history_message(
@@ -2199,7 +2243,11 @@ class OpenCodeNativeForwarder:
             return
         kind = message.get("type")
         if kind == "idle":
-            if turn.running_response_id in since_idle or turn.assistant_message_id in since_idle:
+            if since_idle & {
+                turn.running_response_id,
+                turn.assistant_message_id,
+                turn.replay_start_id,
+            }:
                 await self._replay_idle(turn, message.get("outcome"))
             since_idle.clear()
             return
@@ -2256,6 +2304,16 @@ class OpenCodeNativeForwarder:
         elif status == "error" and self.state.mark(self._key("tool-out", call_id)):
             output = opencode_tool_content_text(state.get("content"), error=state.get("error"))
             await self._post_tool_output(turn, call_id, output, message_id=message_id)
+
+    async def _open_in_flight_turn(self, turn: _SessionTurn, message: Mapping[str, Any]) -> None:
+        """Open a root's turn whose execution started while the stream was down."""
+        message_id = _str_field(message, "id")
+        if turn.replay_start_id is None:
+            turn.replay_start_id = message_id
+        if message.get("type") == "assistant" and message_id is not None:
+            await self._open_replayed_turn(turn, message_id)
+        else:
+            await self._begin_turn_if_needed(turn)
 
     async def _open_replayed_turn(self, turn: _SessionTurn, message_id: str) -> None:
         """Open, or give an id to, the turn a missed item belongs to before posting it."""

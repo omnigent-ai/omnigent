@@ -1126,15 +1126,29 @@ class NativeInterruptRunner:
                 directory=state.workspace,
             )
         )
+        failure: OpenCodeClientError | httpx.HTTPError | None = None
         try:
             # Record before closing the client: the forwarder publishes the idle edge
             # from session.execution.interrupted, usually within milliseconds.
             await client.interrupt(state.opencode_session_id)
             self._defer_parent_wake_after_native_interrupt(conv_id)
-            # Every mirrored root's turn shares the web turn, so Stop ends each of them.
+            # Every mirrored root's turn shares the web turn, so Stop tries each of them.
             for root_session_id in state.root_session_ids:
-                if root_session_id != state.opencode_session_id:
+                if root_session_id == state.opencode_session_id:
+                    continue
+                try:
                     await client.interrupt(root_session_id)
+                except (OpenCodeClientError, httpx.HTTPError) as exc:
+                    # A deleted root has no turn left to stop.
+                    if isinstance(exc, OpenCodeClientError) and exc.status_code == 404:
+                        continue
+                    self._logger.warning(
+                        "OpenCode-native interrupt failed for session=%s opencode_session=%s",
+                        conv_id,
+                        root_session_id,
+                        exc_info=True,
+                    )
+                    failure = exc
         except (OpenCodeClientError, httpx.HTTPError) as exc:
             self._logger.warning(
                 "OpenCode-native interrupt failed for session=%s opencode_session=%s",
@@ -1142,16 +1156,18 @@ class NativeInterruptRunner:
                 state.opencode_session_id,
                 exc_info=True,
             )
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": "opencode_native_interrupt_failed",
-                    "detail": self._client_safe_error_detail(
-                        exc, context="opencode-native interrupt"
-                    ),
-                },
-            )
+            failure = exc
         finally:
             with contextlib.suppress(Exception):
                 await client.aclose()
-        return Response(status_code=204)
+        if failure is None:
+            return Response(status_code=204)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "error": "opencode_native_interrupt_failed",
+                "detail": self._client_safe_error_detail(
+                    failure, context="opencode-native interrupt"
+                ),
+            },
+        )

@@ -478,70 +478,110 @@ _OPENCODE_STATE = SimpleNamespace(
     opencode_session_id="ses_oc",
     auth_secret="secret",
     workspace="/ws",
-    root_session_ids=(),
 )
 
 
 class _FakeOpenCodeClient:
-    """Records the native interrupt, raising *error* when one is given."""
+    """Records native interrupts, raising *error* for every session or those in *errors*."""
 
-    def __init__(self, error: Exception | None = None) -> None:
+    def __init__(
+        self, error: Exception | None = None, *, errors: dict[str, Exception] | None = None
+    ) -> None:
         self.error = error
+        self.errors = errors or {}
         self.interrupt_calls: list[str] = []
         self.closed = False
 
     async def interrupt(self, session_id: str) -> bool:
         self.interrupt_calls.append(session_id)
-        if self.error is not None:
-            raise self.error
+        error = self.errors.get(session_id, self.error)
+        if error is not None:
+            raise error
         return True
 
     async def aclose(self) -> None:
         self.closed = True
 
 
-def _patch_opencode_bridge(
-    monkeypatch: pytest.MonkeyPatch, *, state: Any, client: _FakeOpenCodeClient
+def _patch_opencode_client(
+    monkeypatch: pytest.MonkeyPatch, client: _FakeOpenCodeClient
 ) -> dict[str, Any]:
-    """Serve *state* as the bridge state and *client* as its client; return the routing kwargs."""
+    """Serve *client* for the bridge state; return the routing kwargs."""
     routed: dict[str, Any] = {}
 
     def _client_for_state(**kwargs: Any) -> _FakeOpenCodeClient:
         routed.update(kwargs)
         return client
 
-    monkeypatch.setattr(opencode_bridge, "read_bridge_state", lambda bridge_dir: state)
     monkeypatch.setattr(opencode_app_server, "client_for_state", _client_for_state)
     return routed
+
+
+def _patch_opencode_bridge(
+    monkeypatch: pytest.MonkeyPatch, *, state: Any, client: _FakeOpenCodeClient
+) -> dict[str, Any]:
+    """Serve *state* as the bridge state and *client* as its client; return the routing kwargs."""
+    monkeypatch.setattr(opencode_bridge, "read_bridge_state", lambda bridge_dir: state)
+    return _patch_opencode_client(monkeypatch, client)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["interrupt", "stop"])
 @pytest.mark.parametrize(
-    ("root_session_ids", "interrupted"),
-    [((), ["ses_oc"]), (("ses_new", "ses_oc"), ["ses_oc", "ses_new"])],
-    ids=["launch-root", "tui-created-root"],
+    ("root_session_ids", "errors", "interrupted", "status_code"),
+    [
+        ((), {}, ["ses_oc"], 204),
+        (("ses_new", "ses_oc"), {}, ["ses_oc", "ses_new"], 204),
+        (
+            ("ses_gone", "ses_new", "ses_oc"),
+            {"ses_gone": OpenCodeClientError("gone", status_code=404)},
+            ["ses_oc", "ses_gone", "ses_new"],
+            204,
+        ),
+        (
+            ("ses_down", "ses_new", "ses_oc"),
+            {"ses_down": httpx.ConnectError("refused")},
+            ["ses_oc", "ses_down", "ses_new"],
+            503,
+        ),
+    ],
+    ids=["launch-root", "tui-created-root", "deleted-tui-root", "unreachable-tui-root"],
 )
 async def test_opencode_interrupt_stops_native_turn(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     method: str,
     root_session_ids: tuple[str, ...],
+    errors: dict[str, Exception],
     interrupted: list[str],
+    status_code: int,
 ) -> None:
-    """Interrupt and stop end every mirrored root's turn and record it for the dispatch.
+    """Interrupt and stop try every mirrored root's turn and record it for the dispatch.
 
+    A deleted root has nothing to stop; any other failed root makes the stop a 503.
     The pending record lets a bare idle or the grace timer settle the dispatch as
     cancelled; the handler itself wakes nothing.
     """
-    client = _FakeOpenCodeClient()
-    state = SimpleNamespace(**{**vars(_OPENCODE_STATE), "root_session_ids": root_session_ids})
-    routed = _patch_opencode_bridge(monkeypatch, state=state, client=client)
+    isolate_native_bridge_roots(tmp_path, monkeypatch)
+    opencode_bridge.write_bridge_state(
+        opencode_bridge.bridge_dir_for_bridge_id("conv_oc"),
+        opencode_bridge.OpenCodeNativeBridgeState(
+            session_id="conv_oc",
+            server_base_url="http://127.0.0.1:9999/",
+            opencode_session_id="ses_oc",
+            auth_secret="secret",
+            workspace="/ws",
+            root_session_ids=root_session_ids,
+        ),
+    )
+    client = _FakeOpenCodeClient(errors=errors)
+    routed = _patch_opencode_client(monkeypatch, client)
     runner, captured = _make_runner()
     captured["current_work_id"] = "work_oc"
 
     resp = await getattr(runner, method)("opencode-native", "conv_oc")
 
-    assert isinstance(resp, Response) and resp.status_code == 204
+    assert isinstance(resp, Response) and resp.status_code == status_code
     assert client.interrupt_calls == interrupted and client.closed
     assert routed == {
         "base_url": "http://127.0.0.1:9999/",

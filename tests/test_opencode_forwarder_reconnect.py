@@ -289,20 +289,34 @@ async def test_reconnect_catches_up_user_text_and_tool_items() -> None:
     assert items[3]["message_id"] == "opencode:msg_a:text:0"
 
 
-async def test_catch_up_keeps_cursor_before_incomplete_message() -> None:
-    """An in-flight assistant message is re-read on the next catch-up."""
+async def test_catch_up_keeps_cursor_before_unfinished_execution() -> None:
+    """An execution with no ``idle`` yet is re-read on the next catch-up."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
     opencode.message_snapshots = [
         [],
         [
+            _assistant("msg_old", _text("earlier")),
+            _idle("msg_idle"),
             _assistant("msg_done", _text("first")),
             _assistant("msg_live", _text("partial"), completed=False),
         ],
     ]
     opencode._event_batches = [[], []]
     await _run(fwd, max_reconnects=1)
-    assert fwd._history_cursors[_SESSION] == "msg_done"
+    assert fwd._history_cursors[_SESSION] == "msg_idle"
+
+
+async def test_catch_up_leaves_an_execution_unfinished_at_startup_to_live_events() -> None:
+    """History still running at startup may be a shutdown leftover that never gets an ``idle``."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    leftover = [_assistant("msg_1", _text("partial"), completed=False)]
+    opencode.message_snapshots = [leftover, leftover]
+    opencode._event_batches = [[], []]
+    await _run(fwd, max_reconnects=1)
+    assert _status_edges(server) == []
+    assert not fwd._turns[_SESSION].turn_active
 
 
 async def test_reconnect_does_not_repost_already_seeded_content() -> None:
@@ -522,8 +536,20 @@ async def test_catch_up_ends_overlapping_root_turns_when_both_are_idle() -> None
     assert _assistant_texts(server) == ["first", "second"]
 
 
-async def test_catch_up_keeps_a_root_failure_while_a_root_started_in_the_outage_runs() -> None:
-    """Roots replay in id order, so a root that started before another failed overlaps it."""
+@pytest.mark.parametrize(
+    ("content", "started_edges"),
+    [
+        ([_text("second")], 2),
+        (None, 1),
+        ([], 2),
+        ([{"type": "reasoning", "text": "thinking"}], 2),
+    ],
+    ids=["text", "prompt-only", "empty-assistant", "reasoning-only"],
+)
+async def test_catch_up_keeps_a_root_failure_while_a_root_started_in_the_outage_runs(
+    content: list[dict[str, Any]] | None, started_edges: int
+) -> None:
+    """A root whose execution started unseen overlaps a root that failed after it started."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     fwd = _forwarder(server, opencode)
     await fwd.seed_dedupe_from_history()
@@ -532,24 +558,27 @@ async def test_catch_up_keeps_a_root_failure_while_a_root_started_in_the_outage_
         *_live_text_turn("msg_1", "first")[:2],
     ]:
         await fwd.handle_event(event)
+
+    def started(*, completed: bool) -> list[dict[str, Any]]:
+        if content is None:
+            return [_user("msg_2", "next")]
+        return [_assistant("msg_2", *content, completed=completed)]
+
     opencode.messages_by_session = {
         _SESSION: [_assistant("msg_1", _text("first")), _idle("msg_3", outcome="failed")],
-        "ses_new": [_assistant("msg_2", _text("second"), completed=False)],
+        "ses_new": started(completed=False),
     }
 
     await fwd.catch_up_from_history()
-    assert _status_edges(server) == [("running", "msg_1"), ("running", "msg_1")]
+    assert _status_edges(server) == [("running", "msg_1")] * started_edges
 
-    opencode.messages_by_session["ses_new"] = [
-        _assistant("msg_2", _text("second")),
-        _idle("msg_4"),
-    ]
+    opencode.messages_by_session["ses_new"] = [*started(completed=True), _idle("msg_4")]
     await fwd.catch_up_from_history()
-    assert _status_edges(server) == [
-        ("running", "msg_1"),
-        ("running", "msg_1"),
-        ("failed", "msg_1"),
+    assert _status_edges(server) == [("running", "msg_1")] * started_edges + [("failed", "msg_1")]
+    statuses = [
+        body["data"] for _u, body in server.posts if body["type"] == "external_session_status"
     ]
+    assert statuses[-1]["output"] == "OpenCode session ended with an error."
 
 
 async def test_newest_prompt_sent_during_an_outage_moves_the_web_target(tmp_path: Path) -> None:
