@@ -9834,9 +9834,9 @@ async def test_role_automation_authority_grid(
     assert deleted.status_code == (403 if read_only else 200), deleted.text
     assert tasks.get(task_id) == (before_delete if read_only else None)
     if factory_on and mode_case == "safe" and caller == "role" and target in {"own", "clone"}:
-        # Updates and deletes refresh project activation under the lock.
+        # Copies pre-check admission, then lock it; updates/deletes refresh activation.
         for reads, project_count, identity_count in (
-            (create_reads, 1, 2 if target == "clone" else 1),
+            (create_reads, 3 if target == "clone" else 1, 2 if target == "clone" else 1),
             (update_reads, 2, 2),
             (delete_reads, 2, 2),
         ):
@@ -9922,7 +9922,11 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
     if update_kind == "clone_prompt":
         target = created.json()["source_session_id"]
         assert conversations.get_conversation(target).labels[PROJECT_IDENTITY_LABEL_KEY] == role
-    assert sum("FROM projects" in sql for sql in create_reads) == (project_case != "unowned")
+    # A fenced copy pre-checks admission, then locks the project before insertion.
+    expected_create_reads = int(project_case != "unowned") + 2 * int(
+        factory_on and update_kind == "clone_prompt"
+    )
+    assert sum("FROM projects" in sql for sql in create_reads) == expected_create_reads
     project_reads = []
     target_reads = []
     target_label_keys = []
