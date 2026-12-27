@@ -5692,8 +5692,6 @@ def _run_with_remote_server(
                     "remote resume workspace aligned",
                     startup_progress=progress,
                 )
-
-            host_id = load_or_create_host_identity().host_id
             _mark_startup_step(
                 startup_profiler,
                 "host identity loaded",
