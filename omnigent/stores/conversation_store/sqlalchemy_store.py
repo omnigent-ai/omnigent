@@ -3933,6 +3933,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             ):
                 return False
 
+        if not expected and not updates:
+            return True
+
         def write(session: Session) -> bool:
             self._lock_conversation(session, conversation_id)
             current = _fetch_labels(session, conversation_id, keys=tuple(expected))

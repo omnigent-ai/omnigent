@@ -397,6 +397,7 @@ LAUNCH_WINDOW_LEAD_BUDGET = 12
         ("factory", True, "none", 9),  # a session that isn't an identity's
         ("factory", True, "role", LAUNCH_WINDOW_ROLE_BUDGET),
         ("factory", True, "shared-agent", 1),  # full init reads its scoped agent once
+        ("factory", True, "shared-agent-split", 1),
         ("factory", True, "lead", LAUNCH_WINDOW_LEAD_BUDGET),
         # Deployment on, project off: one project read, with its connection PRAGMAs.
         ("factory", False, "role", 3),
@@ -405,17 +406,24 @@ LAUNCH_WINDOW_LEAD_BUDGET = 12
 async def test_launch_window_statement_budget(
     client_for: Any,
     db_uri: str,
+    tmp_path: Path,
     client_flag: str,
     factory_on: bool,
     label_source: str,
     expected: int,
 ) -> None:
-    client = client_for(client_flag)
+    split_store = (
+        SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path / 'conversations.db'}")
+        if label_source == "shared-agent-split"
+        else None
+    )
+    client = client_for(client_flag, conversations=split_store)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=factory_on)
     identity_by_source = {
         "none": None,
         "role": identity_id,
         "shared-agent": identity_id,
+        "shared-agent-split": identity_id,
         "lead": LEAD_IDENTITY_UUID,
     }
     labels = (
@@ -426,7 +434,7 @@ async def test_launch_window_statement_budget(
     factory = client._transport.app.state.factory
     # The full session init: the instructions and the window come from the same reads.
     conversation = replace(_conversation(), project_id=project_id, labels=labels)
-    if label_source == "shared-agent":
+    if label_source.startswith("shared-agent"):
         from omnigent.factory.role_launch import (
             role_permission_args,
             role_permission_config_labels,
@@ -452,30 +460,40 @@ async def test_launch_window_statement_budget(
             )
         )
         labels["omnigent.claude_native.launch_permission_mode"] = "plan"
-        conversation = replace(
-            conversation,
+        conversation = factory.conversation_store.create_conversation(
+            project_id=project_id,
             agent_id=NATIVE_AGENT_ID,
+            runner_id=conversation.runner_id,
+            labels=labels,
             harness_override="claude-native",
-            terminal_launch_args=role_permission_args("claude-native", "plan"),
+            terminal_launch_args=role_permission_args("claude-native", "default"),
         )
     initializer = RunnerSessionInitializer(  # type: ignore[arg-type]
         _Registry(),
         server_version="test",
         agent_store=factory.agent_store
-        if label_source == "shared-agent"
+        if label_source.startswith("shared-agent")
         else _Agents(conversation.agent_id),
         factory_agent_store=lambda: factory.agent_store if factory.may_be_enabled() else None,
     )
     unregister = register_session_instructions_provider(FactoryInstructionsProvider(factory))
     try:
-        with recorded_statements(db_uri) as statements:
+        with recorded_statements(
+            db_uri, engines=(split_store._conv_engine,) if split_store is not None else ()
+        ) as statements:
             await initializer.initialize(conversation, _initialized_runner(), timeout=1)  # type: ignore[arg-type]
     finally:
         unregister()
-    if label_source == "shared-agent":
+    if label_source.startswith("shared-agent"):
         agent_reads = [sql for sql in statements if "FROM agents" in sql]
         assert len(agent_reads) == expected, statements
         assert "agents.project_id" in agent_reads[0]
+        assert sum(sql.startswith("UPDATE conversations SET") for sql in statements) == 1, (
+            statements
+        )
+        assert factory.conversation_store.get_conversation(
+            conversation.id
+        ).terminal_launch_args == (role_permission_args("claude-native", "plan"))
     else:
         assert len(statements) == expected, statements
 
@@ -6890,7 +6908,9 @@ async def test_unfiled_creator_permission_inheritance_reuses_resolved_lineage(
     assert len(ancestor_reads) == 23, ancestor_reads
 
 
-@pytest.mark.parametrize("actor", ["owner", "admin", "pin-only", "deleted-agent", "record-absent"])
+@pytest.mark.parametrize(
+    "actor", ["owner", "admin", "pin-only", "deleted-agent", "record-absent", "picker-race"]
+)
 @pytest.mark.parametrize(
     "harness,initial,selected,picker",
     [
@@ -6984,7 +7004,7 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
             "omnigent.server.routes.sessions.routes_core.role_fresh_permission_mode",
             lambda *_args: None,
         )
-    if actor in {"pin-only", "deleted-agent", "record-absent"}:
+    if actor in {"pin-only", "deleted-agent", "record-absent", "picker-race"}:
         spec = client._transport.app.state.factory.agent_cache.load_spec(
             NATIVE_AGENT_ID, f"{NATIVE_AGENT_ID}/bundle"
         )
@@ -7002,12 +7022,54 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
             store.get_conversation(session.id).terminal_launch_args == session.terminal_launch_args
         )
         headers = {"X-Forwarded-Email": "admin@example.test"} if actor == "admin" else HEADERS
-        response = await client.patch(url, json={picker: selected}, headers=headers)
+        if actor == "picker-race":
+            paused, release = threading.Event(), threading.Event()
+            compare = SqlAlchemyConversationStore.set_labels_if_match
+
+            def pause_first_person_write(
+                writer: SqlAlchemyConversationStore,
+                conversation_id: str,
+                expected: dict[str, str | None],
+                updates: dict[str, str],
+                **kwargs: Any,
+            ) -> bool:
+                if (
+                    conversation_id == session.id
+                    and ROLE_PERMISSION_CONFIG_LABEL_KEY in updates
+                    and not paused.is_set()
+                ):
+                    paused.set()
+                    assert release.wait(budget(10))
+                return compare(writer, conversation_id, expected, updates, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    SqlAlchemyConversationStore, "set_labels_if_match", pause_first_person_write
+                )
+                first = asyncio.create_task(
+                    client.patch(url, json={picker: selected}, headers=headers)
+                )
+                try:
+                    assert await asyncio.to_thread(paused.wait, budget(10))
+                    second = await client.patch(url, json={picker: initial}, headers=headers)
+                    assert second.status_code == 200, second.text
+                    winner = role_person_permission_choice(
+                        store.get_conversation(session.id).labels
+                    )
+                    assert winner is not None and winner["mode"] == initial
+                finally:
+                    release.set()
+                    response = await first
+            selected = initial
+        else:
+            response = await client.patch(url, json={picker: selected}, headers=headers)
         assert response.status_code == 200, response.text
         resumed = store.get_conversation(session.id)
         assert resumed is not None
         assert resumed.terminal_launch_args == role_permission_args(harness, selected)
         person_choice = role_person_permission_choice(resumed.labels)
+        if actor == "picker-race":
+            assert person_choice == winner
         if actor == "admin" or baseline_unavailable:
             assert person_choice is None
         else:
@@ -7025,7 +7087,7 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
-        if actor in {"pin-only", "deleted-agent", "record-absent"}:
+        if actor in {"pin-only", "deleted-agent", "record-absent", "picker-race"}:
             if actor == "pin-only":
                 project = projects.get(project_id, user_id=ALICE)
                 assert project is not None

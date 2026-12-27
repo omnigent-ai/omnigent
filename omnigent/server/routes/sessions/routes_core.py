@@ -79,6 +79,7 @@ from omnigent.errors import (
 from omnigent.factory.identities import role_fresh_permission_mode
 from omnigent.factory.role_launch import (
     ROLE_PERMISSION_CONFIG_LABEL_KEY,
+    role_person_permission_choice,
     role_person_permission_labels,
     role_person_permission_recordable,
 )
@@ -6833,6 +6834,8 @@ def register_core_routes(
                         fresh, person_permission_mode, fresh=person_fresh_mode
                     )
                     if fresh is not None
+                    and role_person_permission_choice(fresh.labels)
+                    == role_person_permission_choice(updated.labels)
                     else {}
                 )
                 if (

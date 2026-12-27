@@ -205,19 +205,17 @@ def role_saved_permission_mode(
 ) -> str:
     """Resolve role, eligible project and agent choices before the Factory default."""
     person_fresh = person_choice.get("fresh") if person_choice is not None else None
-    if person_fresh == ROLE_FRESH_UNSET:
+    if person_fresh != ROLE_FRESH_UNSET:
+        person_fresh = _applicable_role_permission_mode(harness, person_fresh)
+    if person_fresh is not None:
         assert person_choice is not None
         tier = role_chosen_permission_mode(harness, role_mode, project_mode)
         person_mode = _applicable_role_permission_mode(harness, person_choice.get("mode"))
-        if tier is None and person_mode is not None:
+        if (
+            tier if tier is not None else ROLE_FRESH_UNSET
+        ) == person_fresh and person_mode is not None:
             return person_mode
         return role_saved_permission_mode(harness, role_mode, project_mode, spec=spec)
-    person_fresh = _applicable_role_permission_mode(harness, person_fresh)
-    if person_fresh is not None:
-        assert person_choice is not None
-        fresh = role_saved_permission_mode(harness, role_mode, project_mode, spec=spec)
-        person_mode = _applicable_role_permission_mode(harness, person_choice.get("mode"))
-        return person_mode if person_fresh == fresh and person_mode is not None else fresh
     chosen = role_chosen_permission_mode(
         harness,
         role_mode,

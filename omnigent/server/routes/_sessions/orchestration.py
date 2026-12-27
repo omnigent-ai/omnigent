@@ -4017,6 +4017,7 @@ async def _resolve_elicitation_impl(
 
             assert conversation is not None and conversation_store is not None
             updates, owner_choice = owner_choice, None
+            person_recorded = False
             try:
                 # Record the owner's choice before pinning args, so a label race cannot widen them.
                 if not await to_thread_joined(
@@ -4035,6 +4036,7 @@ async def _resolve_elicitation_impl(
                         elicitation_id,
                     )
                     return
+                person_recorded = True
                 if not await to_thread_joined(
                     conversation_store.set_labels_if_match,
                     session_id,
@@ -4049,7 +4051,9 @@ async def _resolve_elicitation_impl(
                     )
             except Exception:  # noqa: BLE001 - A failed save must not fail the delivered answer.
                 _logger.warning(
-                    "Person permission choice for %s (%s) not recorded",
+                    "Launch args not pinned for %s (%s); recorded owner choice applies at init"
+                    if person_recorded
+                    else "Person permission choice for %s (%s) not recorded",
                     session_id,
                     elicitation_id,
                     exc_info=True,
