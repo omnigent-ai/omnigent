@@ -503,7 +503,12 @@ def create_builtin_agents_router(
         user_id = _require_user(request, auth_provider)
         if scope != "user":
             page = await asyncio.to_thread(
-                agent_store.list, limit=limit, after=after, before=before, order=order
+                agent_store.list,
+                limit=limit,
+                after=after,
+                before=before,
+                order=order,
+                exclude_ids=[builtin_agent_id(name) for name in SDK_CODING_AGENT_NAMES],
             )
             # Written at lifespan startup; absent when the app never seeded.
             suppressed: frozenset[str] = getattr(
@@ -516,9 +521,7 @@ def create_builtin_agents_router(
                         _to_agent_object(a, agent_cache)
                         for a in page.data
                         # The proactive agent runs only from its hidden tasks.
-                        if a.name not in suppressed
-                        and a.name not in SDK_CODING_AGENT_NAMES
-                        and a.id not in PROACTIVE_AGENT_IDS
+                        if a.name not in suppressed and a.id not in PROACTIVE_AGENT_IDS
                     ]
                 ),
                 first_id=page.first_id,
