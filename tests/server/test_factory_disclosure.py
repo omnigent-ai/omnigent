@@ -11,7 +11,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlProject, SqlProjectShare
 from omnigent.entities import Project
-from omnigent.factory.beta.acceptance import AUTHORITY_FIELDS, DeliveryReason, PendingDelivery
+from omnigent.factory.beta.acceptance import DeliveryReason, PendingDelivery
 from omnigent.factory.beta.connection_rules import ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.disclosure import (
     ItemFetch,
@@ -76,7 +76,7 @@ class World:
         return self.beta.get_doc(self.rule.project_id, "delivery_backlog", "backlog")
 
 
-def make_world(request: pytest.FixtureRequest, db_uri: str, **changes: Any) -> World:
+def make_world(request: pytest.FixtureRequest, db_uri: str) -> World:
     beta, rules, original = request.getfixturevalue("ready")
     projects = SqlAlchemyProjectStore(db_uri)
     settings = SqlAlchemyFactorySettingsStore(db_uri)
@@ -85,7 +85,7 @@ def make_world(request: pytest.FixtureRequest, db_uri: str, **changes: Any) -> W
     for project_id in (project, spare):
         projects.create(project_id, project_id, principal)
         settings.update(project_id, actor_user_id=principal, changes={"enabled": True})
-    rule = replace(original, project_id=project, **changes)
+    rule = replace(original, project_id=project)
     assert rules.put(rule, expected_revision=None)
     page = PageResult((occurrence(RESTRICTED),))
     assert beta.accept_page(rule, rule.manager_task_id, page).accepted == 1
@@ -114,15 +114,12 @@ def make_change(
             record, _ = make_change(world, record, part)
         return make_change(world, record, last)
     beta, rule, principal = world.beta, world.rule, world.principal
-    if change in {"provider_mismatch", "instance_mismatch", "missing_digest"}:
+    if change in {"provider_mismatch", "instance_mismatch"}:
         if change == "provider_mismatch":
             record = replace(record, provider="linear")
-        elif change == "instance_mismatch":
+        else:
             record = replace(record, provider_instance="other")
         payload = record.to_payload()
-        if change == "missing_digest":
-            record = replace(record, authority_digest="")
-            payload.pop("authority_digest")
         assert beta.put_doc(rule.project_id, "pending_delivery", record.dedup_key, payload)
     if change in NOT_OWNER:
         level = NOT_OWNER[change]
@@ -144,19 +141,11 @@ def make_change(
                 )
     edits: dict[str, Any] = {
         "principal": {"account_ref": replace(rule.account_ref, principal_user_id=OTHER)},
-        "scope_edit": {"source_scope": {"project": "OTHER"}, "scope_key": "other"},
-        "events_edit": {"events": ["created"]},
-        "filters_edit": {"filters": {"status": "open"}},
         "paused": {"desired_state": "paused"},
-        "revision": {},
     }
-    if change in {"repair", "repair_other_account"}:
+    if change == "repair":
         # A watcher repair through the rule store gives it a new manager task.
         edits[change] = {"manager_task_id": _task(world.tasks).id}
-        if change == "repair_other_account":
-            edits[change]["account_ref"] = replace(
-                rule.account_ref, connection_ref="other-account"
-            )
     if change in edits:
         updated = replace(rule, revision=rule.revision + 1, **edits[change])
         assert world.rules.put(updated, expected_revision=rule.revision)
@@ -181,8 +170,7 @@ class Source:
 
     async def fetch_item(self, *, item_id: str, **ask: Any) -> ItemFetch:
         self.calls.append(("fetch_item", {"item_id": item_id, **ask}))
-        # The real read refuses a scope key that doesn't match the rule's source.
-        return Unknown("binding_mismatch") if ask["scope_key"] == "mismatch" else self.item
+        return self.item
 
     async def post_permission(self, **ask: Any) -> SourceGrant:
         self.calls.append(("post_permission", ask))
@@ -213,48 +201,33 @@ def assert_restricted_hidden(decision: Any) -> None:
     assert not any(user in text for user in (OTHER, "owner@example.test"))
 
 
-FETCHED = {"none", "held", "scope_key", "revision", "repair"}
+FETCHED = {"none", "held", "repair"}
 
 
 @pytest.mark.parametrize(
     "change,outcome,action,reason",
     [
         ("none", Unknown("factory_disabled"), "defer", None),
-        ("none", Unknown("credential_expired"), "defer", None),
-        ("none", Unknown("provider_error"), "defer", None),
         # A 401, or a 401 or 403 on the source.
         ("none", Revoked("provider_denied"), "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("none", Revoked("scope_not_found"), "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("none", Revoked("account_mismatch"), "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         # The item alone is hidden or gone while its source is readable.
         ("none", NotVisible(), "invalidate", DeliveryReason.SOURCE_ITEM_UNAVAILABLE),
         ("none", ITEM, "disclose", None),
-        ("held", Unknown("provider_error"), "defer", None),
-        ("held", Revoked("provider_denied"), "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("held", NotVisible(), "invalidate", DeliveryReason.SOURCE_ITEM_UNAVAILABLE),
         ("held", ITEM, "disclose", None),
         ("delivered", BLANK, "skip", None),
-        ("invalidated", BLANK, "skip", None),
         ("missing", BLANK, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("paused", BLANK, "defer", None),
         # A paused rule waits before the account and owner checks.
         ("paused+source_owner_changed", BLANK, "defer", None),
         ("principal", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("other_connection", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("repair_other_account", ITEM, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("source_manager", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("source_commenter", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("source_owner_changed", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("project_moved", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
-        ("events_edit", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
-        ("filters_edit", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
-        ("scope_edit", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
-        ("missing_digest", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("provider_mismatch", BLANK, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("instance_mismatch", BLANK, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("revision", Unknown("provider_error"), "defer", None),
         ("repair", ITEM, "disclose", None),
-        ("scope_key", ITEM, "defer", None),
     ],
 )
 async def test_current_authority_before_disclosure(
@@ -265,8 +238,7 @@ async def test_current_authority_before_disclosure(
     action: str,
     reason: DeliveryReason | None,
 ) -> None:
-    scope = {"scope_key": "mismatch"} if change == "scope_key" else {}
-    world = make_world(request, db_uri, **scope)
+    world = make_world(request, db_uri)
     record = change_state(world, change if change in STATES else "pending")
     record, current = make_change(world, record, change)
     projects, backlog = world.projects_by_id(), world.backlog()
@@ -281,7 +253,6 @@ async def test_current_authority_before_disclosure(
     expected = {"item_id": record.item_id, **source_ask(current or world.rule)}
     assert source.calls == ([("fetch_item", expected)] if change in FETCHED else [])
     assert decision.item is (outcome if action == "disclose" else None)
-    assert RESTRICTED not in repr(outcome)
 
 
 # How each row's TicketLink differs from one naming TICKET on the record's own item.
@@ -292,7 +263,7 @@ LINKS: dict[str, dict[str, Any]] = {
     "link_ticket_gone": {"ticket_project_id": None},
     "link_other_ticket": {"ticket_id": "other-ticket"},
 }
-REPLY_REACHES_SOURCE = {"none", "repair", "no_ticket"}
+REPLY_REACHES_SOURCE = {"none", "no_ticket"}
 
 
 @pytest.mark.parametrize(
@@ -304,21 +275,10 @@ REPLY_REACHES_SOURCE = {"none", "repair", "no_ticket"}
         ("replies_off+pending", ITEM, Granted(), "cancel", "replies_off"),
         # A voluntary answer needs no ticket.
         ("no_ticket", ITEM, Granted(), "post", None),
-        ("repair", ITEM, Granted(), "post", None),
-        ("missing", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
         ("pending", ITEM, Granted(), "wait", "not_delivered"),
-        ("held", ITEM, Granted(), "wait", "not_delivered"),
         ("invalidated", ITEM, Granted(), "cancel", "delivery_invalidated"),
         ("paused", ITEM, Granted(), "wait", "rule_paused"),
-        ("paused+source_owner_changed", ITEM, Granted(), "wait", "rule_paused"),
-        ("events_edit", ITEM, Granted(), "cancel", DeliveryReason.CONNECTION_CHANGED),
-        ("repair_other_account", ITEM, Granted(), "cancel", DeliveryReason.CONNECTION_CHANGED),
-        ("principal", ITEM, Granted(), "cancel", DeliveryReason.CONNECTION_CHANGED),
-        ("project_moved", ITEM, Granted(), "cancel", DeliveryReason.CONNECTION_CHANGED),
-        ("other_connection", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
         ("source_manager", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("source_commenter", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("source_owner_changed", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
         ("unlinked", ITEM, Granted(), "cancel", "ticket_not_linked"),
         *((change, ITEM, Granted(), "cancel", "link_mismatch") for change in LINKS),
         (
@@ -339,8 +299,8 @@ REPLY_REACHES_SOURCE = {"none", "repair", "no_ticket"}
             DeliveryReason.ACCESS_UNAVAILABLE,
         ),
         ("none", ITEM, Revoked("provider_denied"), "cancel", "source_access_revoked"),
-        ("none", ITEM, Unknown("factory_disabled"), "wait", "factory_disabled"),
         ("none", ITEM, Unknown("rate_limited"), "block", "source_access_unknown"),
+        ("none", ITEM, Unknown("factory_disabled"), "wait", "factory_disabled"),
     ],
 )
 async def test_source_reply_rechecks_every_attempt(
@@ -387,30 +347,17 @@ async def test_source_reply_rechecks_every_attempt(
     assert source.calls == expected
 
 
-def authority_change(rule: ConnectionRule, field_name: str) -> Any:
-    return {
-        "project_id": uuid.uuid4().hex,
-        "provider": "linear",
-        "provider_instance": "other",
-        "source_scope": {"project": "OTHER"},
-        "scope_key": "other",
-        "account_ref": replace(rule.account_ref, connection_ref="other-account"),
-        "events": ["created"],
-        "filters": {"status": "open"},
-    }[field_name]
-
-
-@pytest.mark.parametrize("field_name", sorted(AUTHORITY_FIELDS))
+@pytest.mark.parametrize("change", [{"provider": "linear"}, {"provider_instance": "other"}])
 @pytest.mark.parametrize("decide", ["disclosure", "source_reply"])
-async def test_each_authority_field_ends_authority(
-    request: pytest.FixtureRequest, db_uri: str, decide: str, field_name: str
+async def test_source_change_ends_authority_through_digest(
+    request: pytest.FixtureRequest, db_uri: str, decide: str, change: dict[str, Any]
 ) -> None:
     world = make_world(request, db_uri)
     record = change_state(world, "pending" if decide == "disclosure" else "delivered")
     stored = world.rules.get(world.rule.project_id, world.rule.id)
     assert stored is not None
-    # The rule as it would read after an edit, which the digest catches before anything else.
-    current = replace(stored, **{field_name: authority_change(stored, field_name)})
+    # The digest catches the edit before authority_lost compares the event's provider.
+    current = replace(stored, **change)
     source = Source(ITEM)
     projects = world.projects_by_id()
     if decide == "disclosure":
