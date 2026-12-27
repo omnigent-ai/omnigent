@@ -191,6 +191,8 @@ from omnigent.stores.conversation_store import (
     LabelChange,
     LoopSessionSupersededError,
     ProfileHostBinding,
+    ProjectFence,
+    ProjectFenceOptions,
     ProjectTextRefreshPage,
     SessionActivity,
     SessionConnectivity,
@@ -234,6 +236,11 @@ from omnigent.stores.host_store import (
     host_has_bindings_in_session,
     host_is_live,
     lock_host_for_binding,
+)
+from omnigent.stores.project_store import ProjectAdmissionError, require_project_admission
+from omnigent.stores.project_store.sqlalchemy_store import (
+    decode_config,
+    require_project_for_filing,
 )
 from omnigent.stores.sandbox_profile_store import (
     PROFILE_LABEL_KEYS,
@@ -2310,6 +2317,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Create a new conversation in the database.
@@ -2496,6 +2505,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
             def insert_metadata(meta_sess: Session) -> SqlConversationMetadata:
+                if fence_project:
+                    require_project_for_filing(meta_sess, project_id, fence_project=fence_project)
                 lock_host_for_binding(meta_sess, host_id)
                 previous = (
                     meta_sess.get(SqlConversationMetadata, (current_workspace_id(), new_id))
@@ -4230,7 +4241,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         return families
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        fence_project: ProjectFence = False,
     ) -> None:
         source = self.get_conversation(source_id)
         if source is None:
@@ -4301,6 +4318,10 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             leaving: list[str] = []
+            if fence_project:
+                require_project_for_filing(
+                    session, source.project_id, fence_project=fence_project, inherited=True
+                )
             lock_ids = {family_id}
             if move_existing:
                 lock_ids.update(
@@ -4318,6 +4339,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if source_meta is None or target_meta is None:
                 raise ConversationNotFoundError(source_id if source_meta is None else session_id)
+            # A moved source would admit under a project whose fence we did not lock.
+            if fence_project and source_meta.project_id != source.project_id:
+                raise OmnigentError("Sibling source changed projects", code=ErrorCode.CONFLICT)
             with self._profile_label_session(session) as labels_session:
                 source_row = labels_session.get(
                     SqlConversation, (current_workspace_id(), source_id), with_for_update=True
@@ -4419,12 +4443,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             run_write_transaction(self._session_immediate, "copy_sibling_labels", finish_labels)
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        fence_project: ProjectFence = False,
     ) -> None:
         if source_id == session_id:
             return
         if source_id is not None:
-            self.add_new_sibling(source_id, session_id, user_id=user_id, move_existing=True)
+            fence_options: ProjectFenceOptions = (
+                {"fence_project": fence_project} if fence_project else {}
+            )
+            self.add_new_sibling(
+                source_id, session_id, user_id=user_id, move_existing=True, **fence_options
+            )
             return
         source = self.get_conversation(session_id)
         if source is None:
@@ -4518,6 +4552,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -4537,6 +4573,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         if source.family_id is None:
 
             def move_standalone(session: Session) -> bool:
+                if fence_project:
+                    require_project_for_filing(session, project_id, fence_project=fence_project)
                 result = session.execute(
                     update(SqlConversationMetadata)
                     .where(
@@ -4579,6 +4617,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         def write(session: Session) -> bool:
+            if fence_project:
+                require_project_for_filing(session, project_id, fence_project=fence_project)
             self._lock_session_family(session, family_id)
             ids = family_members(session)
             with self._profile_label_session(session) as labels_session:
@@ -10159,6 +10199,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        fence_project: ProjectFence = False,
     ) -> CreatedSession:
         """
         Insert a conversation row and session-scoped agent.
@@ -10217,6 +10258,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``parent_conversation_id`` is set but no such
             conversation exists.
         """
+        fence_options: ProjectFenceOptions = (
+            {"fence_project": fence_project} if fence_project else {}
+        )
         return self._create_session_with_agent_with_id(
             generate_conversation_id(),
             agent_id=agent_id,
@@ -10236,6 +10280,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             host_id=host_id,
             inference_snapshot=inference_snapshot,
             created_by=created_by,
+            **fence_options,
         )
 
     def _create_session_with_agent_with_id(
@@ -10259,6 +10304,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        fence_project: ProjectFence = False,
     ) -> CreatedSession:
         """Body of :meth:`create_session_with_agent` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -10329,6 +10375,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         def insert_metadata(
             session: Session,
         ) -> tuple[SqlConversationMetadata, SqlAgent]:
+            if fence_project:
+                require_project_for_filing(session, project_id, fence_project=fence_project)
             lock_host_for_binding(session, host_id)
             agent_row = _new_session_agent_row(
                 created_by=created_by,
@@ -10405,6 +10453,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
         max_copied_items: int | None = None,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -10580,6 +10629,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             copy has more than *max_copied_items* items, if
             *before_item_id* names no source item, or if both are set.
         """
+        fence_options: ProjectFenceOptions = (
+            {"fence_project": fence_project} if fence_project else {}
+        )
         return self._fork_conversation_with_id(
             conversation_id or generate_conversation_id(),
             source_conversation_id,
@@ -10613,6 +10665,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             side_chat_parent_id=side_chat_parent_id,
             forked_by_owner=forked_by_owner,
             max_copied_items=max_copied_items,
+            **fence_options,
         )
 
     def _fork_conversation_with_id(
@@ -10650,6 +10703,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
         max_copied_items: int | None = None,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """Body of :meth:`fork_conversation` under a caller-supplied
         ``conversation_id``. The public method generates a fresh id; this seam
@@ -10667,6 +10721,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             source_meta_ref: SqlConversationMetadata | None = meta_sess.get(
                 SqlConversationMetadata, (current_workspace_id(), source_conversation_id)
             )
+            if fence_project and project_id is not None:
+                project = meta_sess.get(SqlProject, (current_workspace_id(), project_id))
+                if project is None:
+                    raise ProjectAdmissionError("Project not found", code=ErrorCode.NOT_FOUND)
+                if not callable(fence_project) or fence_project(project.user_id):
+                    require_project_admission(decode_config(project.config))
 
         if copy_inference_snapshot:
             _validate_inference_snapshot(
@@ -11280,7 +11340,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Write fork metadata (and cloned agent if any) to the Omnigent DB.
         def insert_metadata(
             meta_sess: Session,
+            destination_project_id: str | None = project_id,
+            *,
+            check_admission: bool = True,
         ) -> SqlConversationMetadata:
+            if fence_project and check_admission:
+                require_project_for_filing(
+                    meta_sess, destination_project_id, fence_project=fence_project
+                )
             fork_meta = SqlConversationMetadata(
                 id=new_conv_id,
                 kind=encoded_default_kind,
@@ -11290,7 +11357,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if source_meta_ref and copy_inference_snapshot
                     else None
                 ),
-                project_id=project_id,
+                project_id=destination_project_id,
                 side_chat_parent_id=side_chat_parent_id,
             )
             if continue_source:
@@ -11331,11 +11398,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             return fork_meta
 
-        fork_meta = run_write_transaction(
-            self._session_immediate,
-            "insert_fork_metadata",
-            insert_metadata,
-        )
+        try:
+            fork_meta = run_write_transaction(
+                self._session_immediate,
+                "insert_fork_metadata",
+                insert_metadata,
+            )
+        except ProjectAdmissionError:
+            # A destination refusal after copying must not discard the fork's history.
+            fork_meta = run_write_transaction(
+                self._session_immediate,
+                "insert_fork_metadata",
+                lambda session: insert_metadata(session, None, check_admission=False),
+            )
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
 
