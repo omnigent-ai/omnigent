@@ -187,7 +187,6 @@ function serve({
     taskCreates: [] as Record<string, unknown>[],
     taskEdits: [] as Record<string, unknown>[],
     refuseTasks: false,
-    taskActionConflict: null as string | null,
     cloneConflict: null as string | null,
     shareConflict: null as string | null,
     runConflict: "This watcher is being repaired; retry when repair finishes.",
@@ -288,12 +287,6 @@ function serve({
     }
     if (path.startsWith("/v1/scheduled-tasks/") && path.endsWith("/clone") && method === "POST")
       return json({ error: { code: "conflict", message: state.cloneConflict } }, 409);
-    if (
-      path.startsWith("/v1/scheduled-tasks/") &&
-      ["PATCH", "DELETE"].includes(method) &&
-      state.taskActionConflict
-    )
-      return json({ error: { code: "conflict", message: state.taskActionConflict } }, 409);
     if (path.startsWith("/v1/scheduled-tasks/") && path.endsWith("/run") && method === "POST")
       return json({ error: { code: "conflict", message: state.runConflict } }, 409);
     if (path.startsWith("/v1/scheduled-tasks/") && method === "GET") {
@@ -3908,6 +3901,13 @@ it.each([
     ownership,
     viewerRole: "viewer",
   })),
+  ...(["menu", "context"] as const).map((surface) => ({
+    provider: "jira" as const,
+    surface,
+    state: "active",
+    ownership: "verified",
+    viewerRole: "viewer",
+  })),
 ])(
   "locks $ownership $provider actions on $surface for $viewerRole when $state without extra reads",
   async ({ provider, surface, state, ownership, viewerRole }) => {
@@ -3934,12 +3934,16 @@ it.each([
     });
     await screen.findByTestId(detail ? "task-detail-page" : "scheduled-task-row");
     await waitFor(() => expect(view.client.isFetching()).toBe(0));
-    expect(screen.queryByText(/This automation is (run|managed) by/)).toBeNull();
+    screen
+      .queryAllByText(/This automation is (run|managed) by/)
+      .forEach((node) => expect(node).not.toBeVisible());
     expect(screen.queryByTestId("task-detail-clone")).toBeNull();
     const before = server.requests.length;
     if (surface === "context") fireEvent.contextMenu(screen.getByTestId("scheduled-task-row"));
     else if (!detail) fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
-    expect(screen.queryByText(/This automation is (run|managed) by/)).toBeNull();
+    screen
+      .queryAllByText(/This automation is (run|managed) by/)
+      .forEach((node) => expect(node).not.toBeVisible());
     const actions = [
       "edit",
       "delete",
@@ -3952,6 +3956,14 @@ it.each([
       const control = screen.getByTestId(`${detail ? "task-detail" : "task"}-${action}`);
       if (detail) expect(control).toBeDisabled();
       else expect(control).toHaveAttribute("aria-disabled", "true");
+      if (!detail && provider === "jira" && ownership === "verified" && action === "edit") {
+        control.focus();
+        expect(control).toHaveAccessibleDescription(
+          viewerRole === "owner"
+            ? "This automation is run by the project's Jira connection. Use Connections to pause, resume, repair or disconnect it."
+            : "This automation is run by the project's Jira connection. Ask the project owner to manage it.",
+        );
+      }
       const target = detail ? control.parentElement! : control;
       await user.click(target);
       expect(await screen.findByRole("tooltip")).toBeVisible();
@@ -3962,7 +3974,7 @@ it.each([
         expect(screen.getByRole("tooltip")).not.toHaveTextContent("Connections");
       }
       if (ownership === "unverified" && viewerRole === "owner")
-        expect(screen.getByText(MANAGED_CONNECTION_MESSAGE)).toBeVisible();
+        expect(screen.getByRole("tooltip")).toHaveTextContent(MANAGED_CONNECTION_MESSAGE);
       await user.keyboard("{Escape}");
       if (
         provider === "jira" &&

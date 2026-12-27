@@ -326,9 +326,17 @@ function TaskMenuItem({
   children: ReactNode;
 }) {
   const disabled = reason !== undefined;
+  const reasonId = useId();
+  const restricted = disabled && explainOnActivation;
   return (
-    <FactoryWatcherAction restricted={disabled && explainOnActivation} reason={reason}>
+    <FactoryWatcherAction restricted={restricted} reason={reason}>
+      {restricted && (
+        <span id={reasonId} hidden>
+          {reason}
+        </span>
+      )}
       <Item
+        aria-describedby={restricted ? reasonId : undefined}
         disabled={disabled && !explainOnActivation}
         {...(disabled && explainOnActivation ? { "aria-disabled": true } : {})}
         className={disabled && explainOnActivation ? "cursor-default opacity-50" : undefined}
