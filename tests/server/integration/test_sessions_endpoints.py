@@ -5073,7 +5073,6 @@ async def test_list_sessions_pending_count_for_bound_session_follows_runner_live
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
     prompt_holder: str,
     runner_stamp_age_s: int | None,
     tunnel_on_this_replica: bool,
@@ -5092,7 +5091,6 @@ async def test_list_sessions_pending_count_for_bound_session_follows_runner_live
     :param client: Test HTTP client backed by the real app.
     :param db_uri: The app's DB, opened directly to seed the row the way a
         different replica's live-state write would have.
-    :param monkeypatch: Drops the row-mirror write for the ``"index"`` case.
     :param prompt_holder: ``"row"`` seeds the persisted count; ``"index"``
         seeds only this replica's in-memory index.
     :param runner_stamp_age_s: Age of the ``runner_last_seen`` stamp in
@@ -5101,6 +5099,7 @@ async def test_list_sessions_pending_count_for_bound_session_follows_runner_live
     :param expected_count: The listed pending count.
     """
     from omnigent.runtime import pending_elicitations
+    from omnigent.server import session_live_state
 
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
@@ -5113,11 +5112,15 @@ async def test_list_sessions_pending_count_for_bound_session_follows_runner_live
     if prompt_holder == "row":
         store.set_pending_elicitation_count(session_id, 2)
     else:
-        monkeypatch.setattr(pending_elicitations, "_count_persist_hook", None)
         pending_elicitations.record_publish(
             session_id,
             {"type": "response.elicitation_request", "elicitation_id": "elicit_offline"},
         )
+        session_live_state.submit("drain", lambda: None).result(timeout=10)
+        conversation = store.get_conversation(session_id)
+        assert conversation is not None and conversation.pending_elicitation_count == 1
+        # A lost row-mirror write leaves the prompt only in this replica's index.
+        store.set_pending_elicitation_count(session_id, 0)
     if runner_stamp_age_s is not None:
         store.touch_runner_liveness([runner_id], int(time.time()) - runner_stamp_age_s)
     if tunnel_on_this_replica:
