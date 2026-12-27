@@ -1222,7 +1222,8 @@ def _mount_automations(app: FastAPI, *, auth_provider: AuthProvider | None = Non
         )
         for action in ("edit", "delete", "run")
     ]
-    + [pytest.param("off", {"session_mode": "new"}, id="off-new-session")],
+    + [pytest.param("off", {"session_mode": "new"}, id="off-new-session")]
+    + [("lead-agent", action) for action in ("edit", "delete")],
 )
 async def test_generated_watcher_mutations_belong_to_settings(
     make: Any, db_uri: str, mode: str, change: Any
@@ -1234,7 +1235,7 @@ async def test_generated_watcher_mutations_belong_to_settings(
     app, client, project, binding, task = await _manager(make)
     tasks, factory = app.state.scheduled_task_store, app.state.factory
     headers = {}
-    if mode == "scoped-agent":
+    if mode in {"scoped-agent", "lead-agent"}:
         from omnigent.runner.identity import (
             ORCHESTRATION_SOURCE_HEADER,
             RUNNER_TUNNEL_TOKEN_HEADER,
@@ -1252,6 +1253,12 @@ async def test_generated_watcher_mutations_belong_to_settings(
             ORCHESTRATION_SOURCE_HEADER: source.id,
             RUNNER_TUNNEL_TOKEN_HEADER: token,
         }
+        if mode == "lead-agent":
+            from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+            from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+            conversations.set_labels(source.id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+            task = tasks.update(task.id, session_id=source.id, project_id=project)
     if mode.startswith("ordinary"):
         task = tasks.update(task.id, prompt="Ordinary scheduled work")
     if mode == "missing-binding":
@@ -1314,9 +1321,13 @@ async def test_generated_watcher_mutations_belong_to_settings(
             for sql in statements
             if sql.lstrip().upper().startswith("SELECT") and "beta_factory_docs" in sql
         ]
-        guarded = mode in ("generated", "opted-out", "damaged-binding", "unsupported-binding") or (
-            mode == "missing-binding" and operation == "run"
-        )
+        guarded = mode in (
+            "generated",
+            "opted-out",
+            "damaged-binding",
+            "unsupported-binding",
+            "lead-agent",
+        ) or (mode == "missing-binding" and operation == "run")
         if mode == "scoped-agent":
             # The watcher's continuation is unfiled, so a project agent sees it as missing.
             assert (response.status_code, len(reads)) == (404, 0), response.text
@@ -1906,7 +1917,7 @@ async def test_a_connected_repair_carries_the_checkpoint_into_the_first_prompt(
 
 
 # Queries one bound connected poll runs, excluding connection PRAGMAs.
-BOUND_CONNECTED_POLL_STATEMENTS = 47
+BOUND_CONNECTED_POLL_STATEMENTS = 45
 
 
 # Guards the connected-host poll's cost; a reviewer would miss an added per-poll read because

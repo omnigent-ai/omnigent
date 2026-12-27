@@ -33,7 +33,7 @@ from fastapi import APIRouter, WebSocketException, status
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.debug_logging import current_user_id_scope, set_current_user_id
+from omnigent.debug_logging import current_user_id_scope, debug_event, set_current_user_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
     FactoryAccess,
@@ -53,6 +53,8 @@ from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
 
 RESCAN_INTERVAL_S = 4.0
+# An idle socket's rescan wait doubles up to this many intervals, capped at its heartbeat.
+IDLE_RESCAN_MAX_FACTOR = 8
 HEARTBEAT_INTERVAL_S = 30.0
 MAX_WATCHED_TICKETS = 10
 MAX_WATCH_ENTRIES = 2 * MAX_WATCHED_TICKETS
@@ -626,6 +628,17 @@ async def _rescan_seconds(state: Any) -> float | None:
         return RESCAN_INTERVAL_S
 
 
+def _rescan_wait_s(interval: float, factor: int, until_heartbeat: float) -> float:
+    """An idle socket's wait before its next rescan: *factor* intervals, at most to its heartbeat.
+
+    :param interval: The socket's rescan interval, e.g. ``RESCAN_INTERVAL_S``.
+    :param factor: Doubles after each rescan that sent nothing, up to ``IDLE_RESCAN_MAX_FACTOR``.
+    :param until_heartbeat: Seconds from the last rescan until the next heartbeat is due.
+    :returns: Seconds after the last rescan; never less than one *interval*.
+    """
+    return min(interval * factor, max(interval, until_heartbeat))
+
+
 async def _sweep_seconds(state: Any) -> float | None:
     """The deployment's sweep interval, or ``SWEEP_INTERVAL_S``; ``None`` turns it off.
 
@@ -741,7 +754,9 @@ def _read_project(
                 )
             except Exception:
                 _logger.warning(
-                    "Ticket activity sweep read failed; retrying next pass", exc_info=True
+                    "Ticket activity sweep read failed; retrying next pass",
+                    exc_info=True,
+                    extra=debug_event("factory_activity_sweep_read_failed", project_id=project_id),
                 )
                 continue
             read.update(batch)
@@ -841,7 +856,11 @@ class TicketSweep:
             try:
                 await self.sweep()
             except Exception:
-                _logger.warning("Factory updates sweep failed; retrying next pass", exc_info=True)
+                _logger.warning(
+                    "Factory updates sweep failed; retrying next pass",
+                    exc_info=True,
+                    extra=debug_event("factory_updates_sweep_failed"),
+                )
 
     def _take(self) -> list[tuple[tuple[int, str], list[_SweepEntry]]]:
         """This pass's work, within its budgets; takes projects and sockets in turn."""
@@ -996,6 +1015,8 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
         )
         emit_lock = asyncio.Lock()
         last_sent = time.monotonic()
+        # Set by a watch or a frame sent outside the ticker: the rescan returns to one interval.
+        rescan_reset = asyncio.Event()
 
         async def send(frame: dict[str, Any]) -> None:
             nonlocal last_sent
@@ -1029,6 +1050,7 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                     await send({"type": "snapshot", "items": []})
                     if not ignore_tickets and tickets.watch(message):
                         await emit(snapshot=True)
+                        rescan_reset.set()
                 await rejoin()
 
         sweep = _sweep_for(websocket.app.state)
@@ -1107,14 +1129,28 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             interval = await _rescan_seconds(websocket.app.state)
             await follow(interval)
             last_scan = time.monotonic()
+            factor = 1
+
+            def scan_wait() -> float:
+                if interval is None:
+                    return math.inf
+                until_heartbeat = last_sent + HEARTBEAT_INTERVAL_S - last_scan
+                return _rescan_wait_s(interval, factor, until_heartbeat)
+
             while True:
                 # A slow rescan must not hold back the heartbeat the client's watchdog expects.
                 due = min(
-                    math.inf if interval is None else last_scan + interval,
+                    last_scan + scan_wait(),
                     last_sent + HEARTBEAT_INTERVAL_S,
                     read_at + HEARTBEAT_INTERVAL_S,
                 )
-                await asyncio.sleep(max(0.0, due - time.monotonic()))
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(rescan_reset.wait(), max(0.0, due - time.monotonic()))
+                if rescan_reset.is_set():
+                    # The watch or wake that set it just read: the next rescan is one interval on.
+                    rescan_reset.clear()
+                    factor = 1
+                    last_scan = time.monotonic()
                 if time.monotonic() - read_at >= HEARTBEAT_INTERVAL_S:
                     read_at = time.monotonic()
                     interval = await _rescan_seconds(websocket.app.state)
@@ -1130,9 +1166,12 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
                                     await send(frame)
                     await follow(interval)
                 async with emit_lock:
-                    if interval is not None and time.monotonic() - last_scan >= interval:
+                    if interval is not None and time.monotonic() - last_scan >= scan_wait():
+                        sent_before = last_sent
                         await emit()
                         last_scan = time.monotonic()
+                        idle = last_sent == sent_before
+                        factor = min(factor * 2, IDLE_RESCAN_MAX_FACTOR) if idle else 1
                     if time.monotonic() - last_sent >= HEARTBEAT_INTERVAL_S:
                         # Factory off for a settings subscription ends it; the check reads no data.
                         if tickets.settings_subscribed() and not _factory_on_for(runtime, user_id):
@@ -1143,9 +1182,12 @@ def create_updates_router(access: FactoryAccess) -> APIRouter:
             while True:
                 await tickets.wait()
                 async with emit_lock:
+                    sent_before = last_sent
                     # A hint rereads; a sweep's handover is sent without another read.
                     await emit(read=tickets.take_read_needed())
                     await send_project_changes()
+                    if last_sent != sent_before:
+                        rescan_reset.set()
                 await rejoin()
 
         tasks = {asyncio.create_task(run()) for run in (reader, ticker, wakes)}

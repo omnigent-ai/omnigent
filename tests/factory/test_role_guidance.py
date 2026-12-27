@@ -152,6 +152,10 @@ def test_every_role_asks_a_person_right_away_when_blocked(text: str) -> None:
     """Guards that a blocked agent raises needs-human at once instead of stopping quietly."""
     flat = _flat(text)
     for required in (
+        "Before raising, repeating or relaying a merge ask, check the pull request's live state",
+        "If it has merged and the ask only requests that merge, remove needs-human "
+        "and continue the ticket's own steps",
+        "if the ask holds anything else, leave needs-human for the person",
         "Ask right away whenever you can't go on without a person acting",
         "a write a permission check refused",
         "a sign-off or label only a person can set",
@@ -426,8 +430,7 @@ def test_the_helper_section_requires_the_limit_precedence_reread_and_fallback(li
     assert f"That value is current and wins over the {limit} here" in text
     assert f"If the read fails, keep to {limit}." in text
     assert "including your harness's own subagents" in text
-    assert "edit-shared session cannot create independent helper sessions" in text
-    assert "including with `same_host`" in text
+    assert "edit-shared" not in text
     assert "use supported native subagents within existing authority" in text
     assert "keep authorized implementation in the accountable role's session" in text
     assert "The Lead hands substantial work to that role and continues coordinating" in text

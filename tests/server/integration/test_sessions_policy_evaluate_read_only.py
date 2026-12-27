@@ -22,7 +22,7 @@ import pytest
 
 from omnigent.runtime import get_caps
 from omnigent.runtime.caps import RuntimeCaps
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef, Phase
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -175,19 +175,23 @@ def _get_labels(db_uri: str, session_id: str) -> dict[str, str]:
 # ── Tests ────────────────────────────────────────────────────────
 
 
+# Comment is stored as 5, above Edit's 2, but can't edit.
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_COMMENT], ids=["read", "comment"])
 async def test_read_only_caller_gets_verdict_but_no_label_mutation(
     auth_client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
     db_uri: str,
+    level: int,
 ) -> None:
     """
-    A LEVEL_READ collaborator receives the policy verdict but session
+    A collaborator below Edit receives the policy verdict but session
     labels are NOT persisted.
 
     The label-writing policy returns ``set_labels: {"evaluated": "true"}``.
-    The LEVEL_READ caller sees ALLOW in the response, but the session's
-    persisted ``conversation_labels`` remains empty afterward. This
-    verifies the ``read_only`` guard in the route and the engine.
+    A LEVEL_READ or LEVEL_COMMENT caller sees ALLOW in the response, but
+    the session's persisted ``conversation_labels`` remains empty
+    afterward. This verifies the ``read_only`` guard in the route and the
+    engine.
     """
     labeling_policy = FunctionPolicySpec(
         name="admin__labeler",
@@ -208,8 +212,8 @@ async def test_read_only_caller_gets_verdict_but_no_label_mutation(
     agent = await create_test_agent(auth_client, user=OWNER)
     session_id = await _create_session_as(auth_client, OWNER, agent["id"])
 
-    # Grant LEVEL_READ to reader.
-    _grant_access(db_uri, READER, session_id, LEVEL_READ)
+    # Grant the sub-Edit level to reader.
+    _grant_access(db_uri, READER, session_id, level)
 
     # Snapshot labels before.
     labels_before = _get_labels(db_uri, session_id)
@@ -228,7 +232,7 @@ async def test_read_only_caller_gets_verdict_but_no_label_mutation(
     # Labels must NOT have been persisted.
     labels_after = _get_labels(db_uri, session_id)
     assert labels_after.get("evaluated") is None, (
-        "LEVEL_READ caller must not mutate session labels via policy evaluate"
+        f"level {level} caller must not mutate session labels via policy evaluate"
     )
 
 
