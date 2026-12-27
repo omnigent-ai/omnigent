@@ -22,6 +22,7 @@ from omnigent.harnesses.claude_native.bridge import (
     record_hook_event,
 )
 from tests.harnesses.claude_native.forwarder._support import (
+    _ForwarderClock,
     _get_recorded_request,
     _seed_subagent_on_disk,
     _start_recording_server_with_responses,
@@ -1474,6 +1475,101 @@ async def test_subagent_start_drop_writes_dead_letter(tmp_path: Path) -> None:
     assert record["event_type"] == "external_subagent_start"
     assert record["payload"]["subagent_id"] == "dlstart1"
     assert record["payload"]["agent_type"] == "Explore"
+
+
+@pytest.mark.asyncio
+async def test_a_start_given_up_after_its_budget_is_tried_again_by_the_next_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start given up after its retry budget stays parked for the rest of the run, even
+    as the state is re-read from disk, and the next run registers it. A rejected start
+    stays parked for good."""
+    clock = _ForwarderClock()
+    monkeypatch.setattr(forwarder, "time", clock)
+    forwarder._reset_forward_health()
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("", encoding="utf-8")
+    parent_transcript = None
+    for subagent_id in ("budget1", "reject1"):
+        seeded = _seed_subagent_on_disk(
+            transcript_path=transcript_path,
+            subagent_id=subagent_id,
+            agent_type="Explore",
+            description=f"{subagent_id} start flow",
+            tool_use_id=f"toolu_{subagent_id}",
+        )
+        parent_transcript = parent_transcript or seeded
+    # budget1 spawns a child of its own, which can only attach once budget1 registers.
+    _seed_subagent_on_disk(
+        transcript_path=transcript_path,
+        subagent_id="child1",
+        agent_type="Explore",
+        description="child1 start flow",
+        tool_use_id="toolu_child1",
+        spawn_transcript_path=parent_transcript,
+    )
+    starts: list[str] = []
+    healthy = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        if not isinstance(body, dict) or body.get("type") != "external_subagent_start":
+            return httpx.Response(202, json={})
+        subagent_id = body["data"]["subagent_id"]
+        starts.append(subagent_id)
+        if subagent_id == "reject1":
+            return httpx.Response(400, json={"error": "nope"})
+        if healthy:
+            return httpx.Response(200, json={"child_session_id": f"conv_child_{subagent_id}"})
+        return httpx.Response(500, json={"detail": "Internal Server Error"})
+
+    async def forward_once(
+        start_tracker: forwarder._PostRetryTracker,
+    ) -> forwarder.SubagentForwardState:
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), base_url="http://ap"
+        ) as client:
+            return await forwarder._forward_available_subagents(
+                client=client,
+                parent_session_id="conv_parent",
+                bridge_dir=bridge_dir,
+                transcript_path=transcript_path,
+                # Re-read every pass, as the forwarder loop does.
+                state=forwarder._read_subagent_forward_state(bridge_dir),
+                agent_name="claude-native-ui",
+                start_retry_tracker=start_tracker,
+                item_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+                status_retry_tracker=forwarder._PostRetryTracker(base_delay_s=0.0),
+            )
+
+    tracker = forwarder._PostRetryTracker(
+        base_delay_s=0.0, max_delay_s=0.0, max_permanent_attempts=1, transient_budget_s=0.5
+    )
+    for _ in range(2):
+        await forward_once(tracker)
+        # Other posts get through for the next second.
+        tracker.clear("other")
+        clock.now += 1.0
+        tracker.clear("other")
+        clock.now += 1.0
+    parked = forwarder._read_subagent_forward_state(bridge_dir).subagents
+    assert parked["budget1"].child_conversation_id == ""
+    assert parked["reject1"].child_conversation_id == ""
+    assert parked["child1"].child_conversation_id == ""  # parked with its parent
+    posted = len(starts)
+    await forward_once(tracker)
+    assert len(starts) == posted, "a parked start was re-posted in the same run"
+
+    monkeypatch.setattr(forwarder, "_FORWARDER_RUN_ID", "the-next-run")
+    healthy = True
+    registered = (await forward_once(forwarder._PostRetryTracker(base_delay_s=0.0))).subagents
+    forwarder._reset_forward_health()
+    assert starts[posted:] == ["budget1", "child1"]
+    assert registered["budget1"].child_conversation_id == "conv_child_budget1"
+    assert registered["child1"].child_conversation_id == "conv_child_child1"
+    assert registered["reject1"].child_conversation_id == ""
 
 
 @pytest.mark.asyncio

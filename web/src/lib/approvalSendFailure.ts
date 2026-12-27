@@ -1,7 +1,7 @@
 import { ApiError } from "@/lib/sessionsApi";
 
 /** Why an answer to a pending prompt didn't reach the server. */
-export type ApprovalSendFailureReason = "offline" | "forbidden" | "failed";
+export type ApprovalSendFailureReason = "offline" | "forbidden" | "failed" | "in_flight";
 
 /** A verdict the server didn't take. The card keeps it so Retry can send it again. */
 export interface ApprovalSendFailure {

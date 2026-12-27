@@ -33,11 +33,13 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from omnigent.entities import Conversation
 from omnigent.errors import OmnigentError
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY as CREATED_BY_SESSION_LABEL,
 )
 from omnigent.stores.conversation_store import runner_seen_is_fresh
+from omnigent.util.session_lifecycle import is_session_closed
 
 # Delivered but not started within this long: the message did not reach a turn.
 START_GRACE_S = 120
@@ -354,29 +356,79 @@ class SessionStateReader:
         can_read: Callable[[str], bool],
         user_id: str | None = None,
         can_take_actions: Callable[[str], bool] | None = None,
+        can_take_home: Callable[[Any, bool], bool] | None = None,
+        *,
+        can_take_actions_with_project: Callable[[str, str], bool] | None = None,
+        conversation_cache: dict[str, Conversation | None] | None = None,
     ) -> None:
         """
         :param can_take_actions: Whether a readable session may also do the caller's space
             actions: its agent's space calls must be allowed, so on a server with sharing
-            it is one the caller owns and hasn't shared with edit access. ``None`` allows any
-            readable session.
+            it is one the caller owns and hasn't shared with edit or comment access. ``None``
+            allows any readable session.
+        :param can_take_home: The same test for a conversation already loaded with the labels
+            :meth:`home_eligible` needs, on a bounded read. ``None`` falls back to
+            ``can_take_actions``.
+        :param can_take_actions_with_project: The action check with a project verified by this
+            request not to share input with others. ``None`` falls back to ``can_take_actions``.
+        :param conversation_cache: Request-local rows including the lifecycle, creator and
+            task-error labels progress reads. ``None`` keeps independent store reads.
         """
         self._store = conversation_store
         self._can_read = can_read
         self._user_id = user_id
         self._can_take_actions = can_take_actions
+        self._can_take_home = can_take_home
+        self._can_take_actions_with_project = can_take_actions_with_project
+        self._conversation_cache = conversation_cache
+
+    def _conversations(self, session_ids: list[str]) -> dict[str, Any]:
+        if self._conversation_cache is None:
+            return self._store.get_conversations(session_ids)
+        missing = [
+            identifier for identifier in session_ids if identifier not in self._conversation_cache
+        ]
+        if missing:
+            loaded = self._store.get_conversations(missing)
+            self._conversation_cache.update(
+                (identifier, loaded.get(identifier)) for identifier in missing
+            )
+        return {
+            identifier: row
+            for identifier in session_ids
+            if (row := self._conversation_cache.get(identifier)) is not None
+        }
+
+    def home_eligible(self, conversation: Any, *, project_input_checked: bool = False) -> bool:
+        """Whether the caller may route a Home space's actions to this loaded session.
+
+        Checks the loaded *conversation* without reloading it: archived or closed sessions are
+        refused here, and the read, ownership and sharing checks run in ``can_take_home``.
+        ``project_input_checked`` says the caller already checked the session's project.
+        """
+        if conversation.archived or is_session_closed(
+            conversation.labels, conversation.title, conversation_id=conversation.id
+        ):
+            return False
+        if self._can_take_home is not None:
+            return self._can_take_home(conversation, project_input_checked)
+        return self._can_read(conversation.id) and (
+            self._can_take_actions is None or self._can_take_actions(conversation.id)
+        )
 
     def available(self, session_id: str) -> bool:
         """Whether the session still exists, is not archived and the caller can read it."""
         if not self._can_read(session_id):
             return False
-        conversation = self._store.get_conversations([session_id]).get(session_id)
+        conversation = self._conversations([session_id]).get(session_id)
         return conversation is not None and not getattr(conversation, "archived", False)
 
-    def takes_actions(self, session_id: str) -> bool:
+    def takes_actions(self, session_id: str, *, checked_project_id: str | None = None) -> bool:
         """Whether the session is available and its agent could do the caller's actions."""
         if not self.available(session_id):
             return False
+        if checked_project_id is not None and self._can_take_actions_with_project is not None:
+            return self._can_take_actions_with_project(session_id, checked_project_id)
         return self._can_take_actions is None or self._can_take_actions(session_id)
 
     def read(self, session_ids: Iterable[str]) -> SessionStates:
@@ -390,7 +442,7 @@ class SessionStateReader:
         ]
         if not roots:
             return SessionStates()
-        conversations = dict(self._store.get_conversations(roots))
+        conversations = self._conversations(roots)
         complete = True
         truncated: set[str] = set()
         trees_read: set[str] = set()
@@ -441,14 +493,14 @@ class SessionStateReader:
                     conversations[conversation.id] = conversation
                     read_tree(conversation)
                     found = True
-        connectivity = self._store.get_session_connectivity(list(conversations))
+        # The tree and family reads carry the same bindings and heartbeat as the roots.
         now = int(time.time())
         own_liveness: dict[str, bool] = {}
         hosted: set[str] = set()
-        for session_id, link in connectivity.items():
-            if link.runner_last_seen is not None:
-                own_liveness[session_id] = runner_seen_is_fresh(link.runner_last_seen, now)
-            elif link.runner_id is not None or link.host_id is not None:
+        for session_id, row in conversations.items():
+            if row.runner_last_seen is not None:
+                own_liveness[session_id] = runner_seen_is_fresh(row.runner_last_seen, now)
+            elif row.runner_id is not None or row.host_id is not None:
                 # Bound to a runner or host that hasn't reported in: starting, or gone.
                 hosted.add(session_id)
 

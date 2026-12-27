@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
+import type { PullRequestMentionSource } from "@/lib/pullRequestMentions";
 import type { ReviewThread } from "@/lib/pullRequestReviewThreads";
 import { usePullRequestCommentComposer } from "@/hooks/usePullRequests";
 import { PullRequestCommentForm } from "./PullRequestCommentComposer";
@@ -23,6 +24,7 @@ export interface ReviewThreadContext {
   baseSha?: string;
   loadComments: (thread: ReviewThread) => void;
   loadingComments: string | null;
+  mentions?: PullRequestMentionSource;
 }
 
 export function PullRequestReviewThread({
@@ -138,7 +140,12 @@ export function PullRequestReviewThread({
             </Button>
           )}
           {context.canReply && thread.can_reply && (
-            <PullRequestCommentForm {...composer} account={context.account} inline />
+            <PullRequestCommentForm
+              {...composer}
+              account={context.account}
+              mentions={context.mentions}
+              inline
+            />
           )}
           {(!!composer.draft.body || composer.draft.pending) &&
             (!context.canReply || !thread.can_reply) && (

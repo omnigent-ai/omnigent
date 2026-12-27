@@ -11,11 +11,12 @@ import builtins
 import json
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 
 # Sentinel meaning "caller did not supply this argument; leave the column unchanged."
@@ -46,6 +47,58 @@ def decode_mcp_services(raw: str | None) -> tuple[str, ...]:
     if not raw:
         return ()
     return tuple(json.loads(raw))
+
+
+def encode_task_policies(policies: tuple[ScheduledTaskPolicy, ...]) -> str | None:
+    """Serialize a task's policies for its column; empty stores NULL.
+
+    The column holds the compressed value. Both its serialized and its
+    compressed size are limited, checked here on every write path: arguments
+    that compress well would otherwise fit the column and expand on every read.
+    """
+    if not policies:
+        return None
+    # Imported here: runners and hosts import this package and must not load the database.
+    from omnigent.db.compression import encode as compress_text
+    from omnigent.db.db_models import (
+        SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES,
+        SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES,
+    )
+
+    encoded = json.dumps(
+        [
+            {"name": policy.name, "handler": policy.handler}
+            | (
+                {}
+                if policy.factory_params is None
+                else {"factory_params": dict(policy.factory_params)}
+            )
+            for policy in policies
+        ],
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    too_large = len(encoded.encode("utf-8")) > SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES
+    stored = None if too_large else compress_text(encoded)
+    if too_large or (
+        stored is not None and len(stored) > SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES
+    ):
+        raise OmnigentError(
+            "The automation's policies are too large to save", code=ErrorCode.INVALID_INPUT
+        )
+    return encoded
+
+
+def decode_task_policies(raw: str | None) -> tuple[ScheduledTaskPolicy, ...]:
+    """Read a task's policies column back; NULL is no policies."""
+    if not raw:
+        return ()
+    return tuple(
+        ScheduledTaskPolicy(
+            name=item["name"], handler=item["handler"], factory_params=item.get("factory_params")
+        )
+        for item in json.loads(raw)
+    )
 
 
 # How :meth:`ScheduledTaskStore.adopt_session` resolved: the task now continues
@@ -90,8 +143,7 @@ class ScheduledTaskStore(ABC):
     """
     Abstract base for scheduled-task persistence.
 
-    Manages the lifecycle of scheduled tasks (CRUD) and their run history. The
-    ``list_active`` read path returns active tasks ordered by ``(created_at, id)``.
+    Manages the lifecycle of scheduled tasks (CRUD) and their run history.
     """
 
     def __init__(self, storage_location: str) -> None:
@@ -156,6 +208,7 @@ class ScheduledTaskStore(ABC):
         permission_mode: str | None = None,
         mcp_services: tuple[str, ...] = (),
         max_cost_usd: float | None = None,
+        policies: tuple[ScheduledTaskPolicy, ...] = (),
         notifications: bool = True,
         max_retries: int = 0,
         overlap_mode: str = "allow",
@@ -194,6 +247,7 @@ class ScheduledTaskStore(ABC):
             (Claude Code), e.g. ``"acceptEdits"``.
         :param mcp_services: MCP service names every fired session starts with.
         :param max_cost_usd: Optional per-firing cost budget in USD.
+        :param policies: Policies every session a run starts is given.
         :param notifications: Whether the sessions the task's runs start notify
             ``user_id``; ``False`` starts them muted.
         :param max_retries: How many times a run whose startup failed before
@@ -284,6 +338,21 @@ class ScheduledTaskStore(ABC):
         """
         ...
 
+    @abstractmethod
+    def list_owner_page(
+        self,
+        owner_user_id: str | None,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 100,
+        kinds: Collection[str] | None = None,
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None, int]:
+        """Return live tasks, a raw-page cursor, and examined rows (including deleted).
+
+        A full raw page may have a continuation even when no more rows remain.
+        """
+        ...
+
     def list_inbox_failures(
         self,
         *,
@@ -319,25 +388,15 @@ class ScheduledTaskStore(ABC):
         return [], None
 
     @abstractmethod
-    def list_active(self) -> builtins.list[ScheduledTask]:
-        """
-        List active scheduled tasks ordered by ``created_at ASC, id ASC``.
-
-        Returns only tasks in the ``active`` state.
-
-        :returns: List of :class:`ScheduledTask` instances in state ``active``.
-        """
-        ...
-
-    @abstractmethod
     def list_active_all_workspaces(self) -> builtins.list[ScheduledTask]:
         """
         List active scheduled tasks across every workspace.
 
         Scheduler startup runs outside a request workspace scope, so it cannot
         rely on ``current_workspace_id()`` without missing tenant-scoped rows.
+        The scheduler arms each task independently, so the order is unspecified.
 
-        :returns: Active tasks ordered by ``workspace_id, created_at, id``.
+        :returns: Every active task, each once.
         """
         ...
 
@@ -356,6 +415,7 @@ class ScheduledTaskStore(ABC):
         permission_mode: str | None = _UNSET,
         mcp_services: tuple[str, ...] | None = None,
         max_cost_usd: float | None = _UNSET,
+        policies: tuple[ScheduledTaskPolicy, ...] | None = None,
         notifications: bool | None = None,
         max_retries: int | None = None,
         overlap_mode: str | None = None,
@@ -390,7 +450,7 @@ class ScheduledTaskStore(ABC):
         triggered; an explicit ``None`` removes the trigger, so the task runs on
         its rule again. ``mcp_services``
         replaces the task's MCP services (an empty tuple clears them); ``None``
-        leaves them unchanged.
+        leaves them unchanged. ``policies`` replaces the task's policies the same way.
 
         Passing ``agent_id`` rebinds the task to a different agent, which
         switches the harness its future firings run. The fire path reads
@@ -537,6 +597,43 @@ class ScheduledTaskStore(ABC):
         """
         del task, now, trigger_key, host_id, max_runs_per_minute
         return "inactive"
+
+    def record_event_runs(
+        self,
+        task: ScheduledTask,
+        *,
+        events: Sequence[tuple[str, int]],
+        now: int,
+        max_runs_per_minute: int,
+    ) -> dict[str, EventRunOutcome]:
+        """Record pending runs for several events of one task together.
+
+        As :meth:`record_event_run` for each event, in one write under the task lock:
+        each event still gets its own run, keyed by its occurrence key, and the
+        per-minute cap counts the batch, so events past it are ``"rate_limited"``. Once
+        the write records a run, the task's finished event runs beyond its newest few
+        hundred are deleted. A task that is no longer active, or that changed since
+        *task* was read, records none of them (``"inactive"`` or ``"stale"`` for all).
+
+        :param task: The matched task, as listed.
+        :param events: Each event's occurrence key and the Unix epoch seconds it was
+            matched at, which becomes its run's ``scheduled_at``.
+        :param now: Unix epoch seconds the batch is recorded at, which the cap counts from.
+        :param max_runs_per_minute: The task's per-minute cap on runs.
+        :returns: Each key's outcome. This default records them one at a time.
+        """
+        from omnigent.server.scheduled.schedule import occurrence_host_id
+
+        return {
+            key: self.record_event_run(
+                task,
+                now=now,
+                trigger_key=key,
+                host_id=occurrence_host_id(task, key),
+                max_runs_per_minute=max_runs_per_minute,
+            )
+            for key, _ in events
+        }
 
     def get_default_timezone(self, user_id: str | None) -> str | None:
         """
@@ -800,12 +897,12 @@ class ScheduledTaskStore(ABC):
         scheduled_task_ids: builtins.list[str],
     ) -> dict[str, str]:
         """
-        Return each task's MOST RECENT run status in one query, reading one run per task.
+        Return each task's MOST RECENT run status, reading one run per task.
 
         Powers the Tasks-list completion badge: the route resolves the owner's
         tasks, then this returns ``{task_id: status}`` for the single latest run
-        per task, so a page of N tasks costs ONE query instead of N per-row
-        ``/runs`` fetches. A task with no runs is simply absent from the map (the
+        per task, so a page of N tasks costs one query per 500 tasks instead of N
+        per-row ``/runs`` fetches. A task with no runs is simply absent from the map (the
         caller renders "never run").
 
         "Latest" uses the same ``(scheduled_at DESC, id DESC)`` ordering as

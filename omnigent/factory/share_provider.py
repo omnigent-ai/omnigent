@@ -12,7 +12,7 @@ owner-only access and turning it back on restores the grants.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from sqlalchemy import and_, delete, select
@@ -34,7 +34,7 @@ from omnigent.db.utils import (
     now_epoch,
     run_write_transaction,
 )
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, parse_id
 from omnigent.factory.project_settings import (
@@ -43,6 +43,7 @@ from omnigent.factory.project_settings import (
 )
 from omnigent.factory.seen import seen_key
 from omnigent.factory.ticket_store import DELETE_BATCH
+from omnigent.stores.project_store import APPROVAL_MEMBERSHIP
 from omnigent.stores.project_store.access import (
     GRANTABLE_LEVELS,
     LEVEL_MANAGE,
@@ -51,10 +52,21 @@ from omnigent.stores.project_store.access import (
     Page,
     session_level_via_project,
 )
-from omnigent.stores.project_store.sqlalchemy_store import decode_config
+from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
 
 SHARE_PAGE_MAX = 100
 _USER_ID_MAX_CHARS = 128
+
+
+def _membership_changed(row: SqlProject) -> None:
+    """Invalidate delegated decisions atomically without opening sealed policy or growing it."""
+    from uuid import uuid4
+
+    config = decode_config(row.config)
+    if APPROVAL_MEMBERSHIP in config:
+        config[APPROVAL_MEMBERSHIP] = uuid4().hex
+        row.config = encode_config(config, seal=False, enforce_limit=False)
+        row.updated_at = now_epoch()
 
 
 def _page_limit(limit: int) -> int:
@@ -166,6 +178,10 @@ class SqlProjectShareProvider:
             or not self._settings.lead_exists(project.id)
         ):
             return None
+        return self.cleanup_level(project, user_id)
+
+    def level_for_active_project(self, project: Project, user_id: str | None) -> int | None:
+        """Read the grant after the caller verified Factory opt-in and the Lead."""
         return self.cleanup_level(project, user_id)
 
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
@@ -346,6 +362,8 @@ class SqlProjectShareProvider:
                 raise OmnigentError(
                     "A different user ID already uses this share key", code=ErrorCode.CONFLICT
                 )
+            if share is None or share.level != level:
+                _membership_changed(row)
             if share is None:
                 session.add(
                     SqlProjectShare(
@@ -378,6 +396,7 @@ class SqlProjectShareProvider:
                 SqlProjectShare, (current_workspace_id(), row.id, user_id), with_for_update=True
             )
             if share is not None and share.user_id == user_id:
+                _membership_changed(row)
                 session.delete(share)
             key = seen_key(row.id)
             preference = session.get(
@@ -388,8 +407,15 @@ class SqlProjectShareProvider:
 
         run_write_transaction(self._session_immediate, "revoke_project_share", write)
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         """Levels on sessions filed in projects that have turned Factory on."""
+        del sessions
         ids = _batch(session_ids)
         if not ids:
             return {}

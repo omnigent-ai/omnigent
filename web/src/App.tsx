@@ -6,16 +6,26 @@ import { useOmnigentPageView } from "@/lib/analytics";
 import { PageLoading, PaneLoading } from "@/components/PageLoading";
 import { ChunkLoadErrorBoundary } from "@/components/ChunkLoadErrorBoundary";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
-import { Outlet, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/routing";
+import {
+  InitialNavigationProvider,
+  type InitialNavigationScope,
+  Outlet,
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "@/lib/routing";
 import { isFeatureEnabled, type FeatureKey } from "@/lib/capabilities";
 import { useProjectKanbanBoardPreference } from "@/lib/projectKanbanPreferences";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useFallbackDocumentTitle } from "@/lib/documentTitle";
 import { AppShell } from "@/shell/AppShell";
 import { FLOATING_COMPOSER_PATH } from "@/lib/floatingComposer/floatingComposerRoute";
 import { isElectronShell } from "@/lib/nativeBridge";
 import { CANVAS_SESSION_ROUTE, CHAT_SESSION_ROUTE } from "@/lib/sessionRoutes";
 import { PROJECT_ID_PARAM } from "@/projectHome/projectHomeNavigation";
 import { ExtensionPageRoute } from "@/extensions/ExtensionPageRoute";
+import { useSpaceNavigationTracker } from "@/spaces/ui/spaceNavigation";
 
 // Bind a page component to its analytics page-view id. Declaring the id here,
 // beside the component, keeps the route table clean and means no route ships
@@ -73,6 +83,12 @@ const FloatingComposerPage = withPageView(
     import("@/shell/floatingComposer/FloatingComposerPage").then((m) => ({
       default: m.FloatingComposerPage,
     })),
+  ),
+);
+const MainSessionPage = withPageView(
+  "main_session",
+  withPaneLoading(
+    lazy(() => import("@/pages/MainSessionPage").then((m) => ({ default: m.MainSessionPage }))),
   ),
 );
 const InboxPage = withPageView(
@@ -311,6 +327,14 @@ function AppRoutes({ basename }: AppProps) {
             }
           />
           <Route path={`${prefix}/inbox`} element={<InboxPage />} />
+          <Route
+            path={`${prefix}/main`}
+            element={
+              <FeatureGatedPage feature="main_session">
+                <MainSessionPage />
+              </FeatureGatedPage>
+            }
+          />
           <Route path={`${prefix}/projects/:projectName`} element={<ProjectHomeRoute />} />
           <Route
             path={`${prefix}/projects/:projectId/:ticketRef`}
@@ -456,13 +480,24 @@ function AppRoutes({ basename }: AppProps) {
   );
 }
 
+// The managed host may unmount the app while its router keeps the page alive.
+const pageNavigationScope: InitialNavigationScope = { hasMounted: false };
+
+export function resetPageNavigationForTesting() {
+  pageNavigationScope.hasMounted = false;
+}
+
 export default function App(props: AppProps = {}) {
   const { pathname } = useLocation();
+  useSpaceNavigationTracker(pathname);
+  useFallbackDocumentTitle();
   return (
-    <ChunkLoadErrorBoundary>
-      <RenderErrorBoundary name="this page" resetKey={pathname}>
-        <AppRoutes {...props} />
-      </RenderErrorBoundary>
-    </ChunkLoadErrorBoundary>
+    <InitialNavigationProvider scope={pageNavigationScope}>
+      <ChunkLoadErrorBoundary>
+        <RenderErrorBoundary name="this page" resetKey={pathname}>
+          <AppRoutes {...props} />
+        </RenderErrorBoundary>
+      </ChunkLoadErrorBoundary>
+    </InitialNavigationProvider>
   );
 }

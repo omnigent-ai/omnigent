@@ -20,6 +20,7 @@ from omnigent.harnesses.claude_native.bridge import (
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from tests.harnesses.claude_native.forwarder._support import (
+    _ForwarderClock,
     _get_recorded_request,
     _start_recording_server,
 )
@@ -448,6 +449,79 @@ async def test_forwarder_drops_poison_item_after_bounded_permanent_retries(
     assert record["event_type"] == "external_conversation_item"
     assert record["reason"] == "permanent HTTP failure after retries"
     assert record["payload"]["item_type"] == "message"
+
+
+@pytest.mark.parametrize(
+    ("failure", "ambiguous"),
+    [("read_timeout", True), ("connect_error", False), ("http_500", False)],
+)
+async def test_a_transient_give_up_says_whether_the_server_may_have_the_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, ambiguous: bool
+) -> None:
+    """An item given up after its retry budget is dead-lettered as ambiguously delivered
+    when the request may have reached the server, as after a read timeout, but not after
+    an error status or a connection that never opened."""
+    clock = _ForwarderClock()
+    monkeypatch.setattr(forwarder, "time", clock)
+    forwarder._reset_forward_health()
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "uuid": "stuck-item",
+                "message": {"role": "assistant", "content": "stuck item"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    state = forwarder.TranscriptForwardState(
+        transcript_path=transcript_path,
+        line_cursor=0,
+        byte_offset=0,
+        cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(transcript_path, 0),
+    )
+    retry_tracker = forwarder._PostRetryTracker(
+        base_delay_s=0.0, max_delay_s=0.0, transient_budget_s=0.5
+    )
+
+    def _handle_request(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        if payload["type"] != "external_conversation_item":
+            return httpx.Response(202, json={})
+        if failure == "read_timeout":
+            raise httpx.ReadTimeout("timed out", request=request)
+        if failure == "connect_error":
+            raise httpx.ConnectError("connection refused", request=request)
+        return httpx.Response(500, json={"detail": "Internal Server Error"})
+
+    transport = httpx.MockTransport(_handle_request)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        dedupe = forwarder._ForwardDedupeState()
+        for _ in range(2):
+            state = await forwarder._forward_available_items(
+                client=client,
+                session_id="conv_abc",
+                bridge_dir=bridge_dir,
+                agent_name="claude-native-ui",
+                state=state,
+                retry_tracker=retry_tracker,
+                dedupe=dedupe,
+            )
+            # Other posts get through for the next second.
+            retry_tracker.clear("other")
+            clock.now += 1.0
+            retry_tracker.clear("other")
+            clock.now += 1.0
+    forwarder._reset_forward_health()
+
+    dead_letter = (bridge_dir / "dead_letter.jsonl").read_text("utf-8").splitlines()
+    assert len(dead_letter) == 1
+    record = json.loads(dead_letter[0])
+    assert record["reason"] == "transient HTTP failure after retries"
+    assert record["delivered_ambiguous"] is ambiguous
 
 
 def _session_not_bound_rows(caplog: pytest.LogCaptureFixture) -> list[dict[str, object]]:

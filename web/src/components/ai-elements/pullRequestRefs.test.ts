@@ -1,5 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from "vitest";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import type { PullRequestInfo } from "@/hooks/usePullRequests";
 import {
   PULL_REQUEST_REF,
@@ -210,6 +212,18 @@ describe("splitPullRequestRefs", () => {
     expect(splitPullRequestRefs(text)).toEqual([{ type: "text", value: text }]);
   });
 
+  it.each(["example/repo.test", "docs/project"])(
+    "allows %s only when repository paths are allowlisted",
+    (repository) => {
+      const text = `${repository}#42`;
+      expect(splitPullRequestRefs(text)).toEqual([{ type: "text", value: text }]);
+      const links = splitPullRequestRefs(text, null, { allowRepositoryPaths: true }).flatMap(
+        (node) => (node.type === "link" ? [node.url] : []),
+      );
+      expect(links).toEqual([`${PULL_REQUEST_REF_HREF_PREFIX}${repository}/42`]);
+    },
+  );
+
   it("doesn't hang on a long run of PR lists", () => {
     const text = "PRs 1, ".repeat(20_000);
     expect(splitPullRequestRefs(text).filter((node) => node.type === "link")).toHaveLength(20_000);
@@ -292,6 +306,24 @@ describe("remarkPullRequestRefs", () => {
     expect(tree.children[0].children).toEqual(anchored);
   });
 
+  it.each([
+    ['<code data-note="</code>">#2468</code>', 0],
+    ["see <!-- <code> --> #2468", 1],
+    ["<!-- note --> #2468", 0],
+    ['<div>\n<a href="x"\n\nsee #2468', 0],
+    ["<!--> <a href=x>\n\nsee #2468", 0],
+  ] as const)("respects HTML tokens in %s", (text, count) => {
+    const processor = unified().use(remarkParse).use(remarkPullRequestRefs);
+    const tree = processor.runSync(processor.parse(text));
+    const links: string[] = [];
+    const visit = (node: { type: string; url?: string; children?: unknown[] }) => {
+      if (node.type === "link" && node.url) links.push(node.url);
+      node.children?.forEach((child) => visit(child as Parameters<typeof visit>[0]));
+    };
+    visit(tree);
+    expect(links).toEqual(Array(count).fill(`${PULL_REQUEST_REF_HREF_PREFIX}2468`));
+  });
+
   it("keeps linking after a raw HTML block that closes its own tags", () => {
     const tree = {
       type: "root",
@@ -367,6 +399,31 @@ describe("remarkPullRequestRefs", () => {
       children: [{ type: "paragraph", children: [{ type: "text", value, position }] }],
     };
     remarkPullRequestRefs()(tree, { value: source });
+    const urls = tree.children[0].children.flatMap((node) => ("url" in node ? [node.url] : []));
+    expect(urls).toEqual(linked.map((number) => `${PULL_REQUEST_REF_HREF_PREFIX}${number}`));
+  });
+
+  it.each([
+    ["#42", []],
+    ["owner/repo#42", []],
+    ["PR 12", []],
+    ["#4242.", []],
+    ["PR 1,", []],
+    ["PR 12:", []],
+    ["PR 12/", []],
+    ["PR 12\\", []],
+    ["PR 12-", []],
+    ["#42..", []],
+    ["\\#7 then #42.", []],
+    ["#42...", ["42"]],
+  ])("respects the cut and its lookahead window in %j", (source, linked) => {
+    const value = source.replace(/\\#/g, "#");
+    const position = { start: { offset: 0 }, end: { offset: source.length } };
+    const tree = {
+      type: "root",
+      children: [{ type: "paragraph", children: [{ type: "text", value, position }] }],
+    };
+    remarkPullRequestRefs({ incompleteAt: source.length })(tree, { value: source });
     const urls = tree.children[0].children.flatMap((node) => ("url" in node ? [node.url] : []));
     expect(urls).toEqual(linked.map((number) => `${PULL_REQUEST_REF_HREF_PREFIX}${number}`));
   });

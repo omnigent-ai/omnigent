@@ -46,10 +46,11 @@ from pathlib import Path
 from filelock import FileLock, Timeout
 
 from omnigent.stores.space_store import (
+    _METADATA_FILE,
+    _OWNER_SEGMENT,
     MAX_FILE_BYTES,
     MAX_OWNED_PAGE_SIZE,
     SPACE_ID_PATTERN,
-    CapacityExceeded,
     Conflict,
     CorruptData,
     InvalidInput,
@@ -57,12 +58,21 @@ from omnigent.stores.space_store import (
     Space,
     SpaceFiles,
     SpaceStore,
+    _decode_stored_json,
+    _encode,
+    _space_metadata,
+    _space_record_from_metadata,
+    _user_key,
     validate_relative_path,
+)
+from omnigent.stores.space_store.deadline import (
+    WriteDeadlineExceeded,
+    check_write_fence,
+    unfenced,
 )
 
 # Any store's ID form is read; this store creates 32 hex digits.
 _SPACE_ID = SPACE_ID_PATTERN
-_OWNER_SEGMENT = re.compile(r"s[0-9]{8}")
 _OWNER_SEGMENT_SIZE = 1000
 # How long a remover waits for another to finish with the same record before leaving it.
 _EXCLUSIVE_WAIT_S = 5
@@ -72,9 +82,7 @@ _LOCK_STRIPES = 1024
 _HELD_STRIPES = threading.local()
 # A page cursor: the segment, and the last space ID read in it (none: start of the segment).
 _OWNER_CURSOR = re.compile(rf"({_OWNER_SEGMENT.pattern})/((?:{SPACE_ID_PATTERN.pattern})?)")
-_METADATA_FILE = "space.json"
 _OWNER_HEAD = "head.json"
-_METADATA_KIND = "omnigent.space.v1"
 # A space directory without metadata this old is left over from an interrupted creation.
 _TRASH_ENTRIES_PER_CALL = 2000
 _ORPHAN_AGE_S = 60 * 60
@@ -82,28 +90,6 @@ _ORPHAN_AGE_S = 60 * 60
 _SWEEP_NOTES_PER_STEP = 32
 # Missing owner segments one retirement skips before recording how far it got.
 _HEAD_PROBES_PER_CALL = 8
-
-
-def _user_key(user_id: str, registration: str | None = None) -> str:
-    # A JSON array keeps the parts apart whatever characters a user ID holds.
-    parts = [user_id] if registration is None else [user_id, registration]
-    material = json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
-
-
-def _reject_nonfinite(value: str) -> None:
-    raise ValueError(f"Non-finite JSON number {value}")
-
-
-def _encode(value: dict) -> bytes:
-    try:
-        raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise InvalidInput("Expected a finite JSON object") from exc
-    encoded = raw.encode("utf-8")
-    if len(encoded) > MAX_FILE_BYTES:
-        raise CapacityExceeded("Space file exceeds its size limit")
-    return encoded
 
 
 def _staged(tmp_dir: Path, data: bytes) -> str:
@@ -122,10 +108,13 @@ def _staged(tmp_dir: Path, data: bytes) -> str:
 
 def _replace_file(tmp_dir: Path, target: Path, value: dict) -> None:
     """Write *target* atomically, replacing any previous content."""
+    check_write_fence()
     tmp = _staged(tmp_dir, _encode(value))
     try:
+        # Staging takes time: the replace is the commit, so the fence is checked again here.
+        check_write_fence()
         os.replace(tmp, target)
-    except OSError:
+    except (OSError, WriteDeadlineExceeded):
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
@@ -249,6 +238,9 @@ class LocalSpaceFiles(SpaceFiles):
         return target
 
     def read_json(self, path: str) -> dict:
+        return self.read_json_raw(path)[0]
+
+    def read_json_raw(self, path: str) -> tuple[dict, bytes]:
         target = self._resolve(path)
         try:
             with target.open("rb") as handle:
@@ -257,17 +249,10 @@ class LocalSpaceFiles(SpaceFiles):
             raise NotFound("Space file not found") from None
         except IsADirectoryError:
             raise CorruptData("Expected a space file, found a directory") from None
-        if len(raw) > MAX_FILE_BYTES:
-            raise CorruptData("Space file exceeds its size limit")
-        try:
-            value = json.loads(raw, parse_constant=_reject_nonfinite)
-        except (ValueError, UnicodeDecodeError, RecursionError) as exc:
-            raise CorruptData("Space file is not valid JSON") from exc
-        if not isinstance(value, dict):
-            raise CorruptData("Space file must hold a JSON object")
-        return value
+        return _decode_stored_json(raw), raw
 
     def create_json(self, path: str, value: dict) -> None:
+        check_write_fence()
         target = self._resolve(path)
         if not self._root.is_dir():
             raise self._missing_scope()
@@ -275,6 +260,8 @@ class LocalSpaceFiles(SpaceFiles):
             raise NotFound("Space directory not found")
         tmp = _staged(self._tmp_dir, _encode(value))
         try:
+            # Checked again after staging: the link is the commit. A refusal removes tmp.
+            check_write_fence()
             # A link into a directory a deletion moved away fails here.
             os.link(tmp, target)
         except FileExistsError:
@@ -292,7 +279,9 @@ class LocalSpaceFiles(SpaceFiles):
     def delete_tree(self, path: str) -> None:
         target = self._resolve(path)
         trash = self._tmp_dir.parent / ".trash" / f"tree-{uuid.uuid4().hex}"
+        check_write_fence()
         trash.parent.mkdir(parents=True, exist_ok=True)
+        check_write_fence()  # just before the move: preparing the trash can take time
         # Moved out in one rename, so readers never see a partly removed directory.
         try:
             os.replace(target, trash)
@@ -327,6 +316,7 @@ class LocalSpaceFiles(SpaceFiles):
 
     def mkdirs(self, path: str) -> None:
         self._resolve(path)
+        check_write_fence()
         if self._create_root:
             self._root.mkdir(parents=True, exist_ok=True)
         # One level at a time below the root, never with ``parents``: if a deletion moves
@@ -334,6 +324,7 @@ class LocalSpaceFiles(SpaceFiles):
         current = self._root
         for part in validate_relative_path(path):
             current = current / part
+            check_write_fence()  # each level is a change, and the one before can take time
             try:
                 current.mkdir(exist_ok=True)
             except FileNotFoundError:
@@ -351,6 +342,8 @@ class LocalSpaceFiles(SpaceFiles):
 
 class LocalSpaceStore(SpaceStore):
     """Spaces as JSON files under a local directory (see module docstring)."""
+
+    runs_write_fence = True
 
     def __init__(
         self, storage_location: str, *, maintain: bool = True, read_only: bool = False
@@ -454,39 +447,9 @@ class LocalSpaceStore(SpaceStore):
             raw = files.read_json(_METADATA_FILE)
         except NotFound:
             return None
-        owner, name, created_at = raw.get("owner_id"), raw.get("name"), raw.get("created_at")
-        segment, registration = raw.get("owner_segment"), raw.get("owner_registration")
-        if (
-            raw.get("kind") != _METADATA_KIND
-            or raw.get("id") != space_id
-            or not isinstance(owner, str)
-            or not isinstance(name, str)
-            or not isinstance(created_at, int | float)
-            or not isinstance(segment, str)
-            or _OWNER_SEGMENT.fullmatch(segment) is None
-            or not (registration is None or isinstance(registration, str))
-        ):
-            raise CorruptData("Invalid space metadata")
-        space = Space(
-            id=space_id,
-            owner_id=owner,
-            name=name,
-            created_at=float(created_at),
-            owner_registration=registration,
-        )
-        return space, segment
+        return _space_record_from_metadata(space_id, raw)
 
-    @staticmethod
-    def _metadata(space: Space, segment: str) -> dict:
-        return {
-            "kind": _METADATA_KIND,
-            "id": space.id,
-            "owner_id": space.owner_id,
-            "name": space.name,
-            "created_at": space.created_at,
-            "owner_segment": segment,
-            "owner_registration": space.owner_registration,
-        }
+    _metadata = staticmethod(_space_metadata)
 
     def _new_id(self) -> str:
         """A new space's ID; a subclass may name spaces differently within the contract."""
@@ -531,7 +494,11 @@ class LocalSpaceStore(SpaceStore):
 
     def _write_head(self, owner_dir: Path, first: int, last: int) -> None:
         owner_dir.mkdir(parents=True, exist_ok=True)
-        _replace_file(self._tmp_dir, owner_dir / _OWNER_HEAD, {"first": first, "last": last})
+        # The head belongs to the owner's index, kept under its own lock, not to one space: a
+        # space write's fence does not apply, so retiring a segment after a delete commits can't
+        # fail the delete.
+        with unfenced():
+            _replace_file(self._tmp_dir, owner_dir / _OWNER_HEAD, {"first": first, "last": last})
 
     def _segment_with_room(self, owner_dir: Path) -> str:
         first, last = self._read_head(owner_dir)
@@ -558,13 +525,16 @@ class LocalSpaceStore(SpaceStore):
         owner_dir = self._owner_dir(owner_id, owner_registration)
         # Noted first, so a create that stops before its metadata is found and cleaned up
         # without listing every space (see _sweep).
+        check_write_fence()
         note = self._root / ".creating" / space.id
         note.parent.mkdir(parents=True, exist_ok=True)
         note.touch()
         with self._owner_index(owner_dir):
+            check_write_fence()  # after the wait for the owner's index
             segment = self._segment_with_room(owner_dir)
             (owner_dir / segment).mkdir(parents=True, exist_ok=True)
             directory = self._space_dir(space.id)
+            check_write_fence()
             (directory / "files").mkdir(parents=True)
             _replace_file(
                 self._tmp_dir, directory / _METADATA_FILE, self._metadata(space, segment)
@@ -670,6 +640,8 @@ class LocalSpaceStore(SpaceStore):
             if found is None:
                 return None
             current, segment = found
+            if current.name == name:
+                return current
             renamed = Space(
                 current.id, current.owner_id, name, current.created_at, current.owner_registration
             )
@@ -688,12 +660,15 @@ class LocalSpaceStore(SpaceStore):
         # Moving the directory out first makes the space disappear at once;
         # removing its files can then take as long as it needs.
         trash = self._root / ".trash" / f"{space_id}-{uuid.uuid4().hex}"
+        check_write_fence()
         with self._metadata_lock:
             found = self._read_record(space_id)
             if found is None:
                 return False
             space, segment = found
+            check_write_fence()  # after the wait for the metadata lock
             trash.parent.mkdir(parents=True, exist_ok=True)
+            check_write_fence()  # just before the move: preparing the trash can take time
             try:
                 os.replace(self._space_dir(space_id), trash)
             except FileNotFoundError:

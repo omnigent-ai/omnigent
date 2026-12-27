@@ -117,12 +117,19 @@ describe("parseServerMessage", () => {
       readOnly: true,
       tabControls: false,
       tabRequests: false,
+      designOps: [],
     });
     expect(
       parseServerMessage(
         '{"type":"ready","read_only":false,"tab_controls":true,"tab_requests":true}',
       ),
-    ).toEqual({ type: "ready", readOnly: false, tabControls: true, tabRequests: true });
+    ).toEqual({
+      type: "ready",
+      readOnly: false,
+      tabControls: true,
+      tabRequests: true,
+      designOps: [],
+    });
     expect(parseServerMessage('{"type":"notice","message":"hi"}')).toEqual({
       type: "notice",
       message: "hi",
@@ -141,6 +148,31 @@ describe("parseServerMessage", () => {
     ).toEqual({ type: "notice", message: "no", failed: { action: "new_tab" } });
     expect(parseServerMessage('{"type":"future"}')).toBeNull();
     expect(parseServerMessage("not json")).toBeNull();
+  });
+
+  it("reads the design operations a runner answers, and their results", () => {
+    // Only the operations this build knows; anything else in the list is a newer runner's.
+    expect(
+      parseServerMessage('{"type":"ready","read_only":false,"design_ops":["hit_test","later"]}'),
+    ).toMatchObject({ type: "ready", designOps: ["hit_test"] });
+    expect(parseServerMessage('{"type":"ready","design_ops":"hit_test"}')).toMatchObject({
+      designOps: [],
+    });
+    expect(
+      parseServerMessage('{"type":"design_result","id":"d1","result":"{\\"key\\":\\"e1\\"}"}'),
+    ).toEqual({ type: "design_result", id: "d1", result: '{"key":"e1"}' });
+    expect(parseServerMessage('{"type":"design_result","id":"d2","error":"Gone."}')).toEqual({
+      type: "design_result",
+      id: "d2",
+      error: "Gone.",
+    });
+    // An answer that's neither still settles its request.
+    expect(parseServerMessage('{"type":"design_result","id":"d3","result":7}')).toEqual({
+      type: "design_result",
+      id: "d3",
+      error: "The browser didn't answer.",
+    });
+    expect(parseServerMessage('{"type":"design_result","result":"null"}')).toBeNull();
   });
 
   it("reads a profile status and drops unknown statuses", () => {

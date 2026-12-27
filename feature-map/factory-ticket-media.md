@@ -11,7 +11,7 @@ The ticket's activity shows it as an external link; each create still files a ne
 
 - `inline-creation`: Header and empty-lane New ticket actions open one panel beside
   the mounted board (`ticket=new`). Expand, restore, close and phone layouts use
-  the existing ticket layout. Files and Summary URL state remains available on close.
+  the existing ticket layout. Files and Config URL state remains available on close.
 - `media-editors`: Creation, description edits and comments accept picked, pasted
   or dropped images, supported videos and Markdown or plain-text files. Uploads use
   the existing Factory file routes and size caps. Images and videos insert inline
@@ -24,6 +24,8 @@ The ticket's activity shows it as an external link; each create still files a ne
 - `authenticated-previews`: Ticket Markdown and draft previews resolve only this
   project's Factory files. Metadata and content reads retain project permissions;
   image decoding uses the existing safe image loader and video uses controls.
+- `agent-images`: Agents attach workspace PNG, JPEG, GIF or WebP images to a ticket.
+  The server checks the bytes, and the agent's image output previews inline on the ticket.
 - `recovery`: Pending or failed uploads block submission, including command-enter.
   Save failures preserve text and media links. Retrying a save does not reupload
   media or create an extra ticket. Removing a reference does not delete a file
@@ -31,6 +33,9 @@ The ticket's activity shows it as an external link; each create still files a ne
   the matching draft scope, including outstanding media selections.
 - `completed-result`: Completed tickets show their current final update below the
   description, with loading, absent, unavailable and retry states; reopening hides it.
+- `chat-ticket-references`: Assistant replies in main and side chats link ticket
+  references to that session's Factory project, with summaries on hover or focus.
+  Other chats, user messages, code, authored links and URL text stay unchanged.
 
 ## How to get to it (user POV)
 
@@ -46,6 +51,16 @@ ticket's Attachments section. Its hosted URL uses `?artifact=<file-id>` and reta
 `ticket=<ticket-id>` for a ticket upload. In the viewer, File actions → Copy link
 to file copies that URL, and Open in new tab opens the hosted viewer in a new
 browser tab.
+
+Agents use `sys_files_upload` with a workspace-relative `path`, `factory_project_id`
+and `factory_ticket_id` together. The upload uses the versioned image route,
+`POST /v1/projects/{project_id}/tickets/{ticket_id}/attachments/images/v1`, and returns
+a file ID, URL and image Markdown for a description or comment. Uploading alone
+records the image as a ticket output.
+An agent's non-image file output or saved link shows in the ticket's activity as a
+row named by its title, or its filename, that opens the file in the shared viewer.
+In ticket activity, a comment's ordinary Markdown link to one of the project's files
+opens the same viewer. Modified and middle clicks keep the browser default; links in descriptions are unchanged.
 
 ### Completed-ticket final update
 
@@ -81,10 +96,39 @@ update section to retry; a settings mismatch also refreshes project settings,
 while keeping the open question and drafts. Older settings responses without the
 fingerprint omit this optional section and keep the ordinary panel available.
 
+### Chat ticket references
+
+In main and side chats, `T-<number>` in an assistant message links to the session's
+Factory project. Hover or keyboard focus loads the ticket's title, stage and
+assignee. A normal click or Enter waits for the lookup before opening the ticket.
+Modified and middle clicks before the summary loads do nothing; after the lookup
+finishes they use the browser's normal behavior. An unknown
+number says `No ticket T-<number> in this project` and stays in the chat. Other
+chats and user messages keep plain references. Code, authored links and URL text
+stay unchanged.
+
+Switching routes, closing the message or activating another ticket in any chat
+pane on screen cancels the older pending navigation. Repeated clicks during a
+lookup create one history entry.
+
 ## Driving it with the repro environment
 
 Preconditions: a Factory project with Editor access, and supported images or short
 videos under 50 MB. Reuse the existing project's ticket when verifying edits.
+
+### Chat ticket references
+
+1. In a Factory project's main or side chat, find an assistant reply mentioning
+   an existing ticket, such as `T-1`. Hover or focus it to see the title, stage and
+   assignee, then activate it to open the ticket. Press Back once to return.
+2. Find a reference to an unused number, such as `T-9`. Its summary says
+   `No ticket T-9 in this project`, and activating it keeps the chat open.
+3. In the browser's network tools, temporarily block the ticket-number request
+   for a reference whose summary has not loaded. Focus it to see
+   `Could not load ticket summary`; activation still opens the board. Unblock the
+   request, then close and reopen its tooltip to load the summary.
+
+### Ticket creation and media
 
 - `web/src/projectHome/FactoryTicketBoard.test.tsx`: Existing inline creation,
   draft, permissions and navigation scenarios, plus the three-editor media matrix.
@@ -92,6 +136,8 @@ videos under 50 MB. Reuse the existing project's ticket when verifying edits.
   Markdown references, including code literals and project boundaries.
 - `tests/server/routes/test_factory_file_routes.py`: Existing upload validation
   and attachment scenarios cover bounded video, permission checks and safe download headers.
+- `tests/server/routes/test_factory_agent_images.py`: Agent workspace uploads cover
+  detected image types, ticket outputs, permissions and refusal on older servers.
 - Real server: attach an image and a short video in the inline panel, save it,
   edit the description and comment with media; reload and verify both previews.
 
@@ -136,6 +182,10 @@ interval, encrypted history and query budget.
 
 ## Gotchas
 
+Ticket summaries are cached while the chat's message content stays mounted;
+empty or loading views can reset that cache. A temporary lookup failure still
+allows navigation, and reopening its tooltip retries the summary.
+
 Each file is capped at 50 MB; descriptions remain 3000 characters and comments
 2000, including Markdown references. Media picked before a ticket exists is saved
 in the project's Files and referenced by its description. Uploading does not
@@ -143,3 +193,5 @@ create a ticket. Failed local selections survive panel navigation in the same
 window/query client; after a full reload they must be selected again. Completed
 uploads remain recoverable as saved draft links. Shared chat upload policy and
 Factory activation are unchanged.
+Older servers without the versioned image route refuse agent image uploads; the
+tool does not fall back to a session upload or the ordinary attachment route.

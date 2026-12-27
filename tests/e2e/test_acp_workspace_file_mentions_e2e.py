@@ -16,6 +16,7 @@ import pytest
 import yaml
 
 from tests._helpers.host import isolated_host
+from tests._helpers.polling import poll_until
 
 
 # Both peers must know the flag: an older server omits it, an older host never sends it.
@@ -74,6 +75,12 @@ def test_host_advertises_and_updates_acp_workspace_file_mentions(
         detail_resp = http_client.get(f"/v1/hosts/{host.host_id}")
         assert detail_resp.status_code == 200, detail_resp.text
         assert detail_resp.json()["workspace_file_mentions"] == expected_initial
+
+    # Until its disconnect is saved, the old connection still reads online.
+    poll_until(
+        lambda: http_client.get(f"/v1/hosts/{host_id}").json()["status"] == "offline",
+        timeout_s=30,
+    )
 
     # Flip the flags on the host and reconnect with the same identity.
     initial_cfg_path = tmp_path / "initial" / "home" / ".omnigent" / "config.yaml"

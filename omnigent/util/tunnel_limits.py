@@ -44,6 +44,9 @@ TUNNEL_AUTH_RETRY_JITTER_FRACTION = 0.25
 # Overrides the base, scaling the cap with it, so e2e tests can run the whole schedule.
 TUNNEL_AUTH_RETRY_BASE_ENV_VAR = "OMNIGENT_TUNNEL_AUTH_RETRY_BASE_S"
 
+# uvicorn's websockets protocol, compressing terminal attach output at zlib level 1.
+SERVER_WS_PROTOCOL = "omnigent.server.websocket_protocol:OmnigentWebSocketProtocol"
+
 
 def tunnel_auth_retry_delay_s(refusals: int) -> float | None:
     """Return how long to wait after *refusals* 401/403 tunnel refusals in a row.
@@ -76,6 +79,7 @@ def _tunnel_auth_retry_base_s() -> float:
 class UvicornTunnelKwargs(TypedDict):
     """The uvicorn settings that terminate omnigent tunnels; see :func:`uvicorn_tunnel_kwargs`."""
 
+    ws: str
     ws_max_size: int
     ws_ping_interval: float
     ws_ping_timeout: float
@@ -96,11 +100,16 @@ def uvicorn_tunnel_kwargs() -> UvicornTunnelKwargs:
     only through its own click CLI, which these launchers bypass), so passing
     them in code is the only way to apply the budget.
 
+    ``ws`` selects :data:`SERVER_WS_PROTOCOL`, uvicorn's websockets protocol with
+    terminal attach output compressed at zlib level 1; every other WebSocket keeps
+    uvicorn's negotiation, and ``ws_per_message_deflate=False`` still turns it off.
+
     :returns: Keyword arguments for ``uvicorn.run`` / ``uvicorn.Config``, e.g.
-        ``{"ws_max_size": 104857600, "ws_ping_interval": 30.0,
-        "ws_ping_timeout": 90.0}``.
+        ``{"ws": SERVER_WS_PROTOCOL, "ws_max_size": 104857600,
+        "ws_ping_interval": 30.0, "ws_ping_timeout": 90.0}``.
     """
     return UvicornTunnelKwargs(
+        ws=SERVER_WS_PROTOCOL,
         ws_max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
         ws_ping_interval=TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         ws_ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,

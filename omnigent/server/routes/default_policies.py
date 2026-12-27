@@ -25,6 +25,7 @@ from sqlalchemy.exc import IntegrityError
 
 from omnigent.entities import Policy
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.policies.registry import is_registered_handler, validate_factory_params
 from omnigent.runtime import get_caps
 from omnigent.runtime.policies.builder import invalidate_default_policy_specs_cache
@@ -171,7 +172,12 @@ def create_default_policies_router(
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
-    # Store reads run in a worker so a slow database doesn't stall the event loop.
+    # Store calls run in a worker so a slow database doesn't stall the event loop.
+    # Writes also run one at a time: the store checks that a policy name is free
+    # before it inserts or renames, and on a non-SQLite database two overlapping
+    # writes could both pass that check. On the event loop they never overlapped;
+    # this lock keeps that within the process.
+    write_lock = asyncio.Lock()
 
     @router.post("/policies")
     async def create_policy(
@@ -218,8 +224,11 @@ def create_default_policies_router(
         if validation_error:
             raise OmnigentError(validation_error, code=ErrorCode.INVALID_INPUT)
         policy_id = _generate_default_policy_id()
-        try:
-            policy = store.create_default(
+
+        def _create() -> Policy:
+            # The cache eviction rides in the same worker call, so a request
+            # cancelled after the write still evicts.
+            created = store.create_default(
                 policy_id=policy_id,
                 name=body.name,
                 type=body.type,
@@ -227,12 +236,17 @@ def create_default_policies_router(
                 factory_params=body.factory_params,
                 created_by=user_id,
             )
+            invalidate_default_policy_specs_cache()
+            return created
+
+        try:
+            async with write_lock:
+                policy = await to_thread_joined(_create)
         except IntegrityError as exc:
             raise OmnigentError(
                 f"Default policy with name '{body.name}' already exists",
                 code=ErrorCode.CONFLICT,
             ) from exc
-        invalidate_default_policy_specs_cache()
         _logger.info(
             "policies/create: user=%s created policy_id=%s handler=%s",
             user_id or "(single-user)",
@@ -365,13 +379,21 @@ def create_default_policies_router(
                         f"config so it appears in the policy registry.",
                         code=ErrorCode.INVALID_INPUT,
                     )
-        try:
-            policy = store.update_default(
+
+        def _update() -> Policy | None:
+            updated = store.update_default(
                 policy_id,
                 name=body.name,
                 handler=body.handler,
                 enabled=body.enabled,
             )
+            if updated is not None:
+                invalidate_default_policy_specs_cache()
+            return updated
+
+        try:
+            async with write_lock:
+                policy = await to_thread_joined(_update)
         except IntegrityError as exc:
             raise OmnigentError(
                 f"Default policy with name '{body.name}' already exists",
@@ -379,7 +401,6 @@ def create_default_policies_router(
             ) from exc
         if policy is None:
             raise OmnigentError("Policy not found", code=ErrorCode.NOT_FOUND)
-        invalidate_default_policy_specs_cache()
         _logger.info(
             "policies/update: user=%s updated policy_id=%s",
             user_id or "(single-user)",
@@ -406,8 +427,13 @@ def create_default_policies_router(
             privileges.
         """
         user_id = await _require_admin(request, auth_provider, permission_store)
-        store.delete_default(policy_id)
-        invalidate_default_policy_specs_cache()
+
+        def _delete() -> None:
+            store.delete_default(policy_id)
+            invalidate_default_policy_specs_cache()
+
+        async with write_lock:
+            await to_thread_joined(_delete)
         _logger.info(
             "policies/delete: user=%s deleted policy_id=%s",
             user_id or "(single-user)",

@@ -12,6 +12,7 @@ from omnigent.models.codex_model_vocabulary import (
     codex_reachable_model_slug,
     codex_spawn_model,
     comparable_model_id,
+    qualified_codex_namesake,
 )
 from omnigent.util.reasoning_effort import clamp_effort_for_model
 
@@ -160,3 +161,58 @@ def test_catalog_prefixes_match_the_routing_defaults() -> None:
     from omnigent.server.smart_routing import MODEL_ID_PREFIXES
 
     assert _CATALOG_PREFIXES == MODEL_ID_PREFIXES
+
+
+def test_qualified_namesake_maps_only_across_system_ai() -> None:
+    custom_pick = "my_catalog.my_schema.gpt-6-1-sol"
+    system_rows = [{"id": "system.ai.gpt-6-1-sol"}]
+    other_rows = [{"id": "other_catalog.other_schema.gpt-6-1-sol"}]
+    # A system pick maps to a listed custom namespace, and a custom pick to system.ai.
+    assert qualified_codex_namesake("system.ai.gpt-6-1-sol", other_rows) == other_rows[0]["id"]
+    assert qualified_codex_namesake(custom_pick, system_rows) == system_rows[0]["id"]
+    # Two custom namespaces never map, even though the leaf matches.
+    assert qualified_codex_namesake(custom_pick, other_rows) is None
+    assert codex_reachable_model_slug("system.ai.gpt-6-1-sol", other_rows) is None
+    # A custom pick ignores another custom namesake when system.ai is listed.
+    assert (
+        qualified_codex_namesake(custom_pick, [*system_rows, *other_rows])
+        == (system_rows[0]["id"])
+    )
+    # Two custom namesakes make a system pick ambiguous.
+    custom_rows = [{"id": "my_catalog.my_schema.gpt-6-1-sol"}, *other_rows]
+    assert qualified_codex_namesake("system.ai.gpt-6-1-sol", custom_rows) is None
+    # A listed pick is never remapped.
+    assert qualified_codex_namesake("system.ai.gpt-6-1-sol", [*system_rows, *other_rows]) is None
+    assert qualified_codex_namesake(custom_pick, [*system_rows, {"id": custom_pick}]) is None
+    assert (
+        qualified_codex_namesake("system.ai.gpt-6-2-sol", [{"id": "system.ai.gpt-6-2-sol"}])
+        is None
+    )
+    # A different leaf is not a namesake, and a namesake is never a routing alias.
+    assert qualified_codex_namesake("system.ai.gpt-6-2-sol", other_rows) is None
+    assert codex_reachable_model_slug(custom_pick, system_rows) is None
+    # One row matching on both fields is one candidate, not an ambiguity.
+    both_fields = [{"id": "system.ai.gpt-6-1-sol", "model": "system.ai.gpt-6-1-sol"}]
+    assert qualified_codex_namesake(custom_pick, both_fields) == "system.ai.gpt-6-1-sol"
+
+
+def test_qualified_namesake_returns_row_id_for_a_matching_model_field() -> None:
+    pick = "system.ai.gpt-6-1-sol"
+    rows = [{"id": " custom ", "model": "my_catalog.my_schema.gpt-6-1-sol"}]
+    assert qualified_codex_namesake(pick, rows) == "custom"
+    assert codex_reachable_model_slug(pick, rows) is None
+    custom_pick = "my_catalog.my_schema.gpt-6-1-sol"
+    assert qualified_codex_namesake(custom_pick, [{"id": " custom ", "model": pick}]) == "custom"
+    assert (
+        qualified_codex_namesake(custom_pick, [{"id": "other_catalog.other_schema.gpt-6-1-sol"}])
+        is None
+    )
+    assert qualified_codex_namesake(pick, [{"model": rows[0]["model"]}]) is None
+    assert qualified_codex_namesake(pick, [{"id": "my_catalog..gpt-6-1-sol"}]) is None
+    assert qualified_codex_namesake(pick, [{"id": ".my_schema.gpt-6-1-sol"}]) is None
+    assert (
+        qualified_codex_namesake(
+            pick, [*rows, {"model": "other_catalog.other_schema.gpt-6-1-sol"}]
+        )
+        is None
+    )

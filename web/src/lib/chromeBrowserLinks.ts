@@ -5,7 +5,8 @@ import { getCachedServerInfo, isFeatureEnabled } from "./capabilities";
 import { readDefaultBrowser, type DefaultBrowser } from "./linkOpenPreferences";
 import { createSessionQueue } from "./sessionQueue";
 
-type LinkHandler = (url: string) => boolean;
+/** Opens `url` in the session's Chrome browser tab, or with `null` just shows the tab. */
+type LinkHandler = (url: string | null) => boolean;
 
 const handlers = new Map<string, Set<LinkHandler>>();
 const queuedLinks = createSessionQueue<string>();
@@ -36,6 +37,15 @@ export function registerChromeBrowserLinkHandler(
     forSession.delete(handler);
     if (forSession.size === 0) handlers.delete(conversationId);
   };
+}
+
+/** Show the session's Chrome browser tab, as when its agent acts there. False when none can. */
+export function revealChromeBrowser(conversationId: string): boolean {
+  if (!chromeBrowserAvailable()) return false;
+  for (const handler of handlers.get(conversationId) ?? []) {
+    if (handler(null)) return true;
+  }
+  return false;
 }
 
 /** Open `url` in the session's Chrome browser tab. False when no workspace there can use it. */

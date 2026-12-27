@@ -7,7 +7,7 @@ import json
 import math
 import random
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
@@ -20,6 +20,83 @@ _sleep = asyncio.sleep
 def clearly_unaccepted(error: httpx.HTTPError) -> bool:
     """Whether the connection failed before a request could be sent."""
     return isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
+
+
+#: Statuses a gateway or a busy server answers without doing the work: safe to re-send
+#: a read or an idempotent write (transient-error retry policy, section 1).
+TRANSIENT_STATUSES = frozenset({502, 503, 504})
+#: Methods that have the same effect sent twice as once.
+IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+
+def transient_failure(
+    method: str,
+    *,
+    status: int | None = None,
+    error: httpx.HTTPError | None = None,
+    url: httpx.URL | str | None = None,
+) -> bool:
+    """Whether a request of *method* may be re-sent after this failure.
+
+    A connect failure sent nothing, so any request may go again, except to this machine:
+    a refused loopback connection means no local server is running, not a rollout blip.
+    A 502, 503 or 504, or a reset or a read timeout before the response arrives, leaves a
+    write's outcome unknown, so only reads and idempotent writes go again.
+
+    :param method: The request's HTTP method, e.g. ``"GET"``.
+    :param status: The response status, e.g. ``503``; ``None`` for a transport failure.
+    :param error: The transport failure, e.g. an ``httpx.ReadTimeout``.
+    :param url: The request's URL, e.g. ``"http://127.0.0.1:28700/v1/sessions"``;
+        defaults to the one *error* carries.
+    :returns: ``True`` when the policy re-sends it.
+    """
+    if error is not None and clearly_unaccepted(error):
+        return not _is_loopback(url if url is not None else _failed_url(error))
+    if method.upper() not in IDEMPOTENT_METHODS:
+        return False
+    if error is not None:
+        return isinstance(
+            error,
+            (httpx.ReadError, httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.WriteError),
+        )
+    return status in TRANSIENT_STATUSES
+
+
+def _failed_url(error: httpx.HTTPError) -> httpx.URL | None:
+    """Return the URL of the request *error* failed, or ``None`` when it carries none."""
+    try:
+        return error.request.url
+    except RuntimeError:  # raised below the client, before httpx attaches the request
+        return None
+
+
+def _is_loopback(url: httpx.URL | str | None) -> bool:
+    """Whether *url* addresses this machine, e.g. ``http://127.0.0.1:28700``."""
+    from omnigent_client._http import is_loopback_url
+
+    return url is not None and is_loopback_url(str(url))
+
+
+def transient_retries_enabled() -> bool:
+    """Whether this process's ``OMNIGENT_FEATURES`` turns on ``transient_error_retries``."""
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    try:
+        return resolve_feature_flags().enabled(Feature.TRANSIENT_ERROR_RETRIES)
+    except ValueError:
+        return False  # an unreadable OMNIGENT_FEATURES leaves the feature off
+
+
+def transient_wait_reason(response: httpx.Response | None) -> str:
+    """Say why a CLI request waits before it is sent again, e.g. ``"Rate limited by the server"``.
+
+    :param response: The failed response, or ``None`` for a transport failure.
+    """
+    if response is None:
+        return "Couldn't reach the server"
+    if response.status_code == 429:
+        return "Rate limited by the server"
+    return f"Server temporarily unavailable ({response.status_code})"
 
 
 async def retry_unaccepted[T](
@@ -212,6 +289,21 @@ def parse_retry_after(value: str | None) -> float | None:
     if not math.isfinite(delay) or delay <= 0:
         return None
     return delay
+
+
+def is_rate_limited(status: int, headers: Mapping[str, str], *, message: str = "") -> bool:
+    """Whether a 429, or a 403 with rate-limit headers or *message*, is a provider's throttle.
+
+    A 403 without those signs is a refusal, not a rate limit.
+    """
+    if status != 403:
+        return status == 429
+    lowered = {key.lower(): value for key, value in headers.items()}
+    return (
+        lowered.get("x-ratelimit-remaining") == "0"
+        or "retry-after" in lowered
+        or "rate limit" in message.lower()
+    )
 
 
 def rate_limit_close_hint(reason: str | None) -> tuple[bool, float | None]:

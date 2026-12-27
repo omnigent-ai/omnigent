@@ -106,6 +106,7 @@ export async function fetchComments(
 type FileCommentsQuery = Omit<UseQueryResult<Comment[]>, "data"> & {
   data: Comment[] | undefined;
   projectPaging?: {
+    pageCount: number;
     hasMore: boolean;
     loading: boolean;
     error?: Error | null;
@@ -205,6 +206,11 @@ export function useComments(sessionId: string | undefined, path?: string): FileC
     ...pages,
     data,
     projectPaging: {
+      pageCount:
+        queryClient.getQueryData<{ pages: unknown[] }>([
+          ...factoryKeys.file(project.projectId, project.file.id),
+          "comments",
+        ])?.pages.length ?? 0,
       hasMore: pages.hasNextPage,
       loading: pages.isFetching,
       error: pages.error,
@@ -212,7 +218,7 @@ export function useComments(sessionId: string | undefined, path?: string): FileC
         void (pages.isFetchNextPageError ? pages.fetchNextPage() : pages.refetch());
       },
       load: () => {
-        void pages.fetchNextPage();
+        void pages.fetchNextPage({ cancelRefetch: false });
       },
     },
   };

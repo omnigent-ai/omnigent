@@ -8,6 +8,7 @@ import os
 import sys
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -233,7 +234,7 @@ def test_oci_guard_files(case: str, tmp_path: Path) -> None:
 
 # The standalone guard must not drift from the separately reviewed tool manifest.
 @pytest.mark.parametrize("case", ["wrong-bytes", "writable-mount", "symlink", "relative"])
-def test_guard_runtime_pin(case: str, tmp_path: Path) -> None:
+def test_guard_runtime_pin(case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runtime = next(
         tool
         for release in PINNED_RELEASES
@@ -243,9 +244,11 @@ def test_guard_runtime_pin(case: str, tmp_path: Path) -> None:
     assert (runtime.size, runtime.sha256) == (_RUNC_SIZE, _RUNC_SHA256)
     impostor = tmp_path / "runtime"
     impostor.write_bytes(b"unverified executable")
-    if case == "writable-mount":
+    if case in {"wrong-bytes", "writable-mount"}:
         with impostor.open("r+b") as stream:
             stream.truncate(_RUNC_SIZE)
+    if case == "wrong-bytes":
+        monkeypatch.setattr(os, "fstatvfs", lambda _: SimpleNamespace(f_flag=os.ST_RDONLY))
     impostor.chmod(0o500)
     if case == "symlink":
         link = tmp_path / "link"
@@ -255,3 +258,6 @@ def test_guard_runtime_pin(case: str, tmp_path: Path) -> None:
         _open_runtime("relative-runtime" if case == "relative" else str(impostor))
     if case == "writable-mount":
         assert "pinned read-only" in str(error.value)
+    if case == "wrong-bytes":
+        assert isinstance(error.value, ValueError)
+        assert str(error.value) == "OCI runtime checksum mismatch"

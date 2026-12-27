@@ -152,6 +152,15 @@ def build_session_history(
             page_items = page.get("data", [])
             if not page_items:
                 break
+            compaction_idx: int | None = None
+            for index, item in enumerate(page_items):
+                if item.get("type") == "compaction" and (
+                    drop_item_id is None or item.get("id") != drop_item_id
+                ):
+                    compaction_idx = index
+            if compaction_idx is not None:
+                all_items.clear()
+                page_items = page_items[compaction_idx:]
             all_items.extend(page_items)
             last_id = page_items[-1].get("id")
             if last_id:

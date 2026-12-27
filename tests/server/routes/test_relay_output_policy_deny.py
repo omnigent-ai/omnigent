@@ -622,7 +622,7 @@ async def test_output_policy_deny_names_the_deciding_policy(reason: object, show
     from omnigent.server.schemas import SessionEventInput
 
     class _Engine:
-        async def evaluate(self, ctx: Any) -> PolicyResult:
+        async def evaluate(self, ctx: Any, **_kwargs: object) -> PolicyResult:
             return PolicyResult(
                 action=PolicyAction.DENY,
                 reason=reason,  # type: ignore[arg-type]

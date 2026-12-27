@@ -68,6 +68,11 @@ def test_drag_project_order_persists_and_resets(
         keyboard_header.focus()
         keyboard_header.press("Space")
         expect(keyboard_header).to_have_attribute("aria-pressed", "true")
+        # dnd-kit's KeyboardSensor attaches its keydown listener inside setTimeout(0)
+        # after setting aria-pressed; yield a macrotask and frame before ArrowDown.
+        page.evaluate(
+            "() => new Promise((r) => setTimeout(() => requestAnimationFrame(() => r(null)), 0))"
+        )
         keyboard_header.press("ArrowDown")
         expect(page.get_by_test_id("project-order-insertion")).to_be_visible()
         with page.expect_response(

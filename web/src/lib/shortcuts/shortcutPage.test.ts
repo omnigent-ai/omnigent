@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { describe, expect, it } from "vitest";
 
-import { SHORTCUT_GROUPS, shortcutBinding } from "./registry";
+import { activeShortcutChords, SHORTCUT_GROUPS, shortcutBinding } from "./registry";
 import {
   type ShortcutPageContext,
   type ShortcutPageGroup,
@@ -190,12 +190,37 @@ describe("shortcutPageGroups", () => {
     );
   });
 
-  it("hides send and desktop-only rows where Enter inserts a newline", () => {
-    const touch = labelsIn({ ...BROWSER_TAB, preventsKeyboardSubmit: true }, "In chats");
-    expect(touch).not.toContain("Send message");
+  it("lists ⌘↵ sending but hides desktop-only rows where Enter inserts a newline", () => {
+    const context = { ...BROWSER_TAB, preventsKeyboardSubmit: true };
+    const touch = labelsIn(context, "In chats");
+    // An attached keyboard's Mod+Enter sends there, so the page shows the ⌘↵ mapping.
+    expect(touch.slice(0, 1)).toEqual(["Send message"]);
+    expect(
+      shortcutPageGroups(context)
+        .find((group) => group.title === "In chats")
+        ?.items.find((item) => item.label === "Send message")?.keys,
+    ).toEqual(
+      shortcutPageGroups({ ...BROWSER_TAB, submitWithModEnter: true })
+        .find((group) => group.title === "In chats")
+        ?.items.find((item) => item.label === "Send message")?.keys,
+    );
     expect(touch).not.toContain("Pick a question option by number");
     expect(touch).toContain("Stop response");
     expect(labelsIn(BROWSER_TAB, "In chats").slice(0, 1)).toEqual(["Send message"]);
+  });
+
+  it("lists the archive chord wherever a browser tab with quick_pick_palette on acts on it", () => {
+    for (const mac of [true, false]) {
+      const bound = activeShortcutChords("session.archive", {
+        mac,
+        native: false,
+        desktopMenu: false,
+      });
+      const listed = shortcutPageGroups({ ...BROWSER_TAB, quickPick: true }, mac)
+        .flatMap((group) => group.items)
+        .filter((row) => row.shortcutId === "session.archive");
+      expect({ mac, listed: listed.length > 0 }).toEqual({ mac, listed: bound.length > 0 });
+    }
   });
 
   it("widens the workspace tab digits when content search adds a tab", () => {

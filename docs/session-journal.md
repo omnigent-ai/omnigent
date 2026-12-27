@@ -67,9 +67,11 @@ keeps a progress timer: `sys_timer_set` repeating every 3 minutes, which brings
 it back to the run if its turn ends early. On a server with the
 `session_timers` feature on, a top-level session's timer is saved there and
 survives the runner restarting. The agent cancels it when the run finishes,
-waits only on you, or is stopped. Claude Code runs the journal and timer tools
-without its own permission prompt or auto-mode check, since a timer's turn has
-no one to answer either; Omnigent's policies still apply to them.
+waits only on you, or is stopped. Native Claude Code and Codex run the journal,
+timer and `sys_workflow_*` tools without their own permission prompt or auto-mode
+check, since a timer's turn has no one to answer either; Claude Code's plan mode
+still asks, and explicit approval settings and Omnigent's policies still apply to
+them.
 
 A status belongs to a step ID within a run, not to a plan version. Replanning
 or saving the plan keeps that progress. Starting another invocation resets it;
@@ -121,7 +123,7 @@ spec can drop it with `tool_groups.journal: false` (see
 | `sys_journal_write_status(status, step?, text?)`                    | Records a step's status. `step` may be left out when the plan has one step. Every status needs every step it depends on to be done first; otherwise the write fails with `step_not_ready`, naming them.                                                                         |
 | `sys_journal_write_note(body, step?)`                               | Adds a note.                                                                                                                                                                                                                                                                    |
 | `sys_workflow_request_input(step, questions)`                      | Asks the user about a task in the current plan and waits a few minutes for the answer. It marks the task `needs_input` with the first question, raises the questions as an elicitation in the Inbox with the options as buttons, and returns `{answered, answers}`, or `{answered: false, still_open: true}` when no answer came in time; a later answer reaches the session as a message. |
-| `sys_workflow_save(name, description, steps)` | Saves a reusable workflow for the session's owner through `POST /v1/workflows`, and returns `{id, name}`, or `name_taken`. The session's current plan is then written again naming the workflow, with no new chat line. The `save-workflow` skill says how to make the steps generic. A save from a session shared with edit access is refused. |
+| `sys_workflow_save(name, description, steps)` | Saves a reusable workflow for the session's owner through `POST /v1/workflows`, and returns `{id, name}`, or `name_taken`. The session's current plan is then written again naming the workflow, with no new chat line. The `save-workflow` skill says how to make the steps generic. A save from a session shared with edit or comment access is refused. |
 | `sys_workflow_load(workflow)` | Loads one of the owner's saved workflows by ID or name, with its steps. A name with no exact match returns `workflow_not_found` with the closest names. |
 | `sys_workflow_list(cursor?, limit?)` | Lists the owner's saved workflows by name, 20 at a time unless `limit` says otherwise (at most 50): each one's ID, name and the start of its description, without steps. `next_cursor` pages to the rest. |
 

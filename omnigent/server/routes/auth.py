@@ -512,7 +512,9 @@ def create_auth_router(
                         "(is the openid scope requested?)"
                     )
                     return fail(400, "IdP returned no id_token", "server_error")
-                claims = _validate_id_token(token_json, config)
+                # Fetching the IdP's signing keys is a blocking HTTP GET, up to
+                # its 30 s timeout: validate in a worker, off the event loop.
+                claims = await asyncio.to_thread(_validate_id_token, token_json, config)
                 if claims is None:
                     _logger.error(
                         "Rejecting login: the IdP's id_token did not validate "

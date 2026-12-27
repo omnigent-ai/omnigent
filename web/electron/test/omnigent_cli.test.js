@@ -18,6 +18,8 @@ const {
   sameLoopbackServer,
   parseLocalServerPidfile,
   localServerHealthy,
+  loopbackListenerUids,
+  reusedServerListenerIsOurs,
   candidatePaths,
   resolveCliPath,
   cliCommandParts,
@@ -271,6 +273,117 @@ describe("localServerHealthy", () => {
         port,
       });
     } finally {
+      server.close();
+    }
+  });
+});
+
+describe("recorded local server owner check", () => {
+  const PORT = 6767;
+  const PORT_HEX = PORT.toString(16).toUpperCase().padStart(4, "0");
+  const LOOPBACK_HEX = "0100007F"; // 127.0.0.1 as /proc/net/tcp prints it
+  const HEADER =
+    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid";
+  const prevDataDir = process.env.OMNIGENT_DATA_DIR;
+  const prevKillSwitch = process.env.OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK;
+
+  afterEach(() => {
+    if (prevDataDir === undefined) delete process.env.OMNIGENT_DATA_DIR;
+    else process.env.OMNIGENT_DATA_DIR = prevDataDir;
+    if (prevKillSwitch === undefined) delete process.env.OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK;
+    else process.env.OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK = prevKillSwitch;
+  });
+
+  // A fake /proc/net/tcp holding `rows`; the tcp6 path is absent, which is fine.
+  function procPaths(rows) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-proc-net-test-"));
+    const tcp = path.join(dir, "tcp");
+    fs.writeFileSync(tcp, [HEADER, ...rows].join("\n") + "\n");
+    return [tcp, path.join(dir, "tcp6-absent")];
+  }
+
+  function row(uid, { state = "0A", addrHex = LOOPBACK_HEX } = {}) {
+    return (
+      `   0: ${addrHex}:${PORT_HEX} 00000000:0000 ${state} 00000000:00000000 ` +
+      `00:00000000 00000000 ${String(uid).padStart(5)} 0 12345 1`
+    );
+  }
+
+  it("reads the owner uid of a loopback listener", () => {
+    const uid = process.getuid();
+    assert.deepEqual(loopbackListenerUids(PORT, procPaths([row(uid)])), new Set([uid]));
+  });
+
+  it("ignores sockets that are not listening or not on loopback", () => {
+    const paths = procPaths([row(4242, { state: "01" }), row(4242, { addrHex: "0100000A" })]);
+    assert.deepEqual(loopbackListenerUids(PORT, paths), new Set());
+  });
+
+  it("returns null when /proc/net/tcp can't be read", () => {
+    assert.equal(loopbackListenerUids(PORT, ["/nonexistent/omnigent-proc-net-tcp"]), null);
+  });
+
+  it("is ours only when the listener belongs to this user", () => {
+    assert.equal(reusedServerListenerIsOurs(PORT, procPaths([row(process.getuid())])), true);
+    assert.equal(reusedServerListenerIsOurs(PORT, procPaths([row(4242)])), false);
+    assert.equal(reusedServerListenerIsOurs(PORT, ["/nonexistent/omnigent-proc-net-tcp"]), false);
+  });
+
+  it("does not reuse a recorded server when its port answers for another user", async (t) => {
+    const server = http.createServer((_req, res) => res.end("ok"));
+    await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const port = server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-pidfile-owner-test-"));
+    fs.writeFileSync(path.join(dir, "local_server.pid"), `${process.pid}\n${port}\n`);
+    process.env.OMNIGENT_DATA_DIR = dir;
+    try {
+      // The listener is ours, but this process now claims another uid: the owner check must refuse it.
+      t.mock.method(process, "getuid", () => 4242);
+      assert.equal(await localServerHealthy(), null);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("reuses the recorded server again when the owner check is switched off", async (t) => {
+    const server = http.createServer((_req, res) => res.end("ok"));
+    await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const port = server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-pidfile-killswitch-test-"));
+    fs.writeFileSync(path.join(dir, "local_server.pid"), `${process.pid}\n${port}\n`);
+    process.env.OMNIGENT_DATA_DIR = dir;
+    process.env.OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK = "0";
+    try {
+      t.mock.method(process, "getuid", () => 4242);
+      assert.deepEqual(await localServerHealthy(), {
+        url: `http://127.0.0.1:${port}`,
+        pid: process.pid,
+        port,
+      });
+    } finally {
+      server.close();
+    }
+  });
+
+  it("never reuses a recorded server off Linux, where the owner can't be read", async () => {
+    const server = http.createServer((_req, res) => res.end("ok"));
+    await new Promise((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const port = server.address().port;
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-pidfile-darwin-test-"));
+    fs.writeFileSync(path.join(dir, "local_server.pid"), `${process.pid}\n${port}\n`);
+    process.env.OMNIGENT_DATA_DIR = dir;
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    try {
+      Object.defineProperty(process, "platform", { value: "darwin" });
+      assert.equal(await localServerHealthy(), null);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
       server.close();
     }
   });

@@ -197,6 +197,7 @@ RETRYABLE_STARTUP_ERROR_CODES = frozenset(
         "owner_identity_unavailable",
         "owner_grant_failed",
         "session_create_failed",
+        "session_policies_failed",
         "worktree_create_failed",
         "managed_sandbox_unavailable",
         "sandbox_create_failed",
@@ -325,6 +326,11 @@ def occurrence_host_id(task: ScheduledTask, trigger_key: str) -> str | None:
     return sandbox_host_id(task.id, task.workspace_id, trigger_key)
 
 
+def events_share_hosts(task: ScheduledTask) -> bool:
+    """Whether a task's event runs can share one host: all but a fresh sandbox per event."""
+    return not (task.execution_target == "managed_sandbox" and task.session_mode != "continue")
+
+
 def host_ownership_key(workspace_id: int, host_id: str | None) -> str:
     """Key a replica's ownership check by host, or by workspace for a task with no host."""
     return host_id if host_id is not None else str(workspace_id)
@@ -334,13 +340,21 @@ def host_ownership_key(workspace_id: int, host_id: str | None) -> str:
 TRIGGER_SERVICE_NAMES = ("Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar")
 # A task doesn't record its template, so, like the web form (``isTriggerPrompt`` in
 # web/src/components/scheduled/triggerTemplates.ts), recognize the opening sentence.
-_TRIGGER_PROMPT_OPENINGS = tuple(
-    f"This automation watches {source} and starts one Omnigent session"
-    for source in TRIGGER_SERVICE_NAMES
-)
 # The trigger form saves its state as the prompt's first line; the model never sees it.
 # Keep in sync with TRIGGER_HEADER_PATTERN in web/src/components/scheduled/triggerTemplates.ts.
-_TRIGGER_HEADER = re.compile(r"<!-- omnigent-trigger v\d+ [^\n]* -->\n")
+_TRIGGER_HEADER_PREFIX = "<!-- omnigent-trigger v"
+
+
+def _trigger_header_end(prompt: str) -> int:
+    """Recognize just the first line, even for malformed or very long saved prompts."""
+    if not prompt.startswith(_TRIGGER_HEADER_PREFIX):
+        return 0
+    end = prompt.find("\n")
+    if end < 0 or not prompt.endswith(" -->", 0, end):
+        return 0
+    start = len(_TRIGGER_HEADER_PREFIX)
+    space = prompt.find(" ", start, end - len(" -->"))
+    return end + 1 if space > start and prompt[start:space].isdecimal() else 0
 
 
 # An event-triggered task keeps its trigger as the stored prompt's first line, so no
@@ -386,7 +400,7 @@ def join_event_trigger(trigger_config: dict[str, Any] | None, prompt: str) -> st
         raise ValueError("A prompt can't start with an omnigent event-trigger line.")
     if trigger_config is None:
         return prompt
-    if _TRIGGER_HEADER.match(prompt):
+    if _trigger_header_end(prompt):
         # Readers find the trigger form's header, a Slack manager's marker among them,
         # only on the first line; an event header there would hide it from servers
         # that don't know event triggers, and their private-manager guards with it.
@@ -406,13 +420,25 @@ def encode_event_trigger(trigger_config: dict[str, Any]) -> str:
 
 def strip_trigger_header(prompt: str) -> str:
     """Return ``prompt`` without the trigger form's header line, if it has one."""
-    match = _TRIGGER_HEADER.match(prompt)
-    return prompt[match.end() :] if match else prompt
+    return prompt[_trigger_header_end(prompt) :]
 
 
 def is_trigger_prompt(prompt: str) -> bool:
     """Whether ``prompt`` was rendered from a trigger template, by its opening sentence."""
-    return strip_trigger_header(prompt).startswith(_TRIGGER_PROMPT_OPENINGS)
+    return trigger_service_name(prompt) is not None
+
+
+def trigger_service_name(prompt: str) -> str | None:
+    """The service named by a trigger-template prompt, without exposing its rules."""
+    body = strip_trigger_header(prompt)
+    return next(
+        (
+            source
+            for source in TRIGGER_SERVICE_NAMES
+            if body.startswith(f"This automation watches {source} and starts one Omnigent session")
+        ),
+        None,
+    )
 
 
 def fits_reminder(task: ScheduledTask) -> bool:

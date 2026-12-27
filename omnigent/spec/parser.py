@@ -7,10 +7,11 @@ import logging
 import os
 import re
 import sys
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal, TypedDict, cast
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import (
@@ -30,14 +31,18 @@ from omnigent.inner.datamodel import (
     CredentialSourceSpec,
     DatabricksProfileBinding,
     DatabricksProxySpec,
+    EgressRuleEntry,
+    GrpcEgressRuleSpec,
+    MtlsCredentialEntry,
     OSEnvSandboxSpec,
     OSEnvSpec,
     TerminalEnvSpec,
     parse_write_paths,
 )
 from omnigent.inner.git_ssh_policy import parse_git_ssh_bindings as _parse_git_ssh
-from omnigent.inner.sandbox import containment_prefix
-from omnigent.session_level_cap import reject_level_cap_labels
+from omnigent.inner.sandbox import containment_prefix, has_unresolved_symlink
+from omnigent.inner.tcp_egress_policy import parse_allowed_cidrs
+from omnigent.policy_label_guard import reject_policy_label_writes
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     MEMORY_TOOL_NAMES,
@@ -111,6 +116,7 @@ _YAML_1_2_BOOL_RE = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
 # ``executor.config`` keys whose YAML types must survive instead of being string-coerced.
 _STRUCTURED_EXECUTOR_CONFIG_KEYS: frozenset[str] = frozenset(
     {
+        "acp_agent",
         "broker_gateway",
         "context_files",
         "disable_native_tools",
@@ -765,7 +771,14 @@ def _parse_sandbox_config(
             f"Unsupported container_runtime {raw_runtime!r}; "
             f"expected one of {sorted(SandboxConfig.ALLOWED_RUNTIMES)}."
         )
-    return SandboxConfig(container_image=image, container_runtime=runtime)
+    raw_uv_project = raw.get("uv_project")
+    if raw_uv_project is not None and (
+        not isinstance(raw_uv_project, str) or not os.path.isabs(raw_uv_project)
+    ):
+        raise ValueError("tools.sandbox.uv_project must be an absolute path")
+    return SandboxConfig(
+        container_image=image, container_runtime=runtime, uv_project=raw_uv_project
+    )
 
 
 def _parse_builtin_tools(
@@ -1600,18 +1613,20 @@ def _parse_env_passthrough(raw: object) -> list[str] | None:
     return sanitized
 
 
-def _parse_egress_rules(raw: object) -> list[str] | None:
+def _parse_egress_rules(raw: object) -> list[EgressRuleEntry] | None:
     """
     Parse and validate the ``egress_rules:`` field of
     ``os_env.sandbox``.
 
-    Each entry is validated at parse time via
-    :func:`~omnigent.inner.egress.rules.parse_rule` so syntax
-    errors surface immediately rather than at proxy start time.
+    Accepts HTTP rule strings (``"METHODS host[:port]/path/glob"``) and
+    target-grouped gRPC rule mappings (``{"grpc": "host[:port]",
+    "methods": ["Service/Method", ...]}``). Each entry is validated at
+    parse time via :mod:`~omnigent.inner.egress.rules` so syntax errors
+    surface immediately rather than at proxy start time.
 
     :param raw: The raw value from the YAML mapping. ``None``
         means "no egress filtering".
-    :returns: A list of validated rule strings, or ``None``.
+    :returns: A list of validated rule entries, or ``None``.
     :raises OmnigentError: If the value isn't a list or any
         rule fails to parse.
     """
@@ -1624,24 +1639,34 @@ def _parse_egress_rules(raw: object) -> list[str] | None:
         )
     if not raw:
         return None
-    from omnigent.inner.egress.rules import parse_rule
+    from omnigent.inner.egress.rules import parse_grpc_rule, parse_rule
 
-    validated: list[str] = []
+    validated: list[EgressRuleEntry] = []
     for i, entry in enumerate(raw):
-        if not isinstance(entry, str):
+        if isinstance(entry, str):
+            try:
+                parse_rule(entry)
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"os_env.sandbox.egress_rules[{i}] is invalid: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            validated.append(entry)
+        elif isinstance(entry, (Mapping, GrpcEgressRuleSpec)):
+            try:
+                grpc_spec, _ = parse_grpc_rule(entry)
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"os_env.sandbox.egress_rules[{i}] is invalid: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            validated.append(grpc_spec)
+        else:
             raise OmnigentError(
-                "os_env.sandbox.egress_rules entries must be strings, "
+                "os_env.sandbox.egress_rules entries must be strings or gRPC rule mappings, "
                 f"got {type(entry).__name__} at index {i}: {entry!r}",
                 code=ErrorCode.INVALID_INPUT,
             )
-        try:
-            parse_rule(entry)
-        except ValueError as exc:
-            raise OmnigentError(
-                f"os_env.sandbox.egress_rules[{i}] is invalid: {exc}",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
-        validated.append(entry)
     return validated
 
 
@@ -1684,6 +1709,8 @@ _GH_BASIC_DEFAULT_TARGETS = ("github.com", "api.github.com")
 # Env vars the GitHub CLI reads for its API token; both are set to the
 # synthetic placeholder so ``gh api`` authenticates through the proxy.
 _GH_TOKEN_ENV_VARS = ("GH_TOKEN", "GITHUB_TOKEN")
+_MTLS_IDENTITY_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+_MTLS_ONLY_FIELDS = ("cert_file", "key_file", "ca_file", "allowed_cidrs", "identity")
 
 
 class _CredentialSourceModel(BaseModel):  # type: ignore[explicit-any]
@@ -1818,7 +1845,7 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
 
     model_config = ConfigDict(extra="forbid")
 
-    type: Literal["https_bearer", "https_basic", "git_https", "gh_basic", "databricks_cli"]
+    type: Literal["https_bearer", "https_basic", "git_https", "gh_basic", "databricks_cli", "mtls"]
     source: _CredentialSourceModel | None = None
     target: str | None = None
     targets: list[str] | None = None
@@ -1826,6 +1853,11 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
     username: str | None = None
     profiles: list[str] | None = None
     default: str | None = None
+    cert_file: str | None = None
+    key_file: str | None = None
+    ca_file: str | None = None
+    allowed_cidrs: list[str] | None = None
+    identity: str | None = None
 
     @field_validator("env")
     @classmethod
@@ -1866,7 +1898,9 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
         meaningful for the ``https_*`` primitives, and ``username`` only
         applies to the Basic schemes. ``databricks_cli`` is profile-keyed:
         it takes ``profiles`` (+ optional ``default``) and none of the
-        host-keyed fields (``source`` is implicit — the profile).
+        host-keyed fields (``source`` is implicit — the profile). ``mtls``
+        binds a parent-held client certificate (or named host identity) to
+        one or more ``host[:port]`` targets.
 
         :returns: ``self`` once validated.
         :raises ValueError: On a cardinality violation or a per-type
@@ -1874,6 +1908,11 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
         """
         if self.type == "databricks_cli":
             return self._check_databricks_cli()
+        if self.type == "mtls":
+            return self._check_mtls()
+        for name in _MTLS_ONLY_FIELDS:
+            if getattr(self, name) is not None:
+                raise ValueError(f"{self.type} does not accept {name!r}")
         # The host-keyed types resolve their secret from an explicit source.
         if self.source is None:
             raise ValueError("source is required")
@@ -1896,6 +1935,50 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
             raise ValueError("https_bearer does not accept a 'username'")
         return self
 
+    def _check_mtls(self) -> _CredentialProxyItemModel:
+        """Validate a parent-held ``mtls`` client-certificate entry."""
+        for name, value in (
+            ("source", self.source),
+            ("env", self.env),
+            ("username", self.username),
+            ("profiles", self.profiles),
+            ("default", self.default),
+        ):
+            if value is not None:
+                raise ValueError(f"mtls does not accept {name!r}")
+        has_target = self.target is not None
+        has_targets = self.targets is not None
+        if has_targets and not self.targets:
+            raise ValueError("targets must be a non-empty list")
+        if has_target == has_targets:
+            raise ValueError("must declare exactly one of 'target' or 'targets'")
+        has_cert = self.cert_file is not None
+        has_identity = self.identity is not None
+        if has_cert == has_identity:
+            raise ValueError("mtls must declare exactly one of 'cert_file' or 'identity'")
+        if has_identity:
+            assert self.identity is not None
+            if self.key_file is not None or self.ca_file is not None:
+                raise ValueError("mtls 'identity' cannot be combined with 'key_file' or 'ca_file'")
+            if not _MTLS_IDENTITY_NAME_RE.fullmatch(self.identity):
+                raise ValueError(
+                    "mtls 'identity' must be an ASCII identifier (letters, digits, '_', '.', '-')"
+                )
+        else:
+            for field_name, path_value in (
+                ("cert_file", self.cert_file),
+                ("key_file", self.key_file),
+                ("ca_file", self.ca_file),
+            ):
+                if path_value is None:
+                    continue
+                stripped = path_value.strip()
+                if not stripped or "\x00" in stripped:
+                    raise ValueError(f"mtls {field_name!r} must be a non-empty path")
+                if not Path(stripped).expanduser().is_absolute():
+                    raise ValueError(f"mtls {field_name!r} must be an absolute path")
+        return self
+
     def _check_databricks_cli(self) -> _CredentialProxyItemModel:
         """
         Validate a ``databricks_cli`` entry.
@@ -1910,14 +1993,8 @@ class _CredentialProxyItemModel(BaseModel):  # type: ignore[explicit-any]
         :raises ValueError: On a missing/empty/duplicate profile, a
             ``default`` outside ``profiles``, or a host-keyed field set.
         """
-        for name, value in (
-            ("source", self.source),
-            ("target", self.target),
-            ("targets", self.targets),
-            ("env", self.env),
-            ("username", self.username),
-        ):
-            if value is not None:
+        for name in ("source", "target", "targets", "env", "username", *_MTLS_ONLY_FIELDS):
+            if getattr(self, name) is not None:
                 raise ValueError(f"databricks_cli does not accept {name!r}")
         if not self.profiles:
             raise ValueError("databricks_cli requires a non-empty 'profiles' list")
@@ -2005,6 +2082,7 @@ def _parse_credential_proxy(raw: object) -> CredentialProxySpec | None:
     if not raw:
         return None
     entries: list[CredentialProxyEntry] = []
+    mtls_entries: list[MtlsCredentialEntry] = []
     databricks_profiles: list[DatabricksProfileBinding] = []
     databricks_default: str | None = None
     databricks_seen: set[str] = set()
@@ -2025,6 +2103,9 @@ def _parse_credential_proxy(raw: object) -> CredentialProxySpec | None:
                 current_default=databricks_default,
                 index=i,
             )
+            continue
+        if model.type == "mtls":
+            mtls_entries.extend(_normalize_mtls(model, index=i))
             continue
         assert model.source is not None  # guaranteed by the model validator
         source = model.source.to_spec()
@@ -2053,14 +2134,25 @@ def _parse_credential_proxy(raw: object) -> CredentialProxySpec | None:
                 code=ErrorCode.INVALID_INPUT,
             )
         seen_hosts[host_key] = entry.host
+    seen_mtls: set[tuple[str, int]] = set()
+    for mtls_entry in mtls_entries:
+        mtls_key = (mtls_entry.host.lower(), mtls_entry.port)
+        if mtls_key in seen_mtls:
+            raise OmnigentError(
+                "os_env.sandbox.credential_proxy binds mTLS target "
+                f"{mtls_entry.host}:{mtls_entry.port} more than once; each "
+                "(host, port) may be bound by at most one mTLS client certificate.",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        seen_mtls.add(mtls_key)
     databricks = (
         DatabricksProxySpec(profiles=databricks_profiles, default=databricks_default)
         if databricks_profiles
         else None
     )
-    if not entries and databricks is None:
+    if not entries and databricks is None and not mtls_entries:
         return None
-    return CredentialProxySpec(entries=entries, databricks=databricks)
+    return CredentialProxySpec(entries=entries, databricks=databricks, mtls=mtls_entries)
 
 
 def _merge_databricks_cli(
@@ -2401,6 +2493,79 @@ def _parse_credential_proxy_host(raw: str, *, field_path: str) -> str:
     return host
 
 
+def _parse_credential_proxy_host_port(
+    raw: str, *, field_path: str, default_port: int = 443
+) -> tuple[str, int]:
+    """Parse one ``host[:port][/path]`` target into a validated ``(host, port)``."""
+    from omnigent.inner.egress.rules import is_dns_safe_host
+
+    stripped = raw.strip()
+    if not stripped:
+        raise OmnigentError(
+            f"{field_path} must be a non-empty string (host[:port]), got {raw!r}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    authority = stripped.split("/", 1)[0]
+    port = default_port
+    if ":" in authority:
+        host_part, port_str = authority.split(":", 1)
+        if not port_str or not port_str.isascii() or not port_str.isdigit():
+            raise OmnigentError(
+                f"{field_path} has invalid port {port_str!r} in {raw!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        port = int(port_str)
+        if not 1 <= port <= 65535:
+            raise OmnigentError(
+                f"{field_path} port {port} must be between 1 and 65535",
+                code=ErrorCode.INVALID_INPUT,
+            )
+    else:
+        host_part = authority
+    host = host_part.lower()
+    if not is_dns_safe_host(host):
+        raise OmnigentError(
+            f"{field_path} host {host!r} must be an exact DNS hostname "
+            "(letters/digits/dot/hyphen, no wildcards)",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return host, port
+
+
+def _normalize_mtls(model: _CredentialProxyItemModel, *, index: int) -> list[MtlsCredentialEntry]:
+    """Normalize a validated ``mtls`` entry into per-``(host, port)`` bindings."""
+    label = f"os_env.sandbox.credential_proxy[{index}]"
+    allowed_cidrs = parse_allowed_cidrs(model.allowed_cidrs, label=label)
+    if model.target is not None:
+        raw_targets = [(model.target, f"{label}.target")]
+    else:
+        assert model.targets is not None
+        raw_targets = [
+            (target, f"{label}.targets[{target_index}]")
+            for target_index, target in enumerate(model.targets)
+        ]
+
+    seen: set[tuple[str, int]] = set()
+    entries: list[MtlsCredentialEntry] = []
+    for raw_target, field_path in raw_targets:
+        host, port = _parse_credential_proxy_host_port(raw_target, field_path=field_path)
+        if (host, port) in seen:
+            continue
+        seen.add((host, port))
+        entries.append(
+            MtlsCredentialEntry(
+                host=host,
+                port=port,
+                cert_file=model.cert_file.strip() if model.cert_file is not None else None,
+                key_file=model.key_file.strip() if model.key_file is not None else None,
+                ca_file=model.ca_file.strip() if model.ca_file is not None else None,
+                allowed_cidrs=allowed_cidrs,
+                identity=model.identity,
+            )
+        )
+    return entries
+
+
 def _parse_compaction(
     raw: dict[str, object] | None,
 ) -> CompactionConfig | None:
@@ -2455,7 +2620,7 @@ def _read_contained_file(root: Path, value: str) -> str | None:
     except (OSError, ValueError):
         return None
     try:
-        if resolved.startswith(root_prefix):
+        if resolved.startswith(root_prefix) and not has_unresolved_symlink(resolved):
             candidate = Path(resolved)
             if candidate.is_file():
                 return candidate.read_text(encoding="utf-8")
@@ -3023,6 +3188,59 @@ def check_unresolved_env_vars(key: str, value: str) -> None:
 _TOOLS_CONFIG_KEYS = frozenset({"agents", "builtins", "timeout", "retry", "sandbox"})
 
 
+def _url_authority_references_env(url: str) -> bool:
+    """
+    Whether an unexpanded MCP URL takes any of its origin from a ``${VAR}``.
+
+    The origin is the scheme and the ``host[:port]`` after any userinfo. A URL
+    with no ``://`` (``${MCP_URL}``) is all origin.
+
+    :param url: URL as written, e.g. ``"https://${MCP_HOST}/sse"``.
+    :returns: ``True`` when the origin contains ``$``.
+    """
+    if "://" not in url:
+        return "$" in url
+    scheme, _, rest = url.partition("://")
+    host_port = re.split(r"[/?#]", rest, maxsplit=1)[0].rpartition("@")[2]
+    return "$" in scheme or "$" in host_port
+
+
+def _url_origin_parts(url: str) -> tuple[str, str | None, int | None]:
+    """
+    The scheme, hostname and port a URL resolves to.
+
+    :param url: URL, e.g. ``"https://mcp.example.com:8443/sse"``.
+    :returns: E.g. ``("https", "mcp.example.com", 8443)``.
+    :raises ValueError: If the URL or its port cannot be parsed.
+    """
+    parts = urlsplit(url)
+    return parts.scheme.lower(), parts.hostname, parts.port
+
+
+def _expand_mcp_url(url: str, *, expand_env: bool) -> tuple[str, bool]:
+    """
+    Expand an MCP URL and say whether its origin may come from the server environment.
+
+    A ``${VAR}`` outside the origin can still move it once expanded, e.g.
+    ``https://${TOKEN}@mcp.example.com/sse`` with a token holding ``/`` makes the
+    host part of the token. So the origin also counts as from env when expansion
+    changes its scheme, host or port, or when either form fails to parse.
+
+    :param url: URL as written, e.g. ``"https://${MCP_HOST}/sse"``.
+    :param expand_env: Whether to expand ``${VAR}`` against the server environment.
+    :returns: The (expanded) URL and whether summaries must hide its origin.
+    """
+    if not expand_env:
+        return url, False
+    expanded = expand_env_vars({"url": url})["url"]
+    if _url_authority_references_env(url):
+        return expanded, True
+    try:
+        return expanded, _url_origin_parts(url) != _url_origin_parts(expanded)
+    except ValueError:
+        return expanded, True
+
+
 def _parse_inline_mcp_servers(
     raw_tools: object,
     *,
@@ -3100,8 +3318,9 @@ def _parse_inline_mcp_servers(
                 code=ErrorCode.INVALID_INPUT,
             )
         headers = expand_env_vars(raw_headers) if expand_env and raw_headers else raw_headers
+        url_host_from_env = False
         if url is not None:
-            url = expand_env_vars({"url": str(url)})["url"] if expand_env else str(url)
+            url, url_host_from_env = _expand_mcp_url(str(url), expand_env=expand_env)
         raw_env = val.get("env", {})
         if raw_env and not isinstance(raw_env, dict):
             raise OmnigentError(
@@ -3131,12 +3350,14 @@ def _parse_inline_mcp_servers(
                 if (raw_desc := val.get("description")) is not None
                 else None,
                 url=url if url is not None else None,
+                url_host_from_env=url_host_from_env,
                 command=str(command) if command is not None else None,
                 args=args,
                 headers=headers,
                 env=env,
                 databricks_profile=databricks_profile,
                 tools=_parse_mcp_tool_allowlist(name, val, "inline MCP server"),
+                cwd=str(raw_cwd) if transport == "stdio" and (raw_cwd := val.get("cwd")) else None,
             )
         )
     return servers
@@ -3258,6 +3479,9 @@ def _parse_registry_mcp_server(name: str, raw: dict, source: str) -> MCPServerCo
             f"Registry MCP {name!r} cannot override its server configuration: {source}",
             code=ErrorCode.INVALID_INPUT,
         )
+    if "cwd" in raw:
+        # Only a stdio server has a working directory; older bundles may carry the key.
+        _log.warning("Registry MCP %r: ignoring 'cwd': %s", name, source)
     return MCPServerConfig(
         name=name,
         transport="registry",
@@ -3301,15 +3525,16 @@ def _parse_http_mcp_server(
         disallowed=("command", "args", "env", "sandbox"),
         transport_name="http",
     )
+    if "cwd" in raw:
+        # Only a stdio server has a working directory.
+        _log.warning("MCP server %r (transport='http'): ignoring 'cwd': %s", name, yaml_file)
     url = raw.get("url")
     if url is None:
         raise OmnigentError(
             f"MCP server {name!r} missing required field 'url': {yaml_file}",
             code=ErrorCode.INVALID_INPUT,
         )
-    url_str = str(url)
-    if expand_env:
-        url_str = expand_env_vars({"url": url_str})["url"]
+    url_str, url_host_from_env = _expand_mcp_url(str(url), expand_env=expand_env)
     raw_headers = raw.get("headers", {})
     if not isinstance(raw_headers, dict):
         raise OmnigentError(
@@ -3322,6 +3547,7 @@ def _parse_http_mcp_server(
         name=str(name),
         transport="http",
         url=url_str,
+        url_host_from_env=url_host_from_env,
         headers=expand_env_vars(headers) if expand_env else headers,
         description=str(raw_description) if raw_description is not None else None,
         tools=_parse_mcp_tool_allowlist(name, raw, yaml_file),
@@ -3415,6 +3641,14 @@ def _parse_stdio_mcp_server(
             f"per-MCP outbound-host allowlist with a different schema.",
             code=ErrorCode.INVALID_INPUT,
         )
+    raw_cwd = raw.get("cwd")
+    if raw_cwd is not None and not isinstance(raw_cwd, str):
+        # A relative or ``~`` path is resolved when the server starts; RunnerMcpManager decides
+        # whether a declared cwd is allowed.
+        _log.warning(
+            "MCP server %r (transport='stdio'): ignoring non-string 'cwd': %s", name, yaml_file
+        )
+        raw_cwd = None
     raw_description = raw.get("description")
     return MCPServerConfig(
         name=str(name),
@@ -3422,6 +3656,7 @@ def _parse_stdio_mcp_server(
         command=str(command),
         args=[str(a) for a in raw_args],
         env=env,
+        cwd=raw_cwd,
         description=str(raw_description) if raw_description is not None else None,
         tools=_parse_mcp_tool_allowlist(name, raw, yaml_file),
         timeout=(
@@ -3709,7 +3944,7 @@ def _parse_label_defs(
             f"guardrails.labels: must be a mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
-    reject_level_cap_labels(str(key) for key in raw)
+    reject_policy_label_writes(str(key) for key in raw)
     defs: dict[str, LabelDef] = {}
     for key, entry in raw.items():
         defs[str(key)] = _parse_single_label_def(str(key), entry)

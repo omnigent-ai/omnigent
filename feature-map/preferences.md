@@ -20,6 +20,10 @@ local; automatic client sync and shared/machine scope controls remain deferred.
   installed plugins, including unavailable or older hosts.
 - `session-choice`: choose a harness/model for a new session or change a
   supported setting in an existing session; keep the two composers distinct.
+- `desktop-notifications`: in the current macOS desktop app, choose whether
+  active conversations notify, opt into a system sound and preview it, send a
+  test notification, or open macOS notification settings. Older shells expose
+  none of these controls.
 - `shared-scopes`: resolver only; requested values and their sources remain
   distinct across shared, machine, project, and session scopes.
 - `shared-operations`: opt-in server API; read/save all four groups, retry an
@@ -50,6 +54,12 @@ native terminal controls, and fork dialog have separate selection paths; see
 [Composer](./composer.md). Settings → Harnesses → select a host → a Claude or
 Codex card/gear → Settings shows read-only startup configuration. The Plugins
 tab shows inventory; both are covered in [Native harnesses](./native-harnesses.md).
+On the current macOS desktop app, Settings → Notifications controls delivery
+while viewing the active conversation, the optional system sound, its preview,
+and test delivery. **Open macOS notification settings** opens the OS page for
+banner and Focus policy. Settings search finds these controls by notification,
+alert, sound, audio, test, macOS, and system-settings terms; results are omitted
+until the shell confirms that it supports notification settings.
 
 **Shared operations API:** on an isolated server configured with
 `shared_preferences_authority_id`, use `GET /v1/preferences/shared` and
@@ -96,6 +106,22 @@ key without persisting it, and a default-agent launch with a mock reply.
 uv run --no-sync pytest tests/test_config.py tests/test_harness_startup_config.py \
   tests/cli/test_cli.py --reruns 0 -q
 ```
+
+**macOS desktop notification preferences (component tests):**
+
+```sh
+pnpm --dir web exec vitest run \
+  src/pages/settings/SettingsNotificationsSection.test.tsx \
+  src/pages/settings/search/settingsSearchIndex.test.ts \
+  src/pages/settings/search/useSettingsAvailability.test.tsx \
+  src/hooks/useIdleNotifications.test.tsx
+```
+
+These tests use a fake Electron preload boundary. They cover saved settings,
+cross-window mode changes, sound selection and preview while sound is off, test
+delivery, the macOS settings action, search availability, focused-conversation
+delivery modes, and background-work holds. They do not prove native macOS
+foreground banner presentation or audible playback.
 
 - `user-defaults`, `project-defaults`: the config loader tests cover file
   precedence and clears; CLI tests cover writes, removal, inspection, and scalar
@@ -148,7 +174,7 @@ interpreter, server identity/auth mode and database; use synthetic settings.
   Supply `--plugin-opt-outs PATH` when checking a launcher's opt-out file.
 - For two-machine proof, run the server on the remote machine's loopback address
   and forward it from the laptop: `ssh -N -o ExitOnForwardFailure=yes -L
-  127.0.0.1:LOCAL_PORT:127.0.0.1:REMOTE_PORT USER@REMOTE` (replace placeholders).
+127.0.0.1:LOCAL_PORT:127.0.0.1:REMOTE_PORT USER@REMOTE` (replace placeholders).
   Use the forwarded port on the laptop and the server port remotely. Save on
   the laptop, decline/accept remotely, then repeat after a server restart and
   another laptop save. Two homes on one host are not two-machine coverage.
@@ -241,6 +267,9 @@ observed results, any mocked services, and remaining entry-point gaps.
   also separate from the future preference-import flow.
 - Resolver tests and feature-map contract checks do not prove browser behavior,
   native policy enforcement, remote provisioning, or sync convergence.
+- Notification sound is opt-in. Preview still plays while delivery sound is
+  off. A successful test send proves handoff to Electron, not that macOS shows
+  a foreground banner; macOS notification and Focus settings remain decisive.
 
 - Snapshot import replaces the included portable settings; missing model/default
   values clear those settings. An absent plugin block leaves opt-outs unchanged.

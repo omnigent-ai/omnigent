@@ -181,7 +181,7 @@ class PreparedBuilder:
                         cwd=self.rootless_state,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
                         pass_fds=(self.child_control.fileno(),),
                         start_new_session=True,
                     )
@@ -372,9 +372,10 @@ def prepare_builder(
     tools = prepare_tool_cache(cache_root, source, write_paths=grants)
     root = Path(tempfile.mkdtemp(prefix=".builder-", dir=cache_root))
     rootless_state = root.with_name(root.name + "-rootless")
-    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    parent = child = None
     try:
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         rootless_state.mkdir(mode=0o700)
         templates = builder_directories(root)
         for tool in PINNED_RELEASES[0].files:
@@ -440,9 +441,14 @@ def prepare_builder(
             str(child.fileno()),
         )
         return PreparedBuilder(root, rootless_state, command, parent, child)
-    except BaseException:
-        parent.close()
-        child.close()
-        shutil.rmtree(root)
-        shutil.rmtree(rootless_state, ignore_errors=True)
+    except BaseException as preparation_error:
+        for control in (parent, child):
+            if control is not None:
+                control.close()
+        for path in (root, rootless_state):
+            try:
+                if path.exists():
+                    shutil.rmtree(path)
+            except OSError as error:
+                preparation_error.add_note(f"Builder cleanup also failed: {error}")
         raise

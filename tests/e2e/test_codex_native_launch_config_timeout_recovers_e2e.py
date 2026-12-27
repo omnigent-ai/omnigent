@@ -63,15 +63,15 @@ class _ConfigFetchWithFault:
         return await self._real.get(url, *args, **kwargs)
 
 
-async def _launch_config_with_fault(*, session_id, server_client, session_init=None):
-    kwargs = {
-        "session_id": session_id,
-        "server_client": _ConfigFetchWithFault(server_client),
-    }
+async def _launch_config_with_fault(*, session_id, server_client, session_init=None, **kwargs):
     if _USE_ENVELOPE:
         assert session_init is not None, "test server must supply initialization metadata"
         kwargs["session_init"] = session_init
-    return await _orig_launch_config(**kwargs)
+    return await _orig_launch_config(
+        session_id=session_id,
+        server_client=_ConfigFetchWithFault(server_client),
+        **kwargs,
+    )
 
 
 _orch._codex_native_launch_config = _launch_config_with_fault

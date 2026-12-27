@@ -1,18 +1,16 @@
 // When to retry a user's action that the server refused with 429. A 429 means
 // the server didn't accept the request, so retrying it can't duplicate it.
 
-import { QUERY_RETRY_BASE_MS, queryRetryDelay } from "./queryRetry";
+import { queryRetryDelay } from "./queryRetry";
 import type { ApiError } from "./sessionsApi";
 
-import { RATE_LIMITED_WAIT_MAX_MS } from "./throttleWindow";
+import {
+  RATE_LIMITED_FINAL_TRY_LEAD_MS,
+  RATE_LIMITED_WAIT_MAX_MS,
+  rateLimitedFinalTryAt,
+} from "./throttleWindow";
 
-export { RATE_LIMITED_WAIT_MAX_MS };
-
-/**
- * How long before the time budget ends its last try comes, so a timer that fires a
- * little late still sends it: the callers send nothing once the budget has passed.
- */
-export const RATE_LIMITED_FINAL_TRY_LEAD_MS = 1_000;
+export { RATE_LIMITED_FINAL_TRY_LEAD_MS, RATE_LIMITED_WAIT_MAX_MS };
 
 /** A rate-limited action's automatic retries so far, and when its first refusal came. */
 export interface RateLimitedRetries {
@@ -46,9 +44,7 @@ export function rateLimitedRetryAt(
   if (now + delay - since < RATE_LIMITED_WAIT_MAX_MS) {
     return { at: now + delay, retries: retries + 1, since };
   }
-  // The next wait would end past the budget: one last try at its edge instead, unless
-  // the hint (or a second) reaches past it. Refused at the edge, the next gives up.
-  const edge = since + RATE_LIMITED_WAIT_MAX_MS - RATE_LIMITED_FINAL_TRY_LEAD_MS;
-  if (now + Math.max(err.retryAfterMs ?? 0, QUERY_RETRY_BASE_MS) > edge) return null;
-  return { at: edge, retries: retries + 1, since };
+  // The next wait would end past the budget: one last try at its edge instead.
+  const at = rateLimitedFinalTryAt(since, err.retryAfterMs ?? 0, now);
+  return at === null ? null : { at, retries: retries + 1, since };
 }

@@ -1,4 +1,6 @@
-"""Safe display metadata for person mentions."""
+"""Safe display metadata for person mentions and strict role-mention parsing."""
+
+import pytest
 
 from omnigent.factory.assignees import Roles
 from omnigent.factory.mentions import mentioned_people, mentioned_roles, resolved_person_mentions
@@ -57,6 +59,119 @@ def test_role_mentions_keep_indented_list_continuations_routable() -> None:
     assert mentioned_roles(
         "- Review requested\n    @Reviewer please check", {"reviewer": "Reviewer"}
     ) == ["reviewer"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(
+            "- Gates\n    - @Reliability Reviewer please gate-ok", ["gate"], id="four-space-bullet"
+        ),
+        pytest.param(
+            "- Gates\n  - @Reliability Reviewer please gate-ok", ["gate"], id="two-space-bullet"
+        ),
+        pytest.param(
+            "- Gates\n\t- @Reliability Reviewer please gate-ok", ["gate"], id="tab-bullet"
+        ),
+        pytest.param(
+            "```text\n    - @Reliability Reviewer please gate-ok\n```", [], id="fenced-bullet"
+        ),
+    ],
+)
+def test_strict_role_mentions_in_lists(text: str, expected: list[str]) -> None:
+    """Indentation keeps a list item actionable unless a code fence hides it."""
+    assert mentioned_roles(text, {"gate": "Reliability Reviewer"}, strict=True) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "loose", "strict"),
+    [
+        ("See https://example.org/@Lead @Tester", ["lead", "tester"], ["tester"]),
+        ("See ``@Lead`` @Tester", ["lead", "tester"], ["tester"]),
+        ("See ``@Reviewer``", ["reviewer"], []),
+        ("Example:\n\n    @Reviewer", ["reviewer"], ["reviewer"]),
+        ("Example:\n```text\n@Reviewer", ["reviewer"], []),
+        ("Log:\n```\ntrace\nDone. @Reviewer can you check @QA", ["reviewer", "qa"], []),
+        ("See https://example.org/@Reviewer", ["reviewer"], []),
+        ("See @Reviewer@example.com", ["reviewer"], []),
+        ("@QA@example.test", ["qa"], []),
+        ("alice+@QA.example.test", ["qa"], []),
+        ("~~~\n~~~https://example.org\n@QA\n~~~", ["qa"], []),
+    ],
+)
+def test_role_mentions_for_primary_and_optional_routes(
+    text: str, loose: list[str], strict: list[str]
+) -> None:
+    """Optional visibility rules must not change who receives primary review or digest work."""
+    roles = {"reviewer": "Reviewer", "qa": "QA", "lead": "Lead", "tester": "Tester"}
+    assert mentioned_roles(text, roles) == loose
+    assert mentioned_roles(text, roles, strict=True) == strict
+
+
+@pytest.mark.parametrize("separator", [",", ";", ")", " ", "`", ""])
+def test_strict_role_mentions_after_url(separator: str) -> None:
+    """A path mention stays inside the URL while the following role remains addressable."""
+    roles = {"reviewer": "Reviewer", "qa": "QA"}
+    text = f"https://example.org/@Reviewer{separator}@QA"
+    assert mentioned_roles(text, roles, strict=True) == ["qa"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("https://example.org/pr/1@Reliability", ["gate"]),
+        ("https://example.org/pr/1@Reliability.", ["gate"]),
+        ("https://example.org/pr/1@Reliability,", ["gate"]),
+        ("https://example.org/pr/1@Reliability)", ["gate"]),
+        ("https://example.org/pr/1@QA?u=@Reliability", ["qa"]),
+        ("https://example.org/pr/1@QA#@Reliability", ["qa"]),
+        ("https://example.org/pr/1@QA/@Reliability", []),
+        ("https://cdn.example.org/npm/pkg@1.2/@Reliability/x", []),
+        ("https://example.org/u/alice@reliability.example.org/", []),
+        ("https://example.org/u/alice@reliability.example.org", []),
+        ("see https://example.org/pr/1 @Reliability", ["gate"]),
+        ("https://user-@Reliability.test/pr/1", []),
+        ("https://www.example.org/package/@QA/core", []),
+        ("https://example.org/x?u=@QA", []),
+        ("https://example.org/pr/1#@QA", []),
+        ("https://example.org/x?a=1&b=@QA", []),
+        ("https://example.org/x#frag@QA", []),
+        ("https://example.org/x/@QA/y", []),
+        ("https://example.org/x=@QA", []),
+        ("https://example.org/x&@QA", []),
+        ("https://example.org?u=@QA", []),
+    ],
+)
+def test_strict_role_mentions_at_url_path_boundaries(text: str, expected: list[str]) -> None:
+    """Only a role at the end of a path can wake a recipient from inside a URL."""
+    assert mentioned_roles(text, {"gate": "Reliability", "qa": "QA"}, strict=True) == expected
+
+
+# The text the board's Wake button posts: the router's name alone on its line, then the note.
+_WAKE = "@{}\nWake from the board: this ticket has had no one on it for 2h. Please look."
+
+
+@pytest.mark.parametrize(
+    ("router", "others", "resolves"),
+    [
+        ("Product Manager", [], True),
+        ("PM-2.1+beta", [], True),
+        # A longer name that starts with the router's doesn't take its mention.
+        ("Lead", ["Lead Wake"], True),
+        # Names the Wake button withholds, because the router's mention misses or goes elsewhere.
+        ("Ops `Lead`", [], False),
+        ("İpek", [], False),
+        ("Straße", [], False),
+        ("Iris", ["ıris"], False),
+    ],
+    ids=["spaced", "punctuated", "lead-overlap", "backtick", "dotted-i", "sharp-s", "shared"],
+)
+def test_wake_text_reaches_its_router_only_for_names_the_button_allows(
+    router: str, others: list[str], resolves: bool
+) -> None:
+    # Older roles come first, as they do in a project's role order.
+    roles = {f"other-{index}": name for index, name in enumerate(others)} | {"router": router}
+    assert (mentioned_roles(_WAKE.format(router), roles) == ["router"]) is resolves
 
 
 def test_python_ignorecase_equivalents_keep_legacy_routing() -> None:

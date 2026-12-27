@@ -250,6 +250,7 @@ async def test_follower_echo_classifies_held_inputs_from_the_rows_already_loaded
         ("completed", "accepted_missing_native_record", "completed_without_native_record"),
         ("cancelled", "interrupted_or_lifecycle", "response_cancelled"),
         ("incomplete", "interrupted_or_lifecycle", "response_incomplete"),
+        ("failed", "unknown", "response_failed"),
     ],
 )
 async def test_lifecycle_without_a_native_record_has_a_stable_cause_class(
@@ -332,7 +333,11 @@ async def test_lifecycle_without_a_native_record_has_a_stable_cause_class(
     assert record.attributes["lifecycle_response_id"] == "resp_missing"
     saved = {item.id: item for item in store.list_items(conv.id).data}
     assert saved[record.attributes["item_id"]].data.content[0]["text"] == "missing"
-    assert saved[record.attributes["error_item_id"]].data.code == "native_prompt_not_recorded"
+    error = saved[record.attributes["error_item_id"]].data
+    assert error.code == "native_prompt_not_recorded"
+    # A message whose own turn failed was not dropped in favour of the later one.
+    assert ("before accepting a later one" in error.message) is (outcome != "failed")
+    assert ("the turn that carried it failed" in error.message) is (outcome == "failed")
 
 
 @pytest.mark.parametrize("invalid_key", ["input_stable_id", "pending_id", "delivery_attempt_id"])
@@ -615,3 +620,34 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
         await stream.aclose()
         await service.shutdown()
         logger.removeHandler(caplog.handler)
+
+
+def test_running_turn_heartbeats_keep_queued_input_alive_until_they_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: clock[0])
+    text = [{"type": "input_text", "text": "queued"}]
+    pending_inputs.record("conv", text)
+    clock[0] += pending_inputs._TTL_S + 1
+    queued = pending_inputs.record("conv", text)
+    pending_inputs.resolve("conv", pending_inputs.record("conv", text))
+    pending_inputs.mark_interrupted("conv", [pending_inputs.record("conv", text)])
+
+    def live_ids() -> list[str]:
+        return [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")]
+
+    heartbeat = {"type": "response.heartbeat"}
+    identity = pending_inputs.delivery_attributes_for("conv", queued)
+    _record_native_input_lifecycle("conv", {**heartbeat, **identity, "input_held": True})
+    assert pending_inputs.seconds_since_delivery_held("conv", queued) == 0
+    for _ in range(44):  # 660 s of heartbeats, past the TTL
+        clock[0] += 15
+        _record_native_input_lifecycle("conv", heartbeat)
+    assert pending_inputs.seconds_since_delivery_held("conv", queued) == 660
+    assert live_ids() == [queued]
+    clock[0] += pending_inputs._TTL_S
+    assert live_ids() == [queued]
+    clock[0] += 1
+    _record_native_input_lifecycle("conv", heartbeat)
+    assert live_ids() == []

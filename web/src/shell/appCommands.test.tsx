@@ -127,6 +127,7 @@ const SESSION_HOTKEY_COMMANDS: Partial<Record<ShortcutId, OpenSessionCommandId>>
 const SESSION_COMMANDS = openSessionCommands({
   canAddAgent: true,
   pinnable: true,
+  factoryRoleCurrent: false,
   pinned: false,
   pinSaving: false,
   canShare: true,
@@ -174,6 +175,7 @@ const HOTKEYS_WITHOUT_COMMANDS: Partial<Record<ShortcutId, string>> = {
   "terminal.splitDown": WHERE_PRESSED,
   "composer.send": WHERE_PRESSED,
   "composer.sendWithQueue": WHERE_PRESSED,
+  "composer.interruptAndSend": WHERE_PRESSED,
   "composer.newLine": WHERE_PRESSED,
   "composer.newLineWithAlt": WHERE_PRESSED,
   "composer.previousPrompt": WHERE_PRESSED,

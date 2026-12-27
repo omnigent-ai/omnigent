@@ -463,6 +463,7 @@ describe("header, prompt, configuration", () => {
     renderPage();
     openConfiguration();
     expect(screen.getByTestId("task-detail-title")).toHaveTextContent("Nightly triage");
+    expect(document.title).toBe("Nightly triage · Automations");
     expect(screen.getByTestId("task-detail-prompt")).toHaveTextContent(
       "Triage the inbox and summarize.",
     );
@@ -638,6 +639,7 @@ describe("loading / not-found states", () => {
     setTask(undefined, { isLoading: true });
     renderPage();
     expect(screen.getByTestId("task-detail-loading")).toBeInTheDocument();
+    expect(document.title).toBe("Automations");
   });
 
   it("renders a friendly not-found with a back link when the task 404s", () => {
@@ -714,7 +716,7 @@ describe("header actions", () => {
     setTask(task());
     renderPage();
     fireEvent.click(screen.getByTestId("task-detail-run-now"));
-    expect(showToast).toHaveBeenCalledWith("This run is already in progress");
+    expect(showToast).toHaveBeenCalledWith("This run is already in progress.");
   });
 
   it("Run now button shows spinner + 'In progress' while pending and re-enables after", () => {
@@ -1866,6 +1868,28 @@ describe("auto-mark runs unread", () => {
 
     expect(seedRunUnreadBaseline).not.toHaveBeenCalled();
   });
+});
+
+it("names an event trigger's events in place of its server-kept rule and next run", () => {
+  setTask(
+    task({
+      rrule: "FREQ=WEEKLY",
+      sessionMode: "continue",
+      nextRunAt: "2026-03-10T14:00:00Z",
+      triggerConfig: { provider: "omnigent", events: ["turn.completed", "turn.failed"] },
+    }),
+  );
+  render(
+    <CapabilitiesProvider
+      info={{ ...SERVER_INFO_OFFLINE_FALLBACK, features: { automations_v2: true } }}
+    >
+      {pageTree()}
+    </CapabilitiesProvider>,
+  );
+  const schedule = screen.getByTestId("task-detail-schedule");
+  expect(schedule).toHaveTextContent("Runs on Turn completed, Turn failed");
+  expect(schedule).not.toHaveTextContent("Next run");
+  expect(schedule).not.toHaveTextContent("Weekly");
 });
 
 it.each(["continue", "new"] as const)(

@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
 from omnigent.spaces.access import TEMPLATE_ONLY
 from omnigent.spaces.service import SpaceError, SpaceService
-from omnigent.stores.space_store import CapacityExceeded, Conflict, InvalidInput, NotFound
-from tests.spaces.conftest import READ, Fixture, person
+from omnigent.stores.space_store import (
+    CapacityExceeded,
+    Conflict,
+    InvalidInput,
+    NotFound,
+)
+from tests._helpers.file_access import posix_path
+from tests.spaces.conftest import ON_PRODUCTION_HANDLES, READ, Fixture, person
 
 COLLECTIONS = {
     "courses": {"type": "object", "properties": {"title": {"type": "string"}}},
@@ -436,20 +443,28 @@ def test_drafts_stay_in_the_uploaders_own_folder_until_published(spaces: Fixture
     owner = spaces.service(1)
     app = owner.create("Synthetic board")
     created = revision(owner, app)
-    root: Path = spaces.root / "spaces" / app["id"] / "files"
     mine = [
         path
-        for path in (spaces.root / "users").rglob(f"{created['id']}.json")
-        if f"spaces/{app['id']}/drafts/" in str(path)
+        for path in spaces.user_folder(person(1), app)
+        if f"/drafts/{created['id']}.json" in path
     ]
     assert len(mine) == 1
-    assert not list(root.rglob(f"{created['id']}.json"))
+    assert not [
+        path
+        for path in spaces.snapshot()
+        if path.startswith(f"spaces/{app['id']}/") and path.endswith(f"/{created['id']}.json")
+    ]
 
     owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
 
-    assert (root / "code" / "revisions" / f"{created['id']}.json").exists()
+    handle = spaces.store.space_files(app["id"])
+    assert handle.read_json(f"code/revisions/{created['id']}.json")
     draft = revision(owner, app, html="<main>v2</main>")
-    assert not list(root.rglob(f"{draft['id']}.json"))
+    assert not [
+        path
+        for path in spaces.snapshot()
+        if path.startswith(f"spaces/{app['id']}/") and path.endswith(f"/{draft['id']}.json")
+    ]
 
 
 def test_the_name_lives_in_the_settings_from_create(spaces: Fixture) -> None:
@@ -635,6 +650,71 @@ def test_a_publish_whose_copy_fails_changes_nothing_for_template_users(
     assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
 
 
+def test_a_publish_whose_lock_copy_fails_raises_and_a_retry_publishes(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock failure during the copy of the revision is busy, not a collision:
+    the publish fails instead of acknowledging a copy that never happened, the
+    template users keep the previous revision, and a retry publishes."""
+    pytest.importorskip("databricks.sdk")
+    from omnigent.stores.space_store import Busy
+    from omnigent.stores.space_store.databricks_volume import (
+        _PATH_NS,
+        DatabricksVolumeSpaceStore,
+        _lock_material,
+    )
+    from tests.spaces.conftest import StoreLayout
+    from tests.spaces.test_space_opened import UnlistedAccess
+    from tests.stores.fake_databricks_files import (
+        VOLUME_URI,
+        FakeDatabricksFiles,
+        FakeWorkspaceClient,
+        InProcessLocks,
+    )
+
+    files, locks = FakeDatabricksFiles(), InProcessLocks()
+    store = DatabricksVolumeSpaceStore(
+        VOLUME_URI, lock_coordinator=locks, workspace_client=FakeWorkspaceClient(files)
+    )
+    spaces = Fixture(store, StoreLayout(fake=files, locks=locks))
+    request.addfinalizer(spaces.close)
+    access = UnlistedAccess(store)
+    access.grants = spaces.access.grants
+    spaces.access = access
+    app = publish_template(spaces)
+    owner, user = spaces.service(1), spaces.service(2)
+    user.template(app["template_id"])
+    newer = revision(owner, app, html="<main>v2</main>")
+
+    # The lock service fails once, on the copy's own lock request.
+    copied = _lock_material(store._root, _PATH_NS, f"spaces/{app['id']}/files", "code/revisions")
+    failed = {"once": False}
+    real_open = locks.open_lease
+
+    def failing_open(query_name: str):  # type: ignore[no-untyped-def]
+        lease = real_open(query_name)
+        real_acquire = lease.acquire
+
+        def acquire(requests, **kwargs):  # type: ignore[no-untyped-def]
+            if not failed["once"] and any(key == copied for key, _ in requests):
+                failed["once"] = True
+                raise RuntimeError("the lock service failed once")
+            return real_acquire(requests, **kwargs)
+
+        lease.acquire = acquire  # type: ignore[method-assign]
+        return lease
+
+    with monkeypatch.context() as patch:
+        patch.setattr(locks, "open_lease", failing_open)
+        with pytest.raises(Busy):
+            owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
+    assert failed["once"], "the copy's lock request failed"
+    assert owner.get(app["id"])["published_revision"] == app["published_revision"]
+    assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
+    owner.publish(app["id"], {"revision_id": newer["id"], "if_version": app["version"]})
+    assert user.template(app["template_id"])["revision"]["id"] == newer["id"]
+
+
 def test_a_publish_that_fails_after_its_copy_keeps_the_draft_pending(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -799,28 +879,65 @@ def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
     assert seen == [b, c]
 
 
-def test_a_rename_that_stops_between_its_writes_is_repaired_on_the_next_read(
+@ON_PRODUCTION_HANDLES
+def test_a_rename_whose_settings_write_fails_leaves_the_name_where_it_was(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from omnigent.spaces import service as service_module
-
     owner = spaces.service(1)
     app = owner.create("First name", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    real = service_module.SpaceService._save_settings
 
-    def fail_name(self, space, **changes):  # type: ignore[no-untyped-def]
-        if "name" in changes:
-            raise OSError("synthetic failure after the metadata was renamed")
-        return real(self, space, **changes)
+    def refuse_settings_commit(real):  # type: ignore[no-untyped-def]
+        # The settings are written first; the filesystem refuses that commit, so nothing else runs.
+        def commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+            if "/settings/current/" in posix_path(target) and "Second name" in Path(
+                source
+            ).read_text(errors="replace"):
+                raise OSError("synthetic failure at the filesystem commit of the settings")
+            return real(source, target, *args, **kwargs)
 
-    monkeypatch.setattr(service_module.SpaceService, "_save_settings", fail_name)
+        return commit
+
+    monkeypatch.setattr(os, "replace", refuse_settings_commit(os.replace))
+    monkeypatch.setattr(os, "link", refuse_settings_commit(os.link))
     with pytest.raises(OSError):
         owner.rename(app["id"], {"name": "Second name"})
-    monkeypatch.setattr(service_module.SpaceService, "_save_settings", real)
 
-    assert owner.get(app["id"])["name"] == "Second name"
+    # The settings are written first, so a refused rename changes no metadata.
+    assert owner.get(app["id"])["name"] == "First name"
+    assert owner.template(app["template_id"])["name"] == "First name"
+
+
+@ON_PRODUCTION_HANDLES
+def test_a_rename_whose_metadata_write_fails_after_its_settings_is_repaired_on_the_next_read(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The settings name ran ahead of the metadata; the next read brings the settings back in line
+    # with the metadata, so the rename is undone and the template follows. A retry then succeeds.
+    owner = spaces.service(1)
+    app = owner.create("First name", as_template=True)
+    created = revision(owner, app)
+    app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
+    real_replace = os.replace
+    armed = {"on": True}
+
+    def failing_metadata_commit(source, target, *args, **kwargs):  # type: ignore[no-untyped-def]
+        # The settings are saved first; the metadata commit then fails at the filesystem.
+        if armed["on"] and posix_path(target).endswith("/space.json"):
+            armed["on"] = False
+            raise OSError("synthetic failure committing the metadata after the settings")
+        return real_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", failing_metadata_commit)
+    with pytest.raises(OSError):
+        owner.rename(app["id"], {"name": "Second name"})
+    assert armed["on"] is False
+
+    # The next read repairs the settings to the metadata's name, and the template follows.
+    assert owner.get(app["id"])["name"] == "First name"
+    assert owner.template(app["template_id"])["name"] == "First name"
+    assert owner.rename(app["id"], {"name": "Second name"})["name"] == "Second name"
     assert owner.template(app["template_id"])["name"] == "Second name"
 
 

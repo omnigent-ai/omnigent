@@ -393,6 +393,19 @@ export function useIsStreamingText(): boolean {
 }
 const ChartFenceContext = createContext(false);
 
+/**
+ * Draws a closed fenced block as a card, or returns `null` to keep it code. *fallback* is
+ * the block as code, for a card that turns out to have nothing to show.
+ */
+export type FenceCardRenderer = (
+  language: string,
+  code: string,
+  fallback: ReactNode,
+) => ReactNode | null;
+
+/** The fenced blocks a surface draws as cards, such as a Factory role's in its replies. */
+export const FenceCardContext = createContext<FenceCardRenderer | null>(null);
+
 // Streamdown marks a block's open fence only while `isAnimating`, which also
 // disables its copy and download buttons, so mark it here for streaming text.
 function StreamingTextBlock(props: BlockProps) {
@@ -690,6 +703,7 @@ export function ChatCodeBlockPre({
   const showShellAction = shellCommands && /^(bash|sh|zsh|fish|shell)$/.test(language);
   const chartFences = useContext(ChartFenceContext);
   const isChart = chartFences && isVegaLiteLanguage(language);
+  const renderFenceCard = useContext(FenceCardContext);
   // Soft-wrap long lines by default so users don't have to scroll horizontally
   // to read code blocks. The toggle restores Streamdown's native
   // horizontal-scroll view for every block, and the choice persists.
@@ -727,12 +741,12 @@ export function ChatCodeBlockPre({
         <ChatCodeBlockWrapToggle onToggle={toggleCodeBlockWordWrap} wrap={wrap} />
         {showShellAction && (
           <Button
-            aria-label="Open in a new shell"
+            aria-label="Run in a new shell"
             className={CODE_BLOCK_OVERLAY_BUTTON_CLASS}
             disabled={shellCommands.disabled || isStreaming || fenceOpen || !code.trim()}
             onClick={() => shellCommands.open(code, language)}
             size="icon-sm"
-            title="Open in a new shell"
+            title="Run in a new shell"
             type="button"
             variant="ghost"
           >
@@ -751,6 +765,12 @@ export function ChatCodeBlockPre({
   ) {
     const comment = parseLocalReviewComment(code);
     if (comment) return renderLocalReviewComment(comment);
+  }
+
+  // A card, like a chart, draws only after its closing fence.
+  if (renderFenceCard && !fenceOpen && !unclosedFence) {
+    const card = renderFenceCard(language, code, codeBlock(block));
+    if (card !== null) return card;
   }
 
   // A chart draws only after its closing fence, so a reply that stops mid-spec stays code.
@@ -826,6 +846,9 @@ export const MessageResponse = memo(
       [components],
     );
 
+    // A card, like a chart, draws only from a closed fence, so either needs unclosed ones marked.
+    const fenceCards = useContext(FenceCardContext) !== null;
+    const markUnclosedFences = renderCharts || fenceCards;
     const messageControls = useMemo(() => getChatCodeControls(controls), [controls]);
     const mermaidOptions = useMemo(() => mermaidOptionsForTheme(themeMode), [themeMode]);
     const rehypePlugins = useMemo(() => {
@@ -836,9 +859,9 @@ export const MessageResponse = memo(
       const plugins = rehypePluginsAfterSanitizing?.length
         ? [...secured, ...rehypePluginsAfterSanitizing]
         : secured;
-      return renderCharts ? [...plugins, rehypeMarkUnclosedFences] : plugins;
+      return markUnclosedFences ? [...plugins, rehypeMarkUnclosedFences] : plugins;
     }, [
-      renderCharts,
+      markUnclosedFences,
       allowWorkspaceImages,
       markFileLinks,
       allowGitHubAttachmentImages,
@@ -847,13 +870,13 @@ export const MessageResponse = memo(
     const requestedRemarkPlugins = props.remarkPlugins;
     const remarkPlugins = useMemo(
       () =>
-        renderCharts
+        markUnclosedFences
           ? [
               ...(requestedRemarkPlugins ?? Object.values(defaultRemarkPlugins)),
               remarkFindUnclosedFences,
             ]
           : requestedRemarkPlugins,
-      [renderCharts, requestedRemarkPlugins],
+      [markUnclosedFences, requestedRemarkPlugins],
     );
 
     return (
@@ -869,12 +892,17 @@ export const MessageResponse = memo(
                   // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
                   className={cn(
                     "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+                    // Streamdown's memo ignores parseIncompleteMarkdown, so a settle with unchanged
+                    // text re-renders only through a prop it compares, such as className.
+                    isStreaming && "message-markdown-streaming",
                     className,
                   )}
                   plugins={STREAMDOWN_PLUGINS}
                   // Let links open on a plain click (and cmd/ctrl-click in a new tab)
                   // instead of Streamdown's default "Open external link?" modal.
                   linkSafety={CHAT_LINK_SAFETY}
+                  // Close unfinished emphasis only while text grows; a lone "__" in finished text stays as written.
+                  parseIncompleteMarkdown={isStreaming}
                   {...props}
                   BlockComponent={StreamingTextBlock}
                   components={messageComponents}

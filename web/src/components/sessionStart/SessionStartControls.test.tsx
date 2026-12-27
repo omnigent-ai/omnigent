@@ -57,7 +57,7 @@ function setHosts(hosts: Partial<Host>[]) {
 }
 
 /** A form that starts a session from the controls, as New space does. */
-function Form() {
+function Form({ text = "Build it" }: { text?: string }) {
   const start = useSessionStart(SCOPE);
   return (
     <>
@@ -67,7 +67,7 @@ function Form() {
       <button
         type="button"
         disabled={!start.ready}
-        onClick={() => void start.create({ text: "Build it", sendsTextOnOpen: true })}
+        onClick={() => void start.create({ text, sendsTextOnOpen: text !== "" })}
       >
         Start
       </button>
@@ -75,14 +75,14 @@ function Form() {
   );
 }
 
-function renderForm(info: Partial<ServerInfo> = {}) {
+function renderForm(info: Partial<ServerInfo> = {}, text?: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, ...info }}>
         <TooltipProvider>
           <MemoryRouter>
-            <Form />
+            <Form text={text} />
           </MemoryRouter>
         </TooltipProvider>
       </CapabilitiesProvider>
@@ -315,6 +315,37 @@ describe("the session-start controls", () => {
       "Sandbox repositories: None selected",
     );
     expect(screen.queryByTestId("start-workspace")).toBeNull();
+  });
+
+  it.each([
+    ["sends its first message as the sandbox's initial input", "Build it", true],
+    ["sends no initial input for a start with no first message", "", false],
+  ])("%s", async (_name, text, sendsInput) => {
+    setHosts([]);
+    renderForm(
+      {
+        managed_sandboxes_enabled: true,
+        sandbox_provider: "modal",
+        sandbox_providers: ["modal"],
+        durable_initial_input: true,
+      },
+      text,
+    );
+
+    await waitFor(() => expect(startButton()).toBeEnabled());
+    fireEvent.click(startButton());
+
+    await waitFor(() => expect(createSession).toHaveBeenCalledOnce());
+    const options = created()[2];
+    expect(options?.sandbox).toBeDefined();
+    if (sendsInput) {
+      expect(options?.initialInput).toMatchObject({
+        type: "message",
+        data: { content: [{ type: "input_text", text }] },
+      });
+    } else {
+      expect(options?.initialInput).toBeUndefined();
+    }
   });
 
   it("says how to connect a host when there is nowhere to run, and can't start", () => {
