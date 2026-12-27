@@ -301,11 +301,7 @@ async def test_real_standalone_failures_keep_the_file_helper_and_never_replay(
             assert child_pid is not None
             await poll_until_async(cleanup_started.is_set, timeout_s=5)
             await poll_until_async(lambda: not process_alive(launchers[0].pid), timeout_s=5)
-            if backend == "darwin_seatbelt":
-                # Seatbelt permits self-signaling; the parent owns descendant cleanup.
-                assert process_alive(child_pid)
-            else:
-                await poll_until_async(lambda: not process_alive(child_pid), timeout_s=5)
+            await poll_until_async(lambda: not process_alive(child_pid), timeout_s=5)
             assert not cleanup_ran.is_set()
             allow_cleanup.set()
         if effect == "cancel":
