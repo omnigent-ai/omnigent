@@ -313,9 +313,14 @@ it.each([true, false])(
   },
 );
 
-it.each([true, false])(
-  "keeps a worker heading its role's family out of the sidebar only with Factory on: %s",
-  async (factoryOn) => {
+it.each([
+  [true, true],
+  [true, false],
+  [false, true],
+  [false, false],
+])(
+  "keeps a worker heading its role's family out of the sidebar only with Factory on: %s, settings cached: %s",
+  async (factoryOn, cached) => {
     const projectId = "example-project";
     const session = (id: string, extra: Partial<Conversation> = {}): Conversation => ({
       id,
@@ -346,12 +351,15 @@ it.each([true, false])(
       const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
       if (url.pathname.endsWith("/identities"))
         return Promise.resolve(Response.json({ data: [], next_cursor: null }));
+      // The other project has Factory off, so its role-created family stays listed.
       if (url.pathname.endsWith("/factory"))
-        return Promise.resolve(Response.json({ enabled: factoryOn }));
+        return Promise.resolve(
+          Response.json({ enabled: factoryOn && url.pathname.includes(projectId) }),
+        );
       throw new Error(`Unexpected request: ${url.pathname}`);
     });
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    client.setQueryData(factoryKeys.settings(projectId), { enabled: factoryOn });
+    if (cached) client.setQueryData(factoryKeys.settings(projectId), { enabled: factoryOn });
     const wrapper = ({ children }: { children: ReactNode }) => (
       <QueryClientProvider client={client}>
         <CapabilitiesProvider
@@ -368,11 +376,17 @@ it.each([true, false])(
     const { result, unmount } = renderHook(() => useSidebarTeamSessions(rows, "viewer"), {
       wrapper,
     });
-    const ids = result.current.map((row) => row.id);
-    expect(ids).toEqual(
-      factoryOn
-        ? ["lead", "person-family", "elsewhere"]
-        : ["lead", "worker", "nested", "person-family", "elsewhere"],
+    const ids = () => result.current.map((row) => row.id);
+    const listed = ["lead", "worker", "nested", "person-family", "elsewhere"];
+    // Until the project's settings say Factory is on, every row stays listed.
+    if (!cached) expect(ids()).toEqual(listed);
+    await waitFor(() =>
+      expect(client.getQueryData(factoryKeys.settings(projectId))).toEqual({
+        enabled: factoryOn,
+      }),
+    );
+    await waitFor(() =>
+      expect(ids()).toEqual(factoryOn ? ["lead", "person-family", "elsewhere"] : listed),
     );
     unmount();
     client.clear();
