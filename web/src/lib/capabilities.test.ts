@@ -306,17 +306,12 @@ describe("resolveServerInfo comment_sharing_enabled", () => {
   });
 });
 
-describe("resolveServerInfo session_leave_enabled", () => {
-  it("keeps an explicit false", async () => {
-    const resolved = await probe({ session_leave_enabled: false });
-    expect(resolved.session_leave_enabled).toBe(false);
-  });
-
-  it("fails open when an older server omits the field", async () => {
-    // Older servers always let a grantee leave.
-    const resolved = await probe({ sharing_mode: "on" });
-    expect(resolved.session_leave_enabled).toBe(true);
-  });
+it.each([
+  [{ session_leave_enabled: false }, false],
+  // An older server omits the field, and always lets a grantee leave.
+  [{ sharing_mode: "on" }, true],
+])("parses session_leave_enabled fail open for %j", async (body, expected) => {
+  expect((await probe(body)).session_leave_enabled).toBe(expected);
 });
 
 describe("resolveServerInfo release features", () => {

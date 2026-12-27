@@ -128,7 +128,7 @@ describe("useSessionCommandFacts", () => {
     [false, true],
     [true, false],
     [undefined, false],
-  ])("turns Leave off only when the server reports session_leave_enabled %s", (enabled, off) => {
+  ])("reads session_leave_enabled %s from the server as leaveOff %s", (enabled, off) => {
     const { result } = renderHook(() => useSessionCommandFacts(filed), {
       wrapper: ({ children }) => (
         <Providers info={{ session_leave_enabled: enabled }}>{children}</Providers>

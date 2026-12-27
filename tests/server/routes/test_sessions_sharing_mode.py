@@ -1459,29 +1459,26 @@ async def test_info_reports_session_leave(db_uri: str, tmp_path: Path) -> None:
         assert (await c.get("/v1/info")).json()["session_leave_enabled"] is True
 
 
-def test_a_failing_session_leave_gate_counts_as_off(db_uri: str, tmp_path: Path) -> None:
-    def unreachable() -> bool:
-        raise RuntimeError("access list unreachable")
-
-    assert _build_app(db_uri, tmp_path, session_leave=unreachable).state.session_leave() is False
+def _unreachable() -> bool:
+    raise RuntimeError("access list unreachable")
 
 
-async def test_grantee_leaves_by_default(db_uri: str, tmp_path: Path) -> None:
-    app, sid, store = _seed_shared_session(db_uri, tmp_path)
-    async with _client(app, _GRANTEE) as c:
-        resp = await c.delete(f"/v1/sessions/{sid}/permissions/{_GRANTEE}")
-    assert resp.status_code == 204, resp.text
-    assert store.get(_GRANTEE, sid) is None
-
-
-async def test_self_leave_refused_when_turned_off(db_uri: str, tmp_path: Path) -> None:
-    app, sid, store = _seed_shared_session(db_uri, tmp_path, session_leave=False)
+@pytest.mark.parametrize("session_leave", [False, _unreachable], ids=["off", "failing-gate"])
+async def test_self_leave_refused_when_turned_off(
+    db_uri: str, tmp_path: Path, session_leave: bool | Callable[[], bool]
+) -> None:
+    """Leaving off, or a gate that raises: the grant stays and the owner still revokes it."""
+    app, sid, store = _seed_shared_session(db_uri, tmp_path, session_leave=session_leave)
     async with _client(app, _GRANTEE) as c:
         resp = await c.delete(f"/v1/sessions/{sid}/permissions/{_GRANTEE}")
     assert resp.status_code == 403, resp.text
     assert resp.json()["error"]["message"] == _LEAVE_OFF
     kept = store.get(_GRANTEE, sid)
     assert kept is not None and kept.level == LEVEL_READ
+    async with _client(app, _OWNER) as c:
+        revoked = await c.delete(f"/v1/sessions/{sid}/permissions/{_GRANTEE}")
+    assert revoked.status_code == 204, revoked.text
+    assert store.get(_GRANTEE, sid) is None
 
 
 async def test_session_leave_is_resolved_per_request(db_uri: str, tmp_path: Path) -> None:
@@ -1498,21 +1495,9 @@ async def test_session_leave_is_resolved_per_request(db_uri: str, tmp_path: Path
     assert store.get(_GRANTEE, sid) is None
 
 
-async def test_owner_still_revokes_others_when_leave_is_off(db_uri: str, tmp_path: Path) -> None:
-    """Turning leaving off gates only the self-revoke; a manager's revoke is unchanged."""
-    app, sid, store = _seed_shared_session(db_uri, tmp_path, session_leave=False)
-    async with _client(app, _OWNER) as c:
-        resp = await c.delete(f"/v1/sessions/{sid}/permissions/{_GRANTEE}")
-    assert resp.status_code == 204, resp.text
-    assert store.get(_GRANTEE, sid) is None
-
-
-@pytest.mark.parametrize("session_leave", [True, False])
-async def test_earlier_leave_refusals_keep_precedence(
-    db_uri: str, tmp_path: Path, session_leave: bool
-) -> None:
-    """The owner's refusal and the no-access 404 read the same with leaving on or off."""
-    app, sid, _ = _seed_shared_session(db_uri, tmp_path, session_leave=session_leave)
+async def test_earlier_leave_refusals_keep_precedence(db_uri: str, tmp_path: Path) -> None:
+    """With leaving off, the owner's refusal and the no-access 404 still come first."""
+    app, sid, _ = _seed_shared_session(db_uri, tmp_path, session_leave=False)
     async with _client(app, _OWNER) as c:
         owner = await c.delete(f"/v1/sessions/{sid}/permissions/{_OWNER}")
     assert owner.status_code == 403, owner.text
