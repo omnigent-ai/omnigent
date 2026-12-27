@@ -612,6 +612,79 @@ async def test_streaming_tool_calls() -> None:
     assert fc.arguments == '{"city":"London"}'
 
 
+@pytest.mark.parametrize("fragment_count", [128, 1024])
+async def test_streaming_tool_arguments_copy_linear_characters(fragment_count: int) -> None:
+    copied_characters = 0
+
+    class CountedString(str):
+        def __add__(self, other: str) -> "CountedString":
+            nonlocal copied_characters
+            result = super().__add__(other)
+            copied_characters += len(result)
+            return CountedString(result)
+
+        def __radd__(self, other: str) -> "CountedString":
+            nonlocal copied_characters
+            result = other + str(self)
+            copied_characters += len(result)
+            return CountedString(result)
+
+    fragment = CountedString("x" * 64)
+    chunks = [
+        {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "function": {"name": "save_text", "arguments": fragment},
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        for _ in range(fragment_count)
+    ]
+
+    events = [e async for e in chat_stream_to_response_events(_aiter(chunks), model="test")]
+
+    assert len(events) == 1
+    assert isinstance(events[0], ResponseCompletedEvent)
+    [call] = events[0].response.output
+    assert isinstance(call, FunctionCallOutput)
+    assert (call.call_id, call.name, call.arguments) == (
+        "call_1",
+        "save_text",
+        str(fragment) * fragment_count,
+    )
+    assert copied_characters <= 2 * len(call.arguments)
+
+
+async def test_streaming_tool_arguments_stay_with_their_index() -> None:
+    deltas = [
+        {"index": 2, "function": {"arguments": '{"path":'}},
+        {"index": 0, "id": "first", "function": {"name": "read", "arguments": ""}},
+        {"index": 2, "id": "last", "function": {"name": "write", "arguments": '"a"}'}},
+        {"index": 0, "function": {"arguments": "{}"}},
+        {"index": 1, "id": "middle", "function": {"name": "list"}},
+    ]
+    chunks = [{"choices": [{"delta": {"tool_calls": [delta]}}]} for delta in deltas]
+
+    events = [e async for e in chat_stream_to_response_events(_aiter(chunks), model="test")]
+
+    assert len(events) == 1
+    assert isinstance(events[0], ResponseCompletedEvent)
+    calls = events[0].response.output
+    assert all(isinstance(call, FunctionCallOutput) for call in calls)
+    assert [(call.call_id, call.name, call.arguments) for call in calls] == [
+        ("first", "read", "{}"),
+        ("middle", "list", ""),
+        ("last", "write", '{"path":"a"}'),
+    ]
+
+
 @pytest.mark.asyncio
 async def test_streaming_with_usage() -> None:
     chunks = [

@@ -16,6 +16,7 @@ Codex exit-screen telemetry.
 | --- | --- | --- |
 | Codex native | App-server stderr pipe; bounded terminal output on startup exit | Stderr continuously throughout the app-server lifetime; terminal evidence before startup cleanup |
 | Claude native | An Omnigent-owned Claude `--debug-file` | Continuously while the transcript forwarder runs, plus a bounded final drain on shutdown or launch failure |
+| OpenCode native | `opencode serve` stderr, with `--print-logs` added | Continuously throughout the server lifetime; the last lines are quoted in startup errors |
 
 The flag is shared across harnesses and lifecycle phases. Codex captures the
 app-server's stderr, including startup and runtime diagnostics. A separate
@@ -63,7 +64,7 @@ while its stderr contains only the listener banner. Omnigent selects warnings
 plus targeted HTTP, engine-client, MCP, and tool-timing diagnostics:
 
 ```text
-warn,codex_core::client=info,codex_core::tools::parallel=debug,codex_core::mcp=info,codex_http_client=debug,codex_client::default_client=debug,codex_mcp_client=info,codex_code_mode::timing=debug
+warn,codex_core::client=info,codex_core::tools::parallel=debug,codex_core::mcp=info,codex_http_client=debug,codex_client::default_client=debug,codex_rmcp_client::stdio_server_launcher=info,codex_code_mode::timing=debug
 ```
 
 An explicit subprocess `RUST_LOG` takes precedence, then a runner/CLI environment
@@ -78,6 +79,17 @@ boundary: warnings and request context can still contain sensitive data, and
 redaction remains pattern-based. Module names and available detail depend on the
 installed Codex version. User-selected filters can increase volume or suppress
 otherwise useful diagnostics.
+
+The filter also forwards stderr from every stdio MCP server the session runs,
+including servers a user configures. Some servers print tokens or URLs there,
+so enable capture only where its logs are kept private, such as CI.
+
+For host- and runner-launched Codex sessions, enabled capture also writes
+timestamped, payload-free MCP bridge phases to
+`<data-dir>/logs/mcp-bridge/bridge-<pid>-<timestamp>.log` and stderr, starting before
+the shared bridge imports; the first relay connection is recorded when a tool
+call makes it, since initialization and tool listing read local files.
+Standalone `omnigent codex` sessions do not produce this bridge startup trace.
 
 The HTTP targets cover both older `codex_client::default_client` and newer
 `codex_http_client` implementations; they do not enable transport-level body
@@ -148,6 +160,18 @@ are merged. Values are redacted before logging: `NAME=value` environment
 assignments and every `-c` override outside the permission and model keys are
 masked, and URLs lose their userinfo and query string.
 
+With a configured `harness.codex-native.command`, a resume probes
+`<command> <args> --version` instead of the app-server's binary. The wrapper
+can pass `--version` through to Codex so it prints `codex-cli X.Y.Z`. When the
+version cannot be identified, the runner retains the previous app-server-based
+decision. An unprobeable wrapper can still differ from that binary; this legacy
+ambiguity remains unresolved.
+
+On Codex 0.154+, a wrapper can forward permission settings after `codex --`.
+Omnigent applies those settings when it loads the saved thread and omits them
+from the terminal's remote resume command. Arguments through `codex --` and
+wrapper arguments without this marker pass through verbatim.
+
 The TUI's private tmux server keeps its pane after the process exits
 (`keep_alive_after_exit`), so once the terminal has started, its exit is
 captured by the watcher's pane-dead path instead of collapsing into a bare "no
@@ -202,6 +226,11 @@ classes. `native_launch_os_errno`, `native_launch_os_errno_name`, and
 `native_launch_winerror` preserve available OS facts from the bounded cause
 chain. Missing fields mean unavailable evidence. These fields contain no raw
 exception messages, paths, arguments, or pane output.
+
+`native_launch_code_origin` identifies the last available Omnigent module,
+function, and line in the exception traceback, falling back to the available
+leaf when no framework frame exists. It names the launch operation without
+exporting its filesystem path; an exception without a traceback omits it.
 
 Older runners can omit the context; malformed and unknown fields are ignored.
 The context does not change error codes, display text, status handling, or
@@ -318,11 +347,17 @@ evidence of the cause. If the server fills in absent detail from stored assistan
 output, it records `detail_source=assistant_output_fallback`; if it finds no
 output, it records `detail_source=missing`.
 
+If Claude hook evidence collection raises, the failed status still carries the
+hook identity, category when present, and runner version. Its
+`failure_context_error_phase` and `failure_context_error_type` describe the
+diagnostic failure, not the native turn's cause; no exception text is added.
+
 | Attributes | Source and meaning |
 | --- | --- |
 | `failure_source`, `detail_source` | Distinguish Claude hooks, explicit transcript API errors, forwarder delivery failures, and legacy external status data |
 | `failure_id` | Stable observation identity across forwarding retries; deduplicate observations by this ID |
 | `native_error_category` | Original hook category, retained even when last-assistant text is also present |
+| `transcript_error_context_state` | Why a failed parent hook reused or declined the retained transcript API error; `hook_details_present` means the hook supplied its own detail and no lookup ran |
 | `native_error_message` | Bounded, redacted text from an explicit API-error record or formatted API-error payload, before display rewriting |
 | `native_session_id`, `native_agent_id`, `native_agent_role` | Native actor identity when supplied or established by the existing hook suppression rules |
 | `native_hook_event`, `native_hook_cursor`, `native_hook_offset`, `native_hook_recorded_at` | Original hook position and timestamp; not the time of a retry |
@@ -338,6 +373,18 @@ The server also retains typed provider fields from explicit failed-status
 another JSON error. Parsing is limited to 16,384 characters and three envelopes; malformed
 or unmarked text adds no inferred facts. Stored assistant prose and idle or
 cancelled status edges are not parsed for provider facts.
+
+For category-only Claude hooks, `transcript_error_context_state` distinguishes
+`matched`, `forward_state_unavailable`, `native_session_unavailable`,
+`response_mismatch`, `no_api_error_context`, `unmarked_error_context`,
+`native_session_mismatch`, `subagent_context`, and `error_text_unavailable`.
+An unavailable forwarder checkpoint may be missing, unreadable or malformed;
+it does not establish that the transcript file is missing. No retained API-error
+context can mean it was never observed or was cleared by later output. These
+states explain the existing lookup decision without reading the transcript or
+diagnostic files again, exporting their paths, or inferring a provider cause.
+The runner and server both need the updated failure-context normalizer; older
+servers drop this field.
 
 `provider_error_type`, `provider_error_code`, `provider_error_param`, available
 HTTP status and explicitly named request IDs reach the existing failure record
@@ -464,6 +511,19 @@ quota. The next enabled launch in the same bridge directory removes the prior
 owned file and its rotated predecessor. Other user debug files are never read
 or deleted.
 
+## OpenCode continuous diagnostics
+
+`opencode serve` writes its logs to its own file,
+`<bridge_dir>/xdg-data/opencode/log/opencode.log`, and leaves stderr empty.
+Enabled capture adds `--print-logs` to the server's arguments so those log lines
+reach stderr; a user-supplied `--print-logs` is kept as is. Omnigent drains the
+pipe and exports the redacted lines through the same batched INFO path as Codex,
+as `harness_diagnostic_output` events with `harness=opencode-native` and
+`source_kind=opencode_serve_stderr`. If the server exits or never becomes ready,
+the startup error quotes a redacted excerpt of its last lines.
+
+When disabled, the server's stderr goes to `/dev/null` and Omnigent reads
+nothing. OpenCode's own log file is written either way; Omnigent never reads it.
 ## Codex bridge availability
 
 When an input cannot be delivered because bridge state is unavailable, the
@@ -484,6 +544,21 @@ input correlation IDs when available. It contains no file paths, state bytes,
 startup-error text, or user input. Error wording, wait budgets, and undelivered
 input handling are unchanged.
 
+## Harness IPC directory recovery
+
+The process manager recreates its private temporary root and per-instance
+directory before spawning a harness, including when replacing a live harness
+whose socket pathname disappeared. It restores the current process's
+namespace-qualified `AP_PID` owner claim so orphan cleanup recognizes the
+directory as live. Recreated directories use mode `0700`; bound sockets use
+`0600`. This recovery also runs with diagnostic capture disabled.
+
+A missing socket parent otherwise causes uvicorn's `create_unix_server` to
+raise `FileNotFoundError`, followed by an exited-during-spawn error in the
+runner. Continued deletion during startup, permission errors and filesystem
+failures can still prevent binding; retain the harness traceback to distinguish
+these cases.
+
 ## Verification
 
 ```sh
@@ -496,6 +571,7 @@ uv run --no-sync pytest -q tests/e2e/test_codex_continuous_diagnostics_e2e.py
 uv run --no-sync pytest -q tests/e2e/test_codex_native_runtime_diagnostics_e2e.py
 uv run --no-sync pytest -q tests/e2e_ui/chat/test_codex_early_tui_startup_error.py
 uv run --no-sync pytest -q tests/harnesses/claude_native/test_claude_native_diagnostics.py tests/harnesses/claude_native/test_claude_native_diagnostics_integration.py
+uv run --no-sync pytest -q tests/test_opencode_native_app_server.py -k stderr
 ```
 
 These tests inject a startup timeout and an ended event stream, inspect the
@@ -556,3 +632,18 @@ the process and reader states with its tail. With the flag unset or `0`, confirm
 `stderr_reader_state = 'failed'` and `stderr_reader_error_type = 'ValueError'`
 distinguishes a failed drain from a live reader with an otherwise stalled
 startup. Use the return code and adjacent lifecycle events to interpret it.
+
+
+For failed status events, `session_turn_failed` also records the incoming error,
+code, message, output, detail, context, and response-ID field availability under
+`failure_wire_*`. These observations precede server detail enrichment and contain
+no event text. Existing normalized native hook metadata remains on the same row.
+`active_response_id_at_failure` names the server's cached response when available;
+it is an observation, not proof that a bare status belongs to that response.
+
+`failure_connection_source=relay_stream` identifies the connection retained by
+the stream response, with its advertised version, connection ID, and generation.
+A replacement tunnel does not change that snapshot. For external status posts,
+`bound_runner_at_intake` describes the currently bound local runner and does not
+claim it sent the event. An absent local connection is explicitly unavailable;
+it may be owned by another server replica. No version is inferred from the server.

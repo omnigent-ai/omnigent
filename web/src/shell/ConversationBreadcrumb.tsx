@@ -29,6 +29,7 @@ export function ConversationBreadcrumb({
   conversationTitle,
   projectName,
   projectIcon,
+  projectLinkTo,
   projectTag,
   titleSlot,
   titleLinkTo,
@@ -37,6 +38,7 @@ export function ConversationBreadcrumb({
   boundAgent,
   wrapperLabel,
   actions,
+  compact = false,
   className,
 }: {
   /** The conversation's display name. */
@@ -49,6 +51,8 @@ export function ConversationBreadcrumb({
    * `projectTag` is omitted); the interactive tag carries its own icon.
    */
   projectIcon?: string | null;
+  /** Project home for an authorized Factory role session. */
+  projectLinkTo?: string;
   /**
    * Leading folder segment. When set (the desktop title shortcut), it replaces
    * the static folder icon with an interactive "Move to…" trigger and self-gates
@@ -78,6 +82,8 @@ export function ConversationBreadcrumb({
   wrapperLabel: string | null;
   /** Session-management menu rendered immediately after the title. */
   actions?: ReactNode;
+  /** Show only a Back link on phones; omit titles and session identity. */
+  compact?: boolean;
   /** Extra classes for the context (header vs title-bar strip). */
   className?: string;
 }) {
@@ -96,58 +102,73 @@ export function ConversationBreadcrumb({
       boundAgent?.name ??
       null)
     : null;
-  // iOS/Android native chrome already identifies the session. Restore the
-  // compact "< Back" climb-out there; web / Electron keep the parent name.
-  const nativeMobileBack = isIOSShell() || isAndroidShell();
+  // Phone headers and native chrome use a short Back link to the parent.
+  const compactBack = compact || isIOSShell() || isAndroidShell();
+  if (compact && !titleLinkTo) return null;
   return (
     <nav
       aria-label="Conversation"
       className={cn("conversation-breadcrumb flex min-w-0 items-center gap-1.5 text-ui", className)}
     >
-      {projectTag ??
-        (projectName && (
-          <div className="hidden md:flex min-w-0 items-center gap-1.5 text-ui shrink-0">
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span
-                  className={cn(
-                    "breadcrumb-folder flex shrink-0 items-center text-muted-foreground hover:opacity-100",
-                    // A full-color emoji reads as washed-out when faded, so only
-                    // dim the monochrome folder fallback.
-                    projectIcon ? "opacity-100" : "opacity-40",
+      {!compact &&
+        (projectTag ??
+          (projectName && (
+            <div
+              className={cn(
+                "hidden md:flex min-w-0 items-center gap-1.5 text-ui",
+                !projectLinkTo && "shrink-0",
+              )}
+            >
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  {projectLinkTo ? (
+                    <Link
+                      to={projectLinkTo}
+                      aria-label={`Project: ${projectName}`}
+                      className="breadcrumb-folder flex min-w-0 items-center gap-1.5 rounded-sm text-muted-foreground hover:text-foreground hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+                    >
+                      <ProjectRowIcon icon={projectIcon} className="size-4 shrink-0 text-[16px]" />
+                      <span className="max-w-48 truncate">{projectName}</span>
+                    </Link>
+                  ) : (
+                    <span
+                      className={cn(
+                        "breadcrumb-folder flex items-center text-muted-foreground hover:opacity-100",
+                        projectIcon ? "opacity-100" : "opacity-40",
+                      )}
+                      aria-label={`Project: ${projectName}`}
+                    >
+                      <span className="flex size-6 shrink-0 items-center justify-center">
+                        <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                      </span>
+                    </span>
                   )}
-                  aria-label={`Project: ${projectName}`}
-                >
-                  <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
-                </span>
-              </TooltipTrigger>
-              <TooltipContent side="bottom" align="start">
-                <div>
-                  <span className="font-semibold text-ui">{conversationTitle}</span>
-                  <div className="flex gap-1 text-muted-foreground">
-                    <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
-                    {projectName}
+                </TooltipTrigger>
+                <TooltipContent side="bottom" align="start">
+                  <div>
+                    <span className="font-semibold text-ui">{conversationTitle}</span>
+                    <div className="flex gap-1 text-muted-foreground">
+                      <ProjectRowIcon icon={projectIcon} className="size-4 text-[16px]" />
+                      {projectName}
+                    </div>
                   </div>
-                </div>
-              </TooltipContent>
-            </Tooltip>
-            <span aria-hidden className="shrink-0 text-muted-foreground opacity-40">
-              /
-            </span>
-          </div>
-        ))}
+                </TooltipContent>
+              </Tooltip>
+              <span aria-hidden className="shrink-0 text-muted-foreground opacity-40">
+                /
+              </span>
+            </div>
+          )))}
       {titleLinkTo ? (
         <Link
           to={titleLinkTo}
           aria-label="Back to parent session"
           className={cn(
             "breadcrumb-parent-link min-w-0 text-muted-foreground hover:text-foreground",
-            nativeMobileBack
-              ? "inline-flex shrink-0 items-center gap-0.5"
-              : "truncate hover:underline",
+            compactBack ? "inline-flex shrink-0 items-center gap-0.5" : "truncate hover:underline",
           )}
         >
-          {nativeMobileBack ? (
+          {compactBack ? (
             <>
               <ChevronLeftIcon className="size-4" />
               <span>Back</span>
@@ -159,8 +180,8 @@ export function ConversationBreadcrumb({
       ) : (
         (titleSlot ?? <span className="min-w-0 truncate text-foreground">{conversationTitle}</span>)
       )}
-      {actions}
-      {isChildSession && (
+      {!compact && actions}
+      {!compact && isChildSession && (
         <>
           <span aria-hidden className="shrink-0 text-muted-foreground opacity-40">
             /

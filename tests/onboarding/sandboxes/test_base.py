@@ -22,6 +22,7 @@ import pytest
 import yaml
 
 from omnigent.host import HOST_FATAL_EXIT_CODE
+from omnigent.onboarding.sandboxes import base as base_module
 from omnigent.onboarding.sandboxes.base import (
     RemoteCommandResult,
     SandboxGoneError,
@@ -52,8 +53,8 @@ class _RecordingLauncher(SandboxLauncher):
 
     def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
         self.commands.append(command)
-        # start_host probes $HOME first; everything else returns empty.
-        stdout = self._home if command == 'printf %s "$HOME"' else ""
+        # start_host resolves $HOME first; everything else returns empty.
+        stdout = self._home if 'printf %s "$HOME"' in command else ""
         return RemoteCommandResult(returncode=0, stdout=stdout, stderr="")
 
     def run_background(
@@ -177,6 +178,87 @@ def _run_supervisor(
         env={**os.environ, "PATH": f"{stub_bin}{os.pathsep}{os.environ['PATH']}"},
     )
     return proc, int(attempts.read_text().strip())
+
+
+class _ShellLauncher(_RecordingLauncher):
+    """Exec-model launcher whose ``run`` executes commands in a real shell."""
+
+    def __init__(self, home: Path) -> None:
+        super().__init__(home=str(home))
+
+    def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
+        self.commands.append(command)
+        completed = subprocess.run(
+            ["sh", "-c", command],
+            capture_output=True,
+            text=True,
+            env={"HOME": self._home, "PATH": os.environ["PATH"]},
+            check=False,
+        )
+        return RemoteCommandResult(
+            returncode=completed.returncode, stdout=completed.stdout, stderr=completed.stderr
+        )
+
+
+def test_capture_logs_tails_host_stdout_and_newest_process_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``capture_logs`` returns the end of the host stdout log and of the newest
+    host and runner process logs, each under a ``## <path>`` header on its own
+    line even when the previous log lacks a trailing newline."""
+    stdout_log = tmp_path / "omnigent-host.log"
+    stdout_log.write_text("host exiting (fatal_connect)\n")
+    monkeypatch.setattr(base_module, "HOST_STDOUT_LOG_PATH", str(stdout_log))
+    logs = tmp_path / "home" / ".omnigent" / "logs"
+    (logs / "host").mkdir(parents=True)
+    (logs / "runner").mkdir()
+    (logs / "host" / "host-1.log").write_text("connecting")
+    older_runner = logs / "runner" / "runner-old.log"
+    older_runner.write_text("stale runner\n")
+    os.utime(older_runner, (1, 1))
+    newest_runner = logs / "runner" / "runner-new.log"
+    newest_runner.write_text("".join(f"runner line {n}\n" for n in range(1, 301)))
+
+    captured = _ShellLauncher(tmp_path / "home").capture_logs("sb-1")
+
+    assert captured is not None
+    headers = [line for line in captured.splitlines() if line.startswith("## ")]
+    assert headers == [
+        f"## {stdout_log}",
+        f"## {logs / 'host' / 'host-1.log'}",
+        f"## {newest_runner}",
+    ]
+    assert "host exiting (fatal_connect)" in captured
+    assert "stale runner" not in captured
+    runner_lines = captured.split(f"## {newest_runner}\n", 1)[1].splitlines()
+    assert runner_lines[0] == "runner line 201"
+    assert runner_lines[-1] == "runner line 300"
+
+
+def test_capture_logs_keeps_only_the_last_bytes_of_each_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A log under the line limit but over the byte limit keeps its last bytes."""
+    stdout_log = tmp_path / "omnigent-host.log"
+    stdout_log.write_text("".join(f"{n:03d}" + "x" * 396 + "\n" for n in range(50)))
+    monkeypatch.setattr(base_module, "HOST_STDOUT_LOG_PATH", str(stdout_log))
+
+    captured = _ShellLauncher(tmp_path / "home").capture_logs("sb-1")
+
+    assert captured is not None
+    body = captured.split(f"## {stdout_log}\n", 1)[1]
+    assert len(body.encode()) <= base_module._LOG_TAIL_MAX_BYTES
+    assert body.endswith("049" + "x" * 396)
+    assert "000" + "x" * 396 not in body
+
+
+def test_capture_logs_returns_none_when_no_log_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sandbox with no host or runner logs yields ``None``, not empty sections."""
+    monkeypatch.setattr(base_module, "HOST_STDOUT_LOG_PATH", str(tmp_path / "missing.log"))
+
+    assert _ShellLauncher(tmp_path / "home").capture_logs("sb-1") is None
 
 
 def test_start_host_env_prefix_is_honored_by_a_real_shell() -> None:
@@ -516,6 +598,34 @@ def test_start_host_writes_host_config_before_launching_the_host() -> None:
         i for i, cmd in enumerate(launcher.commands) if "omnigent host --server" in cmd
     )
     assert write_index < host_index
+
+
+def test_start_host_resolves_home_and_creates_workspace_in_one_command(tmp_path: Path) -> None:
+    """Each remote command is a provider round trip on the session-start path."""
+    launcher = _RecordingLauncher()
+
+    launcher.start_host(
+        "sb-1",
+        token="tok-123",
+        host_id="host_abc",
+        host_name="managed-abc",
+        server_url="https://srv",
+    )
+
+    [prepare] = [command for command in launcher.commands if "$HOME" in command]
+    home = tmp_path / "home"
+    home.mkdir()
+    ran = subprocess.run(
+        ["sh", "-c", prepare], capture_output=True, text=True, env={"HOME": str(home)}
+    )
+    assert (ran.returncode, ran.stdout) == (0, str(home))
+    assert (home / "workspace").is_dir()
+    # An unusable environment creates nothing and reports an empty home.
+    empty = subprocess.run(
+        ["sh", "-c", prepare], capture_output=True, text=True, env={"HOME": ""}, cwd=tmp_path
+    )
+    assert (empty.returncode, empty.stdout) == (0, "")
+    assert not (tmp_path / "workspace").exists()
 
 
 def test_start_host_without_host_config_writes_nothing() -> None:

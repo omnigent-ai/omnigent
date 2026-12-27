@@ -32,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -39,6 +40,7 @@ import pytest
 
 from omnigent.runtime import get_caps, session_stream
 from omnigent.runtime.caps import RuntimeCaps
+from omnigent.server.routes._sessions.helpers import _untargeted_elicitation_event
 from omnigent.spec.types import FunctionPolicySpec, FunctionRef
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -1504,3 +1506,241 @@ def test_mrtr_response_no_session_id_stays_form(monkeypatch: pytest.MonkeyPatch)
     params = body["result"]["inputRequests"]["elicit_abc"]["params"]
     assert params["mode"] == "form"
     assert "url" not in params
+
+
+@pytest.mark.parametrize("action", ["accept", "decline", "cancel"])
+@pytest.mark.parametrize("mode", ["form", "url"])
+async def test_claude_mcp_form_returns_the_users_verdict(
+    client: httpx.AsyncClient, action: str, mode: str
+) -> None:
+    agent = await create_test_agent(client, "claude-mcp-form")
+    session_id = await _create_session(client, agent["id"])
+    subscribed = asyncio.Event()
+    event_task = asyncio.create_task(
+        _drain_until_elicitation_event(session_id, subscribed=subscribed)
+    )
+    await subscribed.wait()
+    schema = {
+        "type": "object",
+        "properties": {"answer": {"type": "string", "enum": ["dev", "prod"]}},
+    }
+    payload: dict[str, Any] = {
+        "mode": mode,
+        "message": "Choose environment",
+        "mcp_server_name": "fixture",
+    }
+    if mode == "form":
+        payload["requested_schema"] = schema
+    else:
+        payload["url"] = "https://example.com/authorize"
+    hook_task = asyncio.create_task(
+        client.post(
+            f"/v1/sessions/{session_id}/hooks/claude-elicitation",
+            json=payload,
+            timeout=10,
+        )
+    )
+    try:
+        event = await event_task
+        assert event["params"]["mode"] == mode
+        assert event["params"]["requestedSchema"] == (schema if mode == "form" else None)
+        assert event["params"]["url"] == (None if mode == "form" else payload["url"])
+        verdict: dict[str, Any] = {"action": action}
+        if action == "accept" and mode == "form":
+            verdict["content"] = {"answer": "prod"}
+        response = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{event['elicitation_id']}/resolve",
+            json=verdict,
+        )
+        assert response.status_code == 202
+        result = await asyncio.wait_for(hook_task, 5)
+        assert result.json() == {"hookSpecificOutput": {"hookEventName": "Elicitation", **verdict}}
+    finally:
+        if not hook_task.done():
+            hook_task.cancel()
+            await asyncio.gather(hook_task, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "first_action,late_action", [("accept", "decline"), ("decline", "accept")]
+)
+async def test_claude_mcp_duplicate_late_verdict_does_not_replace_first(
+    client: httpx.AsyncClient, first_action: str, late_action: str
+) -> None:
+    agent = await create_test_agent(client, "mcp-duplicate-verdict")
+    session_id = await _create_session(client, agent["id"])
+    eid = "elicit_claude_" + ("a" if first_action == "accept" else "b") * 32
+    payload = {
+        "mode": "form",
+        "message": "Choose",
+        "requested_schema": {"type": "object", "properties": {"answer": {"type": "string"}}},
+        "_omnigent_elicitation_id": eid,
+    }
+    subscribed = asyncio.Event()
+    event_task = asyncio.create_task(
+        _drain_until_elicitation_event(session_id, subscribed=subscribed)
+    )
+    await subscribed.wait()
+    url = f"/v1/sessions/{session_id}/hooks/claude-elicitation"
+    first = asyncio.create_task(client.post(url, json=payload, timeout=10))
+    await event_task
+    verdict: dict[str, Any] = {"action": first_action}
+    if first_action == "accept":
+        verdict["content"] = {"answer": "prod"}
+    await client.post(f"/v1/sessions/{session_id}/elicitations/{eid}/resolve", json=verdict)
+    assert (await first).json()["hookSpecificOutput"]["action"] == first_action
+    for _ in range(2):
+        await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{eid}/resolve", json={"action": late_action}
+        )
+        retry = await client.post(url, json=payload, timeout=5)
+        assert retry.json()["hookSpecificOutput"] == {"hookEventName": "Elicitation", **verdict}
+
+
+async def test_two_claude_mcp_forms_keep_verdicts_separate(client: httpx.AsyncClient) -> None:
+    agent = await create_test_agent(client, "two-mcp-forms")
+    session_id = await _create_session(client, agent["id"])
+    url = f"/v1/sessions/{session_id}/hooks/claude-elicitation"
+    tasks: list[asyncio.Task[httpx.Response]] = []
+    try:
+        for server, digit in [("first", "c"), ("second", "d")]:
+            subscribed = asyncio.Event()
+            event_task = asyncio.create_task(
+                _drain_until_elicitation_event(session_id, subscribed=subscribed)
+            )
+            await subscribed.wait()
+            tasks.append(
+                asyncio.create_task(
+                    client.post(
+                        url,
+                        json={
+                            "mode": "form",
+                            "message": "Choose",
+                            "mcp_server_name": server,
+                            "requested_schema": {
+                                "type": "object",
+                                "properties": {"answer": {"type": "string"}},
+                            },
+                            "_omnigent_elicitation_id": "elicit_claude_" + digit * 32,
+                        },
+                        timeout=10,
+                    )
+                )
+            )
+            event = await event_task
+            assert event["elicitation_id"] == "elicit_claude_" + digit * 32
+        for index, answer in [(1, "second-answer"), (0, "first-answer")]:
+            eid = "elicit_claude_" + ("d" if index else "c") * 32
+            await client.post(
+                f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+                json={"action": "accept", "content": {"answer": answer}},
+            )
+            result = await asyncio.wait_for(tasks[index], 5)
+            assert result.json()["hookSpecificOutput"]["content"] == {"answer": answer}
+            if index == 1:
+                assert not tasks[0].done()
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def test_untargeted_event_drops_an_externally_supplied_target() -> None:
+    """
+    A runner-supplied ``target_session_id`` is removed; other params survive.
+
+    Only the server's ancestor mirror may name the session whose resolve URL
+    receives a verdict.
+    """
+    event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_1",
+        "params": {"message": "Approve?", "target_session_id": "conv_" + "2" * 32},
+    }
+
+    untargeted = _untargeted_elicitation_event(event)
+
+    assert untargeted["params"] == {"message": "Approve?"}
+    assert event["params"]["target_session_id"] == "conv_" + "2" * 32
+
+
+def test_untargeted_event_returns_an_event_without_a_target_unchanged() -> None:
+    """An event that names no target is passed through as the same object."""
+    event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_1",
+        "params": {"message": "Approve?"},
+    }
+
+    assert _untargeted_elicitation_event(event) is event
+
+
+class _RecordingStream:
+    """Stand-in for ``session_stream`` that records every published event."""
+
+    def __init__(self) -> None:
+        self.published: list[dict[str, Any]] = []
+
+    def publish(self, session_id: str, event: dict[str, Any]) -> None:
+        self.published.append(event)
+
+    def elicitation_requests(self) -> list[dict[str, Any]]:
+        return [e for e in self.published if e.get("type") == "response.elicitation_request"]
+
+
+def test_the_runner_relay_publishes_no_external_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A runner-supplied resolve target is dropped before the event is published."""
+    from omnigent.server.routes._sessions import orchestration
+
+    event = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_1",
+        "params": {"message": "Approve?", "target_session_id": "conv_" + "2" * 32},
+    }
+    body = f"data: {json.dumps(event)}\n\n" + "data: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'conversations.db'}")
+    stream = _RecordingStream()
+    monkeypatch.setattr(orchestration, "session_stream", stream)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=transport, base_url="http://runner") as client:
+            await orchestration._relay_runner_stream_once("conv_" + "1" * 32, client, store)
+
+    asyncio.run(run())
+
+    published = stream.elicitation_requests()
+    assert len(published) == 1
+    assert "target_session_id" not in published[0]["params"]
+
+
+def test_a_hook_body_publishes_no_external_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hook-supplied resolve target is dropped before the elicitation is published."""
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.schemas import ElicitationRequestParams
+
+    async def disconnected(request: object) -> None:
+        return None
+
+    monkeypatch.setattr(orchestration, "_poll_request_disconnect", disconnected)
+    stream = _RecordingStream()
+    monkeypatch.setattr(orchestration, "session_stream", stream)
+    params = ElicitationRequestParams(message="Approve?", target_session_id="conv_" + "2" * 32)
+
+    result = asyncio.run(
+        orchestration._publish_and_wait_for_harness_elicitation(
+            object(),
+            session_id="conv_" + "1" * 32,
+            params=params,
+            timeout_s=5.0,
+            elicitation_id="elicit_hook_1",
+        )
+    )
+
+    assert result is None
+    published = stream.elicitation_requests()
+    assert len(published) == 1
+    assert published[0]["params"].get("target_session_id") is None

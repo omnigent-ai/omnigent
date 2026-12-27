@@ -20,6 +20,7 @@ from omnigent.server.routes._sessions import common, helpers, orchestration
 from omnigent.server.schemas import ErrorDetail
 from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from tests.budgets import budget
 
 _RUNNER = "runner-stopped"
 
@@ -54,6 +55,9 @@ def family(
     try:
         yield store, ids
     finally:
+        # A failed test's traceback can keep a runner lock bound to its own event loop.
+        for runner_id in (_RUNNER, "runner-other"):
+            common._intentional_runner_stop_locks.pop(runner_id, None)
         for session_id in ids.values():
             sessions._intentional_stop_sessions.pop(session_id, None)
             sessions._session_status_cache.pop(session_id, None)
@@ -114,7 +118,7 @@ async def test_stop_marks_only_affected_active_sessions_and_rolls_back(
     outcome: str,
 ) -> None:
     store, ids = family
-    expected = {ids[name] for name in ("parent", "active", "cold", "grandchild")}
+    expected = {ids[name] for name in ("parent", "active", "cold", "finished", "grandchild")}
 
     async def teardown(*_args, **_kwargs):
         assert set(sessions._intentional_stop_sessions) == expected
@@ -196,7 +200,9 @@ async def test_stop_intent_tracks_actual_host_frame_handoff(
         else:
             assert await asyncio.wait_for(stop, timeout=10) is (outcome == "stopped")
         expected_stop = outcome in {"cancelled", "timeout", "stopped"}
-        expected_markers = {ids[name] for name in ("parent", "active", "cold", "grandchild")}
+        expected_markers = {
+            ids[name] for name in ("parent", "active", "cold", "finished", "grandchild")
+        }
         assert set(sessions._intentional_stop_sessions) == (
             expected_markers if expected_stop else set()
         )
@@ -312,7 +318,7 @@ async def test_stop_uses_live_relay_binding_when_row_lookup_fails(
     cursors: list[str | None] = []
     expected = {ids["parent"], ids["cold"]}
     if first_page_succeeds:
-        expected.add(ids["active"])
+        expected |= {ids["active"], ids["finished"]}
 
     def unavailable(_runner_id, *, after=None, **_kwargs):
         cursors.append(after)
@@ -338,11 +344,11 @@ async def test_stop_uses_live_relay_binding_when_row_lookup_fails(
         await task
 
 
-async def test_child_turn_started_during_teardown_remains_a_reported_failure(
+async def test_idle_child_activity_during_teardown_settles_as_stopped(
     family: tuple[SqlAlchemyConversationStore, dict[str, str]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """New child work is outside the stop's snapshot of already active turns."""
+    """The exiting runner can still mirror activity into a child that was idle."""
     store, ids = family
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -368,9 +374,10 @@ async def test_child_turn_started_during_teardown_remains_a_reported_failure(
             store.list_conversations_by_runner_id(_RUNNER), error, store
         )
         assert sessions._session_status_cache[ids["active"]] == "idle"
-        assert sessions._session_status_cache[child_id] == "failed"
-        persisted = sessions._last_task_error_from_labels(store.get_conversation(child_id).labels)
-        assert persisted is not None and persisted["code"] == "runner_disconnected"
+        assert sessions._session_status_cache[child_id] == "idle"
+        assert (
+            sessions._last_task_error_from_labels(store.get_conversation(child_id).labels) is None
+        )
     finally:
         release.set()
         stop.cancel()
@@ -386,7 +393,7 @@ async def test_stop_burst_does_not_evict_other_pending_stops(
     pending = {f"pending-stop-{i}": "runner-previous-stop" for i in range(16384)}
     sessions._intentional_stop_sessions.update(pending)
     expected = pending | {
-        ids[name]: _RUNNER for name in ("parent", "active", "cold", "grandchild")
+        ids[name]: _RUNNER for name in ("parent", "active", "cold", "finished", "grandchild")
     }
 
     async def teardown(*_args, **_kwargs):
@@ -1048,10 +1055,14 @@ async def test_overlapping_stop_failure_preserves_successful_stop(
         )
     )
     try:
-        # Let an independent stop finish while the first delivery is held open.
-        await asyncio.wait({second}, timeout=1)
-        if not same_runner:
-            assert second.done(), "Stopping another runner must not wait for the first runner"
+        if same_runner:
+            # Give the queued stop a chance to reach the held runner lock.
+            await asyncio.wait({second}, timeout=1)
+        else:
+            # The first delivery stays held, so this completes only if the stop doesn't wait on it.
+            done, _ = await asyncio.wait({second}, timeout=budget(10))
+            assert done, "Stopping another runner must not wait for the first runner"
+            assert not first.done()
         if first_cancelled:
             first.cancel()
             with pytest.raises(asyncio.CancelledError):

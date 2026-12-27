@@ -31,15 +31,21 @@ import {
   forwardRef,
   useCallback,
   useContext,
+  useLayoutEffect,
+  useMemo,
   useRef,
+  useState,
 } from "react";
 import {
   Link as RRLink,
   type NavigateOptions,
+  type Location,
+  type NavigationType,
   Outlet as RROutlet,
   type To,
   useLocation as useRRLocation,
   useNavigate as useRRNavigate,
+  useNavigationType as useRRNavigationType,
   useParams as useRRParams,
   useSearchParams as useRRSearchParams,
 } from "react-router-dom";
@@ -63,6 +69,7 @@ export interface RoutingApi {
   useParams: typeof useRRParams;
   useSearchParams: typeof useRRSearchParams;
   useLocation: typeof useRRLocation;
+  useNavigationType: typeof useRRNavigationType;
   Link: ComponentType<OmnigentLinkProps & RefAttributes<HTMLAnchorElement>>;
   Outlet: typeof RROutlet;
   /**
@@ -98,6 +105,7 @@ export const reactRouterRouting: RoutingApi = {
   useParams: useRRParams,
   useSearchParams: useRRSearchParams,
   useLocation: useRRLocation,
+  useNavigationType: useRRNavigationType,
   Link: StandaloneLink,
   Outlet: RROutlet,
   rebasePath: (path) => path,
@@ -190,6 +198,25 @@ function useRouting(): RoutingApi {
   return useContext(RoutingContext) ?? reactRouterRouting;
 }
 
+/** Share event navigation among consumers in the same route scope. */
+export function ScopedStableNavigation({ children }: { children: ReactNode }) {
+  const routing = useRouting();
+  const navigate = routing.useNavigate();
+  const committedNavigate = useRef(navigate);
+  useLayoutEffect(() => {
+    committedNavigate.current = navigate;
+  }, [navigate]);
+  const stableNavigate = useCallback((to: To | number, options?: NavigateOptions) => {
+    if (typeof to === "number") return committedNavigate.current(to);
+    return committedNavigate.current(to, options);
+  }, []);
+  const value = useMemo(
+    () => ({ ...routing, useNavigate: () => stableNavigate }),
+    [routing, stableNavigate],
+  );
+  return <RoutingProvider value={value}>{children}</RoutingProvider>;
+}
+
 export const useNavigate: typeof useRRNavigate = () => useRouting().useNavigate();
 
 export function useParams<
@@ -202,6 +229,85 @@ export const useSearchParams: typeof useRRSearchParams = (defaultInit) =>
   useRouting().useSearchParams(defaultInit);
 
 export const useLocation: typeof useRRLocation = () => useRouting().useLocation();
+export const useNavigationType: typeof useRRNavigationType = () => useRouting().useNavigationType();
+
+/** A host may reuse keys, so committed URL changes also identify a new entry. */
+export function isNewNavigation(
+  previous: Location,
+  current: Location,
+  navigationType: NavigationType,
+): boolean {
+  return (
+    navigationType !== "REPLACE" &&
+    (previous.key !== current.key ||
+      previous.pathname !== current.pathname ||
+      previous.search !== current.search ||
+      previous.hash !== current.hash)
+  );
+}
+
+const InitialNavigationContext = createContext(false);
+
+export interface InitialNavigationScope {
+  hasMounted: boolean;
+}
+
+function isDocumentHistoryTraversal(): boolean {
+  if (typeof performance === "undefined" || typeof performance.getEntriesByType !== "function") {
+    return false;
+  }
+  const navigation = performance.getEntriesByType("navigation")[0] as
+    PerformanceNavigationTiming | undefined;
+  return navigation?.type === "back_forward";
+}
+
+/** Keep initial page arrival distinct from Back to the router's first history entry. */
+export function InitialNavigationProvider({
+  children,
+  scope,
+}: {
+  children: ReactNode;
+  scope?: InitialNavigationScope;
+}) {
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const [arrival] = useState(() => ({
+    location,
+    left: scope?.hasMounted || isDocumentHistoryTraversal(),
+  }));
+  const initial = !arrival.left && !isNewNavigation(arrival.location, location, navigationType);
+  useLayoutEffect(() => {
+    if (scope) scope.hasMounted = true;
+    arrival.left = !initial;
+    arrival.location = location;
+  }, [arrival, initial, location, scope]);
+  return (
+    <InitialNavigationContext.Provider value={initial}>
+      {children}
+    </InitialNavigationContext.Provider>
+  );
+}
+
+export function useIsInitialNavigation(): boolean {
+  return useContext(InitialNavigationContext);
+}
+
+/**
+ * Replace this page's query, and its history state if given, without host navigation, which
+ * may reload the app.
+ */
+export function useReplaceSearchParams() {
+  const navigate = useRRNavigate();
+  const { hash, state } = useRRLocation();
+  return useCallback(
+    (params: URLSearchParams | string, nextState: unknown = state) =>
+      navigate(
+        { search: typeof params === "string" ? params : params.toString(), hash },
+        { replace: true, state: nextState },
+      ),
+    [navigate, hash, state],
+  );
+}
 
 /**
  * The active `rebasePath` primitive. Identity standalone; prepends `basename`
