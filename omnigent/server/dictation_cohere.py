@@ -29,7 +29,6 @@ import logging
 import os
 import queue
 import re
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,10 +39,10 @@ from omnigent.server.dictation import (
     REASON_EXTRA_NOT_INSTALLED,
     REASON_MODELS_MISSING,
     SAMPLE_RATE,
-    DictationUpdate,
     _pick_model_file,
     max_streams,
 )
+from omnigent.server.dictation_segmenter import SpeechSegmenterStream
 
 _logger = logging.getLogger(__name__)
 
@@ -76,14 +75,6 @@ _HOP_LENGTH = 160
 _N_MELS = 128
 _PREEMPH = 0.97
 _LOG_GUARD = 2.0**-24
-
-# Streaming VAD / chunking defaults tuned for interactive dictation.
-_DEFAULT_SPEECH_RMS_THRESHOLD = 0.0005
-_DEFAULT_SILENCE_ENDPOINT_S = 1.2
-_DEFAULT_MIN_SPEECH_S = 0.25
-_DEFAULT_MAX_UTTERANCE_S = 25.0
-_DEFAULT_PARTIAL_INTERVAL_S = 1.2
-_DEFAULT_PARTIAL_MIN_AUDIO_S = 0.8
 
 _PREFERRED_ACCELERATOR_PROVIDERS: tuple[str, ...] = (
     "CUDAExecutionProvider",
@@ -358,6 +349,7 @@ def _create_ort_session(
     *,
     providers: Sequence[str],
     intra_op_threads: int,
+    allow_spinning: bool = True,
 ) -> Any:
     import onnxruntime as ort  # type: ignore[import-not-found]
 
@@ -369,6 +361,8 @@ def _create_ort_session(
     opts.inter_op_num_threads = 1
     opts.enable_mem_pattern = True
     opts.enable_cpu_mem_arena = True
+    if not allow_spinning:
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
     return ort.InferenceSession(str(model_path), sess_options=opts, providers=list(providers))
 
 
@@ -384,12 +378,19 @@ class _CohereWorker:
         intra_op_threads: int,
         prompt_ids: Sequence[int],
         id_to_token: Sequence[str],
+        allow_spinning: bool = True,
     ) -> None:
         self._enc = _create_ort_session(
-            encoder_path, providers=providers, intra_op_threads=intra_op_threads
+            encoder_path,
+            providers=providers,
+            intra_op_threads=intra_op_threads,
+            allow_spinning=allow_spinning,
         )
         self._dec = _create_ort_session(
-            decoder_path, providers=providers, intra_op_threads=intra_op_threads
+            decoder_path,
+            providers=providers,
+            intra_op_threads=intra_op_threads,
+            allow_spinning=allow_spinning,
         )
         self._mel_name: str = self._enc.get_inputs()[0].name
         self._enc_out_names: list[str] = [out.name for out in self._enc.get_outputs()]
@@ -543,6 +544,7 @@ class CohereDictationEngine:
                     intra_op_threads=topology.intra_op_threads,
                     prompt_ids=prompt_ids,
                     id_to_token=id_to_token,
+                    allow_spinning=topology.workers <= 1,
                 )
             )
 
@@ -563,112 +565,6 @@ class CohereDictationEngine:
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.worker_count) as executor:
             return list(executor.map(self.transcribe_samples, clips))
 
-    def create_stream(self) -> _CohereStream:
+    def create_stream(self) -> SpeechSegmenterStream:
         """Open a per-connection dictation stream backed by the worker pool."""
-        return _CohereStream(self)
-
-
-class _CohereStream:
-    """Per-connection streaming wrapper with lightweight RMS VAD endpointing."""
-
-    def __init__(
-        self,
-        engine: CohereDictationEngine,
-        *,
-        speech_rms_threshold: float = _DEFAULT_SPEECH_RMS_THRESHOLD,
-        silence_endpoint_s: float = _DEFAULT_SILENCE_ENDPOINT_S,
-        min_speech_s: float = _DEFAULT_MIN_SPEECH_S,
-        max_utterance_s: float = _DEFAULT_MAX_UTTERANCE_S,
-        partial_interval_s: float = _DEFAULT_PARTIAL_INTERVAL_S,
-        partial_min_audio_s: float = _DEFAULT_PARTIAL_MIN_AUDIO_S,
-    ) -> None:
-        self._engine = engine
-        self._speech_rms_threshold = speech_rms_threshold
-        self._silence_endpoint_samples = int(silence_endpoint_s * SAMPLE_RATE)
-        self._min_speech_samples = int(min_speech_s * SAMPLE_RATE)
-        self._max_utterance_samples = int(max_utterance_s * SAMPLE_RATE)
-        self._partial_interval_s = partial_interval_s
-        self._partial_min_samples = int(partial_min_audio_s * SAMPLE_RATE)
-
-        self._chunks: list[Any] = []
-        self._buffered_samples = 0
-        self._speech_samples = 0
-        self._trailing_silence_samples = 0
-        self._last_partial = ""
-        self._last_partial_at = 0.0
-        self._closed = False
-
-    def _reset_utterance(self) -> None:
-        self._chunks.clear()
-        self._buffered_samples = 0
-        self._speech_samples = 0
-        self._trailing_silence_samples = 0
-        self._last_partial = ""
-        self._last_partial_at = 0.0
-
-    def _flush_buffer(self) -> str:
-        import numpy as np
-
-        if self._speech_samples < self._min_speech_samples or not self._chunks:
-            self._reset_utterance()
-            return ""
-        waveform = np.concatenate(self._chunks) if len(self._chunks) > 1 else self._chunks[0]
-        self._reset_utterance()
-        if waveform.size < _HOP_LENGTH * 2:
-            return ""
-        return self._engine.transcribe_samples(waveform)
-
-    def feed_pcm16(self, data: bytes) -> DictationUpdate:
-        """Buffer PCM16 audio, endpoint on pauses, and emit throttled partials."""
-        import numpy as np
-
-        if self._closed:
-            return DictationUpdate(partial="")
-        usable = len(data) - (len(data) % 2)
-        if usable <= 0:
-            return DictationUpdate(partial=self._last_partial)
-
-        samples = np.frombuffer(data[:usable], dtype=np.int16).astype(np.float32) / 32768.0
-        rms = float(np.sqrt(np.mean(samples * samples)))
-        is_speech = rms >= self._speech_rms_threshold
-
-        if is_speech:
-            self._speech_samples += samples.size
-            self._trailing_silence_samples = 0
-        elif self._speech_samples > 0:
-            self._trailing_silence_samples += samples.size
-        else:
-            # Ignore leading silence before speech starts.
-            return DictationUpdate(partial="")
-
-        self._chunks.append(samples)
-        self._buffered_samples += samples.size
-
-        if (
-            self._buffered_samples >= self._max_utterance_samples
-            or self._trailing_silence_samples >= self._silence_endpoint_samples
-        ):
-            finalized = self._flush_buffer()
-            return DictationUpdate(partial="", finalized=finalized or None)
-
-        now = time.monotonic()
-        if (
-            self._buffered_samples >= self._partial_min_samples
-            and now - self._last_partial_at >= self._partial_interval_s
-        ):
-            waveform = np.concatenate(self._chunks) if len(self._chunks) > 1 else self._chunks[0]
-            self._last_partial = self._engine.transcribe_samples(waveform)
-            self._last_partial_at = now
-
-        return DictationUpdate(partial=self._last_partial)
-
-    def finish(self) -> str:
-        """Flush any remaining buffered speech and return the final tail utterance."""
-        if self._closed:
-            return ""
-        return self._flush_buffer()
-
-    def close(self) -> None:
-        """Release buffered audio idempotently."""
-        self._closed = True
-        self._reset_utterance()
+        return SpeechSegmenterStream(self.transcribe_samples)

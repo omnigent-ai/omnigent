@@ -97,6 +97,7 @@ REMOTE_URL_ENV = "OMNIGENT_DICTATION_REMOTE_URL"
 #: resolves to the sherpa engine.
 ENGINE_SHERPA = "sherpa"
 ENGINE_COHERE = "cohere"
+ENGINE_LOCAL = "local"
 ENGINE_FAKE = "fake"
 ENGINE_REMOTE = "remote"
 _DEFAULT_ENGINE = ENGINE_SHERPA
@@ -726,14 +727,27 @@ def _build_cohere_engine() -> DictationEngine:
     return CohereDictationEngine(cohere_model_dir())
 
 
-# Built-in engines register themselves at import. The sherpa and cohere
-# factories are lazy (weights load on first take), so importing this module
-# costs no model RAM.
+def _local_available() -> tuple[bool, str | None]:
+    from omnigent.server.dictation_local import local_available
+
+    return local_available()
+
+
+def _build_local_engine() -> DictationEngine:
+    from omnigent.server.dictation_local import build_local_engine
+
+    return build_local_engine()
+
+
+# Built-in engines register themselves at import. The sherpa, cohere, and
+# local factories are lazy (weights load on first take), so importing this
+# module costs no model RAM.
 register_engine(
     ENGINE_SHERPA,
     lambda: SherpaDictationEngine(_asr_dir(), _punct_dir()),
     available=_sherpa_available,
 )
 register_engine(ENGINE_COHERE, _build_cohere_engine, available=_cohere_available)
+register_engine(ENGINE_LOCAL, _build_local_engine, available=_local_available)
 register_engine(ENGINE_REMOTE, _build_remote_engine, available=_remote_available)
 register_engine(ENGINE_FAKE, FakeDictationEngine)
