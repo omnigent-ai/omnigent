@@ -882,6 +882,7 @@ async def test_permission_request_hook_directory_grant_cannot_be_forged(
         ("Bash", "default", "editor"),
         ("Bash", "default", "editor-url"),
         ("Bash", "default", "owner-race"),
+        ("Bash", "default", "owner-write-error"),
         ("Bash", "default", "owner-reregisters"),
         ("Bash", "default", "owner-contended-stale"),
         ("Bash", "default", "non-role-url"),
@@ -1091,7 +1092,7 @@ async def test_permission_request_hook_auto_mode_round_trip(
     monkeypatch.setattr(routes_events, "_granted_root_owner", record_grant)
     monkeypatch.setattr(routes_elicitations, "_granted_root_owner", record_grant)
     monkeypatch.setattr(permissions, "get", record_permission_read)
-    if answerer == "owner-race":
+    if answerer in {"owner-race", "owner-write-error"}:
         from omnigent.server.routes._sessions import orchestration
 
         elicitation_id = event["elicitation_id"]
@@ -1110,6 +1111,8 @@ async def test_permission_request_hook_auto_mode_round_trip(
             if session == session_id and ROLE_PERMISSION_CONFIG_LABEL_KEY in updates and not raced:
                 assert delivered.done() and delivered.result().action == "accept"
                 raced = True
+                if answerer == "owner-write-error":
+                    raise RuntimeError("example write failure")
                 store.set_labels(
                     session,
                     role_permission_config_labels(
@@ -1132,12 +1135,14 @@ async def test_permission_request_hook_auto_mode_round_trip(
         verdict = await _post_approval(
             client, session_id, event["elicitation_id"], "accept", {"allow_auto_mode": True}
         )
-    if answerer == "owner-race":
+    if answerer in {"owner-race", "owner-write-error"}:
         assert raced
-        assert (
+        warning = (
             f"Person permission choice changed for {session_id} ({elicitation_id}); not recorded"
-            in caplog.text
+            if answerer == "owner-race"
+            else f"Person permission choice for {session_id} ({elicitation_id}) not recorded"
         )
+        assert warning in caplog.text
     assert verdict.status_code == 202, verdict.text
     assert not owner_calls
     assert not permission_reads
@@ -1159,8 +1164,10 @@ async def test_permission_request_hook_auto_mode_round_trip(
     saved = store.get_conversation(session_id)
     assert saved is not None
     person = role_person_permission_choice(saved.labels)
-    assert (person is not None) == (role and not editor and answerer != "owner-race")
-    if role and not editor and answerer != "owner-race":
+    assert (person is not None) == (
+        role and not editor and answerer not in {"owner-race", "owner-write-error"}
+    )
+    if role and not editor and answerer not in {"owner-race", "owner-write-error"}:
         assert person is not None and person["mode"] == "auto"
         assert person["fresh"] == "default"
         assert saved.terminal_launch_args == ["--permission-mode", "auto"]

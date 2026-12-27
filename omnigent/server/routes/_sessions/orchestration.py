@@ -4017,35 +4017,44 @@ async def _resolve_elicitation_impl(
 
             assert conversation is not None and conversation_store is not None
             updates, owner_choice = owner_choice, None
-            # Record the owner's choice before pinning args, so a label race cannot widen them.
-            if not await to_thread_joined(
-                conversation_store.set_labels_if_match,
-                session_id,
-                {
-                    ROLE_PERMISSION_CONFIG_LABEL_KEY: conversation.labels.get(
-                        ROLE_PERMISSION_CONFIG_LABEL_KEY
+            try:
+                # Record the owner's choice before pinning args, so a label race cannot widen them.
+                if not await to_thread_joined(
+                    conversation_store.set_labels_if_match,
+                    session_id,
+                    {
+                        ROLE_PERMISSION_CONFIG_LABEL_KEY: conversation.labels.get(
+                            ROLE_PERMISSION_CONFIG_LABEL_KEY
+                        )
+                    },
+                    updates,
+                ):
+                    _logger.warning(
+                        "Person permission choice changed for %s (%s); not recorded",
+                        session_id,
+                        elicitation_id,
                     )
-                },
-                updates,
-            ):
+                    return
+                if not await to_thread_joined(
+                    conversation_store.set_labels_if_match,
+                    session_id,
+                    {},
+                    {},
+                    terminal_launch_args=role_permission_args("claude-native", "auto"),
+                    expected_terminal_launch_args=conversation.terminal_launch_args,
+                ):
+                    _logger.info(
+                        "Launch args changed for %s; recorded owner choice applies at init",
+                        session_id,
+                    )
+            except Exception:  # noqa: BLE001 - A failed save must not fail the delivered answer.
                 _logger.warning(
-                    "Person permission choice changed for %s (%s); not recorded",
+                    "Person permission choice for %s (%s) not recorded",
                     session_id,
                     elicitation_id,
+                    exc_info=True,
                 )
                 return
-            if not await to_thread_joined(
-                conversation_store.set_labels_if_match,
-                session_id,
-                {},
-                {},
-                terminal_launch_args=role_permission_args("claude-native", "auto"),
-                expected_terminal_launch_args=conversation.terminal_launch_args,
-            ):
-                _logger.info(
-                    "Launch args changed for %s; recorded owner choice applies at init",
-                    session_id,
-                )
 
         if hook_is_stale():
             return "stale"
