@@ -1070,6 +1070,19 @@ describe("leave a shared session", () => {
     expect(screen.queryByTestId("delete-conversation")).toBeNull();
   });
 
+  it("greys the owner-only Delete instead of Leave when the server turns leaving off", () => {
+    // Where grants come from outside the server, a self-revoke can't remove
+    // them, so the server refuses it and the row offers no Leave.
+    mockConversations([{ ...CONV, owner: "other@example.com" }]);
+    renderSidebar(undefined, serverInfo({ session_leave_enabled: false }));
+    openSharedTab();
+
+    fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
+
+    expect(screen.queryByTestId("leave-conversation")).toBeNull();
+    expect(screen.getByTestId("delete-conversation")).toHaveAttribute("data-disabled");
+  });
+
   it("keeps the plain owner Delete in single-user mode, where nothing is shared", () => {
     // Single-user mode has one identity and no sharing, so an unowned-looking
     // row must not offer Leave — it falls back to Delete.

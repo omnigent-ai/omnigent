@@ -306,6 +306,19 @@ describe("resolveServerInfo comment_sharing_enabled", () => {
   });
 });
 
+describe("resolveServerInfo session_leave_enabled", () => {
+  it("keeps an explicit false", async () => {
+    const resolved = await probe({ session_leave_enabled: false });
+    expect(resolved.session_leave_enabled).toBe(false);
+  });
+
+  it("fails open when an older server omits the field", async () => {
+    // Older servers always let a grantee leave.
+    const resolved = await probe({ sharing_mode: "on" });
+    expect(resolved.session_leave_enabled).toBe(true);
+  });
+});
+
 describe("resolveServerInfo release features", () => {
   it("keeps boolean feature values and drops malformed entries", async () => {
     const parsed = await probe({
