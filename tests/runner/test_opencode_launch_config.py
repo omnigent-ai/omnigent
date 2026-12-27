@@ -489,13 +489,11 @@ async def _launch_until_bridge_state(
     ("executor_model", "session_model_override", "user_model", "expected"),
     [
         ("opencode-go/deepseek-v4.1-flash", None, None, "opencode-go/deepseek-v4.1-flash#max"),
-        ("opencode-go/muse#low", None, None, "opencode-go/muse#max"),
         (None, None, "anthropic/claude-opus-4", "anthropic/claude-opus-4#max"),
         ("opencode-go/muse", "anthropic/claude-sonnet-4-5", None, "anthropic/claude-sonnet-4-5"),
     ],
     ids=[
         "bundle-model",
-        "replaces-suffix",
         "variant-only-user-default",
         "session-override-drops-pin",
     ],
@@ -560,16 +558,52 @@ async def test_launch_drops_executor_variant_when_managed_connect_replaces_the_m
     assert state_model == "databricks-ws/served-model"
 
 
-def test_pin_opencode_variant_logs_when_it_overrides_a_suffix(
+async def test_launch_drops_executor_variant_when_a_gateway_replaces_the_model(
+    launch_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    gateway = provider.OpenCodeGatewayResolution(
+        base_url="https://ws/serving-endpoints",
+        api_key="key",
+        model_id="databricks-claude-sonnet-4-6",
+    )
+    monkeypatch.setattr(provider, "resolve_bound_opencode_gateway", lambda **k: gateway)
+    config_model, state_model = await _launch_until_bridge_state(
+        monkeypatch,
+        tmp_path,
+        executor={
+            "type": "omnigent",
+            "model": "databricks-claude-sonnet-4-6",
+            "variant": "max",
+            "config": {"harness": "opencode-native"},
+        },
+        session_model_override=None,
+    )
+    assert config_model == gateway.qualified_model
+    assert state_model == gateway.qualified_model
+
+
+async def test_launch_variant_replaces_and_logs_a_different_model_suffix(
+    launch_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     with caplog.at_level(logging.WARNING, logger="omnigent.runner.app"):
-        pinned = orchestration._pin_opencode_variant(
-            "opencode-go/muse#low", "max", session_id="conv_1"
+        config_model, state_model = await _launch_until_bridge_state(
+            monkeypatch,
+            tmp_path,
+            executor={
+                "type": "omnigent",
+                "model": "opencode-go/muse#low",
+                "variant": "max",
+                "config": {"harness": "opencode-native"},
+            },
+            session_model_override=None,
         )
-    assert pinned == "opencode-go/muse#max"
+    assert config_model == "opencode-go/muse#max"
+    assert state_model == "opencode-go/muse#max"
     assert any(
-        "overrides" in r.getMessage() and "conv_1" in r.getMessage() for r in caplog.records
+        "overrides" in r.getMessage() and "conv_launch" in r.getMessage() for r in caplog.records
     )
 
 
