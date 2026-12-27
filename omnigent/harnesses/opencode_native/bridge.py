@@ -654,30 +654,21 @@ def _per_session_auth_path(bridge_dir: Path) -> Path:
     return xdg_data_home_for_bridge_dir(bridge_dir) / "opencode" / "auth.json"
 
 
-def seed_opencode_auth(bridge_dir: Path) -> Path | None:
+def seed_opencode_auth(bridge_dir: Path, *, auth: dict[str, object] | None = None) -> Path | None:
+    """Write the merged credentials to the private auth.json with mode 0600.
+
+    Args:
+        bridge_dir: Native OpenCode bridge directory.
+        auth: Seed entries from the launch snapshot. Read them if omitted.
+
+    Returns:
+        The written path, or None if no entries exist or the write failed.
     """
-    Write the user's OpenCode credentials into the per-session ``auth.json``.
+    if auth is None:
+        from omnigent.onboarding.opencode_auth import user_opencode_credentials
 
-    ``opencode serve`` runs with a per-session ``XDG_DATA_HOME`` and DB. OpenCode 2.x
-    can import ``$XDG_DATA_HOME/opencode/auth.json`` into that DB, so seed it with the
-    user's legacy ``auth.json`` plus their v2 SQLite credentials (legacy shape; the DB
-    wins on conflicts). Written ``0600``; refreshed each spawn. A fresh DB skips the
-    import; :func:`restore_user_api_keys` covers API keys after the server starts.
-
-    :param bridge_dir: Native OpenCode bridge directory.
-    :returns: The written path, or ``None`` when there are no credentials or the write fails.
-    """
-    from omnigent.onboarding.opencode_auth import opencode_auth_path, stored_v2_credentials
-
-    merged: dict[str, object] = {}
-    try:
-        legacy = json.loads(opencode_auth_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        legacy = None
-    if isinstance(legacy, dict):
-        merged.update({str(k): v for k, v in legacy.items() if v})
-    merged.update(stored_v2_credentials())
-    if not merged:
+        auth = user_opencode_credentials().auth
+    if not auth:
         return None
     dest = _per_session_auth_path(bridge_dir)
     try:
@@ -685,7 +676,7 @@ def seed_opencode_auth(bridge_dir: Path) -> Path | None:
         fd, tmp_name = tempfile.mkstemp(prefix="auth.json.", dir=str(dest.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(merged, handle, sort_keys=True)
+                json.dump(auth, handle, sort_keys=True)
             os.chmod(tmp_name, 0o600)
             os.replace(tmp_name, dest)
         finally:

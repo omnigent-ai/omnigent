@@ -45,6 +45,7 @@ from omnigent.harnesses.opencode_native.bridge import (
 from omnigent.harnesses.opencode_native.client import OpenCodeClientError
 from omnigent.onboarding.opencode_auth import OpenCodeApiKey
 from tests._helpers.native_bridge import write_dead_owner_marker
+from tests.opencode_v2_fixtures import write_credential_db
 
 
 @pytest.fixture
@@ -368,49 +369,15 @@ def test_seed_opencode_auth_copies_user_auth(
     assert bridge.seeded_provider_ids(bridge_dir) == frozenset({"anthropic"})
 
 
-def test_seed_opencode_auth_merges_v2_db_credentials(
+def test_seed_opencode_auth_merges_real_v2_db(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """v2-only logins live in SQLite; they are written in legacy shape so the
-    per-session DB's one-time import picks them up."""
+    """A stored key replaces a stale legacy key and preserves other providers."""
     share = _user_share(monkeypatch, tmp_path)
     (share / "opencode" / "auth.json").write_text(
         '{"anthropic": {"type": "api", "key": "stale"}, "groq": {"type": "api", "key": "g"}}'
     )
-    monkeypatch.setattr(
-        "omnigent.onboarding.opencode_auth.stored_v2_credentials",
-        lambda db_path=None: {"anthropic": {"type": "api", "key": "fresh"}},
-    )
-    bridge_dir = bridge.prepare_bridge_dir("conv_merge")
-    dest = bridge.seed_opencode_auth(bridge_dir)
-    assert dest is not None
-    assert json.loads(dest.read_text()) == {
-        "anthropic": {"type": "api", "key": "fresh"},
-        "groq": {"type": "api", "key": "g"},
-    }
-
-
-def test_seed_opencode_auth_merges_real_v2_db(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A real v2 SQLite ``credential`` row (no mocking) merges into the seeded file."""
-    import sqlite3
-
-    share = _user_share(monkeypatch, tmp_path)
-    (share / "opencode" / "auth.json").write_text('{"groq": {"type": "api", "key": "g"}}')
-    db_path = share / "opencode" / "opencode.db"
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL,"
-        " value TEXT NOT NULL, connector_id TEXT, method_id TEXT, active INTEGER,"
-        " time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
-    )
-    conn.execute(
-        "INSERT INTO credential VALUES ('cred_0', 'anthropic', 'x', ?, NULL, NULL, 1, 0, 1)",
-        (json.dumps({"type": "key", "key": "fresh"}),),
-    )
-    conn.commit()
-    conn.close()
+    write_credential_db(share / "opencode", [("anthropic", {"type": "key", "key": "fresh"}, 1, 1)])
 
     bridge_dir = bridge.prepare_bridge_dir("conv_real_db")
     dest = bridge.seed_opencode_auth(bridge_dir)

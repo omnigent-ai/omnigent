@@ -2124,6 +2124,7 @@ async def _auto_create_opencode_terminal(
     )
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+    from omnigent.onboarding.opencode_auth import user_opencode_credentials
 
     launch_config = await _opencode_native_launch_config(
         session_id=session_id,
@@ -2304,9 +2305,9 @@ async def _auto_create_opencode_terminal(
         client_surface=resource_registry.client_surface(session_id),
     )
 
-    # Seed $XDG_DATA_HOME/opencode/auth.json with the user's auth.json and v2 SQLite
-    # credentials for OpenCode's own import; a fresh DB skips it (restored below).
-    seed_opencode_auth(bridge_dir)
+    # Use one snapshot for OpenCode's auth.json import and the fresh DB restore.
+    credentials = await asyncio.to_thread(user_opencode_credentials)
+    await to_thread_joined(seed_opencode_auth, bridge_dir, auth=credentials.auth)
 
     # Start the Omnigent builtin-tool relay BEFORE opencode boots, so
     # ``tool_relay.json`` exists when opencode launches the ``serve-mcp`` MCP
@@ -2349,7 +2350,9 @@ async def _auto_create_opencode_terminal(
             # 404s on a fresh server until the restore's GET /api/integration ran.
             session_credentials: frozenset[str] | None = None
             try:
-                session_credentials = await restore_user_api_keys(client)
+                session_credentials = await restore_user_api_keys(
+                    client, api_keys=credentials.api_keys
+                )
             except Exception:
                 _logger.warning(
                     "opencode launch: API key restore failed for %s",

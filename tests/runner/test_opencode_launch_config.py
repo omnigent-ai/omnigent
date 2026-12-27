@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,8 @@ from omnigent.entities.session_resources import SessionResourceView
 from omnigent.harnesses.opencode_native.client import OpenCodeClientError, OpenCodeSession
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.spec import AgentSpec, MCPServerConfig
+from tests._helpers.file_access import record_file_access
+from tests.opencode_v2_fixtures import write_credential_db
 
 
 class _StopBeforeBoot(Exception):
@@ -329,12 +332,16 @@ async def test_launch_restores_user_api_keys_before_env_keys(
     launch_env.write_text(
         json.dumps(
             {
-                "anthropic": {"type": "api", "key": "saved"},
+                "anthropic": {"type": "api", "key": "stale"},
                 "openai": {"type": "oauth", "access": "a", "refresh": "r", "expires": 99},
             }
         ),
         encoding="utf-8",
     )
+    write_credential_db(launch_env.parent, [("anthropic", {"type": "key", "key": "saved"}, 1, 1)])
+    opened, _ = record_file_access(monkeypatch, launch_env.parent, relative=True)
+    connect = Mock(wraps=sqlite3.connect)
+    monkeypatch.setattr(sqlite3, "connect", connect)
     client = _FakeOpenCodeClient()
     client.list_fails = list_fails
     monkeypatch.setenv("ANTHROPIC_API_KEY", "shadowed")
@@ -343,6 +350,8 @@ async def test_launch_restores_user_api_keys_before_env_keys(
 
     await _launch_with_client(monkeypatch, client)
 
+    connect.assert_called_once()
+    assert opened.count("auth.json") == 1
     if list_fails:
         assert client.events == ["list", "groq", "create"]
         assert client.credentials == {"groq": "env"}

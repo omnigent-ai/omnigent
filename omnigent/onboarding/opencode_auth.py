@@ -24,6 +24,7 @@ from omnigent.onboarding.harness_install import OPENCODE_KEY, harness_cli_instal
 
 _logger = logging.getLogger(__name__)
 _MAX_CREDENTIAL_ROWS = 10_000
+_CredentialRow = tuple[str, str, dict[str, object]]
 
 # Common OpenCode providers → (provider id, display label, env var). The
 # provider id matches OpenCode's own id (the ``auth.json`` key and the
@@ -85,14 +86,19 @@ def opencode_db_path() -> Path | None:
     return opencode_data_dir() / "opencode.db"
 
 
-def _legacy_auth_entry(raw: object) -> dict[str, object] | None:
-    """Map a v2 ``Credential.Value`` JSON onto the legacy ``auth.json`` entry shape."""
+def _v2_credential_value(raw: object) -> dict[str, object] | None:
+    """Decode a stored v2 credential with a string type."""
     try:
         value = json.loads(raw) if isinstance(raw, str) else None
     except ValueError:
         return None
-    if not isinstance(value, dict):
-        return None
+    if isinstance(value, dict) and isinstance(value.get("type"), str):
+        return value
+    return None
+
+
+def _legacy_auth_entry(value: dict[str, object]) -> dict[str, object] | None:
+    """Convert a decoded v2 credential to an auth.json entry."""
     metadata = value.get("metadata") if isinstance(value.get("metadata"), dict) else {}
     if value.get("type") == "key" and isinstance(value.get("key"), str):
         entry: dict[str, object] = {"type": "api", "key": value["key"]}
@@ -113,7 +119,7 @@ def _legacy_auth_entry(raw: object) -> dict[str, object] | None:
     return None
 
 
-def _v2_credential_rows(db_path: Path | None) -> list[tuple[str, str, object]] | None:
+def _v2_credential_rows(db_path: Path | None) -> list[_CredentialRow] | None:
     """Read the credential history with active and newer rows last.
 
     Args:
@@ -152,10 +158,20 @@ def _v2_credential_rows(db_path: Path | None) -> list[tuple[str, str, object]] |
         return None
     rows.sort(key=itemgetter(3, 4))
     return [
-        (integration_id, label if isinstance(label, str) else "", raw)
+        (integration_id, label if isinstance(label, str) else "", value)
         for integration_id, label, raw, _active, _updated in rows
         if isinstance(integration_id, str) and integration_id
+        if (value := _v2_credential_value(raw)) is not None
     ]
+
+
+def _v2_auth_entries(rows: list[_CredentialRow]) -> dict[str, dict[str, object]]:
+    """Keep the highest priority credential that auth.json can represent."""
+    return {
+        integration_id: entry
+        for integration_id, _label, value in rows
+        if (entry := _legacy_auth_entry(value)) is not None
+    }
 
 
 def stored_v2_credentials(db_path: Path | None = None) -> dict[str, dict[str, object]]:
@@ -167,12 +183,7 @@ def stored_v2_credentials(db_path: Path | None = None) -> dict[str, dict[str, ob
     :param db_path: DB to read; ``None`` uses :func:`opencode_db_path`.
     :returns: ``{integration_id: entry}``.
     """
-    credentials: dict[str, dict[str, object]] = {}
-    for integration_id, _label, raw in _v2_credential_rows(db_path) or []:
-        entry = _legacy_auth_entry(raw)
-        if entry is not None:
-            credentials[integration_id] = entry
-    return credentials
+    return _v2_auth_entries(_v2_credential_rows(db_path) or [])
 
 
 # Label OpenCode's own legacy ``auth.json`` import gives an API key.
@@ -209,17 +220,6 @@ def _legacy_api_key(entry: object) -> str | None:
     return key if isinstance(key, str) else None
 
 
-def _v2_credential_value(raw: object) -> dict[str, object] | None:
-    """Decode a stored v2 ``Credential.Value`` JSON object with a string ``type``."""
-    try:
-        value = json.loads(raw) if isinstance(raw, str) else None
-    except ValueError:
-        return None
-    if isinstance(value, dict) and isinstance(value.get("type"), str):
-        return value
-    return None
-
-
 def _v2_api_key(label: str, value: dict[str, object]) -> OpenCodeApiKey | None:
     """Return a v2 ``key`` credential value as an :class:`OpenCodeApiKey`.
 
@@ -238,64 +238,72 @@ def _v2_api_key(label: str, value: dict[str, object]) -> OpenCodeApiKey | None:
     )
 
 
-def user_opencode_api_keys(db_path: Path | None = None) -> dict[str, OpenCodeApiKey]:
-    """Return the user's OpenCode API keys.
+@dataclass(frozen=True, repr=False)
+class OpenCodeCredentials:
+    """Hold both credential formats for one launch without exposing secrets in logs.
 
-    The active (then newest) v2 credential per integration wins over
-    ``auth.json``; a legacy ``auth.json`` key without a v2 row is used too. Only
-    ``key`` credentials are returned, and an integration whose winning credential
-    has another type is left out entirely. OAuth logins in particular must stay
-    out: a per-session copy of a rotating refresh token can invalidate the user's
-    own login.
-
-    :param db_path: DB to read; ``None`` uses :func:`opencode_db_path`.
-    :returns: ``{integration_id: api_key}``.
+    Attributes:
+        auth: Entries for the per-session auth.json file.
+        api_keys: Only the keys that OpenCode can restore through connect/key.
     """
-    keys: dict[str, OpenCodeApiKey] = {}
+
+    auth: dict[str, object]
+    api_keys: dict[str, OpenCodeApiKey]
+
+
+def _legacy_auth_entries() -> dict[str, object]:
+    """Read nonempty auth.json entries, ignoring unavailable or invalid files."""
     try:
-        legacy = json.loads(opencode_auth_path().read_text(encoding="utf-8"))
+        data = json.loads(opencode_auth_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        legacy = None
-    if isinstance(legacy, dict):
-        for raw_id, entry in legacy.items():
-            integration_id = str(raw_id).rstrip("/")
-            key = _legacy_api_key(entry)
-            if integration_id and key is not None:
-                keys[integration_id] = OpenCodeApiKey(_KEY_CREDENTIAL_LABEL, key)
-    stored: dict[str, tuple[str, dict[str, object]]] = {}
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {key: entry for key, entry in data.items() if entry}
+
+
+def user_opencode_credentials(db_path: Path | None = None) -> OpenCodeCredentials:
+    """Read the user's legacy and v2 credentials once for both launch steps.
+
+    The active, then newest v2 credential wins. A non-key winner suppresses
+    older and legacy keys. In particular, a session must never restore a
+    rotating OAuth refresh token through the integration API.
+
+    Args:
+        db_path: Optional database path. The default follows OpenCode's settings.
+
+    Returns:
+        The seed entries and API keys, both empty if the history exceeds the limit.
+    """
     rows = _v2_credential_rows(db_path)
     if rows is None:
-        return {}
-    for integration_id, label, raw in rows:
-        value = _v2_credential_value(raw)
-        if value is not None:
-            stored[integration_id] = (label, value)
-    for integration_id, (label, value) in stored.items():
+        # A row beyond the cap could supersede even a legacy key.
+        return OpenCodeCredentials({}, {})
+    auth = _legacy_auth_entries()
+    keys: dict[str, OpenCodeApiKey] = {}
+    for raw_id, entry in auth.items():
+        integration_id = raw_id.rstrip("/")
+        key = _legacy_api_key(entry)
+        if integration_id and key is not None:
+            keys[integration_id] = OpenCodeApiKey(_KEY_CREDENTIAL_LABEL, key)
+    for integration_id, label, value in rows:
         api_key = _v2_api_key(label, value)
         if api_key is None:
             keys.pop(integration_id, None)
         else:
             keys[integration_id] = api_key
-    return keys
+    auth.update(_v2_auth_entries(rows))
+    return OpenCodeCredentials(auth, keys)
+
+
+def user_opencode_api_keys(db_path: Path | None = None) -> dict[str, OpenCodeApiKey]:
+    """Return the user's API keys for a standalone restore."""
+    return user_opencode_credentials(db_path).api_keys
 
 
 def _stored_providers() -> tuple[str, ...]:
-    """Return provider ids with stored credentials (``auth.json`` ∪ the v2 DB).
-
-    Best-effort: unreadable sources contribute nothing. An empty ``auth.json``
-    value is config shape, not a credential, so it is ignored.
-    """
-    ids: list[str] = []
-    try:
-        data = json.loads(opencode_auth_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = None
-    if isinstance(data, dict):
-        ids.extend(str(k) for k, v in data.items() if bool(v))
-    for integration_id in stored_v2_credentials():
-        if integration_id not in ids:
-            ids.append(integration_id)
-    return tuple(ids)
+    """Return provider IDs with stored credentials in auth.json or the v2 database."""
+    return tuple(user_opencode_credentials().auth)
 
 
 def _env_providers(environ: dict[str, str] | None = None) -> tuple[str, ...]:

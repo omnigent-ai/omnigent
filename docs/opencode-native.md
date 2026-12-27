@@ -55,6 +55,11 @@ keys that exist only in the runner's environment (for example
 `ANTHROPIC_API_KEY`) are then connected through the same API at launch. With
 none of these, OpenCode runs on its free models.
 
+The runner reads your saved credentials once per launch. If the OpenCode
+`credential` table contains more than 10,000 rows, the runner skips both the
+database and the legacy `auth.json` file. A partial history can hide a newer
+credential. The runner logs a warning and still checks environment variables.
+
 ## Agent YAML
 
 ```yaml
