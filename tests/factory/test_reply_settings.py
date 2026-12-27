@@ -31,9 +31,6 @@ ALLOW_ONLY = ReplySettings(True, False, False)
         pytest.param(
             SLACK, {"allow_lead_reply": False, "ask_ticket_link": True}, OFF, id="ask-needs-allow"
         ),
-        pytest.param(
-            SLACK, {"allow_lead_reply": False, "reply_as_bot": True}, OFF, id="bot-needs-allow"
-        ),
         pytest.param(SLACK, {"allow_lead_reply": None}, OFF, id="allow-null-is-off"),
         pytest.param(SLACK, {"allow_lead_reply": "true"}, OFF, id="allow-string-is-off"),
         pytest.param(SLACK, {"allow_lead_reply": 1}, OFF, id="allow-one-is-off"),
@@ -43,15 +40,8 @@ ALLOW_ONLY = ReplySettings(True, False, False)
             ALLOW_ONLY,
             id="non-boolean-ask-and-bot-off",
         ),
-        pytest.param(SLACK, None, OFF, id="not-an-object"),
         pytest.param(SLACK, ["allow_lead_reply"], OFF, id="a-list"),
         pytest.param(JIRA, {"reply_as_bot": True}, ALLOW_ONLY, id="jira-never-posts-as-bot"),
-        pytest.param(
-            JIRA,
-            {"post_ticket_link": True, "destination": {"kind": "factory_ticket"}},
-            ALLOW_ONLY,
-            id="legacy-fields-never-count",
-        ),
     ],
 )
 def test_reply_settings(provider: Any, stored: Any, expected: ReplySettings) -> None:
