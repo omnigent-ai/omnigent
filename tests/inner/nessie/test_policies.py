@@ -192,6 +192,36 @@ _DENY_GAP_COMMANDS = [
     "sudo -n git push -d origin main",  # deletion through sudo wrapper
     "CI=1 git push -d origin main",  # env assignment before git push
     "cd repo && rm -rf /etc",  # destructive statement after a separator
+    "echo hi & rm -rf /etc",  # background separator
+    "(rm -rf /etc)",  # subshell
+    "bash -c 'rm -rf /etc'",  # interpreter wrapper
+    "bash -n +n -c 'rm -rf /etc'",  # +n turns no-execute back off
+    "sh -o noexec +o noexec -c 'rm -rf /etc'",
+    "env -S 'rm -rf /etc'",  # env -S split string
+    "env -S 'bash -c \"rm -rf /etc\"'",
+    "bash -in -c 'rm -rf /etc'",  # interactive bash ignores -n
+    "bash -ni -c 'rm -rf /etc'",
+    "bash -i -n -c 'rm -rf /etc'",
+    "bash -c -e 'rm -rf /etc'",  # options after -c: body is the first operand
+    "bash -c -- 'git push --force origin main'",
+    "sh -c -x 'rm -rf /etc'",
+    "bash -c -o pipefail 'rm -rf /etc'",
+    "nohup -- rm -rf /etc",  # -- ends the wrapper's options
+    "nohup -- bash -c 'rm -rf /etc'",
+    "sh -c 'cd repo && rm -rf /etc'",  # statement chain inside the wrapper
+    "bash -c \"sh -c 'rm -rf /etc'\"",  # nested wrappers
+    "env rm -rf /etc",  # env wrapper
+    "/bin/rm -rf /etc",  # path-qualified command head
+    "nohup rm -rf /etc",  # nohup wrapper
+    "/usr/bin/git push --force origin main",  # path-qualified git
+    "echo hi & git push origin +main",  # background separator before a force push
+    "bash -c 'git push --force origin main'",  # force push inside a wrapper
+    'git push --force origin "$(git branch --show-current)"',  # command substitution
+    "rm -rf /etc/$(whoami)",  # command substitution in the target
+    "git push --force origin `git branch --show-current`",  # backtick substitution
+    'watch "date; git push --force origin main"',  # destructive command in a quoted arg
+    "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\" && git push --force origin main",  # heredoc
+    "bash <<EOF\nrm -rf /etc\nEOF",  # here-document body
 ]
 
 
@@ -226,6 +256,16 @@ def test_blast_radius_denies_destructive_variants(command: str) -> None:
         "git push -o=fast origin main",  # attached push-option value must not over-match `f`
         "CI=1 rm -rf build",  # env assignment does not make scoped cleanup catastrophic
         "CI=1 git push origin main",  # env assignment preserves ordinary-push ASK tier
+        "echo hi & rm -rf build",  # background separator
+        "(rm -rf build)",  # subshell
+        "bash -c 'rm -rf build'",  # interpreter wrapper
+        "env rm -rf build",  # env wrapper
+        "/bin/rm -rf build",  # path-qualified command head
+        "nohup rm -rf build",  # nohup wrapper
+        "nohup -- git push origin main",  # -- ends the wrapper's options
+        "/usr/bin/git push origin main",  # path-qualified git
+        "bash -c 'git push origin main'",  # push inside a wrapper
+        "rm -rf build-$(date +%F)",  # command substitution in the target
     ],
 )
 def test_blast_radius_recoverable_variants_ask_not_deny(command: str) -> None:
@@ -254,6 +294,13 @@ def test_blast_radius_recoverable_variants_ask_not_deny(command: str) -> None:
         "rm -f stale.log",  # force without recursion
         "rm -- -rf",  # `--` ends flags: deletes a file literally named "-rf" (not recursive)
         "git status",
+        "bash -n -c 'rm -rf /etc'",  # -n parses without executing
+        "bash -n -c 'git push --force origin main'",
+        "bash -nc 'rm -rf /etc'",
+        "env -S 'echo hi & rm -rf /etc'",  # env -S splits argv; `&` is a literal word
+        "bash ./validate.sh -c 'rm -rf /etc'",  # -c after the script is a script argument
+        "sh script.sh -c 'git push --force origin main'",
+        "sh -o noexec -c 'rm -rf /etc'",
     ],
 )
 def test_blast_radius_safe_commands_allow(command: str) -> None:

@@ -94,6 +94,7 @@ class MainActivity : AppCompatActivity() {
     }
     private var ignoreNextAuthTabCancellation = false
     private val databricksAuthExecutor = Executors.newSingleThreadExecutor()
+    private val workspaceSessionProbe = WorkspaceSessionProbe()
     private val databricksAuthLauncher =
         AuthTabIntent.registerActivityResultLauncher(this, ::handleDatabricksAuthResult)
     private var workspaceCoordinator: DatabricksWorkspaceCoordinator? = null
@@ -611,6 +612,7 @@ class MainActivity : AppCompatActivity() {
                     removeBridge()
                     installBridge()
                     connectionOverlay.visibility = View.GONE
+                    (webView.webViewClient as? OmnigentWebViewClient)?.resetWorkspaceRootBounce()
                     webView.loadUrl(session.pageUri.toString())
                     return@runOnUiThread
                 }
@@ -687,6 +689,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleWorkspaceSessionInvalid(status: Int?) {
+        if (isFinishing || isDestroyed) return
         if (status == 403) {
             returnToSetup(
                 workspaceContext?.pageUri?.toString(),
@@ -697,17 +700,23 @@ class MainActivity : AppCompatActivity() {
         val context = workspaceContext ?: return
         val profile = workspaceProfile ?: return
         val session = workspaceSession ?: return
+        // The fallback is the last remembered non-root page, not necessarily the latest route.
         val page =
-            runCatching { webView.url?.let(::URI)?.let(session::navigationUri) }.getOrNull()
-                ?: lastWorkspacePageUri
+            runCatching {
+                webView.url
+                    ?.takeIf { databricksWorkspaceUiUrl(it) == null }
+                    ?.let(::URI)
+                    ?.let(session::navigationUri)
+            }.getOrNull() ?: lastWorkspacePageUri
                 ?: session.pageUri
         if (!workspaceRecoveryPolicy.begin()) {
             returnToSetup(context.pageUri.toString(), getString(R.string.oauth_recovery_exhausted))
             return
         }
+        val recoveryPage = databricksWorkspaceUiUrl(page.toString())?.let(::URI) ?: page
         val recovery =
             try {
-                context.navigatingTo(page)
+                context.navigatingTo(recoveryPage)
             } catch (error: Throwable) {
                 returnToSetup(context.pageUri.toString(), error.message)
                 return
@@ -756,6 +765,7 @@ class MainActivity : AppCompatActivity() {
         serverUrl: String?,
         error: String?,
     ) {
+        if (isFinishing || isDestroyed) return
         ServerStore(this).clearCurrent()
         startActivity(
             Intent(this, ConnectActivity::class.java).apply {
@@ -918,6 +928,7 @@ class MainActivity : AppCompatActivity() {
                     onMainFrameHttpError = { recoverFromMainFrameHttpError() },
                     workspaceSession = { workspaceSession },
                     onWorkspaceSessionInvalid = ::handleWorkspaceSessionInvalid,
+                    onWorkspaceRootExhausted = ::revealServerSwitcherNow,
                     onWorkspaceSignOut = ::requestWorkspaceSignOut,
                     bridgeScript = { NativeBridgeScript.source(workspaceSession != null) },
                 )
@@ -1093,10 +1104,38 @@ class MainActivity : AppCompatActivity() {
         val session = workspaceSession ?: return
         val profile = workspaceProfile ?: return
         val page = lastWorkspacePageUri ?: session.pageUri
-        profile.hasSessionCookie(page).whenComplete { present, rawError ->
+        profile.sessionCookieValue(page).whenComplete { dbauth, rawError ->
             runOnUiThread {
                 if (workspaceSession !== session || isFinishing || isDestroyed) return@runOnUiThread
-                if (rawError != null || present != true) handleWorkspaceSessionInvalid(null)
+                if (rawError != null || dbauth.isNullOrEmpty()) {
+                    handleWorkspaceSessionInvalid(null)
+                    return@runOnUiThread
+                }
+                verifyWorkspaceSession(session, page, dbauth)
+            }
+        }
+    }
+
+    /**
+     * A cookie can outlive its server-side session, and the SPA keeps streaming
+     * with a dead one, so ask the workspace whether it still accepts the session.
+     * Only a rejection acts (through the same recovery as a failed load); a
+     * network failure leaves the session alone.
+     */
+    private fun verifyWorkspaceSession(
+        session: DatabricksWebSession,
+        page: URI,
+        dbauth: String,
+    ) {
+        databricksAuthExecutor.execute {
+            val check = workspaceSessionProbe.check(page, dbauth)
+            runOnUiThread {
+                if (workspaceSession !== session || isFinishing || isDestroyed) {
+                    return@runOnUiThread
+                }
+                if (check is WorkspaceSessionCheck.Rejected) {
+                    handleWorkspaceSessionInvalid(check.status)
+                }
             }
         }
     }
@@ -1564,7 +1603,7 @@ class MainActivity : AppCompatActivity() {
             webView.clearHistory()
         }
         pageLoaded = true
-        workspaceSession?.let { session ->
+        workspaceSession?.takeIf { databricksWorkspaceUiUrl(url) == null }?.let { session ->
             runCatching { url?.let(::URI)?.let(session::navigationUri) }.getOrNull()?.let {
                 lastWorkspacePageUri = it
                 workspaceRecoveryPolicy.markReady()

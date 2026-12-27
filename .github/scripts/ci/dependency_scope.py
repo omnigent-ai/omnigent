@@ -7,9 +7,8 @@ import json
 import os
 import re
 import subprocess
-from pathlib import Path
-
 import tomllib
+from pathlib import Path
 
 DEPENDENCY_SCOPES = {
     "dev/omnidev/Cargo.lock": "omnidev",
@@ -48,56 +47,64 @@ DEPENDENCY_SCOPES = {
     "deploy/cloudflare/Dockerfile": "docker",
     "deploy/hf-spaces/Dockerfile": "docker",
 }
-
-DEPENDENCY_GROUPS = {
-    "runtime-harnesses",
-    "runtime-policies",
-    "runtime-core",
-    "repl-sdk",
-    "spec-llms",
-    "databricks",
-    "slack",
-    "tools",
-    "inner-rest",
+# Tests of CI, release and dev tooling run only when a change can affect them.
+# Manifests match by file name, so an added or removed one still runs the tests
+# that check every manifest is configured for Dependabot and CI.
+TOOLING_GROUP = "ci-tooling"
+TOOLING_PREFIXES = (".github/", "scripts/", "dev/", "tests/scripts/")
+TOOLING_FILES = {"tests/conftest.py"}
+TOOLING_FILE_NAMES = {Path(path).name for path in DEPENDENCY_SCOPES}
+# Dialect lanes rerun tests/stores and tests/db. Match store implementations
+# (including ones outside omnigent/stores), migrations, models, those tests,
+# and the CI that runs the lanes.
+DATABASE_PREFIXES = (
+    "omnigent/stores/",
+    "omnigent/db/",
+    "omnigent/connections/",
+    "tests/stores/",
+    "tests/db/",
+    "deploy/cockroachdb/",
+    # Native drivers install through this action. SQLite does not.
+    ".github/actions/setup-uv/",
+)
+DATABASE_FILES = {
+    # The PostgreSQL lane also runs this cross-process database smoke test.
+    "tests/server/test_plane_processes.py",
+    # The PostgreSQL lane also runs these ticket journeys and their query budgets.
+    "tests/factory/test_ticket_journeys.py",
+    # The PostgreSQL lane also runs the forwarded-input claim rows and their PostgreSQL race.
+    "tests/server/test_forwarded_turn_caps.py",
+    "omnigent/server/accounts_store.py",
+    "omnigent/server/device_grant_store.py",
+    # tests/stores calls these writers directly.
+    "omnigent/factory/file_folders.py",
+    "omnigent/factory/file_lifecycle.py",
+    "tests/_helpers/factory_files.py",
+    "omnigent/server/host_session_recovery.py",
+    "omnigent/server/journal_markers.py",
+    "omnigent/server/routes/_sessions/helpers.py",
+    "omnigent/server/session_families.py",
+    "omnigent/server/session_live_state.py",
+    # UUID bytes are bound into binary columns; the anchor cap sizes MySQL VARBINARY.
+    "omnigent/util/uuid.py",
+    "omnigent/entities/comment.py",
+    "tests/conftest.py",
+    ".python-version",
+    "uv.lock",
+    "pyproject.toml",
+    ".github/workflows/ci.yml",
+    ".github/scripts/ci/dependency_scope.py",
+    ".github/scripts/ci/require_results.py",
+    ".github/actions/dependency-ci-scope/action.yml",
 }
 
-DATABASE_PACKAGES = {
-    "sqlalchemy",
-    "alembic",
-    "psycopg",
-    "psycopg-binary",
-    "pymysql",
-    "sqlalchemy-cockroachdb",
-    "zstandard",
+# The beta store's tests run only in the PostgreSQL and MySQL jobs.
+BETA_DATABASE_PREFIXES = ("omnigent/factory/beta/", "tests/factory/test_beta_")
+BETA_DATABASE_FILES = {
+    "tests/factory/conftest.py",
+    "tests/factory/_beta_helpers.py",
+    "tests/factory/test_mysql_index_hints.py",
 }
-
-
-def database_changed(paths: set[str], read) -> bool:
-    if any(path.endswith("pyproject.toml") for path in paths):
-        return True
-    if not read or "uv.lock" not in paths:
-        return False
-    packages = []
-    for text in read("uv.lock"):
-        by_name = {}
-        for package in tomllib.loads(text).get("package", []):
-            by_name.setdefault(package["name"], []).append(package)
-        packages.append(by_name)
-    before, after = packages
-    changed = {
-        name for name in before.keys() | after.keys() if before.get(name) != after.get(name)
-    }
-    consumers = set(DATABASE_PACKAGES)
-    pending = list(consumers)
-    while pending:
-        name = pending.pop()
-        for index in packages:
-            for package in index.get(name, []):
-                for dependency in package.get("dependencies", []):
-                    if dependency["name"] not in consumers:
-                        consumers.add(dependency["name"])
-                        pending.append(dependency["name"])
-    return bool(changed & consumers)
 
 
 def pin_only(before: str, after: str, pattern: str) -> bool:
@@ -183,29 +190,31 @@ def file_scope(path: str, read=None) -> str:
     return scope
 
 
-def python_matrix(full: bool, backend: bool) -> str:
+def touches_database(paths: set[str]) -> bool:
+    return any(path.startswith(DATABASE_PREFIXES) or path in DATABASE_FILES for path in paths)
+
+
+def touches_beta_database(paths: set[str]) -> bool:
+    return any(
+        path.startswith(BETA_DATABASE_PREFIXES) or path in BETA_DATABASE_FILES for path in paths
+    )
+
+
+def touches_tooling(paths: set[str]) -> bool:
+    return any(
+        path.startswith(TOOLING_PREFIXES)
+        or path in TOOLING_FILES
+        or Path(path).name in TOOLING_FILE_NAMES
+        or Path(path).name.startswith("Dockerfile")
+        for path in paths
+    )
+
+
+def python_matrix(backend: bool, *, tooling: bool = True) -> str:
     groups = json.loads(Path(__file__).with_name("python-matrix.json").read_text())
-    if not full:
-        groups = [group for group in groups if backend and group["group"] in DEPENDENCY_GROUPS]
-        if backend:
-            groups.append(
-                {
-                    "group": "dependency-adapters",
-                    "paths": "tests/harnesses tests/native",
-                    "dist": "worksteal",
-                }
-            )
-            groups.append(
-                {
-                    "group": "dependency-services",
-                    "paths": "tests/server/test_auth_mode.py tests/server/test_accounts.py "
-                    "tests/server/test_oidc.py tests/server/test_bundles.py tests/test_tls.py "
-                    "tests/db/test_compression.py tests/stores/test_project_store.py "
-                    "tests/stores/test_agent_store.py tests/stores/test_permission_store.py "
-                    "tests/onboarding/sandboxes",
-                }
-            )
-    return json.dumps({"include": groups}, separators=(",", ":"))
+    if not tooling:
+        groups = [group for group in groups if group["group"] != TOOLING_GROUP]
+    return json.dumps({"include": groups if backend else []}, separators=(",", ":"))
 
 
 def select_scope(files: list[dict], *, read=None, reason: str = "") -> dict[str, str]:
@@ -217,9 +226,7 @@ def select_scope(files: list[dict], *, read=None, reason: str = "") -> dict[str,
     backend = full or bool(scopes & {"python", "actions"})
     ui = (
         "full"
-        if full
-        else "dependency"
-        if scopes & {"python", "javascript", "actions"}
+        if full or scopes & {"python", "javascript", "actions"}
         else "sidecar"
         if "sidecar" in scopes
         else "none"
@@ -227,10 +234,16 @@ def select_scope(files: list[dict], *, read=None, reason: str = "") -> dict[str,
     return {
         "dependency": str(not full).lower(),
         "backend": str(backend).lower(),
-        "python_matrix": python_matrix(full, backend),
-        "database": str(full or database_changed(paths, read)).lower(),
+        # No file list means a push, scheduled, manual or unscoped run: test everything.
+        "python_matrix": python_matrix(
+            backend, tooling=bool(reason) or not files or touches_tooling(paths)
+        ),
+        # Unscoped runs always run the dialect lanes. A PR runs them only when a
+        # changed path can affect tests/stores or tests/db on another backend.
+        "database": str(bool(reason) or not files or touches_database(paths)).lower(),
+        "beta_database": str(bool(reason) or not files or touches_beta_database(paths)).lower(),
         "integration": str(backend).lower(),
-        "e2e": str(backend).lower(),
+        "e2e": str(backend or "javascript" in scopes).lower(),
         "windows": str(backend).lower(),
         "ios": str(
             full
@@ -240,7 +253,7 @@ def select_scope(files: list[dict], *, read=None, reason: str = "") -> dict[str,
         "web": str(full or bool(scopes & {"javascript", "actions"})).lower(),
         "docker": str(
             full
-            or bool(scopes & {"javascript", "docker", "actions"})
+            or bool(scopes & {"python", "javascript", "docker", "actions"})
             or any(path.endswith("pyproject.toml") for path in paths)
         ).lower(),
         "omnidev": str(full or bool(scopes & {"omnidev", "actions"})).lower(),

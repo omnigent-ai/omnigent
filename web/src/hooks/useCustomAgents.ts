@@ -102,6 +102,7 @@ function refreshAgents(client: ReturnType<typeof useQueryClient>) {
     "available-agents-user",
     "available-agents-catalog",
     "available-agents",
+    "available-agent-by-id",
     "session-agent",
     "conversations",
   ]) {
@@ -123,7 +124,7 @@ export function useCustomAgentConfig(id: string) {
 export function usePatchCustomAgent(id: string) {
   const client = useQueryClient();
   return useMutation({
-    mutationFn: ({ etag, patch }: { etag: string; patch: AgentConfigPatch }) =>
+    mutationFn: ({ etag, patch }: { etag: string | null; patch: AgentConfigPatch }) =>
       patchAgentConfig(id, etag, patch),
     retry: false,
     gcTime: 0,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -125,19 +125,30 @@ async def test_no_policy_uses_proposal_without_inference(
     generator.assert_not_awaited()
 
 
-@pytest.mark.parametrize("failure", [None, "", "?", RuntimeError("offline"), TimeoutError()])
+# Module-level exception instances retain finished test apps through their tracebacks.
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "",
+        "?",
+        pytest.param(lambda: RuntimeError("offline"), id="failure3"),
+        pytest.param(TimeoutError, id="failure4"),
+    ],
+)
 async def test_failed_generation_preserves_existing_title(
     title_app: FastAPI,
     title_client: httpx.AsyncClient,
     title_session: Conversation,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    failure: str | Exception | None,
+    failure: str | Callable[[], Exception] | None,
 ) -> None:
+    result = failure() if callable(failure) else failure
     generator = (
-        AsyncMock(side_effect=failure)
-        if isinstance(failure, Exception)
-        else AsyncMock(return_value=failure)
+        AsyncMock(side_effect=result)
+        if isinstance(result, Exception)
+        else AsyncMock(return_value=result)
     )
     monkeypatch.setattr(title_app.state.background_title_coordinator, "_generator", generator)
     response = await title_client.post(
@@ -269,3 +280,43 @@ async def test_agent_rename_requires_edit_access(
     )
     assert response.status_code == expected_status, response.text
     assert generator.await_count == (1 if expected_status == 200 else 0)
+
+
+async def test_agent_rename_adds_session_owner_instructions(
+    title_app: FastAPI,
+    title_client: httpx.AsyncClient,
+    title_session: Conversation,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved = await title_client.put(
+        "/v1/settings/session-title-instructions",
+        json={"instructions": "End every title with the ticket id."},
+    )
+    assert saved.status_code == 200, saved.text
+    # A collaborator who triggers the rename must not have their own setting applied.
+    SqlAlchemyPermissionStore(db_uri).grant(
+        "collaborator@example.test", title_session.id, LEVEL_EDIT
+    )
+    collaborator = {"X-Forwarded-Email": "collaborator@example.test"}
+    other = await title_client.put(
+        "/v1/settings/session-title-instructions",
+        json={"instructions": "Write titles in French."},
+        headers=collaborator,
+    )
+    assert other.status_code == 200, other.text
+    generator = AsyncMock(return_value="sep-13-PR-123-resolve-conflict-OMNI-1")
+    monkeypatch.setattr(title_app.state.background_title_coordinator, "_generator", generator)
+
+    response = await title_client.post(
+        f"/v1/sessions/{title_session.id}/agent-title",
+        json={"title": "Resolve PR 123 conflict"},
+        headers=collaborator,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["title"] == "sep-13-PR-123-resolve-conflict-OMNI-1"
+    instructions = generator.call_args.args[0].additional_instructions
+    assert instructions.startswith(_TITLE_INSTRUCTIONS)
+    assert instructions.endswith("\nEnd every title with the ticket id.")
+    assert "French" not in instructions

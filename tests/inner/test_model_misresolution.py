@@ -105,7 +105,7 @@ async def test_databricks_profile_model_selection(
 
     caplog.set_level(logging.WARNING, logger="omnigent.inner.claude_sdk_executor")
     try:
-        with patch.object(executor, "_get_or_create_client", side_effect=capture_model):
+        with patch.object(executor, "_get_or_create_client_state", side_effect=capture_model):
             for _ in range(2):
                 with pytest.raises(_StopAfterModelCapture):
                     async for _ in executor.run_turn(
@@ -115,7 +115,7 @@ async def test_databricks_profile_model_selection(
     finally:
         await executor.close()
 
-    expected = selected or "databricks-claude-opus-4-8"
+    expected = selected or "system.ai.claude-opus-4-8"
     assert captured == [expected, expected]
     substitutions = [
         record.getMessage()

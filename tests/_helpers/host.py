@@ -27,9 +27,18 @@ class Host:
     log_path: Path
 
     def wait_online(
-        self, client: httpx.Client, *, timeout: float = 30, poll_interval: float = 0.5
+        self,
+        client: httpx.Client,
+        *,
+        timeout: float = 30,
+        poll_interval: float = 0.5,
+        require_readiness: bool = True,
     ) -> dict[str, Any]:
-        """Read this host's real tunnel registration, retaining startup diagnostics."""
+        """Read this host's real tunnel registration, retaining startup diagnostics.
+
+        A host registers before its startup harness discovery finishes; with
+        *require_readiness* this also waits for the reported readiness map.
+        """
         deadline = time.monotonic() + timeout
         last = "not polled"
         while time.monotonic() < deadline:
@@ -40,7 +49,14 @@ class Host:
                 last = f"HTTP {response.status_code}"
                 if response.status_code == 200:
                     for row in response.json().get("hosts", []):
-                        if row.get("host_id") == self.host_id and row.get("status") == "online":
+                        if (
+                            row.get("host_id") == self.host_id
+                            and row.get("status") == "online"
+                            and (
+                                not require_readiness
+                                or row.get("configured_harnesses") is not None
+                            )
+                        ):
                             return row
             except httpx.HTTPError as exc:
                 last = str(exc)
@@ -58,6 +74,7 @@ def isolated_host(
     *,
     env: Mapping[str, str | None] | None = None,
     base_env: Mapping[str, str] | None = None,
+    config: Mapping[str, Any] | None = None,
     host_id: str | None = None,
     name: str | None = None,
     command: Sequence[str] | None = None,
@@ -68,9 +85,12 @@ def isolated_host(
 
     ``command`` can preserve a CLI entry point or install a caller's fault.
     Use a fresh root for each host; existing identity files are rejected.
+    ``config`` seeds non-identity settings before startup.
     Readiness is explicit: pass a callback or call wait_online with an authenticated
     client. Cleanup also runs when the callback or the test raises.
     """
+    if config is not None and "host" in config:
+        raise ValueError("Set host identity through host_id and name")
     home = root / "home"
     overrides = dict(env or {})
     owned = {
@@ -83,15 +103,15 @@ def isolated_host(
         raise ValueError(f"Host owns these environment keys: {sorted(owned & overrides.keys())}")
     process_env = isolated_process_env(home, overrides, base_env)
     home.mkdir(parents=True, exist_ok=True)
-    config = home / ".omnigent"
-    config.mkdir(exist_ok=True)
+    config_dir = home / ".omnigent"
+    config_dir.mkdir(exist_ok=True)
     host_id = host_id or uuid.uuid4().hex
     name = name or f"e2e-host-{host_id[:12]}"
-    with (config / "config.yaml").open("x") as identity:
-        yaml.safe_dump({"host": {"host_id": host_id, "name": name}}, identity)
+    with (config_dir / "config.yaml").open("x") as identity:
+        yaml.safe_dump({**(config or {}), "host": {"host_id": host_id, "name": name}}, identity)
     log_path = root / "host.log"
     process_env.update(
-        OMNIGENT_CONFIG_HOME=str(config), OMNIGENT_HOST_ID=host_id, OMNIGENT_HOST_NAME=name
+        OMNIGENT_CONFIG_HOME=str(config_dir), OMNIGENT_HOST_ID=host_id, OMNIGENT_HOST_NAME=name
     )
     process_env[PROCESS_LOG_FILE_ENV_VAR] = str(log_path)
     argv = (

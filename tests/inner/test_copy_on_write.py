@@ -19,7 +19,11 @@ from omnigent.inner.sandbox import (
     with_additional_write_files,
     with_additional_write_roots,
 )
-from omnigent.sandbox.copy_on_write import CopyOnWriteEnvironment, wrap_shared_namespace
+from omnigent.sandbox.copy_on_write import (
+    CopyOnWriteEnvironment,
+    _isolated_entry_argv,
+    wrap_shared_namespace,
+)
 from omnigent.spec.parser import _parse_os_env_sandbox
 
 
@@ -137,6 +141,30 @@ def test_resolved_alias_conflict_is_rejected(backend, tmp_path: Path) -> None:
         backend.resolve(spec, tmp_path)
 
 
+def test_host_grant_for_authored_cow_root_keeps_cow(backend, tmp_path: Path) -> None:
+    spec = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(
+            write_paths=[WritePathSpec(".", True), str(tmp_path)],
+            host_write_paths=[str(tmp_path)],
+        )
+    )
+    policy = backend.resolve(spec, tmp_path)
+    assert policy.write_roots == [tmp_path]
+    assert policy.copy_on_write_roots == [tmp_path]
+
+
+def test_host_grant_inside_cow_root_is_rejected(backend, tmp_path: Path) -> None:
+    (tmp_path / "deps").mkdir()
+    host_grant = str(tmp_path / "deps")
+    spec = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(
+            write_paths=[WritePathSpec(".", True), host_grant], host_write_paths=[host_grant]
+        )
+    )
+    with pytest.raises(ValueError, match="overlaps"):
+        backend.resolve(spec, tmp_path)
+
+
 def _policy(root: Path) -> SandboxPolicy:
     return SandboxPolicy(
         backend_type="linux_bwrap",
@@ -246,7 +274,7 @@ def test_persistent_grants_never_initialize_or_probe_cow(backend, tmp_path, monk
     try:
         environment.prepare_sandbox(policy)
         argv = backend.wrap_launcher_argv(["/bin/sh"], policy, tmp_path)
-        assert "omnigent.sandbox.copy_on_write" not in argv
+        assert not any(Path(arg).name == "copy_on_write.py" for arg in argv)
         assert "--tmp-overlay" not in argv
         assert environment.copy_on_write_environment is None
         constructor.assert_not_called()
@@ -341,7 +369,9 @@ def test_keeper_checks_tmpfs_xattrs_before_reporting_ready(
     environment = CopyOnWriteEnvironment([tmp_path])
     with pytest.raises(OSError):
         environment.prepare(_policy(tmp_path))
-    assert process.argv[-3:-1] == ["omnigent.sandbox.copy_on_write", "--keeper"]
+    assert process.argv[-4] == "-I"
+    assert Path(process.argv[-3]).name == "copy_on_write.py"
+    assert process.argv[-2] == "--keeper"
     xattr = Mock(side_effect=OSError("tmpfs user xattrs unavailable"))
     monkeypatch.setattr(os, "setxattr", xattr, raising=False)
     with pytest.raises(OSError, match="tmpfs user xattrs unavailable"):
@@ -364,12 +394,11 @@ def test_keeper_rejects_missing_xattr_support(tmp_path, monkeypatch, capsys):
 def test_keeper_entrypoint_reports_ready_and_exits_on_owner_eof(tmp_path):
     import os
     import subprocess
-    import sys
 
     if not hasattr(os, "setxattr"):
         pytest.skip("Extended attributes required")
     result = subprocess.run(
-        [sys.executable, "-u", "-m", "omnigent.sandbox.copy_on_write", "--keeper", str(tmp_path)],
+        [*_isolated_entry_argv("-u"), "--keeper", str(tmp_path)],
         input="",
         capture_output=True,
         text=True,
@@ -480,7 +509,7 @@ def test_keeper_timeout_stops_process_tree(monkeypatch):
     process = Mock()
     process.wait.side_effect = [subprocess.TimeoutExpired("bwrap", 5), 0]
     kill = Mock()
-    monkeypatch.setattr("omnigent.sandbox.copy_on_write.kill_tree", kill)
+    monkeypatch.setattr("omnigent.inner._proc.kill_tree", kill)
     CopyOnWriteEnvironment._stop(process)
     process.stdin.close.assert_called_once()
     kill.assert_called_once_with(process)
@@ -511,10 +540,49 @@ def test_agent_parser_rejects_unshared_harness(tmp_path, harness, legacy):
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
 
     def load():
-        return _parse_agent_def(config, allow_dynamic_tools=True) if legacy else parse(tmp_path)
+        return (
+            _parse_agent_def(config, expand_env=True, allow_dynamic_tools=True)
+            if legacy
+            else parse(tmp_path)
+        )
 
     if harness == "openai-agents":
         assert load().os_env is not None
     else:
         with pytest.raises(ValueError, match="openai-agents"):
             load()
+
+
+def test_isolated_keeper_ignores_pythonpath(tmp_path: Path) -> None:
+    import os
+    import subprocess
+
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    marker = tmp_path / "loaded"
+    source = f"open({str(marker)!r}, 'w').write('loaded')\n"
+    (modules / "sitecustomize.py").write_text(source)
+    (modules / "json.py").write_text(source)
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    result = subprocess.run(
+        [*_isolated_entry_argv("-u"), "--keeper", str(probe)],
+        input="",
+        capture_output=True,
+        text=True,
+        env={"PATH": os.defpath, "PYTHONPATH": str(modules)},
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not marker.exists()
+
+
+def test_namespace_wrapper_uses_isolated_entry(tmp_path: Path) -> None:
+    policy = _policy(tmp_path)
+    policy.copy_on_write_namespace = (1, 2, 3)
+    argv = wrap_shared_namespace(["bwrap", "--", "sh"], policy)
+    assert argv[1] == "-I"
+    assert Path(argv[2]).name == "copy_on_write.py"
+    assert "-P" not in argv and "-m" not in argv
+    assert argv[-3:] == ["bwrap", "--", "sh"]

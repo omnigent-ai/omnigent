@@ -11,7 +11,9 @@ mentions Canada"); the framework generates the full JSON-schema
 envelope, calls the LLM, and coerces the response into a
 ``PolicyResponse``.
 
-Register via the session policy API::
+Register via the session policy API:
+
+.. code-block:: text
 
     POST /v1/sessions/{session_id}/policies
     {
@@ -126,6 +128,9 @@ def prompt_policy(
         """
         llm_client = event.get("llm_client")
         if llm_client is None:
+            # Per-path passes run without the client by design; only the call warns.
+            if (event.get("context") or {}).get("path_pass"):
+                return None
             _log.warning(
                 "prompt_policy: event['llm_client'] is None — "
                 "server has no llm: config. Abstaining."

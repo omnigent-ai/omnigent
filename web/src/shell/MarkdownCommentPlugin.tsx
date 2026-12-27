@@ -45,8 +45,7 @@ function rebuildDecorations(editor: Editor, pendingRange?: { from: number; to: n
 
 interface MarkdownCommentPluginProps {
   editor: Editor | null;
-  /** Shared mutable ref pointing to the raw server file content. */
-  contentRef: RefObject<string>;
+  content: string;
   /** Shared mutable ref used by CommentDecorationExtension's plugin. */
   commentStateRef: RefObject<CommentDecorationState | null>;
   comments: Comment[];
@@ -56,20 +55,25 @@ interface MarkdownCommentPluginProps {
     sel: { start_index: number; end_index: number; anchor_content: string } | null,
   ) => void;
   pendingBodyRef?: RefObject<string>;
-  canEdit?: boolean;
+  /** Whether the viewer may start a comment (editors and comment-only collaborators). */
+  canComment?: boolean;
 }
 
 export function MarkdownCommentPlugin({
   editor,
-  contentRef,
+  content,
   commentStateRef,
   comments,
   isDirty,
   activeSelection,
   onSetActiveSelection,
   pendingBodyRef,
-  canEdit = true,
+  canComment = true,
 }: MarkdownCommentPluginProps): ReactElement | null {
+  const contentRef = useRef(content);
+  useEffect(() => {
+    contentRef.current = content;
+  }, [content]);
   const [buttonPos, setButtonPos] = useState<{ top: number; left: number } | null>(null);
 
   // Stable refs so callbacks always see the latest values.
@@ -88,10 +92,10 @@ export function MarkdownCommentPlugin({
     isDirtyRef.current = isDirty;
   }, [isDirty]);
 
-  const canEditRef = useRef(canEdit);
+  const canCommentRef = useRef(canComment);
   useEffect(() => {
-    canEditRef.current = canEdit;
-  }, [canEdit]);
+    canCommentRef.current = canComment;
+  }, [canComment]);
 
   // Tracks the PM range of the in-progress (pending) comment highlight.
   const pendingRangeRef = useRef<{ from: number; to: number } | null>(null);
@@ -102,7 +106,7 @@ export function MarkdownCommentPlugin({
     commentStateRef.current = {
       comments,
       activeSelection,
-      rawContent: contentRef.current,
+      rawContent: content,
       pendingRange: pendingRangeRef.current,
       onClickComment: (comment: Comment) => {
         onSetActiveSelectionRef.current({
@@ -113,7 +117,7 @@ export function MarkdownCommentPlugin({
       },
     };
     rebuildDecorations(editor);
-  }, [editor, comments, activeSelection, contentRef, commentStateRef]);
+  }, [editor, comments, activeSelection, content, commentStateRef]);
 
   // --- When parent clears activeSelection → remove pending decoration ---
   const prevActiveSelectionRef = useRef(activeSelection);
@@ -168,7 +172,7 @@ export function MarkdownCommentPlugin({
     if (!editor) return;
 
     const updateButton = () => {
-      if (isDirtyRef.current || !canEditRef.current) {
+      if (isDirtyRef.current || !canCommentRef.current) {
         setButtonPos(null);
         return;
       }
@@ -212,7 +216,13 @@ export function MarkdownCommentPlugin({
     const { selection } = state;
     if (selection.empty) return;
 
-    const data = computeSelectionData(selection.from, selection.to, state.doc, contentRef.current);
+    const data = computeSelectionData(
+      selection.from,
+      selection.to,
+      state.doc,
+      contentRef.current,
+      editor.markdown,
+    );
     if (!data) return;
 
     const newRange = { from: selection.from, to: selection.to };

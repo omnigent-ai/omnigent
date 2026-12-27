@@ -11,6 +11,7 @@ Usage in a policy callable::
 
     from omnigent.policies.schema import PolicyEvent, PolicyResponse
 
+
     def my_policy(event: PolicyEvent) -> PolicyResponse | None:
         if event["type"] != "tool_call":
             return None  # abstain
@@ -28,8 +29,8 @@ Two-argument form (with config)::
 Factory form (with ``factory_params``)::
 
     def create_policy(limit: int = 10) -> PolicyCallable:
-        def evaluate(event: PolicyEvent) -> PolicyResponse | None:
-            ...
+        def evaluate(event: PolicyEvent) -> PolicyResponse | None: ...
+
         return evaluate
 """
 
@@ -55,6 +56,8 @@ class ActorContext(TypedDict, total=False):
 
     run_as: str
     client_id: str
+    # The server-recorded maximum authority of this input.
+    level_cap: str
 
 
 class UsageContext(TypedDict, total=False):
@@ -113,6 +116,23 @@ USER_PERIOD_ASK_APPROVED_STATE_KEY = "_policy_user_period_ask_approved_usd"
 # approving once on the parent covers the whole spawn tree. Value is ``True``
 # (a boolean flag, not a float checkpoint).
 SESSION_COST_UNPRICED_APPROVED_KEY = "_policy_cost_unpriced_approved"
+
+
+AUTOMATIC_RUNTIME_STATE_KEYS = frozenset(
+    {
+        "_policy_spawn_bounds_dispatches",
+        "_policy_tool_call_count",
+        "_policy_loop_recent_hashes",
+    }
+)
+
+
+def is_reserved_state_key(key: str) -> bool:
+    """Approval checkpoints require an explicit human approval before writing."""
+    return key.startswith("_policy_") or key in {
+        "subagent_cost_ask_approved_usd",
+        "subagent_cost_over_budget_approved_usd",
+    }
 
 
 class UserDailyCostContext(TypedDict, total=False):
@@ -196,6 +216,12 @@ class EventContext(TypedDict, total=False):
         policies should skip only explicit ``False`` to preserve those
         callers. The relay skips empty and whitespace-only segments.
         Read via ``event["context"]["turn_final"]``.
+    :param path_pass: ``True`` while the engine checks one path of a call that
+        names several; the call is then checked once as sent with ``False``.
+        A rule about the call as a whole should skip path passes. Read via
+        ``event["context"]["path_pass"]``.
+    :param guarded_task_change: Set only by the MCP proxy for a change that the
+        server will check again when the runner submits the write.
     """
 
     actor: ActorContext
@@ -218,6 +244,9 @@ class EventContext(TypedDict, total=False):
     # RESPONSE policies skip only explicit False for completion actions;
     # None preserves callers that do not distinguish segments.
     turn_final: bool | None
+    path_pass: bool
+    guarded_task_change: bool
+    claude_sdk_preapproved: bool
 
 
 class PolicyEvent(TypedDict, total=False):

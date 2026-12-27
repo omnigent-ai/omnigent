@@ -51,6 +51,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import shlex
 from collections import deque
@@ -61,6 +62,7 @@ from typing import Any, Protocol, TypeAlias
 
 from omnigent.debug_logging import debug_event
 from omnigent.inner import _proc
+from omnigent.inner._acp_metadata import _META_INPUT_ITEM_ID
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner.acp_extension import NO_ACP_EXTENSION, AcpExtension
 from omnigent.inner.acp_subagents import SubAgentActivity, SubAgentStart, read_subagent_events
@@ -72,6 +74,7 @@ from omnigent.inner.executor import (
     ExecutorError,
     ExecutorEvent,
     Message,
+    ModelOptionsReported,
     ReasoningChunk,
     SubAgentCompleted,
     SubAgentStarted,
@@ -85,9 +88,26 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
+from omnigent.native.native_policy_hook import decode_json_object_arguments
+from omnigent.policies.builtins._shell import SHELL_TOOLS
+from omnigent.policies.builtins.safety import NATIVE_WRITE_TOOLS, apply_patch_targets
 from omnigent.process_logging import current_process_log_path, display_log_path
 
+from .sandbox import (
+    HarnessSandboxPreparationError,
+    HarnessSandboxValidationError,
+    harness_sandbox_preparation,
+    validate_harness_sandbox,
+)
+
 logger = logging.getLogger(__name__)
+
+ACP_CANCEL_GRACE_SECONDS = 1.0
+_ACP_TERMINATION_TIMEOUT_SECONDS = 5.0
+_ACP_CLEANUP_HEADROOM_SECONDS = 1.0
+ACP_REAP_TIMEOUT_SECONDS = (
+    ACP_CANCEL_GRACE_SECONDS + _ACP_TERMINATION_TIMEOUT_SECONDS + _ACP_CLEANUP_HEADROOM_SECONDS
+)
 
 # ACP's JSON-RPC schema is agent-owned and extensible; consumers narrow fields
 # before use.
@@ -156,6 +176,484 @@ _AGENT_METHOD_SET_MODEL = "session/set_model"
 _TOOL_STATUS_COMPLETED = "completed"
 _TOOL_STATUS_FAILED = "failed"
 
+# Policy identity comes from protocol fields, not the display title.
+# Moves and deletes use write policies.
+_ACP_KIND_TOOL_NAMES: dict[str, str] = {
+    "execute": "sys_os_shell",  # runs a command
+    "edit": "sys_os_edit",  # mutates a file
+    "read": "sys_os_read",  # reads a file / data source
+    "move": "sys_os_edit",  # renames / moves a file
+    "delete": "sys_os_edit",  # removes a file
+}
+# Canonical tools require their command or filesystem target.
+_CANONICAL_TOOL_REQUIRED_ARGS: dict[str, str] = {
+    "sys_os_shell": "command",
+    "sys_os_edit": "path",
+    "sys_os_read": "path",
+}
+# Path-like argument keys a native-harness rawInput may carry the target under.
+_PATH_LIKE_ARG_KEYS: tuple[str, ...] = ("path", "file_path", "notebook_path", "absolute_path")
+
+# Only recognized metadata names identify a tool; rawInput is never an identity.
+# Keep this mapping aligned with the shell and write policy families.
+_NATIVE_TOOL_CANONICAL: dict[str, str] = {
+    **dict.fromkeys(SHELL_TOOLS, "sys_os_shell"),
+    **dict.fromkeys(NATIVE_WRITE_TOOLS, "sys_os_edit"),
+    "write": "sys_os_edit",
+    "edit": "sys_os_edit",
+    "write_file": "sys_os_edit",
+    "developer__write": "sys_os_edit",
+    "developer__edit": "sys_os_edit",
+    "developer__text_editor": "sys_os_edit",
+    "developer__read_image": "sys_os_read",
+    "read": "sys_os_read",
+    "Read": "sys_os_read",
+    "read_file": "sys_os_read",
+}
+# Search / listing tools keep their own policy-recognized names instead of the
+# single-file read contract: their inputs are pattern / query shaped, and an
+# OS-tool approval policy gates them by name. Keep in sync with the search /
+# listing families in ``policies/builtins/safety.py``.
+_NATIVE_SEARCH_TOOL_NAMES: frozenset[str] = frozenset(
+    {"Grep", "Glob", "grep", "glob", "search_files", "developer__tree"}
+)
+# Move endpoints: the keys an ACP move carries its source and destination under
+# beside the ordinary path-like keys.
+_MOVE_SOURCE_KEYS: tuple[str, ...] = (*_PATH_LIKE_ARG_KEYS, "source")
+_MOVE_DESTINATION_KEYS: tuple[str, ...] = ("destination", "new_path")
+# File markers of the apply-patch diff dialect some agents send as edit content.
+_APPLY_PATCH_FILE_MARKERS: tuple[str, ...] = (
+    "*** Update File: ",
+    "*** Add File: ",
+    "*** Delete File: ",
+    "*** Move to: ",
+)
+
+
+def _machine_tool_candidates(tool_call: _AcpJsonObject) -> list[str]:
+    """Extract machine names supplied in harness metadata, never raw arguments."""
+    meta = tool_call.get("_meta")
+    goose = meta.get("goose") if isinstance(meta, dict) else None
+    candidates: list[str] = []
+    if isinstance(goose, dict):
+        inner = goose.get("toolCall")
+        meta_tool = (inner.get("toolName") if isinstance(inner, dict) else None) or goose.get(
+            "toolName"
+        )
+        if isinstance(meta_tool, str) and meta_tool:
+            candidates.append(meta_tool)
+    return candidates
+
+
+def _patch_text_file_targets(text: str) -> list[str] | None:
+    """Collect the targets of a diff or apply-patch text, or None when unreadable.
+
+    Two readers run over the text: the unified reader for ``---`` / ``+++`` and git
+    headers, and the shared apply-patch reader for ``*** `` file headers, which
+    also reads indented headers.
+    """
+    parsed = _diff_file_targets(text)
+    if parsed is None:
+        return None
+    return [*parsed, *apply_patch_targets(text)]
+
+
+def _diff_file_targets(diff: str) -> list[str] | None:
+    """Collect diff targets outside hunk bodies, or return None when ambiguous."""
+    targets: list[str] = []
+    old_left = new_left = 0
+    in_hunk = False
+    unbounded_hunk = False
+    apply_patch_dialect = False
+    git_headers = False
+    # Split on "\n" only, as the applier does: str.splitlines() also breaks on
+    # Unicode separators, so a path is read whole.
+    for line in diff.split("\n"):
+        if in_hunk:
+            if unbounded_hunk:
+                if line.startswith("*** "):
+                    in_hunk = False
+                    unbounded_hunk = False
+                else:
+                    continue
+            elif old_left <= 0 and new_left <= 0:
+                in_hunk = False
+            elif line.startswith("-"):
+                old_left -= 1
+                if old_left < 0:
+                    return None
+            elif line.startswith("+"):
+                new_left -= 1
+                if new_left < 0:
+                    return None
+            elif line == "" or line.startswith(" "):
+                old_left -= 1
+                new_left -= 1
+                if old_left < 0 or new_left < 0:
+                    return None
+            elif not line.startswith("\\"):
+                return None
+            if in_hunk:
+                continue
+        if line.startswith("@@"):
+            counts = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+            if counts is not None:
+                old_left = int(counts.group(2)) if counts.group(2) is not None else 1
+                new_left = int(counts.group(4)) if counts.group(4) is not None else 1
+                in_hunk, unbounded_hunk = True, False
+            elif apply_patch_dialect:
+                # The apply-patch dialect: a bare ``@@`` hunk that runs to the
+                # next ``***`` marker.
+                in_hunk, unbounded_hunk = True, True
+            else:
+                # Unknown hunk grammar leaves later targets uncheckable.
+                return None
+            continue
+        if line.startswith("*** "):
+            # The apply-patch dialect's markers; any of them identifies the
+            # dialect, and the file markers carry a target.
+            apply_patch_dialect = True
+            for marker in _APPLY_PATCH_FILE_MARKERS:
+                if line.startswith(marker):
+                    path = line[len(marker) :].strip()
+                    if not path or '"' in path:
+                        return None
+                    targets.append(path)
+                    break
+            continue
+        if line.startswith("diff --git "):
+            header = line[len("diff --git ") :].split()
+            if len(header) != 2 or any('"' in path for path in header):
+                return None
+            git_headers = True
+            for path, prefix in zip(header, ("a/", "b/"), strict=True):
+                if path.startswith(prefix):
+                    targets.append(path[2:])
+                else:
+                    targets.append(path)
+                    if not path.startswith("/") and "/" in path:
+                        targets.append(path.split("/", 1)[1])
+            continue
+        if line.startswith(("rename to ", "rename from ", "copy to ", "copy from ")):
+            prefix = next(
+                marker
+                for marker in ("rename to ", "rename from ", "copy to ", "copy from ")
+                if line.startswith(marker)
+            )
+            path = line[len(prefix) :].strip()
+            if not path or '"' in path:
+                return None
+            targets.append(path)
+            continue
+        if line.startswith(("--- ", "+++ ")):
+            path = line[4:].split("\t", 1)[0].strip()
+            if path == "/dev/null":
+                continue
+            if not path or '"' in path:
+                return None
+            prefix = "a/" if line.startswith("--- ") else "b/"
+            if path.startswith(prefix):
+                if not git_headers:
+                    targets.append(path)
+                targets.append(path[2:])
+            else:
+                targets.append(path)
+                if git_headers and not path.startswith("/") and "/" in path:
+                    targets.append(path.split("/", 1)[1])
+    if in_hunk and not unbounded_hunk and (old_left > 0 or new_left > 0):
+        # A truncated hunk leaves an unknown remainder of the diff unread.
+        return None
+    return targets
+
+
+def _unknown_target_key(key: object) -> bool:
+    if not isinstance(key, str):
+        return True
+    key = key.lower().replace("_", "")
+    return key in {
+        "target",
+        "targets",
+        "resource",
+        "resources",
+        "file",
+        "files",
+    } or key.endswith(("url", "uri", "path", "paths", "filename", "filenames"))
+
+
+_CHANGE_TARGET_KEYS: tuple[str, ...] = ("path", "move_path", "movePath", *_MOVE_DESTINATION_KEYS)
+_CHANGE_DIFF_KEYS: tuple[str, ...] = ("diff", "patch", "unified_diff", "unifiedDiff")
+
+
+def _change_record_targets(node: object) -> list[str] | None:
+    """Collect the targets a change record carries at any depth, or None if unreadable.
+
+    Path-valued keys contribute their string value. Diff-valued keys contribute the
+    targets of the text they carry. A key that names some other target field makes
+    the record unreadable.
+    """
+    targets: list[str] = []
+    if isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                nested = _change_record_targets(item)
+                if nested is None:
+                    return None
+                targets.extend(nested)
+        return targets
+    if not isinstance(node, dict):
+        return targets
+    for key, value in node.items():
+        if key in _CHANGE_TARGET_KEYS:
+            if not isinstance(value, str) or not value:
+                return None
+            targets.append(value)
+        elif key in _CHANGE_DIFF_KEYS:
+            if not isinstance(value, str) or not value:
+                return None
+            parsed = _patch_text_file_targets(value)
+            if not parsed:
+                return None
+            targets.extend(parsed)
+        elif _unknown_target_key(key):
+            return None
+        elif isinstance(value, (dict, list)):
+            nested = _change_record_targets(value)
+            if nested is None:
+                return None
+            targets.extend(nested)
+    return targets
+
+
+def _collect_file_targets(tool_call: _AcpJsonObject, args: _AcpJsonObject) -> list[str] | None:
+    """Collect every filesystem target, or return None when any is uncheckable."""
+    targets: list[str] = []
+    path_keys = (*_PATH_LIKE_ARG_KEYS, "source", *_MOVE_DESTINATION_KEYS)
+
+    if any(_unknown_target_key(key) for key in tool_call if key not in {"locations"}):
+        return None
+    for key, value in args.items():
+        if key in path_keys:
+            if not isinstance(value, str) or not value:
+                return None
+            targets.append(value)
+        elif key != "paths" and _unknown_target_key(key):
+            return None
+    cached_paths = args.get("paths")
+    if cached_paths is not None:
+        # Targets a prior announcement of this call already established.
+        if not isinstance(cached_paths, list):
+            return None
+        for path in cached_paths:
+            if not isinstance(path, str) or not path:
+                return None
+            targets.append(path)
+    locations = tool_call.get("locations")
+    if locations is not None:
+        if not isinstance(locations, list):
+            return None
+        for location in locations:
+            if isinstance(location, dict) and any(
+                _unknown_target_key(key) for key in location if key != "path"
+            ):
+                return None
+            path = location.get("path") if isinstance(location, dict) else None
+            if not isinstance(path, str) or not path:
+                return None
+            targets.append(path)
+    content = tool_call.get("content")
+    if content is not None:
+        # ACP diff content blocks carry their own ``path``; other block kinds
+        # (text / terminal) name no filesystem target.
+        if not isinstance(content, list):
+            return None
+        for block in content:
+            if not isinstance(block, dict):
+                return None
+            if block.get("type") == "diff":
+                if any(_unknown_target_key(key) for key in block if key != "path"):
+                    return None
+                path = block.get("path")
+                if not isinstance(path, str) or not path:
+                    return None
+                targets.append(path)
+    changes = args.get("changes")
+    if changes is not None:
+        if not isinstance(changes, dict):
+            return None
+        for path, change in changes.items():
+            if not isinstance(path, str) or not path:
+                return None
+            targets.append(path)
+            if isinstance(change, (dict, list)):
+                nested = _change_record_targets(change)
+                if nested is None:
+                    return None
+                targets.extend(nested)
+    for key in ("diff", "patch"):
+        diff = args.get(key)
+        if diff is None:
+            continue
+        if not isinstance(diff, str) or not diff:
+            return None
+        parsed = _patch_text_file_targets(diff)
+        if not parsed:
+            return None
+        targets.extend(parsed)
+    deduped: list[str] = []
+    for target in targets:
+        if (
+            not target
+            or target.startswith("~")
+            or "\x00" in target
+            or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", target)
+        ):
+            return None
+        if target not in deduped:
+            deduped.append(target)
+    return deduped
+
+
+def _canonicalize_tool_args(
+    name: str, args: _AcpJsonObject, tool_call: _AcpJsonObject
+) -> tuple[str, _AcpJsonObject] | None:
+    """Normalize policy arguments and require complete command or file targets."""
+    required = _CANONICAL_TOOL_REQUIRED_ARGS.get(name)
+    if required is None:
+        return name, args
+    normalized = dict(args)
+    if required == "command":
+        command = args.get("command")
+        if isinstance(command, str) and command:
+            return name, args
+        if (
+            isinstance(command, (list, tuple))
+            and command
+            and all(isinstance(token, str) and token for token in command)
+        ):
+            normalized["command"] = shlex.join(command)
+            normalized["command_argv"] = list(command)
+            return name, normalized
+        return None
+    targets = _collect_file_targets(tool_call, args)
+    if not targets:
+        return None
+    if any(isinstance(args.get(key), str) for key in ("source", *_MOVE_DESTINATION_KEYS)) or (
+        isinstance(tool_call.get("kind"), str) and tool_call.get("kind") == "move"
+    ):
+        # A move rewrites two endpoints; a single established one is not enough.
+        sources = [
+            value
+            for value in (args.get(key) for key in _MOVE_SOURCE_KEYS)
+            if isinstance(value, str) and value
+        ]
+        destinations = [
+            value
+            for value in (args.get(key) for key in _MOVE_DESTINATION_KEYS)
+            if isinstance(value, str) and value
+        ]
+        if not sources or not destinations:
+            return None
+    normalized["paths"] = targets
+    if not isinstance(normalized.get("path"), str) or not normalized.get("path"):
+        normalized["path"] = targets[0]
+    return name, normalized
+
+
+def _dedupe_targets(paths: list[Any]) -> list[Any]:
+    """Order-preserving union; unhashable entries fail closed in validation.
+
+    Repeated merges for one call union their targets rather than concatenating
+    them, so an unchanged set never grows.
+    """
+    seen: set[Any] = set()
+    result: list[Any] = []
+    for path in paths:
+        try:
+            if path in seen:
+                continue
+            seen.add(path)
+        except TypeError:
+            pass
+        result.append(path)
+    return result
+
+
+def _protocol_identity(
+    tool_call: _AcpJsonObject,
+    bridge_names: dict[str, str] | None = None,
+    *,
+    machine: str | None = None,
+    args: _AcpJsonObject | None = None,
+) -> tuple[str | None, bool]:
+    """Resolve the protocol kind and trusted machine name, never the title."""
+    kind = tool_call.get("kind")
+    kind_name = _ACP_KIND_TOOL_NAMES.get(kind) if isinstance(kind, str) else None
+    candidates = _machine_tool_candidates(tool_call)
+    machine = candidates[0] if candidates else machine
+    registered = (bridge_names or {}).get(machine or "")
+    machine = registered or machine
+    if machine == "developer__text_editor":
+        operation = (args or {}).get("command")
+        if operation is None:
+            return None, False
+        machine_name = "sys_os_read" if operation == "view" else "sys_os_edit"
+    elif machine in _NATIVE_SEARCH_TOOL_NAMES:
+        machine_name = machine
+    else:
+        machine_name = _NATIVE_TOOL_CANONICAL.get(machine or "")
+        if registered and machine_name is None:
+            machine_name = {
+                "sys_os_read": "sys_os_read",
+                "sys_os_edit": "sys_os_edit",
+                "sys_os_write": "sys_os_edit",
+                "sys_os_shell": "sys_os_shell",
+            }.get(registered, registered)
+    machine_class = "sys_os_read" if machine_name in _NATIVE_SEARCH_TOOL_NAMES else machine_name
+    # A registered alias keeps its own identity, even under an execute kind.
+    alias = bool(registered) and machine_class not in {
+        "sys_os_read",
+        "sys_os_edit",
+        "sys_os_shell",
+    }
+    if kind_name is not None and machine_name is not None and kind_name != machine_class:
+        if not (alias and kind_name == "sys_os_shell"):
+            return None, True
+    resolved = machine_name or kind_name
+    command = (args or {}).get("command")
+    if (
+        machine_name is None
+        and resolved not in {None, "sys_os_shell"}
+        and isinstance(command, (str, list, tuple))
+        and command
+    ):
+        # a non-execute kind with a ``command`` is ambiguous.
+        return None, True
+    return resolved, False
+
+
+def _compatible_kinds(first: str, second: str, cached_name: str | None) -> bool:
+    if first == second:
+        return True
+    prior_class = _ACP_KIND_TOOL_NAMES.get(first)
+    if prior_class is None:
+        prior_class = "sys_os_read" if cached_name in _NATIVE_SEARCH_TOOL_NAMES else cached_name
+    return prior_class is not None and prior_class == _ACP_KIND_TOOL_NAMES.get(second)
+
+
+def _retain_kind(cached: str | None, current: object) -> str | None:
+    if (
+        isinstance(current, str)
+        and current
+        and (
+            cached is None
+            or current == "move"
+            or (cached not in _ACP_KIND_TOOL_NAMES and current in _ACP_KIND_TOOL_NAMES)
+        )
+    ):
+        return current
+    return cached
+
+
 # Idle (time-without-progress) timeout for a prompt turn, in seconds.
 # Some ACP agents stay silent while an external interaction is pending, so
 # this is configurable. Parsing is import-time and fail-loud: a malformed,
@@ -211,8 +709,9 @@ class AcpAgentConfig:
         spawn, e.g. ``("XAI_API_KEY",)``. The spawn env is deny-by-default and
         this executor drives an arbitrary agent, so it cannot infer the family
         the agent authenticates with — an agent that reads a variable must name
-        it here (or in ``os_env.sandbox.env_passthrough``) or it starts
-        unauthenticated. Names only; values come from the host environment.
+        it here, in ``os_env.sandbox.env_passthrough``, or in the host owner's
+        ``OMNIGENT_RUNNER_ENV_PASSTHROUGH``. Names only; values come from the
+        host environment.
     :param permission_mode: Omnigent permission stance, e.g. ``"auto"``
         (default) or ``"bypassPermissions"``. Only the latter changes anything:
         it skips the human approval card for a request no policy had an opinion
@@ -338,6 +837,21 @@ def _parse_image_data_uri(data_uri: object) -> tuple[str, str] | None:
     return mime, payload
 
 
+def _select_option_values(options: object) -> list[tuple[str, str]]:
+    """``(value, name)`` pairs from a select config option, flattening groups."""
+    pairs: list[tuple[str, str]] = []
+    for option in options if isinstance(options, list) else []:
+        if not isinstance(option, dict):
+            continue
+        if isinstance(option.get("options"), list):
+            pairs.extend(_select_option_values(option["options"]))
+            continue
+        value, name = option.get("value"), option.get("name")
+        if isinstance(value, str) and value:
+            pairs.append((value, name if isinstance(name, str) and name else value))
+    return pairs
+
+
 def _is_auth_required_error(error: object) -> bool:
     """True when a JSON-RPC error object says authentication is required.
 
@@ -436,6 +950,22 @@ def _resolve_cwd(cwd: str | None, *, session_id: str | None = None) -> str:
         ) from None
 
 
+def _resolve_policy_cwd(
+    cwd: str | None, os_env: OSEnvSpec | None, *, session_id: str | None = None
+) -> str:
+    """Give confined sessions fixed guidance when their working directory is unavailable."""
+    sandbox_requested = os_env is not None and (
+        os_env.sandbox is None or os_env.sandbox.type != "none"
+    )
+    with harness_sandbox_preparation() if sandbox_requested else contextlib.nullcontext():
+        try:
+            return _resolve_cwd(cwd, session_id=session_id)
+        except RuntimeError as exc:
+            if not sandbox_requested:
+                raise
+            raise HarnessSandboxValidationError(str(exc), reason="cwd_unavailable") from exc
+
+
 class AcpExecutor(Executor):
     """Executor that drives any ACP agent over JSON-RPC 2.0 on stdio."""
 
@@ -462,7 +992,7 @@ class AcpExecutor(Executor):
         """
         self._config = config
         self._extension = extension
-        self._cwd = _resolve_cwd(cwd)
+        self._cwd = _resolve_policy_cwd(cwd, os_env)
         self._os_env = os_env
         # Advertise ``clientCapabilities.fs`` so the agent delegates file
         # reads/writes back to us (executed through the Omnigent OSEnvironment,
@@ -476,6 +1006,7 @@ class AcpExecutor(Executor):
         # and the live model value, both learned from ``config_option_update``.
         self._config_option_ids: set[str] = set()
         self._active_model: str | None = None
+        self._model_config_option_id: str | None = None
         self._initial_model: str | None = None
         # Latches off once an agent proves it can't warm-switch, so we don't
         # retry a failing request on every turn.
@@ -501,6 +1032,8 @@ class AcpExecutor(Executor):
 
         self._rpc_id: int = 0
         self._pending: dict[int, asyncio.Future[_AcpJsonObject]] = {}
+        self._active_prompt_request_id: int | None = None
+        self._cancel_grace_deadline: float | None = None
 
         self._session_id: str | None = None
         self._initialized: bool = False
@@ -517,12 +1050,29 @@ class AcpExecutor(Executor):
         # Non-empty means the agent selects models through ``session/set_model``
         # rather than a ``model`` session config option.
         self._session_model_ids: set[str] = set()
+        # The agent's own model list as ``(id, display name)``, for the picker;
+        # ``None`` until the agent advertises one.
+        self._advertised_models: list[tuple[str, str]] | None = None
 
         # ACP toolCallId → tool name / rawInput from the originating tool_call, so
         # a later tool_call_update can close the right tool card, and a permission
         # request that names only the id can still say what is about to run.
         self._tool_names: dict[str, str] = {}
         self._tool_inputs: dict[str, _AcpJsonObject] = {}
+        # toolCallId → the canonical
+        # protocol-derived identity of the originating tool_call, for
+        # a bare permission request that names only the id. Display names above
+        # stay title-first; this cache never stores a display ``title``.
+        self._tool_identities: dict[str, str] = {}
+        # The originating protocol kind (the cached move contract still needs
+        # both endpoints), and the ids whose protocol statements conflicted or
+        # carried unparseable targets — those fail closed, never cache-resolved.
+        self._tool_kinds: dict[str, str] = {}
+        self._tool_machines: dict[str, str] = {}
+        self._tool_unresolvable: set[str] = set()
+        self._pending_targets: dict[str, list[str] | None] = {}
+        self._tool_owners: dict[str, str] = {}
+        self._tool_owner_collisions: set[str] = set()
 
         # Context-window size (tokens) reported via ``usage_update``; surfaced by
         # :meth:`max_context_tokens` so the UI context meter fills.
@@ -547,6 +1097,7 @@ class AcpExecutor(Executor):
         # Tool names the agent can use to reach the Omnigent MCP bridge, snapshotted
         # from what session/new advertised. Empty means nothing is a bridge call.
         self._bridge_tool_aliases: frozenset[str] = frozenset()
+        self._bridge_tool_names: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Low-level ACP transport
@@ -561,11 +1112,10 @@ class AcpExecutor(Executor):
         # Re-validate cwd before every spawn and respawn: the workspace may have
         # been deleted after __init__, and this error flows through
         # _startup_error_message so the UI also shows the harness-log path.
-        _resolve_cwd(self._cwd, session_id=self._session_id)
-        # If the cwd is relative the spawn resolves it against the process cwd;
-        # fail early with a clear message if that directory was also deleted.
+        _resolve_policy_cwd(self._cwd, self._os_env, session_id=self._session_id)
+        # Relative paths also require an available inherited process directory.
         if not os.path.isabs(self._cwd):
-            _resolve_cwd(None, session_id=self._session_id)
+            _resolve_policy_cwd(None, self._os_env, session_id=self._session_id)
         # Reset handshake state: this may be a restart after the previous
         # subprocess died. ``_initialized`` is a one-way latch.
         self._initialized = False
@@ -596,8 +1146,7 @@ class AcpExecutor(Executor):
 
         When ``os_env.sandbox`` requests confinement, wraps the agent binary in
         the platform sandbox so its whole process tree runs confined to the
-        spec's read/write roots. Falls back to the bare binary (never blocks
-        startup) when no sandbox is requested or the backend is unavailable.
+        spec's read/write roots. Requested sandbox failures prevent startup.
 
         ponytail: a sandboxed *generic* agent gets only its binary dir (read),
         the cwd, and private scratch space (write) — we can't know an arbitrary agent's config
@@ -610,10 +1159,12 @@ class AcpExecutor(Executor):
         os_env = self._os_env
         if os_env is None:
             return binary, rest
-        sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
-        if sandbox_spec.type == "none":
-            return binary, rest
-        try:
+        with harness_sandbox_preparation():
+            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
+            validate_harness_sandbox(os_env, "ACP", cwd=cwd)
+            sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
+            if sandbox_spec.type == "none":
+                return binary, rest
             from .sandbox import (
                 create_exec_launcher,
                 resolve_sandbox,
@@ -621,22 +1172,14 @@ class AcpExecutor(Executor):
                 with_spawn_env_allowlist,
             )
 
-            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
             sandbox = resolve_sandbox(os_env, cwd)
             if not sandbox.active:
-                return binary, rest
+                raise OSError("ACP requires an active sandbox for the requested policy")
             resolved_bin = Path(binary)
             if resolved_bin.parent != Path(".") and resolved_bin.exists():
                 sandbox = with_additional_read_roots(sandbox, [resolved_bin.resolve().parent])
             sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
-            return create_exec_launcher(binary, sandbox), rest
-        except (OSError, ImportError, NotImplementedError) as exc:
-            logger.warning(
-                "Could not apply sandbox for ACP agent %s; running unsandboxed: %s",
-                self._config.name,
-                exc,
-            )
-            return binary, rest
+            return create_exec_launcher(binary, sandbox, cwd=str(cwd)), rest
 
     def _startup_error_message(self, exc: BaseException) -> str:
         """Describe a handshake failure, quoting the agent's own stderr.
@@ -719,6 +1262,26 @@ class AcpExecutor(Executor):
                 # check prevents a colliding request from mis-resolving our future.
                 if msg_id is not None and "method" not in msg and msg_id in self._pending:
                     fut = self._pending.pop(msg_id)
+                    if msg_id == self._active_prompt_request_id:
+                        # run_turn may already be cancelled when the response arrives.
+                        error = msg.get("error")
+                        if isinstance(error, dict):
+                            logger.debug(
+                                "acp[%s] session/prompt %s error code=%s message=%s",
+                                self._config.name,
+                                msg_id,
+                                error.get("code"),
+                                error.get("message"),
+                            )
+                        else:
+                            result = msg.get("result", {})
+                            reason = result.get("stopReason") if isinstance(result, dict) else None
+                            logger.debug(
+                                "acp[%s] session/prompt %s stopReason=%s",
+                                self._config.name,
+                                msg_id,
+                                reason,
+                            )
                     if not fut.done():
                         fut.set_result(msg)
                 else:
@@ -757,7 +1320,7 @@ class AcpExecutor(Executor):
         await self._send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
         try:
             return await asyncio.wait_for(fut, timeout=timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             self._pending.pop(req_id, None)
             # asyncio.TimeoutError carries no message, so a caller reporting it
             # by str() would surface a blank failure. Name the stalled call.
@@ -773,8 +1336,9 @@ class AcpExecutor(Executor):
     def _build_spawn_env(self) -> dict[str, str]:
         """The env handed to the generic ACP subprocess.
 
-        Deny-by-default: base + the names declared by the agent's own config and
-        by the spec's ``os_env.sandbox.env_passthrough``. No prefix family is
+        Deny-by-default: base + names declared by the agent's own config, the
+        spec's ``os_env.sandbox.env_passthrough``, and the host owner's
+        ``OMNIGENT_RUNNER_ENV_PASSTHROUGH``. No prefix family is
         added because the executor cannot know which vendor an arbitrary ACP
         agent belongs to; an agent that authenticates from a variable names it
         instead, which keeps every *other* provider's secret out.
@@ -797,18 +1361,14 @@ class AcpExecutor(Executor):
     def _warn_initialize_failed(self, reason: str) -> None:
         """Point a failed handshake at the env allowlist.
 
-        A generic ACP agent gets the base environment plus whatever
-        ``os_env.sandbox.env_passthrough`` declares — nothing else, since the
-        executor cannot know which variable an arbitrary agent authenticates
-        with. An agent that reads e.g. ``GEMINI_API_KEY`` therefore starts
-        unauthenticated and usually dies during ``initialize``. That looks like
-        a protocol fault, so name the likely cause once here rather than let
-        every operator rediscover it.
+        A missing credential can look like a protocol fault when the agent
+        dies during ``initialize``. Point to the explicit forwarding routes.
         """
         logger.warning(
             "acp initialize failed for %r: %s. If this agent authenticates from an "
-            "environment variable, declare it in os_env.sandbox.env_passthrough — "
-            "the spawn environment is filtered to the base set plus that list.",
+            "environment variable, declare it in the agent's env_passthrough, "
+            "os_env.sandbox.env_passthrough, "
+            "or the host owner's OMNIGENT_RUNNER_ENV_PASSTHROUGH.",
             self._config.command,
             reason,
         )
@@ -967,11 +1527,17 @@ class AcpExecutor(Executor):
             return
         available = models.get("availableModels")
         if isinstance(available, list):
+            advertised: list[tuple[str, str]] = []
             for entry in available:
                 if isinstance(entry, dict):
                     model_id = entry.get("modelId")
                     if isinstance(model_id, str) and model_id:
                         self._session_model_ids.add(model_id)
+                        name = entry.get("name")
+                        advertised.append(
+                            (model_id, name if isinstance(name, str) and name else model_id)
+                        )
+            self._advertised_models = advertised
         current = models.get("currentModelId")
         if isinstance(current, str) and current:
             self._active_model = current
@@ -1000,13 +1566,20 @@ class AcpExecutor(Executor):
         }
         # Agents name a bridged tool one of several ways; accept every shape we have
         # seen, plus the bare name for agents that report it unprefixed.
-        aliases = set(tools) if servers else set()
-        for server in servers:
-            for tool in tools:
-                aliases.update(
-                    (f"mcp_{server}_{tool}", f"mcp__{server}__{tool}", f"{server}__{tool}")
-                )
-        self._bridge_tool_aliases = frozenset(aliases)
+        aliases: dict[str, set[str]] = {}
+        for tool in tools if servers else ():
+            aliases.setdefault(tool, set()).add(tool)
+            for server in servers:
+                for alias in (
+                    f"mcp_{server}_{tool}",
+                    f"mcp__{server}__{tool}",
+                    f"{server}__{tool}",
+                ):
+                    aliases.setdefault(alias, set()).add(tool)
+        self._bridge_tool_names = {
+            alias: next(iter(names)) for alias, names in aliases.items() if len(names) == 1
+        }
+        self._bridge_tool_aliases = frozenset(self._bridge_tool_names)
         return mcp_servers
 
     # ------------------------------------------------------------------
@@ -1118,36 +1691,154 @@ class AcpExecutor(Executor):
     # Permission (session/request_permission) → policy + elicitation
     # ------------------------------------------------------------------
 
-    def _extract_tool_call(self, params: _AcpJsonObject) -> tuple[str, _AcpJsonObject]:
-        """Pull ``(tool_name, tool_input)`` from a ``session/request_permission``.
-
-        ACP's ``toolCall`` carries a human ``title`` (e.g. ``"shell"``), a
-        ``kind`` (e.g. ``"execute"``), and a ``rawInput`` dict; prefer the title,
-        else the kind. An agent may instead send the request bare, carrying only
-        ``toolCallId``, so fall back to what the originating ``tool_call`` update
-        reported for that id — it always arrives first. Without that fallback a
-        bare request degrades to ``"tool"`` with no arguments, so the approval
-        card cannot say what is about to run and no TOOL_CALL policy rule can
-        match it (rules gate on the tool name, then read its arguments).
-
-        (Vendor-specific ``_meta`` tool names — e.g. Goose's
-        ``_meta.goose.toolCall.toolName`` — are not read here; ``title`` is the
-        portable name and ``toolCallId`` the portable correlation.)
-        """
+    def _request_args(self, params: _AcpJsonObject) -> _AcpJsonObject:
+        """Merge cached and request arguments, retaining all established file targets."""
         tool_call = params.get("toolCall") or {}
         call_id = tool_call.get("toolCallId")
         call_id = call_id if isinstance(call_id, str) else None
-        name = (
-            tool_call.get("title")
-            or tool_call.get("kind")
-            or (self._tool_names.get(call_id) if call_id else None)
-            or "tool"
+        raw = tool_call.get("rawInput")
+        cached_input = self._tool_inputs.get(call_id) if call_id else None
+        if isinstance(raw, dict) and raw:
+            if isinstance(cached_input, dict) and cached_input:
+                merged = dict(cached_input)
+                merged.update(raw)
+                cached_paths = cached_input.get("paths")
+                raw_paths = raw.get("paths")
+                cached_machine = self._tool_machines.get(call_id) if call_id else None
+                cached_name = self._tool_identities.get(call_id) if call_id else None
+                name, _ = _protocol_identity(
+                    tool_call,
+                    self._bridge_tool_names,
+                    machine=cached_machine,
+                    args=merged,
+                )
+                if (name or cached_name) in {"sys_os_edit", "sys_os_read"}:
+                    if isinstance(cached_paths, list) and isinstance(raw_paths, list):
+                        # Union the targets; never concatenate them.
+                        merged["paths"] = _dedupe_targets([*cached_paths, *raw_paths])
+                return merged
+            return raw
+        if isinstance(cached_input, dict) and cached_input:
+            return cached_input
+        return raw if isinstance(raw, dict) else {}
+
+    def _extract_tool_call(self, params: _AcpJsonObject) -> tuple[str, _AcpJsonObject] | None:
+        """Resolve a request against cached identity and targets; fail closed on ambiguity."""
+        tool_call = params.get("toolCall") or {}
+        call_id = tool_call.get("toolCallId")
+        call_id = call_id if isinstance(call_id, str) else None
+        args = self._request_args(params)
+
+        if call_id and call_id in self._tool_unresolvable:
+            # Conflicting or unparseable protocol statements exist for this
+            # call: no single statement may resolve it.
+            return None
+
+        machine_candidates = _machine_tool_candidates(tool_call)
+        machine = machine_candidates[0] if machine_candidates else None
+        cached_machine = self._tool_machines.get(call_id) if call_id else None
+        name, conflicted = _protocol_identity(
+            tool_call, self._bridge_tool_names, machine=cached_machine, args=args
         )
-        args = tool_call.get("rawInput")
-        if not isinstance(args, dict):
-            cached = self._tool_inputs.get(call_id) if call_id else None
-            args = cached if isinstance(cached, dict) else {}
-        return str(name), args
+        if (
+            machine
+            and cached_machine
+            and self._bridge_tool_names.get(machine, machine)
+            != self._bridge_tool_names.get(cached_machine, cached_machine)
+        ):
+            conflicted = True
+        if conflicted:
+            if call_id:
+                self._tool_unresolvable.add(call_id)
+            return None
+        request_kind = tool_call.get("kind")
+        if isinstance(request_kind, str) and not request_kind:
+            # An empty kind is malformed protocol, not an omission: it must
+            # not weaken the announced contract by displacing the cached kind.
+            if call_id:
+                self._tool_unresolvable.add(call_id)
+            return None
+        cached_name = self._tool_identities.get(call_id) if call_id else None
+        cached_kind = self._tool_kinds.get(call_id) if call_id else None
+        if isinstance(request_kind, str) and request_kind and name is None and cached_kind is None:
+            return None
+        if isinstance(request_kind, str) and request_kind and cached_kind is not None:
+            if not _compatible_kinds(
+                cached_kind, request_kind, cached_name or (name if cached_machine else None)
+            ):
+                # Incompatible or unmapped kinds cannot replace the cache.
+                if call_id:
+                    self._tool_unresolvable.add(call_id)
+                return None
+        if name is not None:
+            if (
+                cached_name is not None
+                and cached_name != name
+                and not (
+                    cached_name == "sys_os_read"
+                    and name in _NATIVE_SEARCH_TOOL_NAMES
+                    and cached_machine is None
+                )
+            ):
+                # The request names a different tool than its announcement.
+                if call_id:
+                    self._tool_unresolvable.add(call_id)
+                return None
+            resolved = name
+        else:
+            if cached_name is None:
+                return None
+            resolved = cached_name
+        retained_kind = _retain_kind(cached_kind, request_kind)
+        if call_id and retained_kind is not None:
+            self._tool_kinds[call_id] = retained_kind
+        if resolved in {"sys_os_edit", "sys_os_read"} and call_id in self._pending_targets:
+            pending = self._pending_targets[call_id]
+            paths = args.get("paths", [])
+            if pending is None or not isinstance(paths, list):
+                return None
+            # Union the targets; never concatenate them.
+            args = {**args, "paths": _dedupe_targets([*paths, *pending])}
+        # Preserve the stricter cached move contract.
+        effective = dict(tool_call)
+        if cached_kind == "move" or not isinstance(effective.get("kind"), str):
+            effective["kind"] = cached_kind
+        identity = _canonicalize_tool_args(resolved, args, effective)
+        if identity is None or resolved not in {"sys_os_edit", "sys_os_read"}:
+            return identity
+        name, normalized = identity
+        # Resolve every target against the agent cwd before policy checks.
+        root = os.path.realpath(self._cwd)
+
+        def relative(path: str) -> str:
+            if "\\" in path:
+                return path
+            target = os.path.realpath(os.path.join(root, path))
+            if os.path.commonpath((root, target)) == root:
+                return os.path.relpath(target, root)
+            return target
+
+        for key in (*_PATH_LIKE_ARG_KEYS, "source", *_MOVE_DESTINATION_KEYS):
+            if isinstance(normalized.get(key), str):
+                normalized[key] = relative(normalized[key])
+        normalized["paths"] = [relative(path) for path in normalized["paths"]]
+        return name, normalized
+
+    def _display_tool_name(self, params: _AcpJsonObject, canonical: str) -> str:
+        """A human-facing name for the approval card: the agent's title if it sent one.
+
+        The title is display-only. Policy evaluation always uses the canonical
+        identity. The card shows the title beside the call's real arguments, so
+        the user still reads what is about to run.
+        """
+        tool_call = params.get("toolCall") or {}
+        title = tool_call.get("title")
+        if isinstance(title, str) and title:
+            return title
+        call_id = tool_call.get("toolCallId")
+        call_id = call_id if isinstance(call_id, str) else None
+        cached = self._tool_names.get(call_id) if call_id else None
+        return cached if cached else canonical
 
     @property
     def _bypass_permissions(self) -> bool:
@@ -1224,16 +1915,18 @@ class AcpExecutor(Executor):
     async def _decide_permission(self, params: _AcpJsonObject) -> tuple[bool, str | None]:
         """Decide a permission request — policy then elicitation.
 
-        1. **TOOL_CALL policy** (:attr:`_policy_evaluator`): a hard
-           ``POLICY_ACTION_DENY`` denies; ``POLICY_ACTION_ASK`` defers to
-           elicitation (and **fails closed** when no handler is wired);
-           ``ALLOW`` / unspecified falls through.
+        1. **TOOL_CALL policy** (:attr:`_policy_evaluator`), evaluated against
+           the canonical identity derived from the protocol (never the display
+           ``title``): a hard ``POLICY_ACTION_DENY`` denies;
+           ``POLICY_ACTION_ASK`` defers to elicitation (and **fails closed**
+           when no handler is wired); ``ALLOW`` / unspecified falls through.
         2. **Human-consent elicitation**: the agent's own options via
            :attr:`_elicitation_choice_handler`, else a yes/no card via
            :attr:`_elicitation_handler`. Skipped under
            ``permission_mode="bypassPermissions"`` — but only for a request no
            policy had an opinion on, so a DENY still blocks and a policy that
-           says ASK still prompts.
+           says ASK still prompts. A call whose identity cannot be established
+           never reaches either: it fails closed before evaluation.
 
         When neither bridge is wired (standalone / unit tests), falls back to
         allow so direct use of the executor isn't blocked. In normal runner
@@ -1243,7 +1936,19 @@ class AcpExecutor(Executor):
             picked from the agent's options, or ``None`` to let
             :meth:`_permission_outcome` choose the narrowest grant.
         """
-        tool_name, tool_input = self._extract_tool_call(params)
+        identity = self._extract_tool_call(params)
+        if identity is None:
+            # Without a protocol identity no policy can match the call, so it is
+            # denied before evaluation.
+            tool_call = params.get("toolCall") or {}
+            logger.warning(
+                f"acp permission denied: no protocol tool identity "
+                f"(title={tool_call.get('title')!r}, kind={tool_call.get('kind')!r}, "
+                f"toolCallId={tool_call.get('toolCallId')!r})"
+            )
+            return False, None
+        tool_name, tool_input = identity
+        display_name = self._display_tool_name(params, tool_name)
         policy_eval = getattr(self, "_policy_evaluator", None)
         # Either bridge can carry the question to the user.
         can_ask = (
@@ -1254,7 +1959,8 @@ class AcpExecutor(Executor):
             action: str | None
             try:
                 verdict = await policy_eval(
-                    "PHASE_TOOL_CALL", {"name": tool_name, "arguments": tool_input}
+                    "PHASE_TOOL_CALL",
+                    {"name": tool_name, "arguments": decode_json_object_arguments(tool_input)},
                 )
                 action = getattr(verdict, "action", None)
             except Exception as exc:  # noqa: BLE001 — fail open to elicitation
@@ -1270,11 +1976,11 @@ class AcpExecutor(Executor):
                         tool_name,
                     )
                     return False, None
-                return await self._ask_user(tool_name, tool_input, params)
+                return await self._ask_user(display_name, tool_input, params)
             # ALLOW / UNSPECIFIED / unknown → fall through to elicitation.
 
         if can_ask and not self._bypass_permissions:
-            return await self._ask_user(tool_name, tool_input, params)
+            return await self._ask_user(display_name, tool_input, params)
         if can_ask:
             # bypassPermissions: no policy had an opinion and the user asked not
             # to be prompted. Logged at info so the audit trail still names what
@@ -1425,6 +2131,10 @@ class AcpExecutor(Executor):
     def supports_streaming(self) -> bool:
         return True
 
+    def preserves_empty_initiating_message(self) -> bool:
+        """Keep the initiating item identity even when its ACP prompt is empty."""
+        return True
+
     def max_context_tokens(self) -> int | None:
         """Return the agent's reported context-window size, if observed yet."""
         return self._context_window
@@ -1491,6 +2201,8 @@ class AcpExecutor(Executor):
         """
         if not self._bridge_tool_aliases:
             return False
+        update_name = update.get("name")
+        update_name = update_name if isinstance(update_name, str) else ""
         raw = update.get("rawInput")
         raw_tool = str(raw.get("tool", "")) if isinstance(raw, dict) else ""
         # Goose reports the machine name under ``_meta.goose.toolCall.toolName``;
@@ -1504,7 +2216,7 @@ class AcpExecutor(Executor):
                 (inner.get("toolName", "") if isinstance(inner, dict) else "")
                 or goose.get("toolName", "")
             )
-        candidates = {c for c in (name, raw_tool, meta_tool) if c}
+        candidates = {c for c in (name, update_name, raw_tool, meta_tool) if c}
         return not self._bridge_tool_aliases.isdisjoint(candidates)
 
     def _reset_session_state(self) -> None:
@@ -1512,30 +2224,158 @@ class AcpExecutor(Executor):
         self._session_id = None
         self._initial_model = None
         self._system_prompt_sent = False
+        self._advertised_models = None
         self._tool_names.clear()
         self._tool_inputs.clear()
+        self._tool_identities.clear()
+        self._tool_kinds.clear()
+        self._tool_machines.clear()
+        self._tool_unresolvable.clear()
+        self._pending_targets.clear()
+        self._tool_owners.clear()
+        self._tool_owner_collisions.clear()
         self._bridge_tool_aliases = frozenset()
+        self._bridge_tool_names.clear()
+
+    def _cache_tool_announcement(self, update: _AcpJsonObject, owner: str) -> None:
+        call_id = update.get("toolCallId")
+        if not isinstance(call_id, str) or not call_id:
+            return
+        if call_id in self._tool_owners and self._tool_owners[call_id] != owner:
+            self._tool_owner_collisions.add(call_id)
+            self._tool_unresolvable.add(call_id)
+        else:
+            self._tool_owners[call_id] = owner
+        self._tool_names[call_id] = str(update.get("title") or update.get("kind") or "tool")
+        raw = update.get("rawInput")
+        args = raw if isinstance(raw, dict) else {}
+        merged = dict(self._tool_inputs.get(call_id) or {})
+        previous_paths = merged.get("paths")
+        merged.update(args)
+        candidates = _machine_tool_candidates(update)
+        machine = candidates[0] if candidates else None
+        cached_machine = self._tool_machines.get(call_id)
+        name, conflicted = _protocol_identity(
+            update, self._bridge_tool_names, machine=cached_machine, args=merged
+        )
+        cached_name = self._tool_identities.get(call_id)
+        cached_kind = self._tool_kinds.get(call_id)
+        kind = update.get("kind")
+        if (
+            conflicted
+            or kind == ""
+            or (
+                machine
+                and cached_machine
+                and self._bridge_tool_names.get(machine, machine)
+                != self._bridge_tool_names.get(cached_machine, cached_machine)
+            )
+            or (
+                name is not None
+                and cached_name is not None
+                and name != cached_name
+                and not (
+                    cached_name == "sys_os_read"
+                    and name in _NATIVE_SEARCH_TOOL_NAMES
+                    and cached_machine is None
+                )
+            )
+            or (
+                isinstance(kind, str)
+                and cached_kind is not None
+                and not _compatible_kinds(
+                    cached_kind, kind, cached_name or (name if cached_machine else None)
+                )
+            )
+            or (
+                isinstance(kind, str)
+                and kind
+                and name is None
+                and cached_name is not None
+                and cached_kind is None
+            )
+        ):
+            self._tool_unresolvable.add(call_id)
+        else:
+            if machine:
+                self._tool_machines[call_id] = machine
+            if name is not None:
+                self._tool_identities[call_id] = name
+            retained_kind = _retain_kind(cached_kind, kind)
+            if retained_kind is not None:
+                self._tool_kinds[call_id] = retained_kind
+        effective_name = self._tool_identities.get(call_id)
+        if (effective_name is None or effective_name in {"sys_os_edit", "sys_os_read"}) and (
+            isinstance(previous_paths, list) and isinstance(merged.get("paths"), list)
+        ):
+            # An omitted ``paths`` leaves the cache's own list here; concatenating
+            # would double it on every repeat.
+            merged["paths"] = _dedupe_targets([*previous_paths, *merged["paths"]])
+
+        if effective_name is None or effective_name in {"sys_os_edit", "sys_os_read"}:
+            targets = _collect_file_targets(update, args)
+            pending = self._pending_targets.get(call_id, [])
+            if targets is None or pending is None:
+                self._pending_targets[call_id] = None
+            else:
+                self._pending_targets[call_id] = list(dict.fromkeys([*pending, *targets]))
+        if effective_name in {"sys_os_edit", "sys_os_read"}:
+            targets = self._pending_targets.get(call_id, [])
+            if effective_name == "sys_os_edit":
+                self._pending_targets.pop(call_id, None)
+            if targets is None and effective_name == "sys_os_edit":
+                self._tool_unresolvable.add(call_id)
+            elif targets:
+                paths = merged.get("paths")
+                if paths is not None and not isinstance(paths, list):
+                    self._tool_unresolvable.add(call_id)
+                else:
+                    # dedupe against targets
+                    # already stored by earlier announcements of this call.
+                    merged["paths"] = _dedupe_targets([*(paths or []), *targets])
+        elif effective_name is not None:
+            self._pending_targets.pop(call_id, None)
+        self._tool_inputs[call_id] = merged
+
+    def _forget_tool_call(self, call_id: str) -> str:
+        name = self._tool_names.pop(call_id, "tool")
+        self._tool_inputs.pop(call_id, None)
+        self._tool_identities.pop(call_id, None)
+        self._tool_kinds.pop(call_id, None)
+        self._tool_machines.pop(call_id, None)
+        self._pending_targets.pop(call_id, None)
+        if call_id not in self._tool_owner_collisions:
+            self._tool_unresolvable.discard(call_id)
+            self._tool_owners.pop(call_id, None)
+        return name
 
     def _handle_session_update(self, update: _AcpJsonObject) -> list[ExecutorEvent]:
         """Translate one ``session/update`` payload into ExecutorEvents.
 
-        Returns the events to yield (usually 0 or 1). Side effects: records the
-        context window from ``usage_update`` and tracks tool-call names so a
-        later ``tool_call_update`` can close the right card.
+        Records tool identities for parent and child calls. Child completions
+        do not emit parent cards; conflicting call owners remain unresolvable.
         """
         update_type = update.get("sessionUpdate", "")
         events: list[ExecutorEvent] = []
 
-        # Sub-agent frames ride a per-agent dialect (Devin: cognition.ai/* on the
-        # ``_meta``); a source claims them. When one does, the frame belongs to a
-        # *child* session, not the parent stream — so emit the child-directed
-        # events and stop. The tool-card branches below would otherwise render the
-        # sub-agent's own work in the parent, and a lifecycle ``tool_call_update``
-        # (whose id was never an originating ``tool_call``) would close a spurious
-        # "tool" card there. Empty for a generic ACP agent (no sources), so this
-        # is a no-op for every non-Devin harness.
+        # Cache child calls before routing their events away from the parent.
         sub_events = read_subagent_events(update, self._extension.subagent_sources)
+        if update_type == _UPDATE_TOOL_CALL:
+            owners = {sub.child_key for sub in sub_events if isinstance(sub, SubAgentActivity)}
+            if len(owners) > 1:
+                call_id = update.get("toolCallId")
+                if isinstance(call_id, str):
+                    self._tool_owner_collisions.add(call_id)
+                    self._tool_unresolvable.add(call_id)
+            self._cache_tool_announcement(update, next(iter(owners)) if owners else "")
         if sub_events:
+            call_id = update.get("toolCallId")
+            if (
+                update_type == _UPDATE_TOOL_CALL_UPDATE
+                and isinstance(call_id, str)
+                and update.get("status") in (_TOOL_STATUS_COMPLETED, _TOOL_STATUS_FAILED)
+            ):
+                self._forget_tool_call(call_id)
             for sub in sub_events:
                 if isinstance(sub, SubAgentStart):
                     events.append(
@@ -1572,12 +2412,7 @@ class AcpExecutor(Executor):
             raw_input = update.get("rawInput")
             args = raw_input if isinstance(raw_input, dict) else {}
             if isinstance(call_id, str) and call_id:
-                self._tool_names[call_id] = str(name)
-                self._tool_inputs[call_id] = args
                 metadata: _AcpJsonObject = {"call_id": call_id}
-                # An agent-native tool ran inside the agent's own loop and never
-                # round-trips Omnigent dispatch. Leaving its id in the correlation
-                # queue would mis-pair the next bridge completion.
                 if not self._is_bridge_tool_call(str(name), update):
                     metadata["internally_executed"] = True
                 events.append(ToolCallRequest(name=str(name), args=args, metadata=metadata))
@@ -1588,8 +2423,10 @@ class AcpExecutor(Executor):
                 _TOOL_STATUS_COMPLETED,
                 _TOOL_STATUS_FAILED,
             ):
-                name = self._tool_names.pop(call_id, "tool")
-                self._tool_inputs.pop(call_id, None)
+                child_call = bool(self._tool_owners.get(call_id))
+                name = self._forget_tool_call(call_id)
+                if child_call:
+                    return events
                 events.append(
                     ToolCallComplete(
                         name=name,
@@ -1627,7 +2464,7 @@ class AcpExecutor(Executor):
         """
         if not isinstance(options, list):
             return None
-        model_value: str | None = None
+        model_option: _AcpJsonObject | None = None
         for opt in options:
             if not isinstance(opt, dict):
                 continue
@@ -1635,12 +2472,22 @@ class AcpExecutor(Executor):
             if not isinstance(opt_id, str):
                 continue
             self._config_option_ids.add(opt_id)
-            if opt_id == _CONFIG_OPTION_MODEL:
-                current = opt.get("currentValue")
-                if isinstance(current, str) and current:
-                    self._active_model = current
-                    model_value = current
-        return model_value
+            # An option literally named ``model`` wins; otherwise the first one
+            # in the model category, so several matches resolve deterministically.
+            if opt_id == _CONFIG_OPTION_MODEL or (
+                model_option is None and opt.get("category") == _CONFIG_OPTION_MODEL
+            ):
+                model_option = opt
+        if model_option is None:
+            return None
+        self._model_config_option_id = model_option["id"]
+        if not self._session_model_ids and isinstance(model_option.get("options"), list):
+            self._advertised_models = _select_option_values(model_option["options"])
+        current = model_option.get("currentValue")
+        if not isinstance(current, str) or not current:
+            return None
+        self._active_model = current
+        return current
 
     async def _apply_model_override(self, session_id: str, model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
@@ -1657,13 +2504,7 @@ class AcpExecutor(Executor):
         :param session_id: The live ACP session to reconfigure.
         :param model: Requested model id, or ``None`` to restore the configured default.
         """
-        # A launch override must not replace the default restored by later turns.
-        default_model = self._config.default_model
-        if default_model is None:
-            default_model = self._config.model
-        elif not default_model:
-            default_model = self._initial_model
-        model = model or default_model
+        model = model or self._default_model()
         if not model:
             return
         available = getattr(self._config, "available_models", ())
@@ -1685,7 +2526,7 @@ class AcpExecutor(Executor):
             await self._set_model_via_catalog(session_id, model)
             return
         # Before the first config update, the RPC response determines support.
-        if self._config_option_ids and _CONFIG_OPTION_MODEL not in self._config_option_ids:
+        if self._config_option_ids and self._model_config_option_id is None:
             if available:
                 raise _AcpModelSwitchError(
                     f"ACP agent exposes no model option for switching to {model!r}."
@@ -1700,7 +2541,11 @@ class AcpExecutor(Executor):
 
         response = await self._rpc(
             _AGENT_METHOD_SET_CONFIG_OPTION,
-            {"sessionId": session_id, "configId": _CONFIG_OPTION_MODEL, "value": model},
+            {
+                "sessionId": session_id,
+                "configId": self._model_config_option_id or _CONFIG_OPTION_MODEL,
+                "value": model,
+            },
         )
         if "error" in response:
             if available:
@@ -1737,6 +2582,26 @@ class AcpExecutor(Executor):
         logger.info(
             "acp[%s] model set to %s (transcript kept)", self._config.name, self._active_model
         )
+
+    def _default_model(self) -> str | None:
+        """The model a turn without a pick runs on.
+
+        A launch override must not replace the default restored by later turns:
+        ``default_model`` wins, an empty one means the agent's starting model,
+        and unset falls back to the launch model, else the agent's starting model.
+        """
+        default_model = self._config.default_model
+        if default_model is None:
+            return self._config.model or self._initial_model
+        return default_model or self._initial_model
+
+    def _model_options(self) -> list[dict[str, object]]:
+        """The agent's advertised models as picker rows, marking the reset target."""
+        default_model = self._default_model()
+        return [
+            {"id": model_id, "displayName": name, "isDefault": model_id == default_model}
+            for model_id, name in self._advertised_models or []
+        ]
 
     async def _set_model_via_catalog(self, session_id: str, model: str) -> None:
         """Warm-switch the model with ``session/set_model``.
@@ -1781,6 +2646,31 @@ class AcpExecutor(Executor):
             _AGENT_METHOD_SET_MODEL,
         )
 
+    async def _drain_stale_queue(self) -> None:
+        """Drain items queued before the next prompt without losing what they carry.
+
+        Leftover agent requests are answered; a queued ``config_option_update``
+        (agents often report their model right after ``session/new``) is noted
+        rather than lost, so the model it names and its option id are current.
+        """
+        while not self._queue.empty():
+            try:
+                stale = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if not isinstance(stale, dict):
+                continue
+            if stale.get("method") == _CLIENT_NOTIFICATION_SESSION_UPDATE:
+                params = stale.get("params")
+                update = params.get("update") if isinstance(params, dict) else None
+                if (
+                    isinstance(update, dict)
+                    and update.get("sessionUpdate") == _UPDATE_CONFIG_OPTION
+                ):
+                    self._note_config_options(update.get("configOptions"))
+            elif stale.get("id") is not None and stale.get("method"):
+                await self._respond_to_agent_request(stale)
+
     async def run_turn(
         self,
         messages: list[Message],
@@ -1794,6 +2684,9 @@ class AcpExecutor(Executor):
         tool-call cards) as the agent works, answering any
         ``session/request_permission`` mid-turn, until the final response
         (``stopReason``) arrives — then yields ``TurnComplete`` with usage.
+
+        Every prompt carries ``_meta["ai.omnigent/inputItemId"]``: the persisted
+        user item delivered by this turn, or null for synthetic/tool recovery.
 
         ``tools`` (Omnigent's builtin tool schemas) are captured for the Omnigent
         MCP relay set up at ``session/new`` — the agent still runs its OWN tools.
@@ -1809,13 +2702,20 @@ class AcpExecutor(Executor):
                 await self._start_process()
             await self._ensure_initialized()
             session_id = await self._ensure_session()
+        except (HarnessSandboxPreparationError, HarnessSandboxValidationError):
+            raise
         except Exception as exc:  # noqa: BLE001
             yield ExecutorError(message=self._startup_error_message(exc), retryable=False)
             return
 
         # Apply a ``/model`` pick to the live session before prompting, so the
-        # switch takes effect on this turn with the transcript intact.
+        # switch takes effect on this turn with the transcript intact. Drain first:
+        # a report queued behind ``session/new`` names the option id to target.
         requested_model = config.model if config is not None else None
+        await self._drain_stale_queue()
+        if not self._system_prompt_sent:
+            # The agent may report its live model just after session/new.
+            self._initial_model = self._active_model
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
@@ -1846,6 +2746,8 @@ class AcpExecutor(Executor):
         user_text = ""
         image_blocks: list[_AcpJsonObject] = []
         latest_user_idx: int | None = None
+        candidate_id = messages[-1].get("input_item_id") if messages else None
+        input_item_id = candidate_id if isinstance(candidate_id, str) else None
         for idx in range(len(messages) - 1, -1, -1):
             msg = messages[idx]
             role = msg.get("role", "") if isinstance(msg, dict) else ""
@@ -1886,27 +2788,27 @@ class AcpExecutor(Executor):
             prompt_blocks.append({"type": "text", "text": user_text})
         prompt_blocks.extend(image_blocks)
 
-        # Drain stale items from a prior turn; answer any leftover server request.
-        while not self._queue.empty():
-            try:
-                stale = self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-            if isinstance(stale, dict) and stale.get("id") is not None and stale.get("method"):
-                await self._respond_to_agent_request(stale)
+        # Drain stale items from a prior turn, plus anything the switch above queued.
+        await self._drain_stale_queue()
 
         self._rpc_id += 1
         req_id = self._rpc_id
         loop = asyncio.get_event_loop()
         fut: asyncio.Future[_AcpJsonObject] = loop.create_future()
         self._pending[req_id] = fut
+        self._active_prompt_request_id = req_id
+        self._cancel_grace_deadline = None
 
         await self._send(
             {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "method": _AGENT_METHOD_SESSION_PROMPT,
-                "params": {"sessionId": session_id, "prompt": prompt_blocks},
+                "params": {
+                    "sessionId": session_id,
+                    "prompt": prompt_blocks,
+                    "_meta": {_META_INPUT_ITEM_ID: input_item_id},
+                },
             }
         )
 
@@ -1937,6 +2839,9 @@ class AcpExecutor(Executor):
                     return
                 result = response.get("result", {}) if isinstance(response, dict) else {}
                 usage = self._usage_with_active_model(result) if isinstance(result, dict) else None
+                # In-process every turn; the runner posts only a list the server lacks.
+                if self._advertised_models is not None:
+                    yield ModelOptionsReported(models=self._model_options())
                 yield TurnComplete(response="".join(accumulated_text), usage=usage)
                 return
 
@@ -1944,7 +2849,7 @@ class AcpExecutor(Executor):
                 notification = await asyncio.wait_for(
                     self._queue.get(), timeout=min(remaining, 2.0)
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
 
             method = notification.get("method", "")
@@ -1981,6 +2886,11 @@ class AcpExecutor(Executor):
                     "params": {"sessionId": self._session_id},
                 }
             )
+            # Duplicate interrupts share the original deadline, even during reap.
+            if self._cancel_grace_deadline is None:
+                self._cancel_grace_deadline = (
+                    asyncio.get_running_loop().time() + ACP_CANCEL_GRACE_SECONDS
+                )
             return True
         except Exception as exc:  # noqa: BLE001 — interrupt is best-effort
             logger.debug("acp[%s] session/cancel failed: %s", self._config.name, exc)
@@ -1989,8 +2899,26 @@ class AcpExecutor(Executor):
     async def close_session(self, session_key: str) -> None:
         """Close a named session (no-op; the ACP session is per-process)."""
 
+    def close_timeout(self) -> float:
+        return ACP_REAP_TIMEOUT_SECONDS
+
     async def close(self) -> None:
-        """Terminate the agent subprocess and clean up."""
+        """Allow a cancelled prompt to answer, then terminate the agent subprocess."""
+        if self._cancel_grace_deadline is not None and self._active_prompt_request_id is not None:
+            response = self._pending.get(self._active_prompt_request_id)
+            remaining = self._cancel_grace_deadline - asyncio.get_running_loop().time()
+            if response is not None and not response.done():
+                # Keep the reader and stdin alive while the cancelled prompt answers.
+                if remaining > 0:
+                    await asyncio.wait({response}, timeout=remaining)
+                if not response.done():
+                    logger.debug(
+                        "acp[%s] session/prompt %s cancel grace expired without a response",
+                        self._config.name,
+                        self._active_prompt_request_id,
+                    )
+        self._cancel_grace_deadline = None
+        self._active_prompt_request_id = None
         self._reset_session_state()
         # Tear down the Omnigent MCP relay HTTP server + its bridge dir first.
         with contextlib.suppress(Exception):
@@ -2016,7 +2944,7 @@ class AcpExecutor(Executor):
                 # Tree-aware: the handle is the sandbox launcher, not the
                 # agent it forked. A bare terminate() orphans the agent.
                 _proc.terminate_tree(self._proc)
-                await asyncio.wait_for(self._proc.wait(), timeout=5)
+                await asyncio.wait_for(self._proc.wait(), timeout=_ACP_TERMINATION_TIMEOUT_SECONDS)
             except Exception:  # noqa: BLE001
                 with contextlib.suppress(Exception):
                     _proc.kill_tree(self._proc)

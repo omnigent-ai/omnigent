@@ -24,6 +24,7 @@ from unittest.mock import patch
 import pytest
 
 from omnigent.inner import openai_agents_sdk_harness
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 
 
@@ -55,7 +56,7 @@ def test_create_app_returns_fastapi_with_required_routes() -> None:
     test passes without ``openai-agents`` installed.
     """
     app = openai_agents_sdk_harness.create_app()
-    paths = {route.path for route in app.routes}  # type: ignore[attr-defined]
+    paths = {route.path for route in iter_effective_routes(app.routes)}
     # Session-keyed harness API: liveness probe + single
     # discriminated-event endpoint per §The Harness API Subset.
     assert "/health" in paths
@@ -192,9 +193,19 @@ def test_executor_factory_databricks_kimi_defaults_to_chat_completions(
         ("databricks/databricks-claude-sonnet-4-6", False),
         ("databricks-meta-llama-3.3-70b-instruct", False),
         ("databricks-kimi-k2-6", False),
+        # Unity Catalog spellings of the same models get the same default;
+        # model-override normalization rewrites legacy ids to this form.
+        ("system.ai.claude-sonnet-4-6", False),
+        ("databricks/system.ai.claude-sonnet-4-6", False),
+        ("system.ai.meta-llama-3-3-70b-instruct", False),
+        ("system.ai.kimi-k2-6", False),
+        # Unity Catalog model-service ids follow the same rule.
+        ("system.ai.gemini-3-8-flash", False),
+        ("system.ai.gpt-6-astra", True),
         # Databricks GPT models keep the Responses-API default.
         ("databricks-gpt-5-4-mini", True),
         ("databricks/databricks-gpt-5-5", True),
+        ("system.ai.gpt-5-5", True),
         # Non-Databricks ids keep the existing Responses default (the rule is
         # scoped to gateway-hosted models).
         ("gpt-5.5", True),

@@ -11,13 +11,16 @@ REQUIRED=(
   "Pre-commit checks"
   "Docker build"
   "Web scope"
+  "Web coverage scope"
   "Web result"
   "Docker scope"
   "Docker result"
   "Build unsigned AAB"
   "CI scope"
+  "CI coverage scope"
   "CI result"
   "UI scope"
+  "UI coverage scope"
   "E2E UI result"
   "Rust tests (omnidev)"
   "Pytest (codex-parity)"
@@ -43,16 +46,29 @@ REQUIRED=(
   "E2E Tests (shard 1/4)"
   "E2E Tests (shard 2/4)"
   "E2E Tests (shard 3/4)"
-  "E2E UI Tests (shard 0/10)"
-  "E2E UI Tests (shard 1/10)"
-  "E2E UI Tests (shard 2/10)"
-  "E2E UI Tests (shard 3/10)"
-  "E2E UI Tests (shard 4/10)"
-  "E2E UI Tests (shard 5/10)"
-  "E2E UI Tests (shard 6/10)"
-  "E2E UI Tests (shard 7/10)"
-  "E2E UI Tests (shard 8/10)"
-  "E2E UI Tests (shard 9/10)"
+  "E2E Tests (shard 0/8)"
+  "E2E Tests (shard 1/8)"
+  "E2E Tests (shard 2/8)"
+  "E2E Tests (shard 3/8)"
+  "E2E Tests (shard 4/8)"
+  "E2E Tests (shard 5/8)"
+  "E2E Tests (shard 6/8)"
+  "E2E Tests (shard 7/8)"
+  "E2E UI Tests (shard 0/15)"
+  "E2E UI Tests (shard 1/15)"
+  "E2E UI Tests (shard 2/15)"
+  "E2E UI Tests (shard 3/15)"
+  "E2E UI Tests (shard 4/15)"
+  "E2E UI Tests (shard 5/15)"
+  "E2E UI Tests (shard 6/15)"
+  "E2E UI Tests (shard 7/15)"
+  "E2E UI Tests (shard 8/15)"
+  "E2E UI Tests (shard 9/15)"
+  "E2E UI Tests (shard 10/15)"
+  "E2E UI Tests (shard 11/15)"
+  "E2E UI Tests (shard 12/15)"
+  "E2E UI Tests (shard 13/15)"
+  "E2E UI Tests (shard 14/15)"
   "E2E UI Tests (shard 0/2)"
   "E2E UI Tests (shard 1/2)"
   "Browser Contract UI"
@@ -65,13 +81,16 @@ REQUIRED=(
 ALLOW_SKIP=(
   "Docker build"
   "Web scope"
+  "Web coverage scope"
   "Web result"
   "Docker scope"
   "Docker result"
   "Build unsigned AAB"
   "CI scope"
+  "CI coverage scope"
   "CI result"
   "UI scope"
+  "UI coverage scope"
   "E2E UI result"
   "Rust tests (omnidev)"
   "Pytest (codex-parity)"
@@ -97,16 +116,29 @@ ALLOW_SKIP=(
   "E2E Tests (shard 1/4)"
   "E2E Tests (shard 2/4)"
   "E2E Tests (shard 3/4)"
-  "E2E UI Tests (shard 0/10)"
-  "E2E UI Tests (shard 1/10)"
-  "E2E UI Tests (shard 2/10)"
-  "E2E UI Tests (shard 3/10)"
-  "E2E UI Tests (shard 4/10)"
-  "E2E UI Tests (shard 5/10)"
-  "E2E UI Tests (shard 6/10)"
-  "E2E UI Tests (shard 7/10)"
-  "E2E UI Tests (shard 8/10)"
-  "E2E UI Tests (shard 9/10)"
+  "E2E Tests (shard 0/8)"
+  "E2E Tests (shard 1/8)"
+  "E2E Tests (shard 2/8)"
+  "E2E Tests (shard 3/8)"
+  "E2E Tests (shard 4/8)"
+  "E2E Tests (shard 5/8)"
+  "E2E Tests (shard 6/8)"
+  "E2E Tests (shard 7/8)"
+  "E2E UI Tests (shard 0/15)"
+  "E2E UI Tests (shard 1/15)"
+  "E2E UI Tests (shard 2/15)"
+  "E2E UI Tests (shard 3/15)"
+  "E2E UI Tests (shard 4/15)"
+  "E2E UI Tests (shard 5/15)"
+  "E2E UI Tests (shard 6/15)"
+  "E2E UI Tests (shard 7/15)"
+  "E2E UI Tests (shard 8/15)"
+  "E2E UI Tests (shard 9/15)"
+  "E2E UI Tests (shard 10/15)"
+  "E2E UI Tests (shard 11/15)"
+  "E2E UI Tests (shard 12/15)"
+  "E2E UI Tests (shard 13/15)"
+  "E2E UI Tests (shard 14/15)"
   "E2E UI Tests (shard 0/2)"
   "E2E UI Tests (shard 1/2)"
   "Browser Contract UI"
@@ -116,16 +148,24 @@ ALLOW_SKIP=(
   "Integration (codex)"
 )
 
-is_allow_skip() { printf '%s\n' "${ALLOW_SKIP[@]}" | grep -qxF "$1"; }
+# No `printf | grep -q`: under pipefail, grep exiting at its match makes printf
+# die of SIGPIPE on a later entry, and the pipeline reads as "not listed".
+is_allow_skip() {
+  local name
+  for name in "${ALLOW_SKIP[@]}"; do
+    [[ "$name" == "$1" ]] && return 0
+  done
+  return 1
+}
 
 # A result check may be absent on older workflows, but must run once its
 # selection job is present. An explicit skipped result is never green.
 scope_for_result() {
   case "$1" in
-    "Web result") echo "Web scope" ;;
+    "Web result") echo "Web scope,Web coverage scope" ;;
     "Docker result") echo "Docker scope" ;;
-    "CI result") echo "CI scope" ;;
-    "E2E UI result") echo "UI scope" ;;
+    "CI result") echo "CI scope,CI coverage scope" ;;
+    "E2E UI result") echo "UI scope,UI coverage scope" ;;
     *) echo "" ;;
   esac
 }
@@ -136,11 +176,11 @@ scope_for_result() {
 # workflow is still queued or re-running.
 workflow_for() {
   case "$1" in
-    "Web scope"|"Web result") echo "web Tests" ;;
+    "Web scope"|"Web coverage scope"|"Web result") echo "web Tests" ;;
     "Build unsigned AAB") echo "Android Bundle" ;;
     "Docker scope"|"Docker result"|"Docker build")          echo "Docker build" ;;
-    "CI scope"|"CI result"|"Rust tests (omnidev)") echo "CI" ;;
-    "UI scope"|"E2E UI result") echo "E2E UI Tests" ;;
+    "CI scope"|"CI coverage scope"|"CI result"|"Rust tests (omnidev)") echo "CI" ;;
+    "UI scope"|"UI coverage scope"|"E2E UI result") echo "E2E UI Tests" ;;
     "Pytest ("*)             echo "CI" ;;
     "E2E Tests (shard "*)    echo "E2E Tests" ;;
     "E2E UI Tests (shard "*) echo "E2E UI Tests" ;;
