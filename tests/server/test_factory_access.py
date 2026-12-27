@@ -830,17 +830,16 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
         children = page.json()["data"]
         assert {row["id"] for row in children} == set(child_ids)
         assert {row["owner"] for row in children} == {ALICE}
-        if not caller_on:
-            # Lists follow the project ACL only while the caller's own flag is on.
-            assert {row["permission_level"] for row in children} == {LEVEL_READ}
-            assert root_reads == []
-            return
+        # Alice's flag puts the stale child grants under her project either way.
         assert {row["permission_level"] for row in children} == {LEVEL_EDIT}
         expected_batches = [MAX_LEVELS_BATCH] * (len(root_ids) // MAX_LEVELS_BATCH)
         if remainder := len(root_ids) % MAX_LEVELS_BATCH:
             expected_batches.append(remainder)
-        # Plus one bounded owner read for each of the page's two boundary roots.
-        assert sorted(count for count, _, _ in root_reads) == sorted(expected_batches * 3 + [1, 1])
+        # Bob's own flag adds one bounded owner read for each of the page's two boundary roots.
+        boundary_reads = [1, 1] if caller_on else []
+        assert sorted(count for count, _, _ in root_reads) == sorted(
+            expected_batches * 3 + boundary_reads
+        )
         assert all("session_permissions.user_id =" in sql for _, sql, _ in root_reads)
         assert all(
             len({ALICE, BOB, RESERVED_USER_PUBLIC}.intersection(values)) == 1
@@ -1745,8 +1744,7 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
         assert child_share.status_code == 403, child_share.text
         assert permissions.get_direct(BOB, child.id) is None
         permissions.grant(BOB, child.id, LEVEL_READ)
-        # The updates socket, like lists, ignores the grant only while Bob's own flag is on.
-        # Opening the session ignores it either way.
+        # The updates socket and opening the session follow Alice's flag, whatever Bob's.
         for bob_enabled in (True, False):
             if bob_enabled:
                 enabled_users.add(BOB)
@@ -1756,7 +1754,7 @@ async def test_factory_session_refuses_route_tool_and_automation_shares(
                 ws.send_json({"type": "watch", "session_ids": [child.id]})
                 frame = ws.receive_json()
             listed = [item["id"] for item in frame["items"]]
-            assert frame["type"] == "snapshot" and listed == ([] if bob_enabled else [child.id])
+            assert frame["type"] == "snapshot" and listed == []
             opened = await client.get(f"/v1/sessions/{child.id}", headers=AS_BOB)
             assert opened.status_code == 404, opened.text
         # Disabling the live flag restores sharing without changing stored settings.
@@ -1888,7 +1886,13 @@ async def test_continuations_copy_session_grants_only_outside_a_live_factory_pro
 async def test_factory_session_legacy_share_is_hidden_but_project_viewer_still_reads(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
-    app, _ = _app(db_uri, tmp_path, "factory")
+    enabled_users = {ALICE, BOB}
+
+    class LiveFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    app, _ = _app(db_uri, tmp_path, LiveFlags())
     async with _client(app) as client:
         session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
         permissions = app.state.permission_store
@@ -1901,10 +1905,34 @@ async def test_factory_session_legacy_share_is_hidden_but_project_viewer_still_r
             session_id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
         )
         assert await _level(client, session_id) is None
-        listed = await client.get("/v1/sessions?visibility=shared", headers=AS_BOB)
-        assert listed.status_code == 200, listed.text
-        assert session_id not in {row["id"] for row in listed.json()["data"]}
+        # Alice's flag hides the legacy share from Bob's list, whatever his own flag.
+        for bob_enabled in (True, False):
+            (enabled_users.add if bob_enabled else enabled_users.discard)(BOB)
+            with _statements(db_uri) as hidden_list:
+                listed = await client.get("/v1/sessions?visibility=shared", headers=AS_BOB)
+            assert listed.status_code == 200, listed.text
+            assert session_id not in {row["id"] for row in listed.json()["data"]}
+            assert (
+                sum(
+                    name is not None and name.endswith("select_projects_for_access")
+                    for name, _ in hidden_list
+                )
+                == 1
+            )
         _shares(db_uri, project_id, LEVEL_READ)
+        # Bob's project share still lists, watches and reports the session, whatever his flag.
+        for bob_enabled in (False, True):
+            (enabled_users.add if bob_enabled else enabled_users.discard)(BOB)
+            rows = (await client.get("/v1/sessions?visibility=shared", headers=AS_BOB)).json()
+            assert [(row["id"], row["permission_level"]) for row in rows["data"]] == [
+                (session_id, LEVEL_READ)
+            ]
+            with TestClient(app).websocket_connect("/v1/sessions/updates", headers=AS_BOB) as ws:
+                ws.send_json({"type": "watch", "session_ids": [session_id]})
+                frame = ws.receive_json()
+            assert [item["id"] for item in frame["items"]] == [session_id]
+            usage = (await client.get("/v1/usage", headers=AS_BOB)).json()
+            assert [row["id"] for row in usage["sessions"]] == [session_id]
         with _statements(db_uri) as combined:
             assert await _level(client, session_id) == LEVEL_READ
         assert (

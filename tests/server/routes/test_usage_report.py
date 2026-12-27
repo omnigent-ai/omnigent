@@ -339,17 +339,14 @@ async def test_usage_applies_live_factory_access_before_loading_session_costs(
             _set_opt_in(db_uri, unshared_project, enabled=False)
             bob_report_after_opt_out = (await client.get("/v1/usage", headers=AS_BOB)).json()
 
-        # Like lists, usage follows the project ACL only while Bob's own flag is on.
-        assert {session["id"] for session in bob_report["sessions"]} == (
-            {shared} if caller_on else {shared, unshared}
-        )
+        # Usage follows Alice's project ACL, whatever Bob's own flag.
+        assert {session["id"] for session in bob_report["sessions"]} == {shared}
         assert {session["id"] for session in alice_report["sessions"]} == {
             shared,
             unshared,
         }
         assert {session["id"]: session["cost_usd"] for session in bob_report["sessions"]} == {
-            session_id: sessions[session_id]
-            for session_id in ([shared] if caller_on else sessions)
+            shared: sessions[shared]
         }
         assert {session["id"] for session in bob_report_after_opt_out["sessions"]} == {
             shared,

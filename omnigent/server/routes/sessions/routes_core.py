@@ -481,6 +481,39 @@ _MAX_LABEL_KEYS = 16
 _SIDE_CHAT_PAGE_REREADS = 3
 
 
+def _shared_rows_in_factory_projects(
+    user_id: str,
+    conversations: Sequence[Conversation],
+    perms_by_conv: dict[str, list[SessionPermission]],
+    permission_store: PermissionStore,
+    conversation_store: ConversationStore,
+) -> bool:
+    """Whether a shared grant gives *user_id* a row whose root is in a live Factory project.
+
+    Reads only for such rows: their missing roots, then their projects, in bounded batches.
+    """
+    shared = [
+        conv
+        for conv in conversations
+        if (conv.project_id or conv.parent_conversation_id is not None)
+        and (
+            level := _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), False)
+        )
+        is not None
+        and not level_satisfies(level, LEVEL_OWNER)
+    ]
+    if not shared:
+        return False
+    loaded: dict[str, Conversation | None] = {conv.id: conv for conv in conversations}
+    roots = session_access_roots(conversation_store, shared, loaded)
+    return bool(
+        factory_projects(
+            permission_store.storage_location,
+            [root.project_id for root in roots.values() if root is not None and root.project_id],
+        )
+    )
+
+
 def _filter_project_session_grants(
     user_id: str | None,
     conversations: Sequence[Conversation],
@@ -602,7 +635,8 @@ def _readable_watched_sessions(
 ) -> tuple[list[Conversation], dict[str, list[SessionPermission]], bool, dict[str, int]]:
     """The watched sessions *user_id* may still read, as each session-updates pass decides.
 
-    :param follow_project_acl: Whether live Factory project ACLs apply to these sessions.
+    :param follow_project_acl: Check every row against its live project ACL. Off, rows a
+        shared grant reaches still follow their project owner's flag.
     :returns: The readable sessions with the grants, admin flag and project levels read.
     """
     if permission_store is not None:
@@ -625,7 +659,15 @@ def _readable_watched_sessions(
             user_is_admin,
             permission_store,
             conversation_store,
-            follow_project_acl=follow_project_acl,
+            follow_project_acl=follow_project_acl
+            or (
+                user_id is not None
+                and not user_is_admin
+                and factory_session_policy_enabled()
+                and _shared_rows_in_factory_projects(
+                    user_id, convs, perms_by_conv, permission_store, conversation_store
+                )
+            ),
         )
         if permission_store is not None
         else (set(), {})
@@ -4220,7 +4262,7 @@ def register_core_routes(
             archived_only_param = False
 
         factory = getattr(request.app.state, "factory", None)
-        # Live Factory project ACLs filter a list only while the caller's own flag is on.
+        # The caller's own flag turns on every live project-ACL check, cursors included.
         follow_project_acl = (
             permission_store is not None
             and user_id is not None
@@ -4495,7 +4537,20 @@ def register_core_routes(
                             user_is_admin,
                             permission_store,
                             conversation_store,
-                            follow_project_acl=follow_project_acl,
+                            # With the caller's flag off, a shared grant follows the owner's.
+                            follow_project_acl=follow_project_acl
+                            or (
+                                user_id is not None
+                                and not user_is_admin
+                                and factory_session_policy_enabled()
+                                and _shared_rows_in_factory_projects(
+                                    user_id,
+                                    list_batch,
+                                    perms_by_conv,
+                                    permission_store,
+                                    conversation_store,
+                                )
+                            ),
                         )
                         if permission_store is not None
                         else (set(), {})
@@ -4828,7 +4883,7 @@ def register_core_routes(
                     watched,
                     user_id,
                     connection,
-                    # Like the list, only while the caller's own Factory flag is on.
+                    # Every row while the caller's own flag is on; shared grants either way.
                     follow_project_acl=user_id is not None
                     and factory_session_policy_enabled_for(user_id),
                 )

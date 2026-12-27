@@ -164,12 +164,15 @@ def _build_usage_report(
     sessions: list[SessionUsage] = []
     after: str | None = None
     user_is_admin: bool | None = None
-    factory_policy_enabled = False
+    factory_policy_enabled = caller_policy_enabled = False
     if user_id is not None and permission_store is not None:
-        from omnigent.server.session_sharing import factory_session_policy_enabled_for
+        from omnigent.server.session_sharing import (
+            factory_session_policy_enabled,
+            factory_session_policy_enabled_for,
+        )
 
-        # Like the session list, only while the caller's own Factory flag is on.
-        factory_policy_enabled = factory_session_policy_enabled_for(user_id)
+        factory_policy_enabled = factory_session_policy_enabled()
+        caller_policy_enabled = factory_session_policy_enabled_for(user_id)
     while True:
         page = conversation_store.list_conversations(
             limit=200,
@@ -196,29 +199,39 @@ def _build_usage_report(
             from omnigent.server.routes.sessions.routes_core import (
                 _filter_project_session_grants,
             )
+            from omnigent.server.session_sharing import factory_project_ids
 
-            if user_is_admin is None:
-                user_is_admin = permission_store.is_admin(user_id)
-            if not user_is_admin:
-                conversation_ids = [conv.id for conv in conversations]
-                grants = permission_store.list_for_sessions(conversation_ids, user_id=user_id)
-                restricted_sessions, project_levels = _filter_project_session_grants(
-                    user_id,
-                    conversations,
-                    grants,
-                    False,
-                    permission_store,
-                    conversation_store,
-                    follow_project_acl=True,
+            checked = conversations
+            if not caller_policy_enabled:
+                # With the caller's own flag off, only rows in live Factory projects can change.
+                live_projects = factory_project_ids(
+                    permission_store.storage_location,
+                    [conv.project_id for conv in conversations if conv.project_id],
                 )
-                conversations = [
-                    conv
-                    for conv in conversations
-                    if conv.id not in restricted_sessions
-                    or conv.id in project_levels
-                    or _permission_level_from_grants(user_id, grants.get(conv.id, []), False)
-                    is not None
-                ]
+                checked = [conv for conv in conversations if conv.project_id in live_projects]
+            if checked:
+                if user_is_admin is None:
+                    user_is_admin = permission_store.is_admin(user_id)
+                if not user_is_admin:
+                    conversation_ids = [conv.id for conv in checked]
+                    grants = permission_store.list_for_sessions(conversation_ids, user_id=user_id)
+                    restricted_sessions, project_levels = _filter_project_session_grants(
+                        user_id,
+                        checked,
+                        grants,
+                        False,
+                        permission_store,
+                        conversation_store,
+                        follow_project_acl=True,
+                    )
+                    conversations = [
+                        conv
+                        for conv in conversations
+                        if conv.id not in restricted_sessions
+                        or conv.id in project_levels
+                        or _permission_level_from_grants(user_id, grants.get(conv.id, []), False)
+                        is not None
+                    ]
 
         for conv in conversations:
             if conv.agent_id is None:
