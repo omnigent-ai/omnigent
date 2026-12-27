@@ -2733,6 +2733,7 @@ def create_app(
     proactive_agent: DeploymentGate | None = None,
     main_session: DeploymentGate | None = None,
     host_session_recovery: DeploymentGate = False,
+    runner_inputs_recovery: bool = True,
     host_liveness_ttl_s: float | Callable[[], float] | None = None,
     proactive_agent_settings_store: ProactiveAgentSettingsStore | None = None,
     memory_store: MemoryStore | None = None,
@@ -2876,6 +2877,9 @@ def create_app(
         ``inbox_items_available`` false.
     :param host_session_recovery: Live permission for explicitly opted-in hosts
         to continue interrupted tasks. Embedded deployments default to disabled.
+    :param runner_inputs_recovery: Whether a runner that connects starts a paged
+        scan of its sessions for saved inputs to deliver. ``False`` skips the scan,
+        and its store reads, on every runner connection. Defaults to on.
     :param proactive_agent: Whether the deployment offers the proactive agent to
         this request's caller. A static bool or a zero-arg callable resolved per
         request; ``None`` follows the ``proactive_agent`` release feature (off by
@@ -3942,7 +3946,9 @@ def create_app(
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
     startup_inputs = (
-        ManagedStartupInputs(conversation_store, host_registry)
+        ManagedStartupInputs(
+            conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
+        )
         if sandbox_config is not None and sandbox_config.managed_launch_supported
         else None
     )
@@ -3952,7 +3958,9 @@ def create_app(
     factory_inputs = (
         startup_inputs
         if startup_inputs is not None or project_store is None
-        else ManagedStartupInputs(conversation_store, host_registry)
+        else ManagedStartupInputs(
+            conversation_store, host_registry, runner_recovery_enabled=runner_inputs_recovery
+        )
     )
 
     app.state.session_inputs = factory_inputs
