@@ -9797,6 +9797,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ConversationNotFoundError(f"conversation {conversation_id!r} does not exist")
             if meta.runner_id != expected_runner_id or meta.host_id not in (None, host_id):
                 raise ValueError("The session binding changed; retry the request")
+            if expected_project_id is not None and meta.project_id != expected_project_id:
+                raise ValueError("The session binding changed; retry the request")
             candidates = self._runner_binding_candidates(session, runner_id or expected_runner_id)
             source = next(
                 (

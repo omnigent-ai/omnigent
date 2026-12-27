@@ -13343,6 +13343,9 @@ def test_runner_write_checks_expected_binding(
         ("host_conflict", False),
         # A Factory launch on split stores accepts the profile in the guard's transaction.
         ("missing", True),
+        # The launch read the archived session in one project; it then moved to another,
+        # whose cleanup certified it.
+        ("project_conflict", True),
     ],
 )
 def test_reassign_runner_accepts_profile_and_host_atomically(
@@ -13353,14 +13356,14 @@ def test_reassign_runner_accepts_profile_and_host_atomically(
     store = SqlAlchemyConversationStore(
         db_uri, f"sqlite:///{tmp_path / 'history.db'}" if guarded else None
     )
-    factory = _enable_factory_binding(store, "c" * 32) if guarded else None
+    factory = _enable_factory_binding(store, "c" * 32, "e" * 32) if guarded else None
     profiles = SandboxProfileStore(store)
     host_id = "a" * 32
     _register_host(db_uri, host_id)
     store.create_conversation(runner_id="profile-runner", host_id=host_id, workspace="/trusted")
     target = store.create_conversation(project_id="c" * 32 if guarded else None)
     snapshot = {**_ACCEPTED_PROFILE, "revision": "accepted"}
-    if binding_state != "missing":
+    if binding_state not in ("missing", "project_conflict"):
         profiles.bind_session(
             target.id,
             {**snapshot, "revision": "other"} if binding_state == "profile_conflict" else snapshot,
@@ -13369,6 +13372,20 @@ def test_reassign_runner_accepts_profile_and_host_atomically(
         _register_host(db_uri, "b" * 32)
         store.set_host_id(target.id, "b" * 32, "/other")
         target = store.get_conversation(target.id)
+    stale_launch = None
+    if binding_state == "project_conflict":
+        from omnigent.stores.conversation_store import (
+            PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+            project_cleanup_certificate,
+        )
+
+        store.update_conversation(target.id, archived=True)
+        stale_launch = store.get_conversation(target.id)
+        assert store.set_conversation_project(target.id, "e" * 32, fence_project=True)
+        store.set_labels(
+            target.id,
+            {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: project_cleanup_certificate("e" * 32, "f")},
+        )
     target = store.get_conversation(target.id)
     assert target is not None
     before_profile = profiles.get_session_snapshot(target.id)
@@ -13381,7 +13398,7 @@ def test_reassign_runner_accepts_profile_and_host_atomically(
             "profile-runner",
             expected_runner_id=None,
             profile_snapshot=snapshot,
-            launch_binding=target if guarded else None,
+            launch_binding=(stale_launch or target) if guarded else None,
         )
 
     if binding_state.endswith("conflict"):
