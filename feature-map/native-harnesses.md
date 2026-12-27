@@ -295,10 +295,10 @@ implements them separately, so a fix for one harness does not reach the others.
   TUI, that session's prompts and replies reach Chat. Chat and compaction act
   on the root session last prompted in; Stop interrupts every root session.
   Overlapping root sessions keep separate replies; the turn ends with the last
-  and fails if any failed. A root
-  session created before the runner started or during an event-stream
-  reconnect is not mirrored, and a runner restart returns Chat to the launch
-  session.
+  and fails if any failed. A root session created before the runner started or
+  during an event-stream reconnect is not mirrored, nor is a forked session,
+  which OpenCode announces with `session.forked` rather than `session.created`.
+  A runner restart returns Chat to the launch session.
 - `disconnect`: startup waits and active operations settle when their native
   connection ends; reconnect can receive fresh events. Distinguish a native
   CLI disconnect, a runner going offline, and a browser stream reconnect.

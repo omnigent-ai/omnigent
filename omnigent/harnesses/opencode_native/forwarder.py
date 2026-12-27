@@ -160,7 +160,7 @@ class _SessionTurn:
     tool_names: dict[str, str] = field(default_factory=dict)
     # Tool call id -> last ``metadata.output`` streamed as a delta.
     tool_output: dict[str, str] = field(default_factory=dict)
-    # Retry notice currently shown on the running edge.
+    # This turn's provider-retry notice, cleared when its next step starts.
     retry_label: str | None = None
     # Observed terminal status and extra payload once _end_turn begins, so ownership-loss
     # cancellation preserves a completed/failed turn's outcome instead of overwriting it.
@@ -609,10 +609,12 @@ class OpenCodeNativeForwarder:
         self._web_target_id = opencode_session_id
         self._pending_web_target: str | None = None
         # Overlapping root turns share one conversation turn: the id all their status
-        # edges carry, the first failure among them, and whether any was cut short.
+        # edges carry, the first failure among them, whether any was cut short, and
+        # the retry notice its running edge shows.
         self._root_response_id: str | None = None
         self._root_turn_failure: _JsonObject | None = None
         self._root_turn_interrupted = False
+        self._root_blocked_on: str | None = None
         self._permission_tasks: dict[str, asyncio.Task[None]] = {}
         self._form_tasks: dict[str, asyncio.Task[None]] = {}
         # Permission/form ids we are answering, and those the TUI resolved meanwhile.
@@ -882,6 +884,7 @@ class OpenCodeNativeForwarder:
         self._root_response_id = None
         self._root_turn_failure = None
         self._root_turn_interrupted = False
+        self._root_blocked_on = None
 
     async def _follow_session(self, session_id: str) -> None:
         """Point web prompts, interrupts and compaction at root *session_id*.
@@ -987,8 +990,10 @@ class OpenCodeNativeForwarder:
         turn.terminal_extra = None
         if turn.running_response_id is None and turn.assistant_message_id is not None:
             turn.running_response_id = turn.assistant_message_id
-            if self._is_root(turn) and self._root_response_id is None:
-                self._root_response_id = turn.running_response_id
+            if self._is_root(turn):
+                if self._root_response_id is None:
+                    self._root_response_id = turn.running_response_id
+                self._root_blocked_on = None
             await self._post_status(
                 turn, _STATUS_RUNNING, extra={"response_id": self._edge_response_id(turn, None)}
             )
@@ -1018,6 +1023,7 @@ class OpenCodeNativeForwarder:
         await self._persist_partial_text(turn)
         if overlapped:
             turn.reset()
+            await self._show_retry(turn)
             return
         response_id = self._edge_response_id(turn, turn.assistant_message_id)
         merged: _JsonObject = {"response_id": response_id}
@@ -1110,11 +1116,7 @@ class OpenCodeNativeForwarder:
         await self._begin_turn_if_needed(turn)
         if turn.retry_label is not None:
             turn.retry_label = None
-            await self._post_status(
-                turn,
-                _STATUS_RUNNING,
-                extra={"response_id": self._edge_response_id(turn, message_id)},
-            )
+            await self._show_retry(turn)
 
     @staticmethod
     def _stream_id(message_id: str, kind: str, ordinal: int) -> str:
@@ -1614,14 +1616,34 @@ class OpenCodeNativeForwarder:
             return
         turn.retry_label = label
         await self._begin_turn_if_needed(turn)
-        await self._post_status(
-            turn,
-            _STATUS_RUNNING,
-            extra={
-                "response_id": self._edge_response_id(turn, turn.assistant_message_id),
-                "blocked_on": label,
-            },
-        )
+        await self._show_retry(turn)
+
+    async def _show_retry(self, turn: _SessionTurn) -> None:
+        """Post a running edge when the retry notice blocking *turn*'s conversation changes.
+
+        Overlapping roots share one turn, which is blocked only while every running root retries.
+        """
+        label = turn.retry_label
+        if self._is_root(turn):
+            running = [
+                other
+                for session_id, other in self._turns.items()
+                if session_id in self._root_session_ids and other.turn_active
+            ]
+            if not running:
+                return
+            retrying = [other.retry_label for other in running]
+            label = (label or retrying[0]) if all(retrying) else None
+            if label == self._root_blocked_on:
+                return
+            self._root_blocked_on = label
+            turn = turn if turn.turn_active else running[0]
+        extra: _JsonObject = {
+            "response_id": self._edge_response_id(turn, turn.assistant_message_id)
+        }
+        if label is not None:
+            extra["blocked_on"] = label
+        await self._post_status(turn, _STATUS_RUNNING, extra=extra)
 
     async def _on_retry_scheduled(self, event: OpenCodeEvent) -> None:
         """Handle ``session.retry.scheduled {attempt, at, error}``."""

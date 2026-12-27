@@ -2487,6 +2487,66 @@ async def test_overlapping_root_turns_end_as_one_conversation_turn(
     ]
 
 
+@pytest.mark.parametrize("retrying", ["after-join", "before-join", "both-roots"])
+async def test_one_root_retrying_does_not_block_an_overlapping_root(retrying: str) -> None:
+    """A root's retry blocks the shared turn only while every running root retries."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    fwd = _forwarder(server, opencode)
+    unblocked = {"status": "running", "response_id": "msg_a"}
+
+    async def retry(session_id: str, message: str) -> None:
+        error = {"type": "provider.rate-limit", "message": message}
+        await fwd.handle_event(
+            _event("session.retry.scheduled", sessionID=session_id, attempt=1, at=1, error=error)
+        )
+
+    await fwd.handle_event(_root_created("ses_new"))
+    await fwd.handle_event(_event("session.execution.started"))
+    await fwd.handle_event(_step_started("msg_a"))
+    if retrying == "before-join":
+        await retry(_SESSION, "busy")
+        assert _status_edges(server.posts)[-1] == {
+            **unblocked,
+            "blocked_on": "Retrying (attempt 1): busy",
+        }
+    await fwd.handle_event(_event("session.execution.started", sessionID="ses_new"))
+    await fwd.handle_event(_step_started("msg_b", sessionID="ses_new"))
+    if retrying == "both-roots":
+        await retry("ses_new", "slow")
+    if retrying != "before-join":
+        await retry(_SESSION, "busy")
+    assert _status_edges(server.posts)[-1] == (
+        {**unblocked, "blocked_on": "Retrying (attempt 1): busy"}
+        if retrying == "both-roots"
+        else unblocked
+    )
+
+    error = {"type": "unknown", "message": "rate limited"}
+    await fwd.handle_event(_event("session.execution.failed", error=error))
+    if retrying == "both-roots":
+        assert _status_edges(server.posts)[-1] == {
+            **unblocked,
+            "blocked_on": "Retrying (attempt 1): slow",
+        }
+        await fwd.handle_event(_step_started("msg_b2", sessionID="ses_new"))
+    await fwd.handle_event(
+        _event(
+            "session.text.ended",
+            sessionID="ses_new",
+            assistantMessageID="msg_b",
+            ordinal=0,
+            text="new root",
+        )
+    )
+    assert _status_edges(server.posts)[-1] == unblocked
+    await fwd.handle_event(_event("session.execution.succeeded", sessionID="ses_new"))
+    edges = _status_edges(server.posts)
+    assert [edge for edge in edges if edge["status"] != "running"] == [
+        {"status": "failed", "response_id": "msg_a", "output": "rate limited"}
+    ]
+    assert edges[-1]["status"] == "failed"
+
+
 async def test_new_root_session_permissions_and_subagents_go_through_policy() -> None:
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
     evaluated: list[Any] = []
