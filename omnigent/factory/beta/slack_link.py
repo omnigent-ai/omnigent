@@ -24,7 +24,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
-from typing import Any
+from typing import Any, cast
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -48,6 +48,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
+from omnigent.factory.managed_tasks import SLACK
 from omnigent.factory.mentions import person_display_name
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.sharing_policy import require_factory_sharing_allowed
@@ -62,7 +63,8 @@ from omnigent.server.routes.scheduled_task_permissions import (
 
 _logger = logging.getLogger(__name__)
 
-BINDING_KIND, CLAIM_KIND, AUDIT_STREAM = "slack_binding", "slack_channel", "slack_audit"
+BINDING_KIND, CLAIM_KIND = SLACK.kind, "slack_channel"
+AUDIT_STREAM = cast(str, SLACK.audit_stream)  # Slack keeps an audit stream.
 #: Keep lookup work independent of the link quota, so raising that quota cannot
 #: make a lookup read more pages.
 LINK_LOOKUP_LIMIT = 100
@@ -226,7 +228,14 @@ def _link_for(
     return None
 
 
-def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **detail: Any) -> None:
+def record(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    action: str,
+    *,
+    stream: str = AUDIT_STREAM,
+    **detail: Any,
+) -> None:
     """Add a link change to the project's audit stream, after the change has committed.
 
     Like every beta event, it can be lost: a refused or failed append is logged, and
@@ -238,7 +247,7 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
             "This link no longer owns the automation; only this reference was removed.",
         )
     try:
-        store.append_events(project_id, AUDIT_STREAM, [{"v": 1, "action": action, **detail}])
+        store.append_events(project_id, stream, [{"v": 1, "action": action, **detail}])
     except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError) as error:
         _logger.warning(
             "Couldn't record a Slack link change in the audit stream (%s)", type(error).__name__
@@ -849,7 +858,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             _require_owner,
             cleanup_pending_manager,
             retire_manager,
-            teardown_link_sandbox,
+            teardown_watcher_sandbox,
         )
 
         key = parse_id(binding_id)
@@ -872,7 +881,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
                 previous = tasks.get(task_id) if task_id else None
                 if previous is not None:
-                    _require_owner(previous, caller.user_id)
+                    _require_owner(previous, caller.user_id, SLACK)
 
                 def require_current_binding() -> None:
                     current = store.get_doc(caller.project.id, BINDING_KIND, key)
@@ -894,10 +903,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     key,
                     payload,
                     actor=caller.user_id,
+                    provider=SLACK,
                 )
                 if previous is not None:
-                    teardown_link_sandbox(
-                        request.app.state.factory, previous, payload, (caller.project.id, key)
+                    teardown_watcher_sandbox(
+                        request.app.state.factory,
+                        previous,
+                        payload,
+                        (caller.project.id, key),
+                        SLACK,
                     )
                 retired = "manager_removed"
                 if task_id:
@@ -913,6 +927,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         permissions=request.app.state.factory.slack_manager_permissions,
                         snapshot=previous,
                         target=(caller.project.id, key),
+                        provider=SLACK,
                     )
                     record(
                         store,
@@ -931,8 +946,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     # Again once the watcher is gone: a first start that registered in between
                     # saw it still present. Unlink does not retry a failed stop here.
                     try:
-                        teardown_link_sandbox(
-                            request.app.state.factory, previous, payload, (caller.project.id, key)
+                        teardown_watcher_sandbox(
+                            request.app.state.factory,
+                            previous,
+                            payload,
+                            (caller.project.id, key),
+                            SLACK,
                         )
                     except OmnigentError:
                         _logger.warning(

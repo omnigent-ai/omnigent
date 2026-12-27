@@ -791,6 +791,10 @@ class ConversationNotFoundError(Exception):
     """
 
 
+class ConversationHostChangedError(ValueError):
+    """A host pin lost admission to a newer binding."""
+
+
 class ConversationAlreadyExistsError(Exception):
     """Raised when a caller-supplied conversation id is already in use."""
 
@@ -908,6 +912,13 @@ class ProjectTextRefreshPage:
     candidates: list[str]
     examined: int
     next_after: str | None
+
+
+ProjectFence = bool | Callable[[str | None], bool]
+
+
+class ProjectFenceOptions(TypedDict, total=False):
+    fence_project: ProjectFence
 
 
 class ConversationStore(ABC):
@@ -1190,6 +1201,8 @@ class ConversationStore(ABC):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -2408,7 +2421,13 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        fence_project: ProjectFence = False,
     ) -> None:
         """Join the source's family, detaching its oldest archived workers if full."""
         raise NotImplementedError
@@ -2423,7 +2442,12 @@ class ConversationStore(ABC):
         del source_id
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        fence_project: ProjectFence = False,
     ) -> None:
         """Move one independent session into a nest, or detach it with ``None``."""
         raise NotImplementedError
@@ -2445,6 +2469,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -3024,12 +3050,14 @@ class ConversationStore(ABC):
         expected_binding: ProfileHostBinding | None = None,
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
     ) -> ProfileHostBinding:
         """
         Bind host/profile; stale replacement requires the expected binding on the same host.
 
         :param expected_runner_id: Bind only while the session's runner is still this
             one (a sandbox launch's claim) and it has no other host, even a deleted one.
+        :param expected_host_id: Preserve a concurrent move by checking the locked host binding.
         :raises ValueError: If the binding no longer matches what the caller expected.
         """
         raise NotImplementedError
@@ -3239,13 +3267,14 @@ class ConversationStore(ABC):
         git_branch: str | None = None,
         *,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
     ) -> Conversation:
         """
         Set the host that launched (or should launch) the runner.
 
         Used when the server asks a host to spawn a runner for
         an existing session. Last-write-wins semantics (like
-        :meth:`replace_runner_id`) unless *expected_runner_id* is set.
+        :meth:`replace_runner_id`) unless an expected runner or host is set.
 
         Runner/host binding is live state, not conversation activity, so
         this must NOT bump ``updated_at`` (it drives sidebar ordering
@@ -3270,11 +3299,11 @@ class ConversationStore(ABC):
         :param expected_runner_id: Bind only while the session's runner is
             still this one and it has no other host, checked atomically with
             the write, e.g. the claim a move holds on the session.
+        :param expected_host_id: Preserve a concurrent move by checking the locked host binding.
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             with ``conversation_id`` exists.
-        :raises ValueError: If *expected_runner_id* is set and the session
-            has another runner or another host.
+        :raises ValueError: If an expected runner or host no longer matches the binding.
         """
         ...
 
@@ -3335,6 +3364,7 @@ class ConversationStore(ABC):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        fence_project: ProjectFence = False,
     ) -> CreatedSession:
         """
         Atomically create a session and its session-scoped agent.
@@ -3424,6 +3454,7 @@ class ConversationStore(ABC):
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
         max_copied_items: int | None = None,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.

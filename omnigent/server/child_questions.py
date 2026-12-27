@@ -461,13 +461,19 @@ def claim_question_resolution(
         if commit:
             handoff.state = "answered"
         return handoff.generation
-    if handoff.state == "answering":
+    require_no_parent_answer_in_flight(session_id, elicitation_id)
+    return handoff.generation if _transition(handoff, "human") is None else False
+
+
+def require_no_parent_answer_in_flight(session_id: str, elicitation_id: str) -> None:
+    """Report a competing parent without claiming a verdict for a losing UI request."""
+    handoff = _handoffs.get((session_id, elicitation_id))
+    if handoff is not None and handoff.state == "answering":
         raise OmnigentError(
             "The parent is sending an answer. Retry your answer when that attempt finishes.",
             code=ErrorCode.PARENT_ANSWER_IN_FLIGHT,
             fields={"retryable": True},
         )
-    return handoff.generation if _transition(handoff, "human") is None else False
 
 
 async def release_question_claim(session_id: str, elicitation_id: str, claim: str) -> None:
@@ -887,19 +893,17 @@ async def answer_child_question(
 
         verdict = {"elicitation_id": elicitation_id, "action": "accept", "content": content}
         runner_forwarded = False
-        # Runner-held questions need confirmed delivery before consuming their human card.
-        if handoff.source == "claude-sdk":
+
+        # SDK delivery must precede clearing the human card, inside the resolver's claim.
+        async def forward_parent_answer() -> bool:
+            nonlocal runner_forwarded
             try:
                 runner_forwarded = await _forward_approval_to_runner(
                     child_id, verdict, runner_router, conversation=child
                 )
             except OmnigentError:
                 runner_forwarded = False
-            if not runner_forwarded:
-                if _handoffs.get((child_id, elicitation_id)) is handoff:
-                    handoff.state = "unavailable"
-                    await _publish_assignment(child_id, elicitation_id, handoff)
-                return {"error": "delivery_failed"}
+            return runner_forwarded
 
         resolution = await _resolve_elicitation(
             child_id,
@@ -910,8 +914,24 @@ async def answer_child_question(
             question_ancestor_ids=handoff.ancestor_ids,
             conversation=child,
             runner_forwarded=runner_forwarded,
+            forward_parent_answer=forward_parent_answer
+            if handoff.source == "claude-sdk"
+            else None,
         )
-        if resolution == "stale":
+        if resolution == "not_delivered":
+            if _handoffs.get((child_id, elicitation_id)) is handoff:
+                handoff.state = "unavailable"
+                await _publish_assignment(child_id, elicitation_id, handoff)
+            return {"error": "delivery_failed"}
+        if resolution in ("stale", "in_flight"):
+            if (
+                resolution == "in_flight"
+                and not runner_forwarded
+                and _handoffs.get((child_id, elicitation_id)) is handoff
+                and handoff.state == "answering"
+            ):
+                # No verdict left this call; let the competing answer finish.
+                handoff.state = "active"
             return {"error": "stale"}
         return {"status": "answered"}
     except BaseException as error:

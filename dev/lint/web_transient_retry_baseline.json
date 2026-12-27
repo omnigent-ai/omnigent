@@ -19,7 +19,6 @@
   "web/src/hooks/useConversations.ts": 6,
   "web/src/hooks/useCustomAgents.ts": 3,
   "web/src/hooks/useDefaultPolicies.ts": 3,
-  "web/src/hooks/useFactoryWatcher.tsx": 1,
   "web/src/hooks/useGitHubFastTrack.ts": 1,
   "web/src/hooks/useHarnessInventory.ts": 4,
   "web/src/hooks/useHostFilesystem.ts": 3,

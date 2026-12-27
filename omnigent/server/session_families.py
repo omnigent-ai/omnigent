@@ -21,6 +21,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationStore,
+    ProjectFence,
     family_pinned_label_key,
     family_representative,
     is_agent_created,
@@ -107,11 +108,19 @@ def require_sibling_destination(
 
 
 async def complete_sibling_creation(
-    conversations: ConversationStore, source_id: str, session_id: str, *, user_id: str | None
+    conversations: ConversationStore,
+    source_id: str,
+    session_id: str,
+    *,
+    user_id: str | None,
+    fence_project: ProjectFence = False,
 ) -> None:
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         await asyncio.to_thread(
-            conversations.add_new_sibling, source_id, session_id, user_id=user_id
+            conversations.add_new_sibling, source_id, session_id, user_id=user_id, **fence_options
         )
     except Exception:
         # No runner or fresh sandbox has been launched yet.
