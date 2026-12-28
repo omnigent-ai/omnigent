@@ -259,6 +259,9 @@ class FactoryInstructionsProvider:
     :param runtime: The server's :class:`~omnigent.factory.runtime.FactoryRuntime`.
     """
 
+    #: claude-sdk roles get the same Factory text as native ones, at client start.
+    for_sdk_harnesses = True
+
     def __init__(
         self, runtime: FactoryRuntime, *, spaces_on: Callable[[], bool] | None = None
     ) -> None:
