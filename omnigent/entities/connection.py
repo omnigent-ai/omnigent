@@ -48,3 +48,24 @@ class ProviderConnection:
             f"account_id={self.account_id!r}, secret={secret}, metadata={self.metadata!r}, "
             f"created_at={self.created_at}, updated_at={self.updated_at})"
         )
+
+
+@dataclasses.dataclass(frozen=True)
+class SourceConnection:
+    """A user's connected Jira, Linear or PagerDuty account.
+
+    :param user_id: The omnigent user id the connection belongs to.
+    :param account_id: The provider's id for the connected account.
+    :param instance: The stable id of the provider site or tenant the account belongs to.
+    :param site_url: The site's web address, where item links need one (Jira).
+    :param access_token: Decrypted access token, or ``None`` when the store
+        returned a metadata-only view or could not decrypt it.
+    :param token_expires_at: Unix epoch seconds the token expires at, or ``None``.
+    """
+
+    user_id: str
+    account_id: str
+    instance: str
+    site_url: str
+    access_token: str | None = dataclasses.field(repr=False)
+    token_expires_at: int | None

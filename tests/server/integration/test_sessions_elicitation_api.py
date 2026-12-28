@@ -1,21 +1,4 @@
-"""
-Integration tests for the elicitation REST API endpoints.
-
-Covers the ``GET`` and ``POST`` elicitation endpoints exercised as a
-standalone REST flow (no REPL, no SSE client). The companion file
-``test_sessions_elicitation_resolve_url.py`` covers the round-trip
-resolve path (park a real Future, resolve via URL, assert the hook
-returns the correct decision). This file fills the remaining gaps:
-
-- GET returns the correct pending-request shape (fields, types).
-- POST resolve for an already-resolved elicitation is idempotent (202).
-- GET after resolution returns ``status: "resolved"``.
-- GET/POST against a valid session with a nonexistent elicitation id.
-
-Uses the shared ``client`` fixture (real stores + mock LLM) and the
-``_park_permission_hook`` helper from the resolve-URL module to create
-real parked elicitations without duplicating the hook machinery.
-"""
+"""Guard real elicitation routes, parent answer claims and pending prompt lifecycle."""
 
 from __future__ import annotations
 
@@ -989,3 +972,60 @@ async def test_post_resolve_invalid_action_returns_422(
         json={"action": "yolo"},
     )
     assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.parametrize("source", ["claude-native", "claude-sdk"])
+async def test_router_claim_does_not_acknowledge_parent_answer(db_uri: str, source: str) -> None:
+    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+
+    async with question_family(db_uri, source) as family:
+        event = question_event(source, "Color?", ["Blue"])
+        await family.offer(event, source)
+        generation = pending_elicitations.snapshot_for(family.child_id, include_generation=True)[
+            0
+        ]["generation"]
+        handoff = _handoffs[(family.child_id, "question")]
+        with pending_elicitations.claim_answer(family.child_id, "question", generation) as claimed:
+            assert claimed
+            assert await family.answer() == {"error": "stale"}
+            assert family.answer_deliveries == []
+            assert _handoffs[(family.child_id, "question")].state == "active"
+        assert await family.answer() == {"status": "answered"}
+        assert len(family.answer_deliveries) == 1
+        assert family.answer_deliveries[0]["data"]["content"] == {"Color?": "Blue"}
+        assert handoff.state == "answered"
+        assert pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        # Re-open a distinct question for the router's subsequent accepted verdict.
+        event = question_event(source, "Shape?", ["Circle"])
+        event["elicitation_id"] = "next-question"
+        await family.offer(event, source)
+        generation = pending_elicitations.snapshot_for(family.child_id, include_generation=True)[
+            0
+        ]["generation"]
+        assert (
+            pending_elicitations.lookup("next-question", conversation_id=family.child_id)
+            is not None
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json={"outcome": "accepted"})
+            ),
+            base_url="http://runner",
+        ) as runner:
+            result = await _resolve_elicitation(
+                family.child_id,
+                {
+                    "elicitation_id": "next-question",
+                    "action": "accept",
+                    "content": {"Shape?": "Circle"},
+                },
+                None,
+                family.store,
+                generation=generation,
+                runner_client=runner,
+            )
+        assert result == "accepted"
+        assert (
+            pending_elicitations.lookup("next-question", conversation_id=family.child_id) is None
+        )
+        assert await family.answer() == {"error": "stale"}
