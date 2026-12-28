@@ -2634,6 +2634,42 @@ async def test_no_host_registry_records_failed_without_session() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "status"),
+    [
+        ("host_not_found", "failed"),
+        ("host_not_owned", "failed"),
+        # An existing sandbox is never used, so it counts as no host at all.
+        ("existing_sandbox", "skipped"),
+    ],
+)
+async def test_unset_host_is_called_offline_only_when_no_usable_host_is_connected(
+    refusal: str, status: str
+) -> None:
+    """A connected host the owner can't use is a fault to show, not an offline host."""
+    owner = "alice@example.com" if refusal == "host_not_owned" else None
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(user_id=owner, host_id=None, workspace=None)}
+    )
+    registry = FakeHostRegistry(online={"host_x"})
+    rows = {
+        "host_not_found": {},
+        "host_not_owned": {"host_x": _FakeHost("host_x", "bob@example.com")},
+        "existing_sandbox": {"host_x": _FakeHost("host_x", None, sandbox_provider="modal")},
+    }[refusal]
+    deps = _deps(store, host_store=FakeHostStore(rows), host_registry=registry)
+    if owner is not None:
+        # The connection says it's the owner's host; its row says otherwise.
+        registry.hosts = {"host_x": _FakeHost("host_x", owner)}
+
+    await _fire_legacy(deps, run_now=False)
+
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [
+        (status, "no_online_host")
+    ]
+
+
+@pytest.mark.asyncio
 async def test_unset_host_is_not_called_offline_when_a_host_connects_during_the_search() -> None:
     """A host that connects while the candidates are checked fails the run, not skips it."""
     store = FakeScheduledTaskStore(

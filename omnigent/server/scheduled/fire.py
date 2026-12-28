@@ -2663,11 +2663,15 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
             error_code="host_registry_unavailable",
         )
     candidates = _online_owner_hosts(deps, task)
+    # A connected host the owner can't use is a fault to show, not an offline host. An
+    # existing sandbox is never used, so it counts as no host.
+    refused_connected_host = False
     for host_id in candidates:
         try:
             await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
         except _CannotLaunchScheduledFire as exc:
             _logger.debug("scheduled fire: task %s skips host %s: %s", task.id, host_id, exc)
+            refused_connected_host |= exc.error_code != "existing_sandbox_not_allowed"
             continue
         if deps.host_registry.get(host_id) is not None:
             return host_id
@@ -2679,7 +2683,7 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
     raise _CannotLaunchScheduledFire(
         "no online host is available for the scheduled task owner",
         error_code="no_online_host",
-        offline_host=not connected_since,
+        offline_host=not (refused_connected_host or connected_since),
     )
 
 
