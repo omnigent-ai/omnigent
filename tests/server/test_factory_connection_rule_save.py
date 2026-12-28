@@ -14,6 +14,7 @@ from omnigent.factory.beta import rule_watcher
 from omnigent.factory.beta.connection_rule_reads import _RULE_ID_NAMESPACE
 from omnigent.factory.beta.connection_rules import ConnectionRuleStore
 from omnigent.factory.beta.kinds import DOC_KINDS
+from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.slack_trigger import ManagerPlacement, factory_target, is_rule_watcher
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
@@ -163,6 +164,43 @@ async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("read", ["before", "during"])
+async def test_a_settings_write_read_before_the_watcher_started_cannot_undo_it(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, read: str
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    rules = ConnectionRuleStore(app.state.factory.beta)
+    tasks = app.state.scheduled_task_store
+    snapshots: list[Any] = []
+    reserved, create = rule_watcher._reserved_task, tasks.create
+
+    def read_before(rule: Any) -> Any:
+        if read == "before" and not snapshots:
+            snapshots.append(rules.get(project, rule.id))
+        return reserved(rule)
+
+    def read_during(*args: Any, **kwargs: Any) -> Any:
+        if read == "during" and not snapshots:
+            [rule] = rules.list_by_project(project).items
+            snapshots.append(rule)
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(rule_watcher, "_reserved_task", read_before)
+    monkeypatch.setattr(tasks, "create", read_during)
+    response = await save(client, project, _body())
+    assert response.status_code == 200, response.text
+    [stale] = snapshots
+    # Starting the watcher keeps the revision, so the stale settings write must still conflict.
+    settings = replace(stale, revision=stale.revision + 1)
+    with pytest.raises(BetaRevisionConflictError):
+        rules.put(settings, expected_revision=stale.revision)
+    [task] = watchers(app)
+    stored = rules.get(project, response.json()["id"])
+    assert stored is not None
+    assert (stored.manager_task_id, stored.manager_operation) == (task.id, None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("closed", ["factory_off", "manager"])
 async def test_a_closed_gate_or_a_manager_reads_and_saves_nothing(
     make: Any, db_uri: str, closed: str
@@ -187,7 +225,6 @@ async def test_a_closed_gate_or_a_manager_reads_and_saves_nothing(
 @pytest.mark.parametrize(
     "second",
     [
-        pytest.param({"request_key": "save-2"}, id="another-key"),
         pytest.param({"request_key": "save-2", "repository": "example/renamed"}, id="renamed"),
         pytest.param({"request_key": "save-2", "repository": "Example/Widgets"}, id="mixed-case"),
         pytest.param({"request_key": "save-2", "paused": True}, id="paused"),

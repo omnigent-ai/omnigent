@@ -172,7 +172,7 @@ class ConnectionRuleStore:
         expected_revision: int | None,
         previous: ConnectionRule | None = None,
     ) -> bool:
-        """Insert with no expected revision, or replace exactly the revision read.
+        """Insert with no expected revision, or replace exactly the revision and watcher read.
 
         Given *previous*, the rule as read, only *rule*'s watcher fields are written, at the
         same revision, and only while the stored ones are still *previous*'s.
@@ -214,8 +214,11 @@ class ConnectionRuleStore:
             "connection_rule",
             rule.id,
             lambda _current: stored,
+            # Watcher writes keep the revision, so a snapshot read before one must also conflict.
             matches=lambda current: (
-                current.get("v") == 1 and current.get("revision") == expected_revision
+                current.get("v") == 1
+                and current.get("revision") == expected_revision
+                and all(current.get(name) == stored.get(name) for name in _WATCHER_FIELDS)
             ),
             conflict_message="The connection rule changed; read it again",
         )
