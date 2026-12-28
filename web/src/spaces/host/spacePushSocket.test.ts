@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Guards shared Space push subscriptions, recovery, and terminal shutdown. The owner key and URL are injected.
-vi.mock("../api/spaceApi", () => ({ spaceRoutingKey: () => undefined }));
-vi.mock("@/lib/host", () => ({ resolveWebSocketUrl: (path: string) => path }));
 
+import { noteRoutingKey, spaceRoutingKey } from "../api/spaceApi";
 import {
   HEARTBEAT_DEAD_MS,
   PARK_AFTER_HIDDEN_MS,
@@ -20,7 +19,7 @@ const KEY_B = "fedcba9876543210fedcba9876543210";
 class FakeSocket implements SpacePushSocket {
   onopen: ((event: unknown) => void) | null = null;
   onmessage: ((event: { data: unknown }) => void) | null = null;
-  onclose: ((event: { code: number }) => void) | null = null;
+  onclose: ((event: { code: number; reason?: string }) => void) | null = null;
   onerror: ((event: unknown) => void) | null = null;
   readonly sent: Record<string, unknown>[] = [];
   readonly closes: number[] = [];
@@ -37,8 +36,8 @@ class FakeSocket implements SpacePushSocket {
   receive(frame: unknown): void {
     this.onmessage?.({ data: JSON.stringify(frame) });
   }
-  drop(code: number): void {
-    this.onclose?.({ code });
+  drop(code: number, reason?: string): void {
+    this.onclose?.({ code, reason });
   }
   /** The subscribes this socket sent, most recent last. */
   subscribes(): Record<string, unknown>[] {
@@ -71,7 +70,11 @@ describe("parseSpacePushFrame", () => {
       parseSpacePushFrame(
         JSON.stringify({ type: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } }),
       ),
-    ).toEqual({ kind: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } });
+    ).toEqual({
+      kind: "snapshot",
+      collections: { cards: [{ id: "a", version: "1" }] },
+      partial: false,
+    });
     expect(
       parseSpacePushFrame(
         JSON.stringify({
@@ -171,8 +174,15 @@ describe("SpacePushHub", () => {
 
     lastSocket().receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } });
     expect(log.live).toEqual([true]);
+    // A later reconciliation of one collection reaches the frames marked partial.
+    lastSocket().receive({
+      type: "snapshot",
+      collections: { cards: [{ id: "a", version: "2" }] },
+      partial: true,
+    });
     expect(log.frames).toEqual([
-      { kind: "snapshot", collections: { cards: [{ id: "a", version: "1" }] } },
+      { kind: "snapshot", collections: { cards: [{ id: "a", version: "1" }] }, partial: false },
+      { kind: "snapshot", collections: { cards: [{ id: "a", version: "2" }] }, partial: true },
     ]);
   });
 
@@ -240,6 +250,7 @@ describe("SpacePushHub", () => {
     expect(joined.frames.at(-1)).toEqual({
       kind: "snapshot",
       collections: { cards: [{ id: "a", version: "2" }] },
+      partial: false,
     });
     hidden?.release();
   });
@@ -269,7 +280,11 @@ describe("SpacePushHub", () => {
       collections: [{ name: "cards", limit: 50 }],
     });
     lastSocket().receive({ type: "snapshot", collections: { cards: [{ id: "a", version: "2" }] } });
-    const expected = { kind: "snapshot", collections: { cards: [{ id: "a", version: "2" }] } };
+    const expected = {
+      kind: "snapshot",
+      collections: { cards: [{ id: "a", version: "2" }] },
+      partial: false,
+    };
     expect(first.frames.at(-1)).toEqual(expected);
     expect(second.frames.at(-1)).toEqual(expected);
     expect(first.live.at(-1)).toBe(true);
@@ -377,6 +392,7 @@ describe("SpacePushHub", () => {
     expect(log.frames.at(-1)).toEqual({
       kind: "snapshot",
       collections: { cards: [{ id: "a", version: "3" }] },
+      partial: false,
     });
     expect(log.live.at(-1)).toBe(true);
   });
@@ -422,6 +438,64 @@ describe("SpacePushHub", () => {
 
     hub.subscribe("app-1", { revisionId: "r1", hidden: false }, listenerLog().listener);
     expect(opened).toHaveLength(1);
+  });
+
+  it("waits on a replaced revision without refusing the space, and reconnects for the new one", async () => {
+    const log = listenerLog();
+    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, log.listener);
+    lastSocket().open();
+    lastSocket().receive({ type: "snapshot", collections: {} });
+    lastSocket().drop(4412, "r1");
+
+    expect(log.live.at(-1)).toBe(false);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(opened).toHaveLength(1);
+    // Another frame of the old revision opens nothing; a frame of the new one does.
+    hub.subscribe("app-1", { revisionId: "r1", hidden: false }, listenerLog().listener);
+    expect(opened).toHaveLength(1);
+    hub.subscribe("app-1", { revisionId: "r2", hidden: false }, listenerLog().listener);
+    expect(opened).toHaveLength(2);
+    lastSocket().open();
+    expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r2" });
+
+    // A frame of r3 subscribes on the open socket before the close refusing r2 arrives: the close
+    // names r2, so the channel, already on r3, reconnects with it.
+    hub.subscribe("app-1", { revisionId: "r3", hidden: false }, listenerLog().listener);
+    lastSocket().drop(4412, "r2");
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(opened).toHaveLength(3);
+    lastSocket().open();
+    expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r3" });
+
+    // r3's snapshot retires the refusal of r2. The frames still subscribed keep the channel, so a
+    // rollback to r2 moves it there, and a later drop reconnects with r2.
+    lastSocket().receive({ type: "snapshot", collections: {} });
+    hub.subscribe("app-1", { revisionId: "r2", hidden: false }, listenerLog().listener);
+    expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r2" });
+    lastSocket().drop(1006);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(opened).toHaveLength(4);
+    lastSocket().open();
+    expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r2" });
+
+    // A close refusing r2 arrives after r4 joined, so a retry is scheduled; a stale r2 frame joins
+    // before it fires, so the retry connects nothing. A later r4 frame still connects.
+    hub.subscribe("app-1", { revisionId: "r4", hidden: false }, listenerLog().listener);
+    lastSocket().drop(4412, "r2");
+    hub.subscribe("app-1", { revisionId: "r2", hidden: false }, listenerLog().listener);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(opened).toHaveLength(4);
+    const recovered = listenerLog();
+    hub.subscribe("app-1", { revisionId: "r4", hidden: false }, recovered.listener);
+    expect(opened).toHaveLength(5);
+    lastSocket().open();
+    expect(lastSocket().subscribes().at(-1)).toMatchObject({ revision_id: "r4" });
+    // The reconnect works: its snapshot reaches the frames, which are live again.
+    lastSocket().receive({ type: "snapshot", collections: { cards: [] } });
+    for (const subscriber of [recovered, log]) {
+      expect(subscriber.frames.at(-1)).toMatchObject({ kind: "snapshot" });
+      expect(subscriber.live.at(-1)).toBe(true);
+    }
   });
 
   it("ends push on a revoked frame, passing a resync to the frames and reconnecting nothing", async () => {
@@ -480,9 +554,18 @@ describe("SpacePushHub", () => {
     visible?.release();
   });
 
-  it("reconnects at once with the same key and collections when the space moved, then backs off if that fails", async () => {
+  it("reconnects at once with the new key and same collections when the space moved, then backs off if that fails", async () => {
+    noteRoutingKey("moving", KEY);
+    hub = new SpacePushHub({
+      url: (appId, key) => `ws://test/${appId}?key=${key}`,
+      open: (url) => {
+        const socket = new FakeSocket();
+        opened.push({ url, socket });
+        return socket;
+      },
+    });
     const subscription = hub.subscribe(
-      "app-1",
+      "moving",
       { revisionId: "r1", hidden: false },
       listenerLog().listener,
     );
@@ -491,10 +574,10 @@ describe("SpacePushHub", () => {
     first.open();
     first.receive({ type: "snapshot", collections: {} });
 
-    first.drop(4409);
+    first.drop(4409, KEY_B);
     await vi.advanceTimersByTimeAsync(500);
     expect(opened).toHaveLength(2);
-    expect(opened[1]?.url).toBe(`ws://test/app-1?key=${KEY}`);
+    expect(opened[1]?.url).toBe(`ws://test/moving?key=${KEY_B}`);
     const moved = lastSocket();
     moved.open();
     expect(moved.sent).toEqual([
@@ -502,7 +585,8 @@ describe("SpacePushHub", () => {
     ]);
 
     // The prompt reconnect failed before a snapshot: this drop follows the ordinary backoff.
-    moved.drop(4409);
+    moved.drop(4409, "invalid");
+    expect(spaceRoutingKey("moving")).toBe(KEY_B);
     await vi.advanceTimersByTimeAsync(500);
     expect(opened).toHaveLength(3);
     expect(moved.closes).toEqual([]);

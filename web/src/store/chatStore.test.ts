@@ -2,6 +2,7 @@
 import { useRunnerHealth } from "@/hooks/useRunnerHealth";
 import { useSessionJournal } from "@/hooks/useSessionJournal";
 import { journalEntry, journalPage } from "@/test/journalFixtures";
+import * as answeredSessionRefresh from "@/lib/answeredSessionRefresh";
 import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
@@ -40,12 +41,13 @@ import type {
 import {
   setOmnigentHostConfig,
   type OmnigentAnalyticsEvent,
+  type OmnigentBackgroundTaskKind,
   type OmnigentInteractionKind,
 } from "@/lib/host";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import {
-  ACK_SETTLE_MS,
+  SUBMIT_TIMEOUT_MS,
   getLocalElicitationResolutions,
   observeSessionPendingCounts,
 } from "@/lib/localElicitationResolutions";
@@ -79,9 +81,9 @@ import {
   rememberUnsentSend,
 } from "@/lib/unsentSends";
 import { QueryClientProvider, QueryObserver } from "@tanstack/react-query";
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
-import { toast } from "sonner";
+import { Toaster, toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS,
@@ -106,9 +108,11 @@ import {
   startStreamPump,
   takeFailedSendDraft,
   useChatStore,
+  type ChatState,
   type ConversationState,
   type FrameScheduler,
   type PendingUserMessage,
+  type QueuedMessage,
 } from "./chatStore";
 import { conversationRegistry } from "./conversationRegistry";
 import { markSessionCreated, resetInteractionTelemetryForTests } from "./interactionTelemetry";
@@ -2649,6 +2653,17 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(useChatStore.getState().claudePermissionMode).toBe("auto");
     });
 
+    it("hides the picker when the live mode is reported unknown", () => {
+      // The unreadable-footer debounce maps to the state a reload shows.
+      useChatStore.setState({ conversationId: "conv_abc", claudePermissionMode: "auto" });
+      handleSessionEvent({
+        type: "session_permission_mode",
+        conversationId: "conv_abc",
+        permissionMode: "unknown",
+      });
+      expect(useChatStore.getState().claudePermissionMode).toBe("");
+    });
+
     it("ignores a permission-mode event from a different session", () => {
       // A late frame from an aborted stream must not retarget the open chat.
       useChatStore.setState({ conversationId: "conv_open", claudePermissionMode: "default" });
@@ -4071,6 +4086,67 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       handleSessionEvent({ type: "session_interrupted", requestedAt: 0 });
       expect(useChatStore.getState().activeResponse).toBeNull();
     });
+
+    it("ignores a stop that names an older turn while a newer turn is active", () => {
+      // Stop A's ack arrived after turn B started: it must not cancel B.
+      useChatStore.setState({
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null },
+      });
+
+      handleSessionEvent({
+        type: "session_interrupted",
+        requestedAt: 0,
+        responseId: "resp_a",
+      });
+
+      expect(useChatStore.getState().activeResponse).toEqual({
+        responseId: "resp_b",
+        state: "streaming",
+        error: null,
+      });
+      expect(useChatStore.getState().interruptedResponseIds).toEqual(["resp_a"]);
+    });
+
+    it("cancels the active turn when the stop names it", () => {
+      useChatStore.setState({
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null },
+      });
+
+      handleSessionEvent({
+        type: "session_interrupted",
+        requestedAt: 0,
+        responseId: "resp_b",
+      });
+
+      expect(useChatStore.getState().activeResponse?.state).toBe("cancelled");
+    });
+
+    it.each([
+      {
+        case: "names no turn",
+        activeResponse: { responseId: "resp_b", state: "streaming", error: null } as const,
+        responseId: undefined,
+        expectedResponseId: "resp_b",
+      },
+      {
+        case: "finds no active turn",
+        activeResponse: null,
+        responseId: "resp_a",
+        expectedResponseId: "resp_a",
+      },
+    ])(
+      "keeps the event's meaning when the stop $case",
+      ({ activeResponse, responseId, expectedResponseId }) => {
+        useChatStore.setState({ activeResponse });
+
+        handleSessionEvent({ type: "session_interrupted", requestedAt: 0, responseId });
+
+        expect(useChatStore.getState().activeResponse).toMatchObject({
+          responseId: expectedResponseId,
+          state: "cancelled",
+        });
+      },
+    );
   });
 
   describe("response.completed / response.failed (context ring)", () => {
@@ -5017,6 +5093,60 @@ describe("chatStore — submitApproval", () => {
     expect(getAskUserQuestionDraft("elic_ask", regionSignature)).toBeUndefined();
   });
 
+  it("keeps a competing answer pending and refreshes its snapshot without clearing the draft", async () => {
+    const sid = "conv_answer_race";
+    const eid = "elic_answer_race";
+    seedSession(sid, []);
+    seedPendingElicitations(sid, [
+      {
+        type: "response.elicitation_request",
+        elicitation_id: eid,
+        params: {
+          mode: "form",
+          message: "Choose a region",
+          requestedSchema: {},
+          phase: "tool_call",
+        },
+      },
+    ]);
+    await useChatStore.getState().switchTo(sid);
+    saveRegionDraft(eid);
+    const snapshots: string[] = [];
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input);
+      if (url.endsWith(`/elicitations/${eid}/resolve`)) {
+        return mockResponse(
+          { error: { code: "parent_answer_in_flight", retryable: true } },
+          { ok: false, status: 409 },
+        );
+      }
+      if (url.includes(`/v1/sessions/${sid}?`) && init?.method !== "POST") snapshots.push(url);
+      return defaultFetchHandler(input, init);
+    });
+    toast.dismiss();
+    const view = render(createElement(Toaster));
+    onTestFinished(() => {
+      view.unmount();
+      toast.dismiss();
+    });
+    await useChatStore.getState().submitApproval(eid, "accept");
+    expect(
+      useChatStore
+        .getState()
+        .blocks.find((b) => b.type === "elicitation" && b.elicitationId === eid),
+    ).toMatchObject({ status: "pending", response: null });
+    expect(getLocalElicitationResolutions().answeredElicitationIds.has(eid)).toBe(false);
+    expect(getAskUserQuestionDraft(eid, regionSignature)?.customInputs).toEqual({
+      "Pick a region": "eu-west",
+    });
+    expect(snapshots.some((url) => url.includes("include_items=false"))).toBe(true);
+    expect(
+      await screen.findByText(
+        "Another answer to this prompt is being delivered. Reload if it's still pending.",
+      ),
+    ).toBeInTheDocument();
+  });
+
   it("posts the verdict to the elicitation resolve URL and optimistically marks responded", async () => {
     useChatStore.setState({
       conversationId: "conv_abc",
@@ -5147,6 +5277,41 @@ describe("chatStore — submitApproval", () => {
     const childBlock = child.get().blocks[0];
     expect(childBlock?.type === "elicitation" && childBlock.status).toBe("responded");
     expect(useChatStore.getState().blocks).toHaveLength(0);
+  });
+
+  it("re-reads the answered session and its ancestors once the server acknowledges the answer", async () => {
+    const refresh = vi
+      .spyOn(answeredSessionRefresh, "refreshAnsweredSessions")
+      .mockResolvedValue(undefined);
+    onTestFinished(() => refresh.mockRestore());
+    client.setQueryData(["session", "conv_child"], {
+      id: "conv_child",
+      parentSessionId: "conv_parent",
+    });
+    useChatStore.setState({
+      conversationId: "conv_child",
+      blocks: [elicitationBlock("elic_child_answer")],
+    });
+
+    await useChatStore.getState().submitApproval("elic_child_answer", "accept");
+
+    expect(refresh).toHaveBeenCalledWith(client, ["conv_child", "conv_parent"]);
+  });
+
+  it("leaves the sessions as they are when the answer is not acknowledged", async () => {
+    const refresh = vi
+      .spyOn(answeredSessionRefresh, "refreshAnsweredSessions")
+      .mockResolvedValue(undefined);
+    onTestFinished(() => refresh.mockRestore());
+    useChatStore.setState({
+      conversationId: "conv_unsent",
+      blocks: [elicitationBlock("elic_unsent")],
+    });
+    fetchMock.mockImplementationOnce(() => mockResponse({}, { ok: false, status: 500 }));
+
+    await useChatStore.getState().submitApproval("elic_unsent", "accept");
+
+    expect(refresh).not.toHaveBeenCalled();
   });
 
   it("rolls back to 'pending' when the network call fails", async () => {
@@ -7167,6 +7332,21 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       });
     };
     seedSession(id, []);
+    // The host task each status reconcile runs in, to tell a timer tick from the shown-tab catch-up.
+    let currentTask: OmnigentBackgroundTaskKind | null = null;
+    const statusTasks: (OmnigentBackgroundTaskKind | null)[] = [];
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        const previousTask = currentTask;
+        currentTask = kind;
+        try {
+          task();
+        } finally {
+          currentTask = previousTask;
+        }
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
     const sinks = routeStreamOpens();
     const route = fetchMock.getMockImplementation()!;
     let resolveInfo!: (response: Response) => void;
@@ -7175,6 +7355,8 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     });
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (new URL(url, "http://test").pathname === `/v1/sessions/${id}`)
+        statusTasks.push(currentTask);
       if (url === "/v1/info")
         return deferred
           ? infoResponse
@@ -7243,6 +7425,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       expect(fetchMock.mock.calls.filter(([url]) => String(url) === "/v1/info")).toHaveLength(1);
     }
     const before = counts();
+    statusTasks.length = 0;
     await act(async () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 75_000);
     });
@@ -7253,11 +7436,15 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(counts().map((count, index) => count - before[index])).toEqual(
       reducedPolling ? [1, 1, 1] : [7, 1, 6],
     );
+    // A paused tab's catch-up on being shown is a focus refresh; a tick that keeps running is a poll.
+    expect(statusTasks).toEqual([reducedPolling ? "focus_refresh" : "poll"]);
     const caughtUp = counts();
+    statusTasks.length = 0;
     await act(async () => {
       await advanceWithHeartbeats(() => sinks.at(-1)!, 60_000);
     });
     expect(counts().map((count, index) => count - caughtUp[index])).toEqual([6, 1, 6]);
+    expect(statusTasks).toEqual(["poll"]);
   };
   it.each([true, false])(
     "uses the hidden-tab polling policy with reduced_ui_polling=%s",
@@ -8944,6 +9131,53 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(bound.get().sessionStatus).toBe("idle");
     expect(useChatStore.getState().sessionStatus).toBe("idle");
 
+    controller.abort();
+    await drainAsync(2);
+    await loop;
+  });
+
+  it("runs the active-session status reconcile tick as a poll host task", async () => {
+    seedSession("conv_status_poll_host", []);
+    const sink = pushableStream();
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/conv_status_poll_host/stream") {
+        init?.signal?.addEventListener("abort", () =>
+          sink.error(new DOMException("aborted", "AbortError")),
+        );
+        return mockResponse(null, { bodyStream: sink.stream });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const kinds: string[] = [];
+    setOmnigentHostConfig({
+      runBackgroundTask: (kind, task) => {
+        kinds.push(kind);
+        task();
+      },
+    });
+    onTestFinished(() => setOmnigentHostConfig({}));
+    const controller = new AbortController();
+    const bound = bindConversationForTest("conv_status_poll_host", {
+      abortController: controller,
+      sessionStatus: "running",
+      status: "idle",
+      activeResponse: {
+        responseId: "resp_status_poll",
+        state: "completed",
+        error: null,
+        completedAt: Date.now(),
+      },
+    });
+
+    const loop = startStreamPump("conv_status_poll_host", controller, bound.set, bound.get);
+    await drainAsync();
+    expect(kinds).toEqual([]);
+
+    await advanceWithHeartbeats(sink, ACTIVE_SESSION_STATUS_RECONCILE_INTERVAL_MS);
+    await drainAsync();
+
+    expect(kinds).toEqual(["poll"]);
     controller.abort();
     await drainAsync(2);
     await loop;
@@ -15094,6 +15328,159 @@ describe("chatStore — client-side message queue", () => {
     expect(sendSpy).toHaveBeenCalledTimes(2);
   });
 
+  describe("interruptAndSendQueuedMessage", () => {
+    function seedRunningTurnWithQueue(answerInterrupt: () => Promise<Response>) {
+      const sendSpy = vi.fn().mockResolvedValue(undefined);
+      const interrupts: unknown[] = [];
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url === "/v1/sessions/conv_abc/events" && init?.method === "POST") {
+          interrupts.push(JSON.parse(String(init.body)));
+          return answerInterrupt();
+        }
+        return defaultFetchHandler(input, init);
+      });
+      useChatStore.setState({
+        conversationId: "conv_abc",
+        boundAgentId: "agent_xyz",
+        status: "idle",
+        sessionStatus: "running",
+        send: sendSpy,
+        queuedMessages: [
+          { queueId: "q_1", text: "keep researching", conversationId: "conv_abc" },
+          { queueId: "o_1", text: "other chat", conversationId: "conv_other" },
+          { queueId: "q_2", text: "no, don't do that", conversationId: "conv_abc" },
+        ],
+      });
+      return { sendSpy, interrupts };
+    }
+
+    it("stops the running turn, then sends the chosen message ahead of the queue", async () => {
+      let answer: (response: Response) => void = () => {};
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(
+        () =>
+          new Promise<Response>((resolve) => {
+            answer = resolve;
+          }),
+      );
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      // It heads its conversation's queue; nothing is sent until the turn stops.
+      expect(useChatStore.getState().queuedMessages.map((m) => m.queueId)).toEqual([
+        "q_2",
+        "o_1",
+        "q_1",
+      ]);
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      expect(interrupts).toEqual([{ type: "interrupt", data: {} }]);
+      useChatStore.getState().maybeFlushQueuedHead();
+      expect(sendSpy).not.toHaveBeenCalled();
+
+      answer(mockResponse({ queued: false }));
+      await vi.waitFor(() => expect(useChatStore.getState().sessionStatus).toBe("idle"));
+      // The composer's idle flush (ChatPage's effect) sends the head first.
+      useChatStore.getState().maybeFlushQueuedHead();
+      expect(sendSpy).toHaveBeenCalledTimes(1);
+      expect(sendSpy.mock.calls[0]!.slice(0, 2)).toEqual(["no, don't do that", "agent_xyz"]);
+      expect(useChatStore.getState().queuedMessages.map((m) => m.queueId)).toEqual(["o_1", "q_1"]);
+    });
+
+    it("leaves the message at the head of the queue when the stop is refused", async () => {
+      const toastError = vi.spyOn(toast, "error").mockReturnValue("stop-refused");
+      onTestFinished(() => toastError.mockRestore());
+      const { sendSpy } = seedRunningTurnWithQueue(async () =>
+        mockResponse({ error: { code: "conflict", message: "busy" } }, { ok: false, status: 409 }),
+      );
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      expect(useChatStore.getState().stopRequested).toBe(true);
+      await vi.waitFor(() => expect(toastError).toHaveBeenCalledOnce());
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      // The agent keeps working, so the message waits, first in line, for the turn to end.
+      expect(useChatStore.getState().sessionStatus).toBe("running");
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages[0]!.queueId).toBe("q_2");
+    });
+
+    it("sends right away when no turn is running", () => {
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      useChatStore.setState({ sessionStatus: "waiting" });
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      // Background work alone isn't a turn to stop; the message goes now.
+      expect(interrupts).toEqual([]);
+      expect(useChatStore.getState().stopRequested).toBe(false);
+      expect(sendSpy.mock.calls.map((c) => c[0])).toEqual(["no, don't do that"]);
+    });
+
+    const held = (patch: Partial<QueuedMessage>) => (s: ChatState) => ({
+      queuedMessages: s.queuedMessages.map((m) => (m.queueId === "q_1" ? { ...m, ...patch } : m)),
+    });
+    it.each<[string, (s: ChatState) => Partial<ChatState>]>([
+      ["a queued message waits for its host", held({ waitingForHost: true })],
+      [
+        "a queued message waits out a rate limit",
+        held({ rateLimit: { retries: 1, order: 0, resendAt: Date.now() + 60_000 } }),
+      ],
+      [
+        "an earlier message a rate limit refused waits for its Retry",
+        held({ requiresRetry: true, rateLimit: { retries: 0, order: 0, resendAt: null } }),
+      ],
+      [
+        "the first message is still held for startup",
+        () => ({
+          status: "streaming",
+          pendingUserMessages: [
+            {
+              tempId: "pend_held",
+              content: [{ type: "input_text", text: "held" }],
+              initialDraft: { text: "held", files: [] },
+              createdAtS: 0,
+            },
+          ],
+        }),
+      ],
+      ["a stop is already on its way", () => ({ stopRequested: true })],
+      [
+        "the message itself needs its Retry",
+        (s) => ({
+          queuedMessages: s.queuedMessages.map((m) =>
+            m.queueId === "q_2" ? { ...m, requiresRetry: true } : m,
+          ),
+        }),
+      ],
+    ])("leaves the turn running and the queue as it was when %s", (_case, hold) => {
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      useChatStore.setState(hold);
+      const before = useChatStore.getState().queuedMessages;
+
+      useChatStore.getState().interruptAndSendQueuedMessage("q_2");
+      // Stopping now would send nothing: the held queue couldn't drain.
+      expect(interrupts).toEqual([]);
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toEqual(before);
+    });
+
+    it("gets no queue id for a message the idle flush already sent", () => {
+      const { sendSpy } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      useChatStore.setState({ sessionStatus: "idle", queuedMessages: [] });
+      expect(useChatStore.getState().enqueueMessage("right away")).toBeNull();
+      expect(sendSpy.mock.calls.map((c) => c[0])).toEqual(["right away"]);
+      useChatStore.setState({ sessionStatus: "running" });
+      expect(useChatStore.getState().enqueueMessage("later")).toEqual(expect.any(String));
+    });
+
+    it("ignores a message queued for another conversation", () => {
+      const { sendSpy, interrupts } = seedRunningTurnWithQueue(async () => mockResponse({}));
+      const before = useChatStore.getState().queuedMessages;
+      useChatStore.getState().interruptAndSendQueuedMessage("o_1");
+      expect(interrupts).toEqual([]);
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(useChatStore.getState().queuedMessages).toEqual(before);
+      expect(useChatStore.getState().sessionStatus).toBe("running");
+    });
+  });
+
   it("steerAllQueuedMessages leaves the queue intact without an agent", () => {
     const sendSpy = vi.fn();
     const queuedMessages = [{ queueId: "q_1", text: "keep me", conversationId: "conv_abc" }];
@@ -18817,9 +19204,11 @@ describe("chatStore — sidebar holds for submitted verdicts", () => {
     const retry = useChatStore.getState().submitApproval("elic_retry", "accept");
     finishes[0]?.(mockResponse({ queued: false }, init));
     await earlier;
-    vi.advanceTimersByTime(ACK_SETTLE_MS);
-
+    vi.advanceTimersByTime(SUBMIT_TIMEOUT_MS - 1);
     expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_retry")).toBe(true);
+    vi.advanceTimersByTime(1);
+    expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_retry")).toBe(false);
+
     finishes[1]?.(mockResponse({ queued: false }, { ok: true, status: 202 }));
     await retry;
   });

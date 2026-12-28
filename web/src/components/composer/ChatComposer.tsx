@@ -34,6 +34,7 @@ import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
   isComposerAltNewlineKey,
+  isComposerInterruptSendKey,
   isComposerSendKey,
   isComposerSteerAllKey,
 } from "@/lib/composerSendShortcutPreferences";
@@ -85,6 +86,8 @@ export interface ComposerKeyIntent {
   shouldSubmitFromKeyboard: boolean;
   shouldPreferSendOverCompletion: boolean;
   shouldSteerAllFromKeyboard: boolean;
+  /** Mod+Alt+Enter: stop the running turn and send the draft first. */
+  shouldInterruptAndSendFromKeyboard: boolean;
 }
 
 /** Input props for a composer that only ever renders today's textarea. */
@@ -466,7 +469,16 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
     insertComposerText(event.currentTarget, "\n");
     return;
   }
-  if (keyboard.preventsKeyboardSubmit && event.key === "Enter") return;
+  // On a touch or narrow layout plain Enter stays a newline; an attached
+  // keyboard's Cmd/Ctrl+Enter chords still reach the send logic below.
+  if (
+    keyboard.preventsKeyboardSubmit &&
+    event.key === "Enter" &&
+    !event.metaKey &&
+    !event.ctrlKey
+  ) {
+    return;
+  }
   const insertNewline =
     event.key === "Enter" &&
     (event.shiftKey || keyboard.submitWithModEnter) &&
@@ -490,8 +502,10 @@ function handleComposerKeyDown<Event extends ComposerKeyboardEvent>(
   );
   onKeyDown?.(event, {
     shouldSubmitFromKeyboard,
-    shouldPreferSendOverCompletion: keyboard.submitWithModEnter && shouldSubmitFromKeyboard,
+    shouldPreferSendOverCompletion:
+      (keyboard.submitWithModEnter || keyboard.preventsKeyboardSubmit) && shouldSubmitFromKeyboard,
     shouldSteerAllFromKeyboard,
+    shouldInterruptAndSendFromKeyboard: isComposerInterruptSendKey(keyEvent),
   });
   if (event.defaultPrevented) return;
   const edit = listStartEdit ?? listEdit;

@@ -795,7 +795,7 @@ describe("template prefill", () => {
 
 describe("row actions", () => {
   it.each([
-    [new ScheduledTaskApiError("conflict", 409, "CONFLICT"), "This run is already in progress"],
+    [new ScheduledTaskApiError("conflict", 409, "CONFLICT"), "This run is already in progress."],
     [new ScheduledTaskApiError("server error", 503, null), "Couldn't start the run"],
     [new TypeError("Failed to fetch"), "Couldn't start the run"],
   ])("shows Run now feedback for %s", (error, message) => {

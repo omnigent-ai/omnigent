@@ -14,11 +14,11 @@ import {
 import { Tabs, TabsList } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
 
+import { HIDDEN_LAYER } from "../hiddenLayer";
 import { TabStripScroller } from "../TabStripScroller";
 import type { TabStripWidth } from "../workspaceTabs/useTabStripWidth";
 import type { TabId } from "../workspaceTabs/workspacePlace";
 import { TAB_GAP } from "../workspaceTabs/tabStripWidth";
-import { useStripControlsWidth } from "./stripControlsWidth";
 import { StripDragContext, type StripDragOut, StripEntryDragKeyContext } from "./stripDrag";
 import { TAB_STRIP_MOTION, tabStripMotionStyle } from "./tabStripMotion";
 import { StripEntryMotionContext, useTabStripPresence } from "./useTabStripPresence";
@@ -68,7 +68,6 @@ export function WorkspaceSidebarFrame({
   trailing,
   banner,
   contentRef,
-  onControlsWidth,
   children,
 }: {
   stripWidth: TabStripWidth;
@@ -85,12 +84,9 @@ export function WorkspaceSidebarFrame({
   /** Between the strip and the content, such as a notice about the selected tab. */
   banner?: ReactNode;
   contentRef?: RefObject<HTMLDivElement | null>;
-  /** Told the sidebar width at which the strip's fixed controls, such as Collapse, just fit. */
-  onControlsWidth?: (width: number) => void;
   /** The tabs' content: a `WorkspaceSidebarTabPanel` each, and anything shown over them. */
   children: ReactNode;
 }) {
-  useStripControlsWidth(stripWidth.areaRef, onControlsWidth);
   return (
     <>
       <div
@@ -242,7 +238,7 @@ export function WorkspaceSidebarTabPanel({
         "flex min-h-0 flex-1 flex-col",
         // Not display:none: hidden rows would measure 0px and collapse
         // a virtualized tree's height, losing its scroll position.
-        !selected && "invisible absolute inset-0",
+        !selected && `${HIDDEN_LAYER} absolute inset-0`,
       )}
     >
       {children}

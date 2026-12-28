@@ -16,7 +16,7 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
@@ -32,6 +32,7 @@ from omnigent.factory.ticket_store import (
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
 )
+from omnigent.factory.work_rules import approval_id_input
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
@@ -97,6 +98,25 @@ class TicketCreate(BaseModel):
     stage_id: Id | None = None
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
+    source_ticket_id: Id | None = Field(
+        default=None,
+        description=(
+            "Optional same-project source ticket for a follow-up (Editor required). "
+            "It is linked as related; follow_up_for selects requester and owner. "
+            "No source labels or approvals are copied; the actual filer stays in the audit."
+        ),
+    )
+    follow_up_for: Literal["source_owner", "caller"] | None = Field(
+        default=None,
+        description=(
+            "With source_ticket_id: source_owner attributes an autonomous follow-up to the "
+            "source owner; caller attributes a deliberately requested follow-up to the current "
+            "person. Defaults to source_owner for agent calls and caller for direct human calls. "
+            "Direct human calls must use caller. An agent acting on an explicit human "
+            "request must select caller (the person this session acts for). "
+            "Approval rules use the chosen requester; audit and permissions keep the caller."
+        ),
+    )
     external_ref: str | None = Field(
         default=None,
         min_length=1,
@@ -117,10 +137,27 @@ class TicketEdit(BaseModel):
         default_factory=list,
         max_length=tickets.LABELS_MAX,
         description="Labels to add, replacing same-key ones, applied to the labels as they are.",
+        examples=[[{"key": "needs-human", "value": "Choose the wording"}]],
     )
     remove_labels: list[Key] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] | None = Field(default=None, max_length=RELATED_IDS_MAX)
-    comment: str | None = Field(default=None, min_length=1, max_length=tickets.COMMENT_MAX_CHARS)
+    comment: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=tickets.COMMENT_MAX_CHARS,
+        description="For a needs-human ask, the exact question with an @mention of who decides.",
+        examples=[
+            "@owner@example.com Which wording should we use? Waiting: release notes. "
+            "Meanwhile: review the tests."
+        ],
+    )
+    ask_options: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional choices for a new question ask: 2–6 unique, one-line, trimmed "
+            "strings of 1–120 code points, without @ or control or invisible characters."
+        ),
+    )
     audience: Audience | None = Field(default=None, description=_AUDIENCE)
     final: StrictBool = Field(default=False, description=_FINAL)
     outputs: list[Output] = Field(
@@ -140,8 +177,22 @@ class TicketSignOff(BaseModel):
     """A human signs off on one requirement from the view they read."""
 
     model_config = ConfigDict(extra="forbid")
-    key: Literal["product-ok", "risk-ok"]
+    id: str = Field(pattern=r"^(approved|owner-ok|product-ok|risk-ok|[0-9a-f]{32})$")
+    sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    withdraw: StrictBool = False
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _identity_alias(cls, value: Any) -> Any:
+        # Deprecated key request alias; remove in 0.30.0.
+        return approval_id_input(value)
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> "TicketSignOff":
+        if (self.sha is not None) != (self.id in ("approved", "owner-ok") and not self.withdraw):
+            raise ValueError("Supply a full commit SHA only for commit approvals")
+        return self
 
 
 class CommentCreate(BaseModel):
@@ -338,18 +389,26 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
                     "removed_rows": 0,
                     "remaining": factory.tickets.count_project_tickets(project_id),
                 }
-            if caller.is_owner:
-                factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
-            started = time.monotonic()
-            progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
-            for _ in range(DELETE_BATCHES_PER_REQUEST):
-                batch = factory.tickets.delete_project_ticket_batch(project_id)
-                progress["deleted"] += batch["deleted"]
-                progress["removed_rows"] += batch["removed_rows"]
-                progress["remaining"] = batch["remaining"]
-                if batch["remaining"] == 0 or time.monotonic() - started >= DELETE_REQUEST_SECONDS:
-                    break
-            return progress
+            # Turning Factory off and each batch commit on their own and survive a later
+            # failure, so open panels on the project reread once however this ends.
+            try:
+                if caller.is_owner:
+                    factory.settings.disable_for_cleanup(project_id, actor_user_id=caller.user_id)
+                started = time.monotonic()
+                progress = {"deleted": 0, "removed_rows": 0, "remaining": 0}
+                for _ in range(DELETE_BATCHES_PER_REQUEST):
+                    batch = factory.tickets.delete_project_ticket_batch(project_id)
+                    progress["deleted"] += batch["deleted"]
+                    progress["removed_rows"] += batch["removed_rows"]
+                    progress["remaining"] = batch["remaining"]
+                    if (
+                        batch["remaining"] == 0
+                        or time.monotonic() - started >= DELETE_REQUEST_SECONDS
+                    ):
+                        break
+                return progress
+            finally:
+                factory.ticket_activity_hinted(caller.project.id)
 
         return await asyncio.to_thread(clear)
 
@@ -588,9 +647,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         after: Cursor = None,
         newest_first: bool = False,
         since_position: int | None = Query(default=None, ge=0, le=2**31 - 1),
+        before_position: int | None = Query(default=None, ge=1, le=2**31 - 1),
         limit: int = Query(default=TICKET_PAGE, ge=1, le=EVENT_PAGE_MAX),
     ) -> dict[str, Any]:
-        """Activity in position order; *newest_first* pages backwards through older events."""
+        """Activity between exclusive position bounds; *newest_first* pages backwards."""
         page = await run(
             request,
             caller,
@@ -598,6 +658,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             ticket_id,
             after=after,
             since_position=since_position,
+            before_position=before_position,
             limit=limit,
             newest_first=newest_first,
         )

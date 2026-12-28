@@ -2569,6 +2569,94 @@ async def test_only_a_scheduled_automation_follows_the_overlap_mode(
     check.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("rrule", "awaits", "starts"),
+    [
+        ("FREQ=HOURLY", False, True),
+        ("FREQ=HOURLY", True, False),
+        # A schedule's last occurrence always starts, as under ``skip``.
+        ("FREQ=HOURLY;COUNT=1", True, True),
+        # A failed check starts the occurrence.
+        ("FREQ=HOURLY", RuntimeError("activity unavailable"), True),
+    ],
+    ids=["session-idle", "awaiting-answer", "final-occurrence", "check-fails"],
+)
+async def test_an_allow_occurrence_is_skipped_while_its_session_awaits_an_answer(
+    store, monkeypatch, rrule, awaits, starts
+) -> None:
+    _create_tasks_half_past_the_hour(monkeypatch)
+    task = _task(store, rrule=rrule, session_mode="continue", session_id=uuid.uuid4().hex)
+    clock = FakeClock(task.next_run_at)
+    session_awaits = (
+        AsyncMock(side_effect=awaits)
+        if isinstance(awaits, Exception)
+        else AsyncMock(return_value=awaits)
+    )
+    # A turn in progress is not checked for ``allow``: a prompt sent behind it still queues.
+    session_busy = AsyncMock(return_value=True)
+    fire = AsyncMock(side_effect=_start_running)
+    scheduler = PersistentTaskScheduler(
+        store,
+        fire,
+        AsyncMock(),
+        session_busy=session_busy,
+        session_awaits_answer=session_awaits,
+        now=clock.now,
+    )
+    await scheduler.poll_once()
+    await _drain(scheduler)
+
+    [run] = store.list_runs(task.id)[0]
+    session_busy.assert_not_awaited()
+    if starts:
+        assert (fire.await_count, run.status) == (1, "running")
+    else:
+        assert fire.await_count == 0
+        assert (run.status, run.error_code) == ("skipped", "session_awaiting_answer")
+        assert (run.trigger_key, store.get(task.id).next_run_at) == (
+            f"schedule:{task.next_run_at}",
+            task.next_run_at + 3600,
+        )
+
+
+@pytest.mark.parametrize("kind", ["new-session", "trigger", "reminder"])
+async def test_only_an_automation_that_continues_a_session_checks_for_an_answer(
+    store, monkeypatch, kind
+) -> None:
+    """A new session has no answer to wait on, a trigger checks its own, a reminder fires once."""
+    from datetime import timedelta
+
+    from omnigent.tools.builtins.scheduled_tasks import reminder_rrule
+
+    when = (datetime.now(UTC) + timedelta(hours=2)).replace(second=0, microsecond=0)
+    settings = {
+        "new-session": {},
+        "trigger": {
+            "prompt": _TRIGGER_PROMPT,
+            "session_mode": "continue",
+            "session_id": uuid.uuid4().hex,
+        },
+        "reminder": {
+            "rrule": reminder_rrule(when),
+            "kind": "reminder",
+            "session_mode": "continue",
+            "session_id": uuid.uuid4().hex,
+        },
+    }[kind]
+    task = _task(store, overlap_mode="allow", **settings)
+    clock = FakeClock(task.next_run_at)
+    session_awaits = AsyncMock(return_value=True)
+    fire = AsyncMock(side_effect=_start_running)
+    scheduler = PersistentTaskScheduler(
+        store, fire, AsyncMock(), session_awaits_answer=session_awaits, now=clock.now
+    )
+    await scheduler.poll_once()
+    await _drain(scheduler)
+
+    session_awaits.assert_not_awaited()
+    assert fire.await_count == 1
+
+
 def _queueing_scheduler(store, clock, busy, **kwargs):
     """A scheduler whose continued-session check answers ``busy()``, and its fire mock.
 

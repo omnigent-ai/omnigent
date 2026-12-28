@@ -5,18 +5,23 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from omnigent.runtime.routing_settings import RoutingSettings
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from omnigent.server.routing_backend import RoutingBackends
-    from omnigent.server.smart_routing import RoutingClient, RoutingSettings
+    from omnigent.server.smart_routing import RoutingClient
     from omnigent.spec.types import LLMConfig, PolicySpec
 
 
 def _default_routing_settings() -> RoutingSettings:
-    """Build the default :class:`RoutingSettings` (imported lazily)."""
-    from omnigent.server.smart_routing import RoutingSettings
+    """Build the default :class:`RoutingSettings`.
 
+    Read from the import-light routing_settings module, not
+    omnigent.server.smart_routing: importing the server module here would
+    pull ``omnigent.db`` (SQLAlchemy) into runner processes at session init.
+    """
     return RoutingSettings()
 
 
@@ -123,3 +128,5 @@ class RuntimeCaps:
     native_hook_allow_cache_seconds: Callable[[], float] | None = None
     # The attached server's routing availability as of the last session init.
     remote_routing_available: bool = False
+    # Updated by optional server stamps, read whenever a tool surface is used.
+    remote_child_questions_available: bool = False

@@ -19,6 +19,7 @@ from omnigent.harnesses.claude_native.bridge import (
     REQUEST_SESSION_ID_ENV_VAR,
     ClaudeComposerNotCleared,
     ClaudeInputBoxOccupied,
+    ClaudePromptTimeout,
     ClaudeTerminalDialog,
     ClaudeUserPromptPending,
 )
@@ -238,6 +239,23 @@ async def test_the_hold_ends_with_the_refusal_when_nobody_answers(
 
     assert len(events) == 1 and isinstance(events[0], ExecutorError)
     assert events[0].message == _REFUSAL
+    assert events[0].code == "claude_prompt_pending"
+    assert events[0].undelivered is True
+    assert pane.deliveries == 1
+    assert pane.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_that_never_becomes_ready_fails_with_its_code(
+    pane: _Pane, tmp_path: Path
+) -> None:
+    """A prompt timeout before typing fails the turn at once, carrying its own code."""
+    pane.refusals = [ClaudePromptTimeout("Claude Code's input box did not render in time.")]
+
+    events = await _run(tmp_path)
+
+    assert len(events) == 1 and isinstance(events[0], ExecutorError)
+    assert events[0].code == "claude_terminal_not_ready"
     assert events[0].undelivered is True
     assert pane.deliveries == 1
     assert pane.delivered == []

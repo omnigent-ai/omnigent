@@ -35,11 +35,17 @@ def test_session_list_reuses_each_viewers_permission_probe(tmp_path: Path) -> No
             timeout=30,
         ) as client,
     ):
+        folder = client.post("/v1/projects", json={"name": project}).raise_for_status().json()
+        shared_folder = (
+            client.post("/v1/projects", json={"name": project}, headers=owner_headers)
+            .raise_for_status()
+            .json()
+        )
         mine = create_native_session(
             client,
             base_url,
             harness="claude",
-            metadata={"title": "mine", "labels": {"omni_project": project}},
+            metadata={"title": "mine", "project_id": folder["id"]},
         )["session_id"]
         shared = {}
         for title, level in (("read", 1), ("edit", 2), ("manage", 3), ("private", None)):
@@ -47,7 +53,7 @@ def test_session_list_reuses_each_viewers_permission_probe(tmp_path: Path) -> No
                 client,
                 base_url,
                 harness="claude",
-                metadata={"title": title, "labels": {"omni_project": project}},
+                metadata={"title": title, "project_id": shared_folder["id"]},
                 headers=owner_headers,
             )["session_id"]
             shared[title] = session_id
@@ -110,6 +116,44 @@ def test_session_list_reuses_each_viewers_permission_probe(tmp_path: Path) -> No
         }
         denied = client.get(f"/v1/sessions/{shared['read']}")
         assert denied.status_code == 404, denied.text
+
+        loose = [
+            create_native_session(client, base_url, harness="claude", metadata={"title": title})[
+                "session_id"
+            ]
+            for title in ("one", "two")
+        ]
+        first_loose = (
+            client.get("/v1/sessions", params={"visibility": "all", "project": "", "limit": 1})
+            .raise_for_status()
+            .json()
+        )
+        assert first_loose["has_more"]
+        next_loose = (
+            client.get(
+                "/v1/sessions",
+                params={
+                    "visibility": "all",
+                    "project": "",
+                    "limit": 1,
+                    "after": first_loose["last_id"],
+                },
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert not next_loose["has_more"]
+        assert {row["id"] for row in first_loose["data"] + next_loose["data"]} == set(loose)
+
+        client.patch(
+            f"/v1/sessions/{loose[0]}", json={"project_id": folder["id"]}
+        ).raise_for_status()
+        remaining = (
+            client.get("/v1/sessions", params={"visibility": "all", "project": ""})
+            .raise_for_status()
+            .json()
+        )
+        assert [row["id"] for row in remaining["data"]] == [loose[1]]
 
         for spans in (shared_spans, owned_spans):
             queries = [

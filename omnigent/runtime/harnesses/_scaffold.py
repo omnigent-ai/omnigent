@@ -61,7 +61,7 @@ from omnigent.inner.executor import (
     NativeTurnAcceptance,
 )
 from omnigent.native import _native_forwarder_health as native_forwarder_health
-from omnigent.policies.types import FAIL_CLOSED_PHASES
+from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runtime.tool_output import cap_tool_output
 from omnigent.server.schemas import (
     CompletedEvent,
@@ -91,6 +91,14 @@ class _HarnessCompletedEvent(CompletedEvent):
     """Optional internal acceptance receipt, consumed by the runner."""
 
     native_acceptance: NativeTurnAcceptance | None = None
+    framework_context_injected: bool | None = None
+    framework_context_ids: list[str] | None = None
+
+
+class _HarnessFailedEvent(FailedEvent):
+    """Preserve context insertion acknowledged before a later input failure."""
+
+    framework_context_injected: bool | None = None
 
 
 # Cadence for ``response.heartbeat`` SSE events while a turn is
@@ -475,8 +483,10 @@ class TurnContext:
         event_queue: asyncio.Queue[HarnessStreamEvent | None],
         cancelled: asyncio.Event,
         session_id: str | None = None,
+        factory_role_automation: bool = False,
     ) -> None:
         self.session_id = session_id
+        self.factory_role_automation = factory_role_automation
         self.response_id = response_id
         self._event_queue = event_queue
         self.cancelled = cancelled
@@ -512,6 +522,8 @@ class TurnContext:
         self.provider_usage: dict[str, Any] | None = None
         self.runtime_connection: ExecutorRuntimeConnection | None = None
         self.native_acceptance: NativeTurnAcceptance | None = None
+        self.framework_context_injected: bool | None = None
+        self.framework_context_ids: list[str] | None = None
         # Idle-watchdog reset hook. ``_guarded_run_turn`` sets this to
         # push the per-turn idle deadline forward on each real progress
         # event so a long-but-active turn isn't killed mid-turn.
@@ -791,11 +803,10 @@ class TurnContext:
             _logger.info("Policy evaluation %s resolved: %s", evaluation_id, verdict.action)
             return verdict
         except TimeoutError:
-            # Phase-aware default: advisory LLM phases and TOOL_RESULT (the
-            # tool already ran) fail OPEN so a missing verdict never hangs the
-            # turn, but TOOL_CALL is the authoritative gate for
-            # connector-native tools and fails CLOSED.
-            _fail_closed = phase in FAIL_CLOSED_PHASES
+            # Phase-aware default: advisory LLM phases and plain TOOL_RESULT
+            # fail OPEN so a missing verdict never hangs the turn; TOOL_CALL and
+            # a result check that names its tool fail CLOSED.
+            _fail_closed = fails_closed(phase, data, FAIL_CLOSED_PHASES)
             _action = "POLICY_ACTION_DENY" if _fail_closed else "POLICY_ACTION_ALLOW"
             _logger.warning(
                 "Policy evaluation %s timed out after %ds; defaulting to %s",
@@ -1404,8 +1415,14 @@ class HarnessApp:
             return denied
         self._check_conversation_id(request, conversation_id)
         if isinstance(body, MessageEvent):
+            from omnigent.automation_permissions import FACTORY_ROLE_AUTOMATION_HEADER
+
             return await self._start_or_inject_turn(
-                body.to_create_request(), session_id=conversation_id
+                body.to_create_request(),
+                session_id=conversation_id,
+                factory_role_automation=(
+                    request.headers.get(FACTORY_ROLE_AUTOMATION_HEADER) == "true"
+                ),
             )
         if isinstance(body, InterruptEvent):
             return await self._handle_interrupt_event()
@@ -1502,7 +1519,11 @@ class HarnessApp:
         return Response(status_code=status.HTTP_204_NO_CONTENT)
 
     async def _start_or_inject_turn(
-        self, request: CreateResponseRequest, *, session_id: str | None = None
+        self,
+        request: CreateResponseRequest,
+        *,
+        session_id: str | None = None,
+        factory_role_automation: bool = False,
     ) -> StreamingResponse | Response:
         """
         Start a new turn or inject into the in-flight one.
@@ -1582,6 +1603,7 @@ class HarnessApp:
                 event_queue=event_queue,
                 cancelled=cancelled,
                 session_id=session_id,
+                factory_role_automation=factory_role_automation,
             )
             self._in_flight[response_id] = ctx
             self._active_turn_ctx = ctx
@@ -2136,13 +2158,16 @@ class HarnessApp:
                 response=response,
                 sequence_number=sequence,
                 native_acceptance=ctx.native_acceptance,
+                framework_context_injected=ctx.framework_context_injected,
+                framework_context_ids=ctx.framework_context_ids,
             )
         elif status_value == "failed":
-            terminal = FailedEvent(
+            terminal = _HarnessFailedEvent(
                 type="response.failed",
                 source="harness",
                 response=response,
                 sequence_number=sequence,
+                framework_context_injected=ctx.framework_context_injected,
             )
         else:
             from omnigent.server.schemas import CancelledEvent

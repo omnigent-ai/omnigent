@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -27,8 +28,13 @@ from omnigent.factory.notifications import FactoryNotifications, TurnActor
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, FACTORY_MCP_SERVICE, MCP_SELECTION_HEADER
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.planes.api import TurnDeliveryRequest
-from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runner.identity import (
+    ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_TOKEN_HEADER,
+    token_bound_runner_id,
+)
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
 from omnigent.server.app import create_app
@@ -40,7 +46,7 @@ from omnigent.server.feature_flags import (
     resolve_feature_flags,
 )
 from omnigent.server.mcp_registry import McpRegistryConfig, McpService
-from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL, _pending_policy_ask_writes
 from omnigent.server.routes._sessions.helpers import _record_daily_cost
 from omnigent.server.session_mcp_selection import RegistryMcpSelection
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -66,11 +72,15 @@ GATES = pytest.mark.parametrize(
 class _Tools:
     """A fake Factory tool provider."""
 
-    def __init__(self) -> None:
+    def __init__(self, *names: str) -> None:
+        self.names = names or ("sys_ticket_list",)
         self.calls: list[tuple[str, str, dict[str, Any], dict[str, str] | None]] = []
 
     def tools(self) -> list[dict[str, Any]]:
-        return [{"name": "sys_ticket_list", "description": "", "inputSchema": {"type": "object"}}]
+        return [
+            {"name": name, "description": "", "inputSchema": {"type": "object"}}
+            for name in self.names
+        ]
 
     async def call(
         self,
@@ -122,10 +132,16 @@ async def _selection(client: httpx.AsyncClient, session_id: str) -> dict[str, st
 
 
 async def _rpc(
-    client: httpx.AsyncClient, session_id: str, method: str, params: Any = None, **headers: str
+    client: httpx.AsyncClient,
+    session_id: str,
+    method: str,
+    params: Any = None,
+    *,
+    path: str = f"/v1/mcp/{FACTORY_MCP_SERVICE}",
+    **headers: str,
 ) -> httpx.Response:
     return await client.post(
-        f"/v1/mcp/{FACTORY_MCP_SERVICE}",
+        path,
         headers={
             "X-Omnigent-Session-Id": session_id,
             RUNNER_TUNNEL_TOKEN_HEADER: TOKEN,
@@ -187,9 +203,15 @@ async def test_a_stored_factory_selection_is_never_honored(make: Any, db_uri: st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("needs_approval", [False, True])
 async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
-    make: Any, db_uri: str
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, needs_approval: bool
 ) -> None:
+    from omnigent.policies.types import PolicyResult
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes._sessions.common import _pending_policy_ask_writes
+    from omnigent.spec.types import Phase, PolicyAction
+
     app, client, session_id = await make("factory", opted_in=True)
     assert (await _rpc(client, session_id, "tools/list")).status_code == 404
     app.state.factory.register_tool_provider(tools := _Tools())
@@ -197,9 +219,41 @@ async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
     SqlAlchemyConversationStore(db_uri).set_labels(session_id, {_TURN_ACTOR_LABEL: ALICE})
     listed = await _rpc(client, session_id, "tools/list")
     assert [tool["name"] for tool in listed.json()["result"]["tools"]] == ["sys_ticket_list"]
+    if needs_approval:
+        evaluate = orchestration._evaluate_policy_with_fresh_engine
+
+        async def ask(session_id, spec, store, conv, context):
+            engine, result = await evaluate(session_id, spec, store, conv, context)
+            if context.phase == Phase.TOOL_CALL:
+                result = PolicyResult(action=PolicyAction.ASK, reason="Review the call")
+            return engine, result
+
+        monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", ask)
     called = await _rpc(
         client, session_id, "tools/call", {"name": "sys_ticket_list", "arguments": {"open": True}}
     )
+    if needs_approval:
+        result = called.json()["result"]
+        assert result["resultType"] == "input_required", result
+        assert not tools.calls
+        elicitation_id = next(iter(result["inputRequests"]))
+        SqlAlchemyConversationStore(db_uri).set_labels(
+            session_id, {_TURN_ACTOR_LABEL: "role@example.test"}
+        )
+        try:
+            called = await _rpc(
+                client,
+                session_id,
+                "tools/call",
+                {
+                    "name": "sys_ticket_list",
+                    "arguments": {"open": True},
+                    "requestState": result["requestState"],
+                    "inputResponses": {elicitation_id: {"action": "accept"}},
+                },
+            )
+        finally:
+            _pending_policy_ask_writes.pop(elicitation_id, None)
     assert called.json()["result"]["content"] == [{"type": "text", "text": "2 tickets"}]
     assert tools.calls == [(session_id, "sys_ticket_list", {"open": True}, {"run_as": ALICE})]
     other_runner = {RUNNER_TUNNEL_TOKEN_HEADER: "another-runner"}
@@ -213,6 +267,69 @@ async def test_the_gateway_serves_factory_tools_and_asks_the_gate_on_every_call(
         params = {"name": "sys_ticket_list", "arguments": {}}
         assert (await _rpc(client, session_id, method, params)).status_code == 403
     assert len(tools.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ask_mode", [True, False], ids=["pi-ask", "ordinary-pi"])
+async def test_pis_ask_only_path_files_on_another_board_only_after_one_card(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, ask_mode: bool
+) -> None:
+    """Pi's ask-only Factory path asks once before filing, and refuses what it can't ask."""
+    app, client, session_id = await make("factory", opted_in=True)
+    # The target board's own checks are covered with the filing tool.
+    monkeypatch.setattr(app.state.factory, "preflight_tool_request", AsyncMock(return_value=None))
+    app.state.factory.register_tool_provider(
+        tools := _Tools("project_ticket_file", "ticket_comment")
+    )
+    SqlAlchemyConversationStore(db_uri).update_conversation(
+        session_id,
+        harness_override="pi-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["pi-native"]["ask"] if ask_mode else None,
+    )
+    path = "/v1/factory/mcp/pi-ask"
+    comment = {"name": "ticket_comment", "arguments": {"ticket_id": "a" * 32, "text": "Hi"}}
+    for method, params in (("tools/list", None), ("tools/call", comment)):
+        refused = (await _rpc(client, session_id, method, params, path=path)).json()
+        assert refused["error"]["code"] in (-32601, -32602), refused
+    filing = {"name": "project_ticket_file", "arguments": {"project_id": "p2", "title": "Fix"}}
+    # Like the plain path, it refuses another runner, and a peer calling as this session.
+    conversations = SqlAlchemyConversationStore(db_uri)
+    pi_session = conversations.get_conversation(session_id)
+    assert pi_session is not None and pi_session.project_id is not None
+    peer = (await create_test_session(client))["id"]
+    conversations.set_conversation_project(peer, pi_session.project_id)
+    conversations.set_runner_id(peer, token_bound_runner_id(TOKEN))
+    for headers, status in (
+        ({RUNNER_TUNNEL_TOKEN_HEADER: "another-runner"}, 404),
+        ({ORCHESTRATION_SOURCE_HEADER: peer}, 403),
+    ):
+        for endpoint in ("/v1/factory/mcp", path):
+            response = await _rpc(
+                client, session_id, "tools/call", filing, path=endpoint, **headers
+            )
+            assert response.status_code == status, (endpoint, response.text)
+    assert tools.calls == []
+    first = (await _rpc(client, session_id, "tools/call", filing, path=path)).json()
+    if not ask_mode:
+        assert "isn't in Pi's ask mode" in first["error"]["message"], first
+        assert tools.calls == []
+        return
+    result = first["result"]
+    assert result["resultType"] == "input_required", result
+    [(elicitation_id, card)] = result["inputRequests"].items()
+    assert "file a ticket on another board, project 'p2'" in card["params"]["message"]
+    assert tools.calls == []
+    retry = {
+        **filing,
+        "requestState": result["requestState"],
+        "inputResponses": {elicitation_id: {"action": "accept"}},
+    }
+    try:
+        retried = await _rpc(client, session_id, "tools/call", retry, path=path)
+    finally:
+        _pending_policy_ask_writes.pop(elicitation_id, None)
+    assert retried.json()["result"]["content"] == [{"type": "text", "text": "2 tickets"}]
+    assert [call[1] for call in tools.calls] == ["project_ticket_file"]
 
 
 def test_no_catalog_entry_or_session_selection_can_claim_the_factory_service() -> None:

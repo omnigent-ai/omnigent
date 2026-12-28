@@ -167,29 +167,30 @@ export function TicketUpdateCards({
   const activityRef = useRef<HTMLDivElement>(null);
   const viewer = useViewerId();
   const client = useQueryClient();
+  const { comment, review, ticketIds } = message;
+  const askTicketIds = new Set(
+    message.events
+      .filter((event) => event.kind === "ask" || event.payload.ask === true)
+      .map((event) => event.ticketId),
+  );
   const receipt = useQuery({
     queryKey: ["session", sessionId, "ticket-update-time", messageId],
     queryFn: ({ signal }) => receiptTimestamp(sessionId!, messageId, signal),
-    enabled:
-      !pending &&
-      Boolean(sessionId) &&
-      createdAtS === undefined &&
-      message.events.some((event) => event.kind === "ask" || event.payload.ask === true),
+    enabled: !pending && Boolean(sessionId) && createdAtS === undefined && askTicketIds.size > 0,
     staleTime: Infinity,
     retry: false,
   });
   const receivedAt = createdAtS ?? (!receipt.isError ? receipt.data : null);
+  // Only an ask can surface a row in a collapsed digest. Comments and reviews always show.
+  const detailIds =
+    expanded || comment || review ? ticketIds : ticketIds.filter((id) => askTicketIds.has(id));
   const tickets = useQueries({
-    queries: message.ticketIds.map((ticketId) =>
+    queries: detailIds.map((ticketId) =>
       queryOptions({
         ...factoryTicketQuery(client, project.projectId, ticketId),
         staleTime: 30_000,
         refetchInterval: (query): number | false => {
-          const hasAsk = message.events.some(
-            (event) =>
-              event.ticketId === ticketId && (event.kind === "ask" || event.payload.ask === true),
-          );
-          if (!hasAsk) return false;
+          if (!askTicketIds.has(ticketId)) return false;
           const ask = query.state.data?.ask;
           // Keep retrying an unread ticket or a live ask after a transient read failure.
           if (
@@ -208,7 +209,7 @@ export function TicketUpdateCards({
       }),
     ),
   });
-  const rows = message.ticketIds.map((ticketId, index) => {
+  const rows = detailIds.map((ticketId, index) => {
     const query = tickets[index];
     const accessLost =
       query?.error instanceof ApiError && [401, 403, 404].includes(query.error.status);
@@ -242,7 +243,6 @@ export function TicketUpdateCards({
       ticketId,
       new URLSearchParams({ projectId: project.projectId }),
     )}`;
-  const { comment, review } = message;
   if (comment || review) {
     const [row] = rows;
     // The card records the message, so it names the ticket as the message did.
@@ -327,7 +327,7 @@ export function TicketUpdateCards({
           className={cn("size-3.5 shrink-0", expanded && "rotate-90")}
         />
         {message.events.length} background {message.events.length === 1 ? "update" : "updates"} ·{" "}
-        {rows.length} {rows.length === 1 ? "ticket" : "tickets"}
+        {ticketIds.length} {ticketIds.length === 1 ? "ticket" : "tickets"}
       </button>
       <div
         ref={activityRef}
@@ -345,7 +345,7 @@ export function TicketUpdateCards({
           )}
         >
           {attention && <CircleAlertIcon aria-hidden className="size-3.5 shrink-0" />}
-          {rows.length} {rows.length === 1 ? "ticket" : "tickets"} updated
+          {ticketIds.length} {ticketIds.length === 1 ? "ticket" : "tickets"} updated
           {attention ? " · needs your answer" : ""}
         </div>
         {visibleRows.map((row) => (

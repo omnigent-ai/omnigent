@@ -519,6 +519,8 @@ describe("useScheduledTaskRuns live refresh", () => {
     );
     await waitFor(() => expect(result.current.has("run-old-0")).toBe(true));
     rerender({ runs: current });
+    expect(result.current.has("run-old-0")).toBe(true);
+    expect(result.current.has("run-old-19")).toBe(false);
     await waitFor(() => expect(result.current.has("run-new")).toBe(true));
     expect(api.listScheduledTaskRunSteps).toHaveBeenCalledTimes(2);
     const working = [{ ...RUNNING_RUN, id: "run-working" }, ...current.slice(0, 19)];
@@ -551,6 +553,7 @@ describe("useScheduledTaskRuns live refresh", () => {
     // A short continuation can finish between history polls; a visible busy/idle
     // cycle must also avoid restoring the previous, still-fresh idle snapshot.
     const refreshSession = async (conversationStatus: string, position: number) => {
+      const lastPlan = result.current.get("run-working");
       const updatedAt = 1_700_000_510 + position;
       const refreshed: api.ScheduledTaskRunSteps = {
         ...finished,
@@ -571,6 +574,7 @@ describe("useScheduledTaskRuns live refresh", () => {
           ...settled.slice(1),
         ],
       });
+      expect(result.current.get("run-working")).toEqual(lastPlan);
       await waitFor(() => expect(result.current.get("run-working")).toEqual(refreshed));
     };
     await refreshSession("idle", 2);

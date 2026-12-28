@@ -286,7 +286,7 @@ def test_a_managed_session_saves_its_task_with_the_create(
     assert json.loads(result.stdout)["message_queued"] is True
 
 
-def test_a_managed_session_sends_its_repository_and_sandbox_host_id_as_given(
+def test_a_managed_session_sends_its_repository_sandbox_host_id_and_mcp_services_as_given(
     server: _FakeServer,
 ) -> None:
     sandbox_host = "0123456789abcdef0123456789abcdef"
@@ -299,6 +299,7 @@ def test_a_managed_session_sends_its_repository_and_sandbox_host_id_as_given(
         [
             *("--agent-id", "ag_custom", "--host-type", "managed"),
             *("--host-id", sandbox_host, "--workspace", repository, "-m", "Go"),
+            *("--mcp-service", "github", "--mcp-service", "jira"),
         ]
     )
 
@@ -308,6 +309,7 @@ def test_a_managed_session_sends_its_repository_and_sandbox_host_id_as_given(
         "host_id": sandbox_host,
         "agent_id": "ag_custom",
         "workspace": repository,
+        "mcp_registry_services": ["github", "jira"],
     }
     assert create.calls.last.request.headers["X-Routed-Host"] == sandbox_host
     assert message.calls.last.request.headers["X-Routed-Host"] == sandbox_host

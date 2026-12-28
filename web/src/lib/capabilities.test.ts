@@ -29,6 +29,7 @@ function info(overrides: Partial<ServerInfo>): ServerInfo {
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
@@ -109,6 +110,25 @@ describe("sandboxProviderOptions", () => {
     const options = sandboxProviderOptions(info({}));
     expect(options).toEqual([null]);
     expect(sandboxOptionLabel(options[0])).toBe("New Sandbox");
+  });
+});
+
+describe("sandboxOptionLabel", () => {
+  it("uses the friendly agent-sandbox provider name", () => {
+    expect(sandboxOptionLabel("agent_sandbox")).toBe("Agent Sandbox");
+  });
+
+  it("humanizes underscores in unknown provider ids", () => {
+    expect(sandboxOptionLabel("foo_bar")).toBe("Foo Bar Sandbox");
+  });
+
+  it.each([
+    ["_foo", "Foo Sandbox"],
+    ["foo__bar", "Foo Bar Sandbox"],
+    ["foo_", "Foo Sandbox"],
+    ["foo__", "Foo Sandbox"],
+  ])("avoids stray spaces when humanizing %s", (provider, expected) => {
+    expect(sandboxOptionLabel(provider)).toBe(expected);
   });
 });
 
@@ -265,6 +285,24 @@ describe("resolveServerInfo sandbox_providers", () => {
       sandbox_providers: ["modal", 7, null, "e2b"],
     });
     expect(resolved.sandbox_providers).toEqual(["modal", "e2b"]);
+  });
+});
+
+describe("resolveServerInfo comment_sharing_enabled", () => {
+  it("keeps an explicit true", async () => {
+    const resolved = await probe({ comment_sharing_enabled: true });
+    expect(resolved.comment_sharing_enabled).toBe(true);
+  });
+
+  it("fails closed when an older server omits the field", async () => {
+    // A missing field means the server can't accept comment grants.
+    const resolved = await probe({ sharing_mode: "on" });
+    expect(resolved.comment_sharing_enabled).toBe(false);
+  });
+
+  it("fails closed on a non-boolean value", async () => {
+    const resolved = await probe({ comment_sharing_enabled: "true" });
+    expect(resolved.comment_sharing_enabled).toBe(false);
   });
 });
 
@@ -499,6 +537,7 @@ describe.each([
   "space_copy",
   "space_templates",
   "space_template_links",
+  "managed_host_sandbox_profile",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],

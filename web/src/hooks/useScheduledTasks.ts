@@ -95,10 +95,13 @@ export function useScheduledTasks({ active = true, loadIfMissing = false } = {})
  * The automations shared with the caller, a page at a time. Polls like
  * {@link useScheduledTasks} while the Shared tab or a project's Automations panel is open.
  */
-export function useSharedScheduledTasks(enabled: boolean) {
+export function useSharedScheduledTasks(enabled: boolean, projectId?: string) {
   return useInfiniteQuery({
-    queryKey: SHARED_SCHEDULED_TASKS_KEY,
-    queryFn: ({ pageParam, signal }) => listSharedScheduledTasks(pageParam, signal),
+    queryKey: projectId ? [...SHARED_SCHEDULED_TASKS_KEY, projectId] : SHARED_SCHEDULED_TASKS_KEY,
+    queryFn: ({ pageParam, signal }) =>
+      projectId
+        ? listSharedScheduledTasks(pageParam, signal, projectId)
+        : listSharedScheduledTasks(pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.nextCursor,
     enabled,
@@ -324,7 +327,10 @@ export function useScheduledTaskRunSteps(
     pages.push((runs ?? []).slice(start, start + RUN_STEPS_PAGE));
   }
   const newestUnsettled = hasUnsettledRun(pages[0]);
-  return useQueries({
+  const previous = useRef<{ id: string; plans: ReadonlyMap<string, ScheduledTaskRunSteps> } | null>(
+    null,
+  );
+  const visiblePlans = useQueries({
     queries: pages.map((page, index) => {
       // Each page starts after the previous page's last run, as the run list pages.
       const after = index === 0 ? undefined : pages[index - 1]!.at(-1)!.id;
@@ -346,9 +352,27 @@ export function useScheduledTaskRunSteps(
         refetchInterval: index === 0 && newestUnsettled ? RUNS_REFETCH_INTERVAL_MS : false,
       };
     }),
-    combine: (results) =>
-      new Map(results.flatMap((result) => result.data ?? []).map((steps) => [steps.runId, steps])),
+    combine: (results) => {
+      const plans = new Map<string, ScheduledTaskRunSteps>();
+      if (!enabled) return plans;
+      for (const [index, result] of results.entries()) {
+        if (result.isPending && previous.current?.id === id) {
+          // A new activity key is loading. Keep only plans for runs still on this page.
+          for (const run of pages[index]!) {
+            const plan = previous.current.plans.get(run.id);
+            if (plan) plans.set(run.id, plan);
+          }
+        } else {
+          for (const plan of result.data ?? []) plans.set(plan.runId, plan);
+        }
+      }
+      return plans;
+    },
   });
+  useEffect(() => {
+    previous.current = { id, plans: visiblePlans };
+  }, [id, visiblePlans]);
+  return visiblePlans;
 }
 
 /** How often a page whose PRs may still change, or whose last request failed, asks again. */

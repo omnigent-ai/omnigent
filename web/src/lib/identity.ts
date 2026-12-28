@@ -36,7 +36,7 @@ import {
   isHostRoutingEnabled,
   type UploadProgressListener,
 } from "./host";
-import { clientRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
+import { clientRoutingKey, projectRoutingKey, SLICE_KEY_HEADER } from "./routingKey";
 import {
   clearHostKeyless,
   getSessionHost,
@@ -935,6 +935,9 @@ function waitUnlessAborted(
   });
 }
 
+/** Request header advertising the permission levels this client understands. */
+export const PERMISSION_LEVELS_HEADER = "X-Omnigent-Permission-Levels";
+
 async function fetchWithIdentity(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
@@ -950,6 +953,9 @@ async function fetchWithIdentity(
   if (currentUserId && currentUserId !== RESERVED_USER_LOCAL && !headers.has("X-Forwarded-Email")) {
     headers.set("X-Forwarded-Email", currentUserId);
   }
+  // Ask for the comment level (5); a server shows it as read to a client that
+  // doesn't send this, since older bundles would read 5 as edit or owner.
+  if (!headers.has(PERMISSION_LEVELS_HEADER)) headers.set(PERMISSION_LEVELS_HEADER, "comment");
   // Route host-scoped requests with that host's key; other requests may use
   // the modal host for cache affinity. An explicit caller header wins.
   // OSS ingress deployments opt in to this routing.
@@ -975,8 +981,8 @@ async function fetchWithIdentity(
   let derivedHostId: string | null = null;
   // Sent without a key because its host's tunnels connected without one.
   let unkeyed = false;
-  // Names no host (lists, probes, discovery writes). It is keyed by the modal
-  // host, and a wrong_replica reply to it is returned as-is.
+  // Session-plane writes announce projects_changed in-process to the updates socket.
+  // A wrong_replica reply to either is returned as-is.
   let hostless = false;
   const callerKeyed = headers.has(SLICE_KEY_HEADER);
   if (!callerKeyed && isHostRoutingEnabled()) {
@@ -1004,7 +1010,7 @@ async function fetchWithIdentity(
     } else if (derivedHostId) {
       unkeyed = true;
     } else if (hostless) {
-      headers.set(SLICE_KEY_HEADER, updatesRoutingKey());
+      headers.set(SLICE_KEY_HEADER, projectRoutingKey(url, init.method) ?? updatesRoutingKey());
     } else if (!headers.has(SLICE_KEY_HEADER)) {
       headers.set(SLICE_KEY_HEADER, clientRoutingKey());
     }

@@ -33,7 +33,7 @@ from omnigent.runtime import inflight_text, session_stream
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import presence
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -793,6 +793,54 @@ async def test_context_breakdown_reads_one_item_past_the_scan_cap(
     assert limits == [2, 1]
     history = {row["kind"]: row for row in resp.json()["categories"]}["history"]
     assert (history["count"], history["detail"]) == (2, "At least 2 messages and tool calls")
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        },
+        {"type": "slash_command", "data": {"kind": "skill", "name": "review"}},
+    ],
+    ids=["message", "slash_command"],
+)
+async def test_only_the_owner_can_send_input_to_an_archived_session(
+    auth_client: httpx.AsyncClient, event: dict[str, Any]
+) -> None:
+    """Archiving keeps edit grants, so an editor's input is refused until a restore."""
+    agent = await create_test_agent(auth_client, user="bryan")
+    session = await _create_session_as(auth_client, agent["id"], "user-a")
+    session_id = session["id"]
+    granted = await _grant_permission(
+        auth_client, session_id, granter="user-a", target_user="user-b", level=LEVEL_EDIT
+    )
+    assert granted.status_code == 200
+
+    async def send(user: str) -> httpx.Response:
+        return await auth_client.post(
+            f"/v1/sessions/{session_id}/events",
+            json=event,
+            headers={"X-Forwarded-Email": user},
+        )
+
+    async def set_archived(archived: bool) -> None:
+        patched = await auth_client.patch(
+            f"/v1/sessions/{session_id}",
+            json={"archived": archived},
+            headers={"X-Forwarded-Email": "user-a"},
+        )
+        assert patched.status_code == 200, patched.text
+
+    await set_archived(True)
+    refused = await send("user-b")
+    assert refused.status_code == 403, refused.text
+    assert "archived" in refused.text
+    # Whatever the runner does with them, the archive refusal does not apply.
+    assert "archived" not in (await send("user-a")).text
+    await set_archived(False)
+    assert "archived" not in (await send("user-b")).text
 
 
 async def test_edit_grant_blocked_from_stop_session_requires_owner(
@@ -2856,6 +2904,34 @@ async def test_list_sessions_includes_owner_for_own_session(
     )
 
 
+async def test_commenter_listed_first_is_not_the_owner(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    A Comment grant is never reported as the session's owner.
+
+    Comment is stored as 5, above Owner's 4, and Amy's grant sorts before
+    Bryan's. An owner lookup that uses ``level >= LEVEL_OWNER`` would name
+    Amy; it must match ``LEVEL_OWNER``.
+    """
+    agent = await create_test_agent(auth_client, user="bryan")
+    session_id = (await _create_session_as(auth_client, agent["id"], "bryan"))["id"]
+    perm = SqlAlchemyPermissionStore(db_uri)
+    perm.ensure_user("amy")
+    perm.grant("amy", session_id, LEVEL_COMMENT)
+
+    resp = await auth_client.get(
+        f"/v1/sessions/{session_id}/owner", headers={"X-Forwarded-Email": "amy"}
+    )
+    assert resp.status_code == 200
+    assert resp.json()["owner"] == "bryan"
+
+    for user in ("amy", "bryan"):
+        row = next(s for s in await _list_sessions_as(auth_client, user) if s["id"] == session_id)
+        assert row["owner"] == "bryan", f"{user}'s list row names {row['owner']!r} as owner"
+
+
 async def test_list_sessions_shared_with_others_is_owner_only(
     auth_client: httpx.AsyncClient,
 ) -> None:
@@ -3448,6 +3524,38 @@ async def test_bob_cannot_clean_up_alice_worktree_via_delete(
     )
 
 
+async def test_comment_grant_cannot_delete_the_session(
+    host_perm_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    A Comment grant is refused the owner-only session delete with 403.
+
+    Comment is stored as 5, above Owner's 4, so an ordered check such as
+    ``level < LEVEL_OWNER`` would let a commenter delete the session. The
+    gate must match ``LEVEL_OWNER`` exactly. The session survives the attempt.
+    """
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv = conv_store.create_conversation(agent_id=None)
+    perm = SqlAlchemyPermissionStore(db_uri)
+    perm.ensure_user("alice@example.com")
+    perm.ensure_user("bob@example.com")
+    perm.grant("alice@example.com", conv.id, LEVEL_OWNER)
+    perm.grant("bob@example.com", conv.id, LEVEL_COMMENT)
+
+    resp = await host_perm_client.delete(
+        f"/v1/sessions/{conv.id}",
+        headers={"X-Forwarded-Email": "bob@example.com"},
+    )
+
+    assert resp.status_code == 403, (
+        f"A Comment grant deleting the session should be 403, got {resp.status_code}: {resp.text}"
+    )
+    assert conv_store.get_conversation(conv.id) is not None, (
+        "A refused delete must leave the session in place."
+    )
+
+
 # ── child_sessions: enumeration is gated on parent READ ──────
 
 
@@ -3713,6 +3821,49 @@ async def test_nested_parent_skips_owner_chain_without_settle_candidates(
         )
     finally:
         event.remove(Engine, "before_cursor_execute", count_sql)
+
+
+async def test_a_commenter_listing_children_leaves_an_orphan_running(
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """
+    Only the parent's owner settles an orphaned running child; a commenter doesn't.
+
+    Comment is stored as 5, above Owner's 4, so an ordered check on the level
+    the commenter's read displays would let them settle it. The owner's own read
+    then settles the same child, so it was a candidate.
+    """
+    import time
+
+    agent = await create_test_agent(auth_client, user="user-a")
+    parent_id = (await _create_session_as(auth_client, agent["id"], "user-a"))["id"]
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    runner_id = f"runner_orphan_{parent_id}"
+    child = conv_store.create_conversation(
+        kind="sub_agent",
+        title="worker:orphan",
+        parent_conversation_id=parent_id,
+        agent_id=agent["id"],
+        runner_id=runner_id,
+    )
+    conv_store.set_session_live_status(child.id, "running")
+    conv_store.touch_runner_liveness([runner_id], int(time.time()) - 3600)
+    perm = SqlAlchemyPermissionStore(db_uri)
+    perm.ensure_user("user-b")
+    perm.grant("user-b", parent_id, LEVEL_COMMENT)
+
+    async def child_status_after_listing_as(user: str) -> str | None:
+        resp = await auth_client.get(
+            f"/v1/sessions/{parent_id}/child_sessions", headers={"X-Forwarded-Email": user}
+        )
+        assert resp.status_code == 200, resp.text
+        settled = conv_store.get_conversation(child.id)
+        assert settled is not None
+        return settled.live_status
+
+    assert await child_status_after_listing_as("user-b") == "running"
+    assert await child_status_after_listing_as("user-a") != "running"
 
 
 # ── SSE stream presence (who-is-viewing circles) ─────────────

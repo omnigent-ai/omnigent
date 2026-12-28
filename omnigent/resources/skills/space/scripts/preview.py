@@ -184,6 +184,9 @@ def build_context(seed: dict[str, Any], scheme: str, palette: dict[str, Any]) ->
         "permissions": permissions,
         "colorScheme": scheme,
         "preview": False,
+        "ticketsAvailable": seed.get("ticketsAvailable", "tickets" in seed),
+        "ticketProjectsAvailable": seed.get("ticketProjectsAvailable", False),
+        "hidden": seed.get("hidden", False),
         "theme": {"colorScheme": scheme, "tokens": palette[scheme]},
     }
 

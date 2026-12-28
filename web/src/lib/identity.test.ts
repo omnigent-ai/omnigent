@@ -492,6 +492,18 @@ describe("authenticatedFetch", () => {
     expect(headers.get("X-Forwarded-Email")).toBe("alice");
   });
 
+  it("advertises the comment permission level on every request", async () => {
+    // Servers report level 5 as read unless the client asks for it.
+    const { authenticatedFetch } = await import("./identity");
+
+    fetchMock.mockResolvedValueOnce(mockJsonResponse({}));
+    await authenticatedFetch("/v1/sessions", { headers: { Accept: "application/json" } });
+
+    const headers = new Headers((fetchMock.mock.calls[0][1] as RequestInit).headers);
+    expect(headers.get("X-Omnigent-Permission-Levels")).toBe("comment");
+    expect(headers.get("Accept")).toBe("application/json");
+  });
+
   it("does NOT inject the header when identity is unresolved", async () => {
     // Before `resolveIdentity()` runs, the cache is null. We must not
     // send `X-Forwarded-Email: null` (which the server would reject in
@@ -908,6 +920,8 @@ describe("authenticatedFetch", () => {
 
     it.each([
       "/v1/sessions?limit=50",
+      "/v1/sessions?project_id=proj_1",
+      "/v1/projects/proj_1",
       "/health?session_ids=a",
       "/v1/sessions/projects",
       "/v1/sessions/orchestrated",
@@ -936,6 +950,15 @@ describe("authenticatedFetch", () => {
       expect(keys[0]).toMatch(/^[0-9a-f]{32}$/);
       expect(keys[1]).toBe(keys[0]);
       expect(resolve).not.toHaveBeenCalled();
+    });
+
+    it("keys Factory settings by project in a workspace", async () => {
+      vi.stubEnv("VITE_DATABRICKS_WORKSPACE", "true");
+      const { getFactorySettings } = await import("./factoryApi");
+      fetchMock.mockResolvedValueOnce(mockJsonResponse({}));
+      await getFactorySettings("proj_1");
+      const headers = new Headers(fetchMock.mock.calls[0][1].headers);
+      expect(headers.get("X-Databricks-Omnigent-Slice-Key")).toBe("proj_1");
     });
 
     it("keys project reads and discovery-publishing writes by the modal host", async () => {
@@ -971,6 +994,23 @@ describe("authenticatedFetch", () => {
         new Headers((init as RequestInit).headers).get("X-Databricks-Omnigent-Slice-Key"),
       );
       expect(keys).toEqual(["host_modal", "host_modal", "host_modal", "host_modal", "host_task"]);
+
+      const project = "/v1/projects/proj_1";
+      const requests = [
+        ["GET", "/factory", "proj_1"],
+        ["POST", "/tickets/ticket_1/comments", "proj_1"],
+        ["PATCH", "/factory/session-defaults", "host_modal"],
+        ["PUT", "/factory/identities/role_1/placement", "host_modal"],
+        ["POST", "/identities/role_1/session", "host_modal"],
+      ];
+      await Promise.all(
+        requests.map(([method, path]) => authenticatedFetch(project + path, { method })),
+      );
+      for (const [, path, expected] of requests) {
+        const init = fetchMock.mock.calls.find(([url]) => url === project + path)?.[1];
+        const headers = new Headers(init?.headers);
+        expect(headers.get("X-Databricks-Omnigent-Slice-Key"), path).toBe(expected);
+      }
     });
 
     it("keys a session sub-path with an unknown host by the client key", async () => {

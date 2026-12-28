@@ -166,15 +166,24 @@ def test_spec_metadata_hit_does_not_resolve_workdir(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A metadata-only memory hit never accesses the filesystem."""
+    from unittest.mock import Mock
+
     loc = "agent-2/abc123"
     _store_bundle(artifact_store, loc)
+    assert agent_cache.peek_spec("agent-2", loc) is None
     first = agent_cache.load_spec("agent-2", loc)
 
     def reject_path(*args):
         pytest.fail("metadata memory hit resolved a working directory")
 
     monkeypatch.setattr(agent_cache, "_cache_path", reject_path)
+    disk_load = Mock(side_effect=AssertionError("metadata peek loaded from disk"))
+    monkeypatch.setattr(agent_cache, "load", disk_load)
+    assert agent_cache.peek_spec("agent-2", loc) is first
+    assert agent_cache.peek_spec("agent-2", "agent-2/new") is None
+    assert agent_cache.peek_spec("cold", "cold/bundle") is None
     assert agent_cache.load_spec("agent-2", loc) is first
+    disk_load.assert_not_called()
 
 
 def test_spec_metadata_refreshes_when_bundle_location_changes(

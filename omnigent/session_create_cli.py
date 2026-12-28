@@ -63,6 +63,8 @@ class ScriptedSession:
         ``"modal"``; ``None`` takes the server's first.
     :param initial_message: Managed only: the first message, saved with the
         create as ``initial_input`` instead of being queued afterwards.
+    :param mcp_registry_services: Server-configured MCP registry service ids to
+        enable, e.g. ``("github",)``.
     """
 
     agent_id: str | None
@@ -76,6 +78,7 @@ class ScriptedSession:
     host_type: Literal["external", "managed"] = "external"
     sandbox_provider: str | None = None
     initial_message: str | None = None
+    mcp_registry_services: tuple[str, ...] = ()
 
 
 def resolve_agent_id(
@@ -135,6 +138,8 @@ def create_body(spec: ScriptedSession) -> JsonObject:
     body.update({key: value for key, value in optional_fields.items() if value is not None})
     if spec.initial_message is not None:
         body["initial_input"] = _user_message_event(spec.initial_message)
+    if spec.mcp_registry_services:
+        body["mcp_registry_services"] = list(spec.mcp_registry_services)
     return body
 
 

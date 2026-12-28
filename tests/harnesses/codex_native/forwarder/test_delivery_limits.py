@@ -25,7 +25,10 @@ def _isolated_forward_health(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_large_tool_output_is_capped_before_upload() -> None:
+@pytest.mark.parametrize(
+    "tool_result", ["command", "mcp-text", "mcp-error", "mcp-structured", "mcp-null-arguments"]
+)
+async def test_large_tool_output_is_capped_before_upload(tool_result: str) -> None:
     """An early server rejection can arrive as a read error during upload."""
     requests: list[httpx.Request] = []
 
@@ -37,30 +40,63 @@ async def test_large_tool_output_is_capped_before_upload() -> None:
         return httpx.Response(202)
 
     output = "x" * (MAX_SESSION_EVENT_REQUEST_BYTES + 1)
-    item = {"call_id": "call_1", "output": output}
+    arguments = {"query": "example", "options": {"limit": 2}}
+    item = {
+        "type": "mcpToolCall",
+        "id": "call_1",
+        "server": "tools",
+        "tool": "search",
+        "status": "completed",
+        "arguments": arguments,
+        "result": {"content": [{"type": "text", "text": output}]},
+        "error": None,
+        "durationMs": 5,
+    }
+    if tool_result == "mcp-error":
+        item.update(status="failed", result=None, error={"message": output})
+    elif tool_result == "mcp-structured":
+        item["result"] = {"content": [], "structuredContent": {"text": output}}
+    elif tool_result == "mcp-null-arguments":
+        arguments = {}
+        item["arguments"] = None
+    elif tool_result == "command":
+        arguments = {"command": "pwd"}
+        item = {
+            "type": "commandExecution",
+            "id": "call_1",
+            **arguments,
+            "aggregatedOutput": output,
+        }
     async with httpx.AsyncClient(
         base_url="http://test", transport=httpx.MockTransport(receive)
     ) as client:
-        assert await asyncio.wait_for(
-            fwd._post_external_item(
+        await asyncio.wait_for(
+            fwd._handle_completed_item(
                 client,
                 "conv_x",
-                item_type="function_call_output",
-                item_data=item,
-                response_id="codex_turn_1",
-                source_id="thread_1:turn_1:call_1:output",
+                {"threadId": "thread_1", "turnId": "turn_1", "item": item},
             ),
             timeout=2,
         )
         await fwd._post_status(client, "conv_x", "idle", response_id="codex_turn_1")
 
-    assert len(requests) == 2
-    mirrored = json.loads(requests[0].content)["data"]["item_data"]
+    assert len(requests) == 3
+    call = json.loads(requests[0].content)["data"]
+    assert call["item_type"] == "function_call"
+    assert call["item_data"] == {
+        "agent": "codex-native-ui",
+        "name": "shell" if tool_result == "command" else "search",
+        "arguments": json.dumps(arguments),
+        "call_id": "call_1",
+    }
+    result = json.loads(requests[1].content)["data"]
+    assert result["item_type"] == "function_call_output"
+    mirrored = result["item_data"]
     assert mirrored["call_id"] == "call_1"
-    assert mirrored["output"].startswith("x" * MAX_TOOL_OUTPUT_BYTES)
+    expected_output = json.dumps({"text": output}) if tool_result == "mcp-structured" else output
+    assert mirrored["output"].startswith(expected_output[:MAX_TOOL_OUTPUT_BYTES])
     assert "[output truncated by omnigent:" in mirrored["output"]
-    assert item["output"] == output
-    assert json.loads(requests[1].content)["data"]["status"] == "idle"
+    assert json.loads(requests[2].content)["data"]["status"] == "idle"
 
 
 @pytest.mark.asyncio

@@ -38,14 +38,10 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.helpers import _announce_session_added
+from omnigent.server.scheduled.task_policies import LaunchTree, resolve_launch_tree
 from omnigent.server.session_sharing import require_sharing_mode_allows_grant
 from omnigent.server.sharing_settings import host_is_managed_sandbox
 from omnigent.stores import permission_store as permission_store_module
-from omnigent.stores.conversation_store import (
-    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
-    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
-    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
-)
 from omnigent.stores.permission_store import PermissionStore
 
 _logger = logging.getLogger(__name__)
@@ -483,28 +479,30 @@ def launching_automation(
     if scheduled_task_store is None:
         return None
     try:
-        root = (
-            source
-            if source.root_conversation_id == source.id
-            else conversation_store.get_conversation(source.root_conversation_id)
+        tree = resolve_launch_tree(
+            source,
+            conversation_store=conversation_store,
+            scheduled_task_store=scheduled_task_store,
         )
-        if root is None:
-            return None
-        launched_by = root.labels.get(SCHEDULED_TASK_LAUNCH_LABEL_KEY)
-        task_id = launched_by or root.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
-        task = scheduled_task_store.get(task_id) if task_id else None
     except Exception:
         _logger.exception("could not find the automation session %s launches from", source.id)
         return None
+    return shared_launch_task(tree, user_id)
+
+
+def shared_launch_task(tree: LaunchTree | None, user_id: str | None) -> ScheduledTask | None:
+    """The automation a launch from *tree* is shared and muted with, if any.
+
+    :param tree: What :func:`resolve_launch_tree` found for the launching session.
+    :param user_id: The launching user, who must own the automation.
+    """
+    if tree is None:
+        return None
+    task = tree.run_task
     # ``get`` still returns a deleted automation, whose grants are gone.
     if task is None or task.state == "deleted":
         return None
     if (task.user_id or RESERVED_USER_LOCAL) != (user_id or RESERVED_USER_LOCAL):
-        return None
-    if launched_by is None and not (
-        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY in root.labels
-        or (task.continues_session and task.session_id == root.id)
-    ):
         return None
     return task
 

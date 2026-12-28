@@ -436,6 +436,8 @@ def test_inject_compress_command_sends_keys(tmp_path, monkeypatch) -> None:
         "_wait_for_tmux_info",
         lambda _d, timeout_s=30: {"socket_path": "/s", "tmux_target": "t"},
     )
+    # The injector reads the pane to rule out a pending approval prompt first.
+    monkeypatch.setattr(b, "_capture_pane", lambda _socket_path, _target: "hermes ❯ \n")
     b.inject_compress_command(tmp_path)
     assert calls == [
         ("send-keys", "-t", "t", "C-u"),

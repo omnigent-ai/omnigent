@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import threading
 from collections import OrderedDict
 from types import SimpleNamespace
@@ -46,7 +47,7 @@ def _wire(
 ) -> None:
     """Point the module at stub stores returning one session on *host_id*."""
     conversations = SimpleNamespace(
-        list_conversations_by_runner_id=lambda _rid, **_kwargs: [SimpleNamespace(host_id=host_id)]
+        list_host_ids_for_runner=lambda _rid: {host_id} if host_id else set()
     )
     hosts = SimpleNamespace(get_host=lambda _hid: host)
     deployment = SimpleNamespace(
@@ -60,7 +61,9 @@ def _wire(
 def test_extends_the_hosts_sandbox(monkeypatch: pytest.MonkeyPatch, db_uri: str) -> None:
     launcher = _Launcher()
     host_id = "a" * 32
-    HostStore(db_uri).upsert_on_connect(host_id, "sandbox-host", "alice")
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(host_id, "sandbox-host", "alice")
+    assert hosts.bind_sandbox(host_id, provider="modal", sandbox_id="sbx1") is not None
     conversations = SqlAlchemyConversationStore(db_uri)
     conversation = conversations.create_conversation(
         runner_id="r1",
@@ -74,12 +77,19 @@ def test_extends_the_hosts_sandbox(monkeypatch: pytest.MonkeyPatch, db_uri: str)
         host=SimpleNamespace(user_id="alice", sandbox_id="sbx1", sandbox_provider="modal"),
     )
     monkeypatch.setattr(managed_host_keepalive, "_conversation_store", conversations)
-    with recorded_statements(engines=[conversations._engine]) as statements:
+    # The real host store resolves the id keep-alive passes, so a wrong id extends nothing.
+    monkeypatch.setattr(managed_host_keepalive, "_host_store", hosts)
+    with recorded_statements(
+        engines=[conversations._engine, conversations._conv_engine]
+    ) as statements:
         managed_host_keepalive._keep_alive_for_runner("r1")
     assert launcher.calls == ["sbx1"]
     reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
-    assert len(reads) == 2, reads
-    assert not any("conversation_labels" in sql for sql in reads), reads
+    session_reads = [sql for sql in reads if "conversation" in sql]
+    # One metadata read for the host ids; no conversation rows or labels.
+    assert len(session_reads) == 1, reads
+    assert "omnigent_conversation_metadata" in session_reads[0], reads
+    assert not re.search(r"\b(conversations|conversation_labels)\b", session_reads[0]), reads
     assert conversations.list_conversations_by_runner_id("r1")[0] == conversation
 
 
@@ -96,13 +106,13 @@ def test_provider_without_keep_alive_is_skipped(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_store_failure_never_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
-    def _boom(_rid: str, **_kwargs: object) -> list[object]:
+    def _boom(_rid: str) -> set[str]:
         raise RuntimeError("db down")
 
     monkeypatch.setattr(
         managed_host_keepalive,
         "_conversation_store",
-        SimpleNamespace(list_conversations_by_runner_id=_boom),
+        SimpleNamespace(list_host_ids_for_runner=_boom),
     )
     monkeypatch.setattr(
         managed_host_keepalive, "_host_store", SimpleNamespace(get_host=lambda _h: None)
@@ -198,9 +208,7 @@ def test_a_host_on_an_unoffered_provider_is_skipped(
     with a foreign sandbox id; `for_provider()` returns None and we skip.
     """
     launcher = _Launcher()
-    conversations = SimpleNamespace(
-        list_conversations_by_runner_id=lambda _rid, **_kwargs: [SimpleNamespace(host_id="host1")]
-    )
+    conversations = SimpleNamespace(list_host_ids_for_runner=lambda _rid: {"host1"})
     hosts = SimpleNamespace(
         get_host=lambda _hid: SimpleNamespace(
             user_id="alice", sandbox_id="sbx1", sandbox_provider="modal"

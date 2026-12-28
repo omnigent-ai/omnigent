@@ -28,7 +28,11 @@ import httpx
 import pytest
 import yaml
 
-from tests._helpers.loop_responsiveness import ResponsivenessProbe, assert_responsive, rest_probe
+from tests._helpers.loop_responsiveness import (
+    ProbeWindow,
+    assert_responsive,
+    out_of_process_probe,
+)
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
 from tests.e2e.conftest import set_fallback_mock_llm
@@ -145,13 +149,9 @@ def test_an_automation_launch_on_a_host_with_a_slow_agent_store_keeps_other_requ
             },
             "skills_filter": "none",
         }
-        with (
-            httpx.Client(
-                base_url=stack.base_url, timeout=_RUN_TIMEOUT_S, trust_env=False
-            ) as client,
-            rest_probe(stack.base_url, "/health") as health_call,
-            ResponsivenessProbe(health_call, name="health") as health,
-        ):
+        with httpx.Client(
+            base_url=stack.base_url, timeout=_RUN_TIMEOUT_S, trust_env=False
+        ) as client:
             placement = {"host_id": stack.host_id, "workspace": str(stack.workspace)}
             # Registers the agent the automation runs.
             created = post_session_bundle(
@@ -176,15 +176,25 @@ def test_an_automation_launch_on_a_host_with_a_slow_agent_store_keeps_other_requ
                 },
             )
             assert task.status_code == 200, task.text
-            health.wait_for_samples(5)
-            delay_file.write_text(str(_AGENT_READ_DELAY_S))
-            started, started_wall = ResponsivenessProbe.mark(), time.time()
-            try:
-                run = _run_now(client, task.json()["id"])
-                ended, ended_wall = ResponsivenessProbe.mark(), time.time()
-            finally:
-                delay_file.unlink(missing_ok=True)
-            window = health.window(started, ended, label="GET /health during the automation run")
+            # Keep pytest's own GIL and heap pauses out of the server latency measurement.
+            with out_of_process_probe(
+                f"{stack.base_url}/health",
+                tmp_path / "health-subprocess.jsonl",
+                interval_s=0.1,
+            ) as samples:
+                delay_file.write_text(str(_AGENT_READ_DELAY_S))
+                started, started_wall = time.monotonic(), time.time()
+                try:
+                    run = _run_now(client, task.json()["id"])
+                    ended, ended_wall = time.monotonic(), time.time()
+                finally:
+                    delay_file.unlink(missing_ok=True)
+            window = ProbeWindow(
+                "GET /health during the automation run",
+                started,
+                ended,
+                tuple(s for s in samples if s.started <= ended and s.finished >= started),
+            )
 
     # Positive evidence: the run launched a runner on the host and delivered its prompt,
     # and the launch read the slow agents table.

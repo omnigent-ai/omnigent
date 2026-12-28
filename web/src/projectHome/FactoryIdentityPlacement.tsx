@@ -2,11 +2,21 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import {
   getIdentityPlacement,
   updateIdentityPlacement,
   type IdentityPlacementView,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
+import { FactoryAgentLabel } from "./FactoryHarnessLabel";
+
+const KEEP_AGENT = "__keep_agent__";
 
 export function FactoryIdentityPlacement({
   projectId,
@@ -203,7 +213,13 @@ function PlacementForm({
         <dt>Base branch</dt>
         <dd>{view.base_branch ?? "Default branch"}</dd>
         <dt>Agent</dt>
-        <dd>{view.agent_name ?? "Not configured"}</dd>
+        <dd>
+          {view.agent_name == null ? (
+            "Not configured"
+          ) : (
+            <FactoryAgentLabel name={view.agent_name} />
+          )}
+        </dd>
       </dl>
       {Object.entries(view.unavailable).map(([key, reason]) => (
         <p key={key} role="status">
@@ -232,19 +248,23 @@ function PlacementForm({
       </label>
       <label className="block space-y-1">
         <span>Role agent</span>
-        <select
-          className="block w-full rounded-md border bg-background p-2"
-          value={agent}
-          onChange={(event) => setAgent(event.target.value)}
+        <Select
+          value={agent || KEEP_AGENT}
+          onValueChange={(value) => setAgent(value === KEEP_AGENT ? "" : value)}
           disabled={busy || conflict || !view.can_edit.includes("agent")}
         >
-          <option value="">Keep the current agent</option>
-          {agentChoices.map((item, index) => (
-            <option key={JSON.stringify(item.choice)} value={index}>
-              {item.label}
-            </option>
-          ))}
-        </select>
+          <SelectTrigger aria-label="Role agent" className="w-full">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent position="popper" side="bottom" align="start">
+            <SelectItem value={KEEP_AGENT}>Keep the current agent</SelectItem>
+            {agentChoices.map((item, index) => (
+              <SelectItem key={JSON.stringify(item.choice)} value={String(index)}>
+                <FactoryAgentLabel name={item.label} />
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
       </label>
       {agentNextAfter && (
         <Button

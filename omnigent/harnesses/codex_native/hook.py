@@ -29,7 +29,9 @@ from omnigent.harnesses.codex_native.bridge import (
 from omnigent.native.native_policy_hook import (
     evaluation_response_to_hook_output,
     fail_ask_hook_output,
+    fail_closed_hook_output,
     hook_payload_to_evaluation_request,
+    is_request_encoding_failure,
     policy_hook_reauth,
     post_evaluate_with_retry,
     read_relay_policy_config,
@@ -230,6 +232,12 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         reauth=reminted or reauth,
     )
     if resp is None:
+        if is_request_encoding_failure(api_error):
+            # Deny outright: an ask would let the tool run if the prompt is never answered.
+            out = fail_closed_hook_output(hook_event, api_error)
+            if out is not None:
+                sys.stdout.write(json.dumps(out))
+            return 0
         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
     if reminted is not None and reminted.headers and reminted.headers != headers:
         # The server accepted the re-minted bearer; later hooks start from it
