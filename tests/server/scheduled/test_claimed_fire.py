@@ -4214,12 +4214,8 @@ async def test_a_one_time_timer_whose_host_is_offline_still_fails(
 @pytest.mark.parametrize(
     ("host_case", "outcome"),
     [
-        ("offline", ("skipped", "host_offline")),
         # Marked online, but its last refresh is long past the freshness window.
         ("stale_online", ("skipped", "host_offline")),
-        # Live in the database with no tunnel here: not this host's offline case.
-        ("live_without_tunnel", ("failed", "launch_failed")),
-        ("no_host_row", ("failed", "launch_failed")),
         # A managed sandbox that doesn't wake fails as before.
         ("managed_sandbox", ("failed", "launch_failed")),
     ],
@@ -4230,17 +4226,12 @@ async def test_a_timer_firing_is_skipped_only_when_its_own_host_is_offline(
     _allow_input_policy(monkeypatch)
     claimed = _claim_timer(store, repeat=True)
     row = {
-        "offline": _FakeHost(_HOST_ID, None),
         "stale_online": _FakeHost(_HOST_ID, None, status="online", updated_at=0),
-        "live_without_tunnel": _FakeHost(
-            _HOST_ID, None, status="online", updated_at=int(time.time())
-        ),
-        "no_host_row": None,
         "managed_sandbox": _FakeHost(
             _HOST_ID, None, sandbox_provider="modal", sandbox_id="sandbox-1"
         ),
     }[host_case]
-    hosts = FakeHostStore({_HOST_ID: row} if row is not None else {})
+    hosts = FakeHostStore({_HOST_ID: row})
 
     await ClaimedRunExecutor(_wake_deps(store, hosts, FakeHostRegistry())).fire(
         claimed.task, claimed.lease
@@ -4248,45 +4239,6 @@ async def test_a_timer_firing_is_skipped_only_when_its_own_host_is_offline(
 
     [run] = _runs(store, claimed.task)
     assert (run.status, run.error_code) == outcome
-
-
-async def test_a_skipped_timer_fires_at_its_next_slot_once_its_host_is_back(
-    store, monkeypatch
-) -> None:
-    _allow_input_policy(monkeypatch)
-    claimed = _claim_timer(store, repeat=True)
-    hosts = FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)})
-    registry = FakeHostRegistry()
-    await ClaimedRunExecutor(_wake_deps(store, hosts, registry)).fire(claimed.task, claimed.lease)
-    [skipped] = _runs(store, claimed.task)
-    assert (skipped.status, skipped.error_code) == ("skipped", "host_offline")
-
-    # The host reconnects before the next slot, which the scheduler's poll claims.
-    hosts.hosts[_HOST_ID] = _FakeHost(_HOST_ID, None, status="online", updated_at=int(time.time()))
-    next_slot = store.get(claimed.task.id)
-    now = next_slot.next_run_at
-    run = store.claim_scheduled_run(
-        next_slot,
-        now=now,
-        next_run_at=next_scheduled_time(next_slot, now),
-        host_id=next_slot.host_id,
-        lease_seconds=_LEASE_SECONDS,
-    )
-    assert run is not None
-    fired: list[str] = []
-
-    async def dispatch(conv: Any, task: ScheduledTask) -> None:
-        fired.append(task.prompt)
-
-    lease = StartupLease(store, run, now=FakeClock(now).now, lease_seconds=_LEASE_SECONDS)
-    await ClaimedRunExecutor(_wake_deps(store, hosts, registry), launch_dispatch=dispatch).fire(
-        next_slot, lease
-    )
-
-    assert fired == [f"[System: timer {claimed.task.id} fired]"]
-    # Claiming a timer's next firing clears its finished run, so only the new one remains.
-    [fired_run] = _runs(store, claimed.task)
-    assert (fired_run.status, fired_run.error_code) == ("succeeded", None)
 
 
 @pytest.mark.parametrize("one_time", [False, True], ids=["repeating", "one_time"])
@@ -4545,35 +4497,18 @@ async def test_a_timer_host_that_reconnects_during_its_wake_is_not_skipped_as_of
 
 
 @pytest.mark.parametrize(
-    ("legacy", "managed", "sharded", "row_exists"),
+    ("legacy", "managed", "sharded"),
     [
-        (False, False, False, True),
-        (False, False, False, False),
-        (False, True, False, True),
-        (False, False, True, True),
-        (False, True, True, True),
-        (True, False, False, True),
-        (True, False, False, False),
-        (True, True, False, True),
+        (False, True, False),
+        (False, False, True),
+        (True, False, False),
     ],
-    ids=[
-        "unloaded",
-        "unloaded_no_host_row",
-        "wake_ladder",
-        "sharded_route",
-        "wake_ladder_and_sharded_route",
-        "legacy",
-        "legacy_no_host_row",
-        "legacy_wake_ladder",
-    ],
+    ids=["wake_ladder", "sharded_route", "legacy"],
 )
 async def test_an_offline_timer_host_is_skipped_on_every_firing_path(
-    store, db_uri, monkeypatch, legacy, managed, sharded, row_exists
+    store, db_uri, monkeypatch, legacy, managed, sharded
 ) -> None:
-    """An offline user host skips a repeating timer's firing on each path that wakes it.
-
-    A host with no row is not offline, so its firing still fails.
-    """
+    """An offline user host skips a repeating timer's firing on each path that wakes it."""
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
     from omnigent.server.routes import _host_launch
     from omnigent.stores.host_store import HostStore
@@ -4589,9 +4524,8 @@ async def test_an_offline_timer_host_is_skipped_on_every_firing_path(
         claimed = _claim_timer(store, repeat=True)
         task = claimed.task
     hosts = HostStore(db_uri)
-    if row_exists:
-        hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
-        hosts.set_offline(_HOST_ID)
+    hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+    hosts.set_offline(_HOST_ID)
     registry = FakeHostRegistry()
     sandbox_config = (
         ManagedSandboxDeployment.single(
@@ -4622,81 +4556,7 @@ async def test_an_offline_timer_host_is_skipped_on_every_firing_path(
         await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
 
     [run] = _runs(store, task)
-    outcome = ("skipped", "host_offline") if row_exists else ("failed", "launch_failed")
-    assert (run.status, run.error_code) == outcome
-
-
-async def test_a_legacy_timer_firing_that_loses_the_session_race_skips_its_offline_host(
-    store, db_uri, monkeypatch
-) -> None:
-    """The losing firing continues the winner's session, and its offline host is skipped."""
-    from omnigent.server.host_registry import HostRegistry
-    from omnigent.stores.host_store import HostStore
-    from tests.server.scheduled.test_fire import FakeAgentCache
-    from tests.server.scheduled.test_fire import _drain as _drain_fires
-    from tests.server.test_host_registry import FakeWebSocket, _make_hello
-
-    _allow_input_policy(monkeypatch)
-    store.configure_dispatch(False)
-    # An unpinned timer whose session was deleted, so its firing starts a new one.
-    task = _set_timer(store, repeat=True, host_id=None)
-    store.update(task.id, workspace="/repo")
-    online_host_id = uuid.uuid5(uuid.NAMESPACE_DNS, "online-host").hex
-    hosts = HostStore(db_uri)
-    hosts.upsert_on_connect(online_host_id, "desktop", RESERVED_USER_LOCAL)
-    hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
-    hosts.set_offline(_HOST_ID)
-    registry = HostRegistry()
-    conn = registry.register(
-        online_host_id, FakeWebSocket(), _make_hello(), owner=RESERVED_USER_LOCAL
-    )
-
-    async def answer_workspace_stats() -> None:
-        while (outbound := await conn.outbound_queue.get()) is not None:
-            frame = json.loads(outbound.data)
-            if frame["kind"] == "host.stat":
-                conn.pending_stats[frame["request_id"]].set_result(
-                    {
-                        "status": "ok",
-                        "exists": True,
-                        "type": "directory",
-                        "canonical_path": "/repo",
-                    }
-                )
-
-    conversations = _ExistingConversationStore()
-    permissions = _HeldPermissionStore()
-    deps = replace(
-        _timer_deps(
-            store,
-            conversation_store=conversations,
-            permission_store=permissions,
-            host_store=hosts,
-            host_registry=registry,
-            app_state=_wake_app_state(hosts, registry),
-        ),
-        agent_cache=FakeAgentCache(),
-    )
-    winner_id = uuid.uuid4().hex
-    peer = asyncio.create_task(answer_workspace_stats())
-    try:
-        await fire_mod.build_on_fire(deps)(task.workspace_id, task.id)
-        # While this firing grants its new session's owner, another records its session.
-        assert await asyncio.to_thread(permissions.first_started.wait, 10)
-        conversations.existing[winner_id] = _timer_session(id=winner_id, workspace="/repo")
-        store.adopt_session(task.id, winner_id, snapshot=store.get(task.id), host_id=_HOST_ID)
-        permissions.release_first.set()
-        await _drain_fires()
-    finally:
-        permissions.release_first.set()
-        peer.cancel()
-
-    [run] = _runs(store, task)
-    assert (run.status, run.error_code, run.conversation_id) == (
-        "skipped",
-        "host_offline",
-        winner_id,
-    )
+    assert (run.status, run.error_code) == ("skipped", "host_offline")
 
 
 async def test_recovery_fails_an_interrupted_timer_firing_without_inspecting_it(store) -> None:

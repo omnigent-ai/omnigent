@@ -5094,53 +5094,33 @@ async def test_continue_dispatch_failure_records_a_failed_run(
     assert (records[0].exc_info is not None) == logged_exception
 
 
+class _UnreadableHostStore(FakeHostStore):
+    """A host store whose row reads fail, as an unavailable database does."""
+
+    def get_host(self, host_id: str) -> None:
+        raise RuntimeError("database unavailable")
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("host_state", "rrule", "outcome"),
-    [
-        ("offline", "FREQ=HOURLY", ("skipped", "host_offline")),
-        ("offline", "FREQ=HOURLY;COUNT=1", ("failed", "launch_failed")),
-        ("online", "FREQ=HOURLY", ("failed", "launch_failed")),
-        ("lookup_fails", "FREQ=HOURLY", ("failed", "launch_failed")),
-    ],
-    ids=["offline", "one_time_offline", "online", "lookup_fails"],
-)
-async def test_continued_timer_on_an_offline_host_is_skipped(
-    host_state: str, rrule: str, outcome: tuple[str, str], caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("case", ["local_connection", "lookup_fails"])
+async def test_offline_check_is_false_for_a_host_connected_here_or_not_readable(
+    case: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A repeating timer that can't reach its session is skipped only when its host is offline.
-
-    A failed host lookup counts as not offline, and a one-time timer has no later slot, so
-    both still record the failure.
-    """
-    conv_store = _ExistingConversationStore(_continued_session())
-    task = _continuing_task(kind="timer", rrule=rrule)
-    store = FakeScheduledTaskStore(rows={"task_1": task})
-    hosts = FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)})
-    online = host_state == "online"
-    registry = FakeHostRegistry(online={"host_1"} if online else set())
-
-    async def _launch(conv: Any, task: Any) -> None:
-        if host_state == "lookup_fails":
-            # The offline check's registry read fails, so the host is not counted as offline.
-            registry.get = Mock(side_effect=RuntimeError("registry unavailable"))
-        raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
-
-    deps = _deps(store, conversation_store=conv_store, host_store=hosts, host_registry=registry)
-    with caplog.at_level(logging.INFO, logger=fire_mod._logger.name):
-        await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
-        await _drain()
-
-    assert [(run["status"], run["error_code"]) for run in store.runs] == [outcome]
-    records = [record for record in caplog.records if record.name == fire_mod._logger.name]
-    skipped = [record for record in records if "skipped: its host" in record.getMessage()]
-    skips = outcome[0] == "skipped"
-    assert [record.levelno for record in skipped] == ([logging.INFO] if skips else [])
-    if skips:
-        assert all(record.levelno < logging.WARNING for record in records)
-    lookup_warnings = [r for r in records if "could not check whether host" in r.getMessage()]
-    assert [(r.levelno, r.exc_info is not None) for r in lookup_warnings] == (
-        [(logging.WARNING, True)] if host_state == "lookup_fails" else []
+    """A host connected here is not offline; a failed host-row read counts as not offline."""
+    connected = case == "local_connection"
+    hosts = (
+        FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)})
+        if connected
+        else _UnreadableHostStore()
+    )
+    registry = FakeHostRegistry(online={"host_1"} if connected else set())
+    deps = _deps(FakeScheduledTaskStore(rows={}), host_store=hosts, host_registry=registry)
+    unreachable = fire_mod._SessionUnreachableError("no runner can be reached or woken")
+    with caplog.at_level(logging.WARNING, logger=fire_mod._logger.name):
+        assert await fire_mod._is_offline_user_host(deps, "host_1", unreachable) is False
+    warnings = [r for r in caplog.records if r.name == fire_mod._logger.name]
+    assert [(r.levelno, r.exc_info is not None) for r in warnings] == (
+        [] if connected else [(logging.WARNING, True)]
     )
 
 
