@@ -26,6 +26,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -59,6 +60,7 @@ from omnigent.models.pi_model_compatibility import (
     enrich_databricks_model_catalog,
     pi_generic_model_json_entry,
     pi_model_json_entry,
+    pi_model_with_level_map,
     pi_model_with_thinking_defaults,
     unsupported_in_pi,
 )
@@ -369,7 +371,7 @@ class PiProviderConfig:
                 )
                 if self.api == "anthropic-messages":
                     base["reasoning"] = True
-                models.append(base)
+                models.append(pi_model_with_level_map(base))
             elif surface is DatabricksPiSurface.ANTHROPIC:
                 models.append({"id": self.model, "input": ["text", "image"], "reasoning": True})
             elif surface is not None:
@@ -430,6 +432,7 @@ class PiProviderConfig:
             # when the model entry declares reasoning.
             if "deepseek" in self.model.lower():
                 entry["reasoning"] = True
+            entry = pi_model_with_level_map(entry)
         if surface is DatabricksPiSurface.GEMINI:
             entry = {
                 **entry,
@@ -635,10 +638,14 @@ def pi_native_model_options(
     # resolver with a zero-argument callable, so a bare picker call must stay
     # bare. The transport is NOT threaded through resolution — the listing is
     # fetched below, off the launch path.
-    if config_loader is None:
-        provider = resolve_pi_native_provider()
-    else:
-        provider = resolve_pi_native_provider(config_loader=config_loader)
+    probe_caps = _probe_output_caps.set(False)
+    try:
+        if config_loader is None:
+            provider = resolve_pi_native_provider()
+        else:
+            provider = resolve_pi_native_provider(config_loader=config_loader)
+    finally:
+        _probe_output_caps.reset(probe_caps)
     if provider is None:
         return pi_own_login_model_options()
     provider = replace(
@@ -957,6 +964,8 @@ def _run_auth_command(auth_command: str, *, timeout: float = 15.0) -> str | None
 # they cannot exceed any observed serving cap. Skipping them keeps launch fast.
 _CAP_PROBE_FLOOR = 16384
 _CAP_PROBE_WORKERS = 8
+# Off while building the picker, which clients poll and which shows no limits.
+_probe_output_caps: ContextVar[bool] = ContextVar("pi_probe_output_caps", default=True)
 
 
 def _clamp_entries_to_output_caps(
@@ -978,7 +987,7 @@ def _clamp_entries_to_output_caps(
     # unchanged endpoints once that field is plumbed through the listing.
     base_url = f"{workspace_url.rstrip('/')}/ai-gateway/mlflow/v1"
     targets = [e for e in entries if (e.get("maxTokens") or 0) > _CAP_PROBE_FLOOR]
-    if not targets:
+    if not targets or not _probe_output_caps.get():
         return
 
     def clamp(entry: _PiModelEntry) -> None:
@@ -1671,8 +1680,27 @@ def _inline_family_pi_provider(
             # Catalog access) keeps the configured model on its own surface.
             if enumerated.extra_models or enumerated.additional_providers:
                 return enumerated
+        listing_provider = model_catalog.ResolvedModelProvider(
+            kind=entry.kind,
+            family=family_name,
+            base_url=family.base_url,
+            api_key=family.api_key,
+            auth_command=family.auth_command,
+            detail=f"provider {entry.name!r}",
+        )
+        # A local endpoint (Ollama) reports which of its models reason; the
+        # catalog does not know locally pulled models.
+        reported = (
+            model_catalog.fetch_ollama_model_metadata(
+                listing_provider,
+                list(dict.fromkeys([resolved_model, *(tier_ids if curated_models else ())])),
+            )
+            if entry.kind == LOCAL_KIND
+            else {}
+        )
         model_entry = pi_generic_model_json_entry(
             resolved_model,
+            provider_metadata=reported.get(resolved_model),
             configured_context_window=family.context_window,
             configured_max_output_tokens=family.max_output_tokens,
         )
@@ -1685,6 +1713,7 @@ def _inline_family_pi_provider(
                 shortlist.append(
                     pi_generic_model_json_entry(
                         tier_id,
+                        provider_metadata=reported.get(tier_id),
                         configured_context_window=family.context_window,
                         configured_max_output_tokens=family.max_output_tokens,
                     )
@@ -1701,16 +1730,9 @@ def _inline_family_pi_provider(
             credential_warning=_cross_family_routing_warning(entry, family_name, resolved_model),
             extra_models=shortlist,
             curated_models=curated_models,
-            # Record the endpoint the pre-launch picker can enumerate live; no
-            # I/O happens here so session launch stays off the network.
-            listing_provider=model_catalog.ResolvedModelProvider(
-                kind=entry.kind,
-                family=family_name,
-                base_url=family.base_url,
-                api_key=family.api_key,
-                auth_command=family.auth_command,
-                detail=f"provider {entry.name!r}",
-            ),
+            # The pre-launch picker enumerates this endpoint live; launch only
+            # makes the short, best-effort local-endpoint probe above.
+            listing_provider=listing_provider,
         )
     return None
 

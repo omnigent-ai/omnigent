@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -10,6 +10,9 @@ import {
 import { loadImageSource } from "@/lib/imageSource";
 import { allowedVideoType } from "@/lib/videoFetch";
 import { FACTORY_MEDIA_MAX_BYTES } from "./factoryTicketMediaFormat";
+import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
+
+export const ActivityMediaOpensViewer = createContext(false);
 
 /** Metadata and bytes both pass the normal authenticated Factory file routes. */
 export function FactoryTicketMedia({
@@ -21,6 +24,7 @@ export function FactoryTicketMedia({
   fileId: string;
   alt: string;
 }) {
+  const opensViewer = useContext(ActivityMediaOpensViewer);
   const file = useQuery({
     queryKey: factoryKeys.file(projectId, fileId),
     queryFn: () => getProjectFile(projectId, fileId),
@@ -35,9 +39,24 @@ export function FactoryTicketMedia({
         Loading {alt}…
       </span>
     );
-  return <MediaBytes key={file.data.id} file={file.data} alt={alt} />;
+  return (
+    <MediaBytes
+      key={file.data.id}
+      file={file.data}
+      alt={alt}
+      viewerProjectId={opensViewer ? projectId : undefined}
+    />
+  );
 }
-function MediaBytes({ file, alt }: { file: ProjectFile; alt: string }) {
+function MediaBytes({
+  file,
+  alt,
+  viewerProjectId,
+}: {
+  file: ProjectFile;
+  alt: string;
+  viewerProjectId?: string;
+}) {
   const [source, setSource] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -87,15 +106,32 @@ function MediaBytes({ file, alt }: { file: ProjectFile; alt: string }) {
         Loading {alt}…
       </span>
     );
-  return videoType ? (
-    <video
-      src={source}
-      controls
-      preload="metadata"
-      aria-label={alt}
-      className="max-h-80 max-w-full rounded-lg border bg-black"
-    />
-  ) : (
+  if (videoType) {
+    return (
+      <>
+        <video
+          src={source}
+          controls
+          preload="metadata"
+          aria-label={alt}
+          className="max-h-80 max-w-full rounded-lg border bg-black"
+        />
+        {viewerProjectId && (
+          <FactoryTicketFileLink projectId={viewerProjectId} fileId={file.id}>
+            Open {alt}
+          </FactoryTicketFileLink>
+        )}
+      </>
+    );
+  }
+  const image = (
     <img src={source} alt={alt} className="max-h-80 max-w-full rounded-lg border object-contain" />
+  );
+  return viewerProjectId ? (
+    <FactoryTicketFileLink projectId={viewerProjectId} fileId={file.id} imageLabel={alt}>
+      {image}
+    </FactoryTicketFileLink>
+  ) : (
+    image
   );
 }

@@ -182,7 +182,7 @@ class StuckToolCallCheck:
         if (
             router is None
             or router.archived
-            or is_session_closed(router.labels, router.title)
+            or is_session_closed(router.labels, router.title, conversation_id=router.id)
             or parse_id(router.project_id) != parse_id(project_id)
             or router.id == stuck_session_id
             or router.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
@@ -259,7 +259,7 @@ class StuckToolCallCheck:
             reason = f"tool call: {call.name} `{call.preview}`, {minutes} min"[:256]
             self._labelled.add((workspace_id, session_id))
             await asyncio.to_thread(store.set_labels, session_id, {STUCK_LABEL_KEY: reason})
-            settings = factory_settings(project.config)
+            settings = await asyncio.to_thread(factory_settings, project.config)
             retired = retired_identities(settings)
             roles = await asyncio.to_thread(
                 self._factory.identities.list_identities, project.id, limit=IDENTITY_PAGE_MAX

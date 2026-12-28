@@ -10,18 +10,26 @@ sentinel — rather than tripping the ``require_access`` unauthenticated guard.
 
 from __future__ import annotations
 
+from pathlib import Path
+
+import httpx
 import pytest
 
+from omnigent.db.utils import generate_agent_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes._session_create_validation import validate_session_agent
+from omnigent.spec import ExtractionError
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.permission_store.sqlalchemy_store import (
     SqlAlchemyPermissionStore,
 )
+from tests._helpers.session import bundle_files
+from tests._helpers.statements import recorded_statements
 
 
 @pytest.fixture()
@@ -237,6 +245,64 @@ async def test_an_agents_owner_can_always_use_it(
         conversation_store=conv_store,
     )
     assert result.id == agent_id
+
+
+@pytest.mark.parametrize(
+    ("damage", "options", "expected_status"),
+    [
+        pytest.param("invalid-spec", {}, 400, id="invalid-spec"),
+        pytest.param("corrupt-archive", {}, None, id="corrupt-archive"),
+        pytest.param("invalid-key", {}, 201, id="invalid-key"),
+        pytest.param(
+            "invalid-key", {"model_override": "test-model"}, 400, id="invalid-key-model-override"
+        ),
+    ],
+)
+async def test_hostless_create_rejects_an_owners_invalid_bundle(
+    auth_client: httpx.AsyncClient,
+    agent_store: SqlAlchemyAgentStore,
+    conv_store: SqlAlchemyConversationStore,
+    db_uri: str,
+    tmp_path: Path,
+    damage: str,
+    options: dict[str, str],
+    expected_status: int | None,
+) -> None:
+    owner = "alice@example.com"
+    agent_id = generate_agent_id()
+    if damage == "invalid-key":
+        location = "../bad"
+    else:
+        location = f"{agent_id}/bundle"
+        bundle = (
+            bundle_files({"config.yaml": b"name: broken\n"})
+            if damage == "invalid-spec"
+            else b"not a tarball"
+        )
+        LocalArtifactStore(str(tmp_path / "artifacts")).put(location, bundle)
+    agent_store.create_user_agent(agent_id, "broken", location, owner=owner)
+
+    create = auth_client.post(
+        "/v1/sessions",
+        json={"agent_id": agent_id, **options},
+        headers={"X-Forwarded-Email": owner},
+    )
+    with recorded_statements(db_uri) as statements:
+        if damage == "corrupt-archive":
+            with pytest.raises(ExtractionError, match="invalid tarball"):
+                await create
+        else:
+            response = await create
+            assert response.status_code == expected_status, response.text
+            if expected_status == 201:
+                return
+            if damage == "invalid-spec":
+                assert "spec_version" in response.text
+            else:
+                assert "Cannot load the agent to validate" in response.text
+    # A later snapshot failure can undo an insert, hiding a late rejection.
+    assert not any("INSERT INTO conversations " in statement for statement in statements)
+    assert not conv_store.list_conversations(limit=1, include_archived=True).data
 
 
 def test_session_roots_for_an_agent_are_distinct_and_bounded(

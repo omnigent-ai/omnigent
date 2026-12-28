@@ -719,7 +719,7 @@ def test_stop_forked_runner_does_not_signal_a_missing_identity(
     proc = ZygoteRunnerProc(123, ZygoteManager())
     process_factory.side_effect = AssertionError("must not recapture a recycled PID")
 
-    HostProcess._stop_runner_proc(proc)
+    assert HostProcess._stop_runner_proc(proc) is (not already_gone)
 
     original_process.terminate.assert_not_called()
     original_process.kill.assert_not_called()
@@ -751,7 +751,7 @@ async def test_abandoned_forked_spawn_consumes_its_exit_status(
     spawn = asyncio.get_running_loop().create_future()
     spawn.set_result((proc, tmp_path / "runner.log"))
     try:
-        await host._stop_abandoned_spawn(spawn)
+        await host._stop_abandoned_spawn(spawn, "abandoned-session", "abandoned-runner")
         assert proc.returncode == -signal.SIGTERM
         assert not _proc.process_alive(proc.pid)
         assert manager.poll(proc.pid) is None
@@ -1490,11 +1490,14 @@ def test_fork_refused_after_source_change_with_stale_build_info(
     """Changed package source refuses a fork even when build metadata is stale."""
     source = tmp_path / "service.py"
     source.write_text("old = True\n")
+    # Pin both versions: a coarse filesystem clock can leave a same-size rewrite's mtime unchanged.
+    os.utime(source, (1, 1))
     graph_stamp = _GraphStamp(
         build=(1000.0, "stale-sha"),
         sources=_source_file_stamps([source]),
     )
     source.write_text("new = True\n")
+    os.utime(source, (2, 2))
 
     daemon, daemon_peer = socket.socketpair()
     conn, peer = socket.socketpair()

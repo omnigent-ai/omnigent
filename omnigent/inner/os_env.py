@@ -47,9 +47,10 @@ from .credential_proxy import (
     CredentialProxyRuntime,
     CredentialRewriteRule,
     MaterializedFile,
+    MtlsIdentityRule,
     prepare_credential_proxy_runtime,
 )
-from .datamodel import CredentialProxySpec, OSEnvSpec
+from .datamodel import CredentialProxySpec, EgressRuleEntry, OSEnvSpec
 from .git_ssh import GitSshBroker, apply_git_ssh_env, start_git_ssh_broker
 from .sandbox import (
     HOST_SANDBOX_BACKEND_ENV,
@@ -59,13 +60,19 @@ from .sandbox import (
     cleanup_private_tmpdir,
     create_private_tmpdir,
     get_backend,
+    has_unresolved_symlink,
     reachable_roots,
     resolve_sandbox,
     set_sandbox_env,
     with_additional_read_roots,
     with_additional_write_roots,
 )
-from .tcp_egress import TcpEgressBroker, apply_tcp_egress_env, start_tcp_egress_broker
+from .tcp_egress import (
+    TcpEgressBroker,
+    apply_tcp_egress_env,
+    attach_tcp_egress_to_policy,
+    start_tcp_egress_broker,
+)
 
 if TYPE_CHECKING:
     from ._bwrap_shell_request import BwrapShellRequest
@@ -176,6 +183,11 @@ _DEFAULT_ENV_PASSTHROUGH: tuple[str, ...] = (
     "PYTHONUNBUFFERED",
     "PYTHONDONTWRITEBYTECODE",
     "PYTHONFAULTHANDLER",
+    # Kill switch for the uncontained Git read hardening: helpers on every
+    # sandbox type, windows_jobobject included, must see the runner's setting.
+    "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING",
+    # The operator's fetch opt-in must reach every helper, windows_jobobject included.
+    "OMNIGENT_GIT_READS_ALLOW_FETCH",
     # Omnigent session marker: always pass the "inside Omnigent" marker
     # through so an agent's sandboxed shell can detect the session, the
     # way CLAUDE_CODE / CODEX are visible in their agents' shells. Set on
@@ -471,7 +483,7 @@ class _HelperProcessClient:
         shell_path: str,
         sandbox: SandboxPolicy,
         start_in_scratch: bool = False,
-        egress_rules: list[str] | None = None,
+        egress_rules: list[EgressRuleEntry] | None = None,
         egress_allow_private_destinations: bool = False,
         copy_on_write_environment: CopyOnWriteEnvironment | None = None,
         relaunch_when_stale: bool = False,
@@ -928,6 +940,9 @@ class _HelperProcessClient:
                 credential_rewrites=(
                     credential_runtime.rewrites if credential_runtime is not None else None
                 ),
+                mtls_identities=(
+                    credential_runtime.mtls_identities if credential_runtime is not None else None
+                ),
             )
 
         if sandbox.git_ssh and self._tmpdir is not None:
@@ -937,9 +952,7 @@ class _HelperProcessClient:
         if sandbox.tcp_egress and self._tmpdir is not None:
             self._tcp_egress_broker = start_tcp_egress_broker(sandbox.tcp_egress, self._tmpdir)
             apply_tcp_egress_env(env, self._tcp_egress_broker)
-            sandbox = replace(
-                sandbox, tcp_egress_socket_path=str(self._tcp_egress_broker.socket_path)
-            )
+            sandbox = attach_tcp_egress_to_policy(sandbox, self._tcp_egress_broker)
 
         if sandbox.active and self._tmpdir is not None:
             set_sandbox_env(env, self._tmpdir)
@@ -1177,6 +1190,7 @@ class _HelperProcessClient:
         env: dict[str, str],
         *,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
+        mtls_identities: list[MtlsIdentityRule] | None = None,
     ) -> SandboxPolicy:
         """Start the egress MITM proxy and inject env vars.
 
@@ -1254,6 +1268,7 @@ class _HelperProcessClient:
             allow_private_destinations=self._egress_allow_private_destinations,
             require_auth=True,
             credential_rewrites=credential_rewrites,
+            mtls_identities=mtls_identities,
             model_access=self._model_access,
             request_body_transform=gateway_body_transform(self._model_access.base_url)
             if self._model_access is not None
@@ -1324,7 +1339,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
     shell_path: str
     _fork_dir: Path | None = None
     _start_in_scratch: bool = False
-    _egress_rules: list[str] | None = None
+    _egress_rules: list[EgressRuleEntry] | None = None
     _egress_allow_private_destinations: bool = False
 
     _copy_on_write_environment: CopyOnWriteEnvironment | None = None
@@ -1620,10 +1635,196 @@ def default_os_env_spec_for_type(env_type: str) -> OSEnvSpec:
     return OSEnvSpec(type="caller_process")
 
 
-def _copy_tree(src: Path, dst: Path) -> None:
-    """Copy a directory tree preserving symlinks."""
+# Descriptor-relative copies require dir_fd and fd support.
+_NOFOLLOW_COPY_SUPPORTED = (
+    all(fn in os.supports_dir_fd for fn in (os.open, os.stat, os.readlink, os.mkdir, os.symlink))
+    and os.listdir in os.supports_fd
+    and os.chmod in os.supports_fd
+    and os.utime in os.supports_fd
+    and hasattr(os, "O_NOFOLLOW")
+    and hasattr(os, "O_DIRECTORY")
+)
+_COPY_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+_COPY_READ_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_COPY_WRITE_FLAGS = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_EXCL
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_COPY_BUFFER_BYTES = 1024 * 1024
+# Linux sendfile copies between two regular files in the kernel, as copytree does. Not used
+# elsewhere: macOS sendfile needs a socket.
+_SENDFILE_COPY = sys.platform.startswith("linux") and hasattr(os, "sendfile")
+_SENDFILE_CHUNK_BYTES = 64 * 1024 * 1024
 
-    shutil.copytree(str(src), str(dst), symlinks=True)
+
+def _copy_tree(src: Path, dst: Path) -> None:
+    """Copy a directory tree, copying symlinks as links and never following one.
+
+    Contents, permission bits and times are copied; extended attributes and
+    file flags are not. Special files are refused.
+
+    :param src: Existing source directory, already resolved.
+    :param dst: Destination directory; must not exist.
+    :raises shutil.Error: When an entry is special or changes during the copy.
+    :raises OSError: When the source cannot be read or *dst* cannot be created.
+    """
+    if not _NOFOLLOW_COPY_SUPPORTED:
+        shutil.copytree(str(src), str(dst), symlinks=True)
+        return
+    src_fd = os.open(src, _COPY_DIR_FLAGS | os.O_NOFOLLOW)
+    try:
+        src_stat = os.fstat(src_fd)
+        os.mkdir(dst, 0o700)
+        dst_fd = os.open(dst, _COPY_DIR_FLAGS | os.O_NOFOLLOW)
+        try:
+            _copy_dir_contents(src_fd, dst_fd, src, dst)
+            _copy_fd_metadata(src_stat, dst_fd)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+
+
+def _copy_dir_contents(src_fd: int, dst_fd: int, src_path: Path, dst_path: Path) -> None:
+    """Copy every entry of the directory *src_fd* into the empty directory *dst_fd*.
+
+    :param src_fd: Descriptor of the source directory.
+    :param dst_fd: Descriptor of the destination directory.
+    :param src_path: Path of *src_fd*, for error messages only.
+    :param dst_path: Path of *dst_fd*, for error messages only.
+    :raises shutil.Error: When an entry cannot be copied, naming its source and destination.
+    """
+    try:
+        names = sorted(os.listdir(src_fd))
+    except OSError as exc:
+        raise shutil.Error([(str(src_path), str(dst_path), str(exc))]) from exc
+    for name in names:
+        try:
+            _copy_dir_entry(name, src_fd, dst_fd, src_path, dst_path)
+        except shutil.Error:
+            raise
+        except OSError as exc:
+            # The descriptor calls only know the entry name; say where it was.
+            raise shutil.Error([(str(src_path / name), str(dst_path / name), str(exc))]) from exc
+
+
+def _copy_dir_entry(name: str, src_fd: int, dst_fd: int, src_path: Path, dst_path: Path) -> None:
+    """Copy the entry *name* of the directory *src_fd* into the directory *dst_fd*."""
+    entry_stat = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
+    mode = entry_stat.st_mode
+    if stat.S_ISLNK(mode):
+        os.symlink(os.readlink(name, dir_fd=src_fd), name, dir_fd=dst_fd)
+        if os.utime in os.supports_follow_symlinks:
+            os.utime(
+                name,
+                ns=(entry_stat.st_atime_ns, entry_stat.st_mtime_ns),
+                dir_fd=dst_fd,
+                follow_symlinks=False,
+            )
+    elif stat.S_ISDIR(mode):
+        child_src = _open_copy_entry(name, src_fd, entry_stat, src_path, _COPY_DIR_FLAGS)
+        try:
+            os.mkdir(name, 0o700, dir_fd=dst_fd)
+            child_dst = os.open(name, _COPY_DIR_FLAGS | os.O_NOFOLLOW, dir_fd=dst_fd)
+            try:
+                _copy_dir_contents(child_src, child_dst, src_path / name, dst_path / name)
+                _copy_fd_metadata(entry_stat, child_dst)
+            finally:
+                os.close(child_dst)
+        finally:
+            os.close(child_src)
+    elif stat.S_ISREG(mode):
+        child_src = _open_copy_entry(name, src_fd, entry_stat, src_path, 0)
+        try:
+            out_fd = os.open(name, _COPY_WRITE_FLAGS, 0o600, dir_fd=dst_fd)
+            try:
+                _copy_file_contents(child_src, out_fd, entry_stat.st_size)
+                _copy_fd_metadata(entry_stat, out_fd)
+            finally:
+                os.close(out_fd)
+        finally:
+            os.close(child_src)
+    else:
+        raise shutil.Error(
+            [(str(src_path / name), name, "special files cannot be copied into a fork")]
+        )
+
+
+def _copy_file_contents(in_fd: int, out_fd: int, size_hint: int) -> None:
+    """Copy all of *in_fd* to *out_fd*, both regular files opened by the caller.
+
+    Uses Linux ``sendfile`` when it works for the pair, else a read/write loop over one buffer.
+    """
+    if _SENDFILE_COPY:
+        copied = 0
+        try:
+            while True:
+                sent = os.sendfile(out_fd, in_fd, None, _SENDFILE_CHUNK_BYTES)
+                if sent == 0:
+                    return
+                copied += sent
+        except OSError as exc:
+            # As shutil does: fall back only before any byte moved, and never on a full disk.
+            if copied or exc.errno == errno.ENOSPC:
+                raise
+    buffer = bytearray(max(1, min(size_hint, _COPY_BUFFER_BYTES)))
+    view = memoryview(buffer)
+    while True:
+        count = os.readv(in_fd, [buffer])
+        if count == 0:
+            return
+        pending = view[:count]
+        while pending:
+            pending = pending[os.write(out_fd, pending) :]
+
+
+def _open_copy_entry(
+    name: str, parent_fd: int, entry_stat: os.stat_result, src_path: Path, extra_flags: int
+) -> int:
+    """Open *name* without following it and check it is still the ``lstat``-ed entry.
+
+    :param name: Entry name relative to *parent_fd*.
+    :param parent_fd: Descriptor of the entry's parent directory.
+    :param entry_stat: The entry's ``lstat`` result.
+    :param src_path: Path of *parent_fd*, for error messages only.
+    :param extra_flags: Flags added to the read-only no-follow open.
+    :returns: An open descriptor the caller must close.
+    :raises shutil.Error: When the entry was replaced since its ``lstat``.
+    """
+    changed = shutil.Error([(str(src_path / name), name, "entry changed while being copied")])
+    try:
+        fd = os.open(name, _COPY_READ_FLAGS | extra_flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.ENOENT, errno.ENXIO):
+            raise changed from exc
+        raise
+    opened = os.fstat(fd)
+    if (opened.st_dev, opened.st_ino, stat.S_IFMT(opened.st_mode)) != (
+        entry_stat.st_dev,
+        entry_stat.st_ino,
+        stat.S_IFMT(entry_stat.st_mode),
+    ):
+        os.close(fd)
+        raise changed
+    return fd
+
+
+def _copy_fd_metadata(source_stat: os.stat_result, fd: int) -> None:
+    """Apply *source_stat*'s permission bits and times to the open descriptor *fd*."""
+    os.chmod(fd, stat.S_IMODE(source_stat.st_mode))
+    os.utime(fd, ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns))
+
+
+# Sandbox backends that run the helper, and so Git, inside their confinement.
+_GIT_CONTAINING_SANDBOXES = frozenset({"linux_bwrap", "darwin_seatbelt"})
 
 
 def _handle_helper_request(
@@ -1642,7 +1843,11 @@ def _handle_helper_request(
     if op == "git":
         from omnigent.runtime.filesystem_registry import (
             _LOCK_FREE_GIT_READ_OPTIONS,
+            GitRepositoryNotLocated,
             _anchored_git_env,
+            refine_uncontained_git_read,
+            uncontained_git_read,
+            uncontained_git_read_hardening_enabled,
         )
 
         args, target, timeout = request.get("argv"), request.get("cwd"), request.get("timeout")
@@ -1674,14 +1879,28 @@ def _handle_helper_request(
             if args[0] == "show":
                 # Baseline reads distinguish missing HEAD paths from other Git failures.
                 git_env["LC_ALL"] = "C"
-            with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            # Only an active bwrap or seatbelt sandbox contains what the repository's
+            # configuration makes Git run; otherwise it would run as the session owner.
+            contained = sandbox.active and sandbox.backend_type in _GIT_CONTAINING_SANDBOXES
+            hardened = not contained and uncontained_git_read_hardening_enabled()
+            read = (
+                uncontained_git_read(args, git_cwd, timeout=timeout, env=git_env)
+                if hardened
+                else contextlib.nullcontext((argv, git_env, timeout))
+            )
+            with (
+                read as (argv, git_env, read_timeout),
+                tempfile.TemporaryFile() as stdout,
+                tempfile.TemporaryFile() as stderr,
+            ):
+                started = time.monotonic()
                 completed = subprocess.run(
                     argv,
                     cwd=git_cwd,
                     env=git_env,
                     stdout=stdout,
                     stderr=stderr,
-                    timeout=timeout,
+                    timeout=read_timeout,
                 )
                 stdout.seek(0)
                 stderr.seek(0)
@@ -1689,12 +1908,25 @@ def _handle_helper_request(
                     stdout.read(10 * 1024 * 1024 + 1),
                     stderr.read(10 * 1024 * 1024 + 1),
                 )
+                if hardened and completed.returncode == 0 and len(output) <= 10 * 1024 * 1024:
+                    output = refine_uncontained_git_read(
+                        args,
+                        output,
+                        env=git_env,
+                        timeout=read_timeout - (time.monotonic() - started),
+                    )
             if max(len(output), len(errors)) > 10 * 1024 * 1024:
                 return {"error": "Git output exceeds the 10 MiB read limit"}
             return {
                 "returncode": completed.returncode,
                 "stdout": base64.b64encode(output).decode("ascii"),
                 "stderr": base64.b64encode(errors).decode("ascii"),
+            }
+        except GitRepositoryNotLocated as exc:
+            return {
+                "returncode": exc.completed.returncode,
+                "stdout": "",
+                "stderr": base64.b64encode(exc.completed.stderr[: 64 * 1024]).decode("ascii"),
             }
         except subprocess.TimeoutExpired:
             return {"timed_out": True}
@@ -1705,8 +1937,8 @@ def _handle_helper_request(
         raw_path = request.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             return {"error": "path must be a non-empty string"}
-        path = _resolve_path(cwd, raw_path)
         try:
+            path = _resolve_path(cwd, raw_path)
             _assert_within_reach(cwd, sandbox, path, need_write=False)
             _assert_read_allowed(sandbox, path, cwd)
         except PermissionError as exc:
@@ -1740,8 +1972,8 @@ def _handle_helper_request(
         raw_path = request.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             return {"error": "path must be a non-empty string"}
-        path = _resolve_path(cwd, raw_path)
         try:
+            path = _resolve_path(cwd, raw_path)
             _assert_within_reach(cwd, sandbox, path, need_write=True)
             _assert_write_allowed(sandbox, path)
         except PermissionError as exc:
@@ -1761,8 +1993,8 @@ def _handle_helper_request(
         raw_path = request.get("path")
         if not isinstance(raw_path, str) or not raw_path.strip():
             return {"error": "path must be a non-empty string"}
-        path = _resolve_path(cwd, raw_path)
         try:
+            path = _resolve_path(cwd, raw_path)
             _assert_within_reach(cwd, sandbox, path, need_write=True)
             _assert_read_allowed(sandbox, path, cwd)
             _assert_write_allowed(sandbox, path)
@@ -1813,10 +2045,19 @@ def _handle_helper_request(
 
 
 def _resolve_path(cwd: Path, path: str) -> Path:
+    """Resolve *path* against *cwd*, refusing a result that still contains a symlink.
+
+    :raises PermissionError: When resolution stopped at a symlink loop and left
+        a link in the result, which a later open would follow unchecked.
+    """
     candidate = Path(path)
     if not candidate.is_absolute():
         candidate = cwd / candidate
-    return candidate.resolve(strict=False)
+    resolved = candidate.resolve(strict=False)
+    if has_unresolved_symlink(str(resolved)):
+        # Not the resolved path: it names where an outward symlink points.
+        raise PermissionError(f"Path {path!r} could not be resolved inside the environment root")
+    return resolved
 
 
 def _assert_within_cwd(cwd: Path, resolved: Path) -> None:
@@ -1983,9 +2224,9 @@ def _delete_impl(cwd: Path, sandbox: SandboxPolicy, raw_path: str, *, recursive:
             "error": f"Path {raw_path!r} does not name a deletable entry",
             "code": "invalid_path",
         }
-    parent = _resolve_path(cwd, parent_raw or ".")
-    entry = parent / name
     try:
+        parent = _resolve_path(cwd, parent_raw or ".")
+        entry = parent / name
         _assert_within_reach(cwd, sandbox, entry, need_write=True)
     except PermissionError:
         # Not str(exc): that names where an outward symlink points.

@@ -28,6 +28,7 @@ from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
     PAGE_MAX,
     BetaCapError,
+    BetaNotCalculatedError,
     BetaRateLimitError,
     BetaRevisionConflictError,
     BetaStoreError,
@@ -570,8 +571,9 @@ def merged_pr_page(
     if status is None or status.get("complete") is not True or generation is None:
         if after is not None:
             raise BetaStoreError("Restart merged PR pagination from page 1")
-        raise BetaRevisionConflictError(
-            "This hasn't been calculated yet; an Editor can refresh it"
+        raise BetaNotCalculatedError(
+            "This hasn't been calculated yet; an Editor can refresh it",
+            building=status is not None and status.get("building") is True,
         )
     position = None
     day, slot, nonce, retry = 0, 0, "", False

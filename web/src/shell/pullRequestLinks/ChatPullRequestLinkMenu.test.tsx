@@ -116,6 +116,7 @@ import { usePullRequestAttachStore } from "@/store/pullRequestAttach";
 import { registeredPaletteCommands } from "@/test/paletteCommands";
 import { toast } from "sonner";
 
+import { pullRequestOpenIntentPreference } from "@/lib/pullRequestOpenDestination";
 import { pullRequestPanelViewKey } from "../pullRequestPanelView";
 import { SESSION_PULL_REQUEST_LIMIT_REASON } from "@/lib/sessionPullRequestMembership";
 import { referenceQueryKey } from "@/lib/pullRequestReferences/useReferencedPullRequest";
@@ -172,14 +173,14 @@ const VIEWERS: Record<
 };
 
 /** The shell hosts links; each chat sits in its own session's context, as AppShell and grid panes do. */
-function renderChat(conversationId = "conv_1", otherPane?: string) {
+function renderChat(conversationId = "conv_1", otherPane?: string, message = MESSAGE) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const tree = (session: string) => (
     <QueryClientProvider client={client}>
       <FileViewerContext.Provider value={SHELL_VIEWER}>
         <PullRequestLinkHost />
         <FileViewerContext.Provider value={VIEWERS[session]}>
-          <FilePathAwareMessageResponse>{MESSAGE}</FilePathAwareMessageResponse>
+          <FilePathAwareMessageResponse>{message}</FilePathAwareMessageResponse>
         </FileViewerContext.Provider>
         {otherPane && (
           <FileViewerContext.Provider value={VIEWERS[otherPane]}>
@@ -217,6 +218,7 @@ function deferred<Value>() {
 
 beforeEach(() => {
   overviewReads.count = 0;
+  pullRequestOpenIntentPreference.write("automatic");
   resetPullRequestIntentsForTests();
   state.attach.mockReset().mockImplementation(async (url) => url);
   state.attachedThrough = [];
@@ -250,18 +252,20 @@ afterEach(() => {
 
 describe("a chat PR link's menu", () => {
   it.each([
-    [
-      "Example Host",
-      deviceHostLink,
-      ["Link to this session", "Open on Example Host", "Copy Example Host link"],
-    ],
-    ["github.com", githubLink, ["Link to this session", "Open on GitHub", "Copy GitHub link"]],
-  ])("offers linking, opening and copying for a %s PR", async (_host, link, labels) => {
-    renderChat();
-    await openMenu(link());
-    for (const label of labels) expect(menuItem(label)).toBeVisible();
-    expect(menuItem("Link to this session")).not.toHaveAttribute("aria-disabled");
-  });
+    ["Example Host", deviceHostLink, "Example Host"],
+    ["github.com", githubLink, "GitHub"],
+  ])(
+    "offers linking and copying for a %s PR, whose click opens it there",
+    async (_host, link, label) => {
+      renderChat();
+      await openMenu(link());
+      for (const item of ["Link to this session", `Copy ${label} link`]) {
+        expect(menuItem(item)).toBeVisible();
+      }
+      expect(menuItem("Link to this session")).not.toHaveAttribute("aria-disabled");
+      expect(screen.queryByRole("menuitem", { name: new RegExp(`Open on ${label}`) })).toBeNull();
+    },
+  );
 
   it("leaves every link with the platform's own menu without Pull Requests v2", () => {
     state.pullRequestsV2 = false;
@@ -719,10 +723,54 @@ describe("a chat PR link's menu", () => {
     expect(screen.queryByRole("menuitem", { name: /Copy branch name/ })).toBeNull();
   });
 
-  it("offers Open in workspace sidebar beside Open on GitHub where the sidebar shows pull request tabs", async () => {
+  it.each([
+    ["Omnigent", "Open on GitHub", "Open in workspace sidebar", "omnigent"],
+    ["GitHub", "Open in workspace sidebar", "Open on GitHub", "github"],
+    ["GitHub by Automatic", "Open in workspace sidebar", "Open on GitHub", "automatic"],
+  ] as const)(
+    "with clicks opening in %s, leads with %s and leaves out %s",
+    async (_setting, first, duplicate, intent) => {
+      pullRequestOpenIntentPreference.write(intent);
+      renderChat("conv_tabs");
+      await openMenu(githubLink());
+      expect(screen.getAllByRole("menuitem")[0]).toHaveTextContent(first);
+      expect(screen.queryByRole("menuitem", { name: new RegExp(duplicate) })).toBeNull();
+      expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+        first,
+        "Link to this session",
+        "Copy GitHub link",
+        "Copy pull request number",
+      ]);
+    },
+  );
+
+  it("opens a PR address written as code where the user chose, with the chat's menu", async () => {
+    pullRequestOpenIntentPreference.write("omnigent");
+    renderChat("conv_tabs", undefined, `Review \`${GITHUB_PR}\``);
+    const link = screen.getByRole("link", { name: GITHUB_PR });
+
+    fireEvent.click(link);
+    expect(tabsShowPullRequests).toHaveBeenCalledWith(
+      { kind: "pull", url: GITHUB_PR },
+      expect.anything(),
+    );
+    await openMenu(link);
+    expect(screen.getAllByRole("menuitem")[0]).toHaveTextContent("Open on GitHub");
+  });
+
+  it("follows a change to where clicks open while the menu is open", async () => {
+    pullRequestOpenIntentPreference.write("github");
     renderChat("conv_tabs");
     await openMenu(githubLink());
-    expect(menuItem("Open on GitHub")).toBeVisible();
+    act(() => void pullRequestOpenIntentPreference.write("omnigent"));
+    expect(screen.getAllByRole("menuitem")[0]).toHaveTextContent("Open on GitHub");
+    expect(screen.queryByRole("menuitem", { name: /Open in workspace sidebar/ })).toBeNull();
+  });
+
+  it("opens the PR in the workspace sidebar from the menu where clicks open it on GitHub", async () => {
+    pullRequestOpenIntentPreference.write("github");
+    renderChat("conv_tabs");
+    await openMenu(githubLink());
     fireEvent.click(menuItem("Open in workspace sidebar"));
     expect(tabsShowPullRequests).toHaveBeenCalledWith(
       { kind: "pull", url: GITHUB_PR },
@@ -730,11 +778,13 @@ describe("a chat PR link's menu", () => {
     );
   });
 
-  it("leaves Open in workspace sidebar out where the sidebar doesn't show pull request tabs", async () => {
+  it("offers no other place where the sidebar doesn't show pull request tabs", async () => {
+    pullRequestOpenIntentPreference.write("omnigent");
     renderChat();
     await openMenu(githubLink());
     expect(screen.queryByRole("menuitem", { name: /Open in workspace sidebar/ })).toBeNull();
-    expect(menuItem("Open on GitHub")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Open on GitHub/ })).toBeNull();
+    expect(screen.getAllByRole("menuitem")[0]).toHaveTextContent("Link to this session");
   });
 
   it("shows the linked pull request itself in the tabs sidebar, even with several linked", async () => {

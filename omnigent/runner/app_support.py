@@ -173,7 +173,9 @@ class _CommentRelayBinding:
     bridge_dir: Path
     workflows_enabled: bool = False
     routing_available: bool = False
+    child_questions_available: bool = False
     host_chrome: bool = False
+    memory_suppressed: bool = False
 
 
 def _require_full_native_lock_coverage(

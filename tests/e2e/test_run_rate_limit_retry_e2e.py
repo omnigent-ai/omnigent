@@ -21,7 +21,6 @@ Run with::
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -164,7 +163,9 @@ class _Server:
 
 
 @pytest.fixture
-def server(mock_llm_server_url: str, tmp_path: Path) -> Iterator[_Server]:
+def server(
+    mock_llm_server_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[_Server]:
     """A local server with one registered openai-agents agent on the mock LLM, and its runner."""
     from omnigent.chat import _start_local_server, _stop_local_server, _wait_for_server
 
@@ -172,8 +173,10 @@ def server(mock_llm_server_url: str, tmp_path: Path) -> Iterator[_Server]:
     agent_name = f"rate-limited-run-{suffix}"
     model = f"mock-{suffix}"
     marker = f"RATE_LIMITED_RUN_OK_{suffix}"
-    os.environ["OPENAI_API_KEY"] = "mock-key"
-    os.environ["OPENAI_BASE_URL"] = f"{mock_llm_server_url}/v1"
+    # Restored at teardown: a later in-process test on this worker must not resolve models
+    # against the mock LLM.
+    monkeypatch.setenv("OPENAI_API_KEY", "mock-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", f"{mock_llm_server_url}/v1")
     agent_yaml = tmp_path / f"{agent_name}.yaml"
     agent_yaml.write_text(
         yaml.safe_dump(

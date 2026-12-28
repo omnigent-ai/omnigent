@@ -1,5 +1,5 @@
 // Shared real-viewer and HTTP fixtures; faults and assertions stay in each journey.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, vi } from "vitest";
@@ -18,6 +18,7 @@ export const base = "/v1/projects/project";
 export const key = factoryKeys.file("project", "file");
 export const file: ProjectFile = {
   id: "file",
+  revision: "first",
   filename: "notes.md",
   title: "Design notes",
   description: "",
@@ -53,6 +54,7 @@ export const json = (value: unknown, status = 200) =>
 export interface RequestRow {
   url: URL;
   method: string;
+  headers: Headers;
   body: BodyInit | null | undefined;
 }
 export async function serve(owner: string | null = OWNER) {
@@ -76,6 +78,7 @@ export async function serve(owner: string | null = OWNER) {
     const row = {
       url: new URL(String(input), "http://localhost"),
       method: init?.method ?? "GET",
+      headers: new Headers(init?.headers),
       body: init?.body,
     };
     state.requests.push(row);
@@ -187,8 +190,8 @@ export function mount(
   );
   return client;
 }
-export async function mode(name: string) {
-  const button = await screen.findByRole("button", { name: /View mode:/ });
+export async function mode(name: string, container = document.body) {
+  const button = await within(container).findByRole("button", { name: /View mode:/ });
   if (button.getAttribute("aria-label") === `View mode: ${name}`) return;
   fireEvent.pointerDown(button, { button: 0, ctrlKey: false });
   fireEvent.click(await screen.findByRole("menuitem", { name }));
@@ -214,8 +217,8 @@ export async function edit(text = "Retain my edit. ") {
   await screen.findByText(/Unsaved changes/);
   return current;
 }
-export async function select(start: number, end: number) {
-  await mode("Source");
+export async function select(start: number, end: number, toolbar?: HTMLElement) {
+  await mode("Source", toolbar);
   const line = await waitFor(() => {
     const found = screen.getByRole("dialog").querySelector('[data-line="1"]');
     if (!found) throw new Error("Source not loaded");

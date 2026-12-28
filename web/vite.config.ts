@@ -5,12 +5,14 @@ import { Agent as HttpsAgent } from "node:https";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import type { Plugin, ProxyOptions } from "vite";
+import type { ConfigEnv, Plugin, ProxyOptions, UserConfig } from "vite";
 import { defineConfig } from "vitest/config";
+import { isLocalServerOrigin } from "./src/lib/serverOrigin";
 import { databricksProfileForWorkspace } from "./vite.databricksProfile";
 import { shikiManualChunk } from "./vite.shiki";
 import { streamdownManualChunk } from "./vite.streamdown";
 import { devServerWorkerExports, workerBuildOptions } from "./vite.workerExports";
+import { withReactOverride } from "./vite.reactOverride";
 
 // Databricks workspace-hosted omnigent is mounted behind the api-proxy at this
 // path; a local / self-hosted server mounts at the root. Mirrors the Python
@@ -253,6 +255,11 @@ const useAuth =
 // turns it on.
 const isDatabricksWorkspaceEnv = parsed.pathname.replace(/\/$/, "") === WORKSPACE_API_PATH;
 if (isDatabricksWorkspaceEnv) process.env.VITE_DATABRICKS_WORKSPACE = "true";
+// The browser sees only this UI's origin, so say when the proxied server runs on another machine.
+// Builds see it too, for `omnidev ui --prod`; unit tests ignore the developer's OMNIGENT_URL.
+if (!process.env.VITEST && !isLocalServerOrigin(parsed.origin)) {
+  process.env.VITE_OMNIGENT_REMOTE_DEV_PROXY = "true";
+}
 
 // Only serving uses the proxy, so a build never reads credentials or stops for a missing token.
 function devProxyAuth(): Plugin {
@@ -333,7 +340,7 @@ function safariLookbehindWorkarounds(): Plugin {
   };
 }
 
-export default defineConfig(({ command, mode }) => ({
+const appConfig = ({ command, mode }: ConfigEnv): UserConfig => ({
   // Relative asset base for production builds so the SPA can be served under
   // any path prefix (e.g. code-server's `/proxy/6767/`), decided purely at
   // server runtime via OMNIGENT_WEB_BASE_PATH — no separate build needed per
@@ -361,7 +368,10 @@ export default defineConfig(({ command, mode }) => ({
   test: {
     globals: true,
     environment: "jsdom",
-    setupFiles: ["./src/test-setup.ts"],
+    // Unit tests run on React 19 through the react-19 / react-dom-19 aliases; the app keeps 18.
+    execArgv: ["--import", path.resolve(__dirname, "./test/react19-hooks.mjs")],
+    alias: [{ find: /^react(-dom)?(?=\/|$)/, replacement: "react$1-19" }],
+    setupFiles: ["./src/test/react19Setup.ts", "./src/test-setup.ts"],
     // Scope discovery to src/ — the web suite lives there. Without this,
     // vitest's default glob descends into the nested electron package and
     // tries to run its node:test files (which aren't vitest suites).
@@ -376,6 +386,7 @@ export default defineConfig(({ command, mode }) => ({
         "src/**/*.test.{ts,tsx}",
         "src/**/*.d.ts",
         "src/test-setup.ts",
+        "src/test/react19Setup.ts",
         // Storybook-only modules are covered by the pinned visual snapshot suite.
         "src/**/*.stories.{ts,tsx}",
         "src/storybook/**",
@@ -417,4 +428,6 @@ export default defineConfig(({ command, mode }) => ({
       },
     },
   },
-}));
+});
+
+export default defineConfig((env) => withReactOverride(appConfig(env), env, __dirname));

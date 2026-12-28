@@ -13,6 +13,7 @@ import http.server
 import json
 import os
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -207,6 +208,7 @@ async def run_cold_resume_turn(
     thread_id: str,
     session_id: str,
     prompt: str,
+    config_overrides: Sequence[str] = (),
 ) -> ColdResumeTurn:
     """Preload ``thread_id`` from ``codex_home`` with real Codex and submit one turn."""
     provider = LoopbackResponsesProvider()
@@ -217,7 +219,7 @@ async def run_cold_resume_turn(
         socket_path=bridge_dir / "app-server.sock",
         codex_home=codex_home,
         env=clean_codex_env(child_home),
-        config_overrides=loopback_provider_overrides(provider.base_url),
+        config_overrides=[*loopback_provider_overrides(provider.base_url), *config_overrides],
         cwd=workspace,
         bridge_dir=bridge_dir,
         pinned_model="mock-model",

@@ -288,6 +288,17 @@ async def test_an_agent_builds_a_space_and_works_with_its_records_and_actions(
 
 
 @pytest.mark.asyncio
+async def test_a_null_session_id_makes_a_space_no_session_shows(
+    server: httpx.AsyncClient,
+) -> None:
+    created = await _call(server, "sys_space_create", name="Board", session_id=None)
+    assert "shown_in_session" not in created
+    shown = (await server.get(f"/v1/spaces/sessions/{SESSION}")).json()["items"]
+    assert created["id"] not in [item["id"] for item in shown]
+    assert (await server.get(f"/v1/spaces/{created['id']}/session")).json()["session_id"] is None
+
+
+@pytest.mark.asyncio
 async def test_record_calls_follow_a_publish_made_meanwhile(server: httpx.AsyncClient) -> None:
     space_id = (await _call(server, "sys_space_create", name="Board", session_id=None))["id"]
     revisions = []

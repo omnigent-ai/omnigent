@@ -183,6 +183,47 @@ async def test_workflow_slash_resolution_follows_the_server_flag(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bundle_skill", ["none", "framework-link", "own"])
+async def test_a_session_skill_resolves_by_the_offer_its_invocation_carries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bundle_skill: str
+) -> None:
+    """The server's menu offers ``setup-project`` live, and each invocation carries that offer.
+
+    The same initialized session follows it off, on and off again; an older server's
+    request without the field keeps the offer the runner last saved. A native Codex
+    bundle's link to the framework skill, left from a launch that offered it, doesn't
+    outlast the offer, while a skill of the same name the agent ships itself always resolves.
+    """
+    from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    bundle = tmp_path / "bundle"
+    target = bundle / "skills" / "setup-project"
+    target.parent.mkdir(parents=True)
+    if bundle_skill == "framework-link":
+        target.symlink_to(FRAMEWORK_SKILLS_DIR / "setup-project")
+    elif bundle_skill == "own":
+        target.mkdir()
+        (target / "SKILL.md").write_text(_skill_md("setup-project", "Our own setup"))
+    own = bundle_skill == "own"
+    harness = "claude-sdk" if bundle_skill == "none" else "codex-native"
+    app = _make_app(bundle, [], "none" if bundle_skill == "none" else "all", harness=harness)
+    path = "/v1/sessions/conv_offer/skills/resolve"
+    async for client in _client(app):
+        first = await client.post(path, json={"name": "setup-project"})
+        assert first.status_code == (200 if own else 404)
+        for offered, status in ((["setup-project"], 200), ([], 200 if own else 404)):
+            body = {"name": "setup-project", "session_skills": offered}
+            response = await client.post(path, json=body)
+            assert response.status_code == status
+            if status == 200 and not own:
+                assert "omnigent_factory__mandate_propose" in response.json()["meta_text"]
+                # An older server sends no offer, so the saved one stands.
+                kept = await client.post(path, json={"name": "setup-project"})
+                assert kept.status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_invocation_available_skills_returns_bundled_skills(tmp_path: Path) -> None:
     """Unknown invocations list the visible bundled skills available to resolve."""
     bundle = tmp_path / "bundle"

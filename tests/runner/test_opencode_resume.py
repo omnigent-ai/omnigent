@@ -44,12 +44,14 @@ class _FakeServerClient:
 class _FakeOpenCodeClient:
     def __init__(self, *, error: Exception | None = None) -> None:
         self.seeded: tuple[str, str] | None = None
+        self.description: str | None = None
         self._error = error
 
-    async def seed_context(self, session_id: str, text: str) -> None:
+    async def seed_context(self, session_id: str, text: str, *, description: str) -> None:
         if self._error is not None:
             raise self._error
         self.seeded = (session_id, text)
+        self.description = description
 
 
 # ── _render_opencode_transcript_text ────────────────────────────────────────
@@ -85,6 +87,7 @@ async def test_rehydrate_seeds_transcript_without_model() -> None:
     assert session_id == "ses_1"
     assert text.startswith("[Resumed session")
     assert "User: hi" in text and "Assistant: yo" in text
+    assert oc.description
 
 
 async def test_rehydrate_no_server_client_returns_false() -> None:
@@ -153,7 +156,7 @@ class _FakeSessionClient:
         self.forked.append((session_id, before))
         return OpenCodeSession(id="ses_forked")
 
-    async def seed_context(self, session_id: str, text: str) -> None:
+    async def seed_context(self, session_id: str, text: str, *, description: str) -> None:
         self.seeded.append((session_id, text))
 
 

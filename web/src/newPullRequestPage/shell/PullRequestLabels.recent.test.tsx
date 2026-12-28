@@ -47,11 +47,11 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status });
 }
 
-function renderLabels(labels: PullRequestLabel[]) {
+function renderLabels(labels: PullRequestLabel[], prUrl = PR_URL) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <PullRequestLabels conversationId="conv_1" prUrl={PR_URL} labels={labels} editable />
+      <PullRequestLabels conversationId="conv_1" prUrl={prUrl} labels={labels} editable />
     </QueryClientProvider>,
   );
 }
@@ -79,6 +79,21 @@ it("shows a label added before under Recent while GitHub's list still loads", as
   const recent = await screen.findByRole("group", { name: "Recent" });
   expect(within(recent).getByRole("option", { name: /^automerge/ })).toBeVisible();
   expect(screen.getByText("Loading the rest of the labels…")).toHaveAttribute("role", "status");
+});
+
+it("shows Recent for a repository on a GitHub Enterprise host", async () => {
+  // A host the app doesn't know by name still keeps its repositories' recent labels.
+  recordRecentLabels(
+    { host: "git.example.com", repository: "acme/app" },
+    [automerge],
+    recentLabelsOwner(),
+  );
+  stubFetch(() => new Promise<Response>(() => {}));
+  renderLabels([bug], "https://git.example.com/acme/app/pull/7");
+  openPicker();
+
+  const recent = await screen.findByRole("group", { name: "Recent" });
+  expect(within(recent).getByRole("option", { name: /^automerge/ })).toBeVisible();
 });
 
 it("says only Loading labels… with nothing added before", async () => {

@@ -120,7 +120,8 @@ export interface OmnigentCollection<T extends JsonValue = JsonValue> {
   ) => Promise<OmnigentDocument<T>>;
   delete: (id: string, options: OmnigentConditionalOptions) => Promise<OmnigentDeletedDocument>;
   /**
-   * Polls the first page every `intervalMs` and calls `listener` with each snapshot, starting with
+   * Re-reads the first page when its collection changes, at least every five minutes, and calls `listener` with each
+   * snapshot (`intervalMs` is the polling cadence on hosts without change checks), starting with
    * `loading`, or with a `live` one marked `cached` when an earlier load read this page:
    * `collection.watch((snapshot) => render(snapshot.items), { intervalMs: 2000 })`.
    * It is not an async iterator.
@@ -483,6 +484,10 @@ export interface OmnigentClient {
     readonly colorScheme: "light" | "dark";
     /** Why this viewer can't do what `requirement` needs, for the page's own messages; null when they can. */
     blockedReason: (requirement: OmnigentRequirement) => string | null;
+    /** False while Omnigent keeps the page off screen or its tab is hidden. Absent on older hosts. */
+    readonly visible: boolean;
+    /** Calls `listener(visible)` when that changes, never for a repeat. Returns an unsubscribe function. */
+    onVisibilityChange: (listener: (visible: boolean) => void) => () => void;
   };
   /** Rejects outstanding calls with `DISPOSED`, stops watches, and closes the port. */
   dispose: () => void;

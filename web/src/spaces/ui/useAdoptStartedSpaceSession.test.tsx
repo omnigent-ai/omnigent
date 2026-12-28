@@ -286,7 +286,6 @@ describe("a session started beside a space", () => {
         conversationId: "conv_9",
         key: "space:board",
         maximize: true,
-        keepSidebar: true,
       }),
     );
   });

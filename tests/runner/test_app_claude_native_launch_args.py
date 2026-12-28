@@ -24,7 +24,10 @@ from pathlib import Path
 import httpx
 import pytest
 
-from omnigent.harnesses.claude_native.bridge import claude_launch_permission_mode
+from omnigent.harnesses.claude_native.bridge import (
+    _CLAUDE_HOOK_ENV_PINS,
+    claude_launch_permission_mode,
+)
 from omnigent.harnesses.claude_native.main import (
     ClaudeNativeUcodeConfig,
     build_native_claude_terminal_env,
@@ -91,6 +94,81 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
             ["hello", "--mcp-config", "mcp.json"],
             ("hello", "--mcp-config", "mcp.json", "--model", "claude-opus-4-7"),
         ),
+        # Codex's "Ask for approval" selectors make Claude exit at startup.
+        (
+            None,
+            None,
+            [
+                "--sandbox",
+                "workspace-write",
+                "--ask-for-approval",
+                "on-request",
+                "-c",
+                'approvals_reviewer="user"',
+                "--verbose",
+            ],
+            ("--verbose",),
+        ),
+        (
+            None,
+            None,
+            ["--sandbox", "read-only", "--", "--sandbox=read-only"],
+            ("--", "--sandbox=read-only"),
+        ),
+        (
+            None,
+            "default-model",
+            ["--system-prompt", "--sandbox=read-only", "--sandbox", "read-only"],
+            ("--system-prompt", "--sandbox=read-only", "--model", "default-model"),
+        ),
+        (
+            None,
+            None,
+            ["--settings", "--sandbox=read-only", "--ask-for-approval=never"],
+            ("--settings", "--sandbox=read-only"),
+        ),
+        (
+            None,
+            None,
+            ["--system-prompt=--sandbox=read-only", "--sandbox=read-only", "--verbose"],
+            ("--system-prompt=--sandbox=read-only", "--verbose"),
+        ),
+        (
+            None,
+            None,
+            ['--settings={"key":"--sandbox=read-only"}', "--config=approval_policy=never"],
+            ('--settings={"key":"--sandbox=read-only"}',),
+        ),
+        (
+            None,
+            None,
+            ["--system-prompt", "--", "--sandbox=read-only", "--", "--sandbox=read-only"],
+            ("--system-prompt", "--", "--", "--sandbox=read-only"),
+        ),
+        (
+            None,
+            None,
+            ["--system-prompt", "--sandbox", "--ask-for-approval", "never"],
+            ("--system-prompt", "--sandbox"),
+        ),
+        (
+            None,
+            None,
+            ["--print", "--workload", "--sandbox=read-only", "--permission-mode", "plan"],
+            ("--print", "--workload", "--sandbox=read-only", "--permission-mode", "plan"),
+        ),
+        (
+            None,
+            None,
+            ["--workload=batch", "--sandbox=read-only", "--permission-mode", "plan"],
+            ("--workload=batch", "--permission-mode", "plan"),
+        ),
+        (
+            None,
+            None,
+            ["--print", "--append-subagent-system-prompt-file", "--sandbox=read-only"],
+            ("--print", "--append-subagent-system-prompt-file", "--sandbox=read-only"),
+        ),
     ],
     ids=[
         "effort-only",
@@ -104,6 +182,17 @@ from omnigent.runner.subagent_routing import AUTO_HARNESS_LABEL_KEY
         "empty-passthrough-still-adds-model",
         "unknown-effort-dropped",
         "leading-prompt-stays-first",
+        "codex-permission-args-dropped",
+        "positional-text-after-terminator-kept",
+        "selector-looking-prompt-kept",
+        "selector-looking-settings-kept",
+        "joined-prompt-kept-selector-dropped",
+        "joined-settings-kept-config-dropped",
+        "terminator-as-prompt-value",
+        "selector-token-as-prompt-value",
+        "selector-as-workload-value",
+        "joined-workload-followed-by-selector",
+        "selector-as-subagent-prompt-file",
     ],
 )
 def test_build_claude_native_base_args(
@@ -1703,7 +1792,10 @@ async def test_auto_launch_prepares_configured_caller_settings(
             settings = json.loads((private / "claude-caller-settings.json").read_text())
             observed.append(settings)
             if not stdin_enabled:
-                assert settings["env"] == caller_env
+                # The config-edit guard pins the hook launch environment on top
+                # of the caller's env; baseline selection must not override either.
+                hook_pins = {name: os.environ.get(name, "") for name in _CLAUDE_HOOK_ENV_PINS}
+                assert settings["env"] == {**caller_env, **hook_pins}
             if real_shell is not None:
                 if command == "claude" and stdin_enabled:
                     assert settings["env"]["OMNIGENT_CLAUDE_REAL_SHELL"] == str(caller_shell)

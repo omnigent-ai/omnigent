@@ -65,6 +65,7 @@ if TYPE_CHECKING:
 class _TerminalLaunchOptions(TypedDict, total=False):
     program_status_app: str
     prepare_terminal: Callable[[TerminalInstance], Awaitable[None]]
+    agent_accessible: bool
 
 
 _logger = logging.getLogger(__name__)
@@ -227,6 +228,10 @@ class TerminalExitEvent:
         ``tmux kill-session`` or ``killall tmux`` run on the host.
     :param terminal_instance_id: Identity of the observed terminal instance.
     :param lifecycle_context: Content-free evidence captured before exit cleanup.
+    :param exit_signal: Signal tmux reported for the dead pane, e.g. ``"SIGABRT"``;
+        ``None`` when the command exited with a status or the signal is unknown.
+    :param process_start_refused: Whether the runner was refused a new process
+        (``EAGAIN``) shortly before the exit, i.e. the host hit its process limit.
     """
 
     session_id: str
@@ -245,6 +250,8 @@ class TerminalExitEvent:
     closed_outside_omnigent: bool = False
     terminal_instance_id: str | None = None
     lifecycle_context: dict[str, str] = field(default_factory=dict)
+    exit_signal: str | None = None
+    process_start_refused: bool = False
 
 
 @dataclass(eq=False)
@@ -430,6 +437,22 @@ def _terminal_exit_diagnostics(
                 exit_status = raw_exit_status
 
     return command, args_count, cwd, last_output, exit_status
+
+
+def _terminal_exit_signal(instance: TerminalInstance | None) -> str | None:
+    """The signal tmux reported for the instance's dead pane, e.g. ``"SIGABRT"``."""
+    read_exit_signal = getattr(instance, "last_exit_signal", None)
+    if not callable(read_exit_signal):
+        return None
+    try:
+        raw_signal = read_exit_signal()
+    except Exception:
+        _logger.exception(
+            "Failed to read terminal exit signal",
+            extra={"session_id": runner_primary_session_id()},
+        )
+        return None
+    return raw_signal if isinstance(raw_signal, str) and raw_signal else None
 
 
 class _HiddenInputBoxWatch:
@@ -671,6 +694,8 @@ class SessionResourceRegistry:
         # under ``self._lock``.
         self._last_session_status: dict[str, str] = {}
         self._session_activity_epoch: dict[str, int] = {}
+        # Turns a dispatched prompt or forwarded edge started, never a status poll.
+        self._prompted_session_turns: set[str] = set()
         self._active_session_turns: set[str] = set()
         # Bumped each time a session's turn becomes active, so a watcher can
         # tell a new turn from the one it was timing.
@@ -844,7 +869,13 @@ class SessionResourceRegistry:
             )
         if status in {"idle", "failed"}:
             self._active_session_turns.discard(session_id)
+            self._prompted_session_turns.discard(session_id)
         self._last_session_status[session_id] = status
+
+    def _note_session_turn_start(self, session_id: str) -> None:
+        with self._lock:
+            self._prompted_session_turns.add(session_id)
+            self._set_session_status_memo_locked(session_id, "running", True)
 
     def _take_session_status_memo(self, session_id: str) -> str | None:
         """Pop and return the session's recorded PTY status (or ``None``)."""
@@ -854,6 +885,7 @@ class SessionResourceRegistry:
         """Pop the session's status state, returning ``(memo, last published status)``."""
         with self._lock:
             self._active_session_turns.discard(session_id)
+            self._prompted_session_turns.discard(session_id)
             published = self._published_session_status.pop(session_id, None)
             self._status_pollers.pop(session_id, None)
             self._background_agent_readers.pop(session_id, None)
@@ -868,6 +900,7 @@ class SessionResourceRegistry:
         *,
         explicit_activity: bool = False,
         replay_activity_epoch: int | None = None,
+        ended_with_shells: bool = False,
     ) -> bool:
         """Record an edge as published, reporting whether it was a change.
 
@@ -880,10 +913,14 @@ class SessionResourceRegistry:
         :param explicit_activity: Record native working state, even if deduplicated.
         :param replay_activity_epoch: Activity at an unchanged native read; a replay
             cannot clear failure or overwrite work that started after that read.
+        :param ended_with_shells: Idle from a working report that only background
+            shells outlive; it cannot end a turn a prompt started since the last idle.
         :returns: ``True`` when this differs from the last published edge
             (so the caller should publish), ``False`` when it is a duplicate.
         """
         with self._lock:
+            if ended_with_shells and session_id in self._prompted_session_turns:
+                return False
             published = self._published_session_status.get(session_id)
             if replay_activity_epoch is not None and (
                 self._session_activity_epoch.get(session_id, 0) != replay_activity_epoch
@@ -1041,7 +1078,7 @@ class SessionResourceRegistry:
 
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
         """
-        self._set_session_status_memo(session_id, "running")
+        self._note_session_turn_start(session_id)
         self._note_terminal_status(session_id, "running", "runner_turn_start")
 
     def note_external_session_status(self, session_id: str, status: str) -> None:
@@ -1062,7 +1099,9 @@ class SessionResourceRegistry:
         """
         if status in {"idle", "failed"}:
             self._set_session_status_memo(session_id, status)
-        elif status in {"running", "waiting"}:
+        elif status == "running":
+            self._note_session_turn_start(session_id)
+        elif status == "waiting":
             self._set_session_status_memo(session_id, "running")
         self._sync_status_edge(session_id, status)
         self._note_terminal_status(session_id, status, "forwarded_status")
@@ -1673,6 +1712,7 @@ class SessionResourceRegistry:
         sandbox_override: str | None = None,
         parent_os_env: OSEnvSpec | None = None,
         resource_role: str | None = None,
+        agent_accessible: bool = False,
         prepare_terminal: Callable[[TerminalInstance], Awaitable[None]] | None = None,
     ) -> SessionResourceView:
         """Launch a terminal resource attached to the owning session.
@@ -1694,6 +1734,7 @@ class SessionResourceRegistry:
             sandbox_override=sandbox_override,
             parent_os_env=parent_os_env,
             resource_role=resource_role,
+            agent_accessible=agent_accessible,
             prepare_terminal=prepare_terminal,
         )
 
@@ -1709,9 +1750,14 @@ class SessionResourceRegistry:
         sandbox_override: str | None = None,
         parent_os_env: OSEnvSpec | None = None,
         resource_role: str | None = None,
+        agent_accessible: bool = False,
         prepare_terminal: Callable[[TerminalInstance], Awaitable[None]] | None = None,
     ) -> SessionResourceView:
-        """Launch a terminal, then observe it with the requested lifecycle."""
+        """Launch a terminal, then observe it with the requested lifecycle.
+
+        *agent_accessible* applies only to an instance this call creates; an
+        existing live instance for the key keeps its own origin.
+        """
         if self._terminal_registry is None:
             raise RuntimeError("Terminal registry not configured")
 
@@ -1725,6 +1771,9 @@ class SessionResourceRegistry:
             launch_options["program_status_app"] = "claude-code"
         if prepare_terminal is not None:
             launch_options["prepare_terminal"] = prepare_terminal
+        # Passed only when set, so a registry double without the keyword still launches.
+        if agent_accessible:
+            launch_options["agent_accessible"] = True
         try:
             instance = await self._terminal_registry.launch(
                 conversation_id=session_id,
@@ -1977,6 +2026,7 @@ class SessionResourceRegistry:
             failure_detail: str | None = None,
             replay_activity_epoch: int | None = None,
             observation: tuple[object, ...] | None = None,
+            ended_with_shells: bool = False,
         ) -> None:
             if status_publisher is None:
                 return
@@ -2013,6 +2063,7 @@ class SessionResourceRegistry:
                 blocked_on,
                 explicit_activity=explicit_activity,
                 replay_activity_epoch=replay_activity_epoch,
+                ended_with_shells=ended_with_shells,
             ):
                 return
             with contextlib.suppress(Exception):
@@ -2032,12 +2083,16 @@ class SessionResourceRegistry:
                     _publish_status_if_current, status, blocked_on, None, observation
                 )
 
+        def _ended_with_shells(status: str) -> bool:
+            return status == "idle" and getattr(status_poller, "idle_with_shells", False)
+
         def _publish_replayed_status(status: str, blocked_on: str | None) -> None:
             if status_poller is None:
                 return
             observation_version = status_poller.observation_version
             observation = _status_observation(True)
             epoch = self.session_activity_epoch(session_id)
+            ended_with_shells = _ended_with_shells(status)
 
             def publish() -> None:
                 # Compare and publish on the loop, without yielding to a newer turn.
@@ -2049,6 +2104,7 @@ class SessionResourceRegistry:
                     record_activity=True,
                     replay_activity_epoch=epoch,
                     observation=observation,
+                    ended_with_shells=ended_with_shells,
                 )
 
             loop.call_soon_threadsafe(publish)
@@ -2089,7 +2145,10 @@ class SessionResourceRegistry:
                 session_id=session_id,
                 instance=instance,
                 on_status=lambda status, blocked_on=None: _publish_status(
-                    status, blocked_on, record_activity=True
+                    status,
+                    blocked_on,
+                    record_activity=True,
+                    ended_with_shells=_ended_with_shells(status),
                 ),
                 on_replay=_publish_replayed_status,
                 on_failure=lambda detail: _publish_status(
@@ -2233,6 +2292,7 @@ class SessionResourceRegistry:
                                 session_id=session_id,
                                 harness=resource_role,
                                 terminal_instance_id=instance.diagnostic_id,
+                                terminal_launch_id=instance.lifecycle_trace.launch_id,
                                 stage="native_input",
                             ),
                         )
@@ -2541,6 +2601,13 @@ class SessionResourceRegistry:
         lifecycle_context["terminal_closed_outside_omnigent"] = str(
             closed_outside_omnigent
         ).lower()
+        from omnigent.inner.terminal import process_start_refused_recently
+
+        host_process_start_refused = process_start_refused_recently()
+        lifecycle_context["host_process_start_refused"] = str(host_process_start_refused).lower()
+        # An outside close explains the exit; a host-wide refusal would mislabel it.
+        process_start_refused = host_process_start_refused and not closed_outside_omnigent
+        exit_signal = _terminal_exit_signal(instance)
 
         superseded_by: TerminalInstance | None = None
         if self._terminal_registry is not None:
@@ -2659,6 +2726,8 @@ class SessionResourceRegistry:
                     closed_outside_omnigent=closed_outside_omnigent,
                     terminal_instance_id=instance.diagnostic_id if instance is not None else None,
                     lifecycle_context=lifecycle_context,
+                    exit_signal=exit_signal,
+                    process_start_refused=process_start_refused,
                 )
             )
 
@@ -2787,6 +2856,9 @@ class SessionResourceRegistry:
                 self._active_session_turns.discard(source_session_id)
                 self._session_turn_generation.pop(source_session_id, None)
                 if role == CLAUDE_NATIVE_TERMINAL_ROLE:
+                    from omnigent.runner.session_instructions import transfer_session_instructions
+
+                    transfer_session_instructions(source_session_id, target_session_id)
                     # The watcher restart below rebuilds the poller under the
                     # target, so drop the source's entry rather than leaving a
                     # retired poller to be re-armed on every later reconnect.

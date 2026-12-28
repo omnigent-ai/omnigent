@@ -118,7 +118,12 @@ class LocalServer:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
-        self._wait_for_ready()
+        try:
+            self._wait_for_ready()
+        except BaseException:
+            # __aexit__ doesn't run when __aenter__ raises, so stop the child here.
+            self._stop()
+            raise
 
     def _find_project_root(self) -> str:
         """Find the omnigent project root directory.
@@ -158,7 +163,8 @@ class LocalServer:
                 )
                 if resp.status_code == 200:
                     return
-            except httpx.ConnectError:
+            except httpx.TransportError:
+                # A server that listens before it serves times out instead of refusing.
                 pass
             time.sleep(0.5)
         raise RuntimeError(f"Server did not start within {timeout}s")

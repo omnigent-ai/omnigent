@@ -52,7 +52,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { authorizeRegistryService, registryRequest } from "@/lib/mcpRegistry";
 import { readLastMcpServices, writeLastMcpServices } from "@/lib/mcpPreferences";
 
@@ -242,6 +242,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 // here so exact create-POST call-count assertions only observe the POST.
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useBrainHarnessLabels: () => ({
     "claude-sdk": "Claude SDK",
     codex: "Codex",
@@ -1219,6 +1221,25 @@ describe("NewChatLandingScreen in the floating panel", () => {
     expect(await screen.findByTestId("slash-command-menu")).toHaveClass("bottom-full");
   });
 
+  it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", async () => {
+    renderLanding([]);
+    const trigger = screen.getByTestId("new-chat-landing-attach");
+    const input = screen.getByTestId("new-chat-landing-file-input");
+    expect(input).not.toHaveClass("hidden");
+    expect(input).not.toHaveAttribute("hidden");
+    expect(input).toHaveClass("absolute", "inset-0", "opacity-0", "pointer-events-none");
+    expect(input).toHaveAttribute("tabindex", "-1");
+    expect(input).toHaveAttribute("aria-hidden", "true");
+    expect(input.parentElement).toHaveClass("relative");
+    expect(input.parentElement).toContainElement(trigger);
+
+    const clicked = vi.fn();
+    input.addEventListener("click", clicked);
+    fireEvent.pointerDown(trigger, { button: 0 });
+    fireEvent.click(await screen.findByText("Files and images"));
+    expect(clicked).toHaveBeenCalledTimes(1);
+  });
+
   it("tells the panel when the native file picker opens and closes", async () => {
     const panel = floatingPanel();
 
@@ -2094,6 +2115,10 @@ describe("NewChatLandingScreen create flow", () => {
   it.each(["original task", "corrected task", ""])(
     "returns only the canceled draft after creation fails: %j",
     async (corrected) => {
+      vi.mocked(getCurrentUserId).mockReturnValue("alice");
+      onTestFinished(() => {
+        vi.mocked(getCurrentUserId).mockReset();
+      });
       const tempConvId = "temp:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
       let resolveCreate!: (response: Response) => void;
       vi.mocked(authenticatedFetch).mockReturnValueOnce(
@@ -2131,12 +2156,12 @@ describe("NewChatLandingScreen create flow", () => {
       expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(corrected);
       expect(hydrateLocalConversationMock).not.toHaveBeenCalled();
 
-      // Editing the recovered draft and reloading never brings the link's text back.
+      // A reload keeps the edited draft and never brings the link's text back.
       typeMessage(`${corrected} edited`);
       cleanup();
       resetLandingDraft();
       renderLanding();
-      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("");
+      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(`${corrected} edited`);
     },
   );
 

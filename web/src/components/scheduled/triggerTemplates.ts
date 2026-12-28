@@ -916,6 +916,9 @@ function workerSettingsMatch(prompt: string) {
 
 /** Read the generated creation call without treating worker task text as configuration. */
 export function readTriggerWorkerSettings(prompt: string): TriggerWorkerSettings | null {
+  // A header whose fingerprint fails was edited outside the form, so its worker
+  // call isn't a setting the form may rebind the poller with.
+  if (TRIGGER_HEADER_PATTERN.test(prompt) && decodeTriggerPrompt(prompt) === null) return null;
   return workerSettingsMatch(prompt)?.settings ?? null;
 }
 
@@ -1558,6 +1561,19 @@ export function compileGithubQuery(fields: TriggerFields): string {
 const SLACK_ID = /^[CDGUW][A-Z0-9]{6,}$/;
 /** The characters a Slack channel name can hold, e.g. `eng-support`. */
 const SLACK_CHANNEL_NAME = /^[a-z0-9._-]+$/;
+
+/**
+ * The channels a Slack channel trigger watches, as bare names and IDs, e.g.
+ * `["eng", "C0123ABCD"]`. `null` for a direct-message trigger and for other sources.
+ */
+export function slackTriggerChannels(
+  trigger: Pick<TriggerConfig, "source" | "event" | "scope">,
+): string[] | null {
+  if (trigger.source !== "slack" || trigger.event === "dm" || trigger.event === "group_dm") {
+    return null;
+  }
+  return scopeList(stripScopePrefix(trigger.scope, "#"));
+}
 
 /** Slack channels as `#name`, keeping IDs bare, e.g. `"eng, C0123ABCD"` → `"#eng, C0123ABCD"`. */
 export function slackChannels(scope: string): string {

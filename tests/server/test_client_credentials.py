@@ -663,7 +663,11 @@ def test_machine_grant_registers_no_second_token_route(monkeypatch: pytest.Monke
         _FakeGrantStore(),  # type: ignore[arg-type]
         handle_client_credentials=handler,
     )
-    paths = [getattr(route, "path", None) for route in router.routes]
+    # Flatten include markers (fastapi 0.162) so the count covers the router's
+    # served endpoints, not just its top-level entries.
+    from omnigent.planes.routes import iter_effective_routes
+
+    paths = [route.path for route in iter_effective_routes(router.routes)]
     assert paths.count("/oauth/token") == 1
 
 

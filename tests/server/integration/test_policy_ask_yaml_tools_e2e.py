@@ -24,6 +24,7 @@ import httpx
 import pytest
 
 from omnigent.runtime import pending_elicitations, session_stream
+from tests._helpers.async_tasks import format_await_chain
 from tests.server.helpers import create_test_agent
 from tests.server.helpers import policy_tool_call_request as _tool_call_request
 
@@ -141,6 +142,22 @@ async def _drain_elicitation_id(
     raise AssertionError("subscribe loop ended without an elicitation event")
 
 
+async def _await_elicitation(
+    drain_task: asyncio.Task[str], post_task: asyncio.Task[httpx.Response], post_started: float
+) -> str:
+    try:
+        return await drain_task
+    except TimeoutError as exc:
+        elapsed = asyncio.get_running_loop().time() - post_started
+        # The ASGI app runs in the POST task; its await chain distinguishes
+        # work before publication from waits after the event was published.
+        frames = format_await_chain(post_task.get_coro())
+        raise AssertionError(
+            f"Elicitation timed out {elapsed:.3f}s after POST start; "
+            f"POST done={post_task.done()}\n" + "\n".join(frames)
+        ) from exc
+
+
 # ── Test 1: ASK on INPUT from YAML -> approve ───────────
 
 
@@ -172,6 +189,7 @@ async def test_input_ask_yaml_approve(
 
         # POST the user message — this parks inside _evaluate_input_policy
         # until the ASK is resolved.
+        post_started = asyncio.get_running_loop().time()
         message_task = asyncio.create_task(
             client.post(
                 f"/v1/sessions/{session_id}/events",
@@ -186,7 +204,7 @@ async def test_input_ask_yaml_approve(
         )
 
         # Wait for the elicitation to appear on the stream.
-        elicitation_id = await drain_task
+        elicitation_id = await _await_elicitation(drain_task, message_task, post_started)
 
         # Also verify the elicitation appears in the session snapshot.
         snap = await client.get(f"/v1/sessions/{session_id}")
@@ -243,6 +261,7 @@ async def test_input_ask_yaml_refuse(
     try:
         await subscribed.wait()
 
+        post_started = asyncio.get_running_loop().time()
         message_task = asyncio.create_task(
             client.post(
                 f"/v1/sessions/{session_id}/events",
@@ -256,7 +275,7 @@ async def test_input_ask_yaml_refuse(
             )
         )
 
-        elicitation_id = await drain_task
+        elicitation_id = await _await_elicitation(drain_task, message_task, post_started)
 
         # Decline the elicitation.
         verdict = await client.post(
@@ -309,6 +328,7 @@ async def test_tool_call_ask_yaml_approve(
     try:
         await subscribed.wait()
 
+        post_started = asyncio.get_running_loop().time()
         evaluate_task = asyncio.create_task(
             client.post(
                 f"/v1/sessions/{session_id}/policies/evaluate",
@@ -316,7 +336,7 @@ async def test_tool_call_ask_yaml_approve(
             )
         )
 
-        elicitation_id = await drain_task
+        elicitation_id = await _await_elicitation(drain_task, evaluate_task, post_started)
 
         # Accept the tool call.
         verdict = await client.post(

@@ -287,6 +287,8 @@ export interface SpaceInitContext {
   colorScheme: "light" | "dark";
   /** A template preview: data lives in memory and actions are off. Older hosts omit it. */
   preview?: boolean;
+  /** Off screen when the frame connects; a later change follows as a `ui.visibility` event. Older hosts omit it. */
+  hidden?: boolean;
   /** Watch reads an earlier frame of this app made in the same context; see `spaceWatchCache`. */
   cachedReads?: SpaceCachedRead[];
   /** The app's look when the frame connects; a change follows as a `ui.theme` event. Older hosts omit it. */

@@ -1,6 +1,7 @@
 // A Web Lock elects one socket owner; followers use a BroadcastChannel and
 // fall back to their own socket when the owner stops responding.
 
+import { runHostBackgroundTask } from "./host";
 import type { SessionUpdatesFrame } from "./sessionUpdatesSocket";
 
 /** The server truncates a watch-set past this many ids. */
@@ -403,9 +404,12 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
 
   /**
    * Update the session ids this tab is displaying. A no-op when the set is
-   * unchanged (order-insensitive).
+   * unchanged (order-insensitive). Only the first SERVER_MAX_WATCHED are kept,
+   * as the server keeps them: sending the rest only grows the watch frame, past a
+   * deployment's message-size cap on a long sidebar.
    */
-  setWatched(ids: string[]): void {
+  setWatched(all: string[]): void {
+    const ids = all.slice(0, SERVER_MAX_WATCHED);
     const key = watchKey(ids);
     if (key === this.watchedKey) return;
     const previous = this.watchedSet;
@@ -427,6 +431,25 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
         return;
       default:
         this.transport.setWatched(ids);
+    }
+  }
+
+  /**
+   * Make the server restate the watched rows now, rather than at its next rescan.
+   * A follower tab has no socket of its own to force, so it relies on its
+   * query refetches and the leader's next rescan.
+   */
+  refreshWatched(): void {
+    switch (this.mode) {
+      case "stopped":
+      case "pending":
+      case "attached":
+        return;
+      case "leader":
+        this.watchUnion(true);
+        return;
+      default:
+        this.transport.setWatched(this.watched, { force: true });
     }
   }
 
@@ -496,6 +519,16 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
 
   private deliver(frame: SessionUpdatesFrame, discovered?: readonly string[]): void {
     for (const listener of this.listeners) listener(frame, discovered);
+  }
+
+  /**
+   * Delivers a frame the leader's tab relayed. The leader ran its own host task
+   * in its own tab, so this tab starts one here, as its socket would. A
+   * heartbeat only proves liveness, so it runs outside any task.
+   */
+  private deliverRelayed(frame: SessionUpdatesFrame, discovered?: readonly string[]): void {
+    if (frame.type === "heartbeat") this.deliver(frame, discovered);
+    else runHostBackgroundTask("session_update", () => this.deliver(frame, discovered));
   }
 
   private syncConnected(): void {
@@ -661,7 +694,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
       const { frame } = message;
       if (frame.type === "snapshot" || frame.type === "removed") return;
       const announced = frameForTab(frame, new Set(), new Set(message.discovered));
-      if (announced !== null) this.deliver(announced);
+      if (announced !== null) this.deliverRelayed(announced);
       return;
     }
     // A leader this tab hasn't joined: a new one took over, so join it.
@@ -681,7 +714,7 @@ export class SharedSessionUpdates implements Omit<UpdatesTransport, "isWatching"
     const covered = tabId !== undefined && message.covers?.includes(tabId) === true;
     if (covered) this.endHandoff();
     const own = frameForTab(message.frame, this.watchedSet, new Set(message.discovered), covered);
-    if (own !== null) this.deliver(own, message.discovered);
+    if (own !== null) this.deliverRelayed(own, message.discovered);
   }
 
   // ── Leader ─────────────────────────────────────────────────────────────

@@ -251,6 +251,9 @@ def _build_event(ctx: EvaluationContext) -> PolicyEvent:
             # turn. None on other phases and on callers
             # that don't distinguish segments.
             "turn_final": ctx.turn_final,
+            "path_pass": ctx.path_pass,
+            **({"guarded_task_change": True} if ctx.guarded_task_change else {}),
+            **({"claude_sdk_preapproved": True} if ctx.claude_sdk_preapproved else {}),
         },
         # Mutable per-conversation state readable by the callable.
         # Empty dict when no policy has written state yet; the engine

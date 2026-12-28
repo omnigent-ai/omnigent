@@ -1,0 +1,97 @@
+{
+  "provenance": {
+    "cli_version": "2.1.345 (Claude Code)",
+    "cli_commit": "7167d16771ed",
+    "capture_mode": "Process output with stdin closed; stdout and stderr captured separately.",
+    "configuration": "Empty working folder; fresh HOME and CLAUDE_CONFIG_DIR; --setting-sources empty; ANTHROPIC_* and CLAUDE_* variables removed; auto-updates, telemetry, error reporting and nonessential traffic disabled.",
+    "normalization": "Captured on Windows (win32-x64). The settings file path is replaced with <settings-file> and installation paths with /home/user/.local/bin/claude; other bytes are unchanged.",
+    "scope": "Observed Claude Code 2.1.345 doctor protocol only."
+  },
+  "settings_placeholder": "<settings-file>",
+  "runs": {
+    "version": {
+      "argv": [
+        "claude",
+        "--version"
+      ],
+      "returncode": 0,
+      "stdout": "2.1.345 (Claude Code)\n",
+      "stderr": ""
+    },
+    "help": {
+      "argv": [
+        "claude",
+        "--bare",
+        "--setting-sources",
+        "",
+        "doctor",
+        "--help"
+      ],
+      "returncode": 0,
+      "stdout": "Usage: claude doctor [options]\n\nCheck the health of your Claude Code installation. Reads settings files in the\ncurrent directory without a trust prompt.\n\nOptions:\n  -h, --help  Display help for command\n",
+      "stderr": ""
+    },
+    "empty": {
+      "argv": [
+        "claude",
+        "--bare",
+        "--setting-sources",
+        "",
+        "--settings",
+        "<settings-file>",
+        "doctor"
+      ],
+      "returncode": 0,
+      "stdout": "Claude Code doctor\n\nRunning: native (2.1.345)\nCommit: 7167d16771ed\nPlatform: win32-x64\nPath: /home/user/.local/bin/claude\nConfig install method: not set\nSearch: OK (bundled)\nAuto-updates: disabled (set by env: DISABLE_AUTOUPDATER)\nAuto-update channel: latest\nLast update attempt: none recorded\nManaged settings (remote): not fetched — no usable credentials for the settings fetch\nOrganization policy: not fetched: no API key or claude.ai sign-in for the policy lookup (apiKeyHelper keys are not used for it)\n\nAPI connectivity\n- Not tested: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is set\n\nRemote Control\nRemote Control requires a claude.ai subscription. Run claude auth login to sign in with your claude.ai account.\n- Not signed in to claude.ai\n- claude.ai subscription auth not active\n- Sign-in is missing the user:profile scope\n- Organization not found\n- Feature-flag evaluation disabled (disabled by CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)\n- Remote Control availability could not be verified (no server response this session)\n\n4 warnings found\n- Native installation exists but /home/user/.local/bin is not in your PATH\n  Fix: Add it by opening: System Properties → Environment Variables → Edit User PATH → New → Add the path above. Then restart your terminal.\n- Running native installation but config install method is 'not set'\n  Fix: Run claude install to update configuration\n- claude command at /home/user/.local/bin/claude missing or broken (/home/user/.local/bin does not exist)\n  Fix: Run claude install to repair the installation.\n- claude command at /home/user/.local/bin/claude missing or broken\n  Fix: Run claude install to repair the installation.\n\nFor a full setup checkup that can also fix issues, run /doctor in a Claude Code session on this machine.\n",
+      "stderr": "",
+      "settings": {}
+    },
+    "invalid": {
+      "argv": [
+        "claude",
+        "--bare",
+        "--setting-sources",
+        "",
+        "--settings",
+        "<settings-file>",
+        "doctor"
+      ],
+      "returncode": 0,
+      "stdout": "Claude Code doctor\n\nRunning: native (2.1.345)\nCommit: 7167d16771ed\nPlatform: win32-x64\nPath: /home/user/.local/bin/claude\nConfig install method: unknown\nSearch: OK (bundled)\nAuto-updates: disabled (set by env: DISABLE_AUTOUPDATER)\nAuto-update channel: latest\nLast update attempt: none recorded\nManaged settings (remote): not fetched — no usable credentials for the settings fetch\nOrganization policy: not fetched: no API key or claude.ai sign-in for the policy lookup (apiKeyHelper keys are not used for it)\n\nAPI connectivity\n- Not tested: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is set\n\nInvalid settings\n- <settings-file> › hooks.PreToolUse.0: Hook matcher must be an object; received null — a PreToolUse/PermissionRequest hook that cannot be loaded may be what guards the permissions declared beside it, so nothing it sits in is applied until the entry is fixed or removed.\n- <settings-file> › hooks.PreToolUse.0: Expected object, but received null\n  Suggested fix: Hooks use a matcher + hooks array. The matcher is a string: a tool name (\"Bash\"), pipe-separated list (\"Edit|Write\"), or empty to match all. Example: {\"PostToolUse\": [{\"matcher\": \"Edit|Write\", \"hooks\": [{\"type\": \"command\", \"command\": \"echo Done\"}]}]}\n\nRemote Control\nRemote Control requires a claude.ai subscription. Run claude auth login to sign in with your claude.ai account.\n- Not signed in to claude.ai\n- claude.ai subscription auth not active\n- Sign-in is missing the user:profile scope\n- Organization not found\n- Feature-flag evaluation disabled (disabled by CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)\n- Remote Control availability could not be verified (no server response this session)\n\n4 warnings found\n- Native installation exists but /home/user/.local/bin is not in your PATH\n  Fix: Add it by opening: System Properties → Environment Variables → Edit User PATH → New → Add the path above. Then restart your terminal.\n- Running native installation but config install method is 'unknown'\n  Fix: Run claude install to update configuration\n- claude command at /home/user/.local/bin/claude missing or broken (/home/user/.local/bin does not exist)\n  Fix: Run claude install to repair the installation.\n- claude command at /home/user/.local/bin/claude missing or broken\n  Fix: Run claude install to repair the installation.\n\nFor a full setup checkup that can also fix issues, run /doctor in a Claude Code session on this machine.\n",
+      "stderr": "",
+      "settings": {
+        "hooks": {
+          "PreToolUse": [
+            null
+          ]
+        }
+      }
+    },
+    "full": {
+      "argv": [
+        "claude",
+        "--bare",
+        "--setting-sources",
+        "",
+        "--settings",
+        "<settings-file>",
+        "doctor"
+      ],
+      "returncode": 0,
+      "stdout": "Claude Code doctor\n\nRunning: native (2.1.345)\nCommit: 7167d16771ed\nPlatform: win32-x64\nPath: /home/user/.local/bin/claude\nConfig install method: unknown\nSearch: OK (bundled)\nAuto-updates: disabled (set by env: DISABLE_AUTOUPDATER)\nAuto-update channel: latest\nLast update attempt: none recorded\nManaged settings (remote): not fetched — no usable credentials for the settings fetch\nOrganization policy: not fetched: no API key or claude.ai sign-in for the policy lookup (apiKeyHelper keys are not used for it)\n\nAPI connectivity\n- Not tested: CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is set\n\nRemote Control\nRemote Control requires a claude.ai subscription. Run claude auth login to sign in with your claude.ai account.\n- Not signed in to claude.ai\n- claude.ai subscription auth not active\n- Sign-in is missing the user:profile scope\n- Organization not found\n- Feature-flag evaluation disabled (disabled by CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC)\n- Remote Control availability could not be verified (no server response this session)\n\n4 warnings found\n- Native installation exists but /home/user/.local/bin is not in your PATH\n  Fix: Add it by opening: System Properties → Environment Variables → Edit User PATH → New → Add the path above. Then restart your terminal.\n- Running native installation but config install method is 'unknown'\n  Fix: Run claude install to update configuration\n- claude command at /home/user/.local/bin/claude missing or broken (/home/user/.local/bin does not exist)\n  Fix: Run claude install to repair the installation.\n- claude command at /home/user/.local/bin/claude missing or broken\n  Fix: Run claude install to repair the installation.\n\nFor a full setup checkup that can also fix issues, run /doctor in a Claude Code session on this machine.\n",
+      "stderr": "",
+      "settings": {
+        "attribution": false,
+        "customOptions": {
+          "future": "synthetic-caller-value"
+        },
+        "remoteTools": {
+          "allowUnattendedServing": false
+        },
+        "env": {
+          "EXAMPLE_KEY": "synthetic-caller-value"
+        }
+      }
+    }
+  }
+}

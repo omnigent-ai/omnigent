@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -18,6 +18,7 @@ import {
   type FactorySessionDefaults as Defaults,
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
+import { FactoryAgentLabel } from "./FactoryHarnessLabel";
 
 /** Select sentinel for "Agent default"; Radix Select can't hold an empty value. */
 const AGENT_DEFAULT = "__agent_default__";
@@ -38,7 +39,7 @@ export function FactorySessionDefaults({
     queryFn: () => getFactorySessionDefaults(projectId),
     enabled: enabled && !refused,
     retry: false,
-    staleTime: Infinity,
+    staleTime: 0,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
   });
@@ -108,6 +109,13 @@ function DefaultsForm({
   const [message, setMessage] = useState("");
   const [conflict, setConflict] = useState(false);
   const editable = enabled && !busy && !conflict;
+  const clean = model === textOrNull(defaults.model) && effort === textOrNull(defaults.effort);
+  useEffect(() => {
+    if (!enabled || busy || conflict || message || !clean || initialDefaults === defaults) return;
+    setDefaults(initialDefaults);
+    setModel(textOrNull(initialDefaults.model));
+    setEffort(textOrNull(initialDefaults.effort));
+  }, [busy, clean, conflict, defaults, enabled, initialDefaults, message]);
   function adoptDefaults(next: Defaults) {
     setDefaults(next);
     setModel(textOrNull(next.model));
@@ -176,7 +184,13 @@ function DefaultsForm({
         <dt>Base branch</dt>
         <dd>{defaults.base_branch ?? "Default branch"}</dd>
         <dt>Agent</dt>
-        <dd>{defaults.agent_name ?? "Not configured"}</dd>
+        <dd>
+          {defaults.agent_name == null ? (
+            "Not configured"
+          ) : (
+            <FactoryAgentLabel name={defaults.agent_name} />
+          )}
+        </dd>
       </dl>
       {Object.entries(defaults.unavailable).map(([key, reason]) => (
         <p key={key} role="status">

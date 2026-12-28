@@ -205,11 +205,14 @@ def test_pi_native_openai_only_gateway_claude_model_fails_loud(
     }
     env.pop("OMNIGENT_CONFIG", None)
     server_url = pi_cli_server(env)
+    # An empty workspace: project resources such as .agents/skills make Pi ask for trust.
+    workspace = pi_home / "workspace"
+    workspace.mkdir(exist_ok=True)
 
     child = pexpect.spawn(
         str(omnigent_bin),
         ["pi", "--server", server_url],
-        cwd=str(_REPO_ROOT),
+        cwd=str(workspace),
         env=env,
         encoding="utf-8",
         codec_errors="replace",

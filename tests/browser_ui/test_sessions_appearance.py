@@ -221,7 +221,7 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
     show_harness: bool,
     phone: bool,
 ) -> None:
-    """Top-level rows share one column; the in-row chevron aligns a parent with its members.
+    """Session content shares one column, with the family chevron in the leading gutter.
 
     On a phone, a tap in the parent's leading gutter, off the icon, toggles the family
     instead of opening the parent session.
@@ -242,7 +242,8 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
             "created_at": 100 - index,
             "updated_at": 100 - index,
             "status": "idle",
-            "labels": {"omni_project": project} if in_project else {},
+            "project_id": "example-project" if in_project else None,
+            "labels": {},
             "permission_level": None,
             "family": family,
         }
@@ -267,7 +268,7 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
         }
 
     browser_contract.json("/v1/sessions", session_list)
-    browser_contract.json("/v1/sessions/projects", [{"id": None, "name": project}])
+    browser_contract.json("/v1/sessions/projects", [{"id": "example-project", "name": project}])
     page.goto(appearance_url)
     if phone:
         page.get_by_role("button", name="Open sidebar").tap()
@@ -299,7 +300,7 @@ def test_family_chevron_keeps_top_level_rows_in_one_column(
     assert content_left(lead, "Lead") == family_column
     assert content_left(plain_after, "Plain after") == column
     assert left(member.get_by_role("link")) >= row_column + 16
-    assert family_column >= column + 16
+    assert family_column == column
 
     chevron = lead.get_by_role("button", name="Collapse session family")
     chevron_box = chevron.bounding_box()

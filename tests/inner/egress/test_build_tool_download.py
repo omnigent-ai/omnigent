@@ -92,7 +92,7 @@ def test_provisioning_deadline_bounds_framing(
     with pytest.raises((TimeoutError, CacheError)):
         prepare_tool_cache(
             root,
-            FilteredReleaseSource(tmp_path / "proxy", cert),
+            FilteredReleaseSource(tmp_path / "proxy", cert, "release-token"),
             write_paths=[],
             releases=(release,),
         )
@@ -105,11 +105,37 @@ def test_provisioning_deadline_bounds_framing(
 # A real TLS origin and proxy prove policy enforcement even with NO_PROXY=*.
 @pytest.mark.parametrize(
     "case",
-    ["allowed", "blocked-redirect", "http-redirect", "loop", "bad-auth", "no-proxy", "oversized"],
+    [
+        "allowed",
+        "blocked-redirect",
+        "http-redirect",
+        "loop",
+        "bad-auth",
+        "no-proxy",
+        "oversized",
+        "missing-auth",
+        "empty-auth",
+    ],
 )
 async def test_release_transport_policy(
     case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    if case in {"missing-auth", "empty-auth"}:
+
+        def unexpected_io(*args: object, **kwargs: object) -> None:
+            pytest.fail("Unauthenticated download attempted I/O")
+
+        monkeypatch.setattr(ssl.SSLContext, "load_verify_locations", unexpected_io)
+        monkeypatch.setattr(socket, "socket", unexpected_io)
+        source = FilteredReleaseSource(
+            tmp_path / "missing.sock",
+            tmp_path / "missing-ca",
+            None if case == "missing-auth" else "",
+        )
+        with pytest.raises(ValueError, match="nonempty auth token"):
+            with source.open("https://origin.example.test/tool"):
+                pytest.fail("Unauthenticated download succeeded")
+        return
     cert, key = ensure_ca(cache_dir=tmp_path)
     headers: list[bytes] = []
 

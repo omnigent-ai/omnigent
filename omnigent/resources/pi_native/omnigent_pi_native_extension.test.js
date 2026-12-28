@@ -488,7 +488,7 @@ async function testRunningIdleShareResponseId() {
   );
 }
 
-async function uiSession(mode = "tui", missing = []) {
+async function uiSession(mode = "tui", missing = [], event = "session_start") {
   const h = makeHarness({ captureEvents: true });
   const originalCalls = [];
   const ui = {};
@@ -504,9 +504,9 @@ async function uiSession(mode = "tui", missing = []) {
   }
   for (const method of missing) delete ui[method];
   const ctx = { mode, ui };
-  await h.handlers.session_start({}, ctx);
+  const startResult = await h.handlers[event]?.({}, ctx);
   originalCalls.length = 0;
-  return { ...h, ctx, originalCalls };
+  return { ...h, ctx, originalCalls, startResult };
 }
 
 function dialogFetch(respond) {
@@ -647,6 +647,21 @@ async function testActiveDialogCancellation() {
   }
 }
 
+async function testProjectTrustPromptParksInChat() {
+  const { ctx, originalCalls, startResult } = await uiSession("tui", [], "project_trust");
+  assert("trust stays with Pi's saved decisions and settings", startResult?.trusted === "undecided");
+  const title = "Trust project folder?\n/workspace";
+  const options = ["Trust", "Trust (this session only)", "Do not trust"];
+  dialogFetch((opts) => {
+    const { request } = JSON.parse(opts.body);
+    assert("trust picker reaches chat", request.method === "select" && request.title === title &&
+      JSON.stringify(request.options) === JSON.stringify(options));
+    return dialogResponse({ value: "Trust (this session only)" });
+  });
+  assert("chat answer returns to Pi", await ctx.ui.select(title, options) === "Trust (this session only)");
+  assert("TUI trust picker is bypassed", originalCalls.length === 0);
+}
+
 async function testRpcModeDoesNotWrapUi() {
   const { ctx, originalCalls } = await uiSession("rpc");
   assert("RPC mode keeps its original UI", await ctx.ui.confirm("Clear?", "Lost.") === true && originalCalls.some((call) => call.method === "confirm"));
@@ -771,6 +786,7 @@ async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
     await testTuiWrapReparksSameElicitationId();
     await testPartialUiStillInitializes();
     await testActiveDialogCancellation();
+    await testProjectTrustPromptParksInChat();
     await testRpcModeDoesNotWrapUi();
   } finally {
     for (const h of harnesses) {
