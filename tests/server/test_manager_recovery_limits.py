@@ -30,7 +30,7 @@ async def test_recovery_survives_factory_off_after_binding_until_first_acceptanc
     make: Any,
 ) -> None:
     from omnigent.factory.beta import slack_link
-    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
+    from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
     from omnigent.factory.slack_manager_fire import initializing_first_start_retry
 
     app, _client, project, binding, watcher, fake = await _first_start(make)
@@ -138,7 +138,7 @@ async def test_recovery_survives_factory_off_after_binding_until_first_acceptanc
 async def test_first_acceptance_survives_watcher_lookup_failure(
     make: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD
+    from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
     from omnigent.factory.slack_manager_fire import initializing_first_start_retry
     from omnigent.server.routes import sessions
     from tests.server.test_manager_first_start import _Launches
