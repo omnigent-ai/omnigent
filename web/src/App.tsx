@@ -6,7 +6,15 @@ import { useOmnigentPageView } from "@/lib/analytics";
 import { PageLoading, PaneLoading } from "@/components/PageLoading";
 import { ChunkLoadErrorBoundary } from "@/components/ChunkLoadErrorBoundary";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
-import { Outlet, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/routing";
+import {
+  InitialNavigationProvider,
+  type InitialNavigationScope,
+  Outlet,
+  useLocation,
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "@/lib/routing";
 import { isFeatureEnabled, type FeatureKey } from "@/lib/capabilities";
 import { useProjectKanbanBoardPreference } from "@/lib/projectKanbanPreferences";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -17,6 +25,7 @@ import { isElectronShell } from "@/lib/nativeBridge";
 import { CANVAS_SESSION_ROUTE, CHAT_SESSION_ROUTE } from "@/lib/sessionRoutes";
 import { PROJECT_ID_PARAM } from "@/projectHome/projectHomeNavigation";
 import { ExtensionPageRoute } from "@/extensions/ExtensionPageRoute";
+import { useSpaceNavigationTracker } from "@/spaces/ui/spaceNavigation";
 
 // Bind a page component to its analytics page-view id. Declaring the id here,
 // beside the component, keeps the route table clean and means no route ships
@@ -471,14 +480,24 @@ function AppRoutes({ basename }: AppProps) {
   );
 }
 
+// The managed host may unmount the app while its router keeps the page alive.
+const pageNavigationScope: InitialNavigationScope = { hasMounted: false };
+
+export function resetPageNavigationForTesting() {
+  pageNavigationScope.hasMounted = false;
+}
+
 export default function App(props: AppProps = {}) {
   const { pathname } = useLocation();
+  useSpaceNavigationTracker(pathname);
   useFallbackDocumentTitle();
   return (
-    <ChunkLoadErrorBoundary>
-      <RenderErrorBoundary name="this page" resetKey={pathname}>
-        <AppRoutes {...props} />
-      </RenderErrorBoundary>
-    </ChunkLoadErrorBoundary>
+    <InitialNavigationProvider scope={pageNavigationScope}>
+      <ChunkLoadErrorBoundary>
+        <RenderErrorBoundary name="this page" resetKey={pathname}>
+          <AppRoutes {...props} />
+        </RenderErrorBoundary>
+      </ChunkLoadErrorBoundary>
+    </InitialNavigationProvider>
   );
 }

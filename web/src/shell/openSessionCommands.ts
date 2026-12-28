@@ -51,6 +51,8 @@ export interface OpenSessionFacts {
   canAddAgent: boolean;
   /** `false` for a family member shown under its leader; it pins with the family. */
   pinnable: boolean;
+  /** A Factory role's current session, which offers no global Pin or Archive. */
+  factoryRoleCurrent: boolean;
   pinned: boolean;
   /** A pin write is saving; pin writes don't overlap. */
   pinSaving: boolean;
@@ -81,8 +83,6 @@ export interface OpenSessionCommand {
 const BROWSER_SHORTCUTS: Partial<Record<OpenSessionCommandId, ShortcutId>> = {
   pin: "session.pin",
   unpin: "session.pin",
-  archive: "session.archive",
-  unarchive: "session.archive",
   fork: "session.fork",
 };
 const PIN_SAVING_REASON = "A pin change is still saving.";
@@ -108,7 +108,10 @@ export function openSessionCommands(facts: OpenSessionFacts): OpenSessionCommand
       label: facts.pinned ? "Unpin session" : "Pin session",
       keywords: ["pin", "session"],
       icon: facts.pinned ? PinOffIcon : PinIcon,
-      availability: offeredUnless(facts.pinnable, facts.pinSaving ? PIN_SAVING_REASON : undefined),
+      availability: offeredUnless(
+        facts.pinnable && !facts.factoryRoleCurrent,
+        facts.pinSaving ? PIN_SAVING_REASON : undefined,
+      ),
       nativeShortcut: shortcut(OPEN_SESSION_CHORDS.pin),
     },
     {
@@ -159,7 +162,7 @@ export function openSessionCommands(facts: OpenSessionFacts): OpenSessionCommand
       label: facts.archived ? "Unarchive session" : "Archive session",
       keywords: ["archive", "session"],
       icon: facts.archived ? ArchiveRestoreIcon : ArchiveIcon,
-      availability: AVAILABLE,
+      availability: offeredUnless(!facts.factoryRoleCurrent),
       nativeShortcut: shortcut(OPEN_SESSION_CHORDS.archive),
     },
     {

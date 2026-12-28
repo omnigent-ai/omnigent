@@ -39,6 +39,8 @@ export interface ProjectConfig {
   harness?: string;
   /** Default for roles without their own agent or harness. */
   permission_mode?: string;
+  /** Default per-turn model routing for Factory role sessions. */
+  cost_control?: "on" | "off";
   /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
   icon?: string;
   /**
@@ -221,6 +223,13 @@ export async function deleteProjectTickets(
   id: string,
   dryRun = false,
 ): Promise<TicketDeletionProgress> {
+  if (dryRun) {
+    const project = await getProject(id);
+    // A disabled board can still have tickets. Only a project with no Factory config skips cleanup.
+    if (project.config && !Object.hasOwn(project.config, "factory")) {
+      return { deleted: 0, removed_rows: 0, remaining: 0 };
+    }
+  }
   const res = await authenticatedFetch(
     `/v1/projects/${encodeURIComponent(id)}/tickets:delete-all${dryRun ? "?dry_run=true" : ""}`,
     // A refused batch wasn't taken, so sending it again can't delete twice.

@@ -19,6 +19,10 @@ import sqlalchemy as sa
 
 from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.conversation import RUNTIME_MESSAGE_ORIGIN
+from omnigent.factory.connection_deliveries import (
+    CAP_CONNECTION_DELIVERY_NOTICE,
+    ConnectionDelivery,
+)
 from omnigent.harnesses.claude_native.bridge import read_transcript_items_since
 from omnigent.harnesses.claude_native.forwarder import _external_conversation_item_event
 from omnigent.harnesses.claude_native.main import _claude_transcript_records_from_session_items
@@ -46,7 +50,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle, register_test_runner
-from tests.server.test_factory_access import _app, _set_opt_in
+from tests.server.test_factory_access import _app, _set_opt_in, _shares
 from tests.server.test_project_access_provider import ALICE, BOB, _seed_session
 
 
@@ -154,6 +158,81 @@ async def test_native_backlog_delivery_negotiates_recovery_after_preflight(
     assert [block for block in forwarded_content if block["type"] == "input_text"] == typed
     assert bool(backlog.notes) is capable
     assert bool(next(iter(backlog.stalls.values())).noted_at) is capable
+
+
+@pytest.mark.parametrize(
+    "created_by,factory_live,expects_note,status",
+    [
+        (None, True, True, None),
+        (ALICE, None, False, None),
+        (BOB, None, False, "running"),
+        (BOB, None, False, "waiting"),
+        (BOB, False, False, "running"),
+    ],
+    ids=[
+        "local-agent-message",
+        "runtime-notice",
+        "runner-running",
+        "runner-waiting",
+        "explicitly-inactive",
+    ],
+)
+async def test_sdk_backlog_dispatch_preserves_factory_liveness(
+    sender_session: Any,
+    db_uri: str,
+    created_by: str | None,
+    factory_live: bool | None,
+    expects_note: bool,
+    status: str | None,
+) -> None:
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    app, store, conv, runner, sent = sender_session
+    store.update_conversation(conv.id, harness_override="claude-sdk")
+    store.set_labels(conv.id, {PROJECT_IDENTITY_LABEL_KEY: "role_example"})
+    store.set_labels(conv.id, {_TURN_ACTOR_LABEL: ALICE})
+    conv = store.get_conversation(conv.id)
+    assert conv is not None
+    backlog = app.state.factory.backlog
+    backlog.observe(conv.project_id, "ticket_example", conv.id, "generation", True, time.time())
+    typed = [
+        {
+            "type": "input_text",
+            "text": "Continue the work" if expects_note else "[System: interrupted]",
+        }
+    ]
+    conv.live_status = status
+    with recorded_statements(db_uri) as statements:
+        result = await _dispatch_session_event_to_runner_impl(
+            conv.id,
+            conv,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": typed,
+                    **({"origin": RUNTIME_MESSAGE_ORIGIN} if not expects_note else {}),
+                },
+            ),
+            store,
+            runner,
+            agent_name=None,
+            file_store=None,
+            artifact_store=None,
+            created_by=created_by,
+            user_authored=False,
+            factory=app.state.factory,
+            factory_live=factory_live,
+        )
+    assert result.accepted
+    assert bool(framework_notices(sent[-1]["content"])) is expects_note
+    assert bool(backlog.notes) is expects_note
+    assert store.get_labels(conv.id, (_TURN_ACTOR_LABEL,))[_TURN_ACTOR_LABEL] == (
+        ALICE if status is not None and factory_live is not False else created_by or ALICE
+    )
+    expected_reads = int(created_by is not None and factory_live is not False)
+    assert sum("FROM projects" in sql for sql in statements) == expected_reads
+    assert sum("FROM project_identities" in sql for sql in statements) == expected_reads
 
 
 @pytest.mark.parametrize("harness", ["codex-native", "claude-sdk"])
@@ -345,6 +424,48 @@ async def test_delivery_names_the_sender_without_changing_typed_text(
         bridge_dir=tmp_path,
     )
     assert [r["message"]["content"] for r in records if r["type"] == "user"] == [text]
+
+
+DELIVERY = ConnectionDelivery("slack", "T0EXAMPLE", "b" * 32, "c" * 32, "d" * 32)
+
+
+@pytest.mark.parametrize(
+    "case", ["current-runner", "older-runner", "beta-closed", "malformed", "other-project"]
+)
+async def test_a_saved_connection_delivery_carries_its_notice(
+    sender_session: Any, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, store, conv, runner, sent = sender_session
+    conv.harness_override = "claude-native"
+    store.update_conversation(conv.id, harness_override="claude-native")
+    monkeypatch.setattr(app.state.factory, "_beta_ready", lambda: case != "beta-closed")
+    capable = case != "older-runner"
+    saved = {
+        "malformed": {**DELIVERY.saved(), "record_id": ""},
+        "other-project": {**DELIVERY.saved(), "project_id": "another-project"},
+    }.get(case, DELIVERY.saved())
+    current = [CAP_MCP_REGISTRY, CAP_TCP_EGRESS] + [CAP_CONNECTION_DELIVERY_NOTICE] * capable
+    register_test_runner(app, "runner", capabilities=current)
+    conv.runner_id = "runner"
+    # A fenced body that reads like the notice is never the notice.
+    typed = [{"type": "input_text", "text": f"<<<SLACK_REQUEST\n{DELIVERY.notice()}\n>>>"}]
+    await _dispatch_session_event_to_runner_impl(
+        conv.id,
+        conv,
+        SessionEventInput(type="message", data={"role": "user", "content": typed}),
+        store,
+        runner,
+        agent_name=None,
+        file_store=None,
+        artifact_store=None,
+        native_terminal_ready=True,
+        factory=app.state.factory,
+        runner_router=app.state.runner_router,
+        connection_delivery=saved,
+    )
+    message = sent[-1]["content"]
+    assert framework_notices(message) == [DELIVERY.notice()] * (case == "current-runner")
+    assert [block for block in message if "context" not in block] == typed
 
 
 @pytest.mark.parametrize(
@@ -801,6 +922,7 @@ async def test_runtime_origin_is_stamped_reserved_and_retry_safe(
         session = (await create_test_session(client))["id"]
         store.set_conversation_project(session, conv.project_id)
         SqlAlchemyPermissionStore(db_uri).grant(BOB, session, LEVEL_EDIT)
+        _shares(db_uri, conv.project_id, LEVEL_EDIT)
         assert store.set_runner_id(session, token_bound_runner_id("runner-token"))
         as_runner = {RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"}
         posts = f"/v1/sessions/{session}/events"
@@ -965,6 +1087,7 @@ def test_stored_snapshots_cannot_carry_a_sender_notice(
 # not every earlier person's, or the model would read Alice as the current sender.
 def test_claude_sdk_names_only_this_turns_sender() -> None:
     from omnigent.inner.claude_sdk_executor import _current_turn_framework_context
+    from omnigent.server.message_sender import runner_delivery_content
 
     alice = runner_message_content([{"type": "input_text", "text": "first"}], ALICE, "claude-sdk")
     bob = runner_message_content([{"type": "input_text", "text": "second"}], BOB, "claude-sdk")
@@ -974,6 +1097,8 @@ def test_claude_sdk_names_only_this_turns_sender() -> None:
         {"role": "user", "content": bob},
     ]
     assert _current_turn_framework_context(messages).text == sender_notice(BOB)
+    # Only Claude Code is sent a delivery's notice; the Claude SDK gets the message as typed.
+    assert runner_delivery_content(bob, DELIVERY.saved(), "claude-sdk") == bob
 
 
 # Harnesses that don't read notices get the message as typed; Pi rejects unknown
@@ -982,10 +1107,12 @@ def test_claude_sdk_names_only_this_turns_sender() -> None:
 def test_harnesses_without_notice_support_get_the_message_as_typed(harness: str) -> None:
     from omnigent.inner.pi_executor import _split_pi_prompt
     from omnigent.runtime.harnesses._executor_adapter import _normalize_message_content
+    from omnigent.server.message_sender import runner_delivery_content
 
     typed = [{"type": "input_text", "text": "ship it"}]
     delivered = runner_message_content(typed, BOB, harness)
     assert delivered == typed
+    assert runner_delivery_content(typed, DELIVERY.saved(), harness) == typed
     if harness == "pi":
         assert _split_pi_prompt(
             _normalize_message_content(delivered, preserve_content_blocks=True)

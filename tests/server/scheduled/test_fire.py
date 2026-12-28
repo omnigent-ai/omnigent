@@ -88,6 +88,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
+    ConversationStore,
     SessionActivity,
     muted_label_key,
 )
@@ -378,6 +379,8 @@ class SequencedScheduledTaskStore(FakeScheduledTaskStore):
 
 
 class FakeConversationStore:
+    create_background_task = ConversationStore.create_background_task
+
     def __init__(self, *, fail_create: bool = False) -> None:
         self.created: list[dict[str, Any]] = []
         self.updated: list[dict[str, Any]] = []
@@ -579,6 +582,9 @@ class _FakeHost:
     sandbox_provider: str | None = None
     # A dormant managed host still has its provider, even without a sandbox id.
     sandbox_id: str | None = None
+    # A live host is online and recently seen (``host_is_live``).
+    status: str = "offline"
+    updated_at: int = 0
 
 
 class _FakeSandboxConfig:
@@ -609,8 +615,11 @@ class _FakeSandboxConfig:
 class FakeHostStore:
     def __init__(self, hosts: dict[str, _FakeHost] | None = None) -> None:
         self.hosts = hosts or {}
+        # Host-row reads, so a test can bound what a path costs the hosts table.
+        self.reads = 0
 
     def get_host(self, host_id: str) -> _FakeHost | None:
+        self.reads += 1
         return self.hosts.get(host_id)
 
     def list_hosts(self, owner: str) -> list[_FakeHost]:
@@ -1403,10 +1412,14 @@ def _claude_agent_deps(
         ("devin-native", "accept-edits", ["--permission-mode", "accept-edits"], False),
         ("devin-native", "smart", ["--permission-mode", "smart"], False),
         ("devin-native", "dangerous", ["--permission-mode", "dangerous"], False),
+        # No saved mode: the harness default, except that nobody watches an automation's
+        # runs, so a Genie one lets Genie's reviewer approve rather than run with full access.
+        ("claude-native", None, None, False),
+        ("genie", None, ["--genie-permission-mode", "approve-for-me"], False),
     ],
 )
 async def test_permission_mode_launch_options(
-    harness: str, mode: str, args: list[str] | None, bypass: bool
+    harness: str, mode: str | None, args: list[str] | None, bypass: bool
 ) -> None:
     task = _task(permission_mode=mode)
     deps = _claude_agent_deps(FakeScheduledTaskStore(), FakeConversationStore(), harness=harness)
@@ -4986,6 +4999,65 @@ async def test_continue_dispatch_failure_records_a_failed_run(
     assert (records[0].exc_info is not None) == logged_exception
 
 
+class _UnreadableHostStore(FakeHostStore):
+    """A host store whose row reads fail, as an unavailable database does."""
+
+    def get_host(self, host_id: str) -> None:
+        raise RuntimeError("database unavailable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["local_connection", "lookup_fails"])
+async def test_offline_check_is_false_for_a_host_connected_here_or_not_readable(
+    case: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A host connected here is not offline; a failed host-row read counts as not offline."""
+    connected = case == "local_connection"
+    hosts = (
+        FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)})
+        if connected
+        else _UnreadableHostStore()
+    )
+    registry = FakeHostRegistry(online={"host_1"} if connected else set())
+    deps = _deps(FakeScheduledTaskStore(rows={}), host_store=hosts, host_registry=registry)
+    unreachable = fire_mod._SessionUnreachableError("no runner can be reached or woken")
+    with caplog.at_level(logging.WARNING, logger=fire_mod._logger.name):
+        assert await fire_mod._is_offline_user_host(deps, "host_1", unreachable) is False
+    warnings = [r for r in caplog.records if r.name == fire_mod._logger.name]
+    assert [(r.levelno, r.exc_info is not None) for r in warnings] == (
+        [] if connected else [(logging.WARNING, True)]
+    )
+
+
+@pytest.mark.asyncio
+async def test_offline_host_check_keeps_the_loop_running_while_the_registry_is_busy() -> None:
+    """The offline check waits for a busy host registry off the event loop."""
+    from omnigent.server.host_registry import HostRegistry
+
+    registry = HostRegistry()
+    hosts = FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)})
+    deps = _deps(FakeScheduledTaskStore(rows={}), host_store=hosts, host_registry=registry)
+    held, release = threading.Event(), threading.Event()
+
+    def _hold_registry_lock() -> None:
+        with registry._lock:
+            held.set()
+            release.wait(timeout=2)
+
+    holder = threading.Thread(target=_hold_registry_lock)
+    holder.start()
+    try:
+        assert held.wait(timeout=2)
+        unreachable = fire_mod._SessionUnreachableError("no runner can be reached or woken")
+        check = asyncio.create_task(fire_mod._is_offline_user_host(deps, "host_1", unreachable))
+        await asyncio.sleep(0.05)
+        assert not check.done()
+    finally:
+        release.set()
+        holder.join(timeout=2)
+    assert await check is True
+
+
 # Whether a runner that never connected makes its startup ``rate_limited``, by the
 # deployment's features, the scheduler, and what its host reports about the runner.
 _NEVER_CONNECTED_CASES = pytest.mark.parametrize(
@@ -7191,3 +7263,62 @@ async def test_missing_sandbox_host_keeps_the_existing_session_binding(
     assert [run["error_code"] for run in store.runs] == ["host_not_found"]
     assert store.released == []
     wake.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("harness", "expected"), [("genie", "full-access"), ("codex-native", None), (None, None)]
+)
+def test_a_harness_the_caller_resolved_is_not_read_again(
+    monkeypatch: pytest.MonkeyPatch, harness: str | None, expected: str | None
+) -> None:
+    """An unflagged session's mode depends on its harness; a caller that has it skips the read."""
+    agent_store = Mock()
+    agent_store.get.side_effect = AssertionError("the session's agent was read again")
+    monkeypatch.setattr("omnigent.runtime._globals._agent_store", agent_store)
+    conv = _FakeConversation(id="conv-1", agent_id="ag_1", terminal_launch_args=None)
+
+    assert fire_mod.session_approval_skipping_mode(conv, harness=harness) == expected
+    agent_store.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("launch_args", "harness_override", "refused"),
+    [
+        # An unflagged Genie session runs with full access, so an asking automation is refused.
+        (None, "genie", True),
+        (["--genie-permission-mode", "full-access"], "genie", True),
+        # Genie's flag names Genie even when the session's harness can't be resolved.
+        (["--genie-permission-mode", "full-access"], None, True),
+        (
+            [
+                "--genie-permission-mode",
+                "full-access",
+                "--genie-permission-mode",
+                "approve-for-me",
+            ],
+            "genie",
+            False,
+        ),
+        (["--genie-permission-mode", "ask-for-approval"], "genie", False),
+    ],
+)
+def test_an_asking_automation_refuses_a_genie_session_that_runs_with_full_access(
+    launch_args: list[str] | None, harness_override: str | None, refused: bool
+) -> None:
+    task = _task(permission_mode="ask-for-approval")
+    # Where the automation pins it, so only the mode can refuse it.
+    conv = _FakeConversation(
+        id="conv-genie",
+        agent_id="ag_1",
+        terminal_launch_args=launch_args,
+        harness_override=harness_override,
+        host_id=task.host_id,
+        workspace=task.workspace,
+    )
+
+    problem = fire_mod.check_continued_session(task, conv, host_store=None, permission_store=None)
+
+    if refused:
+        assert problem is not None and problem[1] == "permission_mode_not_allowed"
+    else:
+        assert problem is None

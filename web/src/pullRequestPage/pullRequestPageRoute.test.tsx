@@ -160,6 +160,20 @@ describe("usePullRequestPageRoute", () => {
     );
   });
 
+  it("stops waiting on later routes once one serves every read the page makes", async () => {
+    api.servingRoutes.mockResolvedValue({
+      serving: [serving("server", PAGE_METHODS)],
+      failures: [],
+    });
+    renderRoute();
+    await waitFor(() => expect(api.servingRoutes).toHaveBeenCalled());
+
+    const enough = api.servingRoutes.mock.calls[0][2] as (answer: unknown) => boolean;
+    expect(enough(serving("direct", PAGE_METHODS))).toBe(true);
+    // A route missing one read isn't enough: a later one may serve the page.
+    expect(enough(serving("direct", PAGE_METHODS.slice(1)))).toBe(false);
+  });
+
   it("gives the classic page to a host without the PR methods", async () => {
     api.servingRoutes.mockResolvedValue({ serving: [serving("server", [])], failures: [] });
     const { result } = renderRoute();

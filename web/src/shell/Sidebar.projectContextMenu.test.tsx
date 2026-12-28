@@ -52,6 +52,7 @@ vi.mock("@/components/ui/toast", async (importOriginal) => ({
 
 vi.mock("@/hooks/useHosts", () => ({
   useHosts: () => ({ data: [] }),
+  useHostModelOptions: () => ({ data: [], isLoading: false, isPending: false }),
 }));
 
 vi.mock("@/hooks/useConversations", async () => {

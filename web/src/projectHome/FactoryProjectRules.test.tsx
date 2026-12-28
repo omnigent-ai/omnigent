@@ -100,7 +100,6 @@ function renderRules(
           active={visibility.active}
           viewActive={visibility.viewActive}
           owner={owner}
-          reviewWorkflow
           onMandate={() => undefined}
           onShare={() => undefined}
         />
@@ -646,6 +645,25 @@ function serveDefaultsWithoutCatalog(extra: Record<string, unknown>) {
   return writes;
 }
 
+it.each([
+  ["claude-native-ui", "Claude Code", "claude"],
+  ["codex-native-ui", "Codex", "codex"],
+  ["claude-native-ui (fork first) (switch second)", "Claude Code", "claude"],
+  ["custom_agent", "custom_agent", null],
+  ["custom_agent (fork first)", "custom_agent (fork first)", null],
+  [null, "Not configured", null],
+] as const)("shows the saved agent's name and product icon for %s", async (name, label, icon) => {
+  serveDefaultsWithoutCatalog({ agent_name: name, harness: "claude-native" });
+  renderRules("rules_section=advanced", LEVEL_MANAGE);
+  const agent = await screen.findByText(label);
+  const field = agent.closest("dd")!;
+  expect(field).toHaveTextContent(label);
+  expect(
+    field.querySelector("[data-harness-icon]")?.getAttribute("data-harness-icon") ?? null,
+  ).toBe(icon);
+  if (name && name !== label) expect(field).not.toHaveTextContent(name);
+});
+
 it("offers the owner's agent's choices to a Manager whose catalog doesn't list it", async () => {
   serveDefaultsWithoutCatalog({ harness: "claude-native" });
   renderRules("rules_section=mandate", LEVEL_MANAGE);
@@ -785,6 +803,22 @@ it("opens legacy Project tools links as Advanced and preserves query parameters"
   expect(screen.getByRole("heading", { name: "Advanced" })).toBeVisible();
   fireEvent.click(screen.getByRole("link", { name: "Ownership & access" }));
   expect(screen.getByRole("heading", { name: "Ownership & access" })).toBeVisible();
+  const sectionLinks = within(screen.getByRole("navigation", { name: "Config sections" }));
+  expect(sectionLinks.getByRole("link", { name: "Ownership & access" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  for (const link of sectionLinks.getAllByRole("link")) {
+    expect(link).toHaveClass(
+      "h-8",
+      "shrink-0",
+      "items-center",
+      "py-1.5",
+      "text-sm",
+      "leading-5",
+      "whitespace-nowrap",
+    );
+  }
   fireEvent.click(screen.getByRole("link", { name: "Mandate" }));
   const url = new URL(screen.getByTestId("location").textContent!, window.location.origin);
   expect(url.pathname).toBe(projectPath);
