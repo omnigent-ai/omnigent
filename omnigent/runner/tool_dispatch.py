@@ -160,7 +160,7 @@ from omnigent.tools.builtins.sys_terminal import (
 from omnigent.tools.builtins.timer import (
     # Shared with the in-process tool and the server's timer route, so every
     # surface rejects the same arguments and honors one delay ceiling.
-    DURABLE_TIMER_MIN_SECONDS,
+    resolve_durable_timer_min_seconds,
     validate_timer_set_args,
 )
 from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
@@ -5319,8 +5319,9 @@ async def _execute_timer_set(
             extra={"session_id": conversation_id},
         )
         return json.dumps({"error": f"The timer was not set: {exc}."})
-    if seconds < DURABLE_TIMER_MIN_SECONDS:
-        minutes = DURABLE_TIMER_MIN_SECONDS // 60
+    durable_min_seconds = resolve_durable_timer_min_seconds()
+    if seconds < durable_min_seconds:
+        minutes = int(durable_min_seconds) // 60
         reason = f"timers under {minutes} minutes aren't saved on the server"
     elif not await _server_saves_timers(server_client):
         reason = "this server doesn't save timers, or couldn't be reached to save it"
