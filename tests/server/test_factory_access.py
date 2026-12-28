@@ -797,8 +797,7 @@ async def test_a_child_shows_the_level_its_live_root_gives_everywhere(
 
     With every flag off it shows its own Read grant everywhere, as on main.
     """
-    flags = _factory_for({ALICE, BOB} if caller_on else {ALICE})
-    app, provider = _app(db_uri, tmp_path, flags)
+    app, provider = _app(db_uri, tmp_path, _factory_for({ALICE, BOB} if caller_on else {ALICE}))
     permissions = SqlAlchemyPermissionStore(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
     async with _client(app) as client:
@@ -807,8 +806,8 @@ async def test_a_child_shows_the_level_its_live_root_gives_everywhere(
         child = conversations.create_conversation(
             agent_id=AGENT_ID, parent_conversation_id=root.id, kind="sub_agent"
         )
-        # With only the project's Read, a cold GET reads the root's grants and asks its
-        # project once each, and a watch of only the child agrees with GET.
+        # With only the project's Read, a cold GET with the caller's flag on reads the root's
+        # grants and asks its project once each, and a watch of only the child agrees with GET.
         permissions.grant(ALICE, root.id, LEVEL_OWNER)
         _shares(db_uri, project_id, LEVEL_READ)
         grant_reads, record = _root_reads({root.id}, "session_permissions")
@@ -817,16 +816,19 @@ async def test_a_child_shows_the_level_its_live_root_gives_everywhere(
         got = await client.get(f"/v1/sessions/{child.id}", headers=AS_BOB)
         sa.event.remove(get_or_create_engine(db_uri), "before_cursor_execute", record)
         assert got.json()["permission_level"] == LEVEL_READ
-        assert grant_reads == [2, 1]  # access, then main's side-chat owner check
-        assert [name for name, _ in provider.calls].count("session_levels") == 1
+        asks = [name for name, _ in provider.calls].count("session_levels")
+        # Then main's side-chat owner check; with the caller's flag off, main's check runs first.
+        assert (grant_reads, asks) == (([2, 1], 1) if caller_on else ([1, 1, 2, 1], 2))
         levels = await _child_levels(app, client, child.id)
         assert levels[0] == levels[3] == LEVEL_READ, levels
         permissions.grant(BOB, root.id, LEVEL_OWNER)
         permissions.grant(BOB, child.id, LEVEL_READ)
+        assert await _child_levels(app, client, child.id) == [LEVEL_OWNER] * 4
         app.state.feature_flags = _factory_for(set())
         assert await _child_levels(app, client, child.id) == [LEVEL_READ] * 4
-        app.state.feature_flags = flags
-        assert await _child_levels(app, client, child.id) == [LEVEL_OWNER] * 4
+        # With every flag off, main's uncached check denies a root grant revoked just now.
+        permissions.revoke(BOB, root.id)
+        assert (await client.get(f"/v1/sessions/{child.id}", headers=AS_BOB)).status_code == 404
     app.state.factory.close()
 
 

@@ -45,6 +45,7 @@ from omnigent.server.permissions import (
 )
 from omnigent.server.session_sharing import (
     factory_session_policy_enabled,
+    factory_session_policy_enabled_for,
     project_policy_read_scope,
 )
 from omnigent.stores import ConversationStore
@@ -357,6 +358,7 @@ class SessionAccess:
 
 
 def _with_live_root_level(
+    user_id: str | None,
     conv: Conversation,
     level: int | None,
     walked: dict[str, Conversation | None],
@@ -373,7 +375,15 @@ def _with_live_root_level(
         or not permission_store.factory_projects([root.project_id])
     ):
         return level
-    levels = [found for found in (level, *root_levels.get(root.id, ())) if found is not None]
+    if root.id not in root_levels:
+        # Main's uncached check decided access; the root's level is read only to show it.
+        access = permission_store.resolve_access(user_id, root.id)
+        access = permission_store.filter_session_access(
+            user_id, root.id, access, project_id=root.project_id, factory_project=True
+        )
+        own = resolved_level(access)
+        root_levels[root.id] = (own, project_level(user_id, root, own))
+    levels = [found for found in (level, *root_levels[root.id]) if found is not None]
     return max(levels, key=level_rank, default=None)
 
 
@@ -489,7 +499,9 @@ def require_access_and_level_sync(
             # and the parent's grants are a different conversation's rows.
             gated = factory_session_policy_enabled() and not level_satisfies(level, LEVEL_OWNER)
             walked = {} if ancestry is None and gated else ancestry
-            root_levels: dict[str, tuple[int | None, int | None]] | None = {} if gated else None
+            # Only the caller's own flag lets the walk decide from the root's cached level reads.
+            own_flag = user_id is not None and factory_session_policy_enabled_for(user_id)
+            root_levels: dict[str, tuple[int | None, int | None]] = {}
             allowed = check_session_access(
                 user_id,
                 conv.parent_conversation_id,
@@ -498,10 +510,12 @@ def require_access_and_level_sync(
                 conversation_store,
                 label_keys=label_keys,
                 ancestry=walked,
-                root_levels=root_levels,
+                root_levels=root_levels if gated and own_flag else None,
             )
-            if allowed and root_levels is not None and walked is not None:
-                level = _with_live_root_level(conv, level, walked, root_levels, permission_store)
+            if allowed and gated and walked is not None:
+                level = _with_live_root_level(
+                    user_id, conv, level, walked, root_levels, permission_store
+                )
         if allowed:
             report_authorized(user_id, conversation_id, required_level)
             return SessionAccess(

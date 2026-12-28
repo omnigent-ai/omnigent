@@ -557,12 +557,7 @@ def _filter_project_session_grants(
     follow_project_acl: bool,
     reads: _ProjectAclReads,
 ) -> tuple[set[str], dict[str, int]]:
-    """Resolve root policy once for a list/watch batch, then derive its inherited levels.
-
-    :param follow_project_acl: Whether live Factory project ACLs apply; off, nothing is read.
-    :param reads: Rows, roots and root access this operation already read, misses included.
-    :returns: The rows a live Factory project governs, and the levels projects give rows.
-    """
+    """Resolve root policy once for a batch: its live Factory rows and the levels projects give."""
     if user_is_admin or user_id is None or not follow_project_acl:
         return set(), _project_levels(user_id, conversations, perms_by_conv, user_is_admin)
     roots = session_access_roots(conversation_store, conversations, reads.loaded)
