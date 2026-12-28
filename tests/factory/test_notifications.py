@@ -11013,6 +11013,13 @@ async def test_a_failed_read_after_creation_still_publishes_its_events(
     assert [event.kind for event in committed] == ["created"]
 
 
+def _role_reads(statements: Iterable[str]) -> int:
+    """How many of *statements* list the project's roles."""
+    return sum(
+        q.lstrip().upper().startswith("SELECT PROJECT_IDENTITIES.WORKSPACE_ID") for q in statements
+    )
+
+
 async def _expiry_pass(
     board: _Board, *, flag: bool, case: str, lookup: bool = False
 ) -> tuple[list[str], list[str], int, FactoryNotifications, Project]:
@@ -11094,7 +11101,7 @@ async def test_expiry_names_the_mentioned_role_within_its_sql_budget(
     assert sum(q.startswith("INSERT") for q in sql) == expected[2]
     # An expiry that names no one doesn't read the flag.
     assert flag_reads == (0 if case == "plain" else 2 if case == "warm" else 1)
-    role_reads = sum(q.startswith("SELECT PROJECT_IDENTITIES.WORKSPACE_ID") for q in sql)
+    role_reads = _role_reads(sql)
     assert role_reads == (1 if flag and case != "plain" else 0)
     # Each event settled once, so a later pass has nothing left to post.
     with recorded_statements(board.db_uri, own_work_only=True) as later:
@@ -11202,9 +11209,7 @@ async def test_expiry_line_shares_the_cap_with_saved_misses(
         f"Not delivered to {name}: no available session" for name in saved
     ] + (["Not delivered to QA: notification expired"] if len(saved) < 3 else [])
     # Full slots skip the role read that would name QA.
-    role_reads = sum(
-        q.lstrip().upper().startswith("SELECT PROJECT_IDENTITIES.WORKSPACE_ID") for q in statements
-    )
+    role_reads = _role_reads(statements)
     assert role_reads == (1 if len(saved) < 3 else 0)
 
 
@@ -11217,6 +11222,8 @@ async def test_expiry_line_shares_the_cap_with_saved_misses(
         ("agent", "See https://example.com/@QA please", True, False),
         ("person", "See https://example.com/@QA please", True, True),
         ("qa", "@QA noted", True, False),
+        # The agent mention lane already delivered or saved a miss for each mention.
+        ("lane", "@QA please look", True, False),
         # A closed write gate posts nothing, so it reads no roles.
         ("person", "@QA please look", False, False),
     ],
@@ -11231,7 +11238,10 @@ async def test_expiry_names_only_roles_that_waited(
         "agent": EventActor(session_id=board.lead(project)),
         "qa": EventActor(session_id=qa.active_session_id),
         "person": EventActor(OWNER),
-    }[author]
+    }.get(author, EventActor(session_id=board.lead(project)))
+    payload: dict[str, Any] = {"text": text}
+    if author == "lane":
+        payload[ticket_store.BATCH_PAYLOAD_KEY] = {ticket_store.AGENT_MENTIONS_KEY: {}}
     ticket = board.ticket(project)
     store = board.factory.tickets
     event = store.append_event(
@@ -11239,7 +11249,7 @@ async def test_expiry_names_only_roles_that_waited(
         ticket,
         kind="comment",
         actor=actor,
-        payload={"text": text},
+        payload=payload,
         notification_state=NOTIFICATION_PENDING,
     )
     assert event is not None
@@ -11257,7 +11267,67 @@ async def test_expiry_names_only_roles_that_waited(
     assert [e.payload["text"] for e in events if e.kind == "execution"] == (
         ["Not delivered to QA: notification expired"] if posted else []
     )
-    role_reads = sum(
-        q.lstrip().upper().startswith("SELECT PROJECT_IDENTITIES.WORKSPACE_ID") for q in statements
+    role_reads = _role_reads(statements)
+    assert role_reads == (1 if writes and author != "lane" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changes", "flag", "flag_reads", "named"),
+    [
+        ({"title": "Renamed"}, False, 0, False),
+        ({"stage_id": "review"}, False, 1, False),
+        ({"title": "Renamed"}, True, 0, False),
+        ({"stage_id": "review"}, True, 1, True),
+    ],
+)
+async def test_expired_update_opens_sealed_settings_only_to_post(
+    board: _Board, changes: dict[str, str], flag: bool, flag_reads: int, named: bool
+) -> None:
+    """An expired update opens cold sealed settings, a key call, only when a line can post."""
+    from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
+    from omnigent.stores.project_store.factory_seal import clear_opened_settings_cache
+    from tests.factory.test_project_settings import _CountingCipher
+
+    project = board.project()
+    reviewer = board.role(project, "Reviewer", running=False)
+    ticket = board.ticket(project)
+    store = board.factory.tickets
+    # Written before the cipher, so the event stays plain and only the settings are sealed.
+    event = store.append_event(
+        project.id,
+        ticket,
+        kind="updated",
+        actor=EventActor(OWNER),
+        payload={"changes": changes},
+        notification_state=NOTIFICATION_PENDING,
     )
-    assert role_reads == (1 if writes else 0)
+    assert event is not None
+    cipher = _CountingCipher()
+    set_envelope_cipher(cipher, domain=FACTORY_ENVELOPE_DOMAIN)
+    try:
+        assert board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+        )
+        reads: list[None] = []
+        worker = FactoryNotifications(
+            board.factory,
+            board.sent,
+            clock=lambda: event.created_at + notifications.PENDING_MAX_AGE_SECONDS,
+            batch_writes_enabled=lambda: True,
+            undelivered_notices_enabled=lambda: reads.append(None) or flag,
+        )
+        clear_opened_settings_cache()
+        cipher.decrypts = 0
+        await worker.run_pass()
+        assert len(reads) == flag_reads
+        # Nothing else here is sealed until a line posts, and reading that line back decrypts too.
+        assert (cipher.decrypts > 0) == named
+        assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED]
+        events = store.list_events(project.id, ticket).items
+        assert [e.payload["text"] for e in events if e.kind == "execution"] == (
+            ["Not delivered to Reviewer: notification expired"] if named else []
+        )
+    finally:
+        set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
+        clear_opened_settings_cache()
