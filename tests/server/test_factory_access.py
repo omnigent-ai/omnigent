@@ -839,13 +839,13 @@ async def _receipt_project(
     from omnigent.stores.host_store import HostStore
 
     class OwnerFlags(FeatureFlags):
+        owner = ALICE if state == "owner-on" else BOB
+
         def enabled(self, feature: Feature) -> bool:
             return self.enabled_for(feature, current_user_id())
 
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return feature is Feature.FACTORY and user_id == (
-                ALICE if state == "owner-on" else BOB
-            )
+            return feature is Feature.FACTORY and user_id == self.owner
 
     flags = "" if state == "gate-off" else OwnerFlags()
     app, _ = _app(db_uri, tmp_path, flags, conversation_store=store)
@@ -904,9 +904,10 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
     )
 
     store = SqlAlchemyConversationStore(db_uri)
-    project_id, host_id, _ = await _receipt_project(db_uri, tmp_path, state, store)
+    project_id, host_id, app = await _receipt_project(db_uri, tmp_path, state, store)
     installed = store.cleared_runner_receipts_enabled
-    assert installed is not None
+    gate = store.cleared_runner_receipts_may_be_enabled
+    assert installed is not None and gate is not None
     sites = ("create", "set_host_id", "reassign", "clear_runner_id")
 
     def run_sites(prefix: str) -> tuple[str, dict[str, list[str]]]:
@@ -981,9 +982,10 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         return created.id, captured
 
     # Main's store has no receipt hooks; the app installs them.
-    store.cleared_runner_receipts_enabled = None
+    store.cleared_runner_receipts_enabled = store.cleared_runner_receipts_may_be_enabled = None
     main_session, main = run_sites("m")
     store.cleared_runner_receipts_enabled = installed
+    store.cleared_runner_receipts_may_be_enabled = gate
     session_id, ours = run_sites("o")
     # A bound runner or an unfiled session needs no receipt, so nothing is read or withdrawn.
     unread = {"bound", "unfiled", "unfiled_drop"}
@@ -1004,21 +1006,37 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
     withdrawing = {"rollback_runner_reassignment", "rollback_profiled_host", "clear_host_binding"}
     for name in ours.keys() - {*sites, *unread}:
         # A bind writes as on main. A rollback or host clear that drops the session's runner
-        # reads the project as a record does, and withdraws only where its flag is on.
+        # withdraws with the gate on, whatever the owner's flag, and reads no project row.
         if state == "gate-off" or name not in withdrawing:
             assert ours[name] == main[name], name
             continue
         withdrawn = [s for s in ours[name] if s.startswith("INSERT INTO conversation_labels")]
-        assert len(withdrawn) == (1 if state == "owner-on" else 0), name
-        (project_read,) = [sql for sql in ours[name] if "FROM projects" in sql]
-        added = {project_read, *withdrawn}
-        assert [sql for sql in ours[name] if sql not in added] == main[name], name
+        assert len(withdrawn) == 1, name
+        assert [sql for sql in ours[name] if sql not in withdrawn] == main[name], name
+    # The last rollback withdrew the receipt; clearing the already-empty binding keeps it so.
     receipted = store.get_conversation(session_id)
-    assert has_cleared_runner_receipt(receipted) is (state == "owner-on")
+    assert not has_cleared_runner_receipt(receipted)
     assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in store.get_conversation(main_session).labels
     if state != "owner-on":
-        assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in receipted.labels
+        withdrawn_label = None if state == "gate-off" else ""
+        assert receipted.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY) == withdrawn_label
         return
+    # A receipt from while the owner's flag and the project's opt-in were on is withdrawn
+    # with either off, so it stays invalid once that is back on.
+    flags = app.state.feature_flags
+    for turn in (
+        lambda on: setattr(flags, "owner", ALICE if on else BOB),
+        lambda on: _set_opt_in(db_uri, project_id, enabled=on),
+    ):
+        lapsed = store.create_conversation(
+            project_id=project_id, host_id=host_id, workspace="/w/l"
+        )
+        assert has_cleared_runner_receipt(lapsed)
+        store.replace_runner_id(lapsed.id, "l" * 32)
+        turn(False)
+        store.clear_runner_id(lapsed.id, withdraw_receipt=True)
+        turn(True)
+        assert not has_cleared_runner_receipt(store.get_conversation(lapsed.id))
 
     # A never-launched session carries its receipt from creation.
     created = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/c")
@@ -1055,6 +1073,7 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
     # failure between the two leaves the runner bound, not a receipt that matches.
     split = SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path / 'split-history.db'}")
     split.cleared_runner_receipts_enabled = store.cleared_runner_receipts_enabled
+    split.cleared_runner_receipts_may_be_enabled = gate
     held = split.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/s")
     previous = split.bind_profiled_host(
         *(held.id, host_id, "/w/s", _ACCEPTED_PROFILE), runner_id="s" * 32
@@ -1178,13 +1197,19 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
             refused_id = (await create_test_agent(client, user=ALICE))["_session_id"]
             store.set_conversation_project(refused_id, project_id)
             store.set_host_id(refused_id, host_id, "/w/f")
-            save_inference_snapshot(db_uri, refused_id, {"runtime_config": {}})
+            snapshot = {"runtime_config": {}, "harness": "claude-sdk"}
+            save_inference_snapshot(db_uri, refused_id, snapshot)
             assert has_cleared_runner_receipt(store.get_conversation(refused_id))
             response = await client.patch(
                 f"/v1/sessions/{refused_id}", json={"runner_id": "f" * 32}, headers=AS_ALICE
             )
+            # Clearing the binding the rollback emptied clears no runner, so it records none.
+            emptied = await client.patch(
+                f"/v1/sessions/{refused_id}", json={"runner_id": ""}, headers=AS_ALICE
+            )
         assert response.status_code == 503, response.text
         assert "saved inference configuration" in response.text
+        assert emptied.status_code == 200, emptied.text
         refused = store.get_conversation(refused_id)
         assert refused.runner_id is None and refused.host_id == host_id
         assert refused.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == ""

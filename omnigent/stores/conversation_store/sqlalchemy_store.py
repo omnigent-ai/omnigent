@@ -8954,10 +8954,12 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> None:
         """Withdraw the receipt as a write drops a runner that may still be live.
 
-        Only a session whose project keeps receipts has one to withdraw. Split stores commit
-        the withdraw first, so a failed unbind leaves the runner bound.
+        A filed session may hold one from while its owner and project kept receipts, so only
+        the deployment gate skips this. Split stores commit the withdraw first, so a failed
+        unbind leaves the runner bound.
         """
-        if not self._keeps_cleared_runner_receipts(metadata, meta):
+        may_be_enabled = self.cleared_runner_receipts_may_be_enabled
+        if meta.project_id is None or may_be_enabled is None or not may_be_enabled():
             return
         with self._profile_label_session(
             metadata, operation="withdraw_cleared_runner_receipt"
@@ -9473,11 +9475,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")
+            # Only clearing a bound runner overrides a withdrawn receipt or a pending start.
+            cleared = meta.runner_id is not None
             _bind_runner(meta, None)
             if withdraw_receipt:
                 self._withdraw_cleared_runner_receipt(session, meta)
             else:
-                self._record_cleared_runner_receipt(session, meta, explicit_clear=True)
+                self._record_cleared_runner_receipt(session, meta, explicit_clear=cleared)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_runner_id", write)
