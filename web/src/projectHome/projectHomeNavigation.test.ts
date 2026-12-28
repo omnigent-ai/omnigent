@@ -5,6 +5,7 @@ import {
   PROJECT_TOOL_PARAM,
   sessionPanelSurfaceChanged,
   projectHomePath,
+  projectConnectionPath,
   projectBoardSessionPanelSearch,
   projectNameFromHomePath,
   projectSessionPanelSearch,
@@ -23,7 +24,11 @@ describe("project home navigation", () => {
     expect(projectNameFromHomePath(`${mount}/c/session`)).toBeNull();
   });
 
-  it("links the side panel to a session by an encoded query parameter", () => {
+  it("encodes connection and session navigation targets", () => {
+    const connection = projectConnectionPath("a/b", "project id", "slack", "channel&1");
+    expect(connection).toBe(
+      "/projects/a%2Fb?projectId=project+id&connections=slack&connection=channel%261",
+    );
     const search = projectSessionPanelSearch("a b/c&d");
     expect(search).toBe("?session=a+b%2Fc%26d");
     expect(new URLSearchParams(search).get(PROJECT_PANEL_SESSION_PARAM)).toBe("a b/c&d");
