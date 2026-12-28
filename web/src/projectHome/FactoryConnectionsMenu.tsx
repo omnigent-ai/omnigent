@@ -23,8 +23,9 @@ import {
 import { useAutomationsEnabled } from "@/hooks/useConversations";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { Link, useRebasePath } from "@/lib/routing";
+import { Link, useRebasePath, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
+import { CONNECTION_ID_PARAM, CONNECTIONS_PAGE_PARAM } from "./projectHomeNavigation";
 import {
   CONNECTION_RULE_PROVIDERS,
   factoryKeys,
@@ -92,7 +93,23 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const [localOpen, setLocalOpen] = useState(false);
   const open = props.panel?.open ?? localOpen;
   const setOpen = props.panel?.onOpenChange ?? setLocalOpen;
-  const [page, setPage] = useState<ConnectionPage | null>(null);
+  const [search] = useSearchParams();
+  const replaceSearch = useReplaceSearchParams();
+  const [localPage, setLocalPage] = useState<ConnectionPage | null>(null);
+  const linkedPage = CONNECTION_PAGES.find(
+    (candidate) => candidate === search.get(CONNECTIONS_PAGE_PARAM),
+  );
+  const page = linkedPage ?? localPage;
+  const selectedId = linkedPage ? (search.get(CONNECTION_ID_PARAM) ?? undefined) : undefined;
+  const setPage = (next: ConnectionPage | null) => {
+    setLocalPage(next);
+    if (search.has(CONNECTIONS_PAGE_PARAM) || search.has(CONNECTION_ID_PARAM)) {
+      const cleared = new URLSearchParams(search);
+      cleared.delete(CONNECTIONS_PAGE_PARAM);
+      cleared.delete(CONNECTION_ID_PARAM);
+      replaceSearch(cleared);
+    }
+  };
   const pageAvailable = (candidate: ConnectionPage) =>
     factoryOn && (candidate === "slack" ? props.slackAvailable : !props.owner || sourcesAvailable);
   const openPage = (nextPage: ConnectionPage) => {
@@ -117,7 +134,6 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     refetchOnWindowFocus: false,
     refetchInterval: false,
   });
-  if (page !== null && !pageAvailable(page)) setPage(null);
   if (!available) return null;
   return (
     <>
@@ -198,10 +214,19 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
               <p className="text-sm text-muted-foreground">{CONNECTIONS_READ_ONLY}</p>
             )}
             {page === "slack" ? (
-              <FactorySlackLinksSettings projectId={props.projectId} canManage={props.owner} />
+              <FactorySlackLinksSettings
+                projectId={props.projectId}
+                canManage={props.owner}
+                selectedId={selectedId}
+              />
             ) : (
               <>
-                <RuleReadView key={page} projectId={props.projectId} provider={page} />
+                <RuleReadView
+                  key={page}
+                  projectId={props.projectId}
+                  provider={page}
+                  selectedId={selectedId}
+                />
                 {props.owner && sourcesAvailable && (
                   <RuleSetup
                     provider={page}
@@ -364,9 +389,11 @@ function RuleSetup({
 function RuleReadView({
   projectId,
   provider,
+  selectedId,
 }: {
   projectId: string;
   provider: ConnectionRuleProvider;
+  selectedId?: string;
 }) {
   const rules = useInfiniteQuery({
     ...APP_QUERY_DEFAULTS,
@@ -381,6 +408,7 @@ function RuleReadView({
   return (
     <div className="space-y-2" aria-label={`${triggerServiceName(provider)} connection rules`}>
       <ConnectionList
+        selectedId={selectedId}
         query={rules}
         rows={
           rules.data?.pages

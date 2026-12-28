@@ -5,6 +5,7 @@ import {
   PROJECT_TOOL_PARAM,
   sessionPanelSurfaceChanged,
   projectHomePath,
+  projectConnectionPath,
   projectBoardSessionPanelSearch,
   projectNameFromHomePath,
   projectSessionPanelSearch,
@@ -15,6 +16,10 @@ import {
 describe("project home navigation", () => {
   it.each(["", "/ml/omnigent-embed"])("round-trips a project name under mount %j", (mount) => {
     expect(projectHomePath("My Project")).toBe("/projects/My%20Project");
+    const connection = projectConnectionPath("a/b", "project id", "slack", "channel&1");
+    expect(connection).toBe(
+      "/projects/a%2Fb?projectId=project+id&connections=slack&connection=channel%261",
+    );
     expect(projectNameFromHomePath(`${mount}${projectHomePath("My Project")}`)).toBe("My Project");
     expect(projectNameFromHomePath(`${mount}${projectHomePath("a/b")}/`)).toBe("a/b");
     expect(projectNameFromHomePath(`${mount}/projects/%E0`)).toBeNull();
