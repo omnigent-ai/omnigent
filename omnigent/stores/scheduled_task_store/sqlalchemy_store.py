@@ -1060,6 +1060,12 @@ _LATEST_RUN_CLASSES = tuple(
     for kind in (None, *SCHEDULED_TASK_RUN_TRIGGER_KIND.values())
     if not _is_skipped_retry(status, kind)
 )
+# A retry skipped for an offline host still says how the task went, so it is a fallback too.
+_OFFLINE_SKIPPED_RETRY = (
+    SqlScheduledTaskRun.status == _SKIPPED,
+    SqlScheduledTaskRun.trigger_kind == _RETRY_KIND,
+    SqlScheduledTaskRun.error_code.in_(sorted(HOST_OFFLINE_ERROR_CODES)),
+)
 
 
 def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) -> Select[Any]:
@@ -1098,7 +1104,7 @@ def _latest_run(
     Each is dated after the run it would have retried, and runs dated in the same
     second sort by ID, so nothing bounds how many are newer than that run. When the
     newest run is one, this seeks ``ix_scheduled_task_runs_task_status`` once per
-    other status and kind for the newest run of each, and returns the newest of those.
+    other status and kind, and once for offline-skipped retries, and returns the newest.
     """
     if newest is None:
         newest = session.execute(_newest_run(workspace_id, task_id)).first()
@@ -1118,7 +1124,8 @@ def _latest_run(
                     ).subquery()
                 )
                 for status, kind in _LATEST_RUN_CLASSES
-            )
+            ),
+            select(_newest_run(workspace_id, task_id, *_OFFLINE_SKIPPED_RETRY).subquery()),
         )
     ).all()
     return max(candidates, key=lambda run: (run.scheduled_at, run.id), default=newest)

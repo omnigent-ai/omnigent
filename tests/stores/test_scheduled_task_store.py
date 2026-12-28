@@ -3132,6 +3132,34 @@ def test_a_startup_skipped_for_an_offline_host_is_retried_and_stays_the_latest_r
     assert store.list_inbox_failures(owner_user_id=None)[0] == []
 
 
+def test_an_offline_skipped_retry_stays_the_latest_run_once_a_later_retry_is_paused(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A retry skipped for an offline host stays the latest run once a later retry is paused."""
+    task = store.update(_due_task(store).id, max_retries=2)
+    _failed_claim(store, task, error_code="launch_failed")
+    [offline_retry] = _pending_retries(store, task.id)
+    _, claimed = store.claim_pending_run(
+        offline_retry, now=offline_retry.scheduled_at, lease_seconds=120
+    )
+    store.transition_starting_run(
+        claimed,
+        now=lambda: offline_retry.scheduled_at + 5,
+        status="skipped",
+        error_code="host_offline",
+        retryable=True,
+    )
+    [paused_retry] = _pending_retries(store, task.id)
+
+    store.update(task.id, state="paused")
+
+    assert store.get_run(paused_retry.id).error_code == "task_paused"
+    assert store.list_latest_runs_for_tasks([task.id]) == {
+        task.id: LatestRunSummary(status="skipped", error_code="host_offline")
+    }
+    assert store.list_inbox_failures(owner_user_id=None)[0] == []
+
+
 def _offline_retried_task(store: SqlAlchemyScheduledTaskStore, seed: str):
     """A task whose run and its one retry were both skipped while its host was offline."""
     task = store.update(_due_task(store, seed).id, max_retries=1)
@@ -3388,17 +3416,17 @@ def test_retry_bookkeeping_seeks_the_runs_it_needs_and_no_others(
     assert kinds == {"newest", "later", "waiting"}
 
     # Behind a retry that never started, the latest-run lookups seek the newest run of
-    # every other status and kind instead of reading back through the history.
+    # every other status and kind, and of an offline-skipped retry, not the history.
     store.update(task.id, max_retries=0)
     reads = _bounded_run_reads(store, lambda: store.list_inbox_failures(owner_user_id=None))
     [(statement, plan)] = [read for read in reads if "UNION ALL" in read[0]]
-    assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) == 23
+    assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 1 == 24
     if plan:
         seek = (
             "SEARCH scheduled_task_runs USING INDEX ix_scheduled_task_runs_task_status "
             "(workspace_id=? AND scheduled_task_id=? AND status=? AND trigger_kind=?)"
         )
-        assert plan.count(seek) == len(_LATEST_RUN_CLASSES), plan
+        assert plan.count(seek) == len(_LATEST_RUN_CLASSES) + 1, plan
         assert "SCAN scheduled_task_runs" not in plan and "TEMP B-TREE" not in plan, plan
 
 
@@ -4821,7 +4849,7 @@ def test_inbox_failures_reuse_batched_newest_runs_for_skipped_retries(
     assert reads[0][0].count("LIMIT") == len(tasks)
     _assert_seeks(reads[0][1], "ix_scheduled_task_runs_scheduled_task_id", "scheduled_task_id=?")
     for statement, plan in reads[1:]:
-        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES)
+        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 1
         _assert_seeks(
             plan,
             "ix_scheduled_task_runs_task_status",
