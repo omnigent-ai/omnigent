@@ -48,9 +48,10 @@ The caller supplies transient `TrustedRevokeEvidence` captured outside the
 transaction, bound to the pending revision/operation, original approval, exact
 launch, generation and destination. The observation must confirm that original
 provider command; its version must not regress the pending withdrawal's fence
-or be older than the project's current snapshot. Unknown, unrelated,
-expired or missing proof fails closed. A lagging project snapshot need not be
-rewritten just to select the observed version for this new conditional revoke.
+or be older than the project's stored last acknowledged version. Unknown,
+unrelated or missing proof fails closed. Withdrawal needs fresh conditional state
+proof, not a UTC mapping of the original deadline. A lagging project record need
+not be rewritten to select the observed version for this new conditional revoke.
 After an ambiguous delivery, fresh proof may authorize a new operation at the
 same exact version; it never authorizes resending or retargeting the old retry.
 
@@ -61,9 +62,52 @@ retries still return their receipt after current authorization checks. Reserve
 receipt capacity for a correction independently of the 32 request-ID bound.
 
 Downstream adapters must supply `TrustedHostBinding.bound_expires_at`, the launch
-owner's attestation of the actual host deadline in project time. Grant
-confirmation requires it to equal the approved deadline; no clock conversion is
-invented here. Missing attestations leave grants unconfirmed. Explicit retries
+owner's attestation of the host deadline in UTC, and `host_clock_bound_us` from
+retained trusted launch evidence. The lookup supplies `project_clock_bound_us`
+separately from trusted project inputs. No host clock guarantee is available
+today: absent host trust produces `host_clock_bound_unavailable` before any grant
+or renewal dispatch, with zero grant mutations, receipt writes or host calls in
+that attempt. Establish a validated launch clock guarantee before retrying a grant;
+never substitute zero uncertainty, an OS estimate or an agent-supplied bound.
+Synthetic zero bounds in isolated tests are explicit trusted fixture inputs.
+
+`compare_grant_expiry` is a reusable pure comparison over a verified UTC expiry
+window. Local bindings supply the nominal UTC deadline and both clock bounds;
+the conservative window is the nominal deadline plus/minus their sum. A future
+portable verifier supplies the authenticated earliest/latest UTC window directly.
+The earliest expiry rounds down to microseconds. The latest expiry must never
+exceed the approved deadline, including fractional microseconds. The earliest
+must still be live and at most `min(2_000_000, 2*(host_bound_us+project_bound_us))`
+microseconds shorter than approval. Two seconds is a provisional cap for this
+inactive draft. Invalid, missing or out-of-window inputs refuse local grant
+dispatch. No host monotonic-to-UTC mapping or clock measurement is invented here.
+
+Both local and portable replies feed `confirm`'s conditional receipt path. The
+local version source is `GrantRecord.last_acknowledged_version`, copied into the
+pending intent; only a matching authenticated reply for that operation can
+advance it. The policy context projects that stored value without manufacturing
+enforcement evidence. There is no second provider read or fixture-side provider
+version update. The original approved intent stays unchanged; the actual
+conservative expiry is stored and surfaced on receipts and inspection. Duplicate
+receipts never reset a deadline. Out-of-window remote replies may already have
+applied: store their conservative expiry when verifiable, keep them pending and
+require explicit withdrawal. Errors after possible application are marked
+`may_have_applied`; a pre-dispatch clock refusal is not.
+
+If clock trust is lost after access was applied, an explicitly authorized exact
+withdrawal is still allowed. Before sending it, commit one pending receipt and
+atomically reserve that attempt against the existing grant, launch, pending
+operation and version. Dispatch occurs outside the transaction, at most once;
+even timeout or UNIMPLEMENTED leaves that receipt pending. No trusted UTC means
+no closure acknowledgement, version advancement or effective access, regardless
+of a raw closed response. The original approval and monotonic command deadline
+are not reset or retargeted. A duplicate returns the pending receipt without I/O;
+another ack ID cannot resend or accept a replay after clock trust returns. A new
+conditional withdrawal needs fresh explicit authorization and matching original
+approval evidence; no automatic retry or synthetic UTC is permitted. A crash
+after reservation may leave an unsent attempt pending rather than risk resending.
+
+Explicit retries with trusted clocks
 call `apply_pending(..., retry=True)` and implement
 `inspect_sandbox_network_change`: one inspection, never another mutation or a
 retargeted old command. Superseded retries do no host work. Late replies and
@@ -76,6 +120,24 @@ the current withdrawal acknowledgement and fresh matching evidence; missing or
 unrelated observations remain pending/unknown. No transport or storage adapter
 is implemented in this slice.
 
+Budget per explicit request/decision/revoke is one bounded lookup and one
+conditional mutation with receipt/audit. A CAS loser may use one fresh keyed
+receipt lookup, except recovery and confirmation, whose losers stop immediately.
+Inspection uses one lookup and no write. Portable confirmation and an untimed
+withdrawal reservation each use one lookup and at most one mutation/receipt.
+Local dispatch with clock trust uses one admission lookup, one host call, then one
+fresh authority lookup and at most one conditional confirmation mutation/receipt.
+No path enumerates members, polls, scans extra records or calls WHS.
+
+Downstream verifier work must preserve authenticated operation/nonce/receipt,
+launch and version checks and validate clock provenance before constructing
+`TrustedGrantConfirmation`. The live caller must establish its own clock bounds;
+this contract supplies none. T749 needs the retained host guarantee and verified
+UTC window, plus pending-receipt handling when trust is absent. T750 should replay
+its refactor over the new dataclass fields, `_policy_context`, `inspect`,
+`confirm`/`_confirm_found`, `apply_pending`, and the isolated fixture and notes.
+Those are anticipated conflict surfaces; its unmerged work was not inspected.
+
 ## Separate storage approval and rollout
 
 Existing projects, identities and shares supply authority primitives, not network
@@ -84,9 +146,13 @@ their outbox; beta documents permit resets. None is used for these grants.
 
 Propose two project-owned tables in a separate additive schema change:
 
-- Grant state keyed by `(workspace_id, project_id, grant_id)`, with revision,
+- `network_grants` state keyed by `(workspace_id, project_id, grant_id)`, with revision,
   status, pending operation, immutable trusted lineage, request/approval, absolute
-  deadlines and bounded request history. Approve the canonical trusted lineage
+  approved/actual conservative deadlines and bounded request history. Add
+  `last_acknowledged_version` to this table's proposal only, initialized to zero
+  for a new lineage and advanced only by conditional confirmation. Preserve the
+  original intent, pending uncertainty and receipt history. No migration is
+  included. Approve the canonical trusted lineage
   identity and its uniqueness constraint before permitting another grant ID to
   represent the same lineage or bypass the history bound.
 - Operation receipts with minimal audit, uniquely keyed by

@@ -7,8 +7,10 @@ atomically. Host delivery is a separate, explicitly invoked service contract.
 
 from __future__ import annotations
 
+from contextlib import suppress
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from decimal import ROUND_FLOOR, Decimal
 from typing import Literal, Protocol
 
 from omnigent.entities.project import is_project_owner
@@ -24,7 +26,6 @@ from omnigent.planes.grant_decisions import (
     AccessAssessment,
     ActorKey,
     Capability,
-    EnforcementEvidence,
     GrantActor,
     GrantApproval,
     GrantRefusal,
@@ -40,12 +41,94 @@ from omnigent.server.auth import LEVEL_EDIT, level_satisfies
 
 MAX_REQUEST_IDS = 32
 MAX_REVIEWERS = 6
+MAX_EXPIRY_SHORTENING_US = 2_000_000
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 type GrantStatus = Literal["requested", "approved", "denied", "revoking", "revoked"]
 type GrantAction = Literal["request", "approve", "deny", "revoke", "recover_revoke", "ack"]
 
 
 class GrantOperationError(ValueError):
     """A fixed, non-secret refusal code."""
+
+    def __init__(self, code: str, *, may_have_applied: bool = False) -> None:
+        super().__init__(code)
+        self.may_have_applied = may_have_applied
+
+
+@dataclass(frozen=True)
+class ExpiryComparison:
+    actual_expires_at: datetime | None
+    refusal: str | None = None
+
+
+def _utc_us(value: datetime) -> int:
+    if value.utcoffset() is None:
+        raise ValueError("UTC expiry requires an aware datetime")
+    delta = value - _EPOCH
+    return (delta.days * 86400 + delta.seconds) * 1_000_000 + delta.microseconds
+
+
+def _clock_refusal(host_bound_us: int | None, project_bound_us: int | None) -> str | None:
+    if host_bound_us is None:
+        return "host_clock_bound_unavailable"
+    if project_bound_us is None:
+        return "project_clock_bound_unavailable"
+    if (
+        type(host_bound_us) is not int
+        or type(project_bound_us) is not int
+        or host_bound_us < 0
+        or project_bound_us < 0
+    ):
+        return "invalid_clock_bound"
+    return None
+
+
+def _clock_tolerance(host_bound_us: int | None, project_bound_us: int | None) -> int | None:
+    if _clock_refusal(host_bound_us, project_bound_us):
+        return None
+    assert host_bound_us is not None and project_bound_us is not None
+    return min(MAX_EXPIRY_SHORTENING_US, 2 * (host_bound_us + project_bound_us))
+
+
+def compare_grant_expiry(
+    approved: datetime,
+    earliest_expiry_us: Decimal | int | None,
+    latest_expiry_us: Decimal | int | None,
+    now: datetime,
+    *,
+    host_clock_bound_us: int | None,
+    project_clock_bound_us: int | None,
+) -> ExpiryComparison:
+    """Compare a verified UTC window; floor its earliest expiry, never extend it.
+
+    Producers must validate clock provenance and derive both UTC bounds. This
+    pure comparison supplies no clock guarantees or host-to-project mapping.
+    """
+    tolerance = _clock_tolerance(host_clock_bound_us, project_clock_bound_us)
+    if tolerance is None:
+        return ExpiryComparison(None, _clock_refusal(host_clock_bound_us, project_clock_bound_us))
+    if type(earliest_expiry_us) not in (int, Decimal) or type(latest_expiry_us) not in (
+        int,
+        Decimal,
+    ):
+        return ExpiryComparison(None, "unverified_expiry")
+    assert earliest_expiry_us is not None and latest_expiry_us is not None
+    earliest, latest = Decimal(earliest_expiry_us), Decimal(latest_expiry_us)
+    if not earliest.is_finite() or not latest.is_finite() or earliest > latest:
+        return ExpiryComparison(None, "unverified_expiry")
+    try:
+        actual_us = int(earliest.to_integral_value(rounding=ROUND_FLOOR))
+        actual = _EPOCH + timedelta(microseconds=actual_us)
+        approved_us, now_us = _utc_us(approved), _utc_us(now)
+    except (OverflowError, ValueError):
+        return ExpiryComparison(None, "unverified_expiry")
+    if latest > approved_us:
+        return ExpiryComparison(actual, "expiry_overrun")
+    if approved_us - actual_us > tolerance:
+        return ExpiryComparison(actual, "expiry_outside_tolerance")
+    if actual_us <= now_us:
+        return ExpiryComparison(actual, "expired_grant")
+    return ExpiryComparison(actual)
 
 
 @dataclass(frozen=True)
@@ -82,6 +165,7 @@ class NetworkIntent:
     destination: GrantDestination
     expected_version: int
     expires_at: datetime | None
+    last_acknowledged_version: int = 0
 
 
 @dataclass(frozen=True)
@@ -94,8 +178,26 @@ class TrustedHostBinding:
 
     intent: NetworkIntent
     change: NetworkGrantChange
-    # Launch-owner attestation of the actual host deadline in project time.
+    # Trusted nominal UTC deadline; uncertainty is supplied separately.
     bound_expires_at: datetime | None = None
+    host_clock_bound_us: int | None = None
+
+
+@dataclass(frozen=True)
+class TrustedGrantConfirmation:
+    """One authenticated operation reply, constructed only by a trusted verifier.
+
+    Clock bounds must come from retained launch evidence, never agent input.
+    Portable verifiers supply the conservative UTC window; no extra read is needed.
+    """
+
+    intent: NetworkIntent
+    version: int
+    state: Literal["enforced", "removed", "unknown"]
+    earliest_expiry_us: Decimal | int | None
+    latest_expiry_us: Decimal | int | None
+    host_clock_bound_us: int | None
+    independently_authorized: bool = False
 
 
 @dataclass(frozen=True)
@@ -116,6 +218,8 @@ class TrustedRevokeEvidence:
 class GrantInspection(AccessAssessment):
     confirmation: Literal["pending", "unknown", "confirmed"] = "unknown"
     pending_operation: str | None = None
+    actual_expires_at: datetime | None = None
+    requires_withdrawal: bool = False
 
 
 @dataclass(frozen=True)
@@ -131,6 +235,9 @@ class GrantRecord:
     intent: NetworkIntent | None = None
     pending_operation: str | None = None
     approval_intent: NetworkIntent | None = None
+    last_acknowledged_version: int = 0
+    actual_expires_at: datetime | None = None
+    requires_withdrawal: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,6 +251,7 @@ class GrantCommand:
     confirmed_intent: NetworkIntent | None = None
     expected_pending_operation: str | None = None
     expected_provider_version: int | None = None
+    confirmed_reply: TrustedGrantConfirmation | None = None
 
 
 @dataclass(frozen=True)
@@ -151,6 +259,10 @@ class GrantReceipt:
     command: GrantCommand
     revision: int
     status: GrantStatus
+    confirmation: Literal["pending", "confirmed"] = "pending"
+    actual_expires_at: datetime | None = None
+    refusal: str | None = None
+    may_have_applied: bool = False
 
 
 @dataclass(frozen=True)
@@ -179,6 +291,7 @@ class GrantLookup:
     record: GrantRecord | None = None
     receipt: GrantReceipt | None = None
     pending_receipt: GrantReceipt | None = None
+    project_clock_bound_us: int | None = None
 
 
 class GrantStore(Protocol):
@@ -189,6 +302,7 @@ class GrantStore(Protocol):
 
         Resolve owner/policy, role bindings, principal shares/account generations,
         destination, latest request and keyed receipt. Missing proof fails closed.
+        Project clock bounds are explicit trusted inputs, with no fallback source.
         """
         ...
 
@@ -308,9 +422,13 @@ def _receipt(found: GrantLookup, command: GrantCommand) -> GrantReceipt | None:
     return found.receipt
 
 
-def _binding_matches(
-    binding: TrustedHostBinding, intent: NetworkIntent, *, exact_deadline: bool = True
-) -> bool:
+def _policy_context(found: GrantLookup) -> TrustedGrantContext:
+    """Project-owned version accounting; this never invents enforcement evidence."""
+    version = found.record.last_acknowledged_version if found.record else 0
+    return replace(found.current, provider=replace(found.current.provider, version=version))
+
+
+def _binding_matches(binding: TrustedHostBinding, intent: NetworkIntent) -> bool:
     change = binding.change
     return (
         binding.intent == intent
@@ -318,8 +436,73 @@ def _binding_matches(
         and change.destination == intent.destination.destination
         and change.expected_version == intent.expected_version
         and (change.expires_at is None) == (intent.expires_at is None)
-        and (binding.bound_expires_at is None) == (intent.expires_at is None)
-        and (not exact_deadline or binding.bound_expires_at == intent.expires_at)
+    )
+
+
+def _local_window(
+    binding: TrustedHostBinding,
+    project_clock_bound_us: int | None,
+) -> tuple[int | None, int | None]:
+    if (
+        binding.bound_expires_at is None
+        or _clock_tolerance(binding.host_clock_bound_us, project_clock_bound_us) is None
+    ):
+        return None, None
+    assert binding.host_clock_bound_us is not None and project_clock_bound_us is not None
+    try:
+        center = _utc_us(binding.bound_expires_at)
+    except ValueError:
+        return None, None
+    uncertainty = binding.host_clock_bound_us + project_clock_bound_us
+    return center - uncertainty, center + uncertainty
+
+
+def _expiry_comparison(
+    found: GrantLookup,
+    reply: TrustedGrantConfirmation,
+) -> ExpiryComparison:
+    if reply.intent.expires_at is None:
+        refusal = _clock_refusal(reply.host_clock_bound_us, found.project_clock_bound_us)
+        refusal = refusal or (
+            "unverified_expiry"
+            if reply.earliest_expiry_us is not None or reply.latest_expiry_us is not None
+            else None
+        )
+        return ExpiryComparison(None, refusal)
+    return compare_grant_expiry(
+        reply.intent.expires_at,
+        reply.earliest_expiry_us,
+        reply.latest_expiry_us,
+        found.current.now,
+        host_clock_bound_us=reply.host_clock_bound_us,
+        project_clock_bound_us=found.project_clock_bound_us,
+    )
+
+
+def _local_confirmation(
+    found: GrantLookup,
+    binding: TrustedHostBinding | None,
+    observation: NetworkGrantObservation | None,
+) -> TrustedGrantConfirmation | None:
+    record = found.record
+    if (
+        record is None
+        or record.intent is None
+        or binding is None
+        or not _binding_matches(binding, record.intent)
+        or not change_confirmed(binding.change, observation)
+    ):
+        return None
+    assert observation is not None
+    earliest, latest = _local_window(binding, found.project_clock_bound_us)
+    return TrustedGrantConfirmation(
+        record.intent,
+        observation.grant.version,
+        "removed" if record.intent.expires_at is None else "enforced",
+        earliest,
+        latest,
+        binding.host_clock_bound_us,
+        observation.remaining_access == "independent",
     )
 
 
@@ -339,7 +522,10 @@ class GrantOperations:
             command.action in ("request", "approve", "deny", "revoke", "recover_revoke"),
             "invalid_action",
         )
-        _require(command.confirmed_intent is None, "unverified_confirmation")
+        _require(
+            command.confirmed_intent is None and command.confirmed_reply is None,
+            "unverified_confirmation",
+        )
         found = _lookup(self._store, actor, command.key, command.operation_id)
         _require(command.actor == actor.actor.key, "actor_mismatch")
         retry = _receipt(found, command)
@@ -354,8 +540,20 @@ class GrantOperations:
         found: GrantLookup,
         command: GrantCommand,
         record: GrantRecord,
+        *,
+        confirmation: Literal["pending", "confirmed"] = "pending",
+        refusal: str | None = None,
+        may_have_applied: bool = False,
     ) -> GrantReceipt:
-        receipt = GrantReceipt(command, record.revision, record.status)
+        receipt = GrantReceipt(
+            command,
+            record.revision,
+            record.status,
+            confirmation,
+            record.actual_expires_at,
+            refusal,
+            may_have_applied,
+        )
         audit = GrantAudit(
             command.key,
             command.operation_id,
@@ -367,7 +565,7 @@ class GrantOperations:
         if self._store.commit(found, record, receipt, audit):
             return receipt
         # Recovery has one lookup/CAS budget; a loser needs another explicit attempt.
-        _require(command.action != "recover_revoke", "conditional_conflict")
+        _require(command.action not in ("recover_revoke", "ack"), "conditional_conflict")
         # A loser reads only the keyed receipt in a fresh authority-checked attempt.
         fresh = _lookup(self._store, actor, command.key, command.operation_id)
         retry = _receipt(fresh, command)
@@ -381,7 +579,7 @@ class GrantOperations:
         command: GrantCommand,
         recovery: TrustedRevokeEvidence | None = None,
     ) -> GrantRecord:
-        current, prior = found.current, found.record
+        current, prior = _policy_context(found), found.record
         _require(command.expected_revision == (prior.revision if prior else 0), "stale_revision")
         if command.action != "recover_revoke":
             _require(
@@ -431,6 +629,8 @@ class GrantOperations:
                 ids | {request.request_id},
                 prior.latest if prior else None,
                 approval_intent=prior.approval_intent if prior else None,
+                last_acknowledged_version=prior.last_acknowledged_version if prior else 0,
+                actual_expires_at=prior.actual_expires_at if prior else None,
             )
         _require(prior is not None, "missing_grant")
         assert prior is not None
@@ -490,6 +690,7 @@ class GrantOperations:
                     else current.provider.version
                 ),
                 prior.request.expires_at if status == "approved" else None,
+                prior.last_acknowledged_version,
             )
         return replace(
             prior,
@@ -499,6 +700,8 @@ class GrantOperations:
             intent=intent,
             pending_operation=command.operation_id if intent else None,
             approval_intent=intent if status == "approved" else prior.approval_intent,
+            actual_expires_at=None if status == "approved" else prior.actual_expires_at,
+            requires_withdrawal=False,
         )
 
     @staticmethod
@@ -530,19 +733,13 @@ class GrantOperations:
             and approval.destination == found.destination
             and record.latest is not None
             and approval.request_id == record.latest.request.request_id
-            and _binding_matches(proof.approval, approval, exact_deadline=False),
+            and _binding_matches(proof.approval, approval),
             "unrelated_recovery",
         )
-        deadline = proof.approval.bound_expires_at
-        _require(
-            deadline is not None
-            and approval.expires_at is not None
-            and found.current.now < deadline <= approval.expires_at,
-            "unverified_deadline",
-        )
+        # Withdrawal needs a fresh conditional state proof, not a UTC clock mapping.
         _require(
             command.expected_provider_version == proof.observation.grant.version
-            and found.current.provider.version <= proof.observation.grant.version
+            and record.last_acknowledged_version <= proof.observation.grant.version
             and record.intent.expected_version <= proof.observation.grant.version
             and change_confirmed(proof.approval.change, proof.observation),
             "unverified_provider_version",
@@ -554,71 +751,158 @@ class GrantOperations:
         key: GrantKey,
         binding: TrustedHostBinding | None = None,
         observation: NetworkGrantObservation | None = None,
+        *,
+        reply: TrustedGrantConfirmation | None = None,
     ) -> GrantInspection:
         """Fresh evidence only; stored receipts and approved status confer no access."""
         found = _lookup(self._store, actor, key, "inspect")
         record = found.record
         if record is None:
             return GrantInspection()
-        evidence = self._evidence(found, binding, observation) if binding else None
+        _require(reply is None or (binding is None and observation is None), "ambiguous_reply")
+        reply = reply or _local_confirmation(found, binding, observation)
         current = replace(
-            found.current, revocation_requested=record.status in ("revoking", "revoked")
+            _policy_context(found), revocation_requested=record.status in ("revoking", "revoked")
         )
-        assessment = assess_access(current, evidence)
+        assessment = assess_access(current, None)
         if record.pending_operation is not None:
             return GrantInspection(
                 authorized=assessment.authorized,
                 revoke=assessment.revoke,
                 confirmation="unknown"
-                if observation is not None and evidence is None
+                if (observation is not None or reply is not None) and reply is None
                 else "pending",
                 pending_operation=record.pending_operation,
+                actual_expires_at=record.actual_expires_at,
+                requires_withdrawal=record.requires_withdrawal,
             )
-        if record.status in ("revoking", "revoked") and evidence and evidence.state == "removed":
-            assessment = replace(
-                assessment,
-                revocation_complete=True,
-                independently_authorized=evidence.independently_authorized,
-            )
+        actual = record.actual_expires_at
+        valid = bool(
+            reply
+            and reply.intent == record.intent
+            and reply.version == record.last_acknowledged_version
+            and reply.version == reply.intent.expected_version + 1
+        )
+        compared = _expiry_comparison(found, reply) if valid and reply else ExpiryComparison(None)
+        valid = valid and compared.refusal is None
+        if actual is not None and compared.actual_expires_at is not None:
+            actual = min(actual, compared.actual_expires_at)
+        enforced = bool(
+            valid
+            and reply
+            and reply.state == "enforced"
+            and actual is not None
+            and found.current.now < actual
+        )
+        removed = bool(valid and reply and reply.state == "removed" and record.status == "revoked")
         return GrantInspection(
-            **vars(assessment),
-            confirmation=(
-                "confirmed"
-                if assessment.effective or assessment.revocation_complete
-                else "unknown"
-            ),
+            authorized=assessment.authorized,
+            provider_enforced=enforced,
+            effective=assessment.authorized and enforced,
+            revocation_complete=removed,
+            independently_authorized=bool(valid and reply and reply.independently_authorized),
+            revoke=assessment.revoke,
+            actual_expires_at=actual,
+            requires_withdrawal=record.requires_withdrawal,
+            confirmation="confirmed" if enforced or removed else "unknown",
         )
 
-    @staticmethod
-    def _evidence(
+    def confirm(
+        self,
+        actor: AuthenticatedGrantActor,
+        key: GrantKey,
+        operation_id: str,
+        ack_operation_id: str,
+        reply: TrustedGrantConfirmation,
+    ) -> GrantReceipt:
+        """One authority lookup and conditional receipt path for verified replies."""
+        try:
+            found = _lookup(self._store, actor, key, ack_operation_id)
+            return self._confirm_found(actor, found, operation_id, ack_operation_id, reply)
+        except GrantOperationError as error:
+            raise GrantOperationError(str(error), may_have_applied=True) from error
+
+    def _confirm_found(
+        self,
+        actor: AuthenticatedGrantActor,
         found: GrantLookup,
-        binding: TrustedHostBinding | None,
-        observation: NetworkGrantObservation | None,
-    ) -> EnforcementEvidence | None:
+        operation_id: str,
+        ack_operation_id: str,
+        reply: TrustedGrantConfirmation,
+    ) -> GrantReceipt:
         record = found.record
-        if record is None or record.intent is None or binding is None:
-            return None
-        intent, change = record.intent, binding.change
-        if not (
-            _binding_matches(binding, intent)
-            and found.destination == intent.destination
-            and change_confirmed(change, observation)
-            and observation is not None
-            and observation.grant.version == found.current.provider.version
-            and (intent.expires_at is None or found.current.now < intent.expires_at)
-        ):
-            return None
-        assert observation is not None
-        return EnforcementEvidence(
-            found.key.project_id,
-            found.key.grant_id,
-            intent.request_id,
-            intent.destination.launch,
-            intent.destination.capability,
-            observation.grant.version,
-            "removed" if intent.expires_at is None else "enforced",
-            intent.expires_at,
-            observation.remaining_access == "independent",
+        _require(
+            reply.intent.key == found.key and reply.intent.operation_id == operation_id,
+            "unrelated_confirmation",
+        )
+        if found.receipt is not None:
+            saved = found.receipt.command
+            _require(
+                saved.action == "ack"
+                and saved.actor == actor.actor.key
+                and saved.confirmed_intent == reply.intent
+                and saved.confirmed_reply == reply,
+                "conflicting_operation_id",
+            )
+            return found.receipt
+        _require(
+            record is not None
+            and record.intent == reply.intent
+            and record.pending_operation == operation_id,
+            "stale_intent",
+        )
+        assert record is not None
+        _require(
+            found.pending_receipt is not None
+            and found.pending_receipt.command.actor == actor.actor.key,
+            "actor_mismatch",
+        )
+        _require(
+            reply.intent.last_acknowledged_version == record.last_acknowledged_version
+            and reply.version == reply.intent.expected_version + 1
+            and reply.version > record.last_acknowledged_version,
+            "stale_confirmation_version",
+        )
+        _require(not record.requires_withdrawal, "withdrawal_required")
+        if record.status == "approved":
+            _require(assess_access(_policy_context(found), None).authorized, "authority_lost")
+        compared = _expiry_comparison(found, reply)
+        expected_state = "removed" if reply.intent.expires_at is None else "enforced"
+        refusal = compared.refusal or (
+            "unconfirmed_provider_state" if reply.state != expected_state else None
+        )
+        accepted = refusal is None
+        actual = compared.actual_expires_at or record.actual_expires_at
+        if actual is not None and record.actual_expires_at is not None:
+            actual = min(actual, record.actual_expires_at)
+        command = GrantCommand(
+            found.key,
+            ack_operation_id,
+            actor.actor.key,
+            "ack",
+            record.revision,
+            confirmed_intent=reply.intent,
+            confirmed_reply=reply,
+        )
+        acknowledged = replace(
+            record,
+            revision=record.revision + 1,
+            pending_operation=None if accepted else record.pending_operation,
+            status="revoked" if accepted and expected_state == "removed" else record.status,
+            last_acknowledged_version=reply.version
+            if accepted
+            else record.last_acknowledged_version,
+            actual_expires_at=actual,
+            requires_withdrawal=not accepted,
+        )
+        return self._commit(
+            actor,
+            found,
+            command,
+            acknowledged,
+            confirmation="confirmed" if accepted else "pending",
+            refusal=refusal,
+            may_have_applied=True,
         )
 
     def apply_pending(
@@ -666,8 +950,49 @@ class GrantOperations:
             _binding_matches(binding, record.intent),
             "unverified_binding",
         )
+        _require(not record.requires_withdrawal, "withdrawal_required")
+        if record.status == "revoking":
+            clock_refusal = _clock_refusal(
+                binding.host_clock_bound_us, found.project_clock_bound_us
+            )
+            if clock_refusal:
+                # Reserve the one untimed withdrawal attempt before possible mutation.
+                command = GrantCommand(
+                    key,
+                    ack_operation_id,
+                    actor.actor.key,
+                    "ack",
+                    record.revision,
+                    confirmed_intent=record.intent,
+                )
+                pending = self._commit(
+                    actor,
+                    found,
+                    command,
+                    replace(record, revision=record.revision + 1, requires_withdrawal=True),
+                    refusal=clock_refusal,
+                    may_have_applied=True,
+                )
+                if not retry:
+                    with suppress(TimeoutError, ConnectionError, NotImplementedError):
+                        transport.apply_sandbox_network_change(record.intent, binding)
+                return pending
         if record.status == "approved":
-            _require(assess_access(found.current, None).authorized, "authority_lost")
+            _require(assess_access(_policy_context(found), None).authorized, "authority_lost")
+            earliest, latest = _local_window(binding, found.project_clock_bound_us)
+            compared = (
+                compare_grant_expiry(
+                    record.intent.expires_at,
+                    earliest,
+                    latest,
+                    found.current.now,
+                    host_clock_bound_us=binding.host_clock_bound_us,
+                    project_clock_bound_us=found.project_clock_bound_us,
+                )
+                if record.intent.expires_at is not None
+                else ExpiryComparison(None, "unverified_expiry")
+            )
+            _require(compared.refusal is None, compared.refusal or "unverified_expiry")
         try:
             observation = (
                 transport.inspect_sandbox_network_change(record.intent, binding)
@@ -677,25 +1002,12 @@ class GrantOperations:
         except (TimeoutError, ConnectionError, NotImplementedError):
             return None
         # Re-read authority after network I/O; never reuse a caller saved with the intent.
-        fresh = _lookup(self._store, actor, key, ack_operation_id)
-        if record.status == "approved":
-            _require(assess_access(fresh.current, None).authorized, "authority_lost")
-        evidence = self._evidence(fresh, binding, observation)
-        if evidence is None:
-            return None
-        _require(fresh.record == record, "conditional_conflict")
-        command = GrantCommand(
-            key,
-            ack_operation_id,
-            actor.actor.key,
-            "ack",
-            record.revision,
-            confirmed_intent=record.intent,
-        )
-        acknowledged = replace(
-            record,
-            revision=record.revision + 1,
-            pending_operation=None,
-            status="revoked" if record.status == "revoking" else record.status,
-        )
-        return self._commit(actor, fresh, command, acknowledged)
+        try:
+            fresh = _lookup(self._store, actor, key, ack_operation_id)
+            reply = _local_confirmation(fresh, binding, observation)
+            if reply is None:
+                return None
+            _require(fresh.record == record, "conditional_conflict")
+            return self._confirm_found(actor, fresh, operation_id, ack_operation_id, reply)
+        except GrantOperationError as error:
+            raise GrantOperationError(str(error), may_have_applied=True) from error
