@@ -23,6 +23,7 @@ from omnigent.db.db_models import (
     SqlProjectTicket,
     SqlProjectTicketCounter,
     SqlScheduledTask,
+    SqlSessionPermission,
     Uuid16,
 )
 from omnigent.db.utils import _build_alembic_config, clear_engine_cache
@@ -125,7 +126,13 @@ def _upgrade_to_head(engine: sa.Engine) -> None:
     if engine.dialect.name == "cockroachdb":
         # Later revisions also inspect these tables; production bootstraps them from metadata.
         metadata = sa.MetaData()
-        for model in (SqlConversationMetadata, SqlScheduledTask, SqlProject, SqlConversationItem):
+        for model in (
+            SqlConversationMetadata,
+            SqlScheduledTask,
+            SqlProject,
+            SqlConversationItem,
+            SqlSessionPermission,
+        ):
             table = model.__table__.to_metadata(metadata)
             for constraint in list(table.constraints):
                 if isinstance(constraint, sa.CheckConstraint):
