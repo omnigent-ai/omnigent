@@ -10009,6 +10009,7 @@ def _build_new_item(
                 "factory_level_cap",
                 "factory_source_session_id",
                 "factory_delivery",
+                "factory_connection_delivery",
             }
         }
 
