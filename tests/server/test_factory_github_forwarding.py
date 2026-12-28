@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
+import threading
 import time
 import uuid
 from dataclasses import replace
@@ -206,6 +208,64 @@ async def test_a_failed_send_is_not_deduplicated(
         assert _record(env, _key(env)) is not None and _counts(env) == [1, 1]
     finally:
         await runner.aclose()
+
+
+@pytest.mark.parametrize("during", ["record", "enqueue"])
+async def test_a_cancelled_forward_keeps_its_record_only_once_its_send_started(
+    github: Any, monkeypatch: pytest.MonkeyPatch, during: str
+) -> None:
+    env = github
+    env.app.state.factory_forwarded_caps_enabled = lambda: True
+    reached, release, finished = threading.Event(), threading.Event(), threading.Event()
+    held_connection: list[Any] = []
+
+    def hold(conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, _many: Any) -> None:
+        """Hold the record's insert, or the enqueue's saved input, in its worker thread."""
+        values, inserting = _values(context), sql.lstrip().upper().startswith("INSERT")
+        if during == "record":
+            kinds = [v for k, v in values.items() if k.startswith("kind")]
+            held = inserting and "beta_factory_docs" in sql and FORWARD in kinds
+        else:
+            held = inserting and "conversation_items" in sql
+        if held and not reached.is_set():
+            held_connection.append(conn.connection.dbapi_connection)
+            reached.set()
+            assert release.wait(30)
+
+    def checkin(dbapi_connection: Any, _record: Any) -> None:
+        if held_connection and dbapi_connection is held_connection[0]:
+            finished.set()
+
+    # The record is held before its insert; the input's write goes on to commit when released.
+    event = "before_cursor_execute" if during == "record" else "after_cursor_execute"
+    runner = _stub_runner(monkeypatch)
+    try:
+        with _database_events(env, checkin=checkin, **{event: hold}):
+            sending = asyncio.create_task(_send(env, _event()))
+            assert await asyncio.to_thread(reached.wait, 30)
+            sending.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await sending
+            # Read once the held write's transaction has ended, whoever waited for it.
+            assert await asyncio.to_thread(finished.wait, 30)
+        saved = len(env.conversations.list_pending_inputs(env.router))
+        kept = _record(env, _key(env)) is not None
+        counts = _counts(env)
+        retried = await _send(env, _event())
+    finally:
+        release.set()
+        await runner.aclose()
+    if during == "record":
+        # Nothing was sent, so the committed record was taken back once its write finished.
+        assert (saved, kept, counts) == (0, False, [0, 0])
+        assert retried.is_success, retried.text
+    else:
+        # The saved input may reach the Lead, so its record stays and the retry is refused.
+        assert (saved, kept, counts) == (1, True, [1, 1])
+        assert retried.json()["error"]["code"] == ErrorCode.CONFLICT, retried.text
+    assert len(env.conversations.list_pending_inputs(env.router)) == 1
+    assert _record(env, _key(env)) is not None and _counts(env) == [1, 1]
 
 
 @pytest.mark.parametrize("path", ["queued", "dispatched"])

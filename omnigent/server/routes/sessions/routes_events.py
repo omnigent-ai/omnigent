@@ -62,6 +62,7 @@ from omnigent.host.frames import (
 from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.inner.native_attachments import parse_data_uri
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.native.input_diagnostics import input_attributes
@@ -2615,25 +2616,37 @@ def register_events_routes(
         ) -> T:
             """Record a connection forward, then run *send*; one that fails takes it back.
 
-            A forward whose record can't be written is refused before *send* starts.
+            A forward whose record can't be written is refused before *send* starts. A send
+            cancelled once started keeps its record, since it may have reached the Lead.
             """
             if forwarded is None or forwarded.record is None:
                 return await send
             from omnigent.factory.session_messaging import record_forward, undo_forward
 
             runtime = getattr(request.app.state, "factory", None)
+            recording = asyncio.ensure_future(
+                asyncio.to_thread(record_forward, runtime, forwarded)
+            )
             try:
-                await asyncio.to_thread(record_forward, runtime, forwarded)
+                await await_joined(recording)
+            except asyncio.CancelledError:
+                send.close()
+                # The write has finished; one that committed is taken back, as nothing was sent.
+                if not recording.cancelled() and recording.exception() is None:
+                    await to_thread_joined(undo_forward, runtime, forwarded)
+                raise
             except BaseException:
                 send.close()
                 raise
             try:
                 result = await send
+            except asyncio.CancelledError:
+                raise
             except BaseException:
-                await asyncio.to_thread(undo_forward, runtime, forwarded)
+                await to_thread_joined(undo_forward, runtime, forwarded)
                 raise
             if not sent(result):
-                await asyncio.to_thread(undo_forward, runtime, forwarded)
+                await to_thread_joined(undo_forward, runtime, forwarded)
             return result
 
         async def unless_forward_unavailable[T](attempt: Awaitable[T]) -> T:
