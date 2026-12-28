@@ -5705,7 +5705,10 @@ def create_app(
         try:
             if len(running_provider_calls) >= _FACTORY_CONNECTION_PROVIDERS_MAX_RUNNING:
                 raise _ProviderResolverUnavailable("skipped: earlier calls still running")
-            factory_connection_providers = app.state.factory_connection_providers(request)
+            try:
+                factory_connection_providers = app.state.factory_connection_providers(request)
+            except asyncio.CancelledError as exc:
+                raise _ProviderResolverUnavailable("cancelled itself") from exc
             if inspect.isawaitable(factory_connection_providers):
                 call = asyncio.ensure_future(factory_connection_providers)
                 # The call holds its slot until it ends, so admission counts running calls.

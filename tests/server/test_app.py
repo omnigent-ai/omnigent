@@ -559,10 +559,10 @@ def _build_branding_app(
         pytest.param(
             failure, async_resolver, id=f"{failure}-{'async' if async_resolver else 'sync'}"
         )
-        for failure in ("valid", "raises")
+        for failure in ("valid", "raises", "cancelled")
         for async_resolver in (False, True)
     ]
-    + [pytest.param(fail, True, id=f"{fail}-async") for fail in ("hang", "delayed", "cancelled")]
+    + [pytest.param(fail, True, id=f"{fail}-async") for fail in ("hang", "delayed")]
     + [
         pytest.param(bad, False, id=f"{bad}-sync")
         for bad in ("none", "string", "mixed", "tuple", "surrogate", "unknown", "overcap")
@@ -589,6 +589,8 @@ async def test_info_resolves_factory_connection_providers_per_request(
     def providers(request: Request) -> Any:
         if resolver_failure == "raises":
             raise RuntimeError("Provider policy is unavailable")
+        if resolver_failure == "cancelled":
+            raise asyncio.CancelledError
         invalid = {"none": None, "string": "slack", "mixed": ["slack", None], "tuple": ("jira",)}
         invalid |= {"surrogate": [chr(0xD800)], "unknown": ["example"], "overcap": ["slack"] * 33}
         if resolver_failure in invalid:
