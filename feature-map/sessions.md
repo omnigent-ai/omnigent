@@ -289,19 +289,29 @@ the header menu), and each place is a separate entry point.
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
-  **Connections** opens a menu over the owner's Jira, Linear, GitHub and PagerDuty
-  automations for this project. It reads the existing automation list only while
-  open, keeps cached rows after a failed refresh, and shows task state separately
-  from the last run. Setup opens an intake preset with this project, its initial
-  stage, a provider-specific title and best-effort ticket lookup/create instructions.
-  Source status is unchanged and source comments start off until explicitly enabled.
-  A project without stages cannot start an intake preset; existing rows still open
-  settings and runs. Shared project members see an explanation
-  rather than private automation rows. Account links open existing personal settings,
-  and verified access and confirmed ticket intake read **Not available yet**.
-  Slack’s **Manage channel links** opens the channel controls inside Connections.
-  Factory off hides the menu. Source automation capabilities gate only source reads;
-  the owner can manage Slack links whenever Factory and beta storage are available.
+  **Connections** lists Jira, Linear, GitHub, PagerDuty and Slack, each with
+  **Open** for its provider page. Today's source counts and states summarize
+  continuing automations; Slack counts linked channels. The badge combines these
+  counts. Provider pages list source rules or Slack links, so a source menu count
+  can differ from its rule list. An incomplete summary shows bounded counts and
+  **More source connections may exist.** A known zero reads **Not configured**;
+  an unresolved count reads **Unknown**.
+  One shared summary loads only while the menu is open and stays fresh for 30 s.
+  Loading or error with **Retry** retains available provider rows; an unsupported
+  server shows **Connection details aren’t available from this server yet.**
+  Source pages show state/health and collapsed **Connection details** with events.
+  **Show more** requests one cursor page, disables while fetching, and keeps loaded
+  rows; **Retry** retries a failed cursor page or refreshes already-loaded pages.
+  Rule reads do not poll or refetch on focus/reconnect; stale reopening can refresh.
+  Owners with source capabilities get **Set up automation** and available
+  **Account settings** on source pages. A project without stages cannot start setup.
+  Other project roles see **Connection settings are read-only for your project role.**
+  **Manage in Connections** on a verified watcher's detail page or row menu opens
+  its provider page and highlights the row; readers can use the same direct URL.
+  An unknown ID shows **This connection isn’t in the loaded list.** without an error
+  or automatic paging. Closing clears only the two connection selection parameters.
+  Factory off hides Connections; unavailable source capabilities hide owner source
+  pages, while Slack remains available with its own Factory/beta gates.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
   Lead and the active roles. Selecting any member with an active session opens
   its chat beside the board; the row remains a normal full-session link for new-tab
@@ -383,8 +393,9 @@ the header menu), and each place is a separate entry point.
   The notice and attention marks clear once a reviewer is set
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
-  When Factory and beta storage are available, the owner also gets **Slack
-  channels** in Connections to link or unlink a channel immediately.
+  When Factory and beta storage are available, **Connections → Slack → Open**
+  shows channel links to project readers. Only the owner gets **Link channel**
+  and immediate **Disconnect**; readers see no management actions.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
   ID, while Copy-link URLs need no workspace ID.
   A client link replaces the workspace ID, including a manually entered value;
@@ -392,13 +403,14 @@ the header menu), and each place is a separate entry point.
   Linking also creates one private continuing Slack manager automation for the channel.
   Scheduling runs on the session plane today; moving per-project Factory automation scheduling
   to the project service is planned for a later change.
-  Connections offers Pause, Resume, Repair and Unlink for the watcher’s desired state.
+  **Pause**/**Resume**, **Repair** and **Disconnect** are on the Slack page today, for the
+  watcher's desired state, with identifiers and owner diagnostics in **Connection details**.
   Repair rebuilds the generated watcher from its binding and preserves an accepted Pause.
   Open watcher shows status and history in a read-only Automations view; the server
-  refuses changes and deletion there, also for a replaced watcher awaiting cleanup.
+  refuses changes and deletion there, also for a retiring watcher awaiting cleanup.
   Only the current active private watcher polls.
-  Sessions stay private even when new sessions are public by default. A failed Unlink
-  keeps the link and channel claim for a retry until cleanup succeeds. Repair and Unlink
+  Sessions stay private even when new sessions are public by default. A failed **Disconnect**
+  keeps the link and channel claim for a retry until cleanup succeeds. **Repair** and **Disconnect**
   delete only watchers the link created.
   While the project is opted out, its watcher stays managed and inert: Automations refuses
   edits, deletion and Run. With Factory off, the owner can edit and delete the automation
@@ -1110,7 +1122,9 @@ browser.
   read the project gets **View mandate**, a read-only rendered view, so a shared
   Viewer's ⋯ menu holds only that item, plus **Files** and **Team** on phones.
   On the board, owners and Managers see **Write a mandate** for an empty mandate
-  once setup is known to be hidden.
+  once setup is known to be hidden and no setup run is underway. While setup
+  runs in the Lead's chat, the board shows "Setup in progress" instead; a
+  refused setup send ends the run and brings the setup prompt back.
   With beta available, agents' proposed
   replacements show above it under **Proposed changes**, each as a line diff
   against the current mandate with hidden characters spelled out as ⟨U+…⟩ and

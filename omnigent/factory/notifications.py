@@ -400,6 +400,12 @@ class _Plan:
 _NO_TAKER: list[_Delivery] = []
 
 
+def _saved_notice_entries(event: TicketEvent | PendingNotification) -> Sequence[object]:
+    if not isinstance(event, TicketEvent):
+        return ()
+    return event.payload.get(BATCH_PAYLOAD_KEY, {}).get(NOTICE_KEY, ())
+
+
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
     """The agent sessions that wrote *comments*, in their order."""
     return [comment.actor.session_id for comment in comments if comment.actor.session_id]
@@ -1396,31 +1402,8 @@ class FactoryNotifications:
             if not self._runtime.tickets.set_notification_state(event, state):
                 return False
             decision.record(event, state)
-            if (
-                state == event.notification_state
-                or project is None
-                or event.actor.agent_id == SYSTEM_ACTOR
-            ):
-                return True
-            try:
-                if isinstance(event, TicketEvent):
-                    metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
-                    for entry in metadata.get(NOTICE_KEY, ()):
-                        match entry:
-                            case [str() as role, str() as reason, str() as name] if (
-                                role and reason in _NOTICE_REASONS
-                            ):
-                                decision.notices.setdefault(role, reason)
-                                decision.role_names.setdefault(role, name)
-                if (
-                    decision.notices
-                    and self._undelivered_notices_enabled()
-                    and self._batch_writes_enabled()
-                    and self._runtime.enabled_for(project.user_id)
-                ):
-                    self._append_notices(project, event, decision)
-            except Exception:  # noqa: BLE001 - Settlement has already committed.
-                log_notice(event, "Could not prepare delivery notices")
+            if state != event.notification_state and project is not None:
+                self._publish_notices(project, event, decision)
             return True
 
         settled_all = True
@@ -1430,6 +1413,53 @@ class FactoryNotifications:
                 continue
             self._candidate_cursors.pop((event.workspace_id, event.project_id, event.id), None)
         return settled_all
+
+    def _publish_notices(
+        self,
+        project: Project,
+        event: TicketEvent | PendingNotification,
+        decision: Decision | None = None,
+        *,
+        writes_enabled: bool | None = None,
+    ) -> None:
+        """Restore one event's saved misses and append only after its settlement commits."""
+        try:
+            if event.actor.agent_id == SYSTEM_ACTOR:
+                return
+            decision = decision or Decision()
+            entries = _saved_notice_entries(event)
+            # Most settles have nothing to post; skip the flag read for them.
+            if not entries and not decision.notices:
+                return
+            if not self._undelivered_notices_enabled():
+                return
+            if entries:
+                decision = replace(
+                    decision,
+                    missed=list(decision.missed),
+                    notices=dict(decision.notices),
+                    mention_order=(
+                        list(decision.mention_order)
+                        if decision.mention_order is not None
+                        else None
+                    ),
+                    role_names=dict(decision.role_names),
+                )
+                for entry in entries:
+                    match entry:
+                        case [str() as role, str() as reason, str() as name] if (
+                            role and reason in _NOTICE_REASONS
+                        ):
+                            decision.notices.setdefault(role, reason)
+                            decision.role_names.setdefault(role, name)
+            if (
+                decision.notices
+                and (self._batch_writes_enabled() if writes_enabled is None else writes_enabled)
+                and self._runtime.enabled_for(project.user_id)
+            ):
+                self._append_notices(project, event, decision)
+        except Exception:  # noqa: BLE001 - Settlement has already committed.
+            log_notice(event, "Could not prepare delivery notices")
 
     def _append_notices(
         self, project: Project, event: TicketEvent | PendingNotification, decision: Decision
@@ -2503,14 +2533,27 @@ class FactoryNotifications:
                 await asyncio.to_thread(
                     self._prefetch_sessions, project, handoff.get("pending", [])
                 )
-            recovered_state = await asyncio.to_thread(
+            writes_enabled = await asyncio.to_thread(self._batch_writes_enabled)
+            recovered = await to_thread_joined(
                 self._runtime.tickets.recover_notification_handoff,
                 event,
                 recover_state,
-                record_retry_reason=await asyncio.to_thread(self._batch_writes_enabled),
+                record_retry_reason=writes_enabled,
             )
-            if recovered_state == NOTIFICATION_SKIPPED:
-                record_skip(event, "expired")
+            if recovered is not None:
+                if recovered.state == NOTIFICATION_SKIPPED:
+                    record_skip(event, "expired")
+                if recovered.state in (
+                    NOTIFICATION_SKIPPED,
+                    NOTIFICATION_QUEUED,
+                    NOTIFICATION_AWAITING_WORKER,
+                ) and _saved_notice_entries(recovered.event):
+                    await to_thread_joined(
+                        self._publish_notices,
+                        project,
+                        recovered.event,
+                        writes_enabled=writes_enabled,
+                    )
         except EnvelopeWorkspaceError:
             raise
         except SessionLookupUnavailableError:

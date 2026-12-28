@@ -9510,6 +9510,407 @@ async def test_expired_handoff_retries_do_not_repeat_a_frozen_miss(board: _Board
     assert sum(turn.text.count(line) for turn in board.sent.turns) == 1
 
 
+def _notice_payload(names: Sequence[str]) -> dict[str, Any]:
+    """Saved misses with distinct role keys, without planning or resolving sessions."""
+    return {
+        "text": "Please investigate",
+        ticket_store.BATCH_PAYLOAD_KEY: {
+            ticket_store.NOTICE_KEY: [[uuid.uuid4().hex, "no_taker", name] for name in names]
+        },
+        HANDOFF_PAYLOAD_KEY: {"pending": [], "answered": []},
+    }
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_handoff_recovery_snapshot_matches_committed_payload(
+    board: _Board, oversized: bool
+) -> None:
+    """Recovery must return the final payload even when sealing drops its oversized notices."""
+    from omnigent.db.db_models import PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+
+    project = board.project()
+    ticket = board.ticket(project)
+    store = board.factory.tickets
+    payload = _notice_payload(["QA", "Docs", "Build"])
+    payload[ticket_store.TICKET_OWNER_PAYLOAD_KEY] = OWNER
+    if oversized:
+        limit = PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES
+        text = random.Random(0).randbytes(limit * 2).hex()
+        metadata = payload[ticket_store.BATCH_PAYLOAD_KEY]
+
+        def recovered_size(length: int) -> int:
+            recovered = {
+                **payload,
+                "text": text[:length],
+                ticket_store.BATCH_PAYLOAD_KEY: {
+                    **metadata,
+                    "immediate_route": {"reason": "retry_window_expired_delivery_unconfirmed"},
+                },
+            }
+            return len(envelope.seal(recovered, domain=envelope.FACTORY_ENVELOPE_DOMAIN))
+
+        length = bisect_left(range(len(text)), limit + 1, key=recovered_size)
+        payload["text"] = text[:length]
+        assert len(envelope.seal(payload, domain=envelope.FACTORY_ENVELOPE_DOMAIN)) <= limit
+        assert recovered_size(length) > limit
+    event = store.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        actor=EventActor(OWNER),
+        payload=payload,
+        notification_state=NOTIFICATION_HANDOFF_PENDING,
+    )
+    assert event is not None
+    assert store.set_notification_state(event, NOTIFICATION_HANDOFF_PENDING, worker_session_ids=[])
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        recovered = store.recover_notification_handoff(
+            event, lambda _current: NOTIFICATION_SKIPPED
+        )
+    sql = [q.lstrip().upper() for q in statements]
+    _assert_mention_budget(board, sql, 1, 1)
+    assert not any(q.startswith("INSERT") for q in sql)
+    assert recovered is not None and recovered.state == NOTIFICATION_SKIPPED
+    assert recovered.event == store.notification_event(event)
+    assert (
+        ticket_store.NOTICE_KEY in recovered.event.payload[ticket_store.BATCH_PAYLOAD_KEY]
+    ) != oversized
+    assert store.recover_notification_handoff(event, lambda _current: NOTIFICATION_QUEUED) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "destination", [NOTIFICATION_SKIPPED, NOTIFICATION_QUEUED, NOTIFICATION_AWAITING_WORKER]
+)
+async def test_changed_handoff_recovery_posts_saved_notices(
+    board: _Board, destination: int
+) -> None:
+    """Recovery must publish the locked snapshot once, even from a stale payload or later hour."""
+    from starlette.datastructures import Headers
+
+    from omnigent.server.schemas import SessionEventInput
+
+    project = board.project()
+    ticket = board.ticket(project)
+    store = board.factory.tickets
+    session = board.session(project)
+    payload = _notice_payload(["QA"])
+    if destination == NOTIFICATION_QUEUED:
+        payload[HANDOFF_PAYLOAD_KEY]["answered"] = [session]
+    elif destination == NOTIFICATION_AWAITING_WORKER:
+        payload[HANDOFF_PAYLOAD_KEY]["pending"] = [session]
+    event = store.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        actor=EventActor(OWNER),
+        payload=payload,
+        notification_state=NOTIFICATION_HANDOFF_PENDING,
+    )
+    assert event is not None
+    if destination == NOTIFICATION_AWAITING_WORKER:
+        await ManagedStartupInputs(board.conversations, HostRegistry()).enqueue(
+            session,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "stable_id": delivery_id(event, session),
+                    "content": [{"type": "input_text", "text": "Saved input"}],
+                },
+            ),
+            user_id=OWNER,
+            headers=Headers(),
+            first=False,
+        )
+    now = (
+        event.created_at
+        + notifications.PENDING_MAX_AGE_SECONDS
+        + notifications.HANDOFF_SAVE_GRACE_SECONDS
+        + 1
+    )
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: now,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    # A page read before a claim saved its notices must still use the committed payload.
+    observed = replace(event, payload={HANDOFF_PAYLOAD_KEY: payload[HANDOFF_PAYLOAD_KEY]})
+    await worker._expired_handoff(project, observed)
+    recovered = store.notification_event(event)
+    assert recovered and recovered.notification_state == destination
+    [notice] = [e for e in store.list_events(project.id, ticket).items if e.kind == "execution"]
+    assert notice.actor == EventActor(OWNER, agent_id=SYSTEM_ACTOR)
+    assert notice.payload["text"] == "Not delivered to QA: no available session"
+    now += 3600
+    await worker._expired_handoff(project, observed)
+    await worker.run_pass()
+    assert [
+        (e.id, e.actor, e.payload["text"])
+        for e in store.list_events(project.id, ticket).items
+        if e.kind == "execution"
+    ] == [(notice.id, notice.actor, notice.payload["text"])]
+
+
+@pytest.mark.asyncio
+async def test_grouped_settlements_keep_notice_snapshots_separate(board: _Board) -> None:
+    """Grouped tickets must keep their saved misses separate from each other's selection cap."""
+    from omnigent.factory.notification_outcomes import Decision
+
+    project = board.project()
+    store = board.factory.tickets
+    events = []
+    for names in (["QA", "Docs", "Build"], ["Design", "Support", "Review"]):
+        event = store.append_event(
+            project.id,
+            board.ticket(project),
+            kind="comment",
+            actor=EventActor(OWNER),
+            payload=_notice_payload(names),
+            notification_state=NOTIFICATION_PENDING,
+        )
+        assert event is not None
+        events.append(event)
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: events[0].created_at,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    decision = Decision("lost_access")
+    assert await worker._settle_all(events, NOTIFICATION_SKIPPED, decision, project)
+    for event, names in zip(
+        events, (["QA", "Docs", "Build"], ["Design", "Support", "Review"]), strict=True
+    ):
+        assert board.states(project, event.ticket_id) == [NOTIFICATION_SKIPPED]
+        assert [
+            e.payload["text"]
+            for e in store.list_events(project.id, event.ticket_id).items
+            if e.kind == "execution"
+        ] == [f"Not delivered to {name}: no available session" for name in names]
+    assert decision.notices == {} and decision.role_names == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("flag", "case", "candidates", "expected"),
+    [
+        (False, "changed", 3, (1, 1, 0)),
+        (True, "changed", 0, (1, 1, 0)),
+        (True, "changed", 1, (2, 2, 1)),
+        (True, "changed", 3, (4, 4, 3)),
+        (True, "changed", 5, (4, 4, 3)),
+        (True, "unchanged", 3, (2, 0, 0)),
+        (True, "stale", 3, (1, 0, 0)),
+        (True, "rollback", 3, (1, 1, 0)),
+    ],
+)
+async def test_recovery_notice_publication_sql_budget(
+    board: _Board, flag: bool, case: str, candidates: int, expected: tuple[int, int, int]
+) -> None:
+    """Only committed recovery with saved notices reads the flag and spends SQL per notice."""
+    project = board.project()
+    ticket = board.ticket(project)
+    store = board.factory.tickets
+    payload = _notice_payload([f"Role {index}" for index in range(candidates)])
+    if case == "unchanged":
+        payload[HANDOFF_PAYLOAD_KEY]["pending"] = [uuid.uuid4().hex]
+    event = store.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        actor=EventActor(OWNER),
+        payload=payload,
+        notification_state=NOTIFICATION_HANDOFF_PENDING,
+    )
+    assert event is not None
+    flag_reads: list[None] = []
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: event.created_at,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: flag_reads.append(None) or flag,
+    )
+    engine = get_or_create_engine(board.db_uri)
+
+    def rollback(connection: Any) -> None:
+        raise OperationalError("COMMIT", {}, Exception("Recovery commit failed"))
+
+    if case == "stale":
+        assert store.set_notification_state(event, NOTIFICATION_QUEUED)
+    if case == "rollback":
+        sa.event.listen(engine, "commit", rollback)
+    try:
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            await worker._expired_handoff(project, event)
+    finally:
+        if case == "rollback":
+            sa.event.remove(engine, "commit", rollback)
+    sql = [q.lstrip().upper() for q in statements]
+    _assert_mention_budget(board, sql, expected[0], expected[1])
+    assert sum(q.startswith("INSERT") for q in sql) == expected[2]
+    expected_state = (
+        NOTIFICATION_HANDOFF_PENDING
+        if case in ("unchanged", "rollback")
+        else NOTIFICATION_QUEUED
+        if case == "stale"
+        else NOTIFICATION_SKIPPED
+    )
+    assert board.states(project, ticket) == [expected_state]
+    assert len(board.states(project, ticket, "execution")) == expected[2]
+    assert len(flag_reads) == (1 if case == "changed" and candidates else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("candidates", [1, 3])
+async def test_recovery_notice_append_failure_is_terminal(
+    board: _Board, candidates: int, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Failed notice inserts cannot undo settlement or become retries in another hour."""
+    project = board.project()
+    ticket = board.ticket(project)
+    store = board.factory.tickets
+    event = store.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        actor=EventActor(OWNER),
+        payload=_notice_payload([f"Role {index}" for index in range(candidates)]),
+        notification_state=NOTIFICATION_HANDOFF_PENDING,
+    )
+    assert event is not None
+    now = event.created_at
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: now,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    engine = get_or_create_engine(board.db_uri)
+
+    def fail_append(connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.startswith("INSERT INTO project_ticket_events"):
+            connection.exec_driver_sql("SELECT * FROM missing_notice_append_boundary")
+
+    sa.event.listen(engine, "before_cursor_execute", fail_append)
+    try:
+        await worker._expired_handoff(project, event)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail_append)
+    assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+    assert not board.states(project, ticket, "execution")
+    assert caplog.text.count("Could not append delivery notice") == candidates
+    now += 3600
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        await worker._expired_handoff(project, event)
+        await worker.run_pass()
+    assert not any(q.startswith("INSERT") for q in statements)
+    assert not board.states(project, ticket, "execution")
+    assert caplog.text.count("Could not append delivery notice") == candidates
+
+
+@pytest.mark.asyncio
+async def test_system_notice_does_not_generate_notices(board: _Board) -> None:
+    """Even a System event carrying saved misses must not start a notice feedback loop."""
+    project = board.project()
+    ticket = board.ticket(project)
+    store = board.factory.tickets
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=board.worker._clock,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    for state in (NOTIFICATION_PENDING, NOTIFICATION_HANDOFF_PENDING):
+        event = store.append_event(
+            project.id,
+            ticket,
+            kind="execution",
+            actor=EventActor(OWNER, agent_id=SYSTEM_ACTOR),
+            payload=_notice_payload(["QA"]),
+            notification_state=state,
+        )
+        assert event is not None
+        with recorded_statements(board.db_uri, own_work_only=True) as statements:
+            if state == NOTIFICATION_HANDOFF_PENDING:
+                await worker._expired_handoff(project, event)
+            else:
+                assert await worker._settle_all([event], NOTIFICATION_SKIPPED, project=project)
+        sql = [q.lstrip().upper() for q in statements]
+        _assert_mention_budget(board, sql, int(state == NOTIFICATION_HANDOFF_PENDING), 1)
+        assert not any(q.startswith("INSERT") for q in sql)
+    assert board.states(project, ticket, "execution") == [NOTIFICATION_SKIPPED] * 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,reads", [("expiry", 0), ("access", 2), ("own", 6)])
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("posted", [False, True])
+async def test_digest_settlement_does_not_republish_saved_notices(
+    board: _Board, path: str, reads: int, flag: bool, posted: bool
+) -> None:
+    """Digest terminal paths must retain their SQL budgets and never replay across hours."""
+    project = board.project()
+    lead = board.lead(project)
+    board.share(project, EDITOR, LEVEL_EDIT)
+    store = board.factory.tickets
+    ticket = board.ticket(project)
+    events = []
+    for _ in range(4):
+        event = store.append_event(
+            project.id,
+            ticket,
+            kind="comment",
+            actor=EventActor(EDITOR, session_id=lead if path == "own" else None),
+            payload=_notice_payload(["QA"]),
+            notification_state=NOTIFICATION_PENDING,
+        )
+        assert event is not None
+        events.append(event)
+    now = events[0].created_at
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: now,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: posted,
+    )
+    for event in events:
+        assert await worker._settle_all([event], NOTIFICATION_DIGEST_PENDING, project=project)
+    assert len(board.states(project, ticket, "execution")) == (4 if posted else 0)
+    before = [e for e in store.list_events(project.id, ticket).items if e.kind == "execution"]
+    if path == "access":
+        board.share(project, EDITOR, None)
+    now += notifications.NO_ROUTER_MAX_AGE_SECONDS + 1 if path == "expiry" else 3600
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: now,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: flag,
+    )
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        await worker._digest_events(
+            project, [replace(e, notification_state=NOTIFICATION_DIGEST_PENDING) for e in events]
+        )
+    sql = [q.lstrip().upper() for q in statements]
+    _assert_mention_budget(board, sql, reads, 4)
+    assert not any(q.startswith("INSERT") for q in sql)
+    assert board.states(project, ticket) == [NOTIFICATION_SKIPPED] * 4
+    now += 3600
+    await worker.run_pass()
+    after = [e for e in store.list_events(project.id, ticket).items if e.kind == "execution"]
+    assert [(e.id, e.actor, e.payload["text"]) for e in after] == [
+        (e.id, e.actor, e.payload["text"]) for e in before
+    ]
+
+
 def test_frozen_route_only_accepts_its_first_matching_snapshot(
     board: _Board, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -10035,13 +10436,15 @@ async def test_digest_outcomes_count_attempts_once_and_ignore_deferral(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["rollback", "replay", "replay-changed-choice"])
+@pytest.mark.parametrize("notices", [False, True])
 async def test_recovered_skip_counts_only_the_committed_callback_choice(
     board: _Board,
     notification_outcomes: Callable[..., dict[str, int]],
     monkeypatch: pytest.MonkeyPatch,
     fault: str,
+    notices: bool,
 ) -> None:
-    # Commit faults expose phantom skips and replay choices invisible in successful passes.
+    """Commit faults must discard both skip counts and notices from an abandoned choice."""
     project = board.project()
     worker_session = board.session(project)
     ticket = board.ticket(project)
@@ -10049,7 +10452,10 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
         project.id,
         ticket,
         kind="comment",
-        payload={ticket_store.HANDOFF_PAYLOAD_KEY: {"pending": [worker_session]}},
+        payload={
+            **(_notice_payload(["QA"]) if notices else {}),
+            HANDOFF_PAYLOAD_KEY: {"pending": [worker_session]},
+        },
         actor=EventActor(user_id=OWNER),
         notification_state=NOTIFICATION_HANDOFF_PENDING,
     )
@@ -10059,7 +10465,13 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
         + notifications.PENDING_MAX_AGE_SECONDS
         + notifications.HANDOFF_SAVE_GRACE_SECONDS
     )
-    board.worker._clock = lambda: expired_at
+    board.worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: expired_at,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: notices,
+    )
     engine = board.factory.tickets._engine
     commits = 0
     before_commit: list[dict[str, int]] = []
@@ -10078,6 +10490,7 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
         commits += 1
         if commits == 1:
             before_commit.append(notification_outcomes())
+            assert not any(q.startswith("INSERT") for q in statements)
             if fault == "rollback":
                 connection.exec_driver_sql("SELECT * FROM missing_notification_commit_boundary")
             if fault == "replay-changed-choice":
@@ -10092,7 +10505,8 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
         sa.event.listen(engine, "after_cursor_execute", updated)
         sa.event.listen(engine, "commit", interrupted)
         try:
-            await board.worker._expired_handoff(project, event)
+            with recorded_statements(board.db_uri, own_work_only=True) as statements:
+                await board.worker._expired_handoff(project, event)
         finally:
             sa.event.remove(engine, "after_cursor_execute", updated)
             sa.event.remove(engine, "commit", interrupted)
@@ -10100,6 +10514,7 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
     if fault == "rollback":
         assert board.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
         assert notification_outcomes() == {}
+        assert not board.states(project, ticket, "execution")
         await board.worker._expired_handoff(project, event)
     expected = (
         NOTIFICATION_HANDOFF_PENDING if fault == "replay-changed-choice" else NOTIFICATION_SKIPPED
@@ -10109,6 +10524,16 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
         {} if fault == "replay-changed-choice" else {"skipped:expired": 1}
     )
     assert commits == (2 if fault == "replay" else 1)
+
+    assert [
+        e.payload["text"]
+        for e in board.factory.tickets.list_events(project.id, ticket).items
+        if e.kind == "execution"
+    ] == (
+        ["Not delivered to QA: no available session"]
+        if notices and fault != "replay-changed-choice"
+        else []
+    )
 
 
 class _Unreachable(_Sessions):

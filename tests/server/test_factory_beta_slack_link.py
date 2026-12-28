@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import threading
 import uuid
@@ -22,6 +23,7 @@ from fastapi import FastAPI
 
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta import slack_link
+from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
 from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE, BetaClaimTakenError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -490,11 +492,15 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
         ("POST", f"{links}/{uuid.uuid4().hex}/repair"),
         ("POST", f"{links}/{uuid.uuid4().hex}/pause"),
         ("POST", f"{links}/{uuid.uuid4().hex}/resume"),
+        ("PUT", f"{links}/{uuid.uuid4().hex}/reply-settings"),
         ("DELETE", f"{links}/{uuid.uuid4().hex}"),
         ("GET", f"/v1/projects/{project}/slack/audit"),
     ):
+        # The owner gate answers before a malformed reply settings body is read.
         body = {"channel_id": CHANNEL} if method == "POST" else None
-        response = await client.request(method, path, json=body, headers=BOB_HEADERS)
+        raw = b"{" if method == "PUT" else None
+        headers = {**BOB_HEADERS, "Content-Type": "application/json"}
+        response = await client.request(method, path, json=body, content=raw, headers=headers)
         assert response.status_code == 404, (method, path)
     assert _claim(app) is None
     from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -535,6 +541,45 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
         "data": [linked],
         "next_cursor": None,
     }
+    # A save replaces all three settings, stores booleans and never touches the watcher.
+    settings, tasks = f"{links}/{linked['id']}/reply-settings", app.state.scheduled_task_store
+    watchers = tasks.list(owner_user_id=ALICE)
+    off = {"allow_lead_reply": False, "ask_ticket_link": True, "post_as_bot": True}
+    for refused in (
+        {**off, "post_ticket_link": False},
+        {**off, "post_as_bot": 1},
+        {"post_as_bot": True},
+    ):
+        assert (await client.put(settings, json=refused)).status_code == 422, refused
+    padded = json.dumps(off).encode() + b" " * REPLY_SETTINGS_MAX_BYTES
+    for raw, status in ((b"{", 422), (padded, 413)):
+        response = await client.put(
+            settings, content=raw, headers={"Content-Type": "application/json"}
+        )
+        assert response.status_code == status, raw[:8]
+    saved = (await client.put(settings, json=off)).json()
+    assert saved == {**linked, "allow_lead_reply": False, "post_as_bot": False}
+    assert (await client.get(links)).json()["data"] == [saved]
+    stored = app.state.factory.beta.get_doc(project, "slack_binding", linked["id"]).payload
+    assert (
+        stored["allow_lead_reply"] is stored["ask_ticket_link"] is stored["reply_as_bot"] is False
+    )
+    on = {**off, "allow_lead_reply": True, "post_as_bot": False}
+    assert (await client.put(settings, json=on)).json() == {
+        **linked,
+        "ask_ticket_link": True,
+        "post_as_bot": False,
+    }
+    # With a repair left unfinished, a save shows the manager state and reason a read does.
+    unfinished = {"manager_operation": {"token": "abandoned", "started_at": 0}}
+    kind, claim = slack_link.BINDING_KIND, slack_link.CLAIM_KIND
+    assert app.state.factory.beta.update_claim_metadata(
+        project, kind, linked["id"], unfinished, claim_kind=claim
+    )
+    during = (await client.put(settings, json=on)).json()
+    assert during["manager_state"] == "needs_repair"
+    assert during == (await client.get(links)).json()["data"][0]
+    assert tasks.list(owner_user_id=ALICE) == watchers
 
     assert (await client.delete(f"{links}/{linked['id']}")).json()["deleted"] is True
     second = (await _link(client, project, "C0SECOND")).json()

@@ -1,10 +1,11 @@
-"""Read a project's connection rules, with batched, side-effect-free watcher health."""
+"""Read connection rules with batched, side-effect-free health, and save reply settings."""
 
 from __future__ import annotations
 
 import asyncio
 import itertools
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -16,13 +17,19 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
 )
-from omnigent.factory.beta.reply_settings import reply_view
+from omnigent.factory.beta.reply_settings import (
+    ReplySettingsBody,
+    read_reply_settings_body,
+    reply_view,
+    stored_reply_settings,
+)
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
 from omnigent.factory.beta.slack_manager import (
     manager_lead_started,
     manager_session_matches,
     sole_owner_grant,
 )
+from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import STARTUP_LABEL_KEYS, WatcherHealth, watcher_health
 from omnigent.factory.connectors.types import RuleProvider
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
@@ -223,9 +230,22 @@ def _missing() -> OmnigentError:
     return OmnigentError("Connection rule not found", code=ErrorCode.NOT_FOUND)
 
 
+def _read_rule(rules: ConnectionRuleStore, project_id: str, rule_id: str) -> ConnectionRule:
+    """The project's rule; a bad id, or a rule the list would skip as unreadable, isn't found."""
+    parsed_rule_id = parse_id(rule_id)
+    try:
+        rule = rules.get(project_id, parsed_rule_id) if parsed_rule_id is not None else None
+    except (ConnectionRuleUnreadableError, InvalidUuidError):
+        raise _missing() from None
+    if rule is None:
+        raise _missing()
+    return rule
+
+
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
-    """Register project-reader routes; they never provision, repair or change a watcher."""
+    """Register the rule routes; they never provision, repair or change a watcher."""
     reader = Depends(gate.project())
+    owner = Depends(gate.project(owner_only=True))
     base = "/v1/projects/{project_id}/connections/rules"
 
     async def views(
@@ -262,17 +282,29 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, rule_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """One rule; a rule the list would skip as unreadable is not found here either."""
-        parsed_rule_id = parse_id(rule_id)
-        if parsed_rule_id is None:
-            raise _missing()
+        rules = ConnectionRuleStore(request.app.state.factory.beta)
+        rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
+        return (await views(request, caller, [rule]))[0]
+
+    @router.put(base + "/{rule_id}/reply-settings")
+    async def put_connection_rule_reply_settings(
+        request: Request, rule_id: str, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Replace the rule's reply settings; its watcher keeps running unchanged."""
+        body = await read_reply_settings_body(request, ReplySettingsBody)
+        rules = ConnectionRuleStore(request.app.state.factory.beta)
+
+        def save() -> ConnectionRule:
+            rule = _read_rule(rules, caller.project.id, rule_id)
+            settings = stored_reply_settings(PROVIDERS[rule.provider], body.model_dump())
+            saved = replace(rule, revision=rule.revision + 1, extra={**rule.extra, **settings})
+            if not rules.put(saved, expected_revision=rule.revision):
+                raise _missing()
+            return saved
+
         try:
-            rule = await asyncio.to_thread(
-                ConnectionRuleStore(request.app.state.factory.beta).get,
-                caller.project.id,
-                parsed_rule_id,
-            )
-        except (ConnectionRuleUnreadableError, InvalidUuidError):
-            raise _missing() from None
-        if rule is None:
-            raise _missing()
+            rule = await asyncio.to_thread(save)
+        except BetaRevisionConflictError:
+            # Read the rule again once; a second conflict answers 409.
+            rule = await asyncio.to_thread(save)
         return (await views(request, caller, [rule]))[0]
