@@ -875,8 +875,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         from omnigent.factory.beta.slack_manager import (
             _require_owner,
             cleanup_pending_manager,
-            retire_manager,
-            teardown_watcher_sandbox,
+            retire_watcher,
         )
 
         key = parse_id(binding_id)
@@ -923,58 +922,21 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     actor=caller.user_id,
                     provider=SLACK,
                 )
-                if previous is not None:
-                    teardown_watcher_sandbox(
-                        request.app.state.factory,
-                        previous,
-                        payload,
-                        (caller.project.id, key),
-                        SLACK,
-                    )
                 retired = "manager_removed"
                 if task_id:
                     # Keep the claim and polling hold until retirement succeeds, so failures retry.
-                    # A started scheduler's deleted-task purge finishes the run history.
-                    factory = request.app.state.factory
-                    retired = retire_manager(
+                    retired = retire_watcher(
+                        request.app.state.factory,
                         tasks,
-                        caller.project.id,
+                        BINDING_KIND,
+                        (caller.project.id, key),
                         payload,
+                        owner=caller.user_id,
                         actor=caller.user_id,
-                        history_to_scheduler=factory.slack_manager_history_purged(),
-                        permissions=request.app.state.factory.slack_manager_permissions,
                         snapshot=previous,
-                        target=(caller.project.id, key),
-                        provider=SLACK,
+                        sandbox=previous,
+                        retry="Unlink",
                     )
-                    record(
-                        store,
-                        caller.project.id,
-                        retired,
-                        actor=caller.user_id,
-                        binding_id=key,
-                        manager_task_id=task_id,
-                    )
-                    if retired == "manager_removal_failed":
-                        raise OmnigentError(
-                            "Could not remove the Slack manager; retry Unlink",
-                            code=ErrorCode.CONFLICT,
-                        )
-                if previous is not None:
-                    # Again once the watcher is gone: a first start that registered in between
-                    # saw it still present. Unlink does not retry a failed stop here.
-                    try:
-                        teardown_watcher_sandbox(
-                            request.app.state.factory,
-                            previous,
-                            payload,
-                            (caller.project.id, key),
-                            SLACK,
-                        )
-                    except OmnigentError:
-                        _logger.warning(
-                            "Could not stop Slack link %s's sandbox", key, exc_info=True
-                        )
                 # Slow retirement can outlive the hold; never release a newer association.
                 require_current_binding()
                 if not unlink(

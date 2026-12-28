@@ -68,6 +68,7 @@ from omnigent.entities.conversation import (
 )
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.connection_deliveries import CAP_CONNECTION_DELIVERY_NOTICE
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_availability import (
     HARNESS_BINARY_MISSING,
@@ -9960,6 +9961,7 @@ async def _forward_native_terminal_message(
     sender: str | None = None,
     user_authored: bool = False,
     native_stream_recovery_supported: bool = False,
+    connection_delivery: dict[str, str] | None = None,
 ) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -9990,6 +9992,7 @@ async def _forward_native_terminal_message(
     :param sender: Stored author of the message, e.g. ``"alice@example.com"``.
     :param user_authored: Trusted dispatch provenance, independent of the stored sender.
     :param native_stream_recovery_supported: Native streams with context receipts can recover.
+    :param connection_delivery: The server-saved delivery a validated forward's notice names.
     :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
@@ -10011,6 +10014,10 @@ async def _forward_native_terminal_message(
 
         # Claude Code types the content as sent; the sender rides beside it for one turn.
         event["content"] = claude_native_content_with_sender(event["content"], sender)
+    if connection_delivery is not None and isinstance(event.get("content"), list):
+        from omnigent.server.message_sender import runner_delivery_content
+
+        event["content"] = runner_delivery_content(event["content"], connection_delivery, harness)
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -11749,6 +11756,7 @@ async def _dispatch_session_event_to_runner_impl(
     factory_live: bool | None = None,
     factory_project: Project | None = None,
     runs_genie: bool = False,
+    connection_delivery: dict[str, str] | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -11835,6 +11843,17 @@ async def _dispatch_session_event_to_runner_impl(
     """
     from omnigent.server.session_journal import require_current_workflow_run
 
+    # A delivery's notice needs a current runner, its own project and an open beta gate.
+    if connection_delivery is not None and not (
+        conv.runner_id is not None
+        and runner_router is not None
+        and runner_router.runner_has_capability(conv.runner_id, CAP_CONNECTION_DELIVERY_NOTICE)
+        and factory is not None
+        and conv.project_id is not None
+        and connection_delivery.get("project_id") == conv.project_id
+        and await asyncio.to_thread(factory.beta_open, conv.project_id)
+    ):
+        connection_delivery = None
     delegate_automation = False
     actor_factory_live = factory_live
     if (
@@ -12193,6 +12212,7 @@ async def _dispatch_session_event_to_runner_impl(
                 waiting_inputs=startup_input.waiting_inputs if startup_input else (),
                 name_sender=sender_context and native_harness == "claude-native",
                 sender=created_by,
+                connection_delivery=connection_delivery,
                 user_authored=user_authored,
                 native_shell_authorized=native_shell_authorized,
                 native_stream_recovery_supported=bool(

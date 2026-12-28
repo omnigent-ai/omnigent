@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
 from omnigent.factory.helper_limit import max_concurrent_helpers
 from omnigent.factory.memory_layout import PROJECT_MEMORY_FOLDERS
 from omnigent.factory.project_settings import (
@@ -741,12 +742,15 @@ def for_session(
     settings: Mapping[str, Any] | None = None,
     spaces_on: bool = False,
     shared: bool | None = None,
+    connections_on: bool = False,
 ) -> str:
     """The guidance for a session working as *identity*, or as no role.
 
     Only a role session gets the helper limit. A session with no role, such as a helper
     session or a person's own chat, gets the project's review guidance too.
     The Lead gets the Home space section whenever Spaces are on, including shared projects.
+    With *connections_on*, the role connection deliveries reach, *router_id*, gets their
+    standing authority.
     """
     if identity is None:
         return _kind_policy_applied(TICKET_WORK_INSTRUCTIONS, settings)
@@ -766,4 +770,6 @@ def for_session(
         text = _kind_policy_applied(ROUTER_GUIDANCE, settings)
     else:
         text = _kind_policy_applied(TICKET_WORK_INSTRUCTIONS, settings)
+    if connections_on and identity.id == router_id:
+        text = f"{text}\n\n{CONNECTION_DELIVERY_AUTHORITY}"
     return f"{text}\n\n{helper_limit_section(max_concurrent_helpers(settings or {}))}"
