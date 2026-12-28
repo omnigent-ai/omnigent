@@ -28,6 +28,7 @@ import { cn } from "@/lib/utils";
 import { MessageVideo } from "./MessageVideo";
 import { isVideoFile } from "@/lib/video";
 import { useChatLinkWorkspacePaths, useFileViewerConversationId } from "@/shell/FileViewerContext";
+import { inlineCodeUrlHref } from "@/lib/inlineCodeUrl";
 
 export const InsideMarkdownLinkContext = createContext(false);
 
@@ -62,7 +63,11 @@ export function InlineCodeFileReference({
   [INLINE_CODE_LINE_NOTE_ATTR]?: string;
 }) {
   const text = typeof children === "string" ? children : "";
-  const reference = useMemo(() => parseFileReference(text, "code"), [text]);
+  const isWebAddress = inlineCodeUrlHref(text) !== null;
+  const reference = useMemo(
+    () => (isWebAddress ? null : parseFileReference(text, "code")),
+    [text, isWebAddress],
+  );
   const position = useMemo(
     () => (reference?.citation.hasPosition ? null : lineNotePosition(lineNote)),
     [reference, lineNote],
@@ -103,7 +108,7 @@ export function InlineCodeFileReference({
       {children}
     </code>
   );
-  const pathShaped = !insideLink && (open || isOutputFilePath(text));
+  const pathShaped = !insideLink && !isWebAddress && (open || isOutputFilePath(text));
   return pathShaped ? (
     <FilePathContextMenu copyPath={copyPath || absoluteWorkspacePath(text, root) || text}>
       {code}

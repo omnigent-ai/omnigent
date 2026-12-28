@@ -121,6 +121,10 @@ export interface FactorySettings {
   board_readers?: string[];
   /** Returned only to the project owner; null or omitted when no Home space is linked. */
   home_space_id?: string | null;
+  /** The Space the Lead built for Home, offered to the owner; owner only, and older servers omit it. */
+  home_space_suggestion_id?: string | null;
+  /** Whether the owner hid the Home space suggestion for good; owner only, and older servers omit it. */
+  home_space_suggestion_dismissed?: boolean;
   /** Whether this server offers indexed ticket filters; older servers omit it. */
   ticket_filters?: boolean;
   ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
@@ -414,6 +418,9 @@ export type TicketPullRequestRead =
 /** Read markers retained independently of disposable ticket pages, indexed by source cursor. */
 export type TicketReadPages = Record<string, TicketReadState[]>;
 
+/** The latest seen position the server acknowledged for each ticket the viewer read. */
+export type TicketSeenAcknowledgements = Record<string, number>;
+
 export interface TicketReadState {
   ticket_id: string;
   last_position: number;
@@ -517,6 +524,8 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
+  connectionRules: (projectId: string, provider: ConnectionRuleProvider) =>
+    ["factory", projectId, "connection-rules", provider] as const,
   memory: (projectId: string) => ["factory", projectId, "memory"] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
@@ -553,6 +562,16 @@ export const factoryKeys = {
       projectId,
       "board",
       "read-state",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
+  boardSeenAcknowledgements: (projectId: string, viewer: string | null) =>
+    [
+      "factory",
+      projectId,
+      "board",
+      "seen-acknowledgements",
       getOmnigentServerIdentity(),
       getApiBasePath(),
       viewer,
@@ -621,13 +640,64 @@ export interface ProjectConnections {
   configured_count_more: boolean;
   source_scan_complete: boolean;
   sources: {
-    provider: "jira" | "linear" | "github" | "pagerduty";
+    provider: ConnectionRuleProvider;
     automation_count: number;
     states: string[];
   }[];
   slack_count: number;
   slack_count_more: boolean;
 }
+
+const WATCHER_STATE_LABELS: ReadonlyMap<string, string> = new Map([
+  ["active", "Active"],
+  ["completed", "Completed"],
+  ["healthy", "Healthy"],
+  ["paused", "Paused"],
+  ["starting", "Starting"],
+  ["needs_repair", "Needs repair"],
+  ["lead_not_started", "Lead not started"],
+]);
+
+export function watcherStateLabel(state: string): string {
+  return WATCHER_STATE_LABELS.get(state) ?? "Unavailable";
+}
+
+export type WatcherAction = "repair_watcher" | "reconnect_account" | "delivery_recovery";
+
+export function watcherActionLabel(action: WatcherAction | null | undefined): string | undefined {
+  switch (action) {
+    case "repair_watcher":
+      return "Connect a host, then repair the watcher. Repair keeps it paused or active.";
+    case "reconnect_account":
+      return "Reconnect the account that set up this connection.";
+    case "delivery_recovery":
+      return "Start the project's Lead so events can be delivered.";
+    default:
+      return undefined;
+  }
+}
+
+export const CONNECTION_RULE_PROVIDERS = ["jira", "linear", "github", "pagerduty"] as const;
+export type ConnectionRuleProvider = (typeof CONNECTION_RULE_PROVIDERS)[number];
+
+interface ConnectionRuleRead {
+  object: "project.connection_rule";
+  id: string;
+  project_id: string;
+  provider: ConnectionRuleProvider;
+  source_label: string;
+  desired_state: string;
+  health: { state: string; action?: WatcherAction | null };
+  events: string[];
+  can_manage: false;
+}
+
+interface ConnectionRuleManager extends Omit<ConnectionRuleRead, "can_manage" | "health"> {
+  can_manage: true;
+  health: { state: string; action: WatcherAction | null };
+}
+
+export type ConnectionRule = ConnectionRuleRead | ConnectionRuleManager;
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
 export function writeErrorMessage(error: unknown): string {
@@ -947,6 +1017,52 @@ export function listSlackLinks(
   after: string | null = null,
 ): Promise<Page<SlackLink>> {
   return request(projectPath(projectId, `/slack/links${query({ after, limit: PAGE })}`));
+}
+
+function validateConnectionRule(rule: ConnectionRule): ConnectionRule {
+  if (
+    !rule ||
+    rule.object !== "project.connection_rule" ||
+    typeof rule.id !== "string" ||
+    typeof rule.project_id !== "string" ||
+    !CONNECTION_RULE_PROVIDERS.includes(rule.provider) ||
+    typeof rule.source_label !== "string" ||
+    typeof rule.desired_state !== "string" ||
+    typeof rule.health?.state !== "string" ||
+    (rule.health.action != null && typeof rule.health.action !== "string") ||
+    (rule.can_manage && rule.health.action === undefined) ||
+    !Array.isArray(rule.events) ||
+    !rule.events.every((event) => typeof event === "string") ||
+    typeof rule.can_manage !== "boolean"
+  )
+    throw new Error("Invalid connection rule response");
+  return rule;
+}
+
+/** One manually requested page, in rule-id order, with at most 50 rows. */
+export async function listConnectionRules(
+  projectId: string,
+  provider: ConnectionRuleProvider,
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<Page<ConnectionRule>> {
+  const page = await request<Page<ConnectionRule>>(
+    projectPath(projectId, `/connections/rules${query({ provider, after, limit: PAGE })}`),
+    { signal, retryRouting: false },
+  );
+  if (
+    !page ||
+    !Array.isArray(page.data) ||
+    page.data.length > PAGE ||
+    (page.next_cursor !== null && typeof page.next_cursor !== "string")
+  )
+    throw new Error("Invalid connection rules page");
+  for (const row of page.data) {
+    const rule = validateConnectionRule(row);
+    if (rule.project_id !== projectId || rule.provider !== provider)
+      throw new Error("Unexpected connection rule");
+  }
+  return page;
 }
 
 /** Link a Slack channel to a Factory project (owner only). */
@@ -1805,6 +1921,13 @@ export function setReviewStage(projectId: string, stageId: string): Promise<Fact
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
 }
 
+/** Hide the project's Home space suggestion for good (the owner, in person). */
+export function dismissHomeSpaceSuggestion(projectId: string): Promise<FactorySettings> {
+  return send(projectPath(projectId, "/factory/settings"), "PATCH", {
+    home_space_suggestion_dismissed: true,
+  });
+}
+
 /** Link or unlink the Space shown in the project's Home tab (the owner, in person). */
 export async function setHomeSpace(
   projectId: string,
@@ -1831,6 +1954,20 @@ export async function setHomeSpace(
   }
   if (!res.ok) throw await apiErrorFromResponse(res);
   return normalizeFactoryResponse((await res.json()) as FactorySettings);
+}
+
+/**
+ * Link *spaceId* as Home only while none is linked (the owner, in person). A server that can't
+ * check that refuses the request, and it isn't retried, so an existing Home is never replaced.
+ */
+export function linkHomeSpaceIfEmpty(projectId: string, spaceId: string): Promise<FactorySettings> {
+  return send(
+    projectPath(projectId, "/factory/settings"),
+    "PATCH",
+    { home_space_id: spaceId, require_no_home_space: true },
+    false,
+    { retryRateLimited: true, replaces: `factory-project:${projectId}:home_space` },
+  );
 }
 
 /** Older servers reject the conditional unlink field before applying any changes. */
@@ -2039,4 +2176,51 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
   const response = await authenticatedFetch(url, { signal });
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.blob();
+}
+
+/** A Lead edit keeps current kind ids and leaves new ones for the server to assign. */
+export interface RoleWorkRules {
+  format: 3;
+  kinds: { id?: string | null; name: string; start?: { instructions?: string } }[];
+  approvals: ApprovalRule[];
+}
+
+export type WorkRulesProposalStatus =
+  | {
+      id: string;
+      state: "pending";
+      rules: RoleWorkRules;
+      reasons: string[];
+      changes?: string[];
+      base_revision: string;
+      stale: boolean;
+    }
+  | { id: string; state: "accepted" }
+  | { id: string; state: "dismissed" }
+  | { id: string; state: "replaced" };
+
+function workRulesProposalPath(projectId: string, proposalId: string): string {
+  return projectPath(projectId, `/factory/work-rules-proposals/${encodeURIComponent(proposalId)}`);
+}
+
+export function getWorkRulesProposalState(
+  projectId: string,
+  proposalId: string,
+): Promise<WorkRulesProposalStatus> {
+  return request(workRulesProposalPath(projectId, proposalId));
+}
+
+/** Only the project owner, in person, can accept an approval change. */
+export function acceptWorkRulesProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ accepted: boolean }> {
+  return request(`${workRulesProposalPath(projectId, proposalId)}/accept`, { method: "POST" });
+}
+
+export function dismissWorkRulesProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ dismissed: boolean }> {
+  return request(`${workRulesProposalPath(projectId, proposalId)}/dismiss`, { method: "POST" });
 }
