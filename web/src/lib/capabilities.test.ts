@@ -584,10 +584,10 @@ describe("resolveServerInfo user_directory_available", () => {
     expect(resolved.user_directory_available).toBe(false);
   });
 
-  it("fails open when an older server omits the field", async () => {
-    // Older servers showed Members in every multi-user mode.
+  it("fails closed when a server omits the field", async () => {
+    // Members shows only when the server advertises its user directory.
     const resolved = await probe({ sharing_mode: "on" });
-    expect(resolved.user_directory_available).toBe(true);
+    expect(resolved.user_directory_available).toBe(false);
   });
 });
 

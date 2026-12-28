@@ -123,6 +123,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
       : {
           accounts_enabled: mocks.accountsEnabled,
           login_url: mocks.loginUrl,
+          user_directory_available: true,
           single_user: mocks.singleUser,
           admin_view: mocks.adminViewSupported,
           sibling_sessions: mocks.nestedAgents,

@@ -60,6 +60,7 @@ const SERVER_INFO: ServerInfo = {
   ...FALLBACK_SERVER_INFO,
   accounts_enabled: true,
   login_url: "/login",
+  user_directory_available: true,
   sibling_sessions: true,
   enabled_connections: ["mcp"],
   session_title_instructions: true,

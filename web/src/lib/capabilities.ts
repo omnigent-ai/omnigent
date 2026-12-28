@@ -153,8 +153,8 @@ export interface ServerInfo {
   /**
    * Whether the server mounts its built-in user directory (``GET /auth/users``),
    * which Members reads. False in header mode and for an embedder's own auth
-   * provider, which get no ``/auth`` routes. Fails open — a missing field means
-   * an older server, where Members showed in every multi-user mode.
+   * provider, which get no ``/auth`` routes. Fails closed — Members shows only
+   * when the server advertises it.
    */
   user_directory_available?: boolean;
   /**
@@ -947,7 +947,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         accounts_enabled: data.accounts_enabled === true,
         single_user: data.single_user === true,
         login_url: typeof data.login_url === "string" ? data.login_url : null,
-        user_directory_available: data.user_directory_available !== false,
+        user_directory_available: data.user_directory_available === true,
         needs_setup: data.needs_setup === true,
         databricks_features: data.databricks_features === true,
         managed_sandboxes_enabled: data.managed_sandboxes_enabled === true,
@@ -1130,12 +1130,11 @@ export function getCachedServerInfo(): ServerInfo | null {
 }
 
 /**
- * Whether Members can load here, because the server mounts its user directory.
- * True while the probe loads and on an older server that omits the field, so
- * Members never drops out on a server that serves it.
+ * Whether Members can load here, because the server advertises its user
+ * directory. False while the probe loads and on a server that omits the field.
  */
 export function userDirectoryAvailable(info: ServerInfo | "loading"): boolean {
-  return info === "loading" || info.user_directory_available !== false;
+  return info !== "loading" && info.user_directory_available === true;
 }
 
 /**

@@ -584,12 +584,12 @@ describe("useSettingsRoute", () => {
     expect(routeHook("/settings/policies")).toEqual({ inSettings: true, section: "policies" });
   });
 
-  it("keeps /settings/members while /v1/info loads and on an older server that omits the field", () => {
+  it("sends /settings/members to the default section while /v1/info loads and on a server that omits the field", () => {
     mocks.loading = true;
-    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "members" });
+    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "general" });
     mocks.loading = false;
     mocks.userDirectory = undefined;
-    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "members" });
+    expect(routeHook("/settings/members")).toEqual({ inSettings: true, section: "general" });
   });
 
   it("redirects a direct /settings/members or /settings/sharing to the default section in single-user mode", () => {

@@ -259,7 +259,7 @@ export function useSettingsRoute(): {
   // pages self-gate + the server 403s, so no accounts-mode carve-out here.
   // Members and Sharing are the exception: single-user mode has no other
   // users, so a direct hit to either falls back to the default section.
-  // Members falls back too where the server has no user directory to list.
+  // Members falls back too until the server advertises a user directory to list.
   const singleUser = isSingleUserMode(info);
   const isValidSection =
     (SECTION_IDS as readonly string[]).includes(next) &&
