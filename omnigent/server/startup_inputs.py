@@ -88,6 +88,10 @@ _FAILED_INPUT_NOTE = (
 # echo, which never comes if the CLI takes it unrecorded (e.g. a TUI-only slash command).
 # Matches the in-memory pending-input TTL and restarts while the runner reports it held.
 _RECEIPT_TIMEOUT_S = 600.0
+# A cancelled drain re-reads interrupted inputs on this interval until a receipt arrives.
+_CANCELLED_RECEIPT_POLL_S = 5.0
+# A runner recovery pass waits up to this long before its first page.
+_RUNNER_RECOVERY_START_JITTER_S = 1.0
 # How long a submitted input still awaiting its echo holds back the saved inputs behind
 # it. After that they go out in order; its receipt watch still runs to _RECEIPT_TIMEOUT_S.
 _RECEIPT_HOLD_S = 30.0
@@ -1327,7 +1331,7 @@ class ManagedStartupInputs:
             )
 
         async def serve() -> None:
-            await asyncio.sleep(random.uniform(0, 1))
+            await asyncio.sleep(random.uniform(0, _RUNNER_RECOVERY_START_JITTER_S))
             after = None
             attempts = 0
             while runner_is_live():
@@ -1557,7 +1561,7 @@ class ManagedStartupInputs:
                             with contextlib.suppress(TimeoutError):
                                 await asyncio.wait_for(
                                     wake.wait(),
-                                    timeout=5.0,
+                                    timeout=_CANCELLED_RECEIPT_POLL_S,
                                 )
                             continue
                         await self._finish(session_id)

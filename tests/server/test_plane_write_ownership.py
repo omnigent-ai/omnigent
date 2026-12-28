@@ -95,6 +95,7 @@ class WriteInventory:
         self.bindings = defaultdict(lambda: defaultdict(list))
         self.classes, self.resolving, self.tables = set(), set(), {}
         self.synthetic = {}
+        self._origins = {}
         for name in ("canonical", "resolve", "calls", "direct_writes", "scopes", "effects"):
             setattr(self, name, cache(getattr(self, name)))
         for stores in policy["implementations"].values():
@@ -377,17 +378,26 @@ class WriteInventory:
 
     def origins(self, expression, scope, visited=frozenset()):
         """Walk an expression and its local bindings without following alias cycles."""
-        yield expression
+        key = (expression, scope, visited)
+        cached = self._origins.get(key)
+        if cached is not None:
+            return cached
+        found = [expression]
         if isinstance(expression, ast.Name):
             if expression.id in visited:
-                return
+                cached = tuple(found)
+                self._origins[key] = cached
+                return cached
             visited = visited | {expression.id}
             children = self.bindings[scope].get(expression.id, [])
         else:
             children = ast.iter_child_nodes(expression)
         for child in children:
             if isinstance(child, ast.AST):
-                yield from self.origins(child, scope, visited)
+                found.extend(self.origins(child, scope, visited))
+        cached = tuple(found)
+        self._origins[key] = cached
+        return cached
 
     def assigned_columns(self, node):
         """Only explicit keywords and inline dictionary literals have known columns."""

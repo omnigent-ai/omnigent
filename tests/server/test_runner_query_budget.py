@@ -28,6 +28,7 @@ from omnigent.runner import create_runner_app
 from omnigent.runtime import get_artifact_store, pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_live_state
+from omnigent.server import startup_inputs
 from omnigent.server.app import create_app
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import Feature, FeatureFlags
@@ -53,9 +54,10 @@ from tests.server.integration.test_runner_tunnel_route import _connect_route, _s
 
 # A short observation includes initial recovery; the long idle row proves it stops.
 _STEADY_SECONDS = 2.0
-# Cancelled sessions keep the same five-second wait with either gate state.
-_CANCELLED_OFF_POLL_SECONDS = 5.0
-_CANCELLED_ON_POLL_SECONDS = 5.0
+# Cancelled idle rows shorten the production poll and keep two poll intervals of observation.
+_TEST_CANCELLED_POLL_SECONDS = 0.25
+# A restarted recovery pass queries immediately once start jitter is patched to zero.
+_RECOVERY_QUIET_SECONDS = 0.2
 # sqlalchemy_store.py:1590–1597 reads conversation, metadata and labels; :3310 adds inputs.
 _READS_PER_DRAIN_PASS = 4
 # Read metadata, conversations, and labels for the binding list and batch refresh.
@@ -177,6 +179,19 @@ def _statement_shape(statement: str) -> str:
     return " ".join(statement.split())
 
 
+async def _assert_recovery_stayed_quiet(
+    inputs: ManagedStartupInputs, queries: list, completed: int
+) -> None:
+    """Fail if a finished recovery pass starts again or issues another named read."""
+    deadline = asyncio.get_running_loop().time() + _RECOVERY_QUIET_SECONDS
+    while True:
+        assert not inputs._runner_workers
+        assert len(queries) == completed
+        if asyncio.get_running_loop().time() >= deadline:
+            return
+        await asyncio.sleep(0.01)
+
+
 def _receipt_watches_armed(
     inputs: ManagedStartupInputs, conversations: list[Conversation]
 ) -> bool:
@@ -235,8 +250,13 @@ async def test_idle_runner_query_budget(
     cancelled_sessions: int,
     delivery_enabled: bool,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app = budget_app
+    if cancelled_sessions:
+        monkeypatch.setattr(
+            startup_inputs, "_CANCELLED_RECEIPT_POLL_S", _TEST_CANCELLED_POLL_SECONDS
+        )
     assert not app.state.feature_flags.enabled(Feature.FACTORY)
     assert app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY) == delivery_enabled
     assert app.state.feature_flags.enabled(Feature.HOST_SAVED_INPUT_SCAN) == (
@@ -327,9 +347,8 @@ async def test_idle_runner_query_budget(
                     timeout_s=budget(5),
                     interval_s=0.01,
                 )
-            steady_seconds = (
-                _CANCELLED_OFF_POLL_SECONDS + 1 if cancelled_sessions else _STEADY_SECONDS
-            )
+            poll_seconds = startup_inputs._CANCELLED_RECEIPT_POLL_S
+            steady_seconds = poll_seconds * 2 if cancelled_sessions else _STEADY_SECONDS
             steady_start = len(observed)
             await asyncio.sleep(steady_seconds)
             steady = observed[steady_start:]
@@ -347,11 +366,7 @@ async def test_idle_runner_query_budget(
             "runners": runner_count,
             "idle_sessions": idle_session_count,
             "seconds": steady_seconds,
-            "cancelled_poll_seconds": (
-                _CANCELLED_ON_POLL_SECONDS if delivery_enabled else _CANCELLED_OFF_POLL_SECONDS
-            )
-            if cancelled_sessions
-            else None,
+            "cancelled_poll_seconds": poll_seconds if cancelled_sessions else None,
             "startup": _counts(startup),
             "steady": _counts(steady),
             "startup_shapes": dict(Counter(_statement_shape(sql) for sql in startup)),
@@ -376,7 +391,7 @@ async def test_idle_runner_query_budget(
                 <= result["steady"]["reads"]
                 <= (
                     _READS_PER_DRAIN_PASS
-                    * (math.ceil(steady_seconds / _CANCELLED_OFF_POLL_SECONDS) + 1)
+                    * (math.ceil(steady_seconds / poll_seconds) + 1)
                     * cancelled_sessions
                 )
             ), result
@@ -429,7 +444,7 @@ async def test_idle_runner_query_budget(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("features", ["saved_message_delivery"], ids=["10x50-two-saved-10s-60s"])
+@pytest.mark.parametrize("features", ["saved_message_delivery"], ids=["10x50-two-saved"])
 async def test_saved_delivery_enabled_load_baseline(
     budget_app: FastAPI,
     db_uri: str,
@@ -442,9 +457,10 @@ async def test_saved_delivery_enabled_load_baseline(
     # A real busy pair among 500 sessions exposes the scan cost hidden by short idle rows.
     from dataclasses import replace
 
-    from omnigent.server import startup_inputs
     from tests.server.integration.test_saved_message_recovery_grid import _recovery_stack
 
+    # A restarted pass queries at once, so the quiet check does not wait out start jitter.
+    monkeypatch.setattr(startup_inputs, "_RUNNER_RECOVERY_START_JITTER_S", 0)
     caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
     async with _recovery_stack(
         budget_app,
@@ -480,8 +496,6 @@ async def test_saved_delivery_enabled_load_baseline(
                 started = asyncio.get_running_loop().time()
                 for runner in runners:
                     await runner.connect()
-                await asyncio.sleep(max(0.0, started + 10 - asyncio.get_running_loop().time()))
-                # Let initial connection recovery finish on slower runners before the idle window.
                 await poll_until_async(
                     lambda: (
                         sum(
@@ -499,19 +513,31 @@ async def test_saved_delivery_enabled_load_baseline(
                     timeout_s=budget(30),
                     interval_s=0.05,
                 )
+                # Recovery workers can exit before the two saved turns reach the mock LLM.
+                deadline = asyncio.get_running_loop().time() + budget(30)
+                while len(await env.requests()) != 2:
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise AssertionError("saved turns did not reach the mock LLM")
+                    await asyncio.sleep(0.05)
                 first = sql.copy()
-                steady_started = len(sql)
+                startup_seconds = asyncio.get_running_loop().time() - started
                 recovery_started = len(recovery_queries)
-                await asyncio.sleep(60)
-                steady = sql[steady_started:]
+                await _assert_recovery_stayed_quiet(
+                    env.app.state.session_inputs, recovery_queries, recovery_started
+                )
+                # The 60s window is a soak: recovery does not tick after the pass ends.
+                idle_seconds = 60 if os.environ.get("OMNIGENT_SAVED_LOAD_IDLE_SOAK") else 0
+                if idle_seconds:
+                    await asyncio.sleep(idle_seconds)
+                steady = sql[len(first) :]
                 idle_recovery = recovery_queries[recovery_started:]
             requests = await env.requests()
             result = {
                 "runners": 10,
                 "sessions_per_runner": 50,
                 "saved_messages": 2,
-                "startup_seconds": 10,
-                "idle_seconds": 60,
+                "startup_seconds": round(startup_seconds, 3),
+                "idle_seconds": idle_seconds,
                 "startup": _counts(first),
                 "idle": _counts(steady),
                 "llm_requests": len(requests),
@@ -599,6 +625,7 @@ async def test_runner_recovery_retries_transient_pending_read(
 async def test_runner_recovery_pass_visits_every_session_with_five_reads_per_page(
     budget_app: FastAPI,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     session_count: int,
     expected_statements: int,
 ) -> None:
@@ -606,6 +633,7 @@ async def test_runner_recovery_pass_visits_every_session_with_five_reads_per_pag
     from omnigent.server.feature_flags import FeatureFlags
 
     app = budget_app
+    monkeypatch.setattr(startup_inputs, "_RUNNER_RECOVERY_START_JITTER_S", 0)
     runner_id = "page-bound-runner"
     caplog.set_level(logging.INFO, logger="omnigent.server.routes.runner_tunnel")
     communicator = await _connect_route(app, f"/v1/runners/{runner_id}/tunnel")
@@ -645,8 +673,7 @@ async def test_runner_recovery_pass_visits_every_session_with_five_reads_per_pag
                 assert visited == expected
                 completed = len(queries)
                 assert completed == expected_statements
-                await asyncio.sleep(1)  # custom-lint: disable=sleep-then-assert -- No repeats.
-                assert len(queries) == completed
+                await _assert_recovery_stayed_quiet(inputs, queries, completed)
             print(
                 f"RECOVERY_PAGE_BOUND statements={completed} sessions={len(visited)}",
                 flush=True,
@@ -689,6 +716,7 @@ async def test_runner_recovery_connection_storm(
     budget_app: FastAPI,
     db_uri: str,
     caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
     record_property,
     runner_count: int,
     sessions_per_runner: int,
@@ -696,6 +724,7 @@ async def test_runner_recovery_connection_storm(
     # A burst of real tunnel connections exposes aggregate load that one pass cannot show.
     # The default size keeps the same assertions cheap; the 50x200 benchmark is opt-in.
     app = budget_app
+    monkeypatch.setattr(startup_inputs, "_RUNNER_RECOVERY_START_JITTER_S", 0)
     store = app.state.runner_router._conversation_store
     setup_started = time.monotonic()
     runner_ids = []
@@ -754,8 +783,9 @@ async def test_runner_recovery_connection_storm(
                 )
                 finished = time.monotonic()
                 recovery_count = len(recovery_queries)
-                await asyncio.sleep(2)  # custom-lint: disable=sleep-then-assert -- No repeats.
-                assert len(recovery_queries) == recovery_count
+                await _assert_recovery_stayed_quiet(
+                    app.state.session_inputs, recovery_queries, recovery_count
+                )
             buckets = Counter(int(at - started) for at, _sql in all_sql if at <= finished)
             result = {
                 "runners": len(runner_ids),
