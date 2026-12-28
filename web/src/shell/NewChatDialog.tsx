@@ -57,6 +57,7 @@ import {
   ComposerMenuTooltip,
 } from "@/components/composer/ComposerControls";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerFileInput } from "@/components/composer/ComposerFileInput";
 import { WorkflowDialog } from "@/components/composer/WorkflowDialog";
 import { type SavedWorkflow, useSavedWorkflows } from "@/hooks/useSavedWorkflows";
 import {
@@ -8779,23 +8780,6 @@ function NewChatLandingContent({
                 ),
                 attachments: (
                   <>
-                    {/* Hidden file input for the attach button. */}
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      multiple
-                      accept={fileAccept}
-                      className="hidden"
-                      data-testid="new-chat-landing-file-input"
-                      onChange={(e) => {
-                        floating?.onFilePicker("closed");
-                        if (e.target.files) {
-                          addFiles(Array.from(e.target.files));
-                          // Reset so the same file can be re-selected.
-                          e.target.value = "";
-                        }
-                      }}
-                    />
                     {/* Pending attachments — image thumbnails (click to view) + file rows. */}
                     <ComposerAttachments files={files} onRemove={removeFile} />
                     {/* Rejected-attachment feedback: unsupported type or too large */}
@@ -8816,7 +8800,7 @@ function NewChatLandingContent({
               actions={{
                 leading: (
                   <>
-                    <div className="flex shrink-0 items-center">
+                    <div className="relative flex shrink-0 items-center">
                       {/* A project's Lead gets the prompt text only, so nothing attaches. */}
                       {homeProjectDraft === null && (
                         <ComposerAddMenu
@@ -8890,6 +8874,20 @@ function NewChatLandingContent({
                           }}
                         />
                       )}
+                      <ComposerFileInput
+                        ref={fileInputRef}
+                        multiple
+                        accept={fileAccept}
+                        data-testid="new-chat-landing-file-input"
+                        onChange={(e) => {
+                          floating?.onFilePicker("closed");
+                          if (e.target.files) {
+                            addFiles(Array.from(e.target.files));
+                            // Reset so the same file can be re-selected.
+                            e.target.value = "";
+                          }
+                        }}
+                      />
                     </div>
                     {/* Host chip */}
                     <MobileHeaderControlPortal sessionId={null} popoverSlot="host">
