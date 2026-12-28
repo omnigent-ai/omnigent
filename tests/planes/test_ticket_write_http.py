@@ -146,11 +146,11 @@ def plane(db_uri: str) -> Iterator[Any]:
         ("agent", "valid", 401),
         ("plane", None, 422),
         ("plane", "valid", 200),
-        ("plane", "edit", 200),
+        ("plane", "edit", 403),
         ("plane", "read", 403),
         ("plane", "admin", 200),
         ("plane", "project-edit", 200),
-        ("plane", "public-edit", 200),
+        ("plane", "public-edit", 403),
         ("plane", "no-grant", 403),
         ("plane", "intake-route", 403),
         ("plane", "intake-legacy", 403),
@@ -541,7 +541,7 @@ async def test_single_dispatch_and_safe_fallback(
 async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
     factory = plane.board.factory
     assert factory.ticket_writes_enabled is False
-    plane.permissions.grant(MEMBER, plane.source.root_conversation_id, LEVEL_EDIT)
+    factory.grant_project(plane.project, MEMBER, LEVEL_EDIT, actor=OWNER)
     plane.board.conversations.set_labels(plane.source.id, {_TURN_ACTOR_LABEL: OWNER})
     plane.source = plane.board.conversations.get_conversation(plane.source.id)
     target = plane.board.project()
@@ -565,7 +565,8 @@ async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
         with recorded_statements(plane.board.db_uri, own_work_only=True) as statements:
             response = await plane.transport.handle_async_request(request)
         if request.url.path.endswith("/intake") and response.status_code == 200:
-            # Two core reads, two transaction locks, and the publication gate lookup.
+            # Two core reads, two transaction locks, the publication gate lookup, and the
+            # project grant's read for the caller's access.
             intake_project_reads.append(sum("FROM projects" in sql for sql in statements))
         return response
 
@@ -680,7 +681,7 @@ async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
         assert event.actor == EventActor(user_id=MEMBER)
     expected_wakes = 3 if mode == "local" else int(mode == "remote")
     assert plane.board.sent.to() == [target_lead] * expected_wakes
-    assert intake_project_reads == ([5] if mode == "remote" else [])
+    assert intake_project_reads == ([6] if mode == "remote" else [])
 
 
 @pytest.mark.asyncio
