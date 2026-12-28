@@ -11014,13 +11014,14 @@ async def test_a_failed_read_after_creation_still_publishes_its_events(
 
 
 async def _expiry_pass(
-    board: _Board, *, flag: bool, case: str
+    board: _Board, *, flag: bool, case: str, lookup: bool = False
 ) -> tuple[list[str], list[str], int, FactoryNotifications, Project]:
     """Expire pending comments for an offline QA role in one pass; return its SQL and lines."""
     project = board.project()
     board.role(project, "QA", running=False)
     tickets_ = [board.ticket(project) for _ in range(2 if case == "warm" else 1)]
-    events = [board.comment(project, ticket, "@QA please look") for ticket in tickets_]
+    text = "Please look" if case == "plain" else "@QA please look"
+    events = [board.comment(project, ticket, text) for ticket in tickets_]
     if case == "removed":
         [qa] = [
             role
@@ -11043,6 +11044,7 @@ async def _expiry_pass(
         board.sent,
         batch_writes_enabled=lambda: True,
         undelivered_notices_enabled=lambda: flag_reads.append(None) or flag,
+        resolve_sessions=_Lookup(board) if lookup else None,
     )
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
         await worker.run_pass()
@@ -11059,27 +11061,41 @@ async def _expiry_pass(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("case", "flag", "expected", "posted"),
+    ("case", "flag", "lookup", "expected", "posted"),
     [
         # Off costs what the pass cost before expiry lines existed.
-        ("cold", False, (12, 1, 0), 0),
-        ("warm", False, (12, 2, 0), 0),
-        ("removed", False, (12, 1, 0), 0),
+        ("cold", False, False, (12, 1, 0), 0),
+        ("warm", False, False, (12, 2, 0), 0),
+        ("removed", False, False, (12, 1, 0), 0),
+        ("plain", False, False, (12, 1, 0), 0),
         # One role read per pass, then one append per line.
-        ("cold", True, (14, 2, 1), 1),
-        ("warm", True, (15, 4, 2), 2),
-        ("removed", True, (13, 1, 0), 0),
+        ("cold", True, False, (14, 2, 1), 1),
+        ("warm", True, False, (15, 4, 2), 2),
+        # The session lookup re-reads planning's roles per event, but not expiry's.
+        ("warm", True, True, (15, 4, 2), 2),
+        ("removed", True, False, (13, 1, 0), 0),
+        ("plain", True, False, (12, 1, 0), 0),
     ],
 )
 async def test_expiry_names_the_mentioned_role_within_its_sql_budget(
-    board: _Board, case: str, flag: bool, expected: tuple[int, int, int], posted: int
+    board: _Board,
+    case: str,
+    flag: bool,
+    lookup: bool,
+    expected: tuple[int, int, int],
+    posted: int,
 ) -> None:
     """Expiry posts one line per waiting role, reading the roles once per pass, and settles."""
-    sql, lines, flag_reads, worker, _ = await _expiry_pass(board, flag=flag, case=case)
+    sql, lines, flag_reads, worker, _ = await _expiry_pass(
+        board, flag=flag, case=case, lookup=lookup
+    )
     assert lines == ["Not delivered to QA: notification expired"] * posted
     _assert_mention_budget(board, sql, expected[0], expected[1])
     assert sum(q.startswith("INSERT") for q in sql) == expected[2]
-    assert flag_reads == (2 if case == "warm" else 1)
+    # An expiry that names no one doesn't read the flag.
+    assert flag_reads == (0 if case == "plain" else 2 if case == "warm" else 1)
+    role_reads = sum(q.startswith("SELECT PROJECT_IDENTITIES.WORKSPACE_ID") for q in sql)
+    assert role_reads == (1 if flag and case != "plain" else 0)
     # Each event settled once, so a later pass has nothing left to post.
     with recorded_statements(board.db_uri, own_work_only=True) as later:
         await worker.run_pass()
@@ -11155,7 +11171,7 @@ async def test_expired_move_into_review_names_the_offline_reviewer(board: _Board
 async def test_expiry_line_shares_the_cap_with_saved_misses(
     board: _Board, saved: list[str]
 ) -> None:
-    """Saved misses come first and an expired mention fills only a free slot of the three."""
+    """Saved misses come first, and an expired mention fills only a free slot of the three."""
     project = board.project()
     board.role(project, "QA", running=False)
     ticket = board.ticket(project)
@@ -11178,9 +11194,70 @@ async def test_expiry_line_shares_the_cap_with_saved_misses(
         batch_writes_enabled=lambda: True,
         undelivered_notices_enabled=lambda: True,
     )
-    await worker.run_pass()
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        await worker.run_pass()
     assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
     events = store.list_events(project.id, ticket).items
     assert [e.payload["text"] for e in events if e.kind == "execution"] == [
         f"Not delivered to {name}: no available session" for name in saved
     ] + (["Not delivered to QA: notification expired"] if len(saved) < 3 else [])
+    # Full slots skip the role read that would name QA.
+    role_reads = sum(
+        q.lstrip().upper().startswith("SELECT PROJECT_IDENTITIES.WORKSPACE_ID") for q in statements
+    )
+    assert role_reads == (1 if len(saved) < 3 else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("author", "text", "writes", "posted"),
+    [
+        ("agent", "@QA please look", True, True),
+        # An agent's mentions parse as its mention lane does, so a link names no one.
+        ("agent", "See https://example.com/@QA please", True, False),
+        ("person", "See https://example.com/@QA please", True, True),
+        ("qa", "@QA noted", True, False),
+        # A closed write gate posts nothing, so it reads no roles.
+        ("person", "@QA please look", False, False),
+    ],
+)
+async def test_expiry_names_only_roles_that_waited(
+    board: _Board, author: str, text: str, writes: bool, posted: bool
+) -> None:
+    """Expiry skips the author, agents' non-mentions and closed writes; it names the rest."""
+    project = board.project()
+    qa = board.role(project, "QA")
+    actor = {
+        "agent": EventActor(session_id=board.lead(project)),
+        "qa": EventActor(session_id=qa.active_session_id),
+        "person": EventActor(OWNER),
+    }[author]
+    ticket = board.ticket(project)
+    store = board.factory.tickets
+    event = store.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        actor=actor,
+        payload={"text": text},
+        notification_state=NOTIFICATION_PENDING,
+    )
+    assert event is not None
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: event.created_at + notifications.PENDING_MAX_AGE_SECONDS,
+        batch_writes_enabled=lambda: writes,
+        undelivered_notices_enabled=lambda: True,
+    )
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        await worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+    events = store.list_events(project.id, ticket).items
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == (
+        ["Not delivered to QA: notification expired"] if posted else []
+    )
+    role_reads = sum(
+        q.lstrip().upper().startswith("SELECT PROJECT_IDENTITIES.WORKSPACE_ID") for q in statements
+    )
+    assert role_reads == (1 if writes else 0)
