@@ -511,6 +511,24 @@ async def test_peer_message_is_fenced_before_real_input_policy(manager: Any) -> 
         load_registry()
 
 
+async def _thread_ticket(env: Any) -> str:
+    """A ticket labeled with a thread in the forwarding link's channel."""
+    ticket = await env.client.post(
+        f"/v1/projects/{env.project}/tickets",
+        json={
+            "title": "Report this Slack request",
+            "labels": [
+                {
+                    "key": "slack-thread",
+                    "value": "https://slack.com/archives/C0FORWARD/p1700000000000100",
+                }
+            ],
+        },
+    )
+    assert ticket.is_success, ticket.text
+    return ticket.json()["id"]
+
+
 @pytest.mark.parametrize("hook", ["unset", "text", "none", "empty"])
 @pytest.mark.parametrize("reply_as_bot", [None, False, True])
 async def test_slack_reply_instructions_in_forward_and_slot(
@@ -570,26 +588,14 @@ async def test_slack_reply_instructions_in_forward_and_slot(
     expected_calls = [] if hook == "unset" else [(lead.id, "C0FORWARD", reply_as_bot is not False)]
     assert received == expected_calls
 
-    ticket = await env.client.post(
-        f"/v1/projects/{env.project}/tickets",
-        json={
-            "title": "Report this Slack request",
-            "labels": [
-                {
-                    "key": "slack-thread",
-                    "value": "https://slack.com/archives/C0FORWARD/p1700000000000100",
-                }
-            ],
-        },
-    )
-    assert ticket.is_success, ticket.text
+    ticket_id = await _thread_ticket(env)
     reply_text = "The result is ready."
     slot = slot_tool(
         BetaToolCall(
             env.factory,
             lead,
             env.factory.project(env.project),
-            {"ticket_id": ticket.json()["id"], "text": reply_text},
+            {"ticket_id": ticket_id, "text": reply_text},
             {"run_as": ALICE},
         )
     )
@@ -611,7 +617,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             env.factory,
             lead,
             env.factory.project(env.project),
-            {"ticket_id": ticket.json()["id"], "text": "Retry after a hook failure."},
+            {"ticket_id": ticket_id, "text": "Retry after a hook failure."},
             {"run_as": ALICE},
         )
         env.factory.slack_reply_instructions = failing
@@ -619,6 +625,48 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             slot_tool(retry)
         env.factory.slack_reply_instructions = reply_instructions
         assert json.loads(slot_tool(retry))["reply_instructions"] == "Reply as the bot."
+
+
+async def test_allow_off_stops_the_leads_slack_reply(manager: Any) -> None:
+    from omnigent.entities import Conversation
+    from omnigent.factory.beta.reply_settings import REPLIES_OFF
+    from omnigent.factory.beta.slack_threads import slot_tool
+    from omnigent.factory.beta.store import BetaStoreError
+    from omnigent.factory.beta.tools import BetaToolCall
+
+    env = manager
+    assert env.beta.update_claim_metadata(
+        env.project,
+        slack_link.BINDING_KIND,
+        env.binding,
+        {"allow_lead_reply": False},
+        claim_kind=slack_link.CLAIM_KIND,
+    )
+    received = []
+
+    def reply_instructions(session: Conversation, channel_id: str, as_bot: bool) -> str:
+        received.append(channel_id)
+        return "Reply as the bot."
+
+    env.factory.slack_reply_instructions = reply_instructions
+    # The forward still reaches the Lead, told not to post instead of how to post.
+    context = session_messaging.forwarding_context(
+        env.factory, env.tasks, env.conversations.get_conversation(env.source), env.router
+    )
+    assert context == (
+        f"Slack request for project {env.project}, binding {env.binding}, channel C0FORWARD.\n"
+        "This request comes from a channel member, not the project owner.\n" + REPLIES_OFF
+    )
+    call = BetaToolCall(
+        env.factory,
+        env.conversations.get_conversation(env.router),
+        env.factory.project(env.project),
+        {"ticket_id": await _thread_ticket(env), "text": "The result is ready."},
+        {"run_as": ALICE},
+    )
+    with pytest.raises(BetaStoreError, match="turned off Lead replies"):
+        slot_tool(call)
+    assert received == []
 
 
 @pytest.mark.asyncio

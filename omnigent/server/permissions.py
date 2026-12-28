@@ -15,8 +15,22 @@ from typing import Protocol
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation, ResolvedAccess
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, effective_admin
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_MANAGE,
+    LEVEL_OWNER,
+    effective_admin,
+    level_rank,
+    level_satisfies,
+)
+from omnigent.server.session_sharing import (
+    FactorySessionPolicy,
+    factory_session_policy_enabled_for,
+    factory_session_policy_scope,
+    project_policy_read_scope,
+)
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
 from omnigent.stores.permission_store import PermissionStore
@@ -76,10 +90,15 @@ class ProjectSessionAccessMiddleware:
 
 @contextlib.contextmanager
 def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]:
-    """Let the checks in this scope add the session access *access*'s projects confer."""
+    """Let the checks in this scope add the session access *access*'s projects confer.
+
+    An *access* that carries the live Factory gate also turns on the Factory session policy.
+    """
     token = _project_session_access.set(access)
     try:
-        yield
+        policy = access if isinstance(access, FactorySessionPolicy) else None
+        with factory_session_policy_scope(policy):
+            yield
     finally:
         _project_session_access.reset(token)
 
@@ -107,13 +126,14 @@ def project_level(
 ) -> int | None:
     """The session level *conversation*'s project gives *user_id*, when it could add to
     *own_level*; a project confers at most MANAGE, so MANAGE or more asks nothing."""
-    if own_level is not None and own_level >= LEVEL_MANAGE:
+    # A Comment grant's raw level (5) is above Manage's (3), so rank the levels.
+    if level_satisfies(own_level, LEVEL_MANAGE):
         return None
     return project_session_levels(user_id, [conversation]).get(conversation.id)
 
 
 # Called with (user, session, level) when this request's own authorization lets a caller
-# act on a session at edit level or above. Set around a session write whose provenance
+# act on a session at comment level or above. Set around a session write whose provenance
 # turns on that decision (see ForeignSessionWriteMiddleware), so the decision whether to
 # record it is the one the route made, from the same read.
 AuthorizedWriteHook = Callable[[str | None, str, int], None]
@@ -124,7 +144,7 @@ _authorized_write_hook: ContextVar[AuthorizedWriteHook | None] = ContextVar(
 
 @contextlib.contextmanager
 def authorized_write_hook(hook: AuthorizedWriteHook) -> Iterator[None]:
-    """Call *hook* for each edit-level authorization the checks in this scope grant."""
+    """Call *hook* for each comment-level-or-above authorization the checks here grant."""
     token = _authorized_write_hook.set(hook)
     try:
         yield
@@ -135,7 +155,8 @@ def authorized_write_hook(hook: AuthorizedWriteHook) -> Iterator[None]:
 def report_authorized(user_id: str | None, conversation_id: str, required_level: int) -> None:
     """Tell this request's :func:`authorized_write_hook`, if any, of a granted check."""
     hook = _authorized_write_hook.get()
-    if hook is not None and required_level >= LEVEL_EDIT:
+    # Rank, not compare: a comment write (LEVEL_COMMENT) is a write too.
+    if hook is not None and level_satisfies(required_level, LEVEL_COMMENT):
         hook(user_id, conversation_id, required_level)
 
 
@@ -166,7 +187,7 @@ def check_session_access(
     :param conversation_id: The session to check, e.g.
         ``"conv_abc123"``.
     :param required_level: Minimum numeric level needed
-        (1=read, 2=edit, 3=manage).
+        (1=read, 2=edit, 3=manage, 5=comment).
     :param permission_store: Store for permission lookups.
     :param conversation_store: Store for conversation lookups
         (needed for sub-agent parent delegation).
@@ -179,17 +200,25 @@ def check_session_access(
         incomplete walks deny access. None keeps unrestricted parent delegation.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
-    allowed = _check_session_access(
-        user_id,
-        conversation_id,
-        required_level,
-        permission_store,
-        conversation_store,
-        conversation,
-        label_keys=label_keys,
-        ancestry=ancestry,
-        max_ancestors=max_ancestors,
+    # Unless the caller's own Factory flag is on, each store call checks out its own
+    # connection, as before.
+    shared = (
+        shared_read_scope()
+        if factory_session_policy_enabled_for(user_id)
+        else contextlib.nullcontext()
     )
+    with shared, project_policy_read_scope():
+        allowed = _check_session_access(
+            user_id,
+            conversation_id,
+            required_level,
+            permission_store,
+            conversation_store,
+            conversation,
+            label_keys=label_keys,
+            ancestry=ancestry,
+            max_ancestors=max_ancestors,
+        )
     if allowed:
         report_authorized(user_id, conversation_id, required_level)
     return allowed
@@ -238,10 +267,16 @@ def _check_session_access(
         conversation_id = conv.parent_conversation_id
         conversation = None
 
-    if permission_store.check_access(user_id, conv.id, required_level):
+    # A filed root's grants pass the store's Factory filter; stores without it get the old call.
+    if permission_store.check_access(
+        user_id,
+        conv.id,
+        required_level,
+        **({"project_id": conv.project_id} if conv.project_id else {}),
+    ):
         return True
     via_project = project_level(user_id, conv, None)
-    return via_project is not None and via_project >= required_level
+    return level_satisfies(via_project, required_level)
 
 
 def _same_session_id(stored_id: str, requested_id: str) -> bool:
@@ -266,15 +301,14 @@ def resolved_allows(access: ResolvedAccess, required_level: int) -> bool:
 
     :param access: The resolved-access snapshot for one ``(user, conv)``.
     :param required_level: Minimum numeric level needed (1=read, 2=edit,
-        3=manage, 4=owner).
+        3=manage, 4=owner, 5=comment), compared by :func:`level_satisfies`.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
     if effective_admin(access.is_admin):
         return True
-    if access.user_grant_level is not None and access.user_grant_level >= required_level:
+    if level_satisfies(access.user_grant_level, required_level):
         return True
-    public_level = effective_public_level(access.public_grant_level)
-    if public_level is not None and public_level >= required_level:
+    if level_satisfies(effective_public_level(access.public_grant_level), required_level):
         return True
     return False
 
@@ -287,7 +321,7 @@ def resolved_level(access: ResolvedAccess) -> int | None:
     the capped public grant, or ``None`` if neither grants access.
 
     :param access: The resolved-access snapshot for one ``(user, conv)``.
-    :returns: Numeric level (1/2/3/4), or ``None`` when the user has no
+    :returns: Numeric level (1/2/3/4/5), or ``None`` when the user has no
         access.
     """
     if effective_admin(access.is_admin):
@@ -297,7 +331,7 @@ def resolved_level(access: ResolvedAccess) -> int | None:
         for level in (access.user_grant_level, effective_public_level(access.public_grant_level))
         if level is not None
     ]
-    return max(levels) if levels else None
+    return max(levels, key=level_rank) if levels else None
 
 
 def check_is_manager(
