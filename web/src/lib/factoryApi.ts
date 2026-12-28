@@ -524,6 +524,8 @@ export interface TicketEdit {
 
 /** Query keys: a project's board, and each ticket with its activity, refresh as a whole. */
 export const factoryKeys = {
+  connectionRules: (projectId: string, provider: ConnectionRuleProvider) =>
+    ["factory", projectId, "connection-rules", provider] as const,
   memory: (projectId: string) => ["factory", projectId, "memory"] as const,
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
@@ -608,8 +610,21 @@ export interface SlackManagerRecovery {
   failed: string[];
 }
 
+/** A connection's Lead reply settings, as the server reads and saves them. */
+export interface ReplySettings {
+  allow_lead_reply: boolean;
+  ask_ticket_link: boolean;
+  /** Slack only. */
+  post_as_bot?: boolean;
+}
+
+/** Every Slack link and rule view carries its reply settings, for every reader. */
+export interface ReplySettingsView extends ReplySettings {
+  post_as_bot_available: boolean;
+}
+
 /** One Slack channel link; private watcher fields are present only for the project owner. */
-export interface SlackLink {
+export interface SlackLink extends ReplySettingsView {
   manager_task_id?: string;
   retiring_manager_task_id?: string;
   created_manager_task_id?: string | null;
@@ -638,13 +653,64 @@ export interface ProjectConnections {
   configured_count_more: boolean;
   source_scan_complete: boolean;
   sources: {
-    provider: "jira" | "linear" | "github" | "pagerduty";
+    provider: ConnectionRuleProvider;
     automation_count: number;
     states: string[];
   }[];
   slack_count: number;
   slack_count_more: boolean;
 }
+
+const WATCHER_STATE_LABELS: ReadonlyMap<string, string> = new Map([
+  ["active", "Active"],
+  ["completed", "Completed"],
+  ["healthy", "Healthy"],
+  ["paused", "Paused"],
+  ["starting", "Starting"],
+  ["needs_repair", "Needs repair"],
+  ["lead_not_started", "Lead not started"],
+]);
+
+export function watcherStateLabel(state: string): string {
+  return WATCHER_STATE_LABELS.get(state) ?? "Unavailable";
+}
+
+export type WatcherAction = "repair_watcher" | "reconnect_account" | "delivery_recovery";
+
+export function watcherActionLabel(action: WatcherAction | null | undefined): string | undefined {
+  switch (action) {
+    case "repair_watcher":
+      return "Connect a host, then repair the watcher. Repair keeps it paused or active.";
+    case "reconnect_account":
+      return "Reconnect the account that set up this connection.";
+    case "delivery_recovery":
+      return "Start the project's Lead so events can be delivered.";
+    default:
+      return undefined;
+  }
+}
+
+export const CONNECTION_RULE_PROVIDERS = ["jira", "linear", "github", "pagerduty"] as const;
+export type ConnectionRuleProvider = (typeof CONNECTION_RULE_PROVIDERS)[number];
+
+interface ConnectionRuleRead extends ReplySettingsView {
+  object: "project.connection_rule";
+  id: string;
+  project_id: string;
+  provider: ConnectionRuleProvider;
+  source_label: string;
+  desired_state: string;
+  health: { state: string; action?: WatcherAction | null };
+  events: string[];
+  can_manage: false;
+}
+
+interface ConnectionRuleManager extends Omit<ConnectionRuleRead, "can_manage" | "health"> {
+  can_manage: true;
+  health: { state: string; action: WatcherAction | null };
+}
+
+export type ConnectionRule = ConnectionRuleRead | ConnectionRuleManager;
 
 /** A refused write, said plainly: the server stays the judge of who may do what. */
 export function writeErrorMessage(error: unknown): string {
@@ -964,6 +1030,80 @@ export function listSlackLinks(
   after: string | null = null,
 ): Promise<Page<SlackLink>> {
   return request(projectPath(projectId, `/slack/links${query({ after, limit: PAGE })}`));
+}
+
+function validateConnectionRule(rule: ConnectionRule): ConnectionRule {
+  if (
+    !rule ||
+    rule.object !== "project.connection_rule" ||
+    typeof rule.id !== "string" ||
+    typeof rule.project_id !== "string" ||
+    !CONNECTION_RULE_PROVIDERS.includes(rule.provider) ||
+    typeof rule.source_label !== "string" ||
+    typeof rule.desired_state !== "string" ||
+    typeof rule.health?.state !== "string" ||
+    (rule.health.action != null && typeof rule.health.action !== "string") ||
+    (rule.can_manage && rule.health.action === undefined) ||
+    !Array.isArray(rule.events) ||
+    !rule.events.every((event) => typeof event === "string") ||
+    typeof rule.can_manage !== "boolean"
+  )
+    throw new Error("Invalid connection rule response");
+  return rule;
+}
+
+/** One manually requested page, in rule-id order, with at most 50 rows. */
+export async function listConnectionRules(
+  projectId: string,
+  provider: ConnectionRuleProvider,
+  after: string | null,
+  signal?: AbortSignal,
+): Promise<Page<ConnectionRule>> {
+  const page = await request<Page<ConnectionRule>>(
+    projectPath(projectId, `/connections/rules${query({ provider, after, limit: PAGE })}`),
+    { signal, retryRouting: false },
+  );
+  if (
+    !page ||
+    !Array.isArray(page.data) ||
+    page.data.length > PAGE ||
+    (page.next_cursor !== null && typeof page.next_cursor !== "string")
+  )
+    throw new Error("Invalid connection rules page");
+  for (const row of page.data) {
+    const rule = validateConnectionRule(row);
+    if (rule.project_id !== projectId || rule.provider !== provider)
+      throw new Error("Unexpected connection rule");
+  }
+  return page;
+}
+
+/** Replace a rule's reply settings (owner only); rules have no Post as @omni. */
+export async function saveConnectionRuleReplySettings(
+  projectId: string,
+  ruleId: string,
+  { allow_lead_reply, ask_ticket_link }: ReplySettings,
+): Promise<ConnectionRule> {
+  return validateConnectionRule(
+    await send(
+      projectPath(projectId, `/connections/rules/${encodeURIComponent(ruleId)}/reply-settings`),
+      "PUT",
+      { allow_lead_reply, ask_ticket_link },
+    ),
+  );
+}
+
+/** Replace a Slack link's reply settings (owner only). */
+export function saveSlackReplySettings(
+  projectId: string,
+  linkId: string,
+  { allow_lead_reply, ask_ticket_link, post_as_bot }: ReplySettings,
+): Promise<SlackLink> {
+  return send(
+    projectPath(projectId, `/slack/links/${encodeURIComponent(linkId)}/reply-settings`),
+    "PUT",
+    { allow_lead_reply, ask_ticket_link, post_as_bot },
+  );
 }
 
 /** Link a Slack channel to a Factory project (owner only). */

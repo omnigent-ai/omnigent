@@ -31,6 +31,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.notification_outcomes import no_host_retry
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -47,7 +48,7 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
 )
 from omnigent.server.schemas import ErrorDetail, SessionEventInput, SessionStartupInput
-from omnigent.server.session_wake import start_session_wake
+from omnigent.server.session_wake import start_held_turn_wake
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
@@ -289,6 +290,8 @@ class StartupInputContext:
     input_created_at: int | None = None
     factory_level_cap: int | None = None
     factory_source_session_id: str | None = None
+    #: The connection delivery a saved forward's notice names.
+    factory_connection_delivery: dict[str, str] | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
     # Automation can record a sender without being a person's input.
@@ -529,8 +532,8 @@ async def deliver_turn(
 
 
 def _wake_held_turn(app: Any, inputs: ManagedStartupInputs, conv: Conversation) -> None:
-    """Start a background wake for a turn held for its sleeping host, deduped per session."""
-    start_session_wake(
+    """Start a held turn's wake with a minimum gap between attempts for its session."""
+    start_held_turn_wake(
         conv,
         app.state,
         inputs.conversations,
@@ -625,6 +628,8 @@ async def deliver_turn_result(
             ):
                 return "saved"
             if conv.host_id is None:
+                if no_host_retry.get() is not None:
+                    no_host_retry.set(True)
                 return None
             held = True
     event = SessionEventInput(
@@ -820,6 +825,7 @@ class ManagedStartupInputs:
         factory_source_session_id: str | None = None,
         delivery_claim: DeliveryClaim | None = None,
         factory_delivery: bool = False,
+        factory_connection_delivery: dict[str, str] | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -879,6 +885,7 @@ class ManagedStartupInputs:
                     factory_level_cap=factory_level_cap,
                     factory_source_session_id=factory_source_session_id,
                     factory_delivery=factory_delivery,
+                    factory_connection_delivery=factory_connection_delivery,
                 )
             }
         )
@@ -1789,6 +1796,9 @@ class ManagedStartupInputs:
                 input_created_at=item.created_at,
                 waiting_inputs=waiting_inputs,
                 factory_source_session_id=options.factory_source_session_id if options else None,
+                factory_connection_delivery=(
+                    options.factory_connection_delivery if options else None
+                ),
                 user_authored=bool(
                     options
                     and options.user_authored
