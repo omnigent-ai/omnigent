@@ -1248,9 +1248,9 @@ async def test_shared_boundary_owner_controls_private_cursor(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record_grant_read)
     assert overflow.status_code == 200, overflow.text
-    # Bob's flag on lets the project ACL read Alice's project; her flag is off, so the
-    # runtime reads it again, as on main.
-    assert len(statements) == (38 if owner_enabled else 37), statements
+    # Bob's flag on lets the project ACL read Alice's project; the runtime reuses that
+    # row rather than reading it again, so the count doesn't depend on his flag.
+    assert len(statements) == 37, statements
     assert len(grant_reads) == 2, grant_reads
     (probe_sql, _), (enrichment_sql, enrichment_parameters) = grant_reads
     assert "LIMIT" in probe_sql and "NOT IN" not in probe_sql
