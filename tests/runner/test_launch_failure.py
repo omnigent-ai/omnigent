@@ -7,6 +7,7 @@ import pytest
 from omnigent.errors import ErrorCategory
 from omnigent.llms.errors import REQUEST_SIZE_OVERFLOW_GUIDANCE
 from omnigent.runner.launch_failure import (
+    GATEWAY_CLI_VERSION_CHECK_FAILED,
     HOST_PROCESS_LIMIT,
     FailureDiagnosis,
     classify_native_turn_error,
@@ -305,6 +306,41 @@ def test_host_process_limit_output_matches_any_crash_status(exit_status: int | N
         command="claude", exit_status=exit_status, output=_PROCESS_LIMIT_OUTPUT
     )
     assert diagnosis == HOST_PROCESS_LIMIT
+
+
+# The gateway launcher's pane when its ``databricks --version`` check fails, as
+# tmux captures it: the long line wraps and the exit banner is boxed.
+_GATEWAY_VERSION_TIMEOUT_OUTPUT = (
+    "ERROR Could not parse Databricks CLI version from `databricks --version` output:\n"
+    "'<error reading version: Command '['/usr/local/bin/databricks', '--version']' timed\n"
+    " out after 10 seconds>'\n"
+    "\u256d\u2500 Error \u2500\u256e\n"
+    "\u2502 Claude Code exited with code 1 \u2502\n"
+    "Error: claude session failed to launch (exit code 1)\n"
+)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        _GATEWAY_VERSION_TIMEOUT_OUTPUT,
+        # The discovery probe timed out though a later sample printed a version.
+        "ERROR Could not parse Databricks CLI\n version from `databricks --version` output:"
+        " 'Databricks CLI v1.32.0'\nNo such file or directory",
+    ],
+)
+def test_classifies_gateway_cli_version_check_failure(output: str) -> None:
+    diagnosis = classify_terminal_failure(command="env", exit_status=1, output=output)
+    assert diagnosis == GATEWAY_CLI_VERSION_CHECK_FAILED
+    assert diagnosis.error_code == "gateway_cli_version_check_failed"
+    assert diagnosis.category is ErrorCategory.HOST
+
+
+def test_gateway_exit_without_the_version_error_keeps_its_generic_diagnosis() -> None:
+    diagnosis = classify_terminal_failure(
+        command="env", exit_status=1, output="Error: claude session failed to launch (exit code 1)"
+    )
+    assert diagnosis != GATEWAY_CLI_VERSION_CHECK_FAILED
 
 
 def test_thread_creation_denied_by_permissions_is_not_a_process_limit() -> None:
@@ -1298,6 +1334,7 @@ def test_compaction_model_failure_code_survives_its_budget_text() -> None:
         ("agent_startup_pending", "still starting"),
         ("codex_thread_not_started", "never ran"),
         ("host_process_limit", "ran out of processes"),
+        ("gateway_cli_version_check_failed", "Databricks CLI version"),
         ("codex_compaction_model_failed", "previous model"),
         ("codex_provider_auth_failed", "model provider's sign-in command"),
         ("provider_auth_failed", "didn't accept the agent's credentials"),

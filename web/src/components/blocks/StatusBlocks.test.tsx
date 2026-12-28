@@ -136,6 +136,18 @@ describe("ErrorBanner", () => {
     expect(screen.getByRole("button", { name: "Resume session" })).toBeInTheDocument();
   });
 
+  it("offers to resume a session whose launcher's Databricks CLI version check failed", () => {
+    render(
+      <ErrorBanner
+        message="The gateway launcher couldn't read the Databricks CLI version"
+        source="execution"
+        code="gateway_cli_version_check_failed"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Resume session" })).toBeInTheDocument();
+  });
+
   it("offers Retry for a send refused while the sandbox started, but not on the chat's hold notice", () => {
     const { unmount } = render(
       <ErrorBanner
@@ -329,6 +341,10 @@ describe("ErrorBanner", () => {
     [
       "host_process_limit",
       "The agent stopped because the host ran out of processes, so this turn never ran.",
+    ],
+    [
+      "gateway_cli_version_check_failed",
+      "The gateway launcher couldn't read the Databricks CLI version, so the agent never started.",
     ],
     [
       "transient_upstream_error",
