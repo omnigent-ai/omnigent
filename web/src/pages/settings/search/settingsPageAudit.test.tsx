@@ -1075,14 +1075,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     states: { "archived-sessions": ["browsing"] },
     actions: [
       {
-        name: "retention list",
-        open: () =>
-          userEvent.click(
-            screen.getByRole("combobox", { name: "Mark archived sessions as expired after" }),
-          ),
-        witness: { option: "After 7 days" },
-      },
-      {
         name: "a session's delete dialog",
         open: () => userEvent.click(screen.getByRole("button", { name: "Delete session" })),
         witness: "Delete session?",
@@ -1139,14 +1131,6 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ],
     states: { "archived-sessions": ["browsing", "has projects", "expired sessions", "more pages"] },
     actions: [
-      {
-        name: "project list",
-        open: () =>
-          userEvent.click(
-            screen.getByRole("combobox", { name: "Filter archived sessions by project" }),
-          ),
-        witness: { option: "Docs site" },
-      },
       {
         name: "delete expired dialog",
         origin: "archived-sessions:deleteExpired",

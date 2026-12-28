@@ -57,6 +57,7 @@ import {
   ComposerMenuTooltip,
 } from "@/components/composer/ComposerControls";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerFileInput } from "@/components/composer/ComposerFileInput";
 import { WorkflowDialog } from "@/components/composer/WorkflowDialog";
 import { type SavedWorkflow, useSavedWorkflows } from "@/hooks/useSavedWorkflows";
 import {
@@ -618,13 +619,16 @@ export function localMachineLabel(userAgent: string, fallback = "This machine"):
   return fallback;
 }
 
-/** Resolve this machine exactly from Electron, or conservatively from a local single-host server. */
+/** Resolve this machine exactly from Electron, or conservatively in a browser from a local single-host server. */
 export function resolveThisMachineHostId(
   desktopHostId: string | null,
   serverIsLocal: boolean,
   onlineHostIds: readonly string[],
 ): string | null {
-  if (desktopHostId !== null) return desktopHostId;
+  // The desktop shell reads this machine's host config, so its missing id means no host here.
+  if (desktopHostId !== null || isElectronShell()) return desktopHostId;
+  // A loopback dev UI that proxies to another machine's server can't vouch for its hosts.
+  if (import.meta.env.VITE_OMNIGENT_REMOTE_DEV_PROXY === "true") return null;
   return serverIsLocal && onlineHostIds.length === 1 ? onlineHostIds[0] : null;
 }
 
@@ -3062,9 +3066,6 @@ function NewChatLandingContent({
   // Declared after textareaRef so dictation can place the caret after the
   // text it inserts (and insert at the caret rather than the draft's end).
   const dictation = useDictationInsert(message, setMessage, textareaRef);
-  // The CSS max-height keeps the reference's 180px scrolling cap while the
-  // shared hook continues to grow from the one-row minimum.
-  useAutoGrowTextarea(textareaRef, message, 9);
 
   // The chip inserter comes from useMentionBrowser, set up further down.
   const attachPastedFilesRef = useRef<
@@ -6276,6 +6277,10 @@ function NewChatLandingContent({
   });
   const pendingSkillCompletion = slashCompletion.pendingCompletion;
 
+  // Measure after slash completion restores the caret. React briefly puts it at the end.
+  // CSS caps the growing textarea at 180px.
+  useAutoGrowTextarea(textareaRef, message, 9);
+
   // Always-visible skill pills for the allowlisted orchestrators, fed by
   // the same bundled-skills list as the "/" menu.
   const pillSkills =
@@ -8779,23 +8784,6 @@ function NewChatLandingContent({
                 ),
                 attachments: (
                   <>
-                    {/* Hidden file input for the attach button. */}
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      multiple
-                      accept={fileAccept}
-                      className="hidden"
-                      data-testid="new-chat-landing-file-input"
-                      onChange={(e) => {
-                        floating?.onFilePicker("closed");
-                        if (e.target.files) {
-                          addFiles(Array.from(e.target.files));
-                          // Reset so the same file can be re-selected.
-                          e.target.value = "";
-                        }
-                      }}
-                    />
                     {/* Pending attachments — image thumbnails (click to view) + file rows. */}
                     <ComposerAttachments files={files} onRemove={removeFile} />
                     {/* Rejected-attachment feedback: unsupported type or too large */}
@@ -8816,7 +8804,7 @@ function NewChatLandingContent({
               actions={{
                 leading: (
                   <>
-                    <div className="flex shrink-0 items-center">
+                    <div className="relative flex shrink-0 items-center">
                       {/* A project's Lead gets the prompt text only, so nothing attaches. */}
                       {homeProjectDraft === null && (
                         <ComposerAddMenu
@@ -8890,6 +8878,20 @@ function NewChatLandingContent({
                           }}
                         />
                       )}
+                      <ComposerFileInput
+                        ref={fileInputRef}
+                        multiple
+                        accept={fileAccept}
+                        data-testid="new-chat-landing-file-input"
+                        onChange={(e) => {
+                          floating?.onFilePicker("closed");
+                          if (e.target.files) {
+                            addFiles(Array.from(e.target.files));
+                            // Reset so the same file can be re-selected.
+                            e.target.value = "";
+                          }
+                        }}
+                      />
                     </div>
                     {/* Host chip */}
                     <MobileHeaderControlPortal sessionId={null} popoverSlot="host">

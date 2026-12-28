@@ -254,6 +254,15 @@ export function TerminalView({
     return true;
   }, []);
   const [state, setState] = useState<ConnectionState>({ kind: "connecting" });
+  // The connection state belongs to the session and terminal that produced it.
+  // A retarget resets it during render, so no effect sees the new target paired
+  // with the old target's close (a stale 4400 would mark the new host keyless).
+  const connectionTarget = `${sessionId}:${terminalId}`;
+  const [stateTarget, setStateTarget] = useState(connectionTarget);
+  if (stateTarget !== connectionTarget) {
+    setStateTarget(connectionTarget);
+    setState({ kind: "connecting" });
+  }
   const commandDrafts = useContext(ShellCommandDraftContext);
   const draftKey = `${sessionId}:${terminalId}`;
   const draft = commandDrafts?.drafts[draftKey];
@@ -397,6 +406,11 @@ export function TerminalView({
   // 4400 wrong-replica close. If keyless still fails with 4400, the host is
   // genuinely unreachable — stop retrying.
   const keylessRef = useRef(false);
+  // Reset this view's keyless fallback on a retarget, before the deferred attach
+  // reads it. The shared host-level keyless mark is kept.
+  useLayoutEffect(() => {
+    keylessRef.current = false;
+  }, [sessionId, terminalId]);
   // Bumped by every attach so an in-flight attach can tell it has been
   // superseded — a ref callback can re-run for the *same* node, which
   // leaves no other way to retire the previous attempt's async work.
