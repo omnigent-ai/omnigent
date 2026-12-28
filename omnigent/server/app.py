@@ -177,6 +177,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
+from omnigent.server.project_session_cleanup import runner_binding_project
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
@@ -3063,6 +3064,14 @@ def create_app(
         lambda: app.state.feature_flags.enabled(Feature.SAVED_MESSAGE_DELIVERY),
         "saved_message_delivery",
     )
+    conversation_store.runner_binding_project = lambda conversation, read_project: (
+        runner_binding_project(
+            getattr(app.state, "factory", None),
+            conversation,
+            refuse_missing=True,
+            read_project=read_project,
+        )
+    )
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )
@@ -3311,6 +3320,12 @@ def create_app(
                 stop_when_closed=True, context=startup_context.copy(), project_plane=True
             )
 
+    def undelivered_notices_enabled() -> bool:
+        return deployment_gate_enabled(
+            lambda: app.state.feature_flags.enabled(Feature.FACTORY_UNDELIVERED_NOTICES),
+            "factory_undelivered_notices",
+        )
+
     def build_factory_notifications(*, project_plane: bool = False) -> FactoryNotifications | None:
         """The Factory outbox worker for this plane's owned projects; None without Factory.
 
@@ -3337,6 +3352,7 @@ def create_app(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
             ),
+            undelivered_notices_enabled=undelivered_notices_enabled,
             agent_role_mentions_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
                 "factory_agent_role_mentions",
@@ -4260,6 +4276,7 @@ def create_app(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
             ),
+            undelivered_notices_enabled=undelivered_notices_enabled,
             agent_role_mentions_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
                 "factory_agent_role_mentions",

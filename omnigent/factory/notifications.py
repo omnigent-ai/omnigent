@@ -53,7 +53,7 @@ from collections.abc import (
 )
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
-from itertools import chain, groupby
+from itertools import chain, groupby, islice
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -80,6 +80,7 @@ from omnigent.factory.board_scan import (
     SYSTEM_ACTOR,
     BoardScan,
     BoardScanDelivery,
+    reminder_id,
     seconds_or_off,
 )
 from omnigent.factory.identity_store import (
@@ -123,6 +124,7 @@ from omnigent.factory.ticket_store import (
     AGENT_MENTIONS_KEY,
     BATCH_PAYLOAD_KEY,
     HANDOFF_PAYLOAD_KEY,
+    NOTICE_KEY,
     NOTIFICATION_AWAITING_WORKER,
     NOTIFICATION_BATCH_PENDING,
     NOTIFICATION_DIGEST,
@@ -133,6 +135,7 @@ from omnigent.factory.ticket_store import (
     NOTIFICATION_ROUTER_PENDING,
     NOTIFICATION_SINGLETON_PENDING,
     NOTIFICATION_SKIPPED,
+    EventActor,
     NotificationBatch,
     PendingNotification,
     Ticket,
@@ -161,6 +164,14 @@ if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime, TicketActivityChange
 
 _logger = logging.getLogger(__name__)
+
+_NOTICE_REASONS: dict[Reason, str] = {
+    "no_taker": "no available session",
+    "no_host": "no host available",
+    "expired": "notification expired",
+    "lost_access": "author lost access",
+    "relay_limit": "relay limit reached",
+}
 
 #: Failures a push expects, such as an unreachable session plane or a storage blip; the
 #: outbox delivers such an event later, so only other errors are logged with a traceback.
@@ -251,6 +262,8 @@ RELAY_LIMIT = 30
 RELAY_WINDOW_SECONDS = 3600.0
 # A separate mention window admits one last fan-out up to RELAY_LIMIT + AGENT_MENTION_LIMIT - 1.
 AGENT_MENTION_LIMIT = 3
+# Leave room for people to comment even when many roles miss a notification.
+NOTICE_COMMENT_RESERVE = 100
 # At most 32,768 timestamps remain idle per notifier until the next admission prunes them.
 # Workspaces share this cap, so one can temporarily crowd out new tickets on this notifier.
 MENTION_TICKETS_MAX = 1024
@@ -385,6 +398,12 @@ class _Plan:
 
 #: What a plan's tiers yield once they run out, unlike the None that defers to the next pass.
 _NO_TAKER: list[_Delivery] = []
+
+
+def _saved_notice_entries(event: TicketEvent | PendingNotification) -> Sequence[object]:
+    if not isinstance(event, TicketEvent):
+        return ()
+    return event.payload.get(BATCH_PAYLOAD_KEY, {}).get(NOTICE_KEY, ())
 
 
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
@@ -541,6 +560,7 @@ class FactoryNotifications:
     :param owned_projects: Resolve ownership once per distinct project each tick.
     :param batch_writes_enabled: Whether compatible readers permit new digest reservations.
     :param agent_role_mentions_enabled: Whether agents can address project roles directly.
+    :param undelivered_notices_enabled: Whether to report confirmed misses on the ticket.
     :param interval_scale: Multiplies the loop's waits between passes (``POLL_SECONDS``,
         ``DIGEST_POLL_SECONDS`` and ``LEASE_POLL_SECONDS`` together), read once per tick.
         A negative value turns delivery off: the loop runs no passes, writes no lease, and
@@ -578,6 +598,7 @@ class FactoryNotifications:
         elect_scanner: Callable[[], bool] = lambda: False,
         batch_writes_enabled: Callable[[], bool] = lambda: False,
         agent_role_mentions_enabled: Callable[[], bool] = lambda: False,
+        undelivered_notices_enabled: Callable[[], bool] = lambda: False,
         github_credential: Callable[[str | None], Awaitable[tuple[str, str | None]]] | None = None,
         interval_scale: Callable[[], float] | None = None,
         scan_interval: Callable[[], float] | None = None,
@@ -605,6 +626,7 @@ class FactoryNotifications:
         self._legacy_polling = False
         self._batch_writes_enabled = batch_writes_enabled
         self._agent_role_mentions_enabled = agent_role_mentions_enabled
+        self._undelivered_notices_enabled = undelivered_notices_enabled
         self._interval_scale = interval_scale
         # The scale read at the start of this tick; 1.0 until the first read, None when off.
         self._scale: float | None = 1.0
@@ -635,6 +657,10 @@ class FactoryNotifications:
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         self._mention_relays: OrderedDict[tuple[int, str, str], deque[float]] = OrderedDict()
         self._mention_retry_at: OrderedDict[tuple[int, str, str], tuple[int, float]] = (
+            OrderedDict()
+        )
+        # Background passes whose session reads had no principal to act as, by event or page.
+        self._principal_retry_at: OrderedDict[tuple[int, str, str], tuple[int, float]] = (
             OrderedDict()
         )
         # Each project's roles, loaded once per delivery pass.
@@ -833,7 +859,9 @@ class FactoryNotifications:
                                     if result is None:
                                         continue
                                     event, state = result
-                                    if not await self._settle_all([event], state, decision):
+                                    if not await self._settle_all(
+                                        [event], state, decision, project
+                                    ):
                                         continue
                                     if state != NOTIFICATION_DIGEST_PENDING:
                                         continue
@@ -1010,12 +1038,20 @@ class FactoryNotifications:
 
     async def _drop_lost_projects(self, resolve: ResolveProjects) -> None:
         """Recheck even quiet projects without resetting shared discovery cursors."""
-        retained = [key[1] for key in chain(self._retry_at, self._candidate_cursors, self._relays)]
+        retained = [
+            key[1]
+            for key in chain(
+                self._retry_at, self._principal_retry_at, self._candidate_cursors, self._relays
+            )
+        ]
         retained.extend(self._poll_delivery_tasks.values())
         ownership = await resolve(retained)
         for key in list(self._retry_at):
             if key[1] in ownership.not_owned:
                 self._forget_batch(key)
+        for key in list(self._principal_retry_at):
+            if key[1] in ownership.not_owned:
+                del self._principal_retry_at[key]
         for key in list(self._candidate_cursors):
             if key[1] in ownership.not_owned:
                 del self._candidate_cursors[key]
@@ -1221,6 +1257,10 @@ class FactoryNotifications:
             if opened.notification_state in DIGEST_STATES:
                 digests.append(opened)
                 continue
+            principal_key = self._singleton_retry_key(opened)
+            if self._principal_backoff_active(principal_key):
+                again = True
+                continue
             decision = Decision()
             try:
                 result = await self._event_or_backoff(project, opened, decision)
@@ -1230,6 +1270,14 @@ class FactoryNotifications:
                 # Lookup calls are spent this pass; the event stays pending, uncharged.
                 result = None
                 again = True
+            except BackgroundScopeUnavailableError as error:
+                _logger.warning(
+                    "Background principal unavailable for event %s (%s)",
+                    event.id,
+                    type(error).__name__,
+                )
+                self._defer_principal(principal_key)
+                result = None
             except EnvelopeCipherUnavailableError:
                 _logger.warning("Notification storage unavailable for event %s", event.id)
                 result = None
@@ -1239,16 +1287,29 @@ class FactoryNotifications:
             except Exception:
                 _logger.exception("Could not deliver ticket event %s", event.id)
                 result = None
+            else:
+                self._principal_retry_at.pop(principal_key, None)
             if result is None:
                 again = True
             else:
                 observed, state = result
-                await self._settle_all([observed], state, decision)
-        if digests:
+                await self._settle_all([observed], state, decision, project)
+        digest_key = (digests[0].workspace_id, digests[0].project_id, "") if digests else None
+        if digest_key is not None and self._principal_backoff_active(digest_key):
+            again = True
+        elif digest_key is not None:
             try:
                 again |= await self._digest_events(project, digests)
             except EnvelopeWorkspaceError:
                 raise
+            except BackgroundScopeUnavailableError as error:
+                _logger.warning(
+                    "Background principal unavailable for a digest page (%d events, %s)",
+                    len(digests),
+                    type(error).__name__,
+                )
+                self._defer_principal(digest_key)
+                again = True
             except (
                 SQLAlchemyError,
                 EnvelopeDecodeError,
@@ -1257,7 +1318,21 @@ class FactoryNotifications:
             ):
                 _logger.warning("Could not deliver a digest page (%d events)", len(digests))
                 again = True
+            else:
+                self._principal_retry_at.pop(digest_key, None)
         return again
+
+    def _principal_backoff_active(self, retry_key: tuple[int, str, str]) -> bool:
+        """Whether a background read that had no principal still waits out its backoff."""
+        return self._clock() < self._principal_retry_at.get(retry_key, (0, 0.0))[1]
+
+    def _defer_principal(self, retry_key: tuple[int, str, str]) -> None:
+        attempts = self._principal_retry_at.get(retry_key, (0, 0.0))[0] + 1
+        delay = retry_delay(attempts, base_seconds=RETRY_SECONDS, max_seconds=RETRY_MAX_SECONDS)
+        self._principal_retry_at[retry_key] = (attempts, self._clock() + delay)
+        self._principal_retry_at.move_to_end(retry_key)
+        if len(self._principal_retry_at) > CANDIDATE_CURSORS_MAX:
+            self._principal_retry_at.popitem(last=False)
 
     async def _event_or_backoff(
         self, project: Project, event: TicketEvent, decision: Decision | None = None
@@ -1295,24 +1370,141 @@ class FactoryNotifications:
             and self._clock() < self._retry_at.get(retry_key, (0, 0.0))[1]
         )
 
+    def _claim_notices(
+        self, event: TicketEvent, decision: Decision, missed: list[tuple[Reason, str]]
+    ) -> list[tuple[str, str, str]]:
+        # A later owner can resume a frozen route without reading the roles again.
+        if not missed:
+            return []
+        try:
+            if not self._undelivered_notices_enabled():
+                return []
+        except Exception:  # noqa: BLE001 - An optional gate must not block a delivery claim.
+            log_notice(event, "Could not check delivery notices")
+            return []
+        eligible = (
+            (role, reason, decision.role_names.get(role, role))
+            for reason, role in missed
+            if reason in _NOTICE_REASONS
+        )
+        return list(islice(eligible, AGENT_MENTION_LIMIT))
+
     async def _settle_all(
         self,
         events: Sequence[PendingNotification | TicketEvent],
         state: int,
         decision: Decision | None = None,
+        project: Project | None = None,
     ) -> bool:
         decision = decision or Decision()
+
+        def settle(event: PendingNotification | TicketEvent) -> bool:
+            if not self._runtime.tickets.set_notification_state(event, state):
+                return False
+            decision.record(event, state)
+            if state != event.notification_state and project is not None:
+                self._publish_notices(project, event, decision)
+            return True
+
         settled_all = True
         for event in events:
-            settled = await to_thread_joined(
-                self._runtime.tickets.set_notification_state, event, state
-            )
-            if not settled:
+            if not await to_thread_joined(settle, event):
                 settled_all = False
                 continue
             self._candidate_cursors.pop((event.workspace_id, event.project_id, event.id), None)
-            decision.record(event, state)
         return settled_all
+
+    def _publish_notices(
+        self,
+        project: Project,
+        event: TicketEvent | PendingNotification,
+        decision: Decision | None = None,
+        *,
+        writes_enabled: bool | None = None,
+    ) -> None:
+        """Restore one event's saved misses and append only after its settlement commits."""
+        try:
+            if event.actor.agent_id == SYSTEM_ACTOR:
+                return
+            decision = decision or Decision()
+            entries = _saved_notice_entries(event)
+            # Most settles have nothing to post; skip the flag read for them.
+            if not entries and not decision.notices:
+                return
+            if not self._undelivered_notices_enabled():
+                return
+            if entries:
+                decision = replace(
+                    decision,
+                    missed=list(decision.missed),
+                    notices=dict(decision.notices),
+                    mention_order=(
+                        list(decision.mention_order)
+                        if decision.mention_order is not None
+                        else None
+                    ),
+                    role_names=dict(decision.role_names),
+                )
+                for entry in entries:
+                    match entry:
+                        case [str() as role, str() as reason, str() as name] if (
+                            role and reason in _NOTICE_REASONS
+                        ):
+                            decision.notices.setdefault(role, reason)
+                            decision.role_names.setdefault(role, name)
+            if (
+                decision.notices
+                and (self._batch_writes_enabled() if writes_enabled is None else writes_enabled)
+                and self._runtime.enabled_for(project.user_id)
+            ):
+                self._append_notices(project, event, decision)
+        except Exception:  # noqa: BLE001 - Settlement has already committed.
+            log_notice(event, "Could not prepare delivery notices")
+
+    def _append_notices(
+        self, project: Project, event: TicketEvent | PendingNotification, decision: Decision
+    ) -> None:
+        hour = int(self._clock() // 3600)
+        notices = decision.notices
+        if decision.mention_order:
+            # The Reviewer and optional roles can report misses out of mention order.
+            explicit = {role: notices[role] for role in decision.mention_order if role in notices}
+            notices = explicit | notices
+        eligible = (
+            (role, reason) for role, reason in notices.items() if reason in _NOTICE_REASONS
+        )
+        # Each notice locks the ticket while other pushes wait for this one to finish.
+        selected = dict(islice(eligible, AGENT_MENTION_LIMIT))
+        # Reserve a slot for the event's own skipped role.
+        skipped = decision.role_id
+        if decision.reason == "relay_limit" and skipped and skipped not in selected:
+            if len(selected) == AGENT_MENTION_LIMIT:
+                selected.popitem()
+            selected[skipped] = "relay_limit"
+        for role_id, reason in selected.items():
+            name = " ".join(decision.role_names.get(role_id, "").split()) or role_id
+            event_id = reminder_id(
+                event.workspace_id,
+                project.id,
+                event.ticket_id,
+                f"{role_id}:{reason}:{hour}",
+                kind="undelivered",
+            )
+            try:
+                saved = self._runtime.tickets.append_event(
+                    project.id,
+                    event.ticket_id,
+                    kind="execution",
+                    actor=EventActor(user_id=project.user_id, agent_id=SYSTEM_ACTOR),
+                    payload={"text": f"Not delivered to {name}: {_NOTICE_REASONS[reason]}"},
+                    notification_state=NOTIFICATION_DIGEST_PENDING,
+                    event_id=event_id,
+                    ordinary_reserve=NOTICE_COMMENT_RESERVE,
+                )
+                if saved is not None:
+                    self._runtime.ticket_activity_hinted(project.id, (event.ticket_id,))
+            except Exception:  # noqa: BLE001 - A notice must never reopen a settled delivery.
+                log_notice(event, "Could not append delivery notice", role_id)
 
     def _pass_roles_for(self, project: Project) -> _HopRoles:
         """The project's roles for this delivery pass, loaded at most once."""
@@ -1993,6 +2185,12 @@ class FactoryNotifications:
             decision.reason = "lost_access"
             decision.missed.clear()
             return event, NOTIFICATION_SKIPPED
+
+        def reserve(event: TicketEvent, proposed: dict[str, Any]) -> TicketEvent | None:
+            return self._runtime.tickets.reserve_notification_route(
+                event, proposed, notices=self._claim_notices(event, decision, decision.missed)
+            )
+
         found_tier = False
         tiers = iter(plan.tiers)
         while (tier := await asyncio.to_thread(lambda: next(tiers, _NO_TAKER))) is not None:
@@ -2017,9 +2215,7 @@ class FactoryNotifications:
                 **({"router": plan.router_id} if plan.router_id else {}),
             }
             if await asyncio.to_thread(self._batch_writes_enabled):
-                reserved = await to_thread_joined(
-                    self._runtime.tickets.reserve_notification_route, event, proposed
-                )
+                reserved = await to_thread_joined(reserve, event, proposed)
                 if reserved is None:
                     return None
                 event = reserved
@@ -2230,13 +2426,25 @@ class FactoryNotifications:
             self._held_deliveries.popitem(last=False)
 
     async def _send_notice(self, event: TicketEvent, notice: _Delivery) -> None:
-        """Try *notice* about a pending *event* once, as an optional mention is tried."""
+        """Send *notice* about a pending *event* until it's delivered or refused.
+
+        A deferred or failed send waits out the retry backoff, then is tried on a later pass.
+        """
         stable_id = notice_delivery_id(event, notice.session.id)
         if stable_id in self._held_deliveries:
             return
-        taken = await self._send_mention(event, notice, stable_id)
+        # Its own key: the notice id hashes a different prefix than event and digest ids.
+        retry_key = (event.workspace_id, event.project_id, stable_id)
+        if self._clock() < self._retry_at.get(retry_key, (0, 0.0))[1]:
+            return
+        # A missed router advisory must not generate its own ticket notice.
+        taken = await self._send_mention(event, notice, stable_id, Decision())
         if taken == "cancelled":
             return
+        if taken is None:
+            self._defer_batch(retry_key)
+            return
+        self._forget_batch(retry_key)
         self._remember_held(stable_id)
         if taken:
             # Charged like a relay, so a ticket's notices share its relay budget.
@@ -2336,14 +2544,27 @@ class FactoryNotifications:
                 await asyncio.to_thread(
                     self._prefetch_sessions, project, handoff.get("pending", [])
                 )
-            recovered_state = await asyncio.to_thread(
+            writes_enabled = await asyncio.to_thread(self._batch_writes_enabled)
+            recovered = await to_thread_joined(
                 self._runtime.tickets.recover_notification_handoff,
                 event,
                 recover_state,
-                record_retry_reason=await asyncio.to_thread(self._batch_writes_enabled),
+                record_retry_reason=writes_enabled,
             )
-            if recovered_state == NOTIFICATION_SKIPPED:
-                record_skip(event, "expired")
+            if recovered is not None:
+                if recovered.state == NOTIFICATION_SKIPPED:
+                    record_skip(event, "expired")
+                if recovered.state in (
+                    NOTIFICATION_SKIPPED,
+                    NOTIFICATION_QUEUED,
+                    NOTIFICATION_AWAITING_WORKER,
+                ) and _saved_notice_entries(recovered.event):
+                    await to_thread_joined(
+                        self._publish_notices,
+                        project,
+                        recovered.event,
+                        writes_enabled=writes_enabled,
+                    )
         except EnvelopeWorkspaceError:
             raise
         except SessionLookupUnavailableError:
@@ -2810,7 +3031,8 @@ class FactoryNotifications:
                 chain(workers, fallback), router_id=router.id if router else route.get("router")
             )
 
-        mentioned = mentioned_roles(text, {role.id: role.name for role in roles.values()})
+        decision.role_names = {role.id: role.name for role in roles.values()}
+        mentioned = mentioned_roles(text, decision.role_names)
         if mentioned:
             decision.role_id = mentioned[0] if len(mentioned) == 1 else None
             sessions = [self._role_session(project, roles[role_id]) for role_id in mentioned]
@@ -2965,6 +3187,8 @@ class FactoryNotifications:
             if identity is None and len(reviewer_ids) == 1:
                 # Past the listing's first page, a single reviewer is read by id, as base does.
                 identity = self._runtime.identities.get_identity(project.id, reviewer_ids[0])
+            if identity is not None:
+                decision.role_names[identity.id] = identity.name
             first = self._role_session(project, identity)
             if first is None:
                 # The move waits for the first reviewer; the others get it in the same pass.
@@ -2993,6 +3217,7 @@ class FactoryNotifications:
         also_reviewing = self._reviewer_sessions(project, reviewer_ids[1:], load_roles)
         text = str(event.payload.get("text") or "")
         names = {role.id: role.name for role in roles.values()}
+        decision.role_names = names
         router_id = effective_router(settings, list(roles))
         from_reviewer = author in also_reviewing or (
             reviewer is not None and author == reviewer.id
@@ -3116,6 +3341,7 @@ class FactoryNotifications:
         event: TicketEvent,
         state: int | None,
         load_roles: _HopRoles,
+        decision: Decision,
         missed: list[tuple[Reason, str]],
     ) -> tuple[TicketEvent, bool, list[tuple[ProjectIdentity, str]]] | None:
         """Resolve the comment afresh without re-entering primary routing."""
@@ -3124,6 +3350,7 @@ class FactoryNotifications:
             return None
         settings = factory_settings(project.config)
         names = {role.id: role.name for role in roles.values()}
+        decision.role_names = names
         router = effective_router(settings, list(roles))
         reviewers = reviewer_identities(settings)
         author = event.actor.session_id
@@ -3147,7 +3374,8 @@ class FactoryNotifications:
             blocked.add(session)
         targets = []
         review_targets = []
-        for identity_id in mentioned_roles(text, names, strict=True):
+        decision.mention_order = mentioned_roles(text, names, strict=True)
+        for identity_id in decision.mention_order:
             role = roles[identity_id]
             session = role.active_session_id
             if identity_id == router or session in blocked:
@@ -3272,6 +3500,7 @@ class FactoryNotifications:
                 observed,
                 state,
                 self._pass_roles_for(project),
+                decision,
                 missed,
             )
         except Exception:  # noqa: BLE001 - Optional routing must preserve the primary result.
@@ -3332,7 +3561,9 @@ class FactoryNotifications:
             decision.missed.extend(missed)
             return result
         try:
-            return await self._send_mentions(observed, standalone, deliveries, result, missed)
+            return await self._send_mentions(
+                observed, standalone, deliveries, result, missed, decision
+            )
         except Exception:  # noqa: BLE001 - A claim failure cannot reopen primary delivery.
             log_notice(event, "Optional delivery failed")
             return result
@@ -3344,6 +3575,7 @@ class FactoryNotifications:
         deliveries: dict[str, _Delivery],
         result: tuple[TicketEvent, int] | None,
         missed: list[tuple[Reason, str]],
+        decision: Decision,
     ) -> tuple[TicketEvent, int] | None:
         def enabled() -> bool:
             return (
@@ -3352,11 +3584,21 @@ class FactoryNotifications:
             )
 
         save = self._runtime.tickets.save_agent_mentions
-        claimed = await to_thread_joined(save, event, list(deliveries), enabled=enabled)
+
+        def claim() -> TicketEvent | None:
+            return save(
+                event,
+                list(deliveries),
+                enabled=enabled,
+                notices=self._claim_notices(event, decision, missed),
+            )
+
+        claimed = await to_thread_joined(claim)
         if claimed is None:
             return result
         for reason, role_id in missed:
             record_miss(event, reason, role_id)
+            decision.notices[role_id] = reason
         accepted = []
         for index, (key, delivery) in enumerate(deliveries.items()):
             limited = not self._mention_allowed(event, RELAY_LIMIT + AGENT_MENTION_LIMIT - 1)
@@ -3365,9 +3607,12 @@ class FactoryNotifications:
                 if not limited and self._clock() >= event.created_at + PENDING_MAX_AGE_SECONDS:
                     stop = "expired"
                 for remaining in list(deliveries.values())[index:]:
-                    record_miss(event, stop, session_role(remaining.session))
+                    role_id = session_role(remaining.session)
+                    record_miss(event, stop, role_id)
+                    if stop and role_id:
+                        decision.notices[role_id] = stop
                 break
-            taken = await self._send_mention(event, delivery, key)
+            taken = await self._send_mention(event, delivery, key, decision)
             if taken == "cancelled":
                 break
             if taken:
@@ -3387,16 +3632,18 @@ class FactoryNotifications:
         return claimed, result[1]
 
     async def _send_mention(
-        self, event: TicketEvent, delivery: _Delivery, stable_id: str
+        self, event: TicketEvent, delivery: _Delivery, stable_id: str, decision: Decision
     ) -> bool | Literal["cancelled"] | None:
         role_id = session_role(delivery.session)
+        # A timed-out transport can finish after settlement. Only use its result if we waited.
+        misses: dict[str, Reason] = {}
         attempt = asyncio.create_task(
             observed_turn(
                 self._deliver,
                 event,
                 delivery.session,
                 delivery.text,
-                optional=True,
+                optional_misses=misses,
                 actor=TurnActor(event.actor.user_id),
                 stable_id=stable_id,
                 automatic=None,
@@ -3426,6 +3673,7 @@ class FactoryNotifications:
         finally:
             if not attempt.done():
                 attempt.cancel()
+        decision.notices.update(misses)
         if accepted is not None:
             _record_outcome("delivered" if accepted else "failed")
             if not accepted:
