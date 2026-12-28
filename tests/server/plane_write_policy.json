@@ -29,6 +29,7 @@
       "omnigent.factory.runtime:FactoryRuntime._delete_project_file_review"
     ],
     "scheduled_tasks": [
+      "omnigent.factory.beta.rule_watcher:",
       "omnigent.factory.beta.slack_link:",
       "omnigent.factory.beta.slack_manager:",
       "omnigent.factory.slack_manager_",

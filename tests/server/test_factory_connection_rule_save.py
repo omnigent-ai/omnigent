@@ -1,0 +1,245 @@
+"""Guard saving a GitHub rule: gate and Owner first, one rule per repository, one watcher."""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import replace
+from typing import Any
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from omnigent.factory.beta import rule_watcher
+from omnigent.factory.beta.connection_rule_reads import _RULE_ID_NAMESPACE
+from omnigent.factory.beta.connection_rules import ConnectionRuleStore
+from omnigent.factory.beta.kinds import DOC_KINDS
+from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.slack_trigger import ManagerPlacement, factory_target, is_rule_watcher
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.scheduled.schedule import is_trigger_automation
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
+from tests.server.test_factory_beta import ALICE, BOB
+from tests.server.test_factory_beta_slack_link import _features
+from tests.server.test_factory_beta_slack_link import make as make
+
+REPOSITORY_ID = 1296269
+
+
+def _body(request_key: str = "save-1", repository: str = "example/widgets", **changes: Any):
+    return {
+        "request_key": request_key,
+        "provider": "github",
+        "provider_instance": "github.com",
+        "source_scope": {"repository_id": REPOSITORY_ID, "repository": repository},
+        "connection_ref": "octo",
+        "events": ["issue_opened"],
+        **changes,
+    }
+
+
+async def rule_project(make: Any, db_uri: str) -> tuple[FastAPI, httpx.AsyncClient, str]:
+    """A Factory project whose Lead runs on the Owner's connected host, with its agent set."""
+    app, client, project, _ = await make(
+        "factory", opted_in=True, people=True, executor={"config": {"harness": "claude-native"}}
+    )
+    factory = app.state.factory
+    lead = factory.live_router_session(factory.project(project))
+    projects = SqlAlchemyProjectStore(db_uri)
+    entity = projects.get(project, user_id=ALICE)
+    assert entity is not None and lead is not None
+    projects.update(project, user_id=ALICE, config={**entity.config, "agent_id": lead.agent_id})
+    return app, client, project
+
+
+async def save(
+    client: httpx.AsyncClient, project: str, body: dict[str, Any], user: str = ALICE
+) -> httpx.Response:
+    url = f"/v1/projects/{project}/connections/rules"
+    return await client.post(url, json=body, headers={"X-Forwarded-Email": user})
+
+
+def watchers(app: FastAPI) -> list[Any]:
+    return [task for task in app.state.scheduled_task_store.list() if is_rule_watcher(task.prompt)]
+
+
+@pytest.mark.asyncio
+async def test_the_owner_saves_a_rule_whose_watcher_continues_beside_the_lead(
+    make: Any, db_uri: str
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    factory = app.state.factory
+    forged = {"created_by": BOB, "account_ref": {"principal_user_id": BOB}}
+    response = await save(client, project, _body(**forged))
+    assert response.status_code == 200, response.text
+    rule = ConnectionRuleStore(factory.beta).get(project, response.json()["id"])
+    assert rule is not None
+    # One source holds one rule: its id comes from GitHub's stable repository id.
+    key = f"github:{REPOSITORY_ID}"
+    assert (rule.scope_key, rule.created_by, rule.account_ref.principal_user_id) == (
+        key,
+        ALICE,
+        ALICE,
+    )
+    assert rule.id == uuid.uuid5(_RULE_ID_NAMESPACE, f"{project}/github.com/{key}").hex
+    [task] = watchers(app)
+    assert (rule.manager_task_id, rule.manager_operation) == (task.id, None)
+    expected = rule_watcher.rule_watcher_configuration(
+        project, rule.id, "example/widgets", "issue_opened"
+    )
+    assert {name: getattr(task, name) for name in expected} == expected
+    # Hourly, and a run due while the last one still works is skipped rather than stacked.
+    assert (task.rrule, task.overlap_mode) == ("FREQ=MINUTELY;INTERVAL=60", "skip")
+    assert factory_target(task.prompt) == (project, rule.id)
+    # Hourly and staggered like a scheduled automation, not polled like a trigger.
+    assert not is_trigger_automation(task)
+    lead = factory.live_router_session(factory.project(project))
+    assert (task.state, task.project_id, task.permission_mode) == ("active", None, None)
+    assert task.host_id == lead.host_id and task.session_id is not None
+    # With no saved mode it runs as Slack's manager does: a reviewer answers its approvals.
+    session = factory.conversation_store.get_conversation(task.session_id)
+    assert session.terminal_launch_args == PERMISSION_LAUNCH_ARGS["claude-native"]["auto"]
+    assert response.json()["health"]["state"] == "healthy"
+
+
+@pytest.mark.asyncio
+async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    factory = app.state.factory
+    tasks = app.state.scheduled_task_store
+    rules = ConnectionRuleStore(factory.beta)
+    create = tasks.create
+    failures = [RuntimeError("Synthetic task store outage")]
+
+    def first_create_fails(*args: Any, **kwargs: Any) -> Any:
+        if failures:
+            raise failures.pop()
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(tasks, "create", first_create_fails)
+    with pytest.raises(RuntimeError):
+        await save(client, project, _body())
+    [partial] = rules.list_by_project(project).items
+    reserved = rule_watcher._reserved_task(partial)
+    assert reserved is not None and partial.manager_task_id is None
+    # A retry finishes the stopped start with its reserved watcher, and later ones change nothing.
+    for _ in range(2):
+        response = await save(client, project, _body())
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == partial.id
+    assert [task.id for task in watchers(app)] == [reserved]
+
+    # A duplicate start that runs while the first is creating the watcher shares it.
+    other = 1296270
+    second = uuid.uuid5(_RULE_ID_NAMESPACE, f"{project}/github.com/github:{other}").hex
+    duplicate: list[Any] = []
+    placement = await factory.slack_manager_check_host(ALICE, None, project, "connected_host")
+
+    def duplicate_starts_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        if not duplicate:
+            duplicate.append(None)
+            stored = rules.get(project, second)
+            assert stored is not None
+            entity = factory.project(project)
+            agent = entity.config["agent_id"]
+            duplicate[0] = rule_watcher.start_rule_watcher(
+                factory, entity, stored, agent, placement
+            )
+        return create(*args, **kwargs)
+
+    monkeypatch.setattr(tasks, "create", duplicate_starts_meanwhile)
+    scope = {"repository_id": other, "repository": "example/gadgets"}
+    for _ in range(2):
+        response = await save(client, project, _body("save-2", source_scope=scope))
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == second
+    assert [task.id for task in watchers(app) if task.id != reserved] == [
+        duplicate[0].manager_task_id
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closed", ["factory_off", "manager"])
+async def test_a_closed_gate_or_a_manager_reads_and_saves_nothing(
+    make: Any, db_uri: str, closed: str
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    if closed == "factory_off":
+        _features(app, "-factory")
+    else:
+        entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+        assert entity is not None
+        SqlProjectShareProvider(db_uri).grant(entity, BOB, LEVEL_MANAGE, actor=ALICE)
+    with recorded_statements(db_uri) as statements:
+        response = await save(client, project, _body(), BOB if closed == "manager" else ALICE)
+    assert response.status_code == 404, response.text
+    # With Factory off nothing is read; a Manager's request stops before any beta read.
+    read = statements if closed == "factory_off" else [s for s in statements if "beta_" in s]
+    assert read == []
+    assert watchers(app) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "second",
+    [
+        pytest.param({"request_key": "save-2"}, id="another-key"),
+        pytest.param({"request_key": "save-2", "repository": "example/renamed"}, id="renamed"),
+        pytest.param({"request_key": "save-2", "repository": "Example/Widgets"}, id="mixed-case"),
+        pytest.param({"request_key": "save-2", "paused": True}, id="paused"),
+    ],
+)
+async def test_one_repository_holds_one_rule(
+    make: Any, db_uri: str, second: dict[str, Any]
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    first = await save(client, project, _body())
+    assert first.status_code == 200, first.text
+    rules = ConnectionRuleStore(app.state.factory.beta)
+    if second.get("paused"):
+        stored = rules.get(project, first.json()["id"])
+        assert stored is not None
+        paused = replace(stored, desired_state="paused", revision=stored.revision + 1)
+        assert rules.put(paused, expected_revision=stored.revision)
+    changes = {name: value for name, value in second.items() if name != "paused"}
+    response = await save(client, project, _body(**changes))
+    assert response.status_code == 409, response.text
+    assert len(rules.list_by_project(project).items) == len(watchers(app)) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_rule_cap_stops_a_new_repository_before_a_watcher(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    monkeypatch.setitem(DOC_KINDS, "connection_rule", replace(DOC_KINDS["connection_rule"], cap=1))
+    assert (await save(client, project, _body())).status_code == 200
+    scope = {"repository_id": 1296270, "repository": "example/gadgets"}
+    response = await save(client, project, _body("save-2", source_scope=scope))
+    assert response.status_code == 409, response.text
+    assert len(watchers(app)) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "placement",
+    [None, ManagerPlacement(execution_target="managed_sandbox")],
+    ids=["no-lead", "sandbox-lead"],
+)
+async def test_a_watcher_with_no_place_to_run_saves_nothing(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, placement: Any
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+
+    async def place(*_: Any) -> Any:
+        return placement
+
+    monkeypatch.setattr(app.state.factory, "slack_manager_check_host", place)
+    response = await save(client, project, _body())
+    assert response.status_code == 409, response.text
+    assert ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items == []
+    assert watchers(app) == []

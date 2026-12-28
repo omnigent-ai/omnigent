@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.project_settings import factory_enabled
-from omnigent.factory.slack_trigger import factory_target
+from omnigent.factory.slack_trigger import factory_target, is_rule_watcher
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -75,16 +75,16 @@ async def manager_fire_preflight(
     if manager_poll_held(app_state, task):
         return None, ("Factory is disabled; this run was skipped.", "factory_disabled")
     factory = app_state.factory
+    rule = is_rule_watcher(task.prompt)
+    code = "factory_rule_watcher_unavailable" if rule else "factory_slack_binding_unavailable"
     project = await asyncio.to_thread(factory.project, target[0], refresh_gate=False)
     if (
         project is None
         or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
         or not factory_enabled(project.config)
     ):
-        return None, (
-            "The Slack link or project is unavailable.",
-            "factory_slack_binding_unavailable",
-        )
+        what = "connection rule" if rule else "Slack link"
+        return None, (f"The {what} or project is unavailable.", code)
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (
@@ -95,8 +95,9 @@ async def manager_fire_preflight(
     loaded: dict[str, Any] = {}
     problem = await asyncio.to_thread(preflight, tasks, task, target, loaded=loaded)
     if problem is not None:
-        _logger.warning("scheduled fire: Slack manager %s did not run: %s", task.id, problem)
-        return None, (problem, "factory_slack_binding_unavailable")
+        manager = "Rule watcher" if rule else "Slack manager"
+        _logger.warning("scheduled fire: %s %s did not run: %s", manager, task.id, problem)
+        return None, (problem, code)
     publish_manager_checkpoint(app_state, task, loaded.get("binding"))
     return project, None
 
@@ -168,6 +169,11 @@ def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
     return factory
 
 
+def _marker_target(task: ScheduledTask) -> tuple[str, str] | None:
+    """The Slack link whose first-start marker *task* reads; a rule's watcher has none."""
+    return None if is_rule_watcher(task.prompt) else factory_target(task.prompt)
+
+
 async def initializing_first_start_retry(
     app_state: Any, task: ScheduledTask, *, preflight: bool = False
 ) -> bool:
@@ -175,7 +181,7 @@ async def initializing_first_start_retry(
 
     *preflight* reuses this run's preflight read of the marker instead of reading it again.
     """
-    target = factory_target(task.prompt)
+    target = _marker_target(task)
     factory = manager_factory(app_state, task)
     if target is None or factory is None or factory.slack_manager_first_start is None:
         return False
@@ -207,7 +213,7 @@ async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason
     """Keep why the marked first start gave up, so the watcher reports it while it waits."""
     from omnigent.factory.beta.watcher_health import START_FAILURE_FIELD
 
-    target = factory_target(task.prompt)
+    target = _marker_target(task)
     factory = manager_factory(app_state, task)
     if target is None or factory is None or factory.slack_manager_first_start is None:
         return
@@ -219,7 +225,7 @@ async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> Non
     """Drop the first-start marker once the first prompt is accepted; a record stays."""
     from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD, START_FAILURE_FIELD
 
-    target = factory_target(task.prompt)
+    target = _marker_target(task)
     factory = manager_factory(app_state, task)
     if target is None or factory is None or factory.slack_manager_first_start is None:
         return
