@@ -401,6 +401,10 @@ _CODEX_BUDGET_EXHAUSTED_HINT = (
     "The model gateway refused this request because a budget or rate limit was reached. "
     "Signing in again will not fix it: ask a workspace admin to raise the limit, or switch models."
 )
+_CODEX_GATEWAY_ACCESS_HINT = (
+    "The model gateway rejected this request. Sign in again, or ask a workspace admin "
+    "whether you have access to this model."
+)
 
 
 @dataclass
@@ -1817,14 +1821,26 @@ def _gateway_rejection_from_retry(params: _JsonObject) -> _CodexTerminalError | 
     payload = params.get("error")
     if not isinstance(payload, dict):
         return None
-    if http_status_from_error_info(payload.get("codexErrorInfo")) not in _CODEX_AUTH_HTTP_STATUS:
+    status = http_status_from_error_info(payload.get("codexErrorInfo"))
+    if status not in _CODEX_AUTH_HTTP_STATUS:
         return None
-    message = _error_payload_message(payload)
+    # On a retry ``message`` is Codex's "Reconnecting..." banner; the gateway's
+    # own explanation is in ``additionalDetails``.
+    details = payload.get("additionalDetails")
+    message = (
+        details.strip()
+        if isinstance(details, str) and details.strip()
+        else _error_payload_message(payload)
+    )
     if any(fragment in message.lower() for fragment in _CODEX_BUDGET_EXHAUSTED_FRAGMENTS):
         return _CodexTerminalError(
             message=f"{message}\n\n{_CODEX_BUDGET_EXHAUSTED_HINT}", kind=_CODEX_ERROR_KIND_GENERIC
         )
-    return _CodexTerminalError(message=message, kind=_classify_codex_error(payload, message))
+    # Classify from the status found above: the classifier reads only a top-level one.
+    kind = _classify_codex_error({"codexErrorInfo": {"httpStatusCode": status}}, message)
+    if kind == _CODEX_ERROR_KIND_AUTH:
+        message = f"{message}\n\n{_CODEX_GATEWAY_ACCESS_HINT}"
+    return _CodexTerminalError(message=message, kind=kind)
 
 
 def _terminal_error_from_notification(params: _JsonObject) -> _CodexTerminalError | None:
@@ -5442,7 +5458,7 @@ async def _maybe_fail_turn_on_certificate_failure(
             )
         except Exception:  # the failure is surfaced either way.
             _logger.warning(
-                "Codex turn interrupt after a certificate failure failed", exc_info=True
+                "Codex turn interrupt for a doomed retrying turn failed", exc_info=True
             )
     clear_active_turn_id_if_matches(bridge_dir, turn_id)
     if failure is not None:

@@ -1768,7 +1768,10 @@ async def test_handle_event_fails_retrying_turn_on_gateway_budget_403(tmp_path: 
         model="gpt-5",
     )
     params = _connection_retry_params(http_status=403)
-    params["error"]["message"] = "PERMISSION_DENIED: Endpoint gpt-5 has reached its limit"
+    # Codex keeps its banner in ``message``; the gateway's text is in ``additionalDetails``.
+    params["error"]["additionalDetails"] = (
+        "PERMISSION_DENIED: Endpoint gpt-5 has reached its limit"
+    )
 
     await fwd._handle_event(
         client,  # type: ignore[arg-type]
@@ -1790,7 +1793,78 @@ async def test_handle_event_fails_retrying_turn_on_gateway_budget_403(tmp_path: 
     assert "reauth_required" not in body["data"]
     output = body["data"]["output"]
     assert output.startswith("PERMISSION_DENIED: Endpoint gpt-5 has reached its limit")
+    assert "Reconnecting" not in output
     assert "budget or rate limit was reached" in output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("http_status", "details"),
+    [(401, "Unauthorized: invalid token"), (403, "PERMISSION_DENIED: no access to endpoint")],
+)
+async def test_handle_event_fails_retrying_turn_on_gateway_401_or_403(
+    tmp_path: Path, http_status: int, details: str
+) -> None:
+    """A 401 or plain 403 retry fails the turn at once with a sign-in and access hint."""
+    client = _RecordingClient()
+    codex_client = _InterruptRecordingCodexClient()
+    _seed_active_turn(tmp_path, "turn_123")
+    params = _connection_retry_params(http_status=http_status)
+    params["error"]["additionalDetails"] = details
+
+    await fwd._handle_event(
+        client,  # type: ignore[arg-type]
+        session_id="conv_x",
+        bridge_dir=tmp_path,
+        event={"method": "error", "params": params},
+        usage_coalescer=fwd._SessionUsageCoalescer(client, "conv_x"),  # type: ignore[arg-type]
+        elicitation_tracker=fwd._CodexElicitationTaskTracker(),
+        expected_thread_id="thread_123",
+        codex_client=codex_client,  # type: ignore[arg-type]
+        forwarder_state=fwd._CodexForwarderState(
+            parent_session_id="conv_x",
+            codex_client=codex_client,  # type: ignore[arg-type]
+            model="gpt-5",
+        ),
+    )
+
+    assert codex_client.requests == [
+        ("turn/interrupt", {"threadId": "thread_123", "turnId": "turn_123"})
+    ]
+    [(_url, body)] = client.posts
+    assert body["data"]["status"] == "failed"
+    assert body["data"]["reauth_required"] is True
+    output = body["data"]["output"]
+    assert output.startswith(details)
+    assert fwd._CODEX_GATEWAY_ACCESS_HINT in output
+    assert "budget" not in output
+
+
+@pytest.mark.asyncio
+async def test_handle_event_leaves_gateway_429_retry_to_codex(tmp_path: Path) -> None:
+    """A 429 can clear on its own, so the retry is left to Codex."""
+    client = _RecordingClient()
+    codex_client = _InterruptRecordingCodexClient()
+    _seed_active_turn(tmp_path, "turn_123")
+
+    await fwd._handle_event(
+        client,  # type: ignore[arg-type]
+        session_id="conv_x",
+        bridge_dir=tmp_path,
+        event={"method": "error", "params": _connection_retry_params(http_status=429)},
+        usage_coalescer=fwd._SessionUsageCoalescer(client, "conv_x"),  # type: ignore[arg-type]
+        elicitation_tracker=fwd._CodexElicitationTaskTracker(),
+        expected_thread_id="thread_123",
+        codex_client=codex_client,  # type: ignore[arg-type]
+        forwarder_state=fwd._CodexForwarderState(
+            parent_session_id="conv_x",
+            codex_client=codex_client,  # type: ignore[arg-type]
+            model="gpt-5",
+        ),
+    )
+
+    assert codex_client.requests == []
+    assert client.posts == []
 
 
 @pytest.mark.asyncio
