@@ -5598,7 +5598,7 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
         patch("omnigent.inner.pi_executor._find_pi_cli", return_value=str(pi_binary)),
         patch(
             "omnigent.inner._proc.run_isolated",
-            return_value=SimpleNamespace(stdout="0.80.4\n", stderr=""),
+            return_value=SimpleNamespace(stdout="0.80.4\n", stderr="", returncode=0),
         ) as probe,
     ):
         executor = PiExecutor(
@@ -5611,6 +5611,8 @@ def test_pi_sandbox_launcher_policy_carries_spawn_env_allowlist(
         ["/fake/launcher", "--version"],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=5.0,
         env=probe_env,
         cwd=str(tmp_path),
