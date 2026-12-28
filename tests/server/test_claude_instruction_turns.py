@@ -48,7 +48,8 @@ def _where_work_waits() -> str:
     frames = (
         getattr(work, "cr_frame", None) or getattr(work, "ag_frame", None)
         for work in gc.get_objects()
-        if isinstance(work, (types.CoroutineType, types.AsyncGeneratorType))
+        # An exact type check, since isinstance on a dead weakref proxy raises.
+        if type(work) in (types.CoroutineType, types.AsyncGeneratorType)
     )
     suspended = sorted(
         place(frame)
