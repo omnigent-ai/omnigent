@@ -138,6 +138,7 @@ def test_removal_delivery_stays_retryable_until_completed(
         "undelivered",
         "restart",
         "clear",
+        "retired-before-claim",
         "relaunch",
         "revert",
         "revert-after-consumed",
@@ -156,6 +157,7 @@ async def test_hidden_update_lifecycle(
     monkeypatch.setattr("omnigent.harnesses.devin_native.bridge._BRIDGE_ROOT", tmp_path / "devin")
     for state in ("_latest", "_given", "_pending"):
         monkeypatch.setattr(instructions, state, {})
+    monkeypatch.setattr(instructions, "_retired", set())
     old_text = "Old mandate. 日本語"
     new_text = "New mandate. 日本語 <guidance>✓</guidance>" * 300
     store = SqlAlchemyConversationStore(db_uri)
@@ -216,7 +218,26 @@ async def test_hidden_update_lifecycle(
 
             instructions.remember_session_instructions(session_id, old_text)
             instructions.remember_given_instructions(session_id, old_text)
-            if mode == "clear":
+            if mode == "retired-before-claim":
+                from omnigent.runtime.host_restart import HostRestartNotices
+
+                source = session_id
+                suspended, release = asyncio.Event(), asyncio.Event()
+                apply = HostRestartNotices.apply
+
+                async def hold_before_claim(
+                    notices: Any, conversation_id: str, *args: Any, **kwargs: Any
+                ) -> Any:
+                    if conversation_id == source:
+                        suspended.set()
+                        await release.wait()
+                    return await apply(notices, conversation_id, *args, **kwargs)
+
+                monkeypatch.setattr(HostRestartNotices, "apply", hold_before_claim)
+                await refresh(new_text)
+                source_turn = asyncio.create_task(turn())
+                await asyncio.wait_for(suspended.wait(), timeout=10)
+            if mode in {"clear", "retired-before-claim"}:
                 registry.terminal_registry._by_conversation[session_id] = {
                     ("claude", "main"): make_test_terminal_instance("claude", "main", tmp_path)
                 }
@@ -224,6 +245,9 @@ async def test_hidden_update_lifecycle(
                 target = store.create_conversation(
                     agent_id="a" * 32, labels={bridge.BRIDGE_ID_LABEL_KEY: bridge_id}
                 ).id
+                if mode == "retired-before-claim":
+                    instructions.remember_given_instructions(target, old_text)
+                    instructions.transfer_session_instructions(target, source)
                 moved = await client.post(
                     f"/v1/sessions/{session_id}/resources/terminals/terminal_claude_main/transfer",
                     json={"target_session_id": target},
@@ -231,6 +255,25 @@ async def test_hidden_update_lifecycle(
                 assert moved.status_code == 200
                 session_id = target
                 bridge.write_active_session_id(bridge_dir, target)
+                if mode == "retired-before-claim":
+                    try:
+                        await refresh("Newest mandate.")
+                        await turn()
+                        assert instructions._given[target] == "Newest mandate."
+                    finally:
+                        release.set()
+                        await source_turn
+                    for name in (
+                        bridge.CLAUDE_INSTRUCTIONS_UPDATE_FILE,
+                        bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
+                    ):
+                        assert (bridge_dir / name).read_text().endswith("Newest mandate.")
+                    assert instructions._given[source] == old_text
+                    assert source not in instructions._pending
+                    deleted = await client.delete(f"/v1/sessions/{source}")
+                    assert deleted.status_code == 200
+                    assert instructions.claim_instructions_publication(source) > 0
+                    return
                 await turn()
                 assert context("instructions-update") == context("startup-context") == ""
             await refresh(new_text)

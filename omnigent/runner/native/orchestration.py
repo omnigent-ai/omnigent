@@ -11932,7 +11932,7 @@ async def _auto_create_claude_terminal(
             await asyncio.to_thread(ClaudeDebugLogFollower(bridge_dir).close, session_id)
         raise
     # Recorded before the barrier await, so a cancelled launch keeps its record.
-    remember_given_instructions(session_id, given_project_instructions)
+    remember_given_instructions(session_id, given_project_instructions, launched=True)
     # Older in-flight publications to this bridge are skipped, so none can land after the launch.
     await to_thread_joined(
         advance_publication_barrier,
