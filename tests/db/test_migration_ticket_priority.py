@@ -22,6 +22,8 @@ from tests._helpers.statements import recorded_statements
 
 _PREVIOUS = "3fd1939f09ed"
 _REVISION = "0d7f9b3e6a21"
+_HOST_INDEX_REVISION = "28eafbe861ff"
+_MERGE_REVISION = "ca0c0455121a"
 _TABLE = "project_tickets"
 _INDEX = "ix_project_tickets_stage_priority"
 _INDEX_COLUMNS = ["workspace_id", "project_id", "stage_id", "priority", "created_at", "id"]
@@ -205,7 +207,7 @@ def test_d1_upgrade_reruns_after_a_lost_stamp(tmp_path: Path) -> None:
 
 def test_orm_insert_priority_uses_one_statement(previous_revision_engine: sa.Engine) -> None:
     engine = previous_revision_engine
-    _migrate(engine, "upgrade", "head")
+    _migrate(engine, "upgrade", _REVISION)
     ticket = SqlProjectTicket(
         workspace_id=0,
         project_id="1" * 32,
@@ -344,3 +346,38 @@ def test_sqlite_priority_rejects_absent_or_noninteger_values(
         connection.execute(
             sa.text("UPDATE project_tickets SET priority = :value"), {"value": value}
         )
+
+
+@pytest.mark.parametrize(
+    "starting_revision",
+    [_PREVIOUS, _REVISION, _HOST_INDEX_REVISION],
+    ids=["before-both", "ticket-priority-branch", "host-index-branch"],
+)
+def test_merge_reconciles_ticket_priority_and_host_index_branches(
+    tmp_path: Path, starting_revision: str
+) -> None:
+    """A database on either branch, or neither, gains both schemas and one version row."""
+    root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
+    if sa.engine.make_url(root_uri or "sqlite://").get_backend_name() == "cockroachdb":
+        pytest.skip("CockroachDB bootstraps from metadata, not historical DDL")
+    with scratch_migration_engine(
+        tmp_path / "merge.db", starting_revision, root_uri=root_uri
+    ) as engine:
+        _migrate(engine, "upgrade", _MERGE_REVISION)
+
+        inspector = sa.inspect(engine)
+        assert "priority" in {c["name"] for c in inspector.get_columns(_TABLE)}
+        assert _INDEX in {i["name"] for i in inspector.get_indexes(_TABLE)}
+        assert "ix_scheduled_tasks_host_id" in {
+            i["name"] for i in inspector.get_indexes("scheduled_tasks")
+        }
+        with engine.connect() as connection:
+            assert connection.execute(
+                sa.text("SELECT version_num FROM alembic_version")
+            ).scalars().all() == [_MERGE_REVISION]
+
+        _migrate(engine, "downgrade", _REVISION)
+        with engine.connect() as connection:
+            assert set(
+                connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalars()
+            ) == {_REVISION, _HOST_INDEX_REVISION}
