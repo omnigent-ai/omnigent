@@ -20,6 +20,7 @@ from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.slack_trigger import ManagerPlacement, factory_target, is_rule_watcher
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
 from omnigent.server.scheduled.schedule import is_trigger_automation
 from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -337,18 +338,25 @@ async def test_a_server_without_automations_keeps_the_rule_and_answers_409(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("agent", ["missing", "another-users"])
-async def test_an_unusable_project_agent_saves_nothing(make: Any, db_uri: str, agent: str) -> None:
+@pytest.mark.parametrize(
+    ("agent", "status"),
+    [("missing", 404), ("another-users", 404), ("proactive", 400), ("disabled", 409)],
+)
+async def test_an_unusable_project_agent_saves_nothing(
+    make: Any, db_uri: str, agent: str, status: int
+) -> None:
     app, client, project = await rule_project(make, db_uri)
     projects, agents = SqlAlchemyProjectStore(db_uri), app.state.agent_store
     entity = projects.get(project, user_id=ALICE)
     assert entity is not None
-    configured = uuid.uuid4().hex
+    lead = agents.get(entity.config["agent_id"])
+    named = {"proactive": PROACTIVE_AGENT_ID, "disabled": lead.id}
+    configured = named.get(agent, uuid.uuid4().hex)
     if agent == "another-users":
-        lead = agents.get(entity.config["agent_id"])
         configured = agents.create_user_agent(configured, lead.name, lead.bundle_location, BOB).id
+    app.state.suppressed_agent_names = frozenset({lead.name} if agent == "disabled" else ())
     projects.update(project, user_id=ALICE, config={**entity.config, "agent_id": configured})
     response = await save(client, project, _body())
-    assert response.status_code == 404, response.text
+    assert response.status_code == status, response.text
     assert ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items == []
     assert app.state.scheduled_task_store.list() == []

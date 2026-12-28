@@ -46,6 +46,7 @@ from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.routes._session_create_validation import validate_session_agent
 from omnigent.server.routes.scheduled_task_permissions import (
     scheduled_task_owner_id,
@@ -397,14 +398,20 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 "Choose the project's agent before adding a connection",
                 code=ErrorCode.CONFLICT,
             )
-        # A missing or inaccessible agent is refused before the rule or its task is stored.
-        await validate_session_agent(
+        # Refuse an agent Slack's watcher would refuse, before the rule or its task is stored.
+        reject_proactive_agent_id(agent_id)
+        agent = await validate_session_agent(
             user_id=caller.user_id,
             agent_id=agent_id,
             agent_store=request.app.state.agent_store,
             permission_store=request.app.state.permission_store,
             conversation_store=factory.conversation_store,
         )
+        if agent.name in getattr(request.app.state, "suppressed_agent_names", ()):
+            raise OmnigentError(
+                "The project agent is disabled. Choose an enabled project agent.",
+                code=ErrorCode.CONFLICT,
+            )
         placement = await _watcher_placement(factory, caller)
         saved = await factory.slack_manager_executor.run(
             _save_rule, factory, caller.project, rule, agent_id, placement

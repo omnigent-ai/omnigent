@@ -91,7 +91,7 @@ async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "closed", ["factory_off", "owner_off", "another_owner", "rule_paused", "edited"]
+    "closed", ["factory_off", "owner_off", "another_owner", "rule_paused", "edited", "retargeted"]
 )
 async def test_a_closed_gate_or_paused_rule_runs_no_turn_and_writes_no_session(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, closed: str
@@ -114,6 +114,9 @@ async def test_a_closed_gate_or_paused_rule_runs_no_turn_and_writes_no_session(
         task = app.state.scheduled_task_store.get(task.id)
     elif closed == "edited":
         task = app.state.scheduled_task_store.update(task.id, rrule="FREQ=MINUTELY;INTERVAL=5")
+    elif closed == "retargeted":
+        # The session's target label names another connection's watcher.
+        factory.conversation_store.set_labels(task.session_id, {MANAGER_TARGET_LABEL: "p:r"})
     else:
         rules = ConnectionRuleStore(factory.beta)
         [rule] = rules.list_by_project(project).items
