@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.reply_settings import REPLIES_OFF, reply_settings
@@ -93,6 +93,7 @@ def forwarding_destination(
     :param message: The sender's text, which a connection rule's forward checks.
     """
     from omnigent.factory.beta.connection_forwarding import rule_forward, watched_rule
+    from omnigent.factory.beta.rule_watcher import ISSUE_OPENED, rule_watcher_configuration
     from omnigent.factory.beta.slack_link import claimed_binding, record
 
     task_id = source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
@@ -110,7 +111,7 @@ def forwarding_destination(
     if target is None and not marked:
         return None
 
-    def refuse() -> None:
+    def refuse() -> NoReturn:
         raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
 
     if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
@@ -129,7 +130,7 @@ def forwarding_destination(
         or (marked is not None and marked != label)
     ):
         refuse()
-    assert task is not None and target is not None
+    assert task is not None and target is not None and label is not None
     project = factory.project(target.project_id, refresh_gate=False)
     if (
         project is None
@@ -149,19 +150,19 @@ def forwarding_destination(
     if target.kind == "slack_binding":
         # These are the only beta reads on a missing binding or stolen claim.
         binding = claimed_binding(factory.beta, project.id, target.connection_id, task.id)
-        canonical = (
-            manager_configuration(project.id, target.connection_id, binding["channel_id"])
-            if binding is not None
-            else None
+        if binding is None:
+            refuse()
+        canonical = manager_configuration(project.id, target.connection_id, binding["channel_id"])
+    elif target.kind == "connection_rule" and target.provider == "github":
+        rule = watched_rule(factory, project.id, target.connection_id, task.id)
+        if rule is None:
+            refuse()
+        canonical = rule_watcher_configuration(
+            project.id, rule.id, rule.source_scope["repository"], ISSUE_OPENED
         )
     else:
-        rule = watched_rule(factory, project.id, target.connection_id, task.id)
-        # No canonical rule watcher configuration exists yet; until one does, only the
-        # watcher's header, kind, session mode and state are checked.
-        canonical = None
-    if (binding is None and rule is None) or not watcher_matches(
-        task, target, canonical=canonical
-    ):
+        refuse()
+    if not watcher_matches(task, target, canonical=canonical):
         refuse()
     conversations = factory.conversation_store
     if conversations is None:

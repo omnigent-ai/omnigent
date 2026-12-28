@@ -311,8 +311,9 @@ DOC_KINDS: dict[str, DocKind] = {
         max_decoded_bytes=DELIVERY_BACKLOG_MAX_BYTES,
     ),
     # Each forwarded connection event, then each hour's forward counts for the project and
-    # for each rule. At 60 forwards an hour, 8 days of records and 2 days of counters
-    # come to about 14,400, under half of the cap.
+    # for each rule. The purge drops a document the day after its TTL ends, so at 60 forwards
+    # an hour, up to 8 days of records and 2 days of counters come to about 14,400, under half
+    # of the cap.
     "connection_forward": DocKind(
         code=129,
         cap=32_000,

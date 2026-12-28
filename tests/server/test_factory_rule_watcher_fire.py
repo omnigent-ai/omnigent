@@ -14,6 +14,7 @@ from omnigent.db.db_models import SqlScheduledTask
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import slack_trigger
+from omnigent.factory.beta import slack_forwarding
 from omnigent.factory.beta.connection_rules import ConnectionRuleStore
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_destination
@@ -55,8 +56,10 @@ def _base_watcher_target(prompt: str) -> WatcherTarget | None:
 
 
 def _on_an_older_server(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The fire and forward checks recognize a manager through slack_trigger's parser.
+    # The fire check recognizes a manager through slack_trigger's parser, the forward check
+    # through slack_forwarding's.
     monkeypatch.setattr(slack_trigger, "watcher_target", _base_watcher_target)
+    monkeypatch.setattr(slack_forwarding, "watcher_target", _base_watcher_target)
 
 
 async def rule_watcher(make: Any, db_uri: str) -> tuple[Any, str, Any]:
@@ -207,7 +210,7 @@ async def test_an_older_server_skips_the_watcher_with_factory_off_and_pauses_it_
 
 
 @pytest.mark.asyncio
-async def test_a_rule_watchers_forward_to_the_lead_is_refused_on_new_and_older_servers(
+async def test_a_rule_watchers_forward_reaches_the_lead_but_older_servers_refuse_it(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, project, task = await rule_watcher(make, db_uri)
@@ -216,10 +219,11 @@ async def test_a_rule_watchers_forward_to_the_lead_is_refused_on_new_and_older_s
     [rule] = ConnectionRuleStore(factory.beta).list_by_project(project).items
     # On every server, the label lets the session message only lead or orchestrator.
     assert source.labels.get(MANAGER_TARGET_LABEL) == f"{project}:{rule.id}"
+    lead = factory.live_router_session(factory.project(project))
+    destination = forwarding_destination(factory, tasks, source)
+    assert destination is not None and destination.session_id == lead.id
     # An older server reads the rule's id as a Slack link's, and no such link exists.
-    for older in (False, True):
-        if older:
-            _on_an_older_server(monkeypatch)
-        with pytest.raises(OmnigentError) as refused:
-            forwarding_destination(factory, tasks, source)
-        assert refused.value.code == ErrorCode.FORBIDDEN
+    _on_an_older_server(monkeypatch)
+    with pytest.raises(OmnigentError) as refused:
+        forwarding_destination(factory, tasks, source)
+    assert refused.value.code == ErrorCode.FORBIDDEN

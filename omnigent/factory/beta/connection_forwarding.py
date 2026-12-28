@@ -23,6 +23,7 @@ from omnigent.factory.beta.connection_rules import (
     read_connection_rule,
 )
 from omnigent.factory.beta.reply_settings import REPLIES_OFF, reply_settings
+from omnigent.factory.beta.rule_watcher import ISSUE_OPENED, RULE_WATCHER_FORWARDS_PER_RUN
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError
 from omnigent.factory.connection_deliveries import ConnectionDelivery
 from omnigent.factory.instructions import fenced_data
@@ -34,8 +35,8 @@ if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
 
 FORWARD_KIND = "connection_forward"
-#: Forwards that may wake the Lead in one clock hour, for one rule and for a project's rules.
-FORWARDS_PER_RULE_HOUR = 20
+#: Forwards that may wake the Lead in one clock hour for a project's rules; a rule's own
+#: limit is the forwards its watcher sends in one hourly run.
 FORWARDS_PER_PROJECT_HOUR = 60
 _FIRST_LINE = re.compile(
     r"GitHub ([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})#([1-9][0-9]{0,9})"
@@ -62,7 +63,10 @@ class ForwardRecord:
 def watched_rule(
     factory: FactoryRuntime, project_id: str, rule_id: str, task_id: str
 ) -> ConnectionRule | None:
-    """The GitHub rule *task_id* is still the current watcher of, from one primary-key read."""
+    """The GitHub rule *task_id* is still the current watcher of, from one primary-key read.
+
+    Only a rule a watcher can run qualifies: one repository, watched for opened issues.
+    """
     doc = factory.beta.get_doc_after_gate(project_id, "connection_rule", rule_id)
     if doc is None or not managed_task_run_allowed(doc.payload, task_id):
         return None
@@ -70,7 +74,12 @@ def watched_rule(
         rule = read_connection_rule(doc.payload)
     except ConnectionRuleUnreadableError:
         return None
-    return rule if rule.provider == "github" else None
+    watchable = (
+        rule.provider == "github"
+        and rule.events == [ISSUE_OPENED]
+        and isinstance(rule.source_scope.get("repository"), str)
+    )
+    return rule if watchable else None
 
 
 def rule_forward(
@@ -97,7 +106,7 @@ def rule_forward(
     now = int(store.now())
     hour = f"h{now // 3600:07d}"
     counters = (
-        (f"{hour}:{rule.id}", FORWARDS_PER_RULE_HOUR),
+        (f"{hour}:{rule.id}", RULE_WATCHER_FORWARDS_PER_RUN),
         (f"{hour}:project", FORWARDS_PER_PROJECT_HOUR),
     )
     for counter, most in counters:
@@ -196,7 +205,7 @@ def undo_forward(factory: FactoryRuntime, forward: ForwardRecord) -> None:
 
 def _limit_reached(now: int) -> OmnigentError:
     return OmnigentError(
-        f"GitHub forward limit reached ({FORWARDS_PER_RULE_HOUR} per connection and "
+        f"GitHub forward limit reached ({RULE_WATCHER_FORWARDS_PER_RUN} per connection and "
         f"{FORWARDS_PER_PROJECT_HOUR} per project each hour); "
         f"try again after {3600 - now % 3600}s",
         code=ErrorCode.RATE_LIMITED,

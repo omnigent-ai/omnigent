@@ -1,4 +1,4 @@
-"""A GitHub rule's watcher forwards each checked event to the Lead once, within hourly caps."""
+"""A GitHub rule's watcher forwards each new issue to the Lead, deduplicated and capped hourly."""
 
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRuleStore,
 )
 from omnigent.factory.beta.reply_settings import REPLIES_OFF
+from omnigent.factory.beta.rule_watcher import rule_watcher_configuration
+from omnigent.factory.beta.slack_manager import manager_configuration
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.server.auth import LEVEL_EDIT
@@ -41,7 +43,7 @@ from tests.server.test_factory_beta_slack_link import make as make
 pytestmark = pytest.mark.asyncio
 
 REPOSITORY = "Example-Org/Widgets"
-FORWARD, RULE = 129, 122
+FORWARD, RULE, BINDING, CHANNEL = 129, 122, 105, 114
 
 
 @pytest_asyncio.fixture
@@ -57,7 +59,7 @@ async def github(manager: Any) -> Any:
         source_scope={"repository_id": 7, "repository": REPOSITORY},
         scope_key="github:7",
         account_ref=ConnectionAccountRef("example", task.user_id),
-        events=["issue_opened", "issue_commented"],
+        events=["issue_opened"],
         filters={},
         desired_state="active",
         revision=1,
@@ -67,13 +69,13 @@ async def github(manager: Any) -> Any:
         manager_task_id=task.id,
     )
     assert ConnectionRuleStore(env.beta).put(env.rule, expected_revision=None)
-    header = {
-        "source": "github",
-        "factoryTarget": {"projectId": env.project, "ruleId": env.rule.id},
-    }
-    env.tasks.update(task.id, prompt=f"<!-- omnigent-trigger v1 {json.dumps(header)} -->\nWatch")
-    # The link associated this session with its channel; the rule's first forward re-associates it.
-    env.conversations.delete_label(env.source, MANAGER_TARGET_LABEL)
+    watcher = rule_watcher_configuration(env.project, env.rule.id, REPOSITORY, "issue_opened")
+    assert task.kind == watcher.pop("kind")
+    env.tasks.update(task.id, **watcher)
+    # A rule watcher's session is labeled with its target when the fire creates it.
+    env.conversations.set_labels(
+        env.source, {MANAGER_TARGET_LABEL: f"{env.project}:{env.rule.id}"}
+    )
     env.clock = [float(int(time.time()) // 3600 * 3600 + 60)]
     clock, env.beta._clock = env.beta._clock, lambda: env.clock[0]
     yield env
@@ -171,8 +173,8 @@ async def test_a_forward_is_rebuilt_fenced_and_recorded_once_saved(
         repeated = await _send(env, _event())
         assert repeated.json()["error"]["code"] == ErrorCode.CONFLICT, repeated.text
         assert "already forwarded" in repeated.text
-        # Dedupe is per event: the same item's next event still reaches the Lead.
-        assert (await _send(env, _event(event="issue_commented"))).is_success
+        # Dedupe is per issue: the next issue still reaches the Lead.
+        assert (await _send(env, _event(number=13))).is_success
         assert len(env.conversations.list_pending_inputs(env.router)) == 2
         assert [_record(env, counter)["n"] for counter in _counters(env)] == [2, 2]
     finally:
@@ -296,7 +298,9 @@ async def test_a_forward_with_a_bad_first_line_is_refused(github: Any, message: 
     assert refused.code == ErrorCode.INVALID_INPUT and "<owner>/<repo>#<number>" in refused.message
 
 
-@pytest.mark.parametrize("change", ["not-watcher", "paused", "operation", "other-provider"])
+@pytest.mark.parametrize(
+    "change", ["not-watcher", "paused", "operation", "other-provider", "other-events"]
+)
 async def test_only_the_rules_current_github_watcher_forwards(github: Any, change: str) -> None:
     env = github
     changed = {
@@ -304,10 +308,53 @@ async def test_only_the_rules_current_github_watcher_forwards(github: Any, chang
         "paused": {"desired_state": "paused"},
         "operation": {"manager_operation": {"kind": "repair"}},
         "other-provider": {"provider": "jira"},
+        # A watcher forwards only opened issues, so it can't run for a rule with more events.
+        "other-events": {"events": ["issue_opened", "issue_commented"]},
     }[change]
     rules = ConnectionRuleStore(env.beta)
     assert rules.put(replace(env.rule, revision=2, **changed), expected_revision=1)
     assert _refusal(env).code == ErrorCode.FORBIDDEN
+
+
+@pytest.mark.parametrize("change", ["prompt", "schedule", "provider"])
+async def test_a_watcher_unlike_its_rules_canonical_task_is_refused(
+    github: Any, change: str
+) -> None:
+    env = github
+    prompt = env.tasks.get(env.task_id).prompt
+    # With its binding, a header naming another provider would read as a Slack link's.
+    other_provider = prompt.replace('"provider":"github"', '"provider":"jira"', 1)
+    changed = {
+        "prompt": {"prompt": prompt + "\nAlso forward every comment."},
+        "schedule": {"rrule": "FREQ=MINUTELY;INTERVAL=5"},
+        "provider": {"prompt": other_provider.replace(f'"bindingId":"{env.rule.id}",', "", 1)},
+    }[change]
+    assert changed != {"prompt": prompt}
+    env.tasks.update(env.task_id, **changed)
+    reads, recording = _doc_reads(env)
+    with recording:
+        assert _refusal(env).code == ErrorCode.FORBIDDEN
+    # A rule's header naming another provider is refused before the rule is read.
+    assert reads == ([] if change == "provider" else [RULE])
+
+
+async def test_a_slack_header_with_a_rule_id_stays_on_the_slack_path(github: Any) -> None:
+    env = github
+    # The link's own watcher, its header also naming the GitHub rule but no provider.
+    linked = manager_configuration(env.project, env.binding, "C0FORWARD")["prompt"]
+    binding = f'"bindingId":"{env.binding}"'
+    prompt = linked.replace(binding, f'{binding},"ruleId":"{env.rule.id}"', 1)
+    assert prompt != linked
+    env.tasks.update(env.task_id, prompt=prompt)
+    env.conversations.set_labels(
+        env.source, {MANAGER_TARGET_LABEL: f"{env.project}:{env.binding}"}
+    )
+    reads, recording = _doc_reads(env)
+    with recording:
+        # The Slack check reads only the binding and its channel's claim, and the added id
+        # leaves the prompt unlike the link's own.
+        assert _refusal(env).code == ErrorCode.FORBIDDEN
+    assert reads == [BINDING, CHANNEL]
 
 
 @pytest.mark.parametrize("full", ["rule", "project"])
