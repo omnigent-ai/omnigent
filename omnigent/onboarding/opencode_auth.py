@@ -182,12 +182,17 @@ def _v2_credential_rows(db_path: Path | None) -> list[_CredentialRow] | None:
         _logger.warning("OpenCode credential history has an invalid active flag or update time")
         return None
     rows.sort(key=itemgetter(3, 4))
-    return [
-        (integration_id, label if isinstance(label, str) else "", value)
-        for integration_id, label, raw, _active, _updated in rows
-        if isinstance(integration_id, str) and integration_id
-        if (value := _v2_credential_value(raw)) is not None
-    ]
+    credentials: list[_CredentialRow] = []
+    for integration_id, label, raw, _active, _updated in rows:
+        if not isinstance(integration_id, str) or not integration_id:
+            continue
+        value = _v2_credential_value(raw)
+        if value is None:
+            # Skipping this row could restore a key it replaced.
+            _logger.warning("OpenCode credential history has an invalid credential value")
+            return None
+        credentials.append((integration_id, label if isinstance(label, str) else "", value))
+    return credentials
 
 
 def _v2_auth_entries(rows: list[_CredentialRow]) -> dict[str, dict[str, object]]:
