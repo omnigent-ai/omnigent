@@ -5001,22 +5001,26 @@ async def test_continue_dispatch_failure_records_a_failed_run(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("host_state", "outcome"),
+    ("host_state", "rrule", "outcome"),
     [
-        ("offline", ("skipped", "host_offline")),
-        ("online", ("failed", "launch_failed")),
-        ("lookup_fails", ("failed", "launch_failed")),
+        ("offline", "FREQ=HOURLY", ("skipped", "host_offline")),
+        ("offline", "FREQ=HOURLY;COUNT=1", ("failed", "launch_failed")),
+        ("online", "FREQ=HOURLY", ("failed", "launch_failed")),
+        ("lookup_fails", "FREQ=HOURLY", ("failed", "launch_failed")),
     ],
+    ids=["offline", "one_time_offline", "online", "lookup_fails"],
 )
 async def test_continued_timer_on_an_offline_host_is_skipped(
-    host_state: str, outcome: tuple[str, str], caplog: pytest.LogCaptureFixture
+    host_state: str, rrule: str, outcome: tuple[str, str], caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A timer that can't reach its session is skipped only when the session's host is offline.
+    """A repeating timer that can't reach its session is skipped only when its host is offline.
 
-    A failed host lookup counts as not offline, so the firing still records its failure.
+    A failed host lookup counts as not offline, and a one-time timer has no later slot, so
+    both still record the failure.
     """
     conv_store = _ExistingConversationStore(_continued_session())
-    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task(kind="timer")})
+    task = _continuing_task(kind="timer", rrule=rrule)
+    store = FakeScheduledTaskStore(rows={"task_1": task})
     hosts = FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)})
     online = host_state == "online"
     registry = FakeHostRegistry(online={"host_1"} if online else set())
@@ -5035,10 +5039,9 @@ async def test_continued_timer_on_an_offline_host_is_skipped(
     assert [(run["status"], run["error_code"]) for run in store.runs] == [outcome]
     records = [record for record in caplog.records if record.name == fire_mod._logger.name]
     skipped = [record for record in records if "skipped: its host" in record.getMessage()]
-    assert [record.levelno for record in skipped] == (
-        [logging.INFO] if host_state == "offline" else []
-    )
-    if host_state == "offline":
+    skips = outcome[0] == "skipped"
+    assert [record.levelno for record in skipped] == ([logging.INFO] if skips else [])
+    if skips:
         assert all(record.levelno < logging.WARNING for record in records)
     lookup_warnings = [r for r in records if "could not check whether host" in r.getMessage()]
     assert [(r.levelno, r.exc_info is not None) for r in lookup_warnings] == (

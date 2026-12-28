@@ -3764,13 +3764,16 @@ async def _skip_offline_timer_firing(
     host_id: str | None,
     conversation_id: str,
 ) -> bool:
-    """Record a timer firing skipped, not failed, because its host is offline.
+    """Record a repeating timer's firing skipped, not failed, because its host is offline.
 
     The timer keeps its schedule, so the first slot after the host returns fires normally.
+    A one-time timer has no later slot, so its firing is still recorded as failed.
 
     :returns: ``True`` when the firing was recorded as skipped.
     """
-    if task.kind != "timer" or not await _is_offline_user_host(deps, host_id, exc):
+    if task.kind != "timer" or is_one_time_rule(task.rrule):
+        return False
+    if not await _is_offline_user_host(deps, host_id, exc):
         return False
     _logger.info("scheduled fire: timer %s skipped: its host %s is offline", task.id, host_id)
     await recorder.finish(
