@@ -79,7 +79,8 @@ Filter and Group, choose Sort → Priority: Urgent, High, Medium, Low, then none
 newest first within each level. Clear Owner and Needs filters and grouping to
 use Priority; the menu explains when it is unavailable. Default restores the existing order.
 Sort appears once a loaded
-ticket has priority support; search keeps its existing ordering. Changing sorts
+ticket has priority support and stays available when filters match no tickets;
+search keeps its existing ordering. Changing sorts
 shows the usual lane loading state and starts a fresh first page.
 
 ### Completed-ticket final update

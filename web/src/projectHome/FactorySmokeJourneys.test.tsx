@@ -1927,15 +1927,24 @@ describe("Board priority sorting", () => {
     ).toEqual([]);
   });
 
-  it.each(["Yours", "No owner", "Needs you", "Needs input", "both"] as const)(
-    "suspends Priority for %s and resumes with fresh cursors when filters clear",
-    async (filter) => {
+  it.each([
+    ["Yours", false],
+    ["No owner", false],
+    ["Needs you", false],
+    ["Needs input", false],
+    ["both", false],
+    ["Yours", true],
+    ["Needs input", true],
+  ] as const)(
+    "suspends Priority for %s and resumes with fresh cursors when filters clear (empty: %s)",
+    async (filter, empty) => {
       const server = serve();
       server.ticket.priority = 2;
       const view = mount(<PriorityBoard filters />, "/projects/Payments");
       await screen.findByRole("button", { name: "Sort tickets" });
       await chooseTicketSort("Priority");
       await screen.findByRole("button", { name: "Sort: Priority" });
+      if (empty) server.ticketRows = [];
       fireEvent.keyDown(screen.getByRole("button", { name: "Filter tickets" }), {
         key: "ArrowDown",
       });
@@ -1957,7 +1966,9 @@ describe("Board priority sorting", () => {
       }
       fireEvent.keyDown(screen.getAllByRole("menu")[0], { key: "Escape" });
       await waitFor(() => expect(view.client.isFetching()).toBe(0));
-      expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toBeVisible();
+      if (empty) expect(screen.queryByRole("link", { name: /Fix the login redirect/ })).toBeNull();
+      else
+        expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toBeVisible();
       fireEvent.pointerDown(screen.getByRole("button", { name: "Sort tickets" }), {
         button: 0,
         ctrlKey: false,
@@ -1975,6 +1986,7 @@ describe("Board priority sorting", () => {
       );
       expect(filtered.length).toBeGreaterThan(0);
       expect(filtered.every((query) => !query.has("order"))).toBe(true);
+      if (empty) server.ticketRows = null;
       await userEvent.click(screen.getByRole("button", { name: /Filter tickets/ }));
       await userEvent.click(await screen.findByRole("menuitem", { name: "Clear filters" }));
       await screen.findByRole("button", { name: "Sort: Priority" });

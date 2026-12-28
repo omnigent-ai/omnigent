@@ -1878,8 +1878,20 @@ export function FactoryTicketBoard({
   const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
   const viewId = JSON.stringify(viewKey);
   const loadedPages = useLoadedTicketPages(viewId);
-  const prioritySupported = loadedPages.tickets.some((ticket) => ticket.priority !== undefined);
   const sortScope = JSON.stringify(factoryKeys.boardView(projectId, viewerId, {}));
+  const [prioritySupport, setPrioritySupport] = useState({ scope: sortScope, value: false });
+  const loadedPrioritySupport = loadedPages.tickets.length
+    ? loadedPages.tickets.some((ticket) => ticket.priority !== undefined)
+    : undefined;
+  // Empty filtered lanes cannot tell whether the server supports priority.
+  const prioritySupported =
+    loadedPrioritySupport ?? (prioritySupport.scope === sortScope && prioritySupport.value);
+  if (
+    loadedPrioritySupport !== undefined &&
+    (prioritySupport.scope !== sortScope || prioritySupport.value !== loadedPrioritySupport)
+  ) {
+    setPrioritySupport({ scope: sortScope, value: loadedPrioritySupport });
+  }
   const [chosenSort, setChosenSort] = useState<{ scope: string; value?: TicketSort }>({
     scope: sortScope,
   });
