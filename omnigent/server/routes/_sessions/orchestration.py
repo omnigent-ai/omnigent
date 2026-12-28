@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import time
@@ -12397,10 +12398,46 @@ async def _dispatch_session_event_to_runner_impl(
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
 
+# Test-only override. Production config files do not read this name, and an
+# unset or invalid value keeps the liveness lease.
+_RUNNER_DISCONNECT_GRACE_ENV = "OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S"
+
+
+def resolve_runner_disconnect_grace_s() -> float:
+    """Return the relay disconnect grace in seconds.
+
+    Honors :envvar:`OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S` when it is a
+    positive finite number. Any other value keeps :data:`RUNNER_LIVENESS_TTL_S`.
+    """
+    default = float(RUNNER_LIVENESS_TTL_S)
+    raw = os.environ.get(_RUNNER_DISCONNECT_GRACE_ENV)
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        _logger.warning(
+            "%s=%r is not a number; using default %ss",
+            _RUNNER_DISCONNECT_GRACE_ENV,
+            raw,
+            default,
+        )
+        return default
+    if not math.isfinite(value) or value <= 0:
+        _logger.warning(
+            "%s=%r is not a positive finite number; using default %ss",
+            _RUNNER_DISCONNECT_GRACE_ENV,
+            raw,
+            default,
+        )
+        return default
+    return value
+
+
 # Sized to the runner liveness lease so the relay give-up, the disconnect
 # timer, and the liveness-driven sidebar agree on when a dropped runner is
 # gone; a crash is reported separately by the daemon and never waits this out.
-RUNNER_DISCONNECT_GRACE_S: float = float(RUNNER_LIVENESS_TTL_S)
+RUNNER_DISCONNECT_GRACE_S: float = resolve_runner_disconnect_grace_s()
 # Delay between relay stream reconnect attempts inside the grace window.
 _RELAY_RETRY_INTERVAL_S: float = 0.5
 # Version marker for the bounded relay recovery event contract. Keep this on
