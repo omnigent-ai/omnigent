@@ -1,9 +1,6 @@
-// Sign in to a Databricks App with its workspace's OAuth tokens.
-//
-// An App sends signed-out requests through its workspace's SSO, which a company
-// IdP may refuse inside an embedded window. The shell instead signs in to that
-// workspace in the system browser (databricks-oauth.js) and sends the access
-// token as a bearer credential on the App window's own requests.
+// Databricks App sign-in. A company IdP may refuse an App's SSO inside an embedded
+// window, so the shell signs in to the App's workspace in the system browser and
+// sends that token as a bearer credential on the App window's own requests.
 
 "use strict";
 
