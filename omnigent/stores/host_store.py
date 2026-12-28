@@ -11,11 +11,13 @@ connection state is tracked separately in the in-memory
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import cast
 
@@ -208,6 +210,36 @@ def host_is_live(host: Host, now: int | None = None, ttl_s: int | None = None) -
     ref = now if now is not None else now_epoch()
     window = ttl_s if ttl_s is not None else HOST_LIVENESS_TTL_S
     return host.status == "online" and host.updated_at >= ref - window
+
+
+_observed_hosts: ContextVar[dict[str, Host | None] | None] = ContextVar(
+    "observed_host_rows", default=None
+)
+
+
+@contextlib.contextmanager
+def host_observation_scope() -> Iterator[None]:
+    """Keep the host rows one operation reads, so a later check in it reuses them."""
+    token = _observed_hosts.set({})
+    try:
+        yield
+    finally:
+        _observed_hosts.reset(token)
+
+
+def record_host_observation(host_id: str, host: Host | None) -> None:
+    """Remember a host row this operation just read; a no-op outside a scope."""
+    observed = _observed_hosts.get()
+    if observed is not None:
+        observed[host_id] = host
+
+
+def observed_host(host_id: str) -> tuple[bool, Host | None]:
+    """Return ``(True, row)`` when this operation already read the host, else ``(False, None)``."""
+    observed = _observed_hosts.get()
+    if observed is None or host_id not in observed:
+        return False, None
+    return True, observed[host_id]
 
 
 _logger = logging.getLogger(__name__)

@@ -246,6 +246,11 @@ from omnigent.stores.conversation_store import (
     muted_labels,
     runner_seen_is_fresh,
 )
+from omnigent.stores.host_store import (
+    host_observation_scope,
+    observed_host,
+    record_host_observation,
+)
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -3740,10 +3745,12 @@ async def _is_offline_user_host(deps: FireDeps, host_id: str | None, exc: Except
     host_registry, host_store = deps.host_registry, deps.host_store
 
     def _host_is_offline() -> bool:
-        # The registry's lock is shared with worker threads, so both reads run off the loop.
+        # The registry's lock is shared with worker threads, so the check runs off the loop.
         if host_registry is not None and host_registry.get(host_id) is not None:
             return False
-        host = host_store.get_host(host_id)
+        observed, host = observed_host(host_id)
+        if not observed:
+            host = host_store.get_host(host_id)
         return host is not None and host.sandbox_provider is None and not host_is_live(host)
 
     try:
@@ -4739,6 +4746,7 @@ def timer_fire_route_host_id(
         return conv.host_id
     # One read of the host row serves both the route and the liveness check.
     host = host_store.get_host(conv.host_id)
+    record_host_observation(conv.host_id, host)
     route = sandbox_route_host_id(conv.labels, conv.host_id, host, sharded=True)
     if route is not None or claimed not in (None, conv.host_id):
         return route
@@ -5032,12 +5040,14 @@ class ClaimedRunExecutor:
                     )
                 task = replace(task, prompt=prompt)
             if task.kind == "timer":
-                await _fire_timer(
-                    self._deps,
-                    task,
-                    recorder,
-                    self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
-                )
+                # The firing's wake and its offline check share the host rows it reads.
+                with host_observation_scope():
+                    await _fire_timer(
+                        self._deps,
+                        task,
+                        recorder,
+                        self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
+                    )
                 return
             deps = self._deps
             if original_trigger_key(lease.run.trigger_key or "").startswith("manual:"):

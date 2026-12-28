@@ -11,6 +11,7 @@ import contextlib
 import contextvars
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -4307,6 +4308,67 @@ async def test_a_continued_automation_on_an_offline_host_still_fails(store) -> N
 
     [run] = _runs(store, claimed.task)
     assert (run.status, run.error_code) == ("failed", "launch_failed")
+
+
+@pytest.mark.parametrize(
+    ("managed", "sharded", "expected_host_reads"),
+    [
+        # Nothing else read the host, so the offline check reads it once.
+        (False, False, 1),
+        # The wake ladder reads the row twice; the offline check reuses it.
+        (True, False, 2),
+        # The sharded route read serves the offline check.
+        (False, True, 1),
+        (True, True, 3),
+    ],
+    ids=["unloaded", "wake_ladder", "sharded_route", "wake_ladder_and_sharded_route"],
+)
+async def test_an_offline_timer_host_check_reuses_the_host_rows_the_firing_read(
+    store, db_uri, monkeypatch, managed, sharded, expected_host_reads
+) -> None:
+    """Classifying an offline user host reads its row only when the firing has not read it."""
+    from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
+    from omnigent.server.routes import _host_launch
+    from omnigent.stores.host_store import HostStore
+    from tests._helpers.statements import recorded_statements
+    from tests.server.helpers import FakeSandboxLauncher
+
+    _allow_input_policy(monkeypatch)
+    monkeypatch.setattr(_host_launch, "_host_sharded", sharded)
+    claimed = _claim_timer(store, repeat=True)
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+    hosts.set_offline(_HOST_ID)
+    registry = FakeHostRegistry()
+    sandbox_config = (
+        ManagedSandboxDeployment.single(
+            ManagedSandboxConfig(
+                server_url="https://test.example.com",
+                launcher_factory=FakeSandboxLauncher,
+                token_ttl_s=3600,
+                provider="modal",
+            )
+        )
+        if managed
+        else None
+    )
+    app_state = _wake_app_state(hosts, registry)
+    app_state.sandbox_config = sandbox_config
+    deps = _timer_deps(
+        store,
+        host_store=hosts,
+        host_registry=registry,
+        app_state=app_state,
+        sandbox_config=sandbox_config,
+    )
+
+    with recorded_statements(db_uri) as statements:
+        await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("skipped", "host_offline")
+    host_reads = [sql for sql in statements if re.search(r"FROM hosts\b", sql)]
+    assert len(host_reads) == expected_host_reads, host_reads
 
 
 async def test_recovery_fails_an_interrupted_timer_firing_without_inspecting_it(store) -> None:

@@ -576,7 +576,12 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
-from omnigent.stores.host_store import Host, HostStore, host_is_live
+from omnigent.stores.host_store import (
+    Host,
+    HostStore,
+    host_is_live,
+    record_host_observation,
+)
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX, public_profile
@@ -7706,6 +7711,7 @@ async def _maybe_relaunch_managed_sandbox(
     # only the watch tells "no launch" from "one finished while this request waited".
     with tracker.watch(session_id) as watch:
         host = await asyncio.to_thread(host_store.get_host, conv.host_id)
+        record_host_observation(conv.host_id, host)
         if host is None or host.sandbox_provider is None:
             return False
         if host_is_live(host):
@@ -8058,6 +8064,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         return False
 
     host = await asyncio.to_thread(host_store.get_host, conv.host_id)
+    record_host_observation(conv.host_id, host)
     if host is None or not host_resume_supported(host, sandbox_config):
         return False
     await _raise_if_managed_wake_misses_host_tunnel(
