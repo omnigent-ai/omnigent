@@ -142,6 +142,8 @@ is saved.
   `scheduled` run keyed `retry:<attempt>:<original key>`. Its `scheduled_at` is
   the failure time, or one second after the failed run's own if the startup
   failed within that second, so a retry always sorts after the run it retries.
+  A run [skipped for an offline host](#offline-hosts) passes `retryable=True` to
+  `lease.finish("skipped")` by the same rules, so its retry is recorded the same way.
 - **Deferred starts.** With the `automation_deferred_starts` release feature, a
   startup whose runner launched but never connected while its host still
   reported it alive, as under a rate limit, fails with `rate_limited`. It never
@@ -473,7 +475,27 @@ the selected repository changed.
 Known failures record `failed` with the same `error_code` as legacy fires, such as
 `host_offline` or `launch_failed`. A managed launch records where it failed instead:
 `sandbox_create_failed` before the host connects, or `runner_start_failed` after.
-An unsupported target records `skipped`.
+An unsupported target records `skipped`, and so does a repeating task's scheduled run
+whose host is offline (see [Offline hosts](#offline-hosts)).
+
+### Offline hosts
+
+A scheduled run of a repeating task records `skipped`, not `failed`, when only its
+host being offline stops it: `host_offline` when its pinned host has no connection on
+this server, or its continued session's own host is offline and can't be woken, and
+`no_online_host` when an unpinned task finds none of its owner's hosts online. The
+executor logs one INFO line, the card shows a neutral "Host offline" label from the
+latest run's `error_code` (`last_run_error_code` on the task), and the Inbox lists no
+failure. The task keeps its schedule, so the first slot after the host reconnects runs
+as usual; nothing catches up the skipped slots. Retries still apply: each skipped try
+records the next one while the task has retries left, and a skipped retry is passed
+over like any retry that never started, so the latest run stays the skipped occurrence.
+
+A one-time task, a Run now request and an event run have no later slot for that run,
+so theirs still record `failed`. So does a worktree request that loses its host or
+times out (`host_offline`), and a host lost after the session was created
+(`launch_failed`). Older servers on the same database keep
+recording `failed`, and an older web client ignores `last_run_error_code`.
 
 Like legacy fires, it stamps `last_run_at` and `last_run_conversation_id` on the
 task. Both paths create sessions with the same helper, so per-task settings such as
@@ -759,7 +781,7 @@ stateDiagram-v2
     Starting --> Running : prompt sent, or sandbox bound
     Starting --> Succeeded : prompt delivered into a continued session
     Starting --> Failed : known error, e.g. host_offline
-    Starting --> Skipped : unsupported target
+    Starting --> Skipped : unsupported target, or host offline
     Starting --> Recovering : lease expired
 
     Recovering --> Running : startup was handed off
@@ -877,7 +899,8 @@ deployment:
   idle runner stays on the host.
 - `host_offline` means the host is not connected to this server. With several
   replicas, this relies on `owned_hosts` sending the run to the server that holds
-  the host's connection.
+  the host's connection. A repeating task's scheduled run records it as `skipped`
+  (see [Offline hosts](#offline-hosts)), so a wrong route would skip runs quietly.
 - An interrupted occurrence is not retried. Recovery records `failed`, and the
   task waits for its next scheduled time.
 - Each poll reads one page of pending Run now requests, so on a server with many
