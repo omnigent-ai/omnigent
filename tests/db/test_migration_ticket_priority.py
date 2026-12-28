@@ -207,7 +207,7 @@ def test_d1_upgrade_reruns_after_a_lost_stamp(tmp_path: Path) -> None:
 
 def test_orm_insert_priority_uses_one_statement(previous_revision_engine: sa.Engine) -> None:
     engine = previous_revision_engine
-    _migrate(engine, "upgrade", "head")
+    _migrate(engine, "upgrade", _REVISION)
     ticket = SqlProjectTicket(
         workspace_id=0,
         project_id="1" * 32,
@@ -356,7 +356,7 @@ def test_sqlite_priority_rejects_absent_or_noninteger_values(
 def test_merge_reconciles_ticket_priority_and_host_index_branches(
     tmp_path: Path, starting_revision: str
 ) -> None:
-    """A database on either branch, or neither, gains both schemas and one head."""
+    """A database on either branch, or neither, gains both schemas and one version row."""
     root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
     if sa.engine.make_url(root_uri or "sqlite://").get_backend_name() == "cockroachdb":
         pytest.skip("CockroachDB bootstraps from metadata, not historical DDL")
