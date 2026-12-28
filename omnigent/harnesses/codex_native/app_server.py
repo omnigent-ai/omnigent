@@ -25,6 +25,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
@@ -4555,8 +4556,60 @@ def databricks_profile_codex_models(profile: str) -> DatabricksCodexModelListing
     return _databricks_servable_codex_models(host.rstrip("/"), profile)
 
 
+class _LaunchListings:
+    """One launch's workspace listings by ``(host, profile)``; unused once the launch ends."""
+
+    def __init__(self) -> None:
+        self.open = True
+        self.by_workspace: dict[tuple[str, str], DatabricksCodexModelListing] = {}
+
+
+_launch_listings: ContextVar[_LaunchListings | None] = ContextVar(
+    "codex_launch_listings", default=None
+)
+
+
+@contextlib.contextmanager
+def codex_launch_listing_scope() -> Iterator[None]:
+    """
+    Ask each Databricks workspace for its model list at most once during one launch.
+
+    Inside the scope, every listing of the same host and profile reuses the first
+    answer, including an empty one. Nothing outlives the scope, so the next launch
+    asks the workspace again. A scope opened inside an open one shares it.
+    """
+    current = _launch_listings.get()
+    if current is not None and current.open:
+        yield
+        return
+    listings = _LaunchListings()
+    token = _launch_listings.set(listings)
+    try:
+        yield
+    finally:
+        listings.open = False
+        listings.by_workspace.clear()
+        _launch_listings.reset(token)
+
+
 def _databricks_servable_codex_models(host: str, profile: str) -> DatabricksCodexModelListing:
-    """List codex-servable ids in Codex's preference order; empty when no listing reads."""
+    """List codex-servable ids in Codex's preference order; empty when no listing reads.
+
+    Inside :func:`codex_launch_listing_scope`, a workspace already listed returns its answer.
+    """
+    listings = _launch_listings.get()
+    if listings is not None and listings.open:
+        known = listings.by_workspace.get((host, profile))
+        if known is not None:
+            return known
+    listing = _ordered_servable_codex_models(host, profile)
+    if listings is not None and listings.open:
+        listings.by_workspace[(host, profile)] = listing
+    return listing
+
+
+def _ordered_servable_codex_models(host: str, profile: str) -> DatabricksCodexModelListing:
+    """List the workspace live, then order its ids by Codex's catalog."""
     from omnigent.models.databricks_model_discovery import order_by_codex_catalog
 
     listing = _databricks_listed_codex_models(host, profile)

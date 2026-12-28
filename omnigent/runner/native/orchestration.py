@@ -6018,6 +6018,22 @@ async def _link_codex_framework_skills(
         )
 
 
+def _one_model_listing_per_launch(
+    launch: Callable[..., Awaitable[SessionResourceView]],
+) -> Callable[..., Awaitable[SessionResourceView]]:
+    """Run a Codex launch so it asks each workspace for its model list at most once."""
+
+    @functools.wraps(launch)
+    async def scoped(*args: Any, **kwargs: Any) -> SessionResourceView:
+        from omnigent.harnesses.codex_native.app_server import codex_launch_listing_scope
+
+        with codex_launch_listing_scope():
+            return await launch(*args, **kwargs)
+
+    return scoped
+
+
+@_one_model_listing_per_launch
 async def _auto_create_codex_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -12632,7 +12648,10 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
     replaced runner's launch racing this one) is retried once: the retry's
     same-session cleanup reaps that app-server before resuming again.
     """
-    from omnigent.harnesses.codex_native.app_server import is_active_writer_error
+    from omnigent.harnesses.codex_native.app_server import (
+        codex_launch_listing_scope,
+        is_active_writer_error,
+    )
 
     async def launch() -> SessionResourceView:
         return await _auto_create_codex_terminal(
@@ -12649,16 +12668,18 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             auto_compact_disabled=ctx.auto_compact_disabled,
         )
 
-    try:
-        return await launch()
-    except Exception as exc:
-        if not is_active_writer_error(exc):
-            raise
-        _logger.warning(
-            "Codex thread for session=%s still has another writer; reaping it and retrying",
-            ctx.session_id,
-        )
-        return await launch()
+    # One launch, retry included, asks each workspace for its model list at most once.
+    with codex_launch_listing_scope():
+        try:
+            return await launch()
+        except Exception as exc:
+            if not is_active_writer_error(exc):
+                raise
+            _logger.warning(
+                "Codex thread for session=%s still has another writer; reaping it and retrying",
+                ctx.session_id,
+            )
+            return await launch()
 
 
 async def _launch_antigravity(ctx: NativeLaunchContext) -> SessionResourceView:
