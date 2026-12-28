@@ -1131,6 +1131,10 @@ class SqlProjectTicket(OmnigentBase):
     number: Mapped[int | None] = mapped_column(
         BigInteger().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
     )
+    # Zero is unspecified; the default preserves inserts from older servers.
+    priority: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, server_default="0", deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         *sqlite_value_checks(
@@ -1150,6 +1154,7 @@ class SqlProjectTicket(OmnigentBase):
                 "next_event_position",
                 "created_at",
                 "updated_at",
+                "priority",
             ),
         ),
         # A project's tickets, newest first.
@@ -1160,6 +1165,16 @@ class SqlProjectTicket(OmnigentBase):
             "workspace_id",
             "project_id",
             "stage_id",
+            "created_at",
+            "id",
+        ),
+        # Serves stage pages by priority: levels 1–4, then 0, each newest first.
+        Index(
+            "ix_project_tickets_stage_priority",
+            "workspace_id",
+            "project_id",
+            "stage_id",
+            "priority",
             "created_at",
             "id",
         ),

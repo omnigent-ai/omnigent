@@ -61,7 +61,10 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   copy replaces the whole parked draft, even with no text or no attachments; the
   token leaves the URL and is released once the composer takes it. An agent
   suggestion's action button in the Inbox uses the same handoff with the action's
-  prompt, so the viewer edits and sends it.
+  prompt, so the viewer edits and sends it. An action with `target: "source_session"`
+  does not open the composer: it sends its prompt as the viewer's message to the
+  posting session, in place (see `automation-failures.md`). Omni Advisor
+  items never carry that target (the server refuses it) and keep the composer handoff.
 - `offline-hosts`: the new-session host picker keeps other offline hosts collapsed,
   revealing five at a time in server recency order in a scrollable list. The selected
   offline host and desktop reconnect action stay visible. Closing the menu resets it.
