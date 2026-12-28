@@ -1336,6 +1336,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
         required_level: int,
         *,
         project_id: str | None = None,
+        resolved: list[ResolvedAccess] | None = None,
     ) -> bool:
         """Check grant-level access, filtering a filed root's grants through the store seam."""
         if user_id is None:
@@ -1351,11 +1352,13 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
 
         def filtered_allows(access: ResolvedAccess) -> bool:
-            if project_id is None:
-                return allows(access)
-            return allows(
-                self.filter_session_access(user_id, conversation_id, access, project_id=project_id)
-            )
+            if project_id is not None:
+                access = self.filter_session_access(
+                    user_id, conversation_id, access, project_id=project_id
+                )
+            if resolved is not None:
+                resolved.append(access)
+            return allows(access)
 
         def last_read() -> AbstractContextManager[None]:
             # While Factory may be on, the filter's project read reuses the checkout of the

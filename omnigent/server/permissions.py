@@ -12,7 +12,7 @@ import contextlib
 from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
 from itertools import batched
-from typing import Protocol
+from typing import Any, Protocol, cast
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -60,12 +60,11 @@ def session_memory_owner_id(
 def session_access_roots(
     conversation_store: ConversationStore,
     sessions: Sequence[Conversation],
-    loaded: dict[str, Conversation | None] | None = None,
+    loaded: dict[str, Conversation | None],
 ) -> dict[str, Conversation | None]:
     """Each session's governing root; missing roots are read in bounded batches into *loaded*."""
     from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
-    loaded = {} if loaded is None else loaded
     loaded.update((session.id, session) for session in sessions)
     roots = {
         session.id: (session.root_conversation_id or session.parent_conversation_id)
@@ -296,22 +295,34 @@ def _check_session_access(
         conversation = None
 
     if root_levels is not None:
-        # The caller shows the root's level too, so decide from the reads that resolve it.
-        access = permission_store.resolve_access(user_id, conv.id)
-        if conv.project_id:
-            access = permission_store.filter_session_access(
-                user_id, conv.id, access, project_id=conv.project_id
+        # The caller shows the root's level too, so it keeps the reads that decided.
+        if factory_session_policy_enabled_for(user_id):
+            access = permission_store.resolve_access(user_id, conv.id)
+            if conv.project_id:
+                access = permission_store.filter_session_access(
+                    user_id, conv.id, access, project_id=conv.project_id
+                )
+            allowed = resolved_allows(access, required_level)
+        else:
+            # Without the caller's own flag, main's uncached check decides.
+            decided: list[ResolvedAccess] = []
+            allowed = permission_store.check_access(
+                user_id, conv.id, required_level, project_id=conv.project_id, resolved=decided
             )
-        via_project = project_level(user_id, conv, resolved_level(access))
+            access = decided[0] if decided else ResolvedAccess(False, None, None)
+        # Only a live project's root level is shown, so others ask nothing more than main.
+        shown = not allowed or (
+            conv.project_id and permission_store.factory_projects([conv.project_id])
+        )
+        via_project = project_level(user_id, conv, resolved_level(access)) if shown else None
         root_levels[conv.id] = (resolved_level(access), via_project)
-        allowed = resolved_allows(access, required_level)
         return allowed or level_satisfies(via_project, required_level)
     # A filed root's grants pass the store's Factory filter; stores without it get the old call.
     if permission_store.check_access(
         user_id,
         conv.id,
         required_level,
-        **({"project_id": conv.project_id} if conv.project_id else {}),
+        **cast(dict[str, Any], {"project_id": conv.project_id} if conv.project_id else {}),
     ):
         return True
     via_project = project_level(user_id, conv, None)

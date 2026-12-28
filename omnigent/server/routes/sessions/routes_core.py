@@ -364,6 +364,7 @@ from omnigent.server.session_orchestration import (
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_sharing import (
     CONTINUATION_MAX_GRANTS,
+    ProjectPolicyReads,
     drop_disallowed_continuation_grants,
     factory_session_policy_enabled,
     factory_session_policy_enabled_for,
@@ -498,9 +499,10 @@ def _project_levels(
 
 @dataclasses.dataclass
 class _ProjectAclReads:
-    """One list or watch operation's roots, misses and root access, shared by its checks."""
+    """A list request's or watch's roots, projects, misses and root access, for all its checks."""
 
     loaded: dict[str, Conversation | None] = dataclasses.field(default_factory=dict)
+    projects: ProjectPolicyReads = dataclasses.field(default_factory=ProjectPolicyReads)
     grants: dict[str, list[SessionPermission]] = dataclasses.field(default_factory=dict)
     levels: dict[str, int | None] = dataclasses.field(default_factory=dict)
 
@@ -4360,16 +4362,23 @@ def register_core_routes(
                 not owner.complete or owner.user_id is None or factory.enabled_for(owner.user_id)
             )
 
+        acl_reads = _ProjectAclReads()
+
         def _project_acl_hides(row: SessionListCursor) -> bool:
             # A live project's ACL hides rows whatever their own owner's flag says.
             if not policy_may_hide or permission_store is None:
                 return False
-            root = conversation_store.get_conversation(row.root_conversation_id, label_keys=())
-            return bool(
-                root is not None
-                and root.project_id
-                and permission_store.factory_projects([root.project_id])
-            )
+            if (root_id := row.root_conversation_id) not in acl_reads.loaded:
+                acl_reads.loaded[root_id] = conversation_store.get_conversation(
+                    root_id, label_keys=()
+                )
+            root = acl_reads.loaded[root_id]
+            with project_policy_read_scope(reads=acl_reads.projects):
+                return bool(
+                    root is not None
+                    and root.project_id
+                    and permission_store.factory_projects([root.project_id])
+                )
 
         def _private_cursor_query(position: str) -> str | None:
             nonlocal policy_can_filter
@@ -4428,7 +4437,7 @@ def register_core_routes(
             # One read-only burst over a single pool checkout per engine: the
             # page query, family projection and every per-row enrichment read
             # they feed. Nothing here waits on a runner or host.
-            with shared_read_scope(), project_policy_read_scope():
+            with shared_read_scope(), project_policy_read_scope(reads=acl_reads.projects):
                 raw_pages.clear()
                 page = _list_page_without_side_chats(
                     _list_store_page, limit, allow_reread=before is None
@@ -4494,7 +4503,6 @@ def register_core_routes(
                     else False
                 )
                 denied_side_boundaries: set[str] = set()
-                acl_reads = _ProjectAclReads()
                 if (
                     side_boundaries
                     and permission_store is not None

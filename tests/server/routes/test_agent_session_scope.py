@@ -1248,8 +1248,6 @@ async def test_shared_boundary_owner_controls_private_cursor(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record_grant_read)
     assert overflow.status_code == 200, overflow.text
-    # Bob's flag on lets the project ACL read Alice's project; the runtime reuses that
-    # row rather than reading it again, so the count doesn't depend on his flag.
     assert len(statements) == 37, statements
     assert len(grant_reads) == 2, grant_reads
     (probe_sql, _), (enrichment_sql, enrichment_parameters) = grant_reads
@@ -1475,7 +1473,6 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     with recorded_statements(db_uri, own_work_only=True) as statements:
         continuation = await client.get("/v1/sessions", params=following, headers=headers)
     assert _listed(continuation) == {last}
-    # The same project ACL read as the first page.
     assert len(statements) == 36, statements
     for changed, caller in (
         (following, _as_user(BOB)),
@@ -1515,7 +1512,6 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
         and "SELECT session_permissions.workspace_id" in statement
     ]
     assert grant_reads == []
-    # The same project ACL read as the first page.
     assert len(statements) == 33, statements
     store.delete_label(hidden, "omnigent.side_chat")
     with get_or_create_engine(db_uri).begin() as connection:

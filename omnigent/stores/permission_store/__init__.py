@@ -455,6 +455,7 @@ class PermissionStore(ABC):
         required_level: int,
         *,
         project_id: str | None = None,
+        resolved: list[ResolvedAccess] | None = None,
     ) -> bool:
         """Check whether *user_id* has a grant at *required_level* or above.
 
@@ -467,6 +468,7 @@ class PermissionStore(ABC):
         :param required_level: Minimum numeric level needed.
         :param project_id: The loaded root session's project, when checking session access.
             Apply :meth:`filter_session_access` before accepting its stored grants.
+        :param resolved: Gets each filtered grant snapshot the decision used, to show its level.
         :returns: ``True`` if a sufficient grant exists, ``False`` otherwise.
         """
         ...
