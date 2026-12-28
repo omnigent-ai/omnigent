@@ -4760,19 +4760,22 @@ it.each<{ mode: string; providers?: string[] }>([
   { mode: "old server" },
   { mode: "nothing saved", providers: ["linear"] },
   { mode: "saved", providers: ["linear", "<b>jira</b>"] },
+  { mode: "saved replies", providers: [] },
   { mode: "saved edit", providers: ["linear"] },
   { mode: "deep link", providers: [] },
 ])("gates Connections setup on advertised providers: $mode", async ({ mode, providers }) => {
   const server = serve();
   server.info = { ...CONNECTIONS_INFO, factory_connection_providers: providers };
-  if (mode === "saved") {
+  const savedConnections = mode === "saved" || mode === "saved replies";
+  const savedName = mode === "saved replies" ? `<b>更新🚀</b>${"長".repeat(96)}` : "saved";
+  if (savedConnections) {
     Object.assign(server.connections, {
       configured_count: 2,
       sources: [{ provider: "jira", automation_count: 1, states: ["paused"] }],
       slack_count: 1,
     });
     server.ruleRows = [connectionRule("jira")];
-    server.links = [{ ...slackLink("saved", "C0SAVED", "saved"), manager_state: "needs_repair" }];
+    server.links = [{ ...slackLink("saved", "C0SAVED", savedName), manager_state: "needs_repair" }];
   }
   if (mode === "saved edit")
     server.taskRows = [
@@ -4841,7 +4844,7 @@ it.each<{ mode: string; providers?: string[] }>([
   }
   const jira = await screen.findByRole("dialog", { name: "Connections · Jira" });
   await within(jira).findByText(
-    mode === "saved" ? "Demo jira connection-1" : "No connections configured.",
+    savedConnections ? "Demo jira connection-1" : "No connections configured.",
   );
   expect(within(jira).getByRole("link", { name: "Account settings" })).toBeVisible();
   expect(!!within(jira).queryByRole("button", { name: "Set up automation" })).toBe(
@@ -4851,9 +4854,27 @@ it.each<{ mode: string; providers?: string[] }>([
   fireEvent.keyDown(jira, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   const slack = await openSlackConnections();
-  await within(slack).findByText(mode === "saved" ? "#saved" : "No connections configured.");
-  if (mode === "saved")
-    expect(within(slack).getByRole("button", { name: "Repair #saved" })).toBeEnabled();
+  await within(slack).findByText(savedConnections ? `#${savedName}` : "No connections configured.");
+  if (savedConnections)
+    expect(within(slack).getByRole("button", { name: `Repair #${savedName}` })).toBeEnabled();
+  if (mode === "saved replies") {
+    fireEvent.click(within(slack).getByText("Connection details", { exact: true }));
+    const reply = within(slack).getByRole("checkbox", { name: "Allow Lead to reply" });
+    expect(reply).toBeChecked();
+    expect(reply).toBeEnabled();
+    fireEvent.click(reply);
+    fireEvent.click(
+      within(slack).getByRole("button", { name: `Save reply settings for #${savedName}` }),
+    );
+    await waitFor(() => expect(view.client.isMutating()).toBe(0));
+    expect(reply).not.toBeChecked();
+    expect(server.calls.filter((call) => call.method === "PUT")).toEqual([
+      expect.objectContaining({
+        path: `${LINKS}/saved/reply-settings`,
+        body: { allow_lead_reply: false, ask_ticket_link: false, post_as_bot: false },
+      }),
+    ]);
+  }
   expect(!!within(slack).queryByRole("button", { name: "Link channel" })).toBe(
     offered.includes("slack"),
   );
