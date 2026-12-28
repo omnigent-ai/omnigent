@@ -1060,16 +1060,32 @@ _LATEST_RUN_CLASSES = tuple(
     for kind in (None, *SCHEDULED_TASK_RUN_TRIGGER_KIND.values())
     if not _is_skipped_retry(status, kind)
 )
-# A retry skipped for an offline host still says how the task went, so it is a fallback too.
-_OFFLINE_SKIPPED_RETRY = (
-    SqlScheduledTaskRun.status == _SKIPPED,
-    SqlScheduledTaskRun.trigger_kind == _RETRY_KIND,
-    SqlScheduledTaskRun.error_code.in_(sorted(HOST_OFFLINE_ERROR_CODES)),
-)
+# A retry skipped for an offline host is a fallback too, but only among the task's newest
+# skipped retries: error_code is not indexed, so the search is capped at this many.
+_OFFLINE_RETRY_LOOKBACK = 20
 
 
-def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) -> Select[Any]:
-    """A one-row read of the newest of the task's runs that match *where*."""
+def _newest_offline_skipped_retry(workspace_id: int, task_id: str) -> Select[Any]:
+    """The newest retry skipped for an offline host, if one is among the newest skipped retries."""
+    recent_skipped_retries = _newest_run(
+        workspace_id,
+        task_id,
+        SqlScheduledTaskRun.status == _SKIPPED,
+        SqlScheduledTaskRun.trigger_kind == _RETRY_KIND,
+        limit=_OFFLINE_RETRY_LOOKBACK,
+    ).subquery()
+    return (
+        select(recent_skipped_retries)
+        .where(recent_skipped_retries.c.error_code.in_(sorted(HOST_OFFLINE_ERROR_CODES)))
+        .order_by(recent_skipped_retries.c.scheduled_at.desc(), recent_skipped_retries.c.id.desc())
+        .limit(1)
+    )
+
+
+def _newest_run(
+    workspace_id: int, task_id: str, *where: ColumnElement[bool], limit: int = 1
+) -> Select[Any]:
+    """A read of the task's newest *limit* runs that match *where*, one by default."""
     return (
         select(
             SqlScheduledTaskRun.id,
@@ -1087,7 +1103,7 @@ def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) ->
             *where,
         )
         .order_by(SqlScheduledTaskRun.scheduled_at.desc(), SqlScheduledTaskRun.id.desc())
-        .limit(1)
+        .limit(limit)
     )
 
 
@@ -1104,7 +1120,10 @@ def _latest_run(
     Each is dated after the run it would have retried, and runs dated in the same
     second sort by ID, so nothing bounds how many are newer than that run. When the
     newest run is one, this seeks ``ix_scheduled_task_runs_task_status`` once per
-    other status and kind, and once for offline-skipped retries, and returns the newest.
+    other status and kind, and once for offline-skipped retries among the task's newest
+    ``_OFFLINE_RETRY_LOOKBACK`` skipped retries, and returns the newest. An offline skip
+    with that many newer skipped retries is passed over, so the read returns the run
+    behind it.
     """
     if newest is None:
         newest = session.execute(_newest_run(workspace_id, task_id)).first()
@@ -1125,7 +1144,7 @@ def _latest_run(
                 )
                 for status, kind in _LATEST_RUN_CLASSES
             ),
-            select(_newest_run(workspace_id, task_id, *_OFFLINE_SKIPPED_RETRY).subquery()),
+            select(_newest_offline_skipped_retry(workspace_id, task_id).subquery()),
         )
     ).all()
     return max(candidates, key=lambda run: (run.scheduled_at, run.id), default=newest)
@@ -2679,7 +2698,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         however long its history. A task whose newest run is a retry that never
         started, other than one skipped while its host was offline, is read again for
         its newest run that is not one, in a fixed number of seeks (see ``_latest_run``).
-        Tasks with no runs are absent from the map.
+        An offline-skipped retry counts only among the task's newest
+        ``_OFFLINE_RETRY_LOOKBACK`` skipped retries; an older one is passed over like any
+        other skipped retry. Tasks with no runs are absent from the map.
         """
         if not scheduled_task_ids:
             return {}

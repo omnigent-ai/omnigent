@@ -32,6 +32,7 @@ from omnigent.server.scheduled.schedule import (
 )
 from omnigent.stores.scheduled_task_store import LatestRunSummary, ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+    _OFFLINE_RETRY_LOOKBACK,
     SqlAlchemyScheduledTaskStore,
     SqlScheduledTask,
 )
@@ -3160,6 +3161,66 @@ def test_an_offline_skipped_retry_stays_the_latest_run_once_a_later_retry_is_pau
     assert store.list_inbox_failures(owner_user_id=None)[0] == []
 
 
+@pytest.mark.parametrize(
+    ("newer_skipped_retries", "expected"),
+    [
+        # Still among the newest skipped retries, so the offline skip is the latest run.
+        (
+            _OFFLINE_RETRY_LOOKBACK - 1,
+            LatestRunSummary(status="skipped", error_code="host_offline"),
+        ),
+        # Past the lookback, so the latest run is the failure the offline skip retried.
+        (
+            _OFFLINE_RETRY_LOOKBACK,
+            LatestRunSummary(status="failed", error_code="launch_failed"),
+        ),
+    ],
+)
+def test_an_offline_skip_is_found_only_within_the_retry_lookback(
+    store: SqlAlchemyScheduledTaskStore,
+    newer_skipped_retries: int,
+    expected: LatestRunSummary,
+) -> None:
+    """The latest-run reads search only the task's newest skipped retries for an offline skip."""
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import (
+        encode_scheduled_task_run_status,
+        encode_scheduled_task_run_trigger_kind,
+    )
+
+    task = store.update(_due_task(store).id, max_retries=1)
+    _failed_claim(store, task, error_code="launch_failed")
+    [offline_retry] = _pending_retries(store, task.id)
+    _, claimed = store.claim_pending_run(
+        offline_retry, now=offline_retry.scheduled_at, lease_seconds=120
+    )
+    store.transition_starting_run(
+        claimed,
+        now=lambda: offline_retry.scheduled_at + 5,
+        status="skipped",
+        error_code="host_offline",
+        retryable=True,
+    )
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlScheduledTaskRun),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "id": _uid(f"newer_paused_retry_{index}"),
+                    "scheduled_task_id": task.id,
+                    "status": encode_scheduled_task_run_status("skipped"),
+                    "trigger_kind": encode_scheduled_task_run_trigger_kind("retry"),
+                    "error_code": "task_paused",
+                    "scheduled_at": offline_retry.scheduled_at + 10 + index,
+                }
+                for index in range(newer_skipped_retries)
+            ],
+        )
+
+    assert store.list_latest_runs_for_tasks([task.id]) == {task.id: expected}
+
+
 def _offline_retried_task(store: SqlAlchemyScheduledTaskStore, seed: str):
     """A task whose run and its one retry were both skipped while its host was offline."""
     task = store.update(_due_task(store, seed).id, max_retries=1)
@@ -3420,7 +3481,8 @@ def test_retry_bookkeeping_seeks_the_runs_it_needs_and_no_others(
     store.update(task.id, max_retries=0)
     reads = _bounded_run_reads(store, lambda: store.list_inbox_failures(owner_user_id=None))
     [(statement, plan)] = [read for read in reads if "UNION ALL" in read[0]]
-    assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 1 == 24
+    # The offline-skipped retries add two LIMITs: their lookback and its newest-run read.
+    assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 2 == 25
     if plan:
         seek = (
             "SEARCH scheduled_task_runs USING INDEX ix_scheduled_task_runs_task_status "
@@ -4849,7 +4911,7 @@ def test_inbox_failures_reuse_batched_newest_runs_for_skipped_retries(
     assert reads[0][0].count("LIMIT") == len(tasks)
     _assert_seeks(reads[0][1], "ix_scheduled_task_runs_scheduled_task_id", "scheduled_task_id=?")
     for statement, plan in reads[1:]:
-        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 1
+        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 2
         _assert_seeks(
             plan,
             "ix_scheduled_task_runs_task_status",
