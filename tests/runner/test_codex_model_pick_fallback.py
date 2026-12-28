@@ -239,6 +239,7 @@ async def codex_launch_harness(
         listen_url=None,
         start=AsyncMock(side_effect=lambda: events.append("app-server-start")),
         close=AsyncMock(),
+        retrust_plugin_hooks=AsyncMock(return_value=[]),
     )
 
     def build_server(**kwargs: Any) -> SimpleNamespace:
