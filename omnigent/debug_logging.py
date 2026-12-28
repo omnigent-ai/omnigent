@@ -41,7 +41,7 @@ from typing import Any, cast
 import httpx
 
 from omnigent.errors import ErrorPhase, OmnigentError, classify_exception
-from omnigent.process_logging import redact_log_text
+from omnigent.process_logging import HTTP_CLIENT_LOGGER_NAMES, redact_log_text
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 from omnigent.util.uuid import nonsecret_uuid4_hex
 from omnigent.version import VERSION
@@ -138,7 +138,7 @@ _NOT_SENT_ERRORS: tuple[type[httpx.HTTPError], ...] = (
 # Logger-name prefixes the sink drops as noise: httpx/httpcore emit an
 # "HTTP Request: …" line per call — high-volume plumbing the debug view doesn't
 # want (and the sink's own uploads go through httpx).
-_IGNORED_LOGGER_PREFIXES = ("httpx", "httpcore")
+_IGNORED_LOGGER_PREFIXES = HTTP_CLIENT_LOGGER_NAMES
 
 _HOSTNAME = socket.gethostname()
 

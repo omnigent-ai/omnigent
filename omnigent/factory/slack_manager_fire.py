@@ -103,12 +103,9 @@ async def manager_fire_preflight(
 
 def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:
     """Name a replaced manager's checkpoint, or its saved record, from the preflight read."""
-    from omnigent.factory.beta.slack_manager import (
-        CHECKPOINT_FIELD,
-        CHECKPOINT_TASK_FIELD,
-        INITIALIZING_FIELD,
-    )
+    from omnigent.factory.beta.slack_manager import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
     from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_note
+    from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
     from omnigent.server.scheduled.source_session import (
         MANAGER_CHECKPOINT,
         MANAGER_CHECKPOINT_CLAIM,
@@ -156,7 +153,6 @@ async def clear_manager_checkpoint_after_send(app_state: Any) -> None:
 
 
 MAX_FIRST_START_ATTEMPTS = 3
-START_RETRY_ADVICE = "Use Repair to try again."
 
 
 def manager_factory(app_state: Any, task: ScheduledTask) -> Any | None:
@@ -209,7 +205,7 @@ def _launch_failed_notice(item: Any) -> bool:
 
 async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason: str) -> None:
     """Keep why the marked first start gave up, so the watcher reports it while it waits."""
-    from omnigent.factory.beta.slack_manager import START_FAILURE_FIELD
+    from omnigent.factory.beta.watcher_health import START_FAILURE_FIELD
 
     target = factory_target(task.prompt)
     factory = manager_factory(app_state, task)
@@ -221,7 +217,7 @@ async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason
 
 async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:
     """Drop the first-start marker once the first prompt is accepted; a record stays."""
-    from omnigent.factory.beta.slack_manager import INITIALIZING_FIELD, START_FAILURE_FIELD
+    from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD, START_FAILURE_FIELD
 
     target = factory_target(task.prompt)
     factory = manager_factory(app_state, task)
