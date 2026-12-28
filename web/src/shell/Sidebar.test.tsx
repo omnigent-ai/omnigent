@@ -50,6 +50,8 @@ import {
   within,
 } from "@testing-library/react";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
+import { resetDesktopHostIdForTests } from "@/lib/desktopHostId";
+import type * as ServerOriginModule from "@/lib/serverOrigin";
 import { type ComponentType, type ContextType, type ReactNode, useEffect, useMemo } from "react";
 import { FileViewerContext } from "./FileViewerContext";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
@@ -6480,6 +6482,31 @@ describe("Sidebar view options", () => {
     expect(meta).toHaveTextContent(/^This /);
     expect(within(meta).getByText(/^This /)).toHaveClass("sr-only");
     expect(meta).not.toHaveTextContent("Build Mac");
+  });
+
+  it("labels the only online host Remote when the desktop shell has no host for this machine", async () => {
+    const getHostIdentity = vi.fn(async () => ({ cliInstalled: true, hostId: null }));
+    vi.stubGlobal("omnigentDesktop", { kind: "electron", getHostIdentity });
+    resetDesktopHostIdForTests();
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      resetDesktopHostIdForTests();
+    });
+    localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ show: ["environment"] }));
+    const serverOrigin = await vi.importActual<typeof ServerOriginModule>("@/lib/serverOrigin");
+    isServerLocalMock.mockImplementation(serverOrigin.isCurrentServerLocal);
+    useHostsMock.mockReturnValue({
+      data: [{ host_id: "host_remote", name: "dev-box", sandbox_provider: null, status: "online" }],
+    });
+    mockConversations([conv("conv_remote", "Codex", { status: "idle", host_id: "host_remote" })]);
+    renderGroupingSidebar();
+    await act(async () => {});
+    const meta = within(screen.getByText("conv_remote").closest("li")!).getByTestId(
+      "session-row-meta",
+    );
+    expect(getHostIdentity).toHaveBeenCalled();
+    expect(meta).toHaveTextContent(/^Remote/);
+    expect(meta).not.toHaveTextContent(/^This /);
   });
 
   it("shows a managed-sandbox session's repo name from its label when Property visibility → Repo is on", () => {

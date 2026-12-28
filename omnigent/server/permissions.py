@@ -15,6 +15,7 @@ from typing import Protocol
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
+from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.server.auth import (
     LEVEL_COMMENT,
@@ -23,6 +24,12 @@ from omnigent.server.auth import (
     effective_admin,
     level_rank,
     level_satisfies,
+)
+from omnigent.server.session_sharing import (
+    FactorySessionPolicy,
+    factory_session_policy_enabled_for,
+    factory_session_policy_scope,
+    project_policy_read_scope,
 )
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import BoundedSessionOwner, ConversationStore
@@ -83,10 +90,15 @@ class ProjectSessionAccessMiddleware:
 
 @contextlib.contextmanager
 def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]:
-    """Let the checks in this scope add the session access *access*'s projects confer."""
+    """Let the checks in this scope add the session access *access*'s projects confer.
+
+    An *access* that carries the live Factory gate also turns on the Factory session policy.
+    """
     token = _project_session_access.set(access)
     try:
-        yield
+        policy = access if isinstance(access, FactorySessionPolicy) else None
+        with factory_session_policy_scope(policy):
+            yield
     finally:
         _project_session_access.reset(token)
 
@@ -188,17 +200,25 @@ def check_session_access(
         incomplete walks deny access. None keeps unrestricted parent delegation.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
-    allowed = _check_session_access(
-        user_id,
-        conversation_id,
-        required_level,
-        permission_store,
-        conversation_store,
-        conversation,
-        label_keys=label_keys,
-        ancestry=ancestry,
-        max_ancestors=max_ancestors,
+    # Unless the caller's own Factory flag is on, each store call checks out its own
+    # connection, as before.
+    shared = (
+        shared_read_scope()
+        if factory_session_policy_enabled_for(user_id)
+        else contextlib.nullcontext()
     )
+    with shared, project_policy_read_scope():
+        allowed = _check_session_access(
+            user_id,
+            conversation_id,
+            required_level,
+            permission_store,
+            conversation_store,
+            conversation,
+            label_keys=label_keys,
+            ancestry=ancestry,
+            max_ancestors=max_ancestors,
+        )
     if allowed:
         report_authorized(user_id, conversation_id, required_level)
     return allowed
@@ -247,7 +267,13 @@ def _check_session_access(
         conversation_id = conv.parent_conversation_id
         conversation = None
 
-    if permission_store.check_access(user_id, conv.id, required_level):
+    # A filed root's grants pass the store's Factory filter; stores without it get the old call.
+    if permission_store.check_access(
+        user_id,
+        conv.id,
+        required_level,
+        **({"project_id": conv.project_id} if conv.project_id else {}),
+    ):
         return True
     via_project = project_level(user_id, conv, None)
     return level_satisfies(via_project, required_level)
