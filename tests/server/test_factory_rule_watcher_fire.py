@@ -1,7 +1,9 @@
-"""Guard a rule watcher's fire: gated before any turn, no Slack notes, Run now skipped if busy."""
+"""Guard a rule watcher's fire, also on older servers via the frozen _base_watcher_target copy."""
 
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import replace
 from typing import Any
 
@@ -11,14 +13,49 @@ import sqlalchemy as sa
 from omnigent.db.db_models import SqlScheduledTask
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta import slack_forwarding
+from omnigent.factory import slack_trigger
 from omnigent.factory.beta.connection_rules import ConnectionRuleStore
-from omnigent.factory.session_messaging import forwarding_destination
+from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
+from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_destination
+from omnigent.factory.ticket_store import parse_id
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta_slack_link import _features, _fire, _manager
 from tests.server.test_factory_beta_slack_link import make as make
 from tests.server.test_factory_connection_rule_save import _body, rule_project, save, watchers
+
+_BASE_HEADER = re.compile(r"<!-- omnigent-trigger v1 ([^\n]*) -->\n")
+
+
+def _base_watcher_target(prompt: str) -> WatcherTarget | None:
+    """A frozen copy of watcher_target from servers that don't read ruleId: a binding wins."""
+    match = _BASE_HEADER.match(prompt)
+    try:
+        config = json.loads(match[1]) if match else None
+    except ValueError:
+        return None
+    if not isinstance(config, dict) or not isinstance(target := config.get("factoryTarget"), dict):
+        return None
+    source, project = config.get("source"), target.get("projectId")
+    binding, rule = target.get("bindingId"), target.get("ruleId")
+    if binding is not None:
+        if source != "slack":
+            return None
+        connection, kind = binding, "slack_binding"
+    else:
+        connection, kind = rule, "connection_rule"
+    if not isinstance(project, str) or not isinstance(connection, str):
+        return None
+    if parse_id(project) != project or parse_id(connection) != connection:
+        return None
+    known = PROVIDERS.get(source) if isinstance(source, str) else None
+    provider = source if known is not None and known.kind == kind else None
+    return WatcherTarget(project, connection, kind, provider)
+
+
+def _on_an_older_server(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The fire and forward checks recognize a manager through slack_trigger's parser.
+    monkeypatch.setattr(slack_trigger, "watcher_target", _base_watcher_target)
 
 
 async def rule_watcher(make: Any, db_uri: str) -> tuple[Any, str, Any]:
@@ -108,17 +145,45 @@ async def test_run_now_skips_a_busy_rule_watcher_but_not_a_busy_slack_manager(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("factory", ["off", "on"])
+async def test_an_older_server_skips_the_watcher_with_factory_off_and_pauses_it_with_it_on(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, factory: str
+) -> None:
+    app, _, task = await rule_watcher(make, db_uri)
+    _on_an_older_server(monkeypatch)
+    if factory == "off":
+        _features(app, "-factory")
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        delivered, run = await _fire(app, task)
+    assert (delivered, run.status) == ([], "skipped"), run.error
+    beta = [sql for sql in statements if "beta_factory" in sql]
+    stored = app.state.scheduled_task_store.get(task.id)
+    assert stored is not None
+    if factory == "off":
+        # Skipped before the owner lookup: nothing of the owner's, the project's or Factory's.
+        reads = [sql for sql in statements if "FROM users" in sql or "FROM projects" in sql]
+        assert (run.error_code, beta, reads) == ("factory_disabled", [], [])
+        assert stored.state == "active"
+    else:
+        # The missing Slack link is its one Factory read; the older server pauses the watcher.
+        assert run.error is not None and "no longer available" in run.error
+        assert (len(beta), stored.state) == (1, "paused"), beta
+
+
+@pytest.mark.asyncio
 async def test_a_rule_watchers_forward_to_the_lead_is_refused_on_new_and_older_servers(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app, _, task = await rule_watcher(make, db_uri)
+    app, project, task = await rule_watcher(make, db_uri)
     factory, tasks = app.state.factory, app.state.scheduled_task_store
     source = factory.conversation_store.get_conversation(task.session_id)
-    # Here the rule's id names no Slack link; an older server reads no target in a rule's
-    # header, but the session's target label still refuses the forward.
+    [rule] = ConnectionRuleStore(factory.beta).list_by_project(project).items
+    # On every server, the label lets the session message only lead or orchestrator.
+    assert source.labels.get(MANAGER_TARGET_LABEL) == f"{project}:{rule.id}"
+    # An older server reads the rule's id as a Slack link's, and no such link exists.
     for older in (False, True):
         if older:
-            monkeypatch.setattr(slack_forwarding, "factory_target", lambda prompt: None)
+            _on_an_older_server(monkeypatch)
         with pytest.raises(OmnigentError) as refused:
             forwarding_destination(factory, tasks, source)
         assert refused.value.code == ErrorCode.FORBIDDEN

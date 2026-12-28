@@ -356,7 +356,11 @@ def test_watcher_run_requires_active_current_ownership(
             store = ConnectionRuleStore(beta)
             rule = store.get(project, connection_id)
             assert rule is not None
-            assert store.put(replace(rule, revision=2, **changes), expected_revision=1)
+            if run_state in ("repair", "stale"):
+                # Watcher fields change only through the watcher's own write.
+                assert store.put(replace(rule, **changes), expected_revision=1, previous=rule)
+            else:
+                assert store.put(replace(rule, revision=2, **changes), expected_revision=1)
             saved = store.get(project, connection_id)
             assert saved is not None
             assert saved.manager_operation == changes.get("manager_operation")

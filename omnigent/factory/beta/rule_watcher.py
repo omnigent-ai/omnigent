@@ -67,8 +67,11 @@ def rule_watcher_configuration(
     if event != ISSUE_OPENED:
         raise ValueError("A rule's watcher forwards only newly opened issues")
     config = {
-        "source": "github",
-        "factoryTarget": {"projectId": project_id, "ruleId": rule_id},
+        # Compatibility shape: servers that don't read ruleId see a Slack manager whose link is
+        # gone, so they skip it with Factory off or pause it. Remove once every server reads it.
+        "source": "slack",
+        "provider": "github",
+        "factoryTarget": {"projectId": project_id, "bindingId": rule_id, "ruleId": rule_id},
         "event": event,
         "scope": repository,
         "scopeOperator": "is",
