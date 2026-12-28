@@ -1,9 +1,9 @@
-"""Reservations for a deployment's Slack reply tool; this module posts nothing.
+"""Reservations for the Lead's Slack and GitHub reply tool; this module posts nothing.
 
 A new reservation allows one posting attempt. Only an explicit refusal before
-send can be reserved again after its wait. Failed and unconfirmed attempts still
-consume their hourly slots. Records and hourly markers expire 30 days after
-reservation. Callers use
+send of a Slack reply can be reserved again after its wait. Failed and unconfirmed
+attempts still consume their hourly slots. Records and hourly markers expire 30 days
+after reservation. Callers use
 an authorized project's runtime beta store, whose gate checks the owner's Factory
 flag and the project's opt-in. Callers without a project are outside this API.
 """
@@ -14,12 +14,12 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from omnigent.factory.beta.kinds import SLACK_ID, SLACK_TOP_LEVEL, SLACK_TS, key_format
+from omnigent.factory.beta.kinds import HASH, SLACK_ID, SLACK_TOP_LEVEL, SLACK_TS, key_format
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore
 
 KIND = "slack_msg"
 PROJECT_HOURLY_LIMIT = 20
-# Applies to a thread or the channel's top-level bucket.
+# Applies to a Slack thread, a channel's top-level bucket or a GitHub item.
 THREAD_HOURLY_LIMIT = 10
 POST_TIMEOUT_SECONDS = 60
 
@@ -75,13 +75,50 @@ def reserve_reply(
             "a reply destination needs a Slack channel id and optional thread timestamp"
         )
     destination = SLACK_TOP_LEVEL if thread_ts is None else thread_ts
+    fingerprint = {"digest": digest, "channel_id": channel_id, "thread_ts": destination}
+    return _reserve(store, project_id, reply_id, fingerprint, f"{channel_id}:{destination}")
+
+
+def reserve_github_reply(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    reply_id: str,
+    digest: str,
+    item: str,
+    target: dict[str, Any],
+) -> ReplyReservation | None:
+    """Reserve one reply on a GitHub item, its issue's hash, as reserve_reply does a Slack one.
+
+    *target* is saved beside the reservation for its record's check. A GitHub reply is
+    never reserved again, whatever its outcome.
+    """
+    if not _DIGEST.fullmatch(digest):
+        raise BetaStoreError("a reply digest is a lowercase SHA-256 hex digest")
+    if not key_format(HASH).matches(item):
+        raise BetaStoreError("a GitHub reply destination needs its item's hash")
+    fingerprint = {"digest": digest, "item": item}
+    return _reserve(
+        store, project_id, reply_id, fingerprint, f"github:{item}", target=target, reopen=False
+    )
+
+
+def _reserve(
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    reply_id: str,
+    fingerprint: dict[str, Any],
+    bucket: str,
+    *,
+    target: dict[str, Any] | None = None,
+    reopen: bool = True,
+) -> ReplyReservation | None:
+    """Reserve under the project's and *bucket*'s hourly limits; see reserve_reply."""
     now = int(store.now())
     hour = now // 3600
     prefix = f"h{hour:07d}:"
-    fingerprint = {"digest": digest, "channel_id": channel_id, "thread_ts": destination}
-    payload = {"v": 1, **fingerprint, "status": "pending", "reserved_at": now}
+    payload = {"v": 1, **fingerprint, **(target or {}), "status": "pending", "reserved_at": now}
 
-    def reopen(current: dict[str, Any]) -> dict[str, Any] | None:
+    def reopened(current: dict[str, Any]) -> dict[str, Any] | None:
         if (
             current.get("v") in (1, 2)
             and current.get("status") == "refused_before_send"
@@ -99,12 +136,9 @@ def reserve_reply(
         KIND,
         f"r:{reply_id}",
         payload,
-        marker=f"{prefix}{channel_id}:{destination}:{reply_id}",
-        limits=(
-            (prefix, PROJECT_HOURLY_LIMIT),
-            (f"{prefix}{channel_id}:{destination}:", THREAD_HOURLY_LIMIT),
-        ),
-        reopen=reopen,
+        marker=f"{prefix}{bucket}:{reply_id}",
+        limits=((prefix, PROJECT_HOURLY_LIMIT), (f"{prefix}{bucket}:", THREAD_HOURLY_LIMIT)),
+        reopen=reopened if reopen else None,
     )
     if reservation is None:
         return None
@@ -145,10 +179,12 @@ def record_reply_outcome(
     slack_ts: str | None = None,
     retry_after: int | None = None,
     attempt: int = 0,
+    comment_url: str | None = None,
 ) -> bool:
     """Move a pending reply to its outcome once, without extending its retention.
 
-    A posted outcome needs Slack's message timestamp. Returns whether it changed
+    A posted outcome needs Slack's message timestamp, or a GitHub reply's comment URL,
+    which its caller has checked against the reservation. Returns whether it changed
     a pending record for this attempt; stale, terminal, missing, damaged and gated-off
     records stay as is. Missing attempts use generation 0 for legacy callers and records.
     """
@@ -163,16 +199,20 @@ def record_reply_outcome(
             raise BetaStoreError("a refusal before send needs nonnegative retry_after seconds")
     elif retry_after is not None:
         raise BetaStoreError("only a refusal before send has retry_after seconds")
-    if outcome == "posted":
+    if comment_url is not None and (outcome != "posted" or slack_ts is not None):
+        raise BetaStoreError("only a posted GitHub reply has a comment URL")
+    if outcome == "posted" and comment_url is None:
         if slack_ts is None or not key_format(SLACK_TS).matches(slack_ts):
             raise BetaStoreError("a posted reply needs Slack's message timestamp")
-    elif slack_ts is not None:
+    elif slack_ts is not None and outcome != "posted":
         raise BetaStoreError("only a posted reply has a Slack message timestamp")
 
     retry_at = int(store.now()) + retry_after if retry_after is not None else None
 
     def change(payload: dict[str, Any]) -> dict[str, Any] | None:
         result = {**payload, "status": outcome, "slack_ts": slack_ts}
+        if comment_url is not None:
+            result["comment_url"] = comment_url
         if retry_at is not None:
             result["retry_at"] = retry_at
         return result

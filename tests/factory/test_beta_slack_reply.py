@@ -214,3 +214,32 @@ def test_only_refused_before_send_can_reopen_after_its_wait(
     assert slack_reply.reserve_reply(
         store, project, reply_id, DIGEST, CHANNEL, THREAD
     ) == slack_reply.ReplyReservation(terminal, slack_ts=timestamp, attempt=2)
+
+
+def test_a_github_reply_is_booked_beside_its_target_and_never_reopened(
+    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock
+) -> None:
+    item = "c" * 32
+    target = {"provider_instance": "github.example.com", "repository": "Example-Org/Widgets"}
+    target["number"] = 12
+
+    def reserve() -> slack_reply.ReplyReservation | None:
+        return slack_reply.reserve_github_reply(store, project, "gh-reply", DIGEST, item, target)
+
+    assert reserve() == slack_reply.ReplyReservation("reserved")
+    saved = store.get_doc(project, "slack_msg", "r:gh-reply")
+    assert saved is not None and saved.payload == {
+        "v": 1,
+        "digest": DIGEST,
+        "item": item,
+        **target,
+        "status": "pending",
+        "reserved_at": int(clock.now),
+    }
+    marker = f"h{int(clock.now) // 3600:07d}:github:{item}:gh-reply"
+    assert store.get_doc(project, "slack_msg", marker) is not None
+    # A refusal before send would let a Slack reply book again; a GitHub one stays refused.
+    assert slack_reply.record_reply_outcome(
+        store, project, "gh-reply", "refused_before_send", retry_after=0
+    )
+    assert reserve() == slack_reply.ReplyReservation("refused_before_send", retry_after=0)

@@ -12,9 +12,11 @@ import hashlib
 import json
 import logging
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from omnigent.entities.project import is_project_owner
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.acceptance import rule_authority_digest
 from omnigent.factory.beta.connection_rules import (
@@ -48,6 +50,24 @@ _FORMAT = (
     "naming this connection's repository and one of its events, then the item's text"
 )
 _ALREADY_FORWARDED = "This GitHub event was already forwarded; don't send it again"
+#: How a forward grants the Lead its one way to reply on the forwarded issue.
+_REPLY_INSTRUCTIONS = (
+    "To reply on this issue, call omnigent_factory__slack_thread_reply_slot with record_id "
+    "{record_id} and your exact text. No slot, no post: post the returned body once, unchanged, "
+    "as one comment on the returned url with your GitHub tools. Then call "
+    "omnigent_factory__slack_thread_reply_record with the returned reservation, ok, and the "
+    "new comment's URL when it posted. Never retry a reply."
+)
+#: The first line of every GitHub reply the Lead posts through the reply slot.
+GITHUB_REPLY_AI_LINE = "🤖 An AI agent wrote this reply with Omnigent."
+#: The longest GitHub comment, in characters, its AI line included.
+GITHUB_COMMENT_MAX_CHARS = 65_536
+#: Begins each GitHub reply's reservation id, so its record is checked as a GitHub one.
+GITHUB_RESERVATION_PREFIX = "gh-"
+_COMMENT_URL = re.compile(
+    r"https://([^/?#\s]{1,253})/([A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100})/issues/"
+    r"([1-9][0-9]{0,9})#issuecomment-[0-9]{1,20}"
+)
 _logger = logging.getLogger(__name__)
 
 
@@ -110,7 +130,8 @@ def rule_forward(
         f"GitHub request for project {project.id}, connection {rule.id}.\n"
         "This request comes from the watched repository, not the project owner."
     )
-    if not reply_settings(PROVIDERS[rule.provider], rule.extra).allow_lead_reply:
+    replies = reply_settings(PROVIDERS[rule.provider], rule.extra).allow_lead_reply
+    if not replies:
         context += "\n" + REPLIES_OFF
     if message is None:
         return ForwardingDestination(router.id, context)
@@ -133,6 +154,8 @@ def rule_forward(
         raise OmnigentError(_ALREADY_FORWARDED, code=ErrorCode.CONFLICT)
     url = f"https://{rule.provider_instance}/{repository}/issues/{number}"
     context = f"GitHub {repository}#{number} {event} {url}\n{context}"
+    if replies:
+        context += "\n" + _REPLY_INSTRUCTIONS.format(record_id=key)
     record = {
         "v": 1,
         "rule_id": rule.id,
@@ -223,3 +246,99 @@ def _limit_reached(now: int) -> OmnigentError:
         f"try again after {3600 - now % 3600}s",
         code=ErrorCode.RATE_LIMITED,
     )
+
+
+@dataclass(frozen=True)
+class ReplyTarget:
+    """The GitHub issue a forward's reply goes to, read only from the forward's record."""
+
+    provider_instance: str
+    repository: str
+    number: int
+
+    @classmethod
+    def from_saved(cls, saved: Mapping[str, Any]) -> ReplyTarget | None:
+        """The target a record or reservation saved, or None for one without a whole target."""
+        instance, repository = saved.get("provider_instance"), saved.get("repository")
+        number = saved.get("number")
+        if not isinstance(instance, str) or not isinstance(repository, str):
+            return None
+        return cls(instance, repository, number) if type(number) is int and number > 0 else None
+
+    def saved(self) -> dict[str, Any]:
+        return {
+            "provider_instance": self.provider_instance,
+            "repository": self.repository,
+            "number": self.number,
+        }
+
+    @property
+    def name(self) -> str:
+        return f"{self.repository}#{self.number}"
+
+    @property
+    def url(self) -> str:
+        return f"https://{self.provider_instance}/{self.repository}/issues/{self.number}"
+
+    @property
+    def item(self) -> str:
+        """The issue's hash, which keys its reply bookings without naming it."""
+        identity = [self.provider_instance.casefold(), self.repository.casefold(), self.number]
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
+
+    def has_comment(self, url: str) -> bool:
+        """Whether *url* has the shape of a comment on this issue; it is never fetched."""
+        match = _COMMENT_URL.fullmatch(url)
+        return (
+            match is not None
+            and match[1].casefold() == self.provider_instance.casefold()
+            and match[2].casefold() == self.repository.casefold()
+            and int(match[3]) == self.number
+        )
+
+
+def reply_target(
+    factory: FactoryRuntime, project: Project, record_id: str, text: str
+) -> tuple[ReplyTarget, str]:
+    """A forward's issue and the reply's body, AI line first, or the first problem's refusal.
+
+    Two primary-key reads: the forward's record in *project*, then the rule it names. The
+    rule must still be active, owned and authorized as the record saved it, with replies on.
+    """
+    store = factory.beta
+    doc = store.get_doc_after_gate(project.id, FORWARD_KIND, record_id)
+    record = doc.payload if doc is not None else {}
+    target = ReplyTarget.from_saved(record)
+    if target is None or record.get("v") != 1 or not isinstance(record.get("rule_id"), str):
+        raise OmnigentError(
+            "No GitHub forward has this record_id in this project; do not post",
+            code=ErrorCode.NOT_FOUND,
+        )
+    rule_doc = store.get_doc_after_gate(project.id, "connection_rule", record["rule_id"])
+    try:
+        rule = read_connection_rule(rule_doc.payload) if rule_doc is not None else None
+    except ConnectionRuleUnreadableError:
+        rule = None
+    if rule is None or rule.provider != "github":
+        raise _no_reply("The forward's GitHub connection is gone")
+    if rule.desired_state != "active":
+        raise _no_reply("The forward's GitHub connection is paused")
+    owner = record.get("owner")
+    if rule.account_ref.principal_user_id != owner or not is_project_owner(project, owner):
+        raise _no_reply("The forward's GitHub connection has another owner now")
+    if rule_authority_digest(rule) != record.get("authority_digest"):
+        raise _no_reply("The forward's GitHub connection changed after it forwarded this issue")
+    if not reply_settings(PROVIDERS["github"], rule.extra).allow_lead_reply:
+        raise OmnigentError(REPLIES_OFF, code=ErrorCode.FORBIDDEN)
+    body = f"{GITHUB_REPLY_AI_LINE}\n\n{text}"
+    if len(body) > GITHUB_COMMENT_MAX_CHARS:
+        raise OmnigentError(
+            f"A GitHub reply has at most {GITHUB_COMMENT_MAX_CHARS:,} characters with its first "
+            f"line; this one has {len(body):,}. Do not post",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return target, body
+
+
+def _no_reply(reason: str) -> OmnigentError:
+    return OmnigentError(f"{reason}; do not post", code=ErrorCode.FORBIDDEN)

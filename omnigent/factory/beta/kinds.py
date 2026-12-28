@@ -326,7 +326,8 @@ DOC_KINDS: dict[str, DocKind] = {
     ),
     # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
-    # Two documents per reply, enough for 20 replies an hour over 30 days.
+    # Two documents per reply, enough for 20 replies an hour over 30 days. Slack and GitHub
+    # replies share the kind and its hourly project limit; a GitHub item is its issue's hash.
     "slack_msg": DocKind(
         code=107,
         cap=30_000,
@@ -334,6 +335,7 @@ DOC_KINDS: dict[str, DocKind] = {
             key_format(literal("r"), REPLY_ID),
             key_format(HOUR, SLACK_ID, SLACK_TS, REPLY_ID),
             key_format(HOUR, SLACK_ID, literal(SLACK_TOP_LEVEL), REPLY_ID),
+            key_format(HOUR, literal("github"), HASH, REPLY_ID),
         ),
         ttl_days=30,
     ),
