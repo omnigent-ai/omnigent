@@ -44,16 +44,14 @@ import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
 import "./index.css";
 
-// Start tracing before any request fires so fetch/XHR are patched in time
-// and a trace begins in the browser. No-op unless a collector endpoint is
-// configured (VITE_OTEL_EXPORTER_OTLP_ENDPOINT).
+// Start tracing only when a collector endpoint is configured
+// (VITE_OTEL_EXPORTER_OTLP_ENDPOINT). Startup does not wait for the tracing
+// code, so requests sent before it loads are not traced from the browser.
 if (import.meta.env.VITE_OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) {
-  try {
-    const { initBrowserTelemetry } = await import("./lib/telemetry");
-    initBrowserTelemetry();
-  } catch (error) {
-    console.warn("Browser telemetry failed to load", error);
-  }
+  void import("./lib/telemetry").then(
+    ({ initBrowserTelemetry }) => initBrowserTelemetry(),
+    (error: unknown) => console.warn("Browser telemetry failed to load", error),
+  );
 }
 
 // Single client at module scope — shared across the whole app.
