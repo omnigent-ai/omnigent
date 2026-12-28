@@ -496,10 +496,12 @@ describe("web addresses in inline code", () => {
   it("keeps an address in a raw HTML link literal", () => {
     renderMarkdown('<a href="https://example.com/outer">`https://example.com/inner`</a>');
 
-    expect(screen.getByText("https://example.com/inner").tagName).toBe("CODE");
-    for (const link of screen.queryAllByRole("link")) {
-      expect(link).not.toHaveAttribute("href", "https://example.com/inner");
-    }
+    const code = screen.getByText("https://example.com/inner");
+    expect(code.tagName).toBe("CODE");
+    expect(screen.getAllByRole("link").map((link) => link.getAttribute("href"))).toEqual([
+      "https://example.com/outer",
+    ]);
+    expect(code.closest("a")).toHaveAttribute("href", "https://example.com/outer");
   });
 
   it("links an address after raw HTML that is shown as text", () => {

@@ -26,13 +26,13 @@ describe("inlineCodeUrlHref", () => {
     ["https://ex\u00e4mple.com/"],
     ["http:///path"],
     ["localhost"],
+    ["example.com"],
+    ["example.com:443/path"],
+    ["src/App.tsx"],
     // These pass the patterns here but fail URL parsing.
     ["localhost:99999"],
     ["https://example.com:70000/"],
     ["https://[::1"],
-    ["example.com"],
-    ["example.com:443/path"],
-    ["src/App.tsx"],
   ])("keeps %j as code", (text) => {
     expect(inlineCodeUrlHref(text)).toBeNull();
   });
