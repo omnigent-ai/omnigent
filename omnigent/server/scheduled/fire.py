@@ -2664,35 +2664,27 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
             "connected host registry/store is not configured",
             error_code="host_registry_unavailable",
         )
-    candidates = _online_owner_hosts(deps, task)
     # A connected host the owner can't use is a fault to show, not an offline host. An
     # existing sandbox is never used, so it counts as no host.
     refused_connected_host = False
-    for host_id in candidates:
+    for host_id in _online_owner_hosts(deps, task):
         try:
             await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
         except _CannotLaunchScheduledFire as exc:
             _logger.debug("scheduled fire: task %s skips host %s: %s", task.id, host_id, exc)
             refused_connected_host |= exc.error_code != "existing_sandbox_not_allowed"
             continue
-        except Exception:
-            # A host-row read that failed can't show the host is unusable; the run fails.
-            _logger.warning(
-                "scheduled fire: task %s could not check host %s", task.id, host_id, exc_info=True
-            )
-            refused_connected_host = True
-            continue
+        except Exception as exc:
+            # A failed row read is a store failure, not a host that can't be used.
+            raise _CannotLaunchScheduledFire(
+                "could not read the owner's host registration", error_code="host_store_failed"
+            ) from exc
         if deps.host_registry.get(host_id) is not None:
             return host_id
-    # Read the connections again after the checks above: a host that connected during
-    # them means the owner isn't offline, so the run fails rather than being skipped.
-    connected_since = bool(candidates) and not set(_online_owner_hosts(deps, task)) <= set(
-        candidates
-    )
     raise _CannotLaunchScheduledFire(
         "no online host is available for the scheduled task owner",
         error_code="no_online_host",
-        offline_host=not (refused_connected_host or connected_since),
+        offline_host=not refused_connected_host,
     )
 
 

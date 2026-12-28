@@ -4358,7 +4358,7 @@ def _raise_database_error(*args: Any, **kwargs: Any) -> Any:
 
 
 async def test_a_failed_host_read_while_choosing_an_unpinned_host_fails_the_run(store) -> None:
-    """A database error checking a connected candidate fails the run; it isn't skipped."""
+    """A database error checking a connected candidate fails the run as a store failure."""
     claimed = _claim(store, host_id=None, workspace=None)
     hosts = FakeHostStore()
     hosts.get_host = _raise_database_error
@@ -4367,7 +4367,7 @@ async def test_a_failed_host_read_while_choosing_an_unpinned_host_fails_the_run(
     await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
 
     [run] = _runs(store, claimed.task)
-    assert run.status == "failed"
+    assert (run.status, run.error_code) == ("failed", "host_store_failed")
 
 
 @_OFFLINE_HOST_CASES
