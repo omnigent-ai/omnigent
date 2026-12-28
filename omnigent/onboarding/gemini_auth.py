@@ -58,6 +58,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 from omnigent.onboarding import harness_install
@@ -156,7 +157,9 @@ def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
     # Ask its status command rather than inferring login from settings files.
     try:
         return harness_install.harness_cli_logged_in(
-            GEMINI_FAMILY, timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S
+            GEMINI_FAMILY,
+            timeout=harness_install.READINESS_CLI_PROBE_TIMEOUT_S,
+            isolated_agy=sys.platform == "darwin",
         )
     except (OSError, ValueError, subprocess.SubprocessError):
         # Readiness must never raise: a probe that cannot run is "no credential".

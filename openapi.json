@@ -5106,7 +5106,7 @@
       },
       "InboxItemAction": {
         "additionalProperties": false,
-        "description": "An agent-defined action: a button that opens a session prefilled with `prompt`.",
+        "description": "An agent-defined action: a button carrying `prompt`.\n\n`target` says where the prompt goes. `\"new_session\"` (the default when\nomitted) opens a new session prefilled with it; `\"source_session\"` sends\nit as the user's message to the session that posted the item.",
         "properties": {
           "label": {
             "maxLength": 60,
@@ -5119,6 +5119,21 @@
             "minLength": 1,
             "title": "Prompt",
             "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "enum": [
+                  "source_session",
+                  "new_session"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
           }
         },
         "required": [
@@ -11469,6 +11484,11 @@
               }
             ],
             "title": "Representative Title"
+          },
+          "role_created": {
+            "default": false,
+            "title": "Role Created",
+            "type": "boolean"
           }
         },
         "required": [
@@ -12513,7 +12533,7 @@
         "type": "object"
       },
       "SessionList": {
-        "description": "Paginated list of sessions; `data` is a page of `SessionListItem`.",
+        "description": "Session page. Cursors may be opaque; an empty page may still have more results.",
         "properties": {
           "data": {
             "items": {
@@ -24937,7 +24957,7 @@
             }
           },
           {
-            "description": "Cursor \u2014 return sessions after this session ID in sort order, e.g. `\"conv_abc123\"`.",
+            "description": "Forward cursor, from a prior page's `last_id`.",
             "in": "query",
             "name": "after",
             "required": false,
@@ -24954,7 +24974,7 @@
             }
           },
           {
-            "description": "Cursor \u2014 return sessions before this session ID.",
+            "description": "Backward cursor, from a prior page's `first_id`. Cursors may be opaque and expire; restart when one is stale. After Factory is disabled, previously issued private cursors get unmarked stale errors and require a cursor-free restart. Pages may be empty while `has_more` is true. For a private `before` cursor, `has_more` means more pages further back. Raw `before` cursors keep prefix semantics: return the start of the matching prefix, with `has_more` for a longer prefix.",
             "in": "query",
             "name": "before",
             "required": false,

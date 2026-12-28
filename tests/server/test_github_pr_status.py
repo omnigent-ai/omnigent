@@ -21,6 +21,8 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 RUNS_PATH = f"repos/example/repo/commits/{SHA}/check-runs?per_page=100"
 STATUS_PATH = f"repos/example/repo/commits/{SHA}/status?per_page=100"
 PUBLIC = github_pr_status.PUBLIC_SCOPE
+#: How GitHub words a secondary rate limit, which some answers give only in the body.
+SECONDARY_LIMIT = {"message": "You have exceeded a secondary rate limit."}
 
 
 @pytest.fixture(autouse=True)
@@ -37,7 +39,7 @@ def _reader(responses: dict[str, Any]) -> tuple[list[str], Any]:
         calls.append(path)
         response = responses.get(path)
         if response is None:
-            raise github_pr_status.GitHubReadError(path)
+            raise github_pr_status.ProviderReadError(path)
         return response
 
     return calls, fetch
@@ -254,6 +256,22 @@ async def test_an_unexpected_read_error_stops_the_other_reads() -> None:
             [URL, "https://github.com/example/repo/pull/8"], scope=PUBLIC, fetch=fetch
         )
     assert stopped.is_set()
+
+
+async def test_an_answer_that_cant_be_classified_fails_only_its_own_pr() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/{PR_PATH}":
+            return httpx.Response(200, json={"errors": ["unexpected"]})
+        return httpx.Response(200, json=_pr(state="closed"))
+
+    other = "https://github.com/example/repo/pull/8"
+    statuses = await github_pr_status.pull_request_statuses(
+        [URL, other], scope=PUBLIC, transport=_github(handler)
+    )
+    assert [(status["url"], status.get("reason"), status.get("state")) for status in statuses] == [
+        (URL, "provider_error", None),
+        (other, None, "CLOSED"),
+    ]
 
 
 async def test_each_account_reads_and_caches_its_own_statuses() -> None:
@@ -497,6 +515,7 @@ async def test_a_secondary_rate_limit_pauses_public_reads_for_its_retry_after() 
     [
         (403, {"x-ratelimit-remaining": "0", "x-ratelimit-reset": "1120"}, 120.0),
         (403, {"retry-after": "120"}, 120.0),
+        (403, {"x-ratelimit-remaining": "4999", "x-ratelimit-reset": "1120"}, 60.0),
         (429, {"retry-after": "120"}, 120.0),
         (429, {}, 60.0),
         (429, {"retry-after": "invalid"}, 60.0),
@@ -509,6 +528,7 @@ async def test_a_secondary_rate_limit_pauses_public_reads_for_its_retry_after() 
     ids=[
         "primary",
         "secondary",
+        "body-only",
         "too-many-requests",
         "missing",
         "invalid",
@@ -534,7 +554,7 @@ async def test_authenticated_polls_wait_for_the_accounts_rate_limit_then_resume(
         seen.append(request.url.path)
         assert request.headers["Authorization"] == "Bearer example-token"
         return (
-            httpx.Response(status_code, headers=headers)
+            httpx.Response(status_code, headers=headers, json=SECONDARY_LIMIT)
             if limited
             else httpx.Response(200, json=_pr(state="closed"))
         )
