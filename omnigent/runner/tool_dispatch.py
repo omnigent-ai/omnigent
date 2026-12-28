@@ -1989,7 +1989,12 @@ async def _deferred_wake_actor(
 
 
 async def _patch_subagent_label(
-    server_client: httpx.AsyncClient, child_session_id: str, key: str, value: str
+    server_client: httpx.AsyncClient,
+    child_session_id: str,
+    key: str,
+    value: str,
+    *,
+    skip_usage: bool = False,
 ) -> str | None:
     """
     Write one runner-owned sub-agent label on a child session.
@@ -1998,16 +2003,23 @@ async def _patch_subagent_label(
     :param child_session_id: Child session id, e.g. ``"conv_abc123"``.
     :param key: Label key, e.g. ``"omnigent.subagent.dispatch_id"``.
     :param value: Label value, e.g. ``"subagent_a1b2c3d4e5f6"``.
+    :param skip_usage: Ask the server to skip the snapshot's spawn-tree usage read.
     :returns: A short failure description, or ``None`` on success.
     """
     try:
-        resp = await server_client.patch(
-            f"{_session_url(child_session_id)}",
-            # No caller reads the snapshot, so skip its spawn-tree usage read.
-            params={"include_usage": "false"},
-            json={"labels": {key: value}},
-            timeout=30.0,
-        )
+        if skip_usage:
+            resp = await server_client.patch(
+                f"{_session_url(child_session_id)}",
+                params={"include_usage": "false"},
+                json={"labels": {key: value}},
+                timeout=30.0,
+            )
+        else:
+            resp = await server_client.patch(
+                f"{_session_url(child_session_id)}",
+                json={"labels": {key: value}},
+                timeout=30.0,
+            )
     except (httpx.HTTPError, ValueError) as exc:
         return f"{type(exc).__name__}: {exc}"
     if resp.status_code >= 400:
@@ -2260,8 +2272,9 @@ async def _execute_session_message(
     Send ``sys_session_message``; a turn it starts in the caller's own child reports back.
 
     A message to any other session takes the peer path unchanged. For an own child, a
-    turn report the registry would drop while the send is in flight is held, so the
-    accepted message can deliver it as its reply. A refusal changes nothing.
+    report the registry would drop for a turn that began while the send is in flight is
+    held, so the accepted message can deliver it as its reply. Any other answer changes
+    nothing.
     """
     from omnigent.runner import subagent_work as _subagent_work
     from omnigent.runner.session_message import execute_message_tool
@@ -2276,7 +2289,8 @@ async def _execute_session_message(
             result = json.loads(output)
         except ValueError:
             result = None
-        if not isinstance(result, dict) or result.get("delivery") != "refused":
+        # Only an acknowledged message tracks a turn: an unconfirmed one may start none.
+        if isinstance(result, dict) and "delivery" not in result:
             await _track_message_turn(
                 child_id, hold, server_client=server_client, conversation_id=conversation_id
             )
@@ -2346,6 +2360,7 @@ async def _track_message_turn(
             child_id,
             _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY,
             fresh.work_id,
+            skip_usage=True,
         )
     if stamp_error is not None:
         _logger.warning(

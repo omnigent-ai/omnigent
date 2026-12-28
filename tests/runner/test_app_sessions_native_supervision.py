@@ -1582,6 +1582,8 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         self.sessions: dict[str, dict[str, Any]] = {}
         # When set, the next message is rate limited once before it is queued.
         self.throttle_next = False
+        # When set, the next message gets an answer that confirms nothing.
+        self.unconfirm_next = False
 
     async def get(self, url: str, **kwargs: Any) -> Any:
         """Serve a known session's snapshot, else answer like the base.
@@ -1607,6 +1609,9 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
                 self.throttle_next = False
                 request = httpx.Request("POST", f"http://server{url}")
                 return httpx.Response(429, headers={"Retry-After": "1"}, request=request)
+            if self.unconfirm_next:
+                self.unconfirm_next = False
+                return httpx.Response(202, json={})
             release, refused = self.refuse_after or self.accept_after, self.refuse_after
             self.refuse_after = self.accept_after = None
             if release is not None:
@@ -1628,6 +1633,36 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         return await super().patch(url, **kwargs)
 
 
+class _ChildTurnHarnessClient(_BlockingHarnessClient):
+    """Streams one child's turn from its own frames and gate, else blocks like the base."""
+
+    def __init__(
+        self,
+        sse_frames: list[str],
+        gate: asyncio.Event,
+        *,
+        child_id: str,
+        child_frames: list[str],
+        child_gate: asyncio.Event,
+    ) -> None:
+        """
+        :param sse_frames: Frames of every other session's turn.
+        :param gate: Releases every other session's turn after its first frame.
+        :param child_id: Child session whose turn streams ``child_frames``.
+        :param child_frames: Frames of that child's turn.
+        :param child_gate: Releases that child's turn after its first frame.
+        """
+        super().__init__(sse_frames, gate)
+        self._child_path = f"/v1/sessions/{child_id}/events"
+        self._child = _BlockingHarnessClient(child_frames, child_gate)
+
+    def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+        """Stream the child's turn from its own script, else like the base."""
+        if url == self._child_path:
+            return self._child.stream(method, url, json=json, timeout=timeout)
+        return super().stream(method, url, json=json, timeout=timeout)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "followup",
@@ -1639,9 +1674,11 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         "message-to-waiting-child",
         "message-retried-past-turn-end",
         "message-turn-ends-before-registering",
+        "repeat-report-during-message",
         "message-beside-refused-message",
         "send-beside-refused-message",
         "refused-message",
+        "unconfirmed-message",
     ],
 )
 async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
@@ -1661,9 +1698,11 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     in the child tracks it as running, which the launch reaper leaves; one to a child
     whose result is not yet in the inbox keeps that result, and one to a child with a
     live dispatch joins it. A turn that ends before the accepted message registers
-    reaches the parent once, as the message's reply, and leaves no running dispatch.
-    A refused message changes nothing, beside another message or ``sys_session_send``
-    or alone, and a report it held stays dropped.
+    reaches the parent once, as the message's reply, and leaves no running dispatch;
+    a repeat of the delivered turn's report during the send is never taken as that
+    reply. A refused message changes nothing, beside another message or
+    ``sys_session_send`` or alone, and a report it held stays dropped; an unconfirmed
+    one tracks no turn.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1674,12 +1713,20 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     server_client = _MessageAckingWakeRecordingServerClient(parent_id)
     gate = asyncio.Event()
     held_release = asyncio.Event()
-    harness_client = _BlockingHarnessClient(
+    child_gate = asyncio.Event()
+    harness_client = _ChildTurnHarnessClient(
         [
             _sse({"type": "response.created", "response": {"id": "resp_wake_turn"}}),
             _sse({"type": "response.completed", "response": {"id": "resp_wake_turn"}}),
         ],
         gate,
+        child_id=first_child_id,
+        child_frames=[
+            _sse({"type": "response.created", "response": {"id": "resp_child_turn"}}),
+            _sse({"type": "response.output_text.delta", "delta": "SECOND_DONE"}),
+            _sse({"type": "response.completed", "response": {"id": "resp_child_turn"}}),
+        ],
+        child_gate=child_gate,
     )
     pm = _FakeProcessManager(harness_client)  # type: ignore[arg-type]
     app = create_runner_app(
@@ -1821,15 +1868,53 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     # Another sender's turn ends while the message is in flight, which is
                     # then refused: that report stays dropped and nothing is written.
                     held_send = await hold_next_message(refuse=True)
+                    await post_child_status({"status": "running"})
                     await post_child_status({"status": "idle", "output": "OTHER_DONE"})
                     held_release.set()
                     assert (await held_send)["delivery"] == "refused"
                     assert server_client.patched == []
-                if followup == "message-turn-ends-before-registering":
+                if followup == "unconfirmed-message":
+                    # A message whose delivery is unconfirmed may start no turn: none is tracked.
+                    server_client.unconfirm_next = True
+                    assert (await send_message(first_child_id, "Maybe."))["delivery"] == (
+                        "unconfirmed"
+                    )
+                    assert server_client.patched == []
+                if followup in (
+                    "message-turn-ends-before-registering",
+                    "repeat-report-during-message",
+                ):
                     # The message's turn runs and ends before the message is accepted.
                     held_send = await hold_next_message(refuse=False)
-                    await post_child_status({"status": "running"})
-                    await post_child_status({"status": "idle", "output": "SECOND_DONE"})
+                    if followup == "repeat-report-during-message":
+                        # The delivered turn's report is repeated, as a retry would, before
+                        # the message's native turn runs.
+                        await finish_first_turn()
+                        await post_child_status({"status": "running"})
+                        await post_child_status({"status": "idle", "output": "SECOND_DONE"})
+                    else:
+                        # The message starts an SDK turn in the child.
+                        sdk_resp = await client.post(
+                            f"/v1/sessions/{first_child_id}/events",
+                            json={
+                                "type": "message",
+                                "role": "user",
+                                "agent_id": "3006a2a399391aa72a65a507ff92dae3",
+                                "model": "test-agent",
+                                "harness": "openai-agents",
+                                "content": [{"type": "input_text", "text": "Wait."}],
+                            },
+                        )
+                        assert sdk_resp.status_code == 202, sdk_resp.text
+                        child_gate.set()
+                        child_events: list[dict[str, Any]] = []
+
+                        def child_turn_ended() -> bool:
+                            queue = runner_app._session_event_queues_ref.get(first_child_id)
+                            child_events.extend(_drain_session_event_queue(queue))
+                            return {"type": "session.status", "status": "idle"} in child_events
+
+                        await poll_until_async(child_turn_ended, timeout_s=5.0)
                     assert not server_client.wake_seen.is_set()
                     held_release.set()
                     assert await held_send == {"queued": True}
@@ -1851,7 +1936,10 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 # The parent's inbox returns, and the result kept for it is handed over.
                 subagent_work._session_inboxes_ref[parent_id] = session_inbox
                 await app.state.recover_undrained_subagent_results(parent_id)
-            elif followup != "message-turn-ends-before-registering":
+            elif followup not in (
+                "message-turn-ends-before-registering",
+                "repeat-report-during-message",
+            ):
                 second_resp = await client.post(
                     f"/v1/sessions/{finished_child_id}/events",
                     json={
@@ -1867,6 +1955,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
             gate.set()
     finally:
         gate.set()
+        child_gate.set()
         held_release.set()
         subagent_work.unregister_subagent_work(first_child_id)
         subagent_work.unregister_subagent_work(second_child_id)
@@ -1888,12 +1977,12 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     title = "followup" if followup == "second-child" else "initial"
     assert f"sub-agent codex/{title} finished (completed)" in followup_text
     assert "sys_read_inbox" in followup_text
-    # The only label writes are dispatch stamps, which skip the spawn-tree usage read.
+    # The only label writes are dispatch stamps. A message's skips the spawn-tree usage
+    # read; a sys_session_send's is main's request.
     unstamped = ("second-child", "message-to-undelivered-child", "message-to-waiting-child")
+    params = None if followup == "send-beside-refused-message" else {"include_usage": "false"}
     stamps = 0 if followup in unstamped else 1
-    assert server_client.patched == (
-        [(f"/v1/sessions/{first_child_id}", {"include_usage": "false"})] * stamps
-    )
+    assert server_client.patched == [(f"/v1/sessions/{first_child_id}", params)] * stamps
 
 
 class _PolicyAllowingWakeRecordingServerClient(_WakeRecordingServerClient):

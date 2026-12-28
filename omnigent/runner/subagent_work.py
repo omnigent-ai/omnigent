@@ -388,11 +388,13 @@ class MessageSendHold:
     A ``sys_session_message`` send to an own child whose answer is pending.
 
     :param start_work_id: The child's dispatch when the send began, if any.
+    :param turn_started: Whether a turn of the child began since the send began.
     :param status: Terminal status of the held report, if one arrived.
     :param replay: Re-delivers the held report once a dispatch can take it.
     """
 
     start_work_id: str | None
+    turn_started: bool = False
     status: str | None = None
     replay: Callable[[], object] | None = None
 
@@ -409,6 +411,12 @@ def begin_message_send_hold(child_session_id: str) -> MessageSendHold:
     return hold
 
 
+def note_message_turn_started(child_session_id: str) -> None:
+    """Record that a turn of the child began while its message sends are in flight."""
+    for hold in _message_send_holds.get(child_session_id, ()):
+        hold.turn_started = True
+
+
 def end_message_send_hold(child_session_id: str, hold: MessageSendHold) -> None:
     """Stop holding reports for one send; a report still held stays dropped."""
     holds = _message_send_holds.get(child_session_id, [])
@@ -421,13 +429,20 @@ def end_message_send_hold(child_session_id: str, hold: MessageSendHold) -> None:
 def hold_dropped_turn_report(
     child_session_id: str, ack: _SubagentDeliveryAck, *, status: str, replay: Callable[[], object]
 ) -> None:
-    """Keep a report the registry dropped for the first message send to the child in flight."""
+    """
+    Keep a report the registry dropped for the first message send whose turn has begun.
+
+    A send that saw no turn begin leaves the report dropped, as a repeat of one already
+    delivered is.
+    """
     if ack.delivered_now or ack.reason not in (
         _SUBAGENT_DELIVERY_UNTRACKED,
         _SUBAGENT_DELIVERY_ALREADY_DELIVERED,
     ):
         return
     for hold in _message_send_holds.get(child_session_id, ()):
+        if not hold.turn_started:
+            continue
         # ``failed`` outranks a held ``completed``, as on a live entry.
         if hold.replay is None or (hold.status == "completed" and status == "failed"):
             hold.status, hold.replay = status, replay

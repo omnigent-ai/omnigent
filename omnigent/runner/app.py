@@ -262,6 +262,7 @@ from omnigent.runner.subagent_work import (
     list_subagent_work,
     mark_subagent_work_started,
     mark_subagent_work_terminal,
+    note_message_turn_started,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
     subagent_needs_inbox_wake,
@@ -5839,6 +5840,7 @@ def create_runner_app(
         """
         _active_turns[conv_id] = None
         _compaction_stopped_turns.discard(conv_id)
+        note_message_turn_started(conv_id)
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
@@ -10515,6 +10517,7 @@ def create_runner_app(
                         for queued in retained:
                             queue.put_nowait(queued)
                 if status in ("running", "waiting"):
+                    note_message_turn_started(conversation_id)
                     note_subagent_child_start_reported(
                         conversation_id,
                         response_id=data.get("response_id")
