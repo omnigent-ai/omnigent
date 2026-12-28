@@ -2788,24 +2788,13 @@ describe("PermissionsModal", () => {
       expect(screen.getByText(/can see its records and comments/)).toBeInTheDocument();
     });
 
-    it("warns that using a template copies its code and guide, not its records", async () => {
-      listSpaceMock.mockResolvedValue(grantList([]));
+    it("in template mode grants only template use and offers the template link", async () => {
       const template = {
         ...space,
         share_mode: "template" as const,
         template_id: "tpl-1",
         published_revision: "rev-1",
       };
-      render(<PermissionsModal space={template} open onOpenChange={() => {}} />, {
-        wrapper: createInfoWrapper(TEMPLATES),
-      });
-      expect(await screen.findByText("Its code and guide are copied")).toBeInTheDocument();
-      expect(screen.getByText(/live records aren't copied/)).toBeInTheDocument();
-      expect(screen.queryByText("They will see its records")).toBeNull();
-    });
-
-    it("in template mode grants only template use and offers the template link", async () => {
-      const template = { ...space, share_mode: "template" as const, template_id: "tpl-1" };
       listSpaceMock.mockResolvedValue(grantList([grantee("bob@example.com", 0, "Bob")]));
       grantShareMock.mockResolvedValue(grantee("carol@example.com", 0));
 
@@ -2825,8 +2814,13 @@ describe("PermissionsModal", () => {
       expect(screen.queryByText(/Can view lets people use it/)).toBeNull();
       expect(screen.queryByText(/Can manage also lets/)).toBeNull();
       expect(
-        screen.getByText(/make a space of their own from its published page, guide and sample data/),
+        screen.getByText(
+          /make a space of their own from its published page, guide and sample data/,
+        ),
       ).toBeInTheDocument();
+      expect(screen.getByText("Its code and guide are copied")).toBeInTheDocument();
+      expect(screen.getByText(/live records aren't copied/)).toBeInTheDocument();
+      expect(screen.queryByText("They will see its records")).toBeNull();
       fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
         target: { value: "carol@example.com" },
       });
