@@ -872,10 +872,10 @@ async def test_a_watch_hop_keeps_its_card_once_the_middle_session_is_edit_automa
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A non-admin's watch keeps its card after the middle session moved to edit-automatic.
+    """A non-admin's watch keeps its card when the middle session is edit-automatic.
 
-    The middle session is changed through the store's mode update, so the hop must read
-    its current launch settings rather than an earlier copy.
+    The middle session's mode is changed before the request; the unit test of the chain
+    walk covers a change made after the request's access check.
     """
     monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
     caller = "watch-owner@example.test"
