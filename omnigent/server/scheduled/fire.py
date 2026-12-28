@@ -1780,6 +1780,10 @@ async def _continue_session(
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=progress.started)
         if not isinstance(exc, Exception):
             raise
+        if await _skip_offline_timer_firing(
+            deps, task, recorder, exc, host_id=conv.host_id, conversation_id=session_id
+        ):
+            return
         if _is_unreachable_session(exc):
             _logger.warning(
                 "scheduled fire: continued session %s is unreachable for task %s: %s",
@@ -3723,6 +3727,49 @@ def _is_unreachable_session(exc: Exception) -> bool:
     )
 
 
+async def _is_offline_user_host(deps: FireDeps, host_id: str | None, exc: Exception) -> bool:
+    """Whether a wake failed only because the session's own host is offline.
+
+    Counts only "no runner can be reached or woken", on a host with no tunnel on this
+    replica whose row is not live. A managed sandbox never counts: it wakes or fails as before.
+    """
+    from omnigent.stores.host_store import host_is_live
+
+    if not isinstance(exc, _SessionUnreachableError) or host_id is None or deps.host_store is None:
+        return False
+    if deps.host_registry is not None and deps.host_registry.get(host_id) is not None:
+        return False
+    host = await asyncio.to_thread(deps.host_store.get_host, host_id)
+    return host is not None and host.sandbox_provider is None and not host_is_live(host)
+
+
+async def _skip_offline_timer_firing(
+    deps: FireDeps,
+    task: ScheduledTask,
+    recorder: _FireRecorder,
+    exc: Exception,
+    *,
+    host_id: str | None,
+    conversation_id: str,
+) -> bool:
+    """Record a timer firing skipped, not failed, because its host is offline.
+
+    The timer keeps its schedule, so the first slot after the host returns fires normally.
+
+    :returns: ``True`` when the firing was recorded as skipped.
+    """
+    if task.kind != "timer" or not await _is_offline_user_host(deps, host_id, exc):
+        return False
+    _logger.info("scheduled fire: timer %s skipped: its host %s is offline", task.id, host_id)
+    await recorder.finish(
+        "skipped",
+        conversation_id=conversation_id,
+        error="The timer's host was offline, so this firing was skipped.",
+        error_code="host_offline",
+    )
+    return True
+
+
 def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
     if isinstance(exc, _CannotLaunchScheduledFire):
@@ -4837,6 +4884,10 @@ async def _fire_timer(
                 return
             _logger.info("scheduled fire: timer %s handed back to host %s", task.id, exc.host_id)
             await recorder.hand_back_timer_firing(exc.host_id, due_at=None)
+            return
+        if await _skip_offline_timer_firing(
+            deps, task, recorder, exc, host_id=conv.host_id, conversation_id=conv.id
+        ):
             return
         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
         await recorder.finish(

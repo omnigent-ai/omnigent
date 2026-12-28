@@ -4125,6 +4125,170 @@ async def test_a_wake_that_reaches_no_runner_fails_only_that_tick(
     assert store.get(claimed.task.id).next_run_at == claimed.task.next_run_at + 30
 
 
+def _allow_input_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let a timer's wake pass its session's input policies, as a message's would."""
+    from omnigent.server.routes import sessions
+
+    monkeypatch.setattr(sessions, "_evaluate_input_policy", AsyncMock(return_value=None))
+
+
+def _wake_app_state(hosts: FakeHostStore, registry: FakeHostRegistry) -> SimpleNamespace:
+    """The app state the wake ladder reads, over these host stores and no sandbox config."""
+    return SimpleNamespace(
+        host_store=hosts,
+        host_registry=registry,
+        tunnel_registry=None,
+        sandbox_config=None,
+        managed_launches=ManagedLaunchTracker(),
+        agent_store=FakeAgentStore({_AGENT_ID: _FakeAgent(_AGENT_ID)}),
+        sandbox_profiles=None,
+    )
+
+
+def _wake_deps(
+    store: SqlAlchemyScheduledTaskStore, hosts: FakeHostStore, registry: FakeHostRegistry
+) -> FireDeps:
+    """A timer's deps whose wake ladder reads these host stores, with no runner to reach."""
+    return _timer_deps(
+        store,
+        host_store=hosts,
+        host_registry=registry,
+        app_state=_wake_app_state(hosts, registry),
+    )
+
+
+async def test_a_timer_whose_host_is_offline_is_skipped_and_keeps_its_schedule(
+    store, monkeypatch, caplog
+) -> None:
+    """The firing is skipped with one INFO line, not failed with a traceback.
+
+    The timer keeps its next slot, so the first firing after the host returns runs.
+    """
+    caplog.set_level(logging.INFO)
+    _allow_input_policy(monkeypatch)
+    claimed = _claim_timer(store, repeat=True)
+    hosts = FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)})
+
+    await ClaimedRunExecutor(_wake_deps(store, hosts, FakeHostRegistry())).fire(
+        claimed.task, claimed.lease
+    )
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code, run.conversation_id) == (
+        "skipped",
+        "host_offline",
+        _CONV_ID,
+    )
+    assert store.get(claimed.task.id).next_run_at == claimed.task.next_run_at + 30
+    assert _startup_outcomes(caplog) == [("skipped", "host_offline")]
+    [line] = [record for record in caplog.records if "is offline" in record.getMessage()]
+    assert line.levelno == logging.INFO
+    assert not [
+        record
+        for record in caplog.records
+        if record.name == fire_mod._logger.name and record.levelno >= logging.WARNING
+    ]
+
+
+@pytest.mark.parametrize(
+    ("host_case", "outcome"),
+    [
+        ("offline", ("skipped", "host_offline")),
+        # Marked online, but its last refresh is long past the freshness window.
+        ("stale_online", ("skipped", "host_offline")),
+        # Live in the database with no tunnel here: not this host's offline case.
+        ("live_without_tunnel", ("failed", "launch_failed")),
+        ("no_host_row", ("failed", "launch_failed")),
+        # A managed sandbox that doesn't wake fails as before.
+        ("managed_sandbox", ("failed", "launch_failed")),
+    ],
+)
+async def test_a_timer_firing_is_skipped_only_when_its_own_host_is_offline(
+    store, monkeypatch, host_case, outcome
+) -> None:
+    _allow_input_policy(monkeypatch)
+    claimed = _claim_timer(store, repeat=True)
+    row = {
+        "offline": _FakeHost(_HOST_ID, None),
+        "stale_online": _FakeHost(_HOST_ID, None, status="online", updated_at=0),
+        "live_without_tunnel": _FakeHost(
+            _HOST_ID, None, status="online", updated_at=int(time.time())
+        ),
+        "no_host_row": None,
+        "managed_sandbox": _FakeHost(
+            _HOST_ID, None, sandbox_provider="modal", sandbox_id="sandbox-1"
+        ),
+    }[host_case]
+    hosts = FakeHostStore({_HOST_ID: row} if row is not None else {})
+
+    await ClaimedRunExecutor(_wake_deps(store, hosts, FakeHostRegistry())).fire(
+        claimed.task, claimed.lease
+    )
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == outcome
+
+
+async def test_a_skipped_timer_fires_at_its_next_slot_once_its_host_is_back(
+    store, monkeypatch
+) -> None:
+    _allow_input_policy(monkeypatch)
+    claimed = _claim_timer(store, repeat=True)
+    hosts = FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)})
+    registry = FakeHostRegistry()
+    await ClaimedRunExecutor(_wake_deps(store, hosts, registry)).fire(claimed.task, claimed.lease)
+    [skipped] = _runs(store, claimed.task)
+    assert (skipped.status, skipped.error_code) == ("skipped", "host_offline")
+
+    # The host reconnects before the next slot, which the scheduler's poll claims.
+    hosts.hosts[_HOST_ID] = _FakeHost(_HOST_ID, None, status="online", updated_at=int(time.time()))
+    next_slot = store.get(claimed.task.id)
+    now = next_slot.next_run_at
+    run = store.claim_scheduled_run(
+        next_slot,
+        now=now,
+        next_run_at=next_scheduled_time(next_slot, now),
+        host_id=next_slot.host_id,
+        lease_seconds=_LEASE_SECONDS,
+    )
+    assert run is not None
+    fired: list[str] = []
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        fired.append(task.prompt)
+
+    lease = StartupLease(store, run, now=FakeClock(now).now, lease_seconds=_LEASE_SECONDS)
+    await ClaimedRunExecutor(_wake_deps(store, hosts, registry), launch_dispatch=dispatch).fire(
+        next_slot, lease
+    )
+
+    assert fired == [f"[System: timer {claimed.task.id} fired]"]
+    # Claiming a timer's next firing clears its finished run, so only the new one remains.
+    [fired_run] = _runs(store, claimed.task)
+    assert (fired_run.status, fired_run.error_code) == ("succeeded", None)
+
+
+async def test_a_continued_automation_on_an_offline_host_still_fails(store) -> None:
+    """Only a timer is skipped for its host; an automation's failure is unchanged."""
+    claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
+    conversations = _ExistingConversationStore(
+        _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo")
+    )
+    hosts = FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)})
+    deps = _deps(
+        store,
+        conversation_store=conversations,
+        host_store=hosts,
+        host_registry=FakeHostRegistry(),
+        app_state=_wake_app_state(hosts, FakeHostRegistry()),
+    )
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "launch_failed")
+
+
 async def test_recovery_fails_an_interrupted_timer_firing_without_inspecting_it(store) -> None:
     claimed = _claim_timer(store, repeat=False)
     # Any session read would raise: recovery decides a timer run from its kind alone.
