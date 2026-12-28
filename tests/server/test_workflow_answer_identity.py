@@ -83,12 +83,28 @@ def _request(headers: dict[str, str]) -> Request:
 def test_only_a_signed_in_app_session_counts_as_a_person_in_the_form(
     headers: dict[str, str], source: str, authenticated_by: str
 ) -> None:
-    identity = workflow_answer_identity(_request(headers), _CookieAuth(), None, None)  # type: ignore[arg-type]
+    identity = workflow_answer_identity("s1", _request(headers), _CookieAuth(), None, None)  # type: ignore[arg-type]
     assert (identity["source"], identity["authenticated_by"]) == (source, authenticated_by)
     expected_user = None if authenticated_by == "none" else "alice@example.com"
     assert identity["answered_by"] == expected_user
 
 
 def test_single_user_mode_names_nobody() -> None:
-    identity = workflow_answer_identity(_request({"User-Agent": _BROWSER}), None, None, None)  # type: ignore[arg-type]
+    identity = workflow_answer_identity("s1", _request({"User-Agent": _BROWSER}), None, None, None)  # type: ignore[arg-type]
     assert identity == {"source": "api", "authenticated_by": "none", "answered_by": None}
+
+
+def test_a_runner_verified_for_another_session_is_not_the_harness(monkeypatch) -> None:
+    """A verified runner counts as the harness only for the session it runs."""
+    from omnigent.server import session_journal
+    from omnigent.server.routes._agent_origin import AgentOrigin
+
+    monkeypatch.setattr(
+        session_journal,
+        "resolve_agent_origin",
+        lambda *args, **kwargs: AgentOrigin(is_agent=True, session_ids=frozenset({"other"})),
+    )
+    identity = workflow_answer_identity("s1", _request({}), None, None, None)  # type: ignore[arg-type]
+    assert identity["source"] == "api"
+    own = workflow_answer_identity("other", _request({}), None, None, None)  # type: ignore[arg-type]
+    assert own["source"] == "harness"

@@ -221,6 +221,7 @@ def _app_surface(headers: Mapping[str, str]) -> bool:
 
 
 def workflow_answer_identity(
+    session_id: str,
     request: Request,
     auth_provider: AuthProvider | None,
     conversation_store: ConversationStore,
@@ -228,7 +229,7 @@ def workflow_answer_identity(
 ) -> dict[str, str | None]:
     """Who sent a resolution and how, from facts the server checked.
 
-    ``source`` is ``"harness"`` only when runner headers verify as the caller's own
+    ``source`` is ``"harness"`` only when runner headers verify as the answered session's own
     runner session (:func:`resolve_agent_origin`); other runner headers are ``"api"``.
     ``"web_form"`` needs a valid app session cookie, no runner headers and a browser
     or app user agent. The user agent and ``X-Omnigent-Client`` are self-reported, so
@@ -255,7 +256,7 @@ def workflow_answer_identity(
         permission_store=permission_store,
     )
     if origin.is_agent:
-        source = "harness" if origin.session_ids else "api"
+        source = "harness" if session_id in origin.session_ids else "api"
     elif authenticated_by == "session_cookie" and _app_surface(request.headers):
         source = "web_form"
     else:
@@ -295,7 +296,9 @@ async def record_workflow_answer(
     content = data.get("content") if action == "accept" else None
     try:
         identity = (
-            workflow_answer_identity(request, auth_provider, conversation_store, permission_store)
+            workflow_answer_identity(
+                session_id, request, auth_provider, conversation_store, permission_store
+            )
             if isinstance(request, Request)
             else {"source": "harness", "authenticated_by": "none", "answered_by": None}
         )
