@@ -1317,12 +1317,13 @@ async def _run_fire_for_task(
         )
     except _SessionTaken as exc:
         await _discard_session(deps, conv)
-        await _continue_session(
-            deps,
-            replace(stored, session_id=exc.session_id),
-            fire_dispatch.reuse or _make_reuse_dispatch(deps),
-            recorder,
-        )
+        with host_observation_scope():
+            await _continue_session(
+                deps,
+                replace(stored, session_id=exc.session_id),
+                fire_dispatch.reuse or _make_reuse_dispatch(deps),
+                recorder,
+            )
         return
     except _SessionNotRecorded as exc:
         # Running anyway would put this run's work in a session later runs never see.

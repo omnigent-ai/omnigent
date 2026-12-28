@@ -4391,6 +4391,85 @@ async def test_an_offline_timer_host_check_reuses_the_host_rows_the_firing_read(
     assert len(host_reads) == expected_host_reads, host_reads
 
 
+async def test_a_legacy_timer_firing_that_loses_the_session_race_reuses_its_host_row(
+    store, db_uri, monkeypatch
+) -> None:
+    """The losing firing continues the winner's session, reading its offline host once."""
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.stores.host_store import HostStore
+    from tests._helpers.statements import recorded_statements
+    from tests.server.scheduled.test_fire import FakeAgentCache
+    from tests.server.scheduled.test_fire import _drain as _drain_fires
+    from tests.server.test_host_registry import FakeWebSocket, _make_hello
+
+    _allow_input_policy(monkeypatch)
+    store.configure_dispatch(False)
+    # An unpinned timer whose session was deleted, so its firing starts a new one.
+    task = _set_timer(store, repeat=True, host_id=None)
+    store.update(task.id, workspace="/repo")
+    online_host_id = uuid.uuid5(uuid.NAMESPACE_DNS, "online-host").hex
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(online_host_id, "desktop", RESERVED_USER_LOCAL)
+    hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+    hosts.set_offline(_HOST_ID)
+    registry = HostRegistry()
+    conn = registry.register(
+        online_host_id, FakeWebSocket(), _make_hello(), owner=RESERVED_USER_LOCAL
+    )
+
+    async def answer_workspace_stats() -> None:
+        while (outbound := await conn.outbound_queue.get()) is not None:
+            frame = json.loads(outbound.data)
+            if frame["kind"] == "host.stat":
+                conn.pending_stats[frame["request_id"]].set_result(
+                    {
+                        "status": "ok",
+                        "exists": True,
+                        "type": "directory",
+                        "canonical_path": "/repo",
+                    }
+                )
+
+    conversations = _ExistingConversationStore()
+    permissions = _HeldPermissionStore()
+    deps = replace(
+        _timer_deps(
+            store,
+            conversation_store=conversations,
+            permission_store=permissions,
+            host_store=hosts,
+            host_registry=registry,
+            app_state=_wake_app_state(hosts, registry),
+        ),
+        agent_cache=FakeAgentCache(),
+    )
+    winner_id = uuid.uuid4().hex
+    peer = asyncio.create_task(answer_workspace_stats())
+    try:
+        with recorded_statements(db_uri) as statements:
+            await fire_mod.build_on_fire(deps)(task.workspace_id, task.id)
+            # While this firing grants its new session's owner, another records its session.
+            assert await asyncio.to_thread(permissions.first_started.wait, 10)
+            conversations.existing[winner_id] = _timer_session(id=winner_id, workspace="/repo")
+            store.adopt_session(task.id, winner_id, snapshot=store.get(task.id), host_id=_HOST_ID)
+            permissions.release_first.set()
+            await _drain_fires()
+    finally:
+        permissions.release_first.set()
+        peer.cancel()
+
+    [run] = _runs(store, task)
+    assert (run.status, run.error_code, run.conversation_id) == (
+        "skipped",
+        "host_offline",
+        winner_id,
+    )
+    # Three reads authorize the host the firing resolved. The placement check reads the
+    # winner's host, and the offline check reuses that row.
+    host_reads = [sql for sql in statements if re.search(r"FROM hosts\b", sql)]
+    assert len(host_reads) == 4, host_reads
+
+
 async def test_recovery_fails_an_interrupted_timer_firing_without_inspecting_it(store) -> None:
     claimed = _claim_timer(store, repeat=False)
     # Any session read would raise: recovery decides a timer run from its kind alone.
