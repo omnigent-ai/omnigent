@@ -87,8 +87,9 @@ kind an approval references become proposal cards only the owner can accept.
   launch flags while the role's saved permission mode, or else the eligible project
   default, matches the setting recorded at its last start, and its stored flags are the
   mode it applied. The owner's mode-picker switch inside the session lasts until that saved
-  setting changes; any other switch inside the session (an admin's, an approval card's, or
-  one the session reports) is live only, until the next start.
+  setting changes or the session reports a narrower mode; any other switch inside the
+  session (an admin's, an approval card's, or one the session reports) is live only, until
+  the next start.
   When it changes, or there is no record yet, the next start applies the role's saved mode,
   then the eligible project default,
   then the agent definition's harness-matched mode or launch settings, then the Factory

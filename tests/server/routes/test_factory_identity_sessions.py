@@ -6944,6 +6944,7 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         ROLE_PERMISSION_MODE_LABEL_KEY,
         role_permission_args,
         role_permission_config_labels,
+        role_permission_record_matches,
         role_session_permission_args,
     )
     from omnigent.runner.session_init_protocol import build_runner_session_init_payload
@@ -7074,6 +7075,51 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         assert observed.terminal_launch_args == resumed.terminal_launch_args
         if harness == "claude-native":
             assert observed.labels.get(launch_key) == resumed.labels.get(launch_key)
+        # Cancel an owner pick while its flags write is held at the real store.
+        store.update_conversation(
+            session.id, terminal_launch_args=role_permission_args(harness, initial)
+        )
+        reset_record = json.loads(observed.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])
+        reset_record["applied_mode"] = initial
+        store.set_labels(session.id, {ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(reset_record)})
+        held, release, committed = threading.Event(), threading.Event(), threading.Event()
+        update = SqlAlchemyConversationStore.update_conversation_with_changes
+
+        def hold_flags(
+            writer: SqlAlchemyConversationStore, conversation_id: str, **changes: Any
+        ) -> Any:
+            if conversation_id == session.id and changes.get("terminal_launch_args") is not None:
+                held.set()
+                assert release.wait(budget(10))
+                result = update(writer, conversation_id, **changes)
+                committed.set()
+                return result
+            return update(writer, conversation_id, **changes)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                SqlAlchemyConversationStore, "update_conversation_with_changes", hold_flags
+            )
+            picking = asyncio.create_task(
+                client.patch(url, json={picker: selected}, headers=HEADERS)
+            )
+            try:
+                assert await asyncio.to_thread(held.wait, budget(10))
+                picking.cancel()
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await picking
+            assert await asyncio.to_thread(committed.wait, budget(10))
+        pinned = store.get_conversation(session.id)
+        assert pinned is not None
+        assert (
+            json.loads(pinned.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])["applied_mode"] == selected
+        )
+        assert role_permission_record_matches(
+            pinned.labels, harness, initial, pinned.terminal_launch_args
+        )
         unregister = register_session_instructions_provider(
             FactoryInstructionsProvider(client._transport.app.state.factory)
         )
