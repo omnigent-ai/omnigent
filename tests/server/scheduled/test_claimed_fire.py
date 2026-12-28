@@ -4362,7 +4362,7 @@ async def test_a_failed_host_read_while_choosing_an_unpinned_host_is_left_for_re
 ) -> None:
     """A database error checking a connected candidate is neither offline nor a refusal.
 
-    The run stays starting, as on main, so lease recovery retries it.
+    The run stays starting, so lease recovery decides it and retries it if unsent.
     """
     claimed = _claim(store, host_id=None, workspace=None)
     hosts = FakeHostStore()

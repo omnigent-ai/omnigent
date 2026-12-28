@@ -492,9 +492,11 @@ host being offline stops it:
   a host connected to another server, so the run fails. It also fails if the read fails
   or the owner has more than 20 host rows. The read is one indexed query on
   `uq_hosts_workspace_user_id_name`, made only for a run about to be skipped. A
-  connected host the owner can't use (not found, not owned, revoked, or its row
-  unreadable) fails the run too; an existing sandbox, which is never used, counts as no
-  host. A host that connected while the candidates were checked fails the run.
+  connected host the owner can't use (not found, not owned or revoked) fails the run
+  too; an existing sandbox, which is never used, counts as no host. If a candidate's row
+  can't be read, the attempt stops and lease recovery records it `startup_expired`,
+  retried if its prompt was never sent. A host that connected while the candidates were
+  checked has a live row, so the run fails.
 
 The executor logs one INFO line, the card shows a neutral "Host offline" label from the
 latest run's `error_code` (`last_run_error_code` on the task), and the Inbox lists no
