@@ -579,8 +579,8 @@ def watcher_approval_skip_allowed(
     """Whether a worker's ``sys_watch_set`` may run without its approval card.
 
     Only a chain a person started, whose one owner runs every session in the root's own
-    mode concept or a stricter one, qualifies. Any gap or read error answers ``False``, so
-    the card stays.
+    mode concept, ``manual`` or ``read-only``, qualifies. Any gap or read error answers
+    ``False``, so the card stays.
 
     :param worker_id: The worker session, started by an agent.
     :param worker_harness: The harness the worker runs, from its spec, or ``None``.
