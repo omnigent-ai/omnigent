@@ -2698,6 +2698,44 @@ describe("PermissionsModal", () => {
       space_template_links: true,
     };
 
+    it("warns that a shared space shows its records and comments, once it has been published", async () => {
+      listSpaceMock.mockResolvedValue(grantList([]));
+      const { unmount } = render(<PermissionsModal space={space} open onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({ features: { spaces: true } }),
+      });
+      await screen.findByRole("heading", { name: "Share this space" });
+      // Nothing is published, so there is no data to show.
+      expect(screen.queryByText("They will see its records")).toBeNull();
+      unmount();
+
+      render(
+        <PermissionsModal
+          space={{ ...space, published_revision: "rev-1" }}
+          open
+          onOpenChange={() => {}}
+        />,
+        { wrapper: createInfoWrapper({ features: { spaces: true } }) },
+      );
+      expect(await screen.findByText("They will see its records")).toBeInTheDocument();
+      expect(screen.getByText(/can see its records and comments/)).toBeInTheDocument();
+    });
+
+    it("warns that using a template copies its code and guide, not its records", async () => {
+      listSpaceMock.mockResolvedValue(grantList([]));
+      const template = {
+        ...space,
+        share_mode: "template" as const,
+        template_id: "tpl-1",
+        published_revision: "rev-1",
+      };
+      render(<PermissionsModal space={template} open onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper(TEMPLATES),
+      });
+      expect(await screen.findByText("Its code and guide are copied")).toBeInTheDocument();
+      expect(screen.getByText(/live records aren't copied/)).toBeInTheDocument();
+      expect(screen.queryByText("They will see its records")).toBeNull();
+    });
+
     it("in template mode grants only template use and offers the template link", async () => {
       const template = { ...space, share_mode: "template" as const, template_id: "tpl-1" };
       listSpaceMock.mockResolvedValue(grantList([grantee("bob@example.com", 0, "Bob")]));
