@@ -95,6 +95,7 @@ describe("FactorySlackLinksSettings", () => {
   it("labels a starting watcher and lists what Repair couldn't carry, apart", async () => {
     renderSettings();
     expect(await screen.findByText("Starting")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Connection details", { exact: true }));
     expect(screen.getByText(/Starting the Slack manager/)).toBeInTheDocument();
     expect(screen.getByText(/Not a full recovery/)).toBeInTheDocument();
     expect(screen.getByText(/started from 2026-12-12T10:00:00Z/)).toBeInTheDocument();
