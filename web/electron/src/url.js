@@ -555,6 +555,7 @@
     isDatabricksManagedServerUrl,
     isHttpsSubdomainUrl,
     isDatabricksOAuthServerUrl,
+    DATABRICKS_APPS_HOST_SUFFIX,
     isDatabricksAppServerUrl,
     WELL_KNOWN_MANIFEST_PATH,
     MANIFEST_FETCH_TIMEOUT_MS,

@@ -29,19 +29,24 @@ const isTrustedOrigin = (origin) => isHttpsSubdomainUrl(origin, ["cloud.example"
 const NOW = 1_800_000_000_000;
 const EXPIRES_AT = NOW / 1000 + 3600;
 
-function response(status, location) {
-  return { status, headers: new Headers(location ? { location } : {}) };
+function response(status, location, body = null) {
+  return { status, headers: new Headers(location ? { location } : {}), body };
 }
 
 describe("discoverAppWorkspace", () => {
   it("returns the workspace a signed-out App request redirects to", async () => {
     const calls = [];
+    const body = {
+      cancel: async () => {
+        calls.push("cancel");
+      },
+    };
     const fetchFn = async (url, init) => {
       calls.push({ url, redirect: init.redirect });
-      return response(302, `${WS}/oidc/oauth2/v2.0/authorize?client_id=app`);
+      return response(302, `${WS}/oidc/oauth2/v2.0/authorize?client_id=app`, body);
     };
     assert.equal(await discoverAppWorkspace(APP, { fetchFn, isTrustedOrigin }), WS);
-    assert.deepEqual(calls, [{ url: `${APP}/`, redirect: "manual" }]);
+    assert.deepEqual(calls, [{ url: `${APP}/`, redirect: "manual" }, "cancel"]);
   });
 
   it("refuses anything but a redirect to trusted Databricks OAuth endpoints", async () => {
@@ -84,7 +89,7 @@ function appSession({ stored, loaded, now = () => NOW } = {}) {
     storedToken: async (origin, options) => {
       calls.stored.push([origin, options]);
       if (stored instanceof Error) throw stored;
-      if (!stored) throw Object.assign(new Error("none"), { code: "NO_STORED_TOKEN" });
+      if (!stored) throw Object.assign(new Error("none"), { errorCode: "NO_STORED_TOKEN" });
       return stored;
     },
     loadToken: () =>
@@ -104,13 +109,6 @@ describe("Databricks App session", () => {
     assert.equal(session.authorization(APP), "Bearer kept");
     assert.equal(session.expiresAt(APP), EXPIRES_AT * 1000);
     assert.equal(session.workspaceOrigin(APP), WS);
-  });
-
-  it("refreshes a stored credential the App rejected", async () => {
-    const { session, calls } = appSession({ stored: "refreshed" });
-    await session.ensure(APP, { interactive: false, refresh: true });
-    assert.deepEqual(calls.stored, [[APP, { minValiditySeconds: 120, forceRefresh: true }]]);
-    assert.equal(session.authorization(APP), "Bearer refreshed");
   });
 
   it("signs in through the App's workspace when no stored credential is usable", async () => {
@@ -197,7 +195,7 @@ describe("Databricks App request hook", () => {
   });
   const request = (details) => hook({ webContentsId: 7, requestHeaders: {}, ...details });
 
-  it("adds the bearer to the connected window's own App requests, replacing any other", () => {
+  it("adds the bearer to the connected window's App requests and top-level loads, replacing any other", () => {
     const bearer = { Authorization: "Bearer app-token" };
     assert.deepEqual(
       request({
@@ -211,14 +209,30 @@ describe("Databricks App request hook", () => {
       request({ url: `${APP.replace("https:", "wss:")}/v1/stream`, initiatorOrigin: APP }),
       bearer,
     );
-    assert.deepEqual(request({ url: `${APP}/`, resourceType: "mainFrame" }), bearer);
+    assert.deepEqual(request({ url: `${APP}/`, resourceType: "mainFrame", method: "GET" }), bearer);
+    // An integration provider's page returning the window to the App's OAuth callback.
+    assert.deepEqual(
+      request({
+        url: `${APP}/v1/connections/github/callback?code=1`,
+        resourceType: "mainFrame",
+        method: "GET",
+        initiatorOrigin: "https://github.example",
+      }),
+      bearer,
+    );
   });
 
   it("leaves requests other windows, sites or Apps make untouched", () => {
     for (const details of [
       { url: `${APP}/v1/sessions`, webContentsId: 8, initiatorOrigin: APP },
       { url: `${APP}/v1/sessions`, initiatorOrigin: "https://other.example" },
-      { url: `${APP}/`, resourceType: "mainFrame", initiatorOrigin: "https://other.example" },
+      {
+        url: `${APP}/`,
+        resourceType: "mainFrame",
+        method: "POST",
+        initiatorOrigin: "https://other.example",
+      },
+      { url: `${APP}/`, resourceType: "subFrame", method: "GET" },
       {
         url: `${APP}/v1/sessions`,
         initiatorOrigin: APP,

@@ -13,13 +13,12 @@ const {
 } = require("./databricks-oauth");
 const { isTransientRenewalError } = require("./databricks-auth");
 const { requestTargetOrigin } = require("./custom_request_headers");
-const { isDatabricksAppServerUrl } = require("./url");
+const { DATABRICKS_APPS_HOST_SUFFIX, isDatabricksAppServerUrl } = require("./url");
 
 /** webRequest URL patterns for every Databricks App page, API and socket request. */
-const DATABRICKS_APP_REQUEST_URLS = [
-  "https://*.databricksapps.com/*",
-  "wss://*.databricksapps.com/*",
-];
+const DATABRICKS_APP_REQUEST_URLS = ["https", "wss"].map(
+  (scheme) => `${scheme}://*.${DATABRICKS_APPS_HOST_SUFFIX}/*`,
+);
 const DISCOVERY_TIMEOUT_MS = 8_000;
 // Refresh a stored token that expires within this window rather than adopt it.
 const MIN_TOKEN_VALIDITY_SECONDS = 120;
@@ -45,6 +44,8 @@ async function discoverAppWorkspace(
     redirect: "manual",
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
+  // Only the redirect's headers matter; release the connection.
+  await response.body?.cancel().catch(() => {});
   let target = null;
   try {
     target = new URL(response.headers.get("location"), appOrigin);
@@ -178,10 +179,8 @@ function headerValue(headers, name) {
 }
 
 /**
- * Request hook adding an App's bearer credential to requests a window connected
- * to that App makes to it. Requests another site starts, including from a frame
- * inside the App's page, never carry it. Only the shell's own top-level loads may
- * lack an initiator.
+ * Adds an App's credential to the connected window's top-level GET loads of that App, as a
+ * SameSite=Lax cookie would be sent, and to other requests the App's own page starts.
  *
  * @param {{
  *   authorization: (origin: string) => string | null,
@@ -194,11 +193,12 @@ function createDatabricksAppRequestHook({ authorization, isConnectedWindow }) {
     const origin = requestTargetOrigin(details.url);
     const credential = origin ? authorization(origin) : null;
     if (!credential || !isConnectedWindow(details.webContentsId, origin)) return null;
-    const initiator =
-      details.initiatorOrigin ?? (details.resourceType === "mainFrame" ? origin : null);
-    if (initiator !== origin) return null;
-    const pageOrigin = headerValue(details.requestHeaders, "origin");
-    if (pageOrigin !== null && pageOrigin !== origin) return null;
+    // An integration's OAuth callback is a top-level GET that the provider's page starts.
+    if (details.resourceType !== "mainFrame" || details.method !== "GET") {
+      if (details.initiatorOrigin !== origin) return null;
+      const pageOrigin = headerValue(details.requestHeaders, "origin");
+      if (pageOrigin !== null && pageOrigin !== origin) return null;
+    }
     const kept = Object.entries(details.requestHeaders ?? {}).filter(
       ([name]) => name.toLowerCase() !== "authorization",
     );

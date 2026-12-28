@@ -210,10 +210,17 @@ describe("Databricks authentication mode", () => {
     }
   });
   it("treats a Databricks App's redirect to its workspace's OAuth as its sign-in gate", () => {
+    const app = { app: true, appWorkspace: ORIGIN };
     const signIn = `${ORIGIN}/oidc/oauth2/v2.0/authorize?x=1`;
-    assert.equal(isDatabricksLoginUrl(signIn, APP, ORIGIN), true);
-    assert.equal(isDatabricksLoginUrl(signIn, APP), false, "without a known workspace");
-    assert.equal(isDatabricksLoginUrl(`${APP}/.auth/callback`, APP, ORIGIN), true);
+    const returningTo = (path) =>
+      `${ORIGIN}/oidc/v1/authorize?redirect_uri=${encodeURIComponent(`${APP}${path}`)}`;
+    assert.equal(isDatabricksLoginUrl(signIn, APP, app), true);
+    assert.equal(isDatabricksLoginUrl(returningTo("/.auth/callback"), APP, app), true);
+    const handoff = { ...app, handoff: true };
+    assert.equal(isDatabricksLoginUrl(returningTo("/.auth/callback"), APP, handoff), true);
+    assert.equal(isDatabricksLoginUrl(signIn, APP, handoff), false, "a step of the consent");
+    assert.equal(isDatabricksLoginUrl(signIn, APP, { app: true }), false, "without a workspace");
+    assert.equal(isDatabricksLoginUrl(`${APP}/.auth/callback`, APP, { app: true }), true);
     for (const url of [
       `${ORIGIN}/login`,
       `${ORIGIN}/omnigent`,
@@ -221,8 +228,15 @@ describe("Databricks authentication mode", () => {
       "https://accounts.cloud.databricks.com/oidc/v1/authorize",
       "https://server.example/oidc/v1/authorize",
       `${APP}/v1/sessions`,
+      // The App's own routes, such as an Omnigent server's sign-in page.
+      `${APP}/login`,
+      `${APP}/login/sso`,
+      `${APP}/login.html`,
+      `${APP}/oidc/callback`,
+      // An integration's consent at the same workspace.
+      returningTo("/v1/connections/databricks/callback"),
     ]) {
-      assert.equal(isDatabricksLoginUrl(url, APP, ORIGIN), false, url);
+      assert.equal(isDatabricksLoginUrl(url, APP, app), false, url);
     }
     // A workspace never treats another workspace's OAuth endpoints as its own gate.
     assert.equal(
@@ -600,6 +614,83 @@ describe("Databricks browser session lifecycle", () => {
 
     assert.deepEqual(h.request(win, "https://identity.example/sso"), { cancel: true });
     assert.equal(h.calls.errors.length, 1);
+  });
+  it("leaves a Databricks App's own routes and integration sign-ins to the App", async (t) => {
+    const h = harness({ appExpiry: () => NOW + 3_600_000, appWorkspace: () => ORIGIN });
+    t.after(() => h.auth.dispose());
+    const win = h.window(APP);
+    await h.auth.attach(win, `${APP}/`);
+    for (const path of ["/login", "/login/sso", "/login.html", "/oidc/callback"]) {
+      assert.deepEqual(h.request(win, `${APP}${path}`), {}, path);
+      win.webContents.emit("did-navigate", {}, `${APP}${path}`);
+      assert.equal(h.auth.isLoginUrl(`${APP}${path}`, APP), false, path);
+    }
+    const returningTo = (url, path) => `${url}?redirect_uri=${encodeURIComponent(`${APP}${path}`)}`;
+    // Connect GitHub, then Databricks at the App's own workspace, each signing in on the way.
+    for (const url of [
+      returningTo(
+        "https://github.example/login/oauth/authorize",
+        "/v1/connections/github/callback",
+      ),
+      "https://github.example/login",
+      `${APP}/v1/connections/github/callback?code=1`,
+      returningTo(`${ORIGIN}/oidc/v1/authorize`, "/v1/connections/databricks/callback"),
+      `${ORIGIN}/oidc/v1/consent`,
+      `${ORIGIN}/login.html`,
+      "https://identity.example/sso",
+      `${APP}/v1/connections/databricks/callback?code=1`,
+    ]) {
+      assert.deepEqual(h.request(win, url), {}, url);
+    }
+    await drain();
+    assert.deepEqual(h.calls.renew, []);
+    assert.deepEqual(h.calls.errors, []);
+    assert.deepEqual(h.request(win, `${APP}/.auth/callback`), { cancel: true });
+    await drain();
+    assert.equal(h.calls.renew.length, 1);
+    assert.deepEqual(h.request(win, "https://identity.example/sso"), { cancel: true });
+    assert.equal(h.calls.errors.length, 1, "the App left outside an integration's sign-in");
+  });
+  it("forces a refresh when the App refuses its token during an ordinary renewal", async (t) => {
+    const waiting = [];
+    const h = harness({
+      appExpiry: () => NOW + 3_600_000,
+      appWorkspace: () => ORIGIN,
+      ensureSession: () =>
+        new Promise((resolve) => {
+          waiting.push(resolve);
+        }),
+    });
+    t.after(() => h.auth.dispose());
+    const refreshes = () => h.calls.renew.map(([, , options]) => options.refresh);
+    const signIn = `${ORIGIN}/oidc/oauth2/v2.0/authorize?client_id=app`;
+    const first = h.window(APP);
+    const second = h.window(APP);
+    await h.auth.attach(first, `${APP}/`);
+    await h.auth.attach(second, `${APP}/`);
+    [...h.timers.values()][0].fn();
+    await drain();
+    // The same window joins its running renewal; the other window would share it.
+    assert.deepEqual(h.request(first, signIn), { cancel: true });
+    assert.deepEqual(h.request(second, signIn), { cancel: true });
+    await drain();
+    assert.deepEqual(refreshes(), [false]);
+    waiting.shift()(APP);
+    await drain();
+    assert.deepEqual(refreshes(), [false, true]);
+    let settled = false;
+    void h.auth.whenSettled(APP).then(() => {
+      settled = true;
+    });
+    await drain();
+    assert.equal(settled, false, "sign-out waits for the forced refresh");
+    waiting.shift()(APP);
+    await drain();
+    assert.equal(settled, true);
+    assert.deepEqual(refreshes(), [false, true], "both windows share one forced refresh");
+    assert.deepEqual(new Set(h.calls.load.map(({ win }) => win)), new Set([first, second]));
+    assert.equal(h.calls.load.length, 2);
+    assert.deepEqual(h.calls.errors, []);
   });
   it("refuses to attach a Databricks App without a live credential", async (t) => {
     for (const expiry of [null, NOW - 1]) {

@@ -26,12 +26,37 @@ function usesDatabricksBrowserAuth(url, mode, isAppUrl = isDatabricksAppServerUr
   return mode === "browser" && (isDatabricksOAuthServerUrl(url) || isAppUrl(url));
 }
 
-function isDatabricksLoginUrl(rawUrl, origin, appWorkspace = null) {
+/**
+ * Where an OAuth authorization at `url` returns on `appOrigin`: "proxy" for the Apps proxy's
+ * /.auth/ sign-in, "page" for an App page such as an integration's callback, otherwise null.
+ */
+function appOAuthReturn(url, appOrigin) {
+  try {
+    const target = new URL(url.searchParams.get("redirect_uri") ?? "");
+    if (target.origin !== appOrigin) return null;
+    return target.pathname.toLowerCase().startsWith("/.auth/") ? "proxy" : "page";
+  } catch {
+    return null;
+  }
+}
+
+function isDatabricksLoginUrl(
+  rawUrl,
+  origin,
+  { app = false, appWorkspace = null, handoff = false } = {},
+) {
   try {
     const url = new URL(rawUrl);
     const p = url.pathname.toLowerCase();
-    // A Databricks App sends a signed-out request to its own workspace's OAuth endpoints.
-    if (url.origin !== origin) return url.origin === appWorkspace && p.startsWith("/oidc/");
+    if (app) {
+      // The App serves every other path itself, such as an Omnigent server's /login page.
+      if (url.origin === origin) return p.startsWith("/.auth/");
+      if (url.origin !== appWorkspace || !p.startsWith("/oidc/")) return false;
+      // The Apps proxy's sign-in returns to /.auth/; during an integration's consent only that counts.
+      const returnsTo = appOAuthReturn(url, origin);
+      return returnsTo === "proxy" || (!handoff && returnsTo !== "page");
+    }
+    if (url.origin !== origin) return false;
     return (
       p === "/login" ||
       p.startsWith("/login/") ||
@@ -99,6 +124,31 @@ function createDatabricksAuth({
   const connections = new Map();
   const renewals = new Map();
   const rejectedWindows = new Map();
+  // App windows in an integration's OAuth, which leaves the App until its callback returns.
+  const handoffs = new WeakSet();
+
+  function isLoginUrl(url, origin, { handoff = false } = {}) {
+    const app = isAppOrigin(origin);
+    return isDatabricksLoginUrl(url, origin, {
+      app,
+      appWorkspace: app ? getAppWorkspace(origin) : null,
+      handoff,
+    });
+  }
+
+  // One silent renewal per origin; a forced refresh waits for an ordinary one already running.
+  function renewOrigin(origin, refresh) {
+    const running = renewals.get(origin);
+    if (running && (running.refresh || !refresh)) return running;
+    const renewal = {
+      refresh,
+      promise: (running?.promise.catch(() => {}) ?? Promise.resolve()).then(() =>
+        ensureSession(session, origin, { interactive: false, refresh }),
+      ),
+    };
+    renewals.set(origin, renewal);
+    return renewal;
+  }
 
   function current(ctx) {
     return (
@@ -132,6 +182,7 @@ function createDatabricksAuth({
 
   function reset(win) {
     detach(win);
+    handoffs.delete(win);
     const rejected = rejectedWindows.get(win);
     if (rejected) {
       rejected.webContents.removeListener("will-navigate", rejected.guard);
@@ -182,9 +233,11 @@ function createDatabricksAuth({
     if (reload) ctx.reloadVersion = ctx.navigationVersion;
     if (ctx.pending) {
       ctx.supersededChecks.push(superseded);
+      if (refresh) ctx.refreshQueued = true;
       return ctx.pending;
     }
     ctx.supersededChecks = [superseded];
+    ctx.refreshQueued = false;
     clearTimeoutFn(ctx.timer);
     console.log("[omnigent] databricks auth: silent renewal", {
       origin: ctx.origin,
@@ -192,15 +245,16 @@ function createDatabricksAuth({
       shared: renewals.has(ctx.origin),
       reload,
     });
-    const pending =
-      renewals.get(ctx.origin) ??
-      Promise.resolve().then(() =>
-        ensureSession(session, ctx.origin, { interactive: false, refresh }),
-      );
-    renewals.set(ctx.origin, pending);
-    ctx.pending = pending
+    const used = [renewOrigin(ctx.origin, refresh)];
+    ctx.pending = used[0].promise
       .then(async () => {
         if (!current(ctx)) return;
+        // The ordinary renewal may have kept the credential the server refused meanwhile.
+        if (ctx.refreshQueued && !used[0].refresh) {
+          used.push(renewOrigin(ctx.origin, true));
+          await used[1].promise;
+          if (!current(ctx)) return;
+        }
         await schedule(ctx);
         if (!current(ctx)) return;
         if (ctx.reloadVersion !== ctx.navigationVersion) return;
@@ -231,7 +285,7 @@ function createDatabricksAuth({
         if (!replaced()) fail(ctx, error);
       })
       .finally(() => {
-        if (renewals.get(ctx.origin) === pending) renewals.delete(ctx.origin);
+        if (used.includes(renewals.get(ctx.origin))) renewals.delete(ctx.origin);
         ctx.pending = null;
         ctx.reloadVersion = null;
       });
@@ -289,7 +343,7 @@ function createDatabricksAuth({
       if (!current(ctx)) return;
       try {
         if (new URL(url).origin !== origin) return;
-        if (isDatabricksLoginUrl(url, origin)) {
+        if (isLoginUrl(url, origin)) {
           fail(
             ctx,
             sessionRejected("Workspace authentication is required; sign in again in your browser"),
@@ -341,14 +395,19 @@ function createDatabricksAuth({
       callback({});
       return;
     }
-    const login = isDatabricksLoginUrl(details.url, origin, getAppWorkspace(origin));
     let foreignDocument = false;
     try {
+      const target = new URL(details.url);
+      if (details.resourceType === "mainFrame" && isAppOrigin(origin)) {
+        if (target.origin === origin) handoffs.delete(win);
+        else if (appOAuthReturn(target, origin) === "page") handoffs.add(win);
+      }
       foreignDocument =
-        details.resourceType === "mainFrame" && new URL(details.url).origin !== origin;
+        details.resourceType === "mainFrame" && target.origin !== origin && !handoffs.has(win);
     } catch {
       /* Invalid requests fail in Chromium. */
     }
+    const login = isLoginUrl(details.url, origin, { handoff: handoffs.has(win) });
     if (!login && !foreignDocument) {
       callback({});
       return;
@@ -374,9 +433,11 @@ function createDatabricksAuth({
     reset,
     checkSession,
     recover,
+    /** Whether `url` is the sign-in gate for a window pinned to `origin`. */
+    isLoginUrl,
     /** Resolves once any renewal already running for `origin` has finished. */
     async whenSettled(origin) {
-      await renewals.get(origin)?.catch(() => {});
+      await renewals.get(origin)?.promise.catch(() => {});
     },
     dispose() {
       for (const win of connections.keys()) detach(win);

@@ -160,7 +160,6 @@ const { createOidcAuth } = require("./oidc-auth");
 const {
   readDatabricksAuthMode,
   usesDatabricksBrowserAuth,
-  isDatabricksLoginUrl,
   createDatabricksAuth,
   isTransientRenewalError,
   SESSION_REJECTED,
@@ -3461,10 +3460,7 @@ function createWindow(targetUrl, opts = {}) {
     const designOverlay = sharedDesignTools().windowOpen(win, { url, frameName });
     if (designOverlay) return designOverlay;
     const origin = pinnedOrigin(win);
-    if (
-      usesBrowserAuth(origin) &&
-      isDatabricksLoginUrl(url, origin, databricksAppSession.workspaceOrigin(origin))
-    ) {
+    if (usesBrowserAuth(origin) && getDatabricksAuth().isLoginUrl(url, origin)) {
       getDatabricksAuth().recover(win);
       return { action: "deny" };
     }
