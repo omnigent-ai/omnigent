@@ -10,6 +10,9 @@ production exactly.
 
 from __future__ import annotations
 
+import uuid
+from typing import Any
+
 import pytest
 
 from omnigent.entities.agent import Agent
@@ -20,11 +23,14 @@ from omnigent.server.auth import (
     LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_PUBLIC,
+    UnifiedAuthProvider,
     delegated_path_allowed,
 )
 from omnigent.server.routes import _auth_helpers
 from omnigent.server.routes._auth_helpers import (
     can_mutate_session_agent,
+    is_session_owner,
+    require_access,
     require_access_and_level,
     require_agent_owner,
 )
@@ -207,6 +213,54 @@ async def test_sub_agent_delegates_access_to_parent(
     assert access.level is None, "displayed level is the sub-agent's own grant, which is None here"
 
 
+@pytest.mark.asyncio
+async def test_access_check_returns_its_row_without_changing_a_decision(
+    perm_store: SqlAlchemyPermissionStore, conv_store: SqlAlchemyConversationStore
+) -> None:
+    """``read_conversation`` returns the stored row and decides exactly as the plain check.
+
+    Covers the rows that aren't simply the requested id's: a sub-agent, whose access comes
+    from its parent's grant, and a dashed spelling of a stored bare-hex id, where the check
+    reads its own row by the requested spelling.
+    """
+    parent = conv_store.create_conversation()
+    child = conv_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, sub_agent_name="summarizer"
+    )
+    stranger = "carol@example.test"
+    for user in (ALICE, BOB, stranger):
+        perm_store.ensure_user(user)
+    perm_store.grant(ALICE, parent.id, LEVEL_EDIT)
+    perm_store.grant(BOB, parent.id, LEVEL_READ)
+    expected = {ALICE: None, BOB: ErrorCode.FORBIDDEN, stranger: ErrorCode.NOT_FOUND}
+
+    for stored in (parent, child):
+        for requested in (stored.id, str(uuid.UUID(hex=stored.id))):
+            for user, refusal in expected.items():
+                outcomes = []
+                for read_conversation in (False, True):
+                    try:
+                        row = await require_access(
+                            user,
+                            requested,
+                            LEVEL_EDIT,
+                            perm_store,
+                            conv_store,
+                            read_conversation=read_conversation,
+                        )
+                    except OmnigentError as exc:
+                        outcomes.append(exc.code)
+                        continue
+                    outcomes.append(None)
+                    returned = row.id if row is not None else None
+                    assert returned == (stored.id if read_conversation else None), (
+                        user,
+                        requested,
+                        returned,
+                    )
+                assert outcomes == [refusal, refusal], (user, requested, outcomes)
+
+
 @pytest.mark.parametrize(
     "level",
     [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE],
@@ -316,6 +370,36 @@ async def test_missing_conversation_raises_404(
             ALICE, "1d0b12236c77f69f5073a53583de1a3f", LEVEL_READ, perm_store, conv_store
         )
 
+    assert exc.value.code == ErrorCode.NOT_FOUND
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("combined", [False, True])
+@pytest.mark.parametrize("permissions_enabled", [False, True])
+async def test_provisional_session_never_reaches_stores(
+    perm_store: SqlAlchemyPermissionStore,
+    conv_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    combined: bool,
+    permissions_enabled: bool,
+) -> None:
+    """Client-only route IDs must not reach stores with numeric session keys."""
+
+    def unexpected_lookup(*args: object, **kwargs: object) -> None:
+        pytest.fail("A provisional session reached a backing store")
+
+    monkeypatch.setattr(perm_store, "resolve_access", unexpected_lookup)
+    monkeypatch.setattr(conv_store, "get_conversation", unexpected_lookup)
+    monkeypatch.setattr(_auth_helpers, "check_session_access", unexpected_lookup)
+    check = require_access_and_level if combined else require_access
+    with pytest.raises(OmnigentError) as exc:
+        await check(
+            ALICE,
+            "temp:0123456789abcdef0123456789abcdef",
+            LEVEL_READ,
+            perm_store if permissions_enabled else None,
+            conv_store,
+        )
     assert exc.value.code == ErrorCode.NOT_FOUND
 
 
@@ -437,3 +521,260 @@ def test_agent_owner_legacy_null_is_admin_only(
 def test_delegated_runner_credentials_allow_gateway_only():
     assert delegated_path_allowed("/v1/mcp/tracker")
     assert not delegated_path_allowed("/v1/mcp-registry/services/tracker/connection")
+
+
+def test_delegated_credentials_reach_the_workflows_api():
+    """An agent's workflow tools call /v1/workflows with the runner's credentials."""
+    assert delegated_path_allowed("/v1/workflows")
+    assert delegated_path_allowed("/v1/workflows/0123456789abcdef0123456789abcdef")
+    assert not delegated_path_allowed("/v1/workflowsX")
+
+
+def test_only_the_owner_grant_on_the_root_makes_the_session_owner(
+    perm_store: SqlAlchemyPermissionStore,
+    conv_store: SqlAlchemyConversationStore,
+    subtests: Any,
+) -> None:
+    """No admin bypass and no grant short of owner; a sub-agent is its root's owner's."""
+    root = conv_store.create_conversation()
+    child = conv_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, sub_agent_name="helper"
+    )
+    grants = {
+        "owner@example.com": (root.id, LEVEL_OWNER),
+        "manager@example.com": (root.id, LEVEL_MANAGE),
+        "editor@example.com": (root.id, LEVEL_EDIT),
+        "viewer@example.com": (root.id, LEVEL_READ),
+        "admin-owner@example.com": (root.id, LEVEL_OWNER),
+        "admin-reader@example.com": (root.id, LEVEL_READ),
+        "admin-child-owner@example.com": (child.id, LEVEL_OWNER),
+    }
+    for user, (session_id, level) in grants.items():
+        perm_store.ensure_user(user)
+        perm_store.grant(user, session_id, level)
+    for admin in (
+        "admin-owner@example.com",
+        "admin-reader@example.com",
+        "admin-child-owner@example.com",
+        "admin-no-grant@example.com",
+    ):
+        perm_store.ensure_user(admin)
+        perm_store.set_admin(admin, True)
+    perm_store.grant(RESERVED_USER_PUBLIC, root.id, LEVEL_EDIT)
+    auth = UnifiedAuthProvider(source="header", local_single_user=False)
+    expected = {
+        "owner@example.com": True,
+        "admin-owner@example.com": True,
+        "manager@example.com": False,
+        "editor@example.com": False,
+        "viewer@example.com": False,
+        "admin-reader@example.com": False,
+        "admin-no-grant@example.com": False,
+        "admin-child-owner@example.com": False,
+        "stranger@example.com": False,
+        None: False,
+    }
+    for session in (root, child):
+        for user, owner in expected.items():
+            with subtests.test(user=user, session=session.kind):
+                assert (
+                    is_session_owner(
+                        user, session, auth_provider=auth, permission_store=perm_store
+                    )
+                    is owner
+                )
+    with subtests.test(auth="off"):
+        assert is_session_owner(None, child, auth_provider=None, permission_store=perm_store)
+    with subtests.test(permissions="off"):
+        assert is_session_owner(
+            "viewer@example.com", child, auth_provider=auth, permission_store=None
+        )
+
+
+def _factory_filed_session(db_uri: str, conv_store: Any) -> tuple[Any, Any]:
+    """A session filed in its owner's Factory-enabled project."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    project = SqlAlchemyProjectStore(db_uri).create(
+        uuid.uuid4().hex, "Work", "owner@example.com", {"factory": {"enabled": True}}
+    )
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project.id, actor_user_id="owner@example.com", changes={"enabled": True}
+    )
+    return project, conv_store.create_conversation(project_id=project.id)
+
+
+def _factory_runtime(db_uri: str, *, owner_flag: bool) -> Any:
+    """The deployment's Factory gate on, with every user's own flag *owner_flag*."""
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+
+    return FactoryRuntime(
+        db_uri, enabled_for=lambda _: owner_flag, access_provider=DefaultProjectAccessProvider()
+    )
+
+
+def _allowed(helper: str, user: str, session_id: str, perm_store: Any, conv_store: Any) -> bool:
+    from omnigent.server.permissions import check_session_access
+    from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+
+    if helper == "check":
+        return check_session_access(user, session_id, LEVEL_READ, perm_store, conv_store)
+    try:
+        require_access_and_level_sync(user, session_id, LEVEL_READ, perm_store, conv_store)
+        return True
+    except OmnigentError as error:
+        assert error.code == ErrorCode.NOT_FOUND
+        return False
+
+
+@pytest.mark.parametrize("factory_on", [True, False], ids=["factory-on", "factory-off"])
+@pytest.mark.parametrize("helper", ["check", "snapshot"])
+@pytest.mark.parametrize("owner,extra_statements", [(True, 0), (False, 1)])
+def test_factory_session_ignores_legacy_grants_with_one_project_read(
+    db_uri: str,
+    perm_store,
+    conv_store,
+    helper: str,
+    owner: bool,
+    extra_statements: int,
+    factory_on: bool,
+) -> None:
+    """Factory on, a non-owner's grant costs one project read and is ignored. Factory off, the
+    filed session's check keeps it and runs the unfiled SQL."""
+    import contextlib
+    from dataclasses import replace
+
+    from omnigent.server.permissions import check_session_access
+    from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+    from tests._helpers.statements import recorded_statements
+
+    project, conv = _factory_filed_session(db_uri, conv_store)
+    user = "owner@example.com" if owner else "guest@example.com"
+    perm_store.ensure_user("owner@example.com")
+    perm_store.grant("owner@example.com", conv.id, LEVEL_OWNER)
+    perm_store.ensure_user(user)
+    perm_store.grant(user, conv.id, LEVEL_OWNER if owner else LEVEL_MANAGE)
+
+    from omnigent.server.session_sharing import factory_session_policy_scope
+
+    runtime = _factory_runtime(db_uri, owner_flag=True)
+
+    def allowed(row):
+        with factory_session_policy_scope(runtime) if factory_on else contextlib.nullcontext():
+            return allowed_in_scope(row)
+
+    def allowed_in_scope(row):
+        if helper == "check":
+            return check_session_access(user, row.id, LEVEL_READ, perm_store, conv_store, row)
+        try:
+            require_access_and_level_sync(user, row.id, LEVEL_READ, perm_store, conv_store)
+            return True
+        except OmnigentError as error:
+            assert error.code == ErrorCode.NOT_FOUND
+            return False
+
+    unfiled = replace(conv, project_id=None)
+    if helper == "snapshot":
+        conv_store.set_conversation_project(conv.id, None)
+    assert allowed(unfiled)
+    with recorded_statements(db_uri) as baseline:
+        assert allowed(unfiled)
+    if helper == "snapshot":
+        conv_store.set_conversation_project(conv.id, project.id)
+    with recorded_statements(db_uri) as restricted:
+        assert allowed(conv) is (owner or not factory_on)
+    if factory_on:
+        assert len(restricted) - len(baseline) == extra_statements
+    else:
+        assert restricted == baseline
+    assert perm_store.get_direct(user, conv.id) is not None
+
+
+def test_factory_session_store_filter_dispatches_extension_result(db_uri: str, conv_store) -> None:
+    from dataclasses import replace
+
+    from omnigent.server.permissions import check_session_access
+    from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+
+    class ExtensionPermissions(SqlAlchemyPermissionStore):
+        def filter_session_access(self, user_id, conversation_id, access, **options):
+            filtered = super().filter_session_access(user_id, conversation_id, access, **options)
+            if user_id == "viewer@example.com":
+                return replace(filtered, user_grant_level=LEVEL_READ)
+            return filtered
+
+    permissions = ExtensionPermissions(db_uri)
+    _, conv = _factory_filed_session(db_uri, conv_store)
+    viewer = "viewer@example.com"
+    permissions.ensure_user(viewer)
+    permissions.grant(viewer, conv.id, LEVEL_MANAGE)
+    # This verifies extension dispatch, not a production folder-inheritance implementation.
+    assert check_session_access(viewer, conv.id, LEVEL_READ, permissions, conv_store)
+    assert not check_session_access(viewer, conv.id, LEVEL_EDIT, permissions, conv_store)
+    access = require_access_and_level_sync(viewer, conv.id, LEVEL_READ, permissions, conv_store)
+    assert access.level == LEVEL_READ
+
+
+@pytest.mark.parametrize("helper", ["check", "snapshot"])
+@pytest.mark.parametrize("target", ["root", "child"])
+def test_owner_flag_off_costs_main_statements_plus_one_project_select(
+    db_uri: str, perm_store, conv_store, helper: str, target: str
+) -> None:
+    """Factory on for the deployment but off for the owner and the caller: a non-owner keeps
+    their grant, and the check runs main's exact statements plus one project SELECT."""
+    from omnigent.server.session_sharing import factory_session_policy_scope
+    from tests._helpers.statements import recorded_statements
+
+    project, root = _factory_filed_session(db_uri, conv_store)
+    child = conv_store.create_conversation(parent_conversation_id=root.id)
+    for user, level in (("owner@example.com", LEVEL_OWNER), ("guest@example.com", LEVEL_READ)):
+        perm_store.ensure_user(user)
+        for row in (root, child):
+            perm_store.grant(user, row.id, level)
+    session_id = root.id if target == "root" else child.id
+    runtime = _factory_runtime(db_uri, owner_flag=False)
+
+    def statements() -> list[str]:
+        with factory_session_policy_scope(runtime):
+            assert _allowed(helper, "guest@example.com", session_id, perm_store, conv_store)
+            with recorded_statements(db_uri) as recorded:
+                assert _allowed(helper, "guest@example.com", session_id, perm_store, conv_store)
+        return recorded
+
+    # Unfiled, the policy never runs, so these are main's statements.
+    conv_store.set_conversation_project(root.id, None)
+    main_statements = statements()
+    conv_store.set_conversation_project(root.id, project.id)
+    filed = statements()
+    project_reads = [sql for sql in filed if "FROM projects" in sql]
+    assert len(project_reads) == 1, filed
+    assert [sql for sql in filed if sql not in project_reads] == main_statements
+
+
+@pytest.mark.parametrize("caller", ["admin", "public"])
+def test_factory_session_admin_needs_no_project_read_and_public_grants_count_for_nothing(
+    db_uri: str, perm_store, conv_store, caller: str
+) -> None:
+    from omnigent.server.session_sharing import factory_session_policy_scope
+    from tests._helpers.statements import recorded_statements
+
+    _, conv = _factory_filed_session(db_uri, conv_store)
+    perm_store.ensure_user("owner@example.com")
+    perm_store.grant("owner@example.com", conv.id, LEVEL_OWNER)
+    user = f"{caller}@example.com"
+    perm_store.ensure_user(user)
+    if caller == "admin":
+        perm_store.set_admin(user, True)
+    else:
+        perm_store.grant(RESERVED_USER_PUBLIC, conv.id, LEVEL_READ)
+    runtime = _factory_runtime(db_uri, owner_flag=True)
+    for helper in ("check", "snapshot"):
+        # With Factory off, both callers get in, as on main.
+        assert _allowed(helper, user, conv.id, perm_store, conv_store)
+        with factory_session_policy_scope(runtime), recorded_statements(db_uri) as recorded:
+            allowed = _allowed(helper, user, conv.id, perm_store, conv_store)
+        assert allowed is (caller == "admin"), helper
+        project_reads = sum("FROM projects" in sql for sql in recorded)
+        assert project_reads == (0 if caller == "admin" else 1), (helper, recorded)

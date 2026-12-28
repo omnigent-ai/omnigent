@@ -1,12 +1,15 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_WORKSPACE_TAB,
   defaultWorkspaceTabs,
   normalizeDefaultWorkspaceTab,
+  notifyWorkspaceTabPreferencesChanged,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   readDefaultWorkspaceTab,
   readInitialWorkspaceTab,
   readPinnedWorkspaceTabs,
+  resetPinnedWorkspaceTabs,
+  subscribeWorkspaceTabPreferences,
   writeDefaultWorkspaceTab,
   writePinnedWorkspaceTabs,
 } from "./workspaceTabPreferences";
@@ -39,8 +42,43 @@ describe("workspaceTabPreferences — read/write", () => {
     expect(readInitialWorkspaceTab()).toBeNull();
 
     writePinnedWorkspaceTabs(defaultWorkspaceTabs);
-    expect(localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY)).toBeNull();
     expect(readPinnedWorkspaceTabs()).toEqual(defaultWorkspaceTabs);
+  });
+
+  it("defaults the tabs sidebar to no pins and keeps an explicit all-pinned choice", () => {
+    expect(readPinnedWorkspaceTabs("tabs")).toEqual([]);
+    expect(readInitialWorkspaceTab("tabs")).toBeNull();
+    expect(readPinnedWorkspaceTabs("classic")).toEqual(defaultWorkspaceTabs);
+    expect(readInitialWorkspaceTab("classic")).toBe("files");
+
+    writePinnedWorkspaceTabs(defaultWorkspaceTabs);
+    expect(readPinnedWorkspaceTabs("tabs")).toEqual(defaultWorkspaceTabs);
+    expect(readInitialWorkspaceTab("tabs")).toBe("files");
+
+    const listener = vi.fn();
+    const unsubscribe = subscribeWorkspaceTabPreferences(listener);
+    resetPinnedWorkspaceTabs();
+    unsubscribe();
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem(PINNED_WORKSPACE_TABS_STORAGE_KEY)).toBeNull();
+    expect(readPinnedWorkspaceTabs("tabs")).toEqual([]);
+    expect(readPinnedWorkspaceTabs("classic")).toEqual(defaultWorkspaceTabs);
+  });
+
+  it("keeps pages a session opened when the first pin is made in the tabs sidebar", () => {
+    const state: SessionWorkspaceState = { rightRailTab: "changes", openPanels: ["changes"] };
+    writeSessionWorkspaceState("conv", state);
+    writePinnedWorkspaceTabs(["files"], "tabs");
+    expect(readPinnedWorkspaceTabs("tabs")).toEqual(["files"]);
+    expect(readSessionWorkspaceState("conv")).toEqual(state);
+  });
+
+  it("clears a page that a reset unpins in the tabs sidebar from sessions", () => {
+    writePinnedWorkspaceTabs(["files"], "tabs");
+    writeSessionWorkspaceState("conv", { rightRailTab: "files", open: true });
+    resetPinnedWorkspaceTabs("tabs");
+    expect(readPinnedWorkspaceTabs("tabs")).toEqual([]);
+    expect(readSessionWorkspaceState("conv")).toEqual({ open: true });
   });
 
   it.each([
@@ -143,6 +181,30 @@ describe("workspaceTabPreferences — read/write", () => {
 
     writeDefaultWorkspaceTab("files");
     expect(readSessionWorkspaceState("conv_files").rightRailTab).toBeUndefined();
+  });
+});
+
+describe("workspaceTabPreferences — change notifications", () => {
+  it("tells subscribers about a changed setting here or in another window, until they stop", () => {
+    const heard = vi.fn();
+    const stop = subscribeWorkspaceTabPreferences(heard);
+    writePinnedWorkspaceTabs(["github"]);
+    writeDefaultWorkspaceTab("github");
+    expect(heard).toHaveBeenCalledTimes(2);
+    // Writing the same default again changes nothing.
+    writeDefaultWorkspaceTab("github");
+    expect(heard).toHaveBeenCalledTimes(2);
+    window.dispatchEvent(new StorageEvent("storage", { key: STORAGE_KEY }));
+    window.dispatchEvent(new StorageEvent("storage", { key: PINNED_WORKSPACE_TABS_STORAGE_KEY }));
+    window.dispatchEvent(new StorageEvent("storage", { key: null }));
+    expect(heard).toHaveBeenCalledTimes(5);
+    window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:something-else" }));
+    expect(heard).toHaveBeenCalledTimes(5);
+    notifyWorkspaceTabPreferencesChanged();
+    expect(heard).toHaveBeenCalledTimes(6);
+    stop();
+    notifyWorkspaceTabPreferencesChanged();
+    expect(heard).toHaveBeenCalledTimes(6);
   });
 });
 

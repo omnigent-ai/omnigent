@@ -16,7 +16,11 @@ import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from omnigent.harnesses.goose_native.bridge import BRIDGE_DIR_ENV_VAR, inject_user_message
+from omnigent.harnesses.goose_native.bridge import (
+    BRIDGE_DIR_ENV_VAR,
+    GooseApprovalPendingError,
+    inject_user_message,
+)
 from omnigent.inner.executor import (
     EnqueuedContent,
     Executor,
@@ -48,6 +52,8 @@ class GooseNativeExecutor(Executor):
         # message) and enqueue_session_message (steering) run concurrently
         # against one cached executor, and injection is multi-step (clear +
         # paste + Enter) — without the lock their keystrokes interleave.
+        # Injection waits in async code, so a cancelled turn releases the lock
+        # without a worker thread still typing into the pane.
         self._inject_lock = asyncio.Lock()
 
     def supports_streaming(self) -> bool:
@@ -66,7 +72,7 @@ class GooseNativeExecutor(Executor):
             return False
         try:
             async with self._inject_lock:
-                await asyncio.to_thread(inject_user_message, self._bridge_dir, content=text)
+                await inject_user_message(self._bridge_dir, content=text)
         except RuntimeError:
             return False
         return True
@@ -86,7 +92,11 @@ class GooseNativeExecutor(Executor):
             return
         try:
             async with self._inject_lock:
-                await asyncio.to_thread(inject_user_message, self._bridge_dir, content=text)
+                await inject_user_message(self._bridge_dir, content=text)
+        except GooseApprovalPendingError as exc:
+            # A refusal before the paste leaves nothing in Goose's transcript.
+            yield ExecutorError(message=describe_exception(exc), undelivered=not exc.pasted)
+            return
         except RuntimeError as exc:
             yield ExecutorError(message=describe_exception(exc))
             return

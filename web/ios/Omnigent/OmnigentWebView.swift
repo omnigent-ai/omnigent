@@ -34,13 +34,20 @@ struct OmnigentWebView: UIViewRepresentable {
   static func connectionErrorMessage(
     for error: Error, databricksInternalFeaturesEnabled: Bool
   ) -> String {
-    let nsError = error as NSError
-    if databricksInternalFeaturesEnabled, nsError.domain == NSURLErrorDomain,
-      [NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed].contains(nsError.code)
+    let failure = transportFailure(of: error)
+    if databricksInternalFeaturesEnabled, failure.domain == NSURLErrorDomain,
+      [NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed].contains(failure.code)
     {
       return "Couldn’t reach the server. Check your device’s compliance status in Jamf."
     }
     return error.localizedDescription
+  }
+
+  /// Workspace sign-in wraps the transport error, so look through it for the original code.
+  private static func transportFailure(of error: Error) -> DatabricksTransportFailure {
+    if case .networkUnavailable(let failure)? = error as? DatabricksSessionError { return failure }
+    if case .networkUnavailable(let failure)? = error as? DatabricksOAuthError { return failure }
+    return DatabricksTransportFailure(error)
   }
 
   func makeCoordinator() -> Coordinator {
@@ -72,9 +79,10 @@ struct OmnigentWebView: UIViewRepresentable {
     webView.allowsBackForwardNavigationGestures = false
     webView.isFindInteractionEnabled = true
     webView.isOpaque = false
-    webView.backgroundColor = .clear
-    webView.underPageBackgroundColor = .clear
-    webView.scrollView.backgroundColor = .clear
+    // The rounded keyboard exposes WebKit's backing surfaces below the page.
+    webView.backgroundColor = DesignTokens.nativeBackground
+    webView.underPageBackgroundColor = DesignTokens.nativeBackground
+    webView.scrollView.backgroundColor = DesignTokens.nativeBackground
     webView.scrollView.contentInsetAdjustmentBehavior = .never
 
     // Allow Safari Web Inspector to attach to the web content. Since iOS 16.4 a
@@ -409,10 +417,12 @@ struct OmnigentWebView: UIViewRepresentable {
 
   @MainActor
   final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler,
-    UIGestureRecognizerDelegate, UIScrollViewDelegate
+    WKDownloadDelegate, UIGestureRecognizerDelegate, UIScrollViewDelegate
   {
     var parent: OmnigentWebView
     private weak var webView: WKWebView?
+    /// Where each in-flight `<a download>` is written, and the fresh directory holding it.
+    private var downloadFiles: [WKDownload: (file: URL, directory: URL)] = [:]
     /// The server this web view is pinned to; nil before the first load. Doubles as
     /// the identity `updateUIView` compares against, so a re-render only reloads
     /// when SwiftUI hands over a different server.
@@ -427,6 +437,9 @@ struct OmnigentWebView: UIViewRepresentable {
     /// Bare-root → mount bounces since the last app page loaded; see
     /// `workspaceRootBounceTarget` for why they're capped.
     private var rootBounces = 0
+    private var rootBouncePending = false
+    private var rootHandledForCurrentDocument = false
+    private var deferredRootObservation = false
     private static let maxRootBounces = 1
     private var urlObservation: NSKeyValueObservation?
     /// Legacy ticket sign-in for OIDC servers without native sign-in in their manifest.
@@ -450,6 +463,7 @@ struct OmnigentWebView: UIViewRepresentable {
     private let contextResult: Result<DatabricksWebContext?, Error>
     fileprivate let webStore: DatabricksWebStore?
     private let workspaceBootstrap: DatabricksWorkspaceBootstrap
+    private let workspaceSessionClient = DatabricksSessionClient()
     private var workspaceSession: DatabricksWebSession?
     private var authenticationTask: Task<Void, Never>?
     private var navigationID = UUID()
@@ -498,24 +512,45 @@ struct OmnigentWebView: UIViewRepresentable {
       urlObservation = webView.observe(\.url) { [weak self] _, _ in
         Task { @MainActor in
           guard let self, let webView = self.webView else { return }
-          if let session = self.workspaceSession, let url = webView.url {
-            if session.isSignOutURL(url) {
-              self.requestSignOut()
-              return
-            }
-            if session.navigationURL(for: url) == nil {
-              if session.isAuthenticationURL(url) {
-                self.requestWorkspaceRecovery()
-              } else {
-                self.showWorkspaceFailure(DatabricksSessionError.workspaceChanged)
-              }
-              return
-            }
-            self.lastWorkspacePageURL = session.navigationURL(for: url)
-          }
-          if let url = webView.url { self.rememberOidcPage(url) }
-          self.bounceIfWorkspaceRoot(webView)
+          self.workspaceURLDidChange(in: webView)
         }
+      }
+    }
+
+    // Also called by the URL observer for same-document history changes.
+    func workspaceURLDidChange(in webView: WKWebView) {
+      guard isCurrent(webView) else { return }
+      if let session = workspaceSession, let url = webView.url {
+        if session.isSignOutURL(url) {
+          requestSignOut()
+          return
+        }
+        if session.navigationURL(for: url) == nil {
+          if session.isAuthenticationURL(url) {
+            requestWorkspaceRecovery()
+          } else {
+            showWorkspaceFailure(DatabricksSessionError.workspaceChanged)
+          }
+          return
+        }
+        if WorkspaceURLExpander.workspaceUIURL(forBareRoot: url) == nil {
+          lastWorkspacePageURL = session.navigationURL(for: url)
+        }
+      }
+      if let url = webView.url { rememberOidcPage(url) }
+      guard let url = webView.url, url.omnigentOrigin == pinnedOrigin,
+        WorkspaceURLExpander.workspaceUIURL(forBareRoot: url) != nil
+      else {
+        rootHandledForCurrentDocument = false
+        deferredRootObservation = false
+        return
+      }
+      // didCommit also observes full loads; don't spend the budget twice.
+      guard !rootHandledForCurrentDocument else { return }
+      if webView.isLoading {
+        deferredRootObservation = true
+      } else {
+        bounceIfWorkspaceRoot(webView)
       }
     }
 
@@ -569,25 +604,40 @@ struct OmnigentWebView: UIViewRepresentable {
       bounce(webView, to: target)
     }
 
-    /// The mount URL to bounce to when `url` is a bare Databricks workspace root, or
-    /// nil when there's nothing to do.
-    ///
-    /// Budgeted, and spent by the caller that acts on it: a workspace that answers
-    /// the mount with a redirect back to the root (e.g. it isn't enabled there)
-    /// would otherwise loop forever. One bounce per app page load, so a failed
-    /// bounce leaves the user on the root and `didFinish` re-arms the budget as soon
-    /// as an app page loads.
+    /// One bounce is allowed until a non-root page finishes. A second landing
+    /// uses the separately bounded workspace recovery instead of showing the root.
     private func workspaceRootBounceTarget(for url: URL) -> URL? {
-      guard let target = WorkspaceURLExpander.workspaceUIURL(forBareRoot: url) else { return nil }
-      guard rootBounces < Self.maxRootBounces else { return nil }
-      rootBounces += 1
-      return target
+      let action = WorkspaceURLExpander.rootAction(
+        for: url, pinnedOrigin: pinnedOrigin, bounceSpent: rootBounces >= Self.maxRootBounces)
+      guard action != .none else { return nil }
+      rootHandledForCurrentDocument = true
+      guard !rootBouncePending else { return nil }
+      switch action {
+      case .none:
+        return nil
+      case .bounce(let target):
+        rootBounces += 1
+        rootBouncePending = true
+        return target
+      case .recover:
+        if workspaceSession != nil {
+          requestWorkspaceRecovery()
+        } else {
+          parent.model.cancelServerSwitcherWatchdog()
+          parent.model.serverSwitcherHidden = false
+        }
+        return nil
+      }
     }
 
     /// Posted, never loaded inline: a load issued while WebKit is committing a
     /// navigation can be dropped.
     private func bounce(_ webView: WKWebView, to target: URL) {
-      DispatchQueue.main.async { webView.load(URLRequest(url: target)) }
+      DispatchQueue.main.async { [weak self, weak webView] in
+        guard let self, let webView, self.isCurrent(webView) else { return }
+        webView.load(URLRequest(url: target))
+        self.rootBouncePending = false
+      }
     }
 
     // A left-edge swipe drives the web app's sidebar as an interactive drawer.
@@ -649,6 +699,9 @@ struct OmnigentWebView: UIViewRepresentable {
       effectiveOrigin = nil
       workspaceSession = nil
       rootBounces = 0
+      rootBouncePending = false
+      rootHandledForCurrentDocument = false
+      deferredRootObservation = false
       publishModelChanges { [weak self] model in
         model.currentURL = self?.workspaceSession?.pageURL ?? url
         model.isAuthenticating = self?.webStore != nil && self?.workspaceSession == nil
@@ -745,7 +798,8 @@ struct OmnigentWebView: UIViewRepresentable {
 
     private func requestWorkspaceRecovery() {
       guard let session = workspaceSession else { return }
-      let pageURL = lastWorkspacePageURL ?? session.pageURL
+      let lastPage = lastWorkspacePageURL ?? session.pageURL
+      let pageURL = WorkspaceURLExpander.workspaceUIURL(forBareRoot: lastPage) ?? lastPage
       guard let recover = parent.recoverWorkspace else {
         showWorkspaceFailure(DatabricksSessionError.recoveryExhausted)
         return
@@ -769,12 +823,25 @@ struct OmnigentWebView: UIViewRepresentable {
         let cookies = await webStore.cookies()
         guard let self, !Task.isCancelled, navigationID == id, let view = webView, isCurrent(view)
         else { return }
-        activationTask = nil
-        if !cookies.contains(where: {
-          $0.name == "DBAUTH" && !$0.value.isEmpty && $0.isSecure && $0.isHTTPOnly
-            && DatabricksSessionClient.cookie($0, appliesTo: pageURL)
-        }) {
+        defer { if navigationID == id { activationTask = nil } }
+        guard
+          let cookie = cookies.first(where: {
+            $0.name == "DBAUTH" && !$0.value.isEmpty && $0.isSecure && $0.isHTTPOnly
+              && DatabricksSessionClient.cookie($0, appliesTo: pageURL)
+          })
+        else {
           requestWorkspaceRecovery()
+          return
+        }
+        // A cookie outlives its server session (idle timeout, revocation), so ask the workspace.
+        let verdict = await workspaceSessionClient.verify(pageURL: pageURL, cookie: cookie)
+        guard !Task.isCancelled, navigationID == id, authenticationTask == nil,
+          let view = webView, isCurrent(view)
+        else { return }
+        switch verdict {
+        case .expired: requestWorkspaceRecovery()
+        case .forbidden: showWorkspaceFailure(DatabricksSessionError.rejected(403))
+        case .accepted, .unknown: break
         }
       }
     }
@@ -1394,11 +1461,15 @@ struct OmnigentWebView: UIViewRepresentable {
       webView.scrollView.isScrollEnabled = true
       guard webStore == nil || workspaceSession != nil else { return }
       if let url = webView.url, !acceptWorkspaceNavigation(url, in: webView) { return }
+      deferredRootObservation = false
+      rootHandledForCurrentDocument = false
       if let session = workspaceSession, let url = webView.url,
         session.navigationURL(for: url) != nil
       {
         effectiveOrigin = url.omnigentOrigin
-        lastWorkspacePageURL = session.navigationURL(for: url)
+        if WorkspaceURLExpander.workspaceUIURL(forBareRoot: url) == nil {
+          lastWorkspacePageURL = session.navigationURL(for: url)
+        }
       }
       if let url = webView.url { rememberOidcPage(url) }
       parent.model.hidesPage = false
@@ -1414,6 +1485,10 @@ struct OmnigentWebView: UIViewRepresentable {
       guard isCurrent(webView), webStore == nil || workspaceSession != nil else { return }
       parent.model.isLoading = false
       parent.model.currentURL = webView.url ?? parent.model.currentURL
+      if deferredRootObservation {
+        deferredRootObservation = false
+        bounceIfWorkspaceRoot(webView)
+      }
       // A page other than the bare root finished loading, so the last bounce (if
       // any) got us somewhere: re-arm the budget for the next landing on the root.
       // Deliberately loose — an auth page also re-arms, which at worst costs one
@@ -1502,7 +1577,9 @@ struct OmnigentWebView: UIViewRepresentable {
           bounce(webView, to: destination)
           return
         }
-        lastWorkspacePageURL = destination
+        if WorkspaceURLExpander.workspaceUIURL(forBareRoot: destination) == nil {
+          lastWorkspacePageURL = destination
+        }
         // Native bootstrap already established this workspace's allowed page origins.
         decisionHandler(.allow)
         return
@@ -1561,7 +1638,8 @@ struct OmnigentWebView: UIViewRepresentable {
       }
 
       if ["http", "https", "about", "blob", "data"].contains(scheme) {
-        decisionHandler(.allow)
+        // WKWebView ignores `<a download>` unless the shell turns it into a download.
+        decisionHandler(navigationAction.shouldPerformDownload ? .download : .allow)
         return
       }
 
@@ -1603,6 +1681,80 @@ struct OmnigentWebView: UIViewRepresentable {
         return true
       }
       return false
+    }
+
+    func webView(
+      _ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload
+    ) {
+      download.delegate = self
+    }
+
+    func download(
+      _ download: WKDownload, decideDestinationUsing response: URLResponse,
+      suggestedFilename: String, completionHandler: @escaping (URL?) -> Void
+    ) {
+      // A fresh directory per download, so the page-chosen name can't collide or escape it.
+      let directory = FileManager.default.temporaryDirectory
+        .appendingPathComponent(UUID().uuidString, isDirectory: true)
+      do {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      } catch {
+        // WebKit reports the refused destination as a cancellation, which stays quiet.
+        showDownloadFailure(error)
+        completionHandler(nil)
+        return
+      }
+      let file = directory.appendingPathComponent(Self.downloadFileName(suggestedFilename))
+      downloadFiles[download] = (file, directory)
+      completionHandler(file)
+    }
+
+    /// The page-suggested name as a single path component that stays inside its directory.
+    static func downloadFileName(_ suggestedFilename: String) -> String {
+      let name = (suggestedFilename as NSString).lastPathComponent
+      return ["", ".", "..", "/"].contains(name) ? "download" : name
+    }
+
+    /// Hands the saved file to the share sheet, which offers Save to Files, AirDrop and Print.
+    func downloadDidFinish(_ download: WKDownload) {
+      guard let saved = downloadFiles.removeValue(forKey: download) else { return }
+      // The web view's window still presents while the app is inactive or backgrounded; a
+      // download that outlives its web view (e.g. a server switch) has nowhere to show.
+      guard let webView, isCurrent(webView), let presenter = downloadPresenter else {
+        try? FileManager.default.removeItem(at: saved.directory)
+        return
+      }
+      let share = UIActivityViewController(activityItems: [saved.file], applicationActivities: nil)
+      if let popover = share.popoverPresentationController {
+        popover.sourceView = webView
+        popover.sourceRect = CGRect(
+          x: webView.bounds.midX, y: webView.bounds.midY, width: 0, height: 0)
+        popover.permittedArrowDirections = []
+      }
+      share.completionWithItemsHandler = { _, _, _, _ in
+        try? FileManager.default.removeItem(at: saved.directory)
+      }
+      presenter.present(share, animated: true)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+      if let saved = downloadFiles.removeValue(forKey: download) {
+        try? FileManager.default.removeItem(at: saved.directory)
+      }
+      guard let webView, isCurrent(webView), (error as NSError).code != NSURLErrorCancelled
+      else { return }
+      showDownloadFailure(error)
+    }
+
+    private var downloadPresenter: UIViewController? {
+      webView?.window?.rootViewController?.omnigentTopViewController
+    }
+
+    private func showDownloadFailure(_ error: Error) {
+      let alert = UIAlertController(
+        title: "Download failed", message: error.localizedDescription, preferredStyle: .alert)
+      alert.addAction(UIAlertAction(title: "OK", style: .default))
+      downloadPresenter?.present(alert, animated: true)
     }
 
     func webView(
@@ -1720,7 +1872,9 @@ struct OmnigentWebView: UIViewRepresentable {
       let nsError = error as NSError
       guard nsError.code != NSURLErrorCancelled else { return }
       if webStore != nil {
-        showWorkspaceFailure(DatabricksSessionError.networkUnavailable)
+        let failure = DatabricksTransportFailure(error)
+        NSLog("[omnigent] workspace page load failed: \(failure)")
+        showWorkspaceFailure(DatabricksSessionError.networkUnavailable(failure))
         return
       }
       parent.model.isLoading = false

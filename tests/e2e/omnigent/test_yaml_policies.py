@@ -34,7 +34,7 @@ from tests.e2e.omnigent._snapshot import compare_snapshot
 
 _PROMPT = "Name the provinces of Canada."
 
-_DENIED_MARKER = "[Denied by policy: Canada-related topics are denied"
+_DENIED_MARKER = "[Denied by policy 'block_canada_input': Canada-related topics are denied"
 
 _RUN_TIMEOUT_SEC = 60
 

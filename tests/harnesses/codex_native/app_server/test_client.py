@@ -142,6 +142,57 @@ async def test_reconnect_forgets_threads_subscribed_on_the_previous_connection()
             await client.close()
 
 
+async def test_discard_transport_closes_only_the_failed_connection() -> None:
+    """A stalled close cannot retain the failed connection or affect another client."""
+    paused: list[ServerConnection] = []
+    release = asyncio.Event()
+    fault_installed = asyncio.Event()
+
+    async def handle(websocket: ServerConnection) -> None:
+        name = ""
+        async for raw in websocket:
+            message = json.loads(raw)
+            if "id" not in message:
+                continue
+            if message["method"] == "initialize":
+                name = message["params"]["clientInfo"]["name"]
+            await websocket.send(json.dumps({"id": message["id"], "result": {}}))
+            if message["method"] == "thread/read" and name == "failed-transport":
+                websocket.transport.pause_reading()
+                paused.append(websocket)
+                fault_installed.set()
+                await release.wait()
+                websocket.transport.resume_reading()
+                await websocket.wait_closed()
+                return
+
+    async with serve(handle, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        client = CodexAppServerClient(
+            ws_url=f"ws://127.0.0.1:{port}", client_name="failed-transport"
+        )
+        other = CodexAppServerClient(
+            ws_url=f"ws://127.0.0.1:{port}", client_name="other-transport"
+        )
+        try:
+            await client.connect()
+            await other.connect()
+            await client.request("thread/read", {"threadId": "thread_failed"})
+            await asyncio.wait_for(fault_installed.wait(), timeout=2)
+
+            client.discard_transport()
+
+            await asyncio.wait_for(client.close(), timeout=0.5)
+            response = await other.request("thread/read", {"threadId": "thread_other"})
+            assert response["result"] == {}
+        finally:
+            release.set()
+            for websocket in paused:
+                websocket.transport.resume_reading()
+            await client.close()
+            await other.close()
+
+
 @pytest.mark.parametrize(
     "reader_error", [ConnectionClosedError(None, None), ConnectionClosedOK(None, None)]
 )

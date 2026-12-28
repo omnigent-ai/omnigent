@@ -51,10 +51,10 @@ class BrowserNavigateTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Open or navigate the Omnigent desktop app's embedded "
-            "browser pane to a URL. Auto-opens the pane if it isn't "
-            "open yet. Requires the Omnigent desktop window to be "
-            "running — fails cleanly otherwise. After a load settles, "
+            "Open or navigate the session's browser to a URL: the Omnigent "
+            "desktop app's embedded browser pane (opened if it isn't yet), "
+            "or the Chrome browser tab when the session's host runs one. "
+            "Fails cleanly when neither is available. After a load settles, "
             "call browser_snapshot to inspect what's on the page."
         )
 
@@ -101,8 +101,13 @@ class BrowserSnapshotTool(Tool):
             "browser. Returns a snapshot_id plus the current URL, "
             "document.title, and a YAML-shaped tree of every "
             "interactive / text-bearing / landmark element on the "
-            "page, each tagged with [ref=N]. Hand the refs (along with "
-            "the snapshot_id) to browser_click / browser_type so the "
+            "page, each tagged with [ref=N]. In current "
+            "desktop apps the first line says which part of the page is on "
+            "screen (viewport: 0–900 of 10430px); a line marked [above], "
+            "[below], [left] or [right] is off screen that way, and a very "
+            "long tree is cut, keeping what's on screen, and ends with "
+            "'… N more'. Older apps return the plain tree without these. "
+            "Hand the refs (along with the snapshot_id) to browser_click / browser_type so the "
             "renderer can detect when the snapshot has been superseded "
             "by a newer one or invalidated by navigation. Refs are "
             "dramatically more stable than CSS selectors against "

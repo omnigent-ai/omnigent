@@ -65,7 +65,9 @@ def _open_tree_scrolled_to_bottom(
 
     # Park the pointer over the chat column so no row is hovered at rest.
     page.mouse.move(200, 300)
-    section = rail.locator("section")
+    section = rail.locator(
+        "section", has=page.get_by_role("button", name=re.compile(rf"^{_FILE_PREFIX}\d+\.txt$"))
+    )
     section.evaluate("el => { el.scrollTop = el.scrollHeight; }")
     bottom_row = rail.get_by_role("button", name=_HOVER_FILE, exact=True)
     expect(bottom_row).to_be_visible(timeout=15_000)
@@ -95,8 +97,8 @@ def test_hovering_bottom_row_keeps_scroll_area_and_shows_tooltip(
     assert rest["scrollHeight"] > rest["clientHeight"], rest
 
     bottom_row.get_by_text(_HOVER_FILE, exact=True).hover()
-    tooltip = page.locator('div[style*="position: fixed"]', has_text=_HOVER_FILE)
-    expect(tooltip).to_have_count(1)
+    tooltip = page.locator('[data-slot="tooltip-content"]', has_text=_HOVER_FILE)
+    expect(tooltip).to_be_visible()
     hovered = section.evaluate(_SCROLL_METRICS_JS)
     tooltip_box = tooltip.bounding_box()
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
@@ -39,7 +40,9 @@ from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
 )
 from tests._helpers.polling import poll_until_async
 
-pytestmark = pytest.mark.asyncio
+# Every test here creates RRULE tasks; the frozen clock keeps a stalled CI worker
+# from tripping the production elapsed-time search budget.
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("frozen_recurrence_clock")]
 
 
 def _uid(seed: str) -> str:
@@ -75,8 +78,15 @@ def _build_app(
     )
 
 
+@pytest.fixture
+def legacy_timers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Opts out of the database scheduler, the default, to test the per-task timers."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "-automations_v2")
+
+
 async def test_lifespan_starts_and_stops_scheduler(
     runtime_init: None,
+    legacy_timers: None,
     db_uri: str,
     tmp_path: Path,
 ) -> None:
@@ -106,6 +116,7 @@ async def test_lifespan_starts_and_stops_scheduler(
 
 async def test_lifespan_arms_active_task_from_non_default_workspace(
     runtime_init: None,
+    legacy_timers: None,
     db_uri: str,
     tmp_path: Path,
 ) -> None:
@@ -132,6 +143,7 @@ async def test_lifespan_arms_active_task_from_non_default_workspace(
 
 async def test_lifespan_survives_scheduler_start_failure(
     runtime_init: None,
+    legacy_timers: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -169,6 +181,7 @@ async def test_lifespan_without_store_has_no_scheduler(
 
 async def test_lifespan_skips_paused_task(
     runtime_init: None,
+    legacy_timers: None,
     db_uri: str,
     tmp_path: Path,
 ) -> None:
@@ -267,7 +280,9 @@ async def test_lifespan_database_switch_dispatches_claim_and_drains(
     async with app.router.lifespan_context(app):
         scheduler = app.state.scheduled_task_scheduler
         assert isinstance(scheduler, PersistentTaskScheduler)
-        for name, value in settings.model_dump(exclude={"startup_retry_seconds"}).items():
+        for name, value in settings.model_dump(
+            exclude={"startup_retry_seconds", "host_reconnect_grace_seconds"}
+        ).items():
             assert getattr(scheduler, f"_{name}") == value
         new_task = store.create(
             _uid("new-dispatch"), "new", "prompt", "FREQ=DAILY", None, _uid("agent"), "UTC"
@@ -280,18 +295,90 @@ async def test_lifespan_database_switch_dispatches_claim_and_drains(
     assert store.list_runs(task.id)[0][0].status == "starting"
 
 
-@pytest.mark.parametrize("features", [None, "-automations_v2", "automations_v2,-automations_v2"])
+async def test_dispatch_hooks_pass_the_live_switch_and_interval_to_the_scheduler(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", "automations_v2")
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+
+    def dispatch_enabled() -> bool:
+        return False
+
+    def poll_interval() -> float:
+        return 5
+
+    def fire_stagger() -> float:
+        return 120
+
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        scheduled_task_store=store,
+        dispatch=ScheduledTaskDispatchHooks(
+            dispatch_enabled=dispatch_enabled,
+            poll_interval=poll_interval,
+            fire_stagger=fire_stagger,
+        ),
+    )
+    async with app.router.lifespan_context(app):
+        scheduler = app.state.scheduled_task_scheduler
+        assert isinstance(scheduler, PersistentTaskScheduler)
+        assert scheduler._dispatch_enabled is dispatch_enabled
+        assert scheduler._poll_interval is poll_interval
+        assert scheduler._fire_stagger is fire_stagger
+
+
+async def test_the_trigger_poll_policy_sets_a_saved_trigger_s_first_check(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.entities import ScheduledTask
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", "automations_v2")
+    # Half past the hour, so the hourly schedule's next occurrence is not sooner.
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: 1_800_000_000 + 30 * 60)
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+
+    def trigger_poll_policy() -> Callable[[ScheduledTask], int]:
+        return lambda task: 300
+
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        scheduled_task_store=store,
+        dispatch=ScheduledTaskDispatchHooks(trigger_poll_policy=trigger_poll_policy),
+    )
+    async with app.router.lifespan_context(app):
+        await app.state.scheduled_task_scheduler.poll_once()
+        task = store.create(
+            scheduled_task_id=_uid("trigger"),
+            name="trigger",
+            prompt="This automation watches Jira and starts one Omnigent session per new item.",
+            rrule="FREQ=HOURLY",
+            user_id=None,
+            agent_id=_uid("agent-1"),
+            timezone="UTC",
+            session_mode="continue",
+        )
+
+    assert task.next_run_at == task.created_at + 300
+
+
+@pytest.mark.parametrize("features", ["-automations_v2", "automations_v2,-automations_v2"])
 async def test_automations_v2_flag_off_keeps_timers_even_with_hooks(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    features: str | None,
+    features: str,
 ) -> None:
-    if features is None:
-        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
-    else:
-        monkeypatch.setenv("OMNIGENT_FEATURES", features)
+    monkeypatch.setenv("OMNIGENT_FEATURES", features)
     fire, recover = AsyncMock(), AsyncMock()
     store = SqlAlchemyScheduledTaskStore(db_uri)
     store.configure_dispatch(True)
@@ -338,22 +425,36 @@ async def test_automations_v2_flag_off_keeps_timers_even_with_hooks(
         recover.assert_not_awaited()
 
 
+async def test_the_database_scheduler_is_the_default(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    app = _build_app(db_uri, tmp_path, scheduled_task_store=SqlAlchemyScheduledTaskStore(db_uri))
+    async with app.router.lifespan_context(app):
+        assert isinstance(app.state.scheduled_task_scheduler, PersistentTaskScheduler)
+
+
 @pytest.mark.parametrize("has_hooks", [True, False])
-async def test_automations_v2_flag_requires_a_scheduled_task_store(
+async def test_automations_v2_without_a_scheduled_task_store_starts_no_scheduler(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     has_hooks: bool,
 ) -> None:
+    """With no store there are no automations, so the app starts without a scheduler."""
     monkeypatch.setenv("OMNIGENT_FEATURES", "automations_v2")
-    with pytest.raises(ValueError, match="automations_v2 requires"):
-        _build_app(
-            db_uri,
-            tmp_path,
-            scheduled_task_store=None,
-            dispatch=ScheduledTaskDispatchHooks(AsyncMock(), AsyncMock()) if has_hooks else None,
-        )
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        scheduled_task_store=None,
+        dispatch=ScheduledTaskDispatchHooks(AsyncMock(), AsyncMock()) if has_hooks else None,
+    )
+    async with app.router.lifespan_context(app):
+        assert getattr(app.state, "scheduled_task_scheduler", None) is None
 
 
 async def test_automations_v2_records_claims_with_the_built_in_executor(
@@ -389,7 +490,7 @@ async def test_automations_v2_records_claims_with_the_built_in_executor(
     assert run.trigger_key is not None
 
 
-async def test_automations_v2_run_now_starts_a_claimed_manual_run(
+async def test_automations_v2_run_now_records_a_manual_run_that_the_poll_starts(
     runtime_init: None,
     db_uri: str,
     tmp_path: Path,
@@ -403,10 +504,20 @@ async def test_automations_v2_run_now_starts_a_claimed_manual_run(
         _uid("run-now"), "run now", "prompt", "FREQ=DAILY", None, _uid("agent"), "UTC"
     )
     store.update(task.id, state="paused")
-    app = _build_app(db_uri, tmp_path, scheduled_task_store=store)
+    # Run now only records the run; a short poll starts it promptly.
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        scheduled_task_store=store,
+        scheduler_config=ScheduledTaskSchedulerConfig(poll_seconds=0.1),
+    )
 
     def finished_runs() -> list:
-        return [run for run in store.list_runs(task.id)[0] if run.status != "starting"]
+        return [
+            run
+            for run in store.list_runs(task.id)[0]
+            if run.status not in ("scheduled", "starting")
+        ]
 
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)

@@ -30,21 +30,14 @@ const _PARK_ATTEMPT_TIMEOUT_MS = 240_000;
 const _PARK_TOTAL_BUDGET_MS = 86_400_000;
 // Budget for retrying genuinely transient transport errors (connect
 // refused / reset / 5xx) before failing CLOSED. Distinct from the long park
-// budget: a server that is actually down should resolve quickly (fail
-// closed) rather than hang, so the transient-error budget is short.
-const _TRANSIENT_RETRY_BUDGET_MS = 30_000;
+// budget. Generated configs carry the shared native policy outage budget;
+// the default also covers configs written by older launchers.
+const _TRANSIENT_RETRY_BUDGET_MS = 180_000;
 const _TRANSIENT_RETRY_INITIAL_BACKOFF_MS = 1_000;
 const _TRANSIENT_RETRY_MAX_BACKOFF_MS = 10_000;
-// A genuine connect error (refused / reset) throws fast — well under the
-// per-attempt park timeout. A legitimate long-poll abort only throws once
-// our own _PARK_ATTEMPT_TIMEOUT_MS timer fires (the server held the
-// connection open the whole time). We use the attempt's elapsed wall-time
-// to disambiguate the two even when controller.signal.aborted has already
-// flipped true (the abort-timer race): only an attempt that
-// survived to ~the per-attempt timeout is treated as a re-attachable park;
-// anything that failed materially sooner is a genuine transport error and
-// is charged against the transient budget (→ eventually fail CLOSED).
-const _PARK_REATTACH_MIN_ELAPSED_MS = _PARK_ATTEMPT_TIMEOUT_MS - 5_000;
+// A poll held for at least ten seconds is healthy. A proxy cut resets the
+// outage budget and reattaches immediately; fast failures back off instead.
+const _PARK_REATTACH_MIN_ELAPSED_MS = 10_000;
 // Cap on consecutive raw POLICY_ACTION_ASK rounds that never collapse to a
 // hard verdict. A writable session's ASK is resolved server-side (the gate
 // parks and returns ALLOW/DENY); a *raw* ASK that keeps coming back means the
@@ -63,6 +56,40 @@ const _ROUTE_TURN_TIMEOUT_MS = 8_000;
 // fail_closed_hook_output(PreToolUse) → deny.
 const _FAIL_CLOSED_REASON =
   "blocked: Omnigent policy server unreachable — failing closed (PHASE_TOOL_CALL)";
+
+// Omnigent launches Pi with --omnigent-approval=ask to have the server ask a person
+// before Pi's own tools that can change things. Keep PI_NO_ASK_TOOLS aligned with
+// PI_NATIVE_NO_ASK_TOOLS in omnigent/policies/builtins/safety.py.
+const _APPROVAL_FLAG = "omnigent-approval";
+const PI_NO_ASK_TOOLS = new Set(["read", "grep", "find", "ls", "manage_todo_list"]);
+// Bridged tools that Pi's bridged guard or the scheduled-task review asks before in
+// ask mode, and sys_call_async, whose inner call the tool hook's Pi guard checks.
+// They go through the runner relay to the server's ask-only path, which an older
+// server lacks, so they never run unasked. Keep aligned with
+// PI_NATIVE_ASK_ONLY_PATH_TOOLS in safety.py.
+const PI_ASK_ONLY_TOOLS = new Set([
+  "_omnigent_factory__project_ticket_file",
+  "sys_terminal_launch",
+  "sys_terminal_send",
+  "sys_session_create",
+  "sys_scheduled_task_create",
+  "sys_scheduled_task_update",
+  "sys_reminder_set",
+  "sys_watch_set",
+  "sys_call_async",
+]);
+const _UNCONFIRMED_ASK_REASON =
+  "blocked: the Omnigent server didn't confirm it asked before this tool, " +
+  "which this session's ask mode needs; update the Omnigent server";
+const _UNLINKED_ASK_REASON =
+  "blocked: this session's ask mode needs the Omnigent server to ask before this tool, " +
+  "and the session isn't linked to one";
+
+// Any value asks, so a mode this extension doesn't know never runs a change unasked.
+function launchedInAskMode(pi) {
+  const value = typeof pi.getFlag === "function" ? pi.getFlag(_APPROVAL_FLAG) : undefined;
+  return value !== undefined && value !== false;
+}
 
 function failClosedVerdict() {
   return { block: true, reason: _FAIL_CLOSED_REASON };
@@ -200,7 +227,9 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     ? { "content-type": "application/json", authorization: `Bearer ${relay.token}` }
     : { "content-type": "application/json", ...freshAuthHeaders(config.authHeaders) };
 
-  let transientDeadline = Date.now() + _TRANSIENT_RETRY_BUDGET_MS;
+  const transientBudgetMs = config.policyRetryBudgetMs ?? _TRANSIENT_RETRY_BUDGET_MS;
+  // Healthy waiting does not spend the continuous-outage budget.
+  let transientDeadline = null;
   let transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
   let emptyResponses = 0;
 
@@ -234,20 +263,27 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     } catch (_err) {
       if ((callerSignal && callerSignal.aborted) || Date.now() >= parkDeadline) return null;
       if (timer) clearTimeout(timer);
-      const aborted = !!(controller && controller.signal.aborted);
       const elapsed = Date.now() - attemptStart;
-      const reattachFloor = Math.min(
-        _PARK_REATTACH_MIN_ELAPSED_MS,
-        Math.max(attemptMs - 5_000, attemptMs * 0.8),
-      );
-      const isLongPollReattach = aborted && elapsed >= reattachFloor;
+      const code = _err?.cause?.code;
+      const neverConnected = [
+        "UND_ERR_CONNECT_TIMEOUT", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN",
+        "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH",
+      ].includes(code);
+      const establishedSever = [
+        "UND_ERR_SOCKET", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+      ].includes(code);
+      const isLongPollReattach = !neverConnected
+        && elapsed >= _PARK_REATTACH_MIN_ELAPSED_MS
+        && (controller?.signal.aborted || establishedSever);
       if (isLongPollReattach) {
         if (Date.now() >= parkDeadline) return null;
-        transientDeadline = Date.now() + _TRANSIENT_RETRY_BUDGET_MS;
+        transientDeadline = null;
         transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
         continue;
       }
-      if (Date.now() + transientBackoff >= transientDeadline) return null;
+      if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
+      const retryAt = Date.now() + transientBackoff;
+      if (retryAt >= transientDeadline || retryAt >= parkDeadline) return null;
       await sleep(transientBackoff, signal);
       transientBackoff = Math.min(
         transientBackoff * 2,
@@ -263,7 +299,10 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     if (!resp.ok) {
       if (resp.status === 404 || resp.status === 405) return _UNSUPPORTED_ENDPOINT;
       if (resp.status >= 500) {
-        if (Date.now() + transientBackoff >= transientDeadline) return null;
+        // An HTTP error alone does not prove the server held the request.
+        if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
+        const retryAt = Date.now() + transientBackoff;
+        if (retryAt >= transientDeadline || retryAt >= parkDeadline) return null;
         await sleep(transientBackoff, signal);
         transientBackoff = Math.min(
           transientBackoff * 2,
@@ -277,7 +316,7 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     if (!text && retryEmpty) {
       // Bound empty proxy responses; explicit server cancellation never re-parks.
       if (++emptyResponses >= 3 || Date.now() >= parkDeadline) return null;
-      transientDeadline = Date.now() + _TRANSIENT_RETRY_BUDGET_MS;
+      transientDeadline = null;
       transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
       // A server that answers immediately (consumed tombstone, a proxy that
       // ends the long poll) would otherwise spin here with no delay.
@@ -380,7 +419,10 @@ async function evalNativePolicyHttp(config, toolName, args) {
     if (json.result === "POLICY_ACTION_DENY") {
       return { block: true, reason: json.reason || "blocked by Omnigent policy" };
     }
-    if (json.result !== "POLICY_ACTION_ASK") return { block: false, reason: "" };
+    if (json.result === "POLICY_ACTION_ALLOW") {
+      return { block: false, reason: "", permissionMode: json.permission_mode };
+    }
+    if (json.result !== "POLICY_ACTION_ASK") return failClosedVerdict();
     if (round + 1 < _MAX_RAW_ASK_ROUNDS) await sleep(_TRANSIENT_RETRY_INITIAL_BACKOFF_MS);
   }
   return failClosedVerdict();
@@ -594,10 +636,68 @@ async function postMcpToolsCall(config, toolName, args, rpcId, extraParams) {
   }
 }
 
+// Factory tools are served only to the session's runner (``/v1/factory/mcp``),
+// which the session MCP proxy can't reach, so they go through the runner relay.
+const _RELAY_TOOL_PREFIX = "_omnigent_factory__";
+
+function relayToolError(text) {
+  return { content: [{ type: "text", text }], isError: true };
+}
+
+/**
+ * Send a registered tool through the authenticated runner relay (``POST {relayUrl}/tool``).
+ * Ask-only calls use ``/tool/pi-ask`` instead, which an older relay answers with 404, so
+ * they fail closed if the relay or server can't enforce approval.
+ */
+async function callRelayTool(toolName, args, signal, { askOnly = false } = {}) {
+  const relay = relayCredentials();
+  if (!relay || typeof fetch !== "function") {
+    return relayToolError("Omnigent tool relay is not available, so this tool can't run");
+  }
+  let text;
+  try {
+    const resp = await fetch(`${relay.url}${askOnly ? "/tool/pi-ask" : "/tool"}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${relay.token}` },
+      body: JSON.stringify({ name: toolName, arguments: args || {} }),
+      ...(signal ? { signal } : {}),
+    });
+    if (askOnly && resp.status === 404) {
+      return relayToolError(
+        `Tool '${toolName}' wasn't run: this Omnigent runner can't ask before it in ` +
+          "Pi's ask mode. Update Omnigent.",
+      );
+    }
+    if (!resp.ok) return relayToolError(`Omnigent tool relay call failed: HTTP ${resp.status}`);
+    text = await resp.text();
+  } catch (err) {
+    const detail = signal && signal.aborted ? "cancelled" : (err && err.message) || String(err);
+    return relayToolError(
+      `Omnigent tool relay call failed: ${detail}. Completion is unknown; ` +
+        "check the affected state before retrying.",
+    );
+  }
+  const line = text.split("\n").map((part) => part.trim()).filter(Boolean).pop();
+  let result = null;
+  try {
+    result = line ? JSON.parse(line) : null;
+  } catch (_err) {
+    result = null;
+  }
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    return relayToolError(
+      "Omnigent tool relay returned malformed JSON. Completion is unknown; " +
+        "check the affected state before retrying.",
+    );
+  }
+  return piResultFromMcpResponse({ result });
+}
+
 /**
  * Execute an Omnigent tool by POSTing a JSON-RPC ``tools/call`` request to the
  * server's per-session MCP proxy endpoint
- * (``POST /v1/sessions/{sessionId}/mcp``).
+ * (``POST /v1/sessions/{sessionId}/mcp``). Factory tools go through
+ * ``callRelayTool`` instead.
  *
  * This is the SAME endpoint the runner's ``ProxyMcpManager`` uses: the Omnigent
  * server evaluates TOOL_CALL / TOOL_RESULT policy and then forwards execution
@@ -635,7 +735,8 @@ async function postMcpToolsCall(config, toolName, args, rpcId, extraParams) {
  * (``isError: true``) rather than throwing, so a server hiccup never wedges Pi's
  * agent loop.
  */
-async function callOmnigentTool(config, toolName, args) {
+async function callOmnigentTool(config, toolName, args, signal) {
+  if (toolName.startsWith(_RELAY_TOOL_PREFIX)) return callRelayTool(toolName, args, signal);
   if (
     !config ||
     !config.serverUrl ||
@@ -767,6 +868,86 @@ function contentBlocks(message) {
   return message.content;
 }
 
+// Pi's convertToLlm renders these messages as user text.
+const _PI_COMPACTION_SUMMARY_PREFIX =
+  "The conversation history before this point was compacted into the following summary:" +
+  "\n\n<summary>\n";
+const _PI_COMPACTION_SUMMARY_SUFFIX = "\n</summary>";
+const _PI_BRANCH_SUMMARY_PREFIX =
+  "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n";
+const _PI_BRANCH_SUMMARY_SUFFIX = "</summary>";
+
+function bashExecutionText(message) {
+  let text = `Ran \`${message.command}\`\n`;
+  text += message.output ? `\`\`\`\n${message.output}\n\`\`\`` : "(no output)";
+  if (message.cancelled) text += "\n\n(command cancelled)";
+  else if (message.exitCode !== null && message.exitCode !== undefined && message.exitCode !== 0)
+    text += `\n\nCommand exited with code ${message.exitCode}`;
+  if (message.truncated && message.fullOutputPath)
+    text += `\n\n[Output truncated. Full output: ${message.fullOutputPath}]`;
+  return text;
+}
+
+// Pi's model context in the item shapes forwarded live, so any harness can replay it.
+// Like live forwarding, it keeps text only: images and tool-result error flags are dropped.
+function compactionSnapshotItems(messages) {
+  const items = [];
+  const addUserText = (text) => {
+    if (!text) return;
+    items.push({ type: "message", role: "user", content: [{ type: "input_text", text }] });
+  };
+  for (const message of messages) {
+    switch (message?.role) {
+      case "compactionSummary":
+        addUserText(
+          _PI_COMPACTION_SUMMARY_PREFIX + message.summary + _PI_COMPACTION_SUMMARY_SUFFIX,
+        );
+        break;
+      case "branchSummary":
+        addUserText(_PI_BRANCH_SUMMARY_PREFIX + message.summary + _PI_BRANCH_SUMMARY_SUFFIX);
+        break;
+      case "bashExecution":
+        // `!!` shell output never reaches the model.
+        if (!message.excludeFromContext) addUserText(bashExecutionText(message));
+        break;
+      case "user":
+      case "custom":
+        addUserText(textFromMessage(message));
+        break;
+      case "assistant": {
+        const text = textFromMessage(message);
+        if (text) {
+          items.push({
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text }],
+          });
+        }
+        for (const block of contentBlocks(message)) {
+          if (block?.type !== "toolCall" || !block.id || !block.name) continue;
+          items.push({
+            type: "function_call",
+            call_id: String(block.id),
+            name: String(block.name),
+            arguments: safeJsonStringify(block.arguments ?? {}),
+          });
+        }
+        break;
+      }
+      case "toolResult":
+        if (message.toolCallId) {
+          items.push({
+            type: "function_call_output",
+            call_id: String(message.toolCallId),
+            output: textFromToolResult(message),
+          });
+        }
+        break;
+    }
+  }
+  return items;
+}
+
 function fingerprint(text) {
   let hash = 5381;
   for (let i = 0; i < text.length; i += 1) {
@@ -846,6 +1027,16 @@ const _ASSISTANT_ITEM_MAX_BACKOFF_MS = 8_000;
 const _ASSISTANT_ITEM_RETRY_BUDGET_MS = 30_000;
 const _ASSISTANT_ITEM_POST_TIMEOUT_MS = 5_000;
 
+function settledWithinBudget(settled) {
+  let timeout;
+  return Promise.race([
+    settled.then(() => true),
+    new Promise(resolve => {
+      timeout = setTimeout(() => resolve(false), _ASSISTANT_ITEM_RETRY_BUDGET_MS);
+    }),
+  ]).finally(() => clearTimeout(timeout));
+}
+
 function boundedSourceId(sourceId) {
   const value = typeof sourceId === "string" ? sourceId.trim() : "";
   if (!value) throw new Error("assistant conversation item requires source_id");
@@ -915,7 +1106,7 @@ function assistantItemPostTimeoutMs(config) {
 }
 
 // History and completion delivery share bounded retries.
-async function postEventWithRetry(config, body, signal) {
+async function postEventWithRetry(config, body, signal, readReceipt = false) {
   let backoff = _ASSISTANT_ITEM_INITIAL_BACKOFF_MS;
   let lastError;
   const deadline = Date.now() + _ASSISTANT_ITEM_RETRY_BUDGET_MS;
@@ -929,11 +1120,18 @@ async function postEventWithRetry(config, body, signal) {
       Math.min(assistantItemPostTimeoutMs(config), remaining),
     );
     try {
-      return await postEventChecked(
+      const response = await postEventChecked(
         config,
         body,
         signal ? AbortSignal.any([signal, controller.signal]) : controller.signal,
       );
+      if (!readReceipt) return response;
+      try {
+        // Receipt reads share the POST timeout; an accepted write is never retried.
+        return await response?.json?.();
+      } catch (_err) {
+        return;
+      }
     } catch (err) {
       lastError = err;
     } finally {
@@ -963,13 +1161,18 @@ function createHistoryQueue(config) {
   let queuedBytes = 0;
   let worker = null;
   let closed = false;
+  let lastItemId = null;
 
   async function deliver(item) {
     if (item.accepted) return;
-    await postEventWithRetry(config, {
+    if (item.data.item_type === "compaction") {
+      item.data.item_data.last_item_id ||= lastItemId || `compact_boundary_${config.sessionId}`;
+    }
+    const receipt = await postEventWithRetry(config, {
       type: "external_conversation_item",
       data: { ...item.data, source_id: boundedSourceId(item.sourceId) },
-    }, controller.signal);
+    }, controller.signal, true);
+    lastItemId = typeof receipt?.item_id === "string" ? receipt.item_id : null;
     item.accepted = true;
     item.onAccepted?.();
   }
@@ -1038,18 +1241,7 @@ function createHistoryQueue(config) {
     },
     async flush() {
       // Later prompts must not extend the ending turn's delivery barrier.
-      const settled = Promise.all([...pending.values()].map(item => item.settled));
-      let timeout;
-      try {
-        return await Promise.race([
-          settled.then(() => true),
-          new Promise(resolve => {
-            timeout = setTimeout(() => resolve(false), _ASSISTANT_ITEM_RETRY_BUDGET_MS);
-          }),
-        ]);
-      } finally {
-        clearTimeout(timeout);
-      }
+      return settledWithinBudget(Promise.all([...pending.values()].map(item => item.settled)));
     },
     async close() {
       closed = true;
@@ -1194,7 +1386,7 @@ function hasInferenceBinding() {
   return process.env.OMNIGENT_PI_INFERENCE_BOUND === "1";
 }
 
-async function applyModelChange(pi, config, ctx, modelId) {
+async function applyModelChange(pi, config, ctx, modelId, thinkingLevel) {
   const id = typeof modelId === "string" ? modelId.trim() : "";
   if (!id) return false;
   const registry = ctx ? ctx.modelRegistry : undefined;
@@ -1275,6 +1467,10 @@ async function applyModelChange(pi, config, ctx, modelId) {
           "configured for it.",
       );
       return false;
+    }
+    // setModel restores Pi defaults; apply the composer's effort afterward.
+    if (typeof thinkingLevel === "string") {
+      await pi.setThinkingLevel(thinkingLevel);
     }
     return true;
   } catch (_err) {
@@ -1398,6 +1594,14 @@ function markInputReady(config) {
   }
 }
 
+// Pi runs typed `/skill:<name> <args>` as that skill, but keeps extension-sent text literal
+// unless asked; expand only skill commands so other web text reaches Pi as it is.
+function userMessageOptions(content, deliverAs) {
+  return content.startsWith("/skill:")
+    ? { deliverAs, expandPromptTemplates: true }
+    : { deliverAs };
+}
+
 function startInboxPoller(
   pi,
   config,
@@ -1474,7 +1678,7 @@ function startInboxPoller(
             ? "steer"
             : "followUp";
         try {
-          pi.sendUserMessage(payload.content, { deliverAs });
+          pi.sendUserMessage(payload.content, userMessageOptions(payload.content, deliverAs));
         } catch (_err) {
           // Leave the file to retry next tick, capped by attempt count.
           const key = id ?? fullPath;
@@ -1554,6 +1758,7 @@ function startInboxPoller(
         // back — so the returned promise is intentionally discarded.
         handleModelChange(
           typeof payload.model === "string" ? payload.model : undefined,
+          payload.thinkingLevel,
         );
       }
       if (payload.type === "thinking_level_change") {
@@ -1578,8 +1783,61 @@ function startInboxPoller(
 module.exports = function (pi) {
   process.env.OMNIGENT_PI_NATIVE_PID = String(process.pid);
   const config = readConfig();
+  if (typeof pi.registerFlag === "function") {
+    pi.registerFlag(_APPROVAL_FLAG, {
+      description: "Omnigent approval mode; ask: ask before Pi's own tools that change things",
+      type: "string",
+    });
+  }
+  const appendInstructionsPath = process.env.OMNIGENT_PI_NATIVE_APPEND_INSTRUCTIONS;
+  if (appendInstructionsPath) {
+    const instructions = fs.readFileSync(appendInstructionsPath, "utf8");
+    pi.on("before_agent_start", (event) => ({
+      systemPrompt: `${event.systemPrompt}\n\n${instructions}`,
+    }));
+  }
   const history = createHistoryQueue(config);
   pi.on("session_shutdown", () => history.close());
+  pi.on("session_compact", async (_event, ctx) => {
+    const manager = ctx?.sessionManager;
+    if (typeof manager?.buildSessionProjection !== "function") return;
+    const notifyFailure = () =>
+      ctx.ui?.notify?.("Omnigent could not save the compaction checkpoint.", "error");
+    let checkpoint;
+    let compactedMessages;
+    let sourceId;
+    try {
+      const projection = manager.buildSessionProjection();
+      // Pi 1.3's event can name an older entry when summaries repeat.
+      checkpoint = projection?.entries?.[0]?.sourceEntry;
+      if (checkpoint?.type !== "compaction" || typeof checkpoint.summary !== "string") {
+        throw new Error("Pi's projection does not start with a compaction checkpoint");
+      }
+      sourceId = `pi:compaction:${manager.getSessionId()}:${checkpoint.id}`;
+      compactedMessages = compactionSnapshotItems(projection.messages ?? []);
+    } catch (error) {
+      console.error("[pi-native] Compaction snapshot failed:", error);
+      notifyFailure();
+      return;
+    }
+    const item = history.enqueue(
+      {
+        item_type: "compaction",
+        item_data: {
+          summary: checkpoint.summary,
+          last_item_id: "",
+          model: ctx.model?.id || null,
+          token_count: Math.ceil(checkpoint.summary.length / 4),
+          window_id: checkpoint.id,
+          compacted_messages: compactedMessages,
+        },
+      },
+      sourceId,
+      { onFailure: notifyFailure },
+    );
+    // Pi awaits this handler before finishing compaction.
+    if (item) await settledWithinBudget(item.settled);
+  });
   let sequence = 0;
   let turnOrdinal = 0;
   let activeResponseId = null;
@@ -1597,8 +1855,14 @@ module.exports = function (pi) {
   let agentRunning = false;
   let compacting = false;
   let latestContext = null;
-  // Promise of the last inbox model_change, awaited by ``input``.
-  let pendingModelChange = null;
+  // Input waits for ordered model/effort changes, including Pi's async auth check.
+  let pendingSettingsChange = Promise.resolve();
+  function queueSettingsChange(change) {
+    pendingSettingsChange = pendingSettingsChange.then(change).catch(async () => {
+      await postModelChangeError(config, "Omnigent: updating Pi settings failed.");
+    });
+    return pendingSettingsChange;
+  }
   // Set once route-turn gives a final answer for this session (see ``input``).
   let turnRoutingDone = false;
   let pendingInterruptUntil = 0;
@@ -1644,9 +1908,9 @@ module.exports = function (pi) {
   const finalizedTextBlocks = new Set();
 
   // Names of the Omnigent tools registered via pi.registerTool below. Bridged
-  // tools are policy-evaluated server-side inside the /mcp proxy (TOOL_CALL +
-  // TOOL_RESULT), so the tool_call hook must NOT also call
-  // evalNativePolicyHttp for them — that would double-evaluate and, for ASK
+  // tools are policy-evaluated server-side inside the /mcp proxy, or the Factory
+  // MCP for Factory tools (TOOL_CALL + TOOL_RESULT), so the tool_call hook must
+  // NOT also call evalNativePolicyHttp for them — that would double-evaluate and, for ASK
   // policies, double-prompt. Pi's OWN built-in tools (read/shell/etc) are not
   // in this set and stay gated by the hook below.
   const bridgedTools = new Set();
@@ -1664,7 +1928,7 @@ module.exports = function (pi) {
           : { type: "object", properties: {} };
       // Pi passes tool.parameters straight to the LLM as JSON Schema, so the
       // Omnigent schema is usable as-is. execute() round-trips the call to the
-      // Omnigent server's MCP proxy and returns the result to Pi.
+      // Omnigent server (or the runner relay) and returns the result to Pi.
       if (typeof pi.registerTool === "function") {
         pi.registerTool({
           name,
@@ -1672,8 +1936,11 @@ module.exports = function (pi) {
           description,
           promptSnippet: description ? description.slice(0, 120) : name,
           parameters,
-          async execute(_toolCallId, params) {
-            return callOmnigentTool(config, name, params || {});
+          async execute(_toolCallId, params, signal) {
+            if (launchedInAskMode(pi) && PI_ASK_ONLY_TOOLS.has(name)) {
+              return callRelayTool(name, params || {}, signal, { askOnly: true });
+            }
+            return callOmnigentTool(config, name, params || {}, signal);
           },
         });
       }
@@ -1838,6 +2105,8 @@ module.exports = function (pi) {
   let cumulativeOutputTokens = 0;
   let cumulativeCacheReadTokens = 0;
   let cumulativeCostUsd = 0;
+  // Current context occupancy (latest message's prompt + output), not a sum.
+  let lastContextTokens = 0;
   let completeCost = true;
   let usageModel = null;
   let lastPostedUsageKey = "";
@@ -1884,6 +2153,8 @@ module.exports = function (pi) {
     cumulativeInputTokens += usage.input + usage.cacheRead + usage.cacheWrite;
     cumulativeOutputTokens += usage.output;
     cumulativeCacheReadTokens += usage.cacheRead;
+    lastContextTokens =
+      usage.total || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
     if (usage.cost === null) completeCost = false;
     else cumulativeCostUsd += usage.cost;
     if (usage.model) usageModel = usage.model;
@@ -1891,7 +2162,7 @@ module.exports = function (pi) {
   }
 
   function usagePostKey() {
-    return `${cumulativeInputTokens}-${cumulativeOutputTokens}-${cumulativeCacheReadTokens}-${completeCost ? cumulativeCostUsd : "unknown"}-${usageModel || ""}`;
+    return `${cumulativeInputTokens}-${cumulativeOutputTokens}-${cumulativeCacheReadTokens}-${lastContextTokens}-${completeCost ? cumulativeCostUsd : "unknown"}-${usageModel || ""}`;
   }
 
   // Persist before reporting; unchanged totals need no additional POST.
@@ -1910,6 +2181,7 @@ module.exports = function (pi) {
       cumulative_cache_read_input_tokens: cumulativeCacheReadTokens,
     };
     if (completeCost) data.cumulative_cost_usd = cumulativeCostUsd;
+    if (lastContextTokens > 0) data.context_tokens = lastContextTokens;
     if (usageModel) data.model = usageModel;
     await postEvent(config, { type: "external_session_usage", data });
   }
@@ -2249,6 +2521,13 @@ module.exports = function (pi) {
     },
   });
 
+  // Pi checks saved decisions and settings, then prompts on this same context.
+  // Wrapping it moves only that remaining prompt into chat.
+  pi.on("project_trust", (_event, ctx) => {
+    wrapExtensionUi(ctx, config);
+    return { trusted: "undecided" };
+  });
+
   pi.on("session_start", async (_event, ctx) => {
     rememberContext(ctx);
     restoreCumulativeUsage();
@@ -2280,12 +2559,11 @@ module.exports = function (pi) {
           compacting = false;
         }
       },
-      (model) => {
-        // Await the composer's async model switch before input binds the turn's model.
-        pendingModelChange = applyModelChange(pi, config, latestContext, model);
-        return pendingModelChange;
-      },
-      (level) => pi.setThinkingLevel(level),
+      (model, thinkingLevel) =>
+        queueSettingsChange(() =>
+          applyModelChange(pi, config, latestContext, model, thinkingLevel),
+        ),
+      (level) => queueSettingsChange(() => pi.setThinkingLevel(level)),
       () => {
         // Prefer the SDK's live idle signal; fall back to the agent loop
         // state on SDK versions that don't expose isIdle() (same fallback
@@ -2396,6 +2674,9 @@ module.exports = function (pi) {
     agentRunning = false;
     setOmnigentStatus(config, ctx, "idle");
     activeResponseId = null;
+    // Accepted prompts that Pi never consumed (discarded queue, extension
+    // commands) must not hide a later prompt consumed without ``input``.
+    if (!ctx?.hasPendingMessages?.()) unconsumedMirroredPrompts.length = 0;
     // Last-chance usage capture from the agent loop's final message set, in
     // case neither ``message_end`` nor ``turn_end`` carried usage for some
     // call. ``event.messages`` may hold the whole conversation; the
@@ -2509,9 +2790,9 @@ module.exports = function (pi) {
       return { block: true, reason: "Interrupted by user" };
     }
     // Bridged Omnigent tools (registered via pi.registerTool above) are
-    // policy-evaluated server-side inside the /mcp proxy when execute() runs,
-    // so skip the hook-level eval for them to avoid double-evaluation and, for
-    // ASK policies, a double prompt. Pi's own built-in tools (read/shell/etc)
+    // policy-evaluated server-side (the /mcp proxy, or the Factory MCP via the
+    // runner relay) when execute() runs, so skip the hook-level eval for them
+    // to avoid double-evaluation and, for ASK policies, a double prompt. Pi's own built-in tools (read/shell/etc)
     // are NOT bridged and stay gated here.
     if (bridgedTools.has((event && event.toolName) || "")) {
       return;
@@ -2521,16 +2802,21 @@ module.exports = function (pi) {
     // happens immediately for pi-native — just enqueue + TurnComplete), so
     // the verdict is always evaluated against live session policies regardless
     // of whether an Omnigent turn is currently in flight.
-    const verdict = await evalNativePolicyHttp(
-      config,
-      (event && event.toolName) || "",
-      (event && event.input) || {},
-    );
+    const toolName = (event && event.toolName) || "";
+    const verdict = await evalNativePolicyHttp(config, toolName, (event && event.input) || {});
     if (verdict && verdict.block) {
       return {
         block: true,
         reason: verdict.reason || "blocked by Omnigent policy",
       };
+    }
+    // In ask mode an ALLOW counts only from a server that says it asked: an older
+    // one would allow the change without asking.
+    if (launchedInAskMode(pi) && !PI_NO_ASK_TOOLS.has(toolName)) {
+      if (!verdict) return { block: true, reason: _UNLINKED_ASK_REASON };
+      if (verdict.permissionMode !== "ask") {
+        return { block: true, reason: _UNCONFIRMED_ASK_REASON };
+      }
     }
   });
 
@@ -2547,27 +2833,15 @@ module.exports = function (pi) {
     await postToolResult(event, currentResponseId());
   });
 
-  pi.on("input", async (event, ctx) => {
-    rememberContext(ctx);
-    setOmnigentStatus(config, ctx, "running");
-    const text = event && typeof event.text === "string" ? event.text : "";
-    if (!text) return;
-    if (pendingModelChange) {
-      const pending = pendingModelChange;
-      pendingModelChange = null;
-      await pending.catch(() => {});
-    }
-    // Route TUI input once. Stop after a final decision or failure so later
-    // prompts do not repeatedly wait for an unreachable server.
-    if (!turnRoutingDone && event.source !== "extension" && !text.startsWith("/")) {
-      const decision = await routeTurn(config, text, modelReference(ctx && ctx.model));
-      if (!decision || decision.terminal || decision.action === "route") {
-        turnRoutingDone = true;
-      }
-      if (decision && decision.action === "route" && decision.model) {
-        await applyModelChange(pi, config, ctx, decision.model);
-      }
-    }
+  // Prompts mirrored from ``input`` that Pi has not consumed yet. Pi fires
+  // ``input`` when it accepts a prompt, including queued steers and
+  // follow-ups, so Chat shows the prompt right away. ``message_start`` then
+  // skips these so an accepted prompt appears once, while a prompt that
+  // reaches Pi without an ``input`` callback is still mirrored.
+  const unconsumedMirroredPrompts = [];
+  const UNCONSUMED_MIRRORED_PROMPTS_CAP = 64;
+
+  function mirrorUserPrompt(text) {
     const responseId = newResponseId("user");
     history.enqueue(
       {
@@ -2580,6 +2854,49 @@ module.exports = function (pi) {
       },
       `pi:user:${responseId}`,
     );
+  }
+
+  pi.on("input", async (event, ctx) => {
+    rememberContext(ctx);
+    setOmnigentStatus(config, ctx, "running");
+    const text = event && typeof event.text === "string" ? event.text : "";
+    if (!text) return;
+    // Mirror before any await: Pi runs the prompt even when this handler
+    // fails later, so a settings or routing failure must not drop it from Chat.
+    mirrorUserPrompt(text);
+    unconsumedMirroredPrompts.push(text);
+    if (unconsumedMirroredPrompts.length > UNCONSUMED_MIRRORED_PROMPTS_CAP) {
+      unconsumedMirroredPrompts.shift();
+    }
+    await pendingSettingsChange;
+    // Route TUI input once. Stop after a final decision or failure so later
+    // prompts do not repeatedly wait for an unreachable server.
+    if (!turnRoutingDone && event.source !== "extension" && !text.startsWith("/")) {
+      const decision = await routeTurn(config, text, modelReference(ctx && ctx.model));
+      if (!decision || decision.terminal || decision.action === "route") {
+        turnRoutingDone = true;
+      }
+      if (decision && decision.action === "route" && decision.model) {
+        await applyModelChange(pi, config, ctx, decision.model);
+      }
+    }
+  });
+
+  pi.on("message_start", async (event, ctx) => {
+    const message = event ? event.message : undefined;
+    if (messageRole(message) !== "user") return;
+    rememberContext(ctx);
+    const text = textFromMessage(message);
+    if (!text) return;
+    // Pi expands skill commands and prompt templates after ``input``, so the
+    // consumed text can differ from the accepted one; the oldest unconsumed
+    // prompt is then the one being consumed.
+    const index = unconsumedMirroredPrompts.indexOf(text);
+    if (index !== -1 || unconsumedMirroredPrompts.length) {
+      unconsumedMirroredPrompts.splice(index === -1 ? 0 : index, 1);
+      return;
+    }
+    mirrorUserPrompt(text);
   });
 
   pi.on("message_end", async (event, ctx) => {

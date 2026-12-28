@@ -6,7 +6,10 @@ import {
   nextReconnectDelay,
   RECONNECT_BASE_MS,
   RECONNECT_MAX_MS,
+  RECONNECT_STRETCH_AFTER,
+  RECONNECT_STRETCHED_MAX_MS,
 } from "./reconnectBackoff";
+import { noteRateLimited, resetRateLimitWindowForTests } from "./throttleWindow";
 
 function setPageHidden(hidden: boolean): void {
   Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
@@ -48,6 +51,38 @@ describe("nextReconnectDelay", () => {
     expect(nextReconnectDelay(1)).toBeGreaterThan(RECONNECT_MAX_MS);
     setPageHidden(false);
     expect(nextReconnectDelay(1)).toBeLessThanOrEqual(RECONNECT_BASE_MS);
+  });
+});
+
+describe("nextReconnectDelay for a socket that never connects", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("stretches the cap toward 30 s after a minute of failures, only when asked", () => {
+    vi.spyOn(Math, "random").mockReturnValue(1);
+    expect(nextReconnectDelay(RECONNECT_STRETCH_AFTER, false, true)).toBe(RECONNECT_MAX_MS);
+    expect(nextReconnectDelay(RECONNECT_STRETCH_AFTER + 1, false, true)).toBe(10_000);
+    expect(nextReconnectDelay(RECONNECT_STRETCH_AFTER + 2, false, true)).toBe(20_000);
+    expect(nextReconnectDelay(RECONNECT_STRETCH_AFTER + 40, false, true)).toBe(
+      RECONNECT_STRETCHED_MAX_MS,
+    );
+    expect(nextReconnectDelay(RECONNECT_STRETCH_AFTER + 40, false)).toBe(RECONNECT_MAX_MS);
+  });
+});
+
+describe("nextReconnectDelay under a rate limit", () => {
+  afterEach(() => {
+    resetRateLimitWindowForTests();
+    vi.useRealTimers();
+  });
+
+  it("waits out the page's rate-limit window, then ramps as before", () => {
+    vi.useFakeTimers();
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    noteRateLimited(20_000);
+    expect(nextReconnectDelay(1, false)).toBe(20_000);
+    expect(nextReconnectDelay(12, false)).toBe(20_000);
+    vi.advanceTimersByTime(20_000);
+    expect(nextReconnectDelay(1, false)).toBe(RECONNECT_BASE_MS / 2);
   });
 });
 
