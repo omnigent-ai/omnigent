@@ -1205,7 +1205,7 @@ it.each([
     configured_count: 2,
     configured_count_more: false,
     source_scan_complete: true,
-    sources: [{ provider: "jira", automation_count: 1, states: ["active", "completed"] }],
+    sources: [{ provider: "jira", automation_count: 1, states: ["active", "paused"] }],
     slack_count: 1,
     slack_count_more: false,
   };
@@ -1274,7 +1274,7 @@ it.each([
       }
       server.connectionsError = null;
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-      expect(await screen.findByText("1 configured · Active, Completed")).toBeVisible();
+      expect(await screen.findByText("1 configured · Active, Paused")).toBeVisible();
       expect(screen.queryByRole("alert")).toBeNull();
       expect(reads()).toHaveLength(2);
       fireEvent.click(
@@ -1309,7 +1309,7 @@ it.each([
   if (mode === "owner") {
     expect(
       within(screen.getByRole("region", { name: "Jira" })).getByText(
-        "1 configured · Active, Completed",
+        "1 configured · Active, Paused",
       ),
     ).toBeVisible();
   }
@@ -1323,7 +1323,7 @@ it.each([
     await act(() =>
       view.client.invalidateQueries({ queryKey: factoryKeys.connections(PROJECT_ID) }),
     );
-    expect(await screen.findByText("1+ configured · Active, Completed")).toBeVisible();
+    expect(await screen.findByText("1+ configured · Active, Paused")).toBeVisible();
     expect(screen.getAllByText("Unknown")).toHaveLength(3);
     expect(screen.getByText("More source connections may exist.")).toBeVisible();
   }

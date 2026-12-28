@@ -292,10 +292,11 @@ the header menu), and each place is a separate entry point.
   read it. Disabled beta and older servers without beta availability show no
   spend control.
   **Connections** lists Jira, Linear, GitHub, PagerDuty and Slack, each with
-  **Open** for its provider page. Today's source counts and states summarize
-  continuing automations; Slack counts linked channels. The badge combines these
-  counts. Provider pages list source rules or Slack links, so a source menu count
-  can differ from its rule list. An incomplete summary shows bounded counts and
+  **Open** for its provider page. Source counts and states come from the project's
+  connection rules, including paused ones (**Active** or **Paused**); counts read 0
+  while Factory beta storage is unavailable. Slack counts linked channels. The
+  badge combines these counts. Provider pages list the same rules or Slack links.
+  An incomplete summary (rule cap reached) shows bounded counts and
   **More source connections may exist.** A known zero reads **Not configured**;
   an unresolved count reads **Unknown**.
   One shared summary loads only while the menu is open and stays fresh for 30 s.
@@ -2885,8 +2886,8 @@ its discoverability.
   its group once it is paged in. Grouped views hide Projects, so dragging a
   session onto the list never removes it from its project there.
 - The rail's **Automations** tool lists every automation filed under the project,
-  including ones shared with you. It is not the **Connections** menu, which lists
-  only your own Jira, Linear, GitHub and PagerDuty automations for the project.
+  including ones shared with you. It is not the **Connections** menu, which summarizes
+  the project's connection rules and Slack links.
 - Without `scheduled_task_shared_with_me` the panel lists only your own automations
   and shows no notice that shared ones are missing.
 - A trigger automation (continue-session, with a trigger prompt) reads "Runs when
