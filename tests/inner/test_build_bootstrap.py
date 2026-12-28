@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import http.client
 import json
 import os
 import shutil
@@ -16,11 +17,13 @@ import threading
 import time
 import tomllib
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from omnigent.inner.credential_proxy import CredentialRewriteRule
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.sandbox import build_bootstrap, build_launch
 from omnigent.sandbox.build_bootstrap import (
@@ -32,7 +35,9 @@ from omnigent.sandbox.build_bootstrap import (
     require_network,
     rootless_launch,
     send_descriptor,
+    start_egress_relay,
 )
+from omnigent.sandbox.build_egress import BuildEgressGrant, start_build_egress
 from omnigent.sandbox.build_launch import (
     PreparedBuilder,
     builder_directories,
@@ -46,6 +51,7 @@ from omnigent.sandbox.build_launch import (
 )
 from omnigent.sandbox.build_policy import daemon_configuration
 from omnigent.sandbox.build_tool_download import FilteredReleaseSource
+from tests._helpers.egress_ca import prepare_isolated_egress_ca
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Bootstrap targets Linux")
 
@@ -67,6 +73,7 @@ time.sleep(600)
         "shared-library",
         "mapping-failure",
         "filtered-view",
+        "agent-relay",
         "private-instance",
         "stuck-helper",
         "unremovable-state",
@@ -138,6 +145,7 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
             tmp_path / "tools",
             Path(sys.executable),
             Path("/usr/bin/bwrap"),
+            tmp_path / "builder-egress",
         )
         assert "--unshare-net" in view and "--unshare-pid" in view
         help_text = subprocess.run(
@@ -157,6 +165,40 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         }
         with pytest.raises(ValueError):
             proxy_environment({"LD_PRELOAD": "/workspace/evil.so"})
+    elif case == "agent-relay":
+        # A Claude role's own relay socket carries model credentials; the build reaches
+        # only its endpoint, even from an agent whose profile shares the host network.
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        agent_socket = scratch / ".egress.sock"
+        policy = SandboxPolicy(
+            "linux_bwrap",
+            True,
+            None,
+            [scratch],
+            [],
+            True,
+            bind_host_proc=True,
+            egress_relay_port=40000,
+            egress_socket_path=str(agent_socket),
+        )
+        endpoint = tmp_path / "builder-egress"
+        view = builder_view(
+            policy,
+            tmp_path,
+            tmp_path / "builder",
+            tmp_path / "tools",
+            Path(sys.executable),
+            Path("/usr/bin/bwrap"),
+            endpoint,
+        )
+        options = view[: view.index("--")]
+        mounts = [options[index : index + 3] for index in range(len(options))]
+        assert mounts.index(["--bind-try", str(scratch), str(scratch)]) < mounts.index(
+            ["--bind-try", "/dev/null", str(agent_socket)]
+        )
+        assert ["--ro-bind", str(endpoint), str(endpoint)] in mounts
+        assert "--unshare-net" in options
     elif case == "private-instance":
         # A real external helper failure must refuse admission and remove both roots.
         root, state = tmp_path / "builder", tmp_path / "rootless"
@@ -249,6 +291,69 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
             launch.close()
 
 
+def test_builder_relay_carries_the_agent_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Build clients hold a tokenless URL; the relay adds the endpoint's authentication."""
+    with pytest.raises(ValueError, match="egress_rules"):
+        BuildEgressGrant(())
+    prepare_isolated_egress_ca(tmp_path / "ca", monkeypatch)
+    seen: list[tuple[str, str | None]] = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    upstream = f"http://127.0.0.1:{server.server_address[1]}"
+    grant = BuildEgressGrant(
+        (f"GET 127.0.0.1:{server.server_address[1]}/allowed/**",),
+        allow_private_destinations=True,
+        credential_rewrites=(
+            CredentialRewriteRule(host="127.0.0.1", scheme="bearer", real_secret="example-secret"),
+        ),
+    )
+    endpoint = tmp_path / "endpoint"
+    endpoint.mkdir(mode=0o700)
+    handle = start_build_egress(grant, endpoint)
+    assert handle.auth_token
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        relay_port = probe.getsockname()[1]
+    listener = start_egress_relay(relay_port, str(handle.socket_path), handle.auth_token)
+
+    def status(path: str) -> int:
+        connection = http.client.HTTPConnection("127.0.0.1", relay_port, timeout=10)
+        try:
+            connection.request("GET", upstream + path, headers={"Connection": "close"})
+            return connection.getresponse().status
+        finally:
+            connection.close()
+
+    try:
+        assert status("/allowed/layer") == 200
+        assert status("/blocked") == 403
+        with socket.socket(socket.AF_UNIX) as direct:
+            direct.settimeout(10)
+            direct.connect(str(handle.socket_path))
+            direct.sendall(f"GET {upstream}/allowed/layer HTTP/1.1\r\n\r\n".encode())
+            assert direct.recv(64).startswith(b"HTTP/1.1 407")
+    finally:
+        listener.close()
+        handle.stop()
+        server.shutdown()
+        server.server_close()
+    # The agent's rewrite reached the allowed request; the blocked one never left the proxy.
+    assert seen == [("/allowed/layer", "Bearer example-secret")]
+
+
 @pytest.fixture
 def copied_interpreter(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """Run preparation from a copy of this interpreter whose ancestry is ours.
@@ -324,7 +429,7 @@ def test_preparation_refuses_runtime_inputs(
             FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
             policy,
             tmp_path,
-            egress_environment={},
+            egress=BuildEgressGrant(("GET registry.example.com/**",)),
             snapshotter="native",
         )
     assert not (tmp_path / "cache").exists()
@@ -484,7 +589,7 @@ def test_preparation_cleans_partial_resources(
             FilteredReleaseSource(tmp_path / "proxy", tmp_path / "ca", "release-token"),
             policy,
             tmp_path,
-            egress_environment={},
+            egress=BuildEgressGrant(("GET registry.example.com/**",)),
             snapshotter="native",
         )
     assert failure.value is original
