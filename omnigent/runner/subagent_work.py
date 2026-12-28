@@ -135,6 +135,8 @@ _SUBAGENT_DELIVERY_SUPERSEDED_DISPATCH = "superseded_dispatch"
 # ``sys_read_inbox`` drain writes once it has consumed that turn's result.
 SUBAGENT_DISPATCH_ID_LABEL_KEY = "omnigent.subagent.dispatch_id"
 SUBAGENT_DELIVERED_ID_LABEL_KEY = "omnigent.subagent.delivered_id"
+#: Hello capability: a ``provisional`` failed status yields to the child's own report.
+CAP_PROVISIONAL_SUBAGENT_FAILURE = "provisional_subagent_failure"
 
 # ``data.origin`` of a deferred wake that names its
 # actor. The server records such a wake as a notice, without running it, once that actor

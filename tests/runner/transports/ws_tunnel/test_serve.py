@@ -33,6 +33,7 @@ from omnigent.runner.identity import (
     OMNIGENT_INTERNAL_WS_ORIGIN,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
+from omnigent.runner.subagent_work import CAP_PROVISIONAL_SUBAGENT_FAILURE
 from omnigent.runner.transports.ws_tunnel import serve as serve_module
 from omnigent.runner.transports.ws_tunnel.diagnostics import TunnelDiagnostics
 from omnigent.runner.transports.ws_tunnel.frames import (
@@ -1518,6 +1519,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
 
     assert CAP_PROJECT_INSTRUCTION_REFRESH in hello.capabilities
     assert CAP_CONNECTION_DELIVERY_NOTICE in hello.capabilities
+    assert CAP_PROVISIONAL_SUBAGENT_FAILURE in hello.capabilities
     from omnigent.runner.transports.ws_tunnel.frames import CAP_REQUEST_BODY_CHUNKS
 
     assert CAP_REQUEST_BODY_CHUNKS in hello.capabilities

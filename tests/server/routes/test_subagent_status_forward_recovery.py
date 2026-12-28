@@ -617,7 +617,7 @@ async def test_launch_failure_reaches_the_parent_when_the_child_runner_cannot(
     async def child_runner(*_args: Any, **_kwargs: Any) -> None:
         return None
 
-    async def parent_runner(_child: Any, _store: Any, _router: Any, data: Any, **_kwargs: Any):
+    async def parent_runner(_child: Any, _parent: Any, _router: Any, data: Any, **_kwargs: Any):
         delivered.append(dict(data))
         return parent_runner_answer
 

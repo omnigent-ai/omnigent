@@ -1418,13 +1418,11 @@ async def test_relay_suppresses_disconnect_error_on_intentional_stop(
     from omnigent.server.routes._sessions import orchestration
 
     reports: list[tuple[str, dict[str, Any], str | None]] = []
-    monkeypatch.setattr(
-        orchestration,
-        "_report_subagent_outcome_to_parent_runner",
-        lambda child_id, _store, data, *, lost_runner_id: reports.append(
-            (child_id, dict(data), lost_runner_id)
-        ),
-    )
+
+    async def report(child_id, _store, data, *, lost_runner_id):
+        reports.append((child_id, dict(data), lost_runner_id))
+
+    monkeypatch.setattr(orchestration, "_report_subagent_outcome_to_parent_runner", report)
     sessions_module._runner_relay_tasks.clear()
     gate = asyncio.Event()
     fake_runner = _TunnelCloseRunnerClient(gate)

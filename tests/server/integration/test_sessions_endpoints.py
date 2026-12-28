@@ -7516,6 +7516,10 @@ async def _post_terminal_status_to_runner_without_parent_inbox(
             _route_to_runner(monkeypatch, fake_runner)
         else:
             monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", resolve)
+            monkeypatch.setattr(
+                "omnigent.runner.routing.RunnerRouter.runner_is_online",
+                lambda _router, runner_id: runner_id == parent_runner_id,
+            )
         agent = await create_test_agent(client, sub_agents=[{"name": "worker"}])
         parent = await _create_session(client, agent["id"])
         store = SqlAlchemyConversationStore(db_uri)
@@ -11921,7 +11925,8 @@ async def test_stop_session_reports_a_stopped_subagent_turn_to_the_parent_runner
             return parent_runner if session_id in parent_ids else child_runner
 
         monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", resolve)
-        monkeypatch.setattr(orchestration, "get_server_runner_router", SimpleNamespace)
+        router = SimpleNamespace(runner_is_online=lambda runner_id: runner_id == "runner-parent")
+        monkeypatch.setattr(orchestration, "get_server_runner_router", lambda: router)
         agent = await create_test_agent(client, sub_agents=[{"name": "worker"}])
         parent = await _create_session(client, agent["id"])
         child_resp = await client.post(
@@ -11945,7 +11950,6 @@ async def test_stop_session_reports_a_stopped_subagent_turn_to_the_parent_runner
                 f"/v1/sessions/{child_id}/events", json={"type": "stop_session", "data": {}}
             )
             assert resp.status_code == 202, resp.text
-            await asyncio.gather(*list(orchestration._subagent_parent_reports.values()))
         finally:
             sessions_module._session_status_cache.pop(child_id, None)
             sessions_module._interrupt_fenced_sessions.discard(child_id)
