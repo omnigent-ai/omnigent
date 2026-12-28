@@ -265,6 +265,8 @@ def test_watch_returns_snapshot_of_accessible_sessions(
         # would drop the key (stream dumps full rows, so it must be present).
         assert items[s1]["runner_online"] is True
         assert items[s1]["host_online"] is None
+        # Listed PRs are opt-in on GET /v1/sessions, so the stream never dumps them.
+        assert "pull_requests" not in items[s1]
     # WebSockets skip the HTTP middleware that attributes debug-log rows, so
     # the handler binds the caller itself.
     connected = [

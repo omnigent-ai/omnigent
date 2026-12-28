@@ -12815,6 +12815,21 @@
             ],
             "description": "The session's first linked pull request, or `None` when it has none."
           },
+          "pull_requests": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SessionPullRequest"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `pull_requests_limit`, up to that many linked pull requests, created ones first, then in display order; `None` otherwise and for a session without any.",
+            "title": "Pull Requests"
+          },
           "pull_requests_synced": {
             "anyOf": [
               {
@@ -25133,6 +25148,19 @@
               "pattern": "^(all|mine|shared|archived)$",
               "title": "Visibility",
               "type": "string"
+            }
+          },
+          {
+            "description": "When positive, each row also lists up to this many of its linked pull requests (`pull_requests`), from the same read as its PR summary. `limit` may then be at most 100, without `expand_families`.",
+            "in": "query",
+            "name": "pull_requests_limit",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 5,
+              "minimum": 0,
+              "title": "Pull Requests Limit",
+              "type": "integer"
             }
           }
         ],

@@ -519,7 +519,9 @@ class SysSessionListTool(Tool):
       (``visibility="mine"``, the UI sidebar's default), each with its
       status and runner connectivity. ``visibility="shared"`` lists
       sessions other users shared with the caller instead, and ``"all"``
-      lists both; those rows carry ``owner``. An optional
+      lists both; those rows carry ``owner``. Rows of sessions with
+      linked pull requests carry ``pull_requests`` and
+      ``pull_request_count``. An optional
       ``agent_name`` filter narrows this list. This powers
       orchestration: discovering sessions to inspect
       (``sys_agent_get`` / ``sys_session_get_info``) or drive
@@ -556,7 +558,12 @@ class SysSessionListTool(Tool):
             "for children or sys_session_message for independent sessions. "
             "Pass agent_name to filter the global list to "
             "sessions running that agent, and include_archived to also list "
-            "archived sessions (marked archived). 'sessions' returns the newest 50 by "
+            "archived sessions (marked archived). A session with linked pull requests "
+            "carries pull_requests (url, relationship created/worked_on/attached/inferred, "
+            "title and state when known; created first, at most 5) and pull_request_count: "
+            "match a PR URL there to find the session that created or worked on it "
+            "(created_by_this_session listings omit them; use sys_session_get_info). "
+            "'sessions' returns the newest 50 by "
             "default; when more remain, pass page.next_cursor as cursor to continue. "
             "sub_agents stays complete."
         )
@@ -710,8 +717,8 @@ class SysSessionGetInfoTool(Tool):
     status, archived state, title, agent binding (id + name), runner binding and live
     connectivity, host and its reported harness readiness, reasoning effort,
     effective model, current permission mode, parent
-    linkage, workspace / git branch, project, persisted last-activity time, and
-    the count of outstanding approval prompts. Comparing
+    linkage, workspace / git branch, project, linked pull requests, persisted
+    last-activity time, and the count of outstanding approval prompts. Comparing
     ``last_activity_at`` across polls distinguishes a running session that
     is advancing from one whose persisted output has stalled. With
     ``include_usage`` it also reports cost and token usage so far, the same
@@ -747,7 +754,10 @@ class SysSessionGetInfoTool(Tool):
             "harness has no permission modes or the mode is unknown), "
             "parent session, workspace, project_id, project_name, "
             "persisted last-activity time, and outstanding approval "
-            "prompts. pending_input_ids and failed_input_ids contain receipt IDs only "
+            "prompts. A session with linked pull requests also carries pull_requests "
+            "(url, relationship created/worked_on/attached/inferred, title and state "
+            "when known; created first, at most 5) and pull_request_count. "
+            "pending_input_ids and failed_input_ids contain receipt IDs only "
             f"(null when unavailable), capped at {MAX_PENDING_INPUTS} each with "
             "*_ids_truncated flags. "
             "Match a send's pending_id to check whether it is "

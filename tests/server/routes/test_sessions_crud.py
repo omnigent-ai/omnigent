@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import json
 import logging
 import signal
 import sys
@@ -878,41 +879,189 @@ async def test_get_session_reads_owner_grant_after_agent_row_failure(
     assert len(rollbacks) == 1, "the failed agent-row read must roll the shared scope back"
 
 
+_CREATED_PR = "https://github.com/example/app/pull/1"
+
+
+def _seed_linked_pull_requests(db_uri: str, session_id: str, worked_on: int) -> None:
+    """Link one created PR, seen first, then ``worked_on`` newer PRs the session worked on."""
+    from omnigent.stores.session_pull_request_store import (
+        PullRequestReport,
+        SessionPullRequestStore,
+    )
+
+    def report(number: int, relationship: str, seen_at: float) -> PullRequestReport:
+        return PullRequestReport(
+            url=f"https://github.com/example/app/pull/{number}",
+            provider="github",
+            host="github.com",
+            repository="example/app",
+            number=number,
+            relationship=relationship,  # type: ignore[arg-type]
+            first_seen_at=seen_at,
+            last_seen_at=seen_at,
+            title="Add the parser" if relationship == "created" else None,
+        )
+
+    reports = [report(1, "created", 100.0)] + [
+        report(number, "worked_on", 1_000.0 * number) for number in range(2, worked_on + 2)
+    ]
+    assert SessionPullRequestStore(db_uri).apply_report(session_id, reports) is not None
+
+
+@pytest.mark.parametrize(
+    ("pull_requests_limit", "store_method"), [(0, "summaries"), (5, "read_many")]
+)
 async def test_list_sessions_recovers_between_batches_after_pull_request_read_failure(
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    pull_requests_limit: int,
+    store_method: str,
 ) -> None:
-    """A failed PR-summary read in one list batch leaves the next batch's reads working.
+    """A failed PR read in one list batch leaves the next batch's reads working.
 
-    PR summaries are each batch's last read, so two one-row batches put the
+    PR reads are each batch's last read, so two one-row batches put the
     second batch's grant read after the failure; on PostgreSQL it succeeds only
-    because the failure was rolled back.
+    because the failure was rolled back. Listing PRs swaps the summary read for
+    ``read_many``, so the failed batch's row loses its PRs and the next keeps them.
     """
     from omnigent.server.routes.sessions import routes_core
     from omnigent.stores.session_pull_request_store import SessionPullRequestStore
 
     first_id = await _create_owned_session(auth_client)
     second_id = await _create_owned_session(auth_client)
+    for session_id in (first_id, second_id):
+        _seed_linked_pull_requests(db_uri, session_id, worked_on=0)
     monkeypatch.setattr(routes_core, "_SESSION_LIST_BATCH_SIZE", 1)
-    original_summaries = SessionPullRequestStore.summaries
+    original_read = getattr(SessionPullRequestStore, store_method)
     calls: list[list[str]] = []
 
-    def summaries_failing_once(self: SessionPullRequestStore, conversation_ids: list[str]):
+    def read_failing_once(
+        self: SessionPullRequestStore, conversation_ids: list[str], **kwargs: Any
+    ) -> Any:
         calls.append(list(conversation_ids))
         if len(calls) == 1:
             _failing_statement(db_uri)
-        return original_summaries(self, conversation_ids)
+        return original_read(self, conversation_ids, **kwargs)
 
-    monkeypatch.setattr(SessionPullRequestStore, "summaries", summaries_failing_once)
+    monkeypatch.setattr(SessionPullRequestStore, store_method, read_failing_once)
     rollbacks = _count_rollbacks(monkeypatch, routes_core)
     resp = await auth_client.get(
-        "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=mine", headers=_OWNER
+        "/v1/sessions?order=desc&sort_by=updated_at&limit=30&visibility=mine"
+        f"&pull_requests_limit={pull_requests_limit}",
+        headers=_OWNER,
     )
     assert resp.status_code == 200, resp.text
-    assert {row["id"] for row in resp.json()["data"]} == {first_id, second_id}
-    assert len(calls) == 2, "expected one PR-summary read per one-row batch"
-    assert len(rollbacks) == 1, "the failed PR-summary read must roll the shared scope back"
+    rows = {row["id"]: row for row in resp.json()["data"]}
+    assert set(rows) == {first_id, second_id}
+    assert len(calls) == 2, "expected one PR read per one-row batch"
+    assert len(rollbacks) == 1, "the failed PR read must roll the shared scope back"
+    [[failed_id], [read_id]] = calls
+    assert "pull_request" not in rows[failed_id]
+    assert rows[read_id]["pull_request"]["url"] == _CREATED_PR
+    if pull_requests_limit:
+        assert "pull_requests" not in rows[failed_id]
+        assert [pr["url"] for pr in rows[read_id]["pull_requests"]] == [_CREATED_PR]
+
+
+async def _session_tool(
+    auth_client: httpx.AsyncClient, tool_name: str, arguments: dict[str, Any], caller: str
+) -> dict[str, Any]:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    auth_client.headers.update(_OWNER)
+    output = await execute_tool(
+        tool_name=tool_name,
+        arguments=json.dumps(arguments),
+        server_client=auth_client,
+        conversation_id=caller,
+    )
+    return json.loads(output)
+
+
+async def test_session_tools_report_linked_pull_requests_created_first(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """An agent can tell which session created a PR from the session tools alone."""
+    linked_id = await _create_owned_session(auth_client)
+    unlinked_id = await _create_owned_session(auth_client)
+    third_id = await _create_owned_session(auth_client)
+    _seed_linked_pull_requests(db_uri, linked_id, worked_on=6)
+    _seed_linked_pull_requests(db_uri, third_id, worked_on=0)
+
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        listed = await _session_tool(auth_client, "sys_session_list", {}, caller=unlinked_id)
+    pull_request_reads = [sql for sql in statements if "metadata.pull_requests" in sql]
+    assert len(pull_request_reads) == 1, "one PR read covers the whole page"
+
+    rows = {row["session_id"]: row for row in listed["sessions"]}
+    assert set(rows) == {linked_id, unlinked_id, third_id}
+    linked = rows[linked_id]
+    assert linked["pull_request_count"] == 7
+    assert len(linked["pull_requests"]) == 5
+    assert linked["pull_requests"][0] == {
+        "url": _CREATED_PR,
+        "repository": "example/app",
+        "number": 1,
+        "relationship": "created",
+        "title": "Add the parser",
+    }
+    # The newest worked-on PRs fill the rest; none has a known title or state.
+    assert [pr["number"] for pr in linked["pull_requests"][1:]] == [7, 6, 5, 4]
+    assert {pr["relationship"] for pr in linked["pull_requests"][1:]} == {"worked_on"}
+    assert rows[third_id]["pull_request_count"] == 1
+    assert "pull_requests" not in rows[unlinked_id]
+    assert "pull_request_count" not in rows[unlinked_id]
+
+    info = await _session_tool(
+        auth_client, "sys_session_get_info", {"session_id": linked_id}, caller=unlinked_id
+    )
+    assert info["pull_request_count"] == 7
+    assert info["pull_requests"] == linked["pull_requests"]
+    unlinked_info = await _session_tool(
+        auth_client, "sys_session_get_info", {"session_id": unlinked_id}, caller=unlinked_id
+    )
+    assert "pull_requests" not in unlinked_info
+    assert "pull_request_count" not in unlinked_info
+
+
+async def test_listing_pull_requests_keeps_summaries_and_bounds_the_page(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """Listed PRs leave the summary fields as they were and only expand bounded pages."""
+    session_id = await _create_owned_session(auth_client)
+    unlinked_id = await _create_owned_session(auth_client)
+    _seed_linked_pull_requests(db_uri, session_id, worked_on=2)
+    query = "/v1/sessions?visibility=mine&limit=100"
+    plain = await auth_client.get(query, headers=_OWNER)
+    expanded = await auth_client.get(f"{query}&pull_requests_limit=5", headers=_OWNER)
+    assert plain.status_code == expanded.status_code == 200, expanded.text
+    plain_rows = {row["id"]: row for row in plain.json()["data"]}
+    expanded_rows = {row["id"]: row for row in expanded.json()["data"]}
+    assert all("pull_requests" not in row for row in plain_rows.values())
+    linked_prs = expanded_rows[session_id].pop("pull_requests")
+    assert [pr["number"] for pr in linked_prs] == [1, 3, 2]
+    # A session without PRs gains no key, and summary fields are unchanged.
+    assert expanded_rows == plain_rows
+    assert set(expanded_rows) == {session_id, unlinked_id}
+
+    for unbounded in ("limit=101", "limit=100&expand_families=true"):
+        refused = await auth_client.get(
+            f"/v1/sessions?visibility=mine&{unbounded}&pull_requests_limit=5", headers=_OWNER
+        )
+        assert refused.status_code == 400, (unbounded, refused.text)
+        # Without the param the same page is served as before.
+        unchanged = await auth_client.get(
+            f"/v1/sessions?visibility=mine&{unbounded}", headers=_OWNER
+        )
+        assert unchanged.status_code == 200, (unbounded, unchanged.text)
+        assert all("pull_requests" not in row for row in unchanged.json()["data"])
+    # Its 1000-row scan doesn't ask for PRs, so the server doesn't refuse it.
+    created = await _session_tool(
+        auth_client, "sys_session_list", {"created_by_this_session": True}, caller=session_id
+    )
+    # A refused page would come back as "has_more" with no rows.
+    assert created == {"sub_agents": [], "sessions": []}
 
 
 async def test_get_session_not_found(client: httpx.AsyncClient) -> None:

@@ -191,6 +191,19 @@ class SessionSummary:
     additional_numbers: tuple[int, ...] = ()
 
 
+def summarize(stored: SessionPullRequests) -> SessionSummary:
+    """Summarize a session's PRs as :meth:`SessionPullRequestStore.summaries` does.
+
+    :param stored: The session's PRs, e.g. from :meth:`SessionPullRequestStore.read_many`.
+    """
+    entries = stored.entries
+    return SessionSummary(
+        primary=entries[0] if entries else None,
+        synced=stored.synced,
+        additional_numbers=tuple(pr.number for pr in entries[1:]),
+    )
+
+
 @dataclass(frozen=True)
 class _Unlink:
     url: str
@@ -596,13 +609,7 @@ class SessionPullRequestStore:
             except UnreadablePullRequestsError:
                 _logger.warning("Unreadable session pull request document", exc_info=True)
                 document = _Document()
-            summaries[row.id] = SessionSummary(
-                primary=document.prs[0] if document.prs else None,
-                synced=document.synced_at is not None,
-                additional_numbers=(
-                    tuple(pr.number for pr in document.prs[1:]) if len(document.prs) > 1 else ()
-                ),
-            )
+            summaries[row.id] = summarize(_result(document))
         return summaries
 
     def apply_report(
