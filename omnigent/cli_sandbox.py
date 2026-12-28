@@ -12,7 +12,9 @@ The provider-agnostic step implementations live in
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import click
 
@@ -24,6 +26,9 @@ from omnigent.onboarding.sandboxes import (
     available_providers,
     get_launcher,
 )
+
+if TYPE_CHECKING:
+    from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxCliLauncher
 
 
 def _omnigent_repo_root() -> Path:
@@ -170,6 +175,8 @@ def sandbox() -> None:
       create   Provision a sandbox + bootstrap Omnigent into it.
       connect  Register the sandbox as a host with your server (runs
                `omnigent host` in the sandbox).
+      download Copy a Databricks sandbox file to a new local file.
+      forward  Expose a Databricks sandbox HTTP app on localhost.
 
     \b
     Provider notes:
@@ -190,7 +197,47 @@ def sandbox() -> None:
     """
 
 
+def _databricks_cli(launcher: SandboxHostLauncher) -> DatabricksSandboxCliLauncher:
+    from omnigent.onboarding.sandboxes.databricks_sandbox import DatabricksSandboxCliLauncher
+
+    if not isinstance(launcher, DatabricksSandboxCliLauncher):
+        raise click.UsageError("This operation requires --provider databricks")
+    return launcher
+
+
+@sandbox.command("download")
+@click.option("--provider", type=click.Choice(["databricks"]), required=True)
+@click.option("--sandbox-id", required=True)
+@click.argument("remote_path")
+@click.argument("local_path", type=click.Path(dir_okay=False, path_type=Path))
+def sandbox_download(provider: str, sandbox_id: str, remote_path: str, local_path: Path) -> None:
+    """Download an absolute sandbox path to a new local file."""
+    _databricks_cli(get_launcher(provider)).download(sandbox_id, remote_path, local_path)
+
+
+@sandbox.command("forward")
+@click.option("--provider", type=click.Choice(["databricks"]), required=True)
+@click.option("--sandbox-id", required=True)
+@click.option("--local-port", type=click.IntRange(0, 65535), default=0)
+@click.argument("remote_port", type=click.IntRange(1, 65535))
+def sandbox_forward(provider: str, sandbox_id: str, local_port: int, remote_port: int) -> None:
+    """Forward a sandbox HTTP app to localhost until Ctrl-C."""
+    launcher = _databricks_cli(get_launcher(provider))
+    with launcher.forward_http(sandbox_id, remote_port, local_port=local_port) as forward:
+        click.echo(f"{forward.url} (Ctrl-C to stop)")
+        threading.Event().wait()
+
+
 @sandbox.command("create")
+@click.option(
+    "--persist-home", is_flag=True, help="Keep the Databricks sandbox home across stops."
+)
+@click.option(
+    "--api-scope", multiple=True, help="Limit Databricks workspace access. Repeat for each scope."
+)
+@click.option(
+    "--no-credentials", is_flag=True, help="Create without Databricks workspace credentials."
+)
 @click.option(
     "--provider",
     type=click.Choice(available_providers()),
@@ -251,6 +298,9 @@ def sandbox_create(
     server_url: str,
     repo_root: Path | None,
     skip_auth: bool,
+    persist_home: bool,
+    api_scope: tuple[str, ...],
+    no_credentials: bool,
 ) -> None:
     """
     Provision a sandbox and ship Omnigent into it.
@@ -274,6 +324,12 @@ def sandbox_create(
         derive_workspace,
     )
 
+    if api_scope and no_credentials:
+        raise click.UsageError("Choose --api-scope or --no-credentials, not both")
+    if any(not scope.strip() for scope in api_scope):
+        raise click.UsageError("--api-scope must not be blank")
+    if sandbox_id and (persist_home or api_scope or no_credentials):
+        raise click.UsageError("Identity and persistence are fixed at creation, not on attach")
     app_url = _normalize_server_url(server_url)
     workspace = derive_workspace(app_url)
     launcher = _require_cli_bootstrap(
@@ -283,6 +339,12 @@ def sandbox_create(
             server_url=app_url,
         )
     )
+    if persist_home or api_scope or no_credentials:
+        databricks = _databricks_cli(launcher)
+        databricks.persistence_enabled = True if persist_home else None
+        databricks.api_scopes = (
+            [] if no_credentials else [scope.strip() for scope in api_scope] or None
+        )
     # The in-sandbox login only exists for providers that can forward
     # the browser's callback port — others skip it automatically, no
     # --no-auth acknowledgement required.

@@ -320,8 +320,30 @@ try:
     except ValueError as exc:
         logger.error("Invalid 'sandbox' section in the server config: %s", exc)
         raise
+    sandbox_auth = None
     if sandbox_config is not None:
         logger.info("Managed sandbox hosts configured from the server config")
+        entry = sandbox_config.for_provider("databricks")
+        if (
+            entry is not None
+            and entry.launcher_factory().owner_credential_provider == "databricks_obo"
+        ):
+            from dataclasses import replace
+
+            from omnigent.server.auth import local_single_user_enabled
+            from omnigent.server.databricks_sandbox_obo import AppsSandboxAuthorization
+            from omnigent.server.feature_flags import Feature
+
+            if os.environ["OMNIGENT_AUTH_PROVIDER"] != "header" or local_single_user_enabled():
+                raise ValueError("Sandbox OBO requires Databricks Apps proxy authentication")
+            sandbox_auth = AppsSandboxAuthorization(
+                _workspace_client.config.host or "",
+                auth_provider,
+                lambda: app.state.feature_flags.enabled(Feature.DATABRICKS_SANDBOX_OBO),
+            )
+            sandbox_config = replace(
+                sandbox_config, owner_credentials={"databricks_obo": sandbox_auth.resolve}
+            )
 
     # Databricks account connection: per-user OAuth tokens, which the
     # `databricks` sandbox provider needs to run each sandbox as its owner.
@@ -368,6 +390,8 @@ try:
         mcp_registry=build_mcp_registry_from_env(DB_URI),
         space_store=space_store,
     )
+    if sandbox_auth is not None:
+        app.add_middleware(sandbox_auth.middleware)
     spaces_serving.append(app.state.spaces_available)
 
     if __name__ == "__main__":

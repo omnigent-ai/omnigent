@@ -5,20 +5,25 @@ Drives `Databricks Sandbox <https://docs.databricks.com/aws/en/compute/serverles
 through ``databricks-sdk``'s ``WorkspaceClient.sandbox`` (``>=0.159``) over
 HTTPS only, so the server works anywhere it can reach the workspace API.
 
-Every call acts as the user who owns the host, through their connected
-Databricks account (:meth:`~DatabricksSandboxLauncher.bind_owner_credential`).
-A user who has not connected is refused with :class:`OwnerCredentialMissingError`;
+Every managed call acts as the host owner through their connected Databricks
+account or a delegated Apps request (:meth:`~DatabricksSandboxLauncher.bind_owner_credential`).
+Missing credentials cause :class:`OwnerCredentialMissingError`;
 there is no shared server identity. See ``deploy/databricks/README.md``.
 The separate CLI launcher uses the invoking machine's SDK credentials.
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import secrets
 import shlex
+import shutil
+import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import click
@@ -37,12 +42,12 @@ from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 from omnigent.util.proxy_bearer import (
     PROXY_BEARER_FILE_ENV_VAR,
     PROXY_BEARER_SERVER_URL_ENV_VAR,
+    SANDBOX_WORKSPACE_ENV_VAR,
 )
 from omnigent.version import VERSION as _OMNIGENT_VERSION
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping, Sequence
-    from pathlib import Path
 
     from databricks.sdk.service.sandbox import SandboxState
 
@@ -214,8 +219,7 @@ class DatabricksSandboxLauncher(SandboxLauncher):
     :param proxy_bearer: Provision the launcher's own short-lived OAuth bearer
         into the sandbox (``~/.omnigent/proxy-bearer``, mode 600) and point the
         host at it (:data:`~omnigent.util.proxy_bearer.PROXY_BEARER_FILE_ENV_VAR`).
-        Required when the server sits behind the Databricks Apps OAuth proxy,
-        which rejects the sandbox's own PAT. Refreshed on every start, resume,
+        For older images without a native OAuth bearer. Refreshed on every start, resume,
         and keepalive. The bearer is the owner's own token.
     :param workspace_host: The only workspace an owner's connection may
         target, e.g.
@@ -224,6 +228,11 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         front door). ``None`` accepts the connection's workspace as-is.
     :param image_uri: Unity Catalog container image URI, including its version.
         ``None`` uses the workspace's default sandbox image.
+    :param api_scopes: Requested workspace scopes, empty for no credentials,
+        or ``None`` for the workspace default.
+    :param persistence_enabled: Request a persistent home for stop and resume.
+    :param native_proxy_bearer: Use the sandbox's rotating token for Apps.
+    :param apps_obo: Act on a verified Apps request instead of a stored connection.
     """
 
     provider: ClassVar[str] = "databricks"
@@ -239,13 +248,29 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         proxy_bearer: bool = False,
         workspace_host: str | None = None,
         image_uri: str | None = None,
+        api_scopes: Sequence[str] | None = None,
+        persistence_enabled: bool | None = None,
+        native_proxy_bearer: bool = False,
+        apps_obo: bool = False,
     ) -> None:
+        if apps_obo and (api_scopes is None or not workspace_host):
+            raise ValueError("apps_obo requires workspace_host and explicit api_scopes")
+        self._apps_obo = apps_obo
+        if proxy_bearer and api_scopes is not None:
+            raise ValueError("proxy_bearer would bypass the sandbox's api_scopes")
+        if native_proxy_bearer and (not api_scopes or not workspace_host):
+            raise ValueError(
+                "native_proxy_bearer requires workspace_host and non-empty api_scopes"
+            )
+        self._native_proxy_bearer = native_proxy_bearer
         self._proxy_bearer = proxy_bearer
         self._prefix = sandbox_id_prefix or "omnigent"
         self._inactivity_timeout_s = inactivity_timeout_s
         self._bootstrap_command = bootstrap_command
         self._workspace_host = _normalize_host(workspace_host) if workspace_host else None
         self._image_uri = image_uri
+        self.api_scopes = api_scopes
+        self.persistence_enabled = persistence_enabled
         self._owner_resolver: Callable[[], Mapping[str, object] | None] | None = None
         self._owner_token: tuple[str, float] | None = None
         self._owner_lock = threading.Lock()
@@ -270,8 +295,8 @@ class DatabricksSandboxLauncher(SandboxLauncher):
 
     @property
     def owner_credential_provider(self) -> str | None:
-        """Always ``"databricks"``: every call acts as the host owner."""
-        return "databricks"
+        """Select exactly one source of owner credentials."""
+        return "databricks_obo" if self._apps_obo else "databricks"
 
     def bind_owner_credential(self, resolve: Callable[[], Mapping[str, object] | None]) -> None:
         """Bind the resolver for the host owner's Databricks credential."""
@@ -286,15 +311,22 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             has no Databricks account connection configured), the owner has not connected, or their
             connection targets a workspace other than :attr:`_workspace_host`.
         """
-        if self._owner_resolver is None:
+        if not self._apps_obo and self._owner_resolver is None:
             raise OwnerCredentialMissingError(
                 "Databricks Sandboxes run as each user's own Databricks identity, but "
                 "this server has no Databricks account connection configured — set "
                 "OMNIGENT_DATABRICKS_CLIENT_ID / _CLIENT_SECRET"
             )
-        payload = self._owner_resolver()
+        payload = self._owner_resolver() if self._owner_resolver else None
         token = payload.get("token") if payload else None
         host = payload.get("workspace_host") if payload else None
+        if self._apps_obo and (
+            host != self._workspace_host or not isinstance(token, str) or not token
+        ):
+            raise OwnerCredentialMissingError(
+                "Databricks Apps user authorization for this sandbox owner and workspace "
+                "is required. Retry from the app as the owner."
+            )
         if not isinstance(token, str) or not token or not isinstance(host, str) or not host:
             raise OwnerCredentialMissingError(_NOT_CONNECTED_MESSAGE)
         host = _normalize_host(host)
@@ -308,6 +340,8 @@ class DatabricksSandboxLauncher(SandboxLauncher):
 
     def _owner_access_token(self) -> str:
         """The owner's current token, re-resolved at most every 60s (thread-safe)."""
+        if self._apps_obo:
+            return self._resolve_owner()[0]
         with self._owner_lock:
             cached = self._owner_token
             if cached is not None and time.monotonic() - cached[1] < _OWNER_TOKEN_CACHE_S:
@@ -323,8 +357,9 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         from databricks.sdk.config import Config
 
         token, host = self._resolve_owner()
-        with self._owner_lock:
-            self._owner_token = (token, time.monotonic())
+        if not self._apps_obo:
+            with self._owner_lock:
+                self._owner_token = (token, time.monotonic())
         return Config(
             host=host,
             credentials_strategy=_owner_token_strategy(self._owner_access_token),
@@ -373,8 +408,11 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         start = time.monotonic()
         last: SandboxState | None = None
         while time.monotonic() - start < _STATE_TIMEOUT_S:
-            last = _state_of(self._get(sandbox_id))
+            sandbox = self._get(sandbox_id)
+            last = _state_of(sandbox)
             if last == target:
+                if target == _sandbox_sdk().SandboxState.SANDBOX_STATE_RUNNING:
+                    self._check_spec(sandbox)
                 return time.monotonic() - start
             time.sleep(_STATE_POLL_S)
         raise click.ClickException(
@@ -397,13 +435,41 @@ class DatabricksSandboxLauncher(SandboxLauncher):
                 f"could not reach the Databricks Sandbox API: {exc}"
             ) from exc
 
+    def _check_spec(self, sandbox: Any) -> None:
+        if self.persistence_enabled is not None:
+            storage = getattr(sandbox.spec, "storage", None)
+            if not storage or storage.persistence_enabled != self.persistence_enabled:
+                raise click.ClickException("Sandbox storage does not match persistence_enabled")
+        if self.api_scopes is None:
+            return
+        identity = getattr(sandbox.spec, "identity", None)
+        if identity is None or set(identity.api_scopes or ()) != set(self.api_scopes):
+            raise click.ClickException(
+                "Sandbox identity does not match api_scopes. "
+                "Create a new sandbox with the requested scopes."
+            )
+
     def provision(self, name: str) -> str:
         """Create a sandbox labelled *name* and wait for it to run."""
         sdk = _sandbox_sdk()
         sandbox_id = f"{self._prefix}-{secrets.token_hex(5)}"
         spec = None
-        if self._inactivity_timeout_s is not None or self._image_uri is not None:
+        options: dict[str, Any] = {}
+        if self.api_scopes is not None:
+            if not hasattr(sdk, "IdentitySpec"):
+                raise click.ClickException(
+                    "Sandbox API scopes require databricks-sdk[sandbox]>=0.177"
+                )
+            options["identity"] = sdk.IdentitySpec(api_scopes=list(self.api_scopes))
+        if self.persistence_enabled is not None:
+            if not hasattr(sdk, "StorageSpec"):
+                raise click.ClickException(
+                    "Sandbox persistence requires databricks-sdk[sandbox]>=0.177"
+                )
+            options["storage"] = sdk.StorageSpec(persistence_enabled=self.persistence_enabled)
+        if options or self._inactivity_timeout_s is not None or self._image_uri is not None:
             spec = sdk.SandboxSpec(
+                **options,
                 compute=(
                     sdk.ComputeSpec(inactivity_timeout=_duration(self._inactivity_timeout_s))
                     if self._inactivity_timeout_s is not None
@@ -437,7 +503,9 @@ class DatabricksSandboxLauncher(SandboxLauncher):
     def resume(self, sandbox_id: str) -> None:
         """Start a stopped (or stopping) sandbox in place and wait for RUNNING."""
         states = _sandbox_sdk().SandboxState
-        state = _state_of(self._get(sandbox_id))
+        sandbox = self._get(sandbox_id)
+        self._check_spec(sandbox)
+        state = _state_of(sandbox)
         if state == states.SANDBOX_STATE_RUNNING:
             return
         if state == states.SANDBOX_STATE_STOPPING:
@@ -508,6 +576,32 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             raise click.ClickException(
                 f"could not upload a file to Databricks Sandbox '{sandbox_id}': {exc}"
             ) from exc
+
+    def download(self, sandbox_id: str, remote_path: str, local_path: Path) -> None:
+        """Publish the complete download without overwriting an existing file."""
+        if not remote_path.startswith("/"):
+            raise click.ClickException("Databricks Sandbox download paths must be absolute")
+        try:
+            with tempfile.TemporaryDirectory(dir=local_path.parent) as stage:
+                target = Path(stage) / "download"
+                response = self._sandboxes().download_file(
+                    _resource_name(sandbox_id), path=remote_path
+                )
+                if response.contents is None:
+                    raise click.ClickException("Sandbox download returned no content stream")
+                with response.contents as contents, target.open("xb") as output:
+                    target.chmod(0o600)
+                    shutil.copyfileobj(contents, output)
+                    if response.content_length is not None and output.tell() != int(
+                        response.content_length
+                    ):
+                        raise click.ClickException("Incomplete sandbox download")
+                os.link(target, local_path)
+        except FileExistsError as exc:
+            raise click.ClickException(f"Destination already exists: {local_path}") from exc
+        except Exception as exc:
+            _reraise_owner_refusal(exc)
+            raise click.ClickException(f"Sandbox download failed: {exc}") from exc
 
     def run(
         self,
@@ -690,6 +784,8 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         workspace is prepared and the host is started detached under the
         standard restart supervisor.
         """
+        if self.api_scopes is not None or self.persistence_enabled is not None:
+            self._check_spec(self._get(sandbox_id))
         self.run(
             sandbox_id,
             # `[o]` keeps the pattern from matching this very bash -c argv.
@@ -698,6 +794,9 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             check=False,
         )
         launch_envs: dict[str, str] = {}
+        if self._native_proxy_bearer and self._workspace_host:
+            launch_envs[SANDBOX_WORKSPACE_ENV_VAR] = self._workspace_host
+            launch_envs[PROXY_BEARER_SERVER_URL_ENV_VAR] = server_url
         if self._proxy_bearer:
             launch_envs[PROXY_BEARER_FILE_ENV_VAR] = self._write_proxy_bearer(sandbox_id)
             launch_envs[PROXY_BEARER_SERVER_URL_ENV_VAR] = server_url
@@ -758,6 +857,63 @@ class DatabricksSandboxCliLauncher(DatabricksSandboxLauncher):
     def attach(self, sandbox_id: str) -> None:
         """Validate an existing sandbox and resume it when stopped."""
         self.resume(sandbox_id)
+
+    def cli_host_command(self, sandbox_id: str, server_url: str, host_name: str | None) -> str:
+        """Keep just the host identity across restarts of images with a volatile config symlink."""
+        self.attach(sandbox_id)
+        script = """
+import json, os, pathlib, sys, uuid
+home = pathlib.Path.home() / '.omnigent'
+config = home / 'config.yaml'
+if config.is_symlink():
+    saved = home / 'sandbox-identity.json'
+    if saved.exists():
+        identity = json.loads(saved.read_text())
+    else:
+        host = {}
+        if config.exists():
+            import yaml
+            host = (yaml.safe_load(config.read_text()) or {}).get('host') or {}
+        identity = {
+            'host_id': host.get('host_id') or uuid.uuid4().hex,
+            'name': host.get('name') or sys.argv[1],
+        }
+    if sys.argv[2]:
+        identity['name'] = sys.argv[2]
+    temporary = saved.with_suffix(f'.{os.getpid()}.tmp')
+    temporary.write_text(json.dumps(identity))
+    temporary.replace(saved)
+    print(json.dumps(identity))
+"""
+        result = self.run(
+            sandbox_id, shlex.join(["python3", "-c", script, sandbox_id, host_name or ""])
+        )
+        if not result.stdout.strip():
+            return super().cli_host_command(sandbox_id, server_url, host_name)
+        identity = json.loads(result.stdout)
+        return shlex.join(
+            [
+                "env",
+                f"{HOST_ID_ENV_VAR}={identity['host_id']}",
+                f"{HOST_NAME_ENV_VAR}={identity['name']}",
+                "omnigent",
+                "host",
+                "--server",
+                server_url,
+            ]
+        )
+
+    def forward_http(self, sandbox_id: str, remote_port: int, *, local_port: int = 0) -> Any:
+        """Open the SDK's loopback HTTP listener, not a raw OAuth callback tunnel."""
+        forward = getattr(self._sandboxes(), "forward", None)
+        if forward is None:
+            raise click.ClickException(
+                "Sandbox HTTP forwarding requires databricks-sdk[sandbox]>=0.180"
+            )
+        try:
+            return forward(_resource_name(sandbox_id), remote_port, local_port=local_port)
+        except Exception as exc:
+            raise click.ClickException(f"Could not forward sandbox port: {exc}") from exc
 
     def wheel_install_command(self, remote_tgz_path: str) -> str:
         """Install local wheels in a user-owned tool environment, not the base image."""
