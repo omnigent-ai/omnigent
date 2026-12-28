@@ -392,8 +392,7 @@ const GlassSurface = ({
   };
 
   useEffect(() => {
-    if (!needsGeometry) return;
-    updateDisplacementMap();
+    if (needsGeometry) updateDisplacementMap();
     [
       { ref: redChannelRef, offset: redOffset },
       { ref: greenChannelRef, offset: greenOffset },
