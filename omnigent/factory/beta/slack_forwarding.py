@@ -10,8 +10,10 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.reply_settings import reply_settings
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, ProjectIdentity
+from omnigent.factory.managed_tasks import SLACK
 from omnigent.factory.project_settings import factory_enabled
 from omnigent.factory.session_messaging import (
     MANAGER_TARGET_LABEL,
@@ -136,12 +138,16 @@ def forwarding_destination(
     if binding is None:
         refuse()
     assert binding is not None
-    from omnigent.factory.beta.slack_manager import matches
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.factory.beta.watcher_health import watcher_matches
+    from omnigent.factory.managed_tasks import WatcherTarget
     from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
     from omnigent.server.session_orchestration import require_owned_session
 
-    if not matches(task, project.id, {**binding, "id": binding_id}):
+    canonical = manager_configuration(project.id, binding_id, binding["channel_id"])
+    watcher = WatcherTarget(project.id, binding_id, "slack_binding")
+    if not watcher_matches(task, watcher, canonical=canonical):
         refuse()
     conversations = factory.conversation_store
     if conversations is None:
@@ -189,7 +195,7 @@ def forwarding_destination(
     context = link_context(project.id, binding_id, binding["channel_id"])
     if factory.slack_reply_instructions is not None:
         instructions = factory.slack_reply_instructions(
-            router, binding["channel_id"], bool(binding.get("reply_as_bot", True))
+            router, binding["channel_id"], reply_settings(SLACK, binding).post_as_bot
         )
         if instructions:
             context += "\n" + instructions

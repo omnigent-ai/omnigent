@@ -63,6 +63,7 @@ import {
   type RowOverviewState,
 } from "@/lib/pullRequestRowSnapshots";
 import {
+  CHECKS_FAST_PHASE_MS,
   checksChangedAt,
   pacedChecksPollInterval,
   PULL_REQUEST_CHECKS_PACING_FLAG,
@@ -1090,8 +1091,8 @@ export function usePullRequestReadPriority(
 }
 
 /**
- * The open details' poll: paced while it watches an open PR's checks, with pacing on. Only a
- * tracking session's 30 s read, with the read budget on, slows in an idle window.
+ * The open details' poll: paced while it watches an open PR's checks, with pacing on. With the
+ * read budget on, a tracking session's read and the checks' slower phase slow in an idle window.
  */
 function detailsPollInterval(
   query: object,
@@ -1105,14 +1106,16 @@ function detailsPollInterval(
       ? checksChangedAt(query, { head: pr.head_sha, checks: pr.checks }, Date.now())
       : null;
   if (checksPacing && pr && changedAt !== null && watchesPullRequestChecks(info)) {
-    const interval = pacedChecksPollInterval(
-      Date.now() - Math.max(checksPacing.openedAt, changedAt),
-      pr.checks.total === 0,
-    );
-    return { interval, idlePaced: false };
+    const sinceChange = Date.now() - Math.max(checksPacing.openedAt, changedAt);
+    const interval = pacedChecksPollInterval(sinceChange, pr.checks.total === 0);
+    // Its fast phase answers a push or a check change at once, so only the slower one idles.
+    return {
+      interval,
+      idlePaced: githubReadBudgetEnabled() && sinceChange >= CHECKS_FAST_PHASE_MS,
+    };
   }
   // A session that tracks its PRs reads every 10 s to find new links; turn ends bring them
-  // too, so with the read budget on it reads every 30 s unless the user chose Faster.
+  // too, so with the read budget on it reads every 2 minutes unless the user chose Faster.
   if (info?.tracking_available) {
     return { interval: selectedPullRequestPollMs(), idlePaced: githubReadBudgetEnabled() };
   }

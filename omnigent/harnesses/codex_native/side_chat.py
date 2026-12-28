@@ -109,6 +109,46 @@ def unregister_side_chat_forwarder(bridge_dir: Path, codex_client: CodexAppServe
         _side_chat_forwarders.pop(bridge_dir)
 
 
+def _side_chat_thread_id(child: _JsonObject, parent_session_id: str | None) -> str | None:
+    """The Codex thread of *child* when it is a side chat of *parent_session_id*."""
+    labels = child.get("labels", {})
+    thread_id = labels.get("omnigent.codex_native.subagent_thread_id")
+    if (
+        child.get("kind") != "sub_agent"
+        or child.get("parent_session_id") != parent_session_id
+        or labels.get("omnigent.wrapper") != "codex-native-ui-subagent"
+        or not is_side_chat_child(labels)
+        or not isinstance(thread_id, str)
+        or not thread_id
+    ):
+        return None
+    return thread_id
+
+
+async def side_chat_session_for_thread(parent_session_id: str, thread_id: str) -> str | None:
+    """
+    Return the verified side-chat session that runs *thread_id* under *parent_session_id*.
+
+    Reads only the forwarders' in-memory registration state: a thread counts as
+    a side chat when its registration verified it (fork announcement, resume's
+    stored-label validation, or reattach lineage), so no per-message server
+    read is needed and an unmapped or ordinary sub-agent thread keeps the
+    parent's identity.
+
+    :param parent_session_id: Parent Omnigent session id, e.g. ``"conv_parent"``.
+    :param thread_id: Codex thread that made a tool call, e.g. ``"thread_side"``.
+    :returns: The side chat's session id, or ``None`` for the parent's own
+        thread, a spawned sub-agent, or a thread no parent forwarder verified.
+    """
+    for active in list(_side_chat_forwarders.values()):
+        if active.state.parent_session_id != parent_session_id:
+            continue
+        child_session_id = active.state.side_chat_session_for_thread(thread_id)
+        if child_session_id is not None:
+            return child_session_id
+    return None
+
+
 async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
     """Restore a saved side chat on its parent's existing forwarder connection."""
     from omnigent.harnesses.claude_native.bridge import url_component
@@ -135,16 +175,8 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
         )
         response.raise_for_status()
         child = response.json()
-        labels = child.get("labels", {})
-        thread_id = labels.get("omnigent.codex_native.subagent_thread_id")
-        if (
-            child.get("kind") != "sub_agent"
-            or child.get("parent_session_id") != active.state.parent_session_id
-            or labels.get("omnigent.wrapper") != "codex-native-ui-subagent"
-            or not is_side_chat_child(labels)
-            or not isinstance(thread_id, str)
-            or not thread_id
-        ):
+        thread_id = _side_chat_thread_id(child, active.state.parent_session_id)
+        if thread_id is None:
             raise SideChatValidationError(
                 "This session is not a side chat of the active Codex parent."
             )
@@ -155,6 +187,8 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
             return
         # Map before resume can emit thread/started, so it cannot rotate the parent.
         active.state.note_child_thread(thread_id, child_session_id)
+        # The stored labels just validated, so the thread is a verified side chat.
+        active.state.note_side_chat_thread(thread_id)
         try:
             params: _JsonObject = {"threadId": thread_id, "excludeTurns": True}
             try:
@@ -226,6 +260,7 @@ async def resume_side_chat(bridge_dir: Path, child_session_id: str) -> None:
             active.state.note_child_thread_subscribed(thread_id)
         except BaseException:
             active.state.subagents_by_thread.pop(thread_id, None)
+            active.state.side_chat_threads.discard(thread_id)
             raise
 
 
@@ -783,6 +818,9 @@ async def register_side_fork_child(
         return None
     existing = forwarder_state.session_for_child_thread(child_thread_id)
     if existing is not None:
+        # Already registered (e.g. by the /side drain's fork); the fork
+        # announcement still verifies it as a side chat of this parent.
+        forwarder_state.note_side_chat_thread(child_thread_id)
         return existing
 
     # Reuse the whole sub-agent pipeline: it registers the child, maps the
@@ -799,6 +837,10 @@ async def register_side_fork_child(
         item={"agent_nickname": SIDE_CHAT_DISPLAY_NAME},
         forwarder_state=forwarder_state,
     )
+    if forwarder_state.session_for_child_thread(child_thread_id) is not None:
+        # Codex itself announced this thread as an ephemeral fork of the parent
+        # thread, so its registration verified the side-chat classification.
+        forwarder_state.note_side_chat_thread(child_thread_id)
     return forwarder_state.session_for_child_thread(child_thread_id)
 
 
