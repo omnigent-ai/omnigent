@@ -666,7 +666,17 @@ async def _opencode_import_client() -> AsyncIterator[OpenCodeClient]:
             await asyncio.wait_for(server.start(), timeout=_OPENCODE_IMPORT_START_TIMEOUT_SECONDS)
         except (OSError, RuntimeError, TimeoutError) as exc:
             raise SessionImportNotFoundError(f"OpenCode server could not start: {exc}") from exc
-        client = client_for_state(base_url=server.base_url, auth_secret=server.auth_secret)
+        proc = getattr(server, "process", None)
+        client = (
+            client_for_state(
+                base_url=server.base_url,
+                auth_secret=server.auth_secret,
+                server_pid=proc.pid,
+                server_start_id=getattr(server, "process_start_id", None),
+            )
+            if proc is not None
+            else client_for_state(base_url=server.base_url, auth_secret=server.auth_secret)
+        )
         try:
             yield client
         finally:
