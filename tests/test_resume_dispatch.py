@@ -759,6 +759,33 @@ def test_read_wrapper_label_remote_raises_on_404(
     assert "not found" in excinfo.value.message
 
 
+def test_read_wrapper_label_remote_waits_out_a_rate_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 429 on the wrapper lookup is waited out and sent again, as the CLI's other lookups do."""
+    replies = iter(
+        [
+            httpx.Response(429, headers={"retry-after": "1"}),
+            httpx.Response(200, json={"labels": {"omnigent.wrapper": "claude-code-native-ui"}}),
+        ]
+    )
+    sleeps: list[float] = []
+    monkeypatch.setattr(httpx, "get", lambda url, **kwargs: next(replies))
+    monkeypatch.setattr("omnigent.server_rejection.time.sleep", sleeps.append)
+    monkeypatch.setattr(
+        "omnigent.chat._remote_headers",
+        lambda *, server_url, host_id=None: {},
+    )
+
+    result = resume_dispatch._read_wrapper_label_remote(
+        server="https://example.com",
+        conv_id="4e92b5a0c0ee6db3f874f9c4a3f855a5",
+    )
+
+    assert result == "claude-code-native-ui"
+    assert len(sleeps) == 1 and sleeps[0] >= 1, sleeps
+
+
 # ── _resolve_current_user_id ──────────────────────────────
 
 

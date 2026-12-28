@@ -33,12 +33,14 @@ from typing import Any
 
 import click
 import httpx
+from omnigent_client._http import is_loopback_url
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.db.utils import builtin_agent_id
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.native_terminal import file_in_launch_project
+from omnigent.server_rejection import RateLimitRetryingClient
 
 #: Provenance label on a CLI-routed session. The server merges the wrapper's
 #: own presentation labels (``omnigent.ui`` / ``omnigent.wrapper``) over it.
@@ -235,8 +237,11 @@ def arm_smart_routing_session(
         body["workspace"] = workspace
     file_in_launch_project(body, project_id)
     try:
-        with httpx.Client(
-            base_url=base_url, headers=_headers(base_url, host_id=host_id), timeout=_TIMEOUT
+        with RateLimitRetryingClient(
+            base_url=base_url,
+            headers=_headers(base_url, host_id=host_id),
+            timeout=_TIMEOUT,
+            trust_env=not is_loopback_url(base_url),
         ) as client:
             resp = client.post("/v1/sessions", json=body)
             if resp.status_code >= 400:
@@ -380,10 +385,11 @@ def _get_json(*, base_url: str, path: str, host_id: str | None = None) -> dict[s
     :returns: The decoded object, or ``{}``.
     """
     try:
-        with httpx.Client(
+        with RateLimitRetryingClient(
             base_url=base_url,
             headers=_headers(base_url, host_id=host_id),
             timeout=_PREFLIGHT_TIMEOUT,
+            trust_env=not is_loopback_url(base_url),
         ) as client:
             resp = client.get(path)
             if resp.status_code >= 400:

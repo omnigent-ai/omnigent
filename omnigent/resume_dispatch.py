@@ -179,8 +179,12 @@ def _resolve_current_user_id(
     :returns: The caller's ``user_id``, or ``None`` when it can't be
         resolved (unauthenticated, non-200, non-JSON, or unreachable).
     """
+    from omnigent.chat import _server_get
+
     try:
-        resp = httpx.get(f"{base_url}/v1/me", headers=headers, timeout=10.0)
+        resp = _server_get(
+            f"{base_url}/v1/me", headers=headers, timeout=10.0, wait_out_rate_limits=True
+        )
     except httpx.HTTPError:
         return None
     if resp.status_code != 200:
@@ -345,20 +349,24 @@ def _read_wrapper_label_remote(
     :raises click.ClickException: On 404 (conv not found), other
         non-200 status, or a non-JSON / non-object response body.
     """
-    from omnigent.chat import _remote_headers
+    from omnigent.chat import _remote_headers, _server_get
+    from omnigent.server_rejection import ServerRejectionError, server_rejection
 
     base_url = server.rstrip("/")
     headers = _remote_headers(server_url=base_url, host_id=None)
     try:
-        resp = httpx.get(
+        resp = _server_get(
             f"{base_url}/v1/sessions/{conv_id}",
             headers=headers,
             timeout=10.0,
+            wait_out_rate_limits=True,
         )
     except httpx.HTTPError as exc:
         raise click.ClickException(
             f"Failed to reach {base_url!r}: {exc}",
         ) from exc
+    if (rejection := server_rejection(resp)) is not None:
+        raise ServerRejectionError(rejection)
     if resp.status_code == 404:
         raise click.ClickException(
             f"Conversation {conv_id!r} not found on {base_url!r}.",

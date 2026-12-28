@@ -1,5 +1,5 @@
 {
-  "omnigent/cli.py": 8,
+  "omnigent/cli.py": 6,
   "omnigent/debug_logging.py": 1,
   "omnigent/diagnostics.py": 1,
   "omnigent/harnesses/antigravity_native/main.py": 5,
@@ -28,7 +28,6 @@
   "omnigent/native/_native_post_delivery.py": 1,
   "omnigent/native/native_terminal.py": 2,
   "omnigent/onboarding/sandboxes/bootstrap.py": 1,
-  "omnigent/resume_dispatch.py": 2,
   "omnigent/runner/acp_model_options.py": 1,
   "omnigent/runner/acp_subagent_sessions.py": 3,
   "omnigent/runner/app.py": 7,
@@ -43,6 +42,5 @@
   "omnigent/runner/session_projects.py": 10,
   "omnigent/runner/sign_in_watch.py": 1,
   "omnigent/runner/tool_dispatch.py": 26,
-  "omnigent/runner/turn_routing.py": 2,
-  "omnigent/smart_routing_cli.py": 1
+  "omnigent/runner/turn_routing.py": 2
 }

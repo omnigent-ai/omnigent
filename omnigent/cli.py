@@ -4305,6 +4305,7 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
         _forget_refused_credential,
         _remember_accepted_credential,
         _remote_headers,
+        _server_get,
     )
     from omnigent.cli_auth import (
         is_workspace_hosted_url,
@@ -4319,7 +4320,9 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
     org_id = load_databricks_org_id(server)
     headers = _remote_headers(server_url=server, host_id=None)
     try:
-        probe = _httpx.get(f"{server}/v1/me", headers=headers, timeout=10.0)
+        probe = _server_get(
+            f"{server}/v1/me", headers=headers, timeout=10.0, wait_out_rate_limits=True
+        )
     except _httpx.HTTPError as error:
         if is_workspace_hosted_url(server) and org_id is None:
             raise click.ClickException(
@@ -4348,8 +4351,11 @@ def _ensure_databricks_server_auth(server: str, *, non_interactive: bool = False
         workspace_host = load_databricks_workspace_host(server)
         if workspace_host is None and "Authorization" in headers:
             try:
-                unauthed_probe = _httpx.get(
-                    f"{server}/v1/me", headers=_client_identity_headers(), timeout=10.0
+                unauthed_probe = _server_get(
+                    f"{server}/v1/me",
+                    headers=_client_identity_headers(),
+                    timeout=10.0,
+                    wait_out_rate_limits=True,
                 )
             except _httpx.HTTPError as error:
                 if is_workspace_hosted_url(server) and org_id is None:
