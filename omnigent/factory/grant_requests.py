@@ -27,6 +27,7 @@ from omnigent.planes.grant_operations import (
     AuthenticatedGrantActor,
     GrantAudit,
     GrantCommand,
+    GrantDestination,
     GrantInspection,
     GrantKey,
     GrantLookup,
@@ -35,8 +36,11 @@ from omnigent.planes.grant_operations import (
     GrantReceipt,
     GrantRecord,
     GrantStore,
+    TrustedGrantConfirmation,
     TrustedHostBinding,
     TrustedRevokeEvidence,
+    _clock_refusal,
+    _policy_context,
 )
 from omnigent.server.factory_turn_cap import effective_level_cap
 from omnigent.server.feature_flags import deployment_gate_enabled
@@ -141,6 +145,14 @@ class PendingGrantDelivery:
 
 
 @dataclass(frozen=True)
+class TrustedGrantClock:
+    """Retained launch-owner guarantee for this exact trusted target, never request input."""
+
+    destination: GrantDestination
+    host_clock_bound_us: int | None = None
+
+
+@dataclass(frozen=True)
 class VerifiedGrantContext:
     """Boundary-owned, current inputs, never request arguments or saved authority.
 
@@ -154,6 +166,8 @@ class VerifiedGrantContext:
     binding: TrustedHostBinding | None = None
     observation: NetworkGrantObservation | None = None
     recovery: TrustedRevokeEvidence | None = None
+    clock: TrustedGrantClock | None = None
+    reply: TrustedGrantConfirmation | None = None
 
 
 class GrantDeliverySink(Protocol):
@@ -259,9 +273,11 @@ class _Attempt:
         original: GrantLookup,
         checked: GrantLookup,
         enabled: Callable[[], bool],
+        clock: TrustedGrantClock | None = None,
     ) -> None:
         self.store, self.original, self.checked = store, original, checked
         self.enabled = enabled
+        self.clock = clock
         self.used = False
 
     def lookup(self, key: GrantKey, actor: ActorKey, operation_id: str) -> GrantLookup:
@@ -278,6 +294,17 @@ class _Attempt:
     ) -> bool:
         _require(expected == self.checked, "stale_lookup")
         _require(self.enabled(), "unavailable")
+        if receipt.command.action in ("request", "approve"):
+            clock = self.clock
+            refusal = _clock_refusal(
+                clock.host_clock_bound_us if clock is not None else None,
+                self.checked.project_clock_bound_us,
+            )
+            _require(refusal is None, refusal or "unverified_clock_provenance")
+            _require(
+                clock is not None and clock.destination == self.checked.destination,
+                "unverified_clock_provenance",
+            )
         return self.store.commit(self.original, record, receipt, audit)
 
 
@@ -353,12 +380,29 @@ class FactoryGrantAdapter:
         operation_id = "inspect" if isinstance(data, InspectGrant) else data.operation_id
         try:
             verified, original, found, authenticated = self._prepare(data.grant_id, operation_id)
-            operations = GrantOperations(_Attempt(self._store, original, found, self.visible))
+            operations = GrantOperations(
+                _Attempt(self._store, original, found, self.visible, verified.clock)
+            )
             if isinstance(data, InspectGrant):
+                clock = verified.clock
+                trusted = bool(
+                    clock is not None
+                    and clock.destination == found.destination
+                    and _clock_refusal(clock.host_clock_bound_us, found.project_clock_bound_us)
+                    is None
+                )
+                host_bound = clock.host_clock_bound_us if clock is not None else None
+                binding, reply = verified.binding, verified.reply
+                if binding is not None and (
+                    not trusted or binding.host_clock_bound_us != host_bound
+                ):
+                    binding = replace(binding, host_clock_bound_us=None)
+                if reply is not None and (not trusted or reply.host_clock_bound_us != host_bound):
+                    reply = replace(reply, host_clock_bound_us=None)
                 return GrantAdapterResult(
                     "inspected",
                     inspection=operations.inspect(
-                        authenticated, found.key, verified.binding, verified.observation
+                        authenticated, found.key, binding, verified.observation, reply=reply
                     ),
                 )
             request, delivery = None, None
@@ -366,7 +410,7 @@ class FactoryGrantAdapter:
                 _require(found.destination is not None, "unverified_destination")
                 assert found.destination is not None
                 _require(data.destination == found.destination.destination, "destination_mismatch")
-                current = found.current
+                current = _policy_context(found)
                 request = GrantRequest(
                     found.key.project_id,
                     found.key.grant_id,
@@ -448,7 +492,7 @@ class FactoryGrantAdapter:
         )
         assert record is not None
         approval = decide_grant(
-            record.request, found.current, reviewer_role_id=delivery.recipient.role_id
+            record.request, _policy_context(found), reviewer_role_id=delivery.recipient.role_id
         )
         _require(
             isinstance(approval, GrantApproval) and approval.issuer == delivery.recipient,

@@ -1,7 +1,7 @@
 """Isolated adapter contracts; no server, SQL, delivery transport or host calls."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import ValidationError
@@ -13,6 +13,7 @@ from omnigent.factory.grant_requests import (
     REQUIRED_SESSION_LABELS,
     FactoryGrantAdapter,
     GrantSession,
+    TrustedGrantClock,
     VerifiedGrantContext,
 )
 from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
@@ -28,6 +29,7 @@ from omnigent.planes.grant_operations import (
     AuthenticatedGrantActor,
     GrantDestination,
     GrantOperationError,
+    GrantOperations,
     TrustedHostBinding,
     TrustedRevokeEvidence,
 )
@@ -37,7 +39,13 @@ from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from tests.planes.test_grant_decisions import capability as capability
 from tests.planes.test_grant_decisions import current as current
-from tests.planes.test_grant_operations import MemoryGrantStore
+from tests.planes.test_grant_operations import (
+    GrantProvider,
+    HostService,
+    MemoryGrantStore,
+    binding_for,
+    portable_confirmation,
+)
 
 
 class _Boundary:
@@ -82,6 +90,10 @@ class _Boundary:
         )
         owner = GrantActor(FactoryCaller(current.project.user_id, current.project, LEVEL_MANAGE))
         self.store = MemoryGrantStore(current, target, (requester, reviewer, owner))
+        # Explicit synthetic clock guarantees, not measurements or production defaults.
+        self.store.project_clock_bound_us = 0
+        self.clock = TrustedGrantClock(target, host_clock_bound_us=0)
+        self.reply = None
         self.enabled = True
         self.context_calls = 0
         self.pending = None
@@ -102,6 +114,8 @@ class _Boundary:
             self.binding,
             self.observation,
             self.recovery,
+            clock=self.clock,
+            reply=self.reply,
         )
 
     def sink(self, delivery):
@@ -151,6 +165,27 @@ class _Boundary:
         self.actor = self.store.current.reviewers[0]
         return self.adapter.invoke(self.decide_fields())
 
+    def confirm(self, *, shortening_us=0, latest_offset_us=0, host_bound=0):
+        """Supply a synthetic verified UTC window through the existing receipt path."""
+        intent = self.store.record.intent
+        approved_us = (intent.expires_at - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(
+            microseconds=1
+        )
+        reply = portable_confirmation(
+            intent,
+            earliest=approved_us - shortening_us,
+            latest=approved_us + latest_offset_us,
+            host_bound=host_bound,
+        )
+        receipt = GrantOperations(self.store).confirm(
+            AuthenticatedGrantActor(self.actor, "account-1", 0),
+            self.store.key,
+            intent.operation_id,
+            "approval-ack",
+            reply,
+        )
+        return receipt, reply
+
 
 @pytest.fixture
 def boundary(current):
@@ -190,7 +225,23 @@ def test_live_gate_and_single_lookup_commit_receipt_budget(boundary):
 
 @pytest.mark.parametrize(
     "field",
-    ["authority", "actor", "reviewer", "evidence", "host_command", "level", "labels", "text"],
+    [
+        "authority",
+        "actor",
+        "reviewer",
+        "evidence",
+        "host_command",
+        "level",
+        "labels",
+        "text",
+        "clock",
+        "reply",
+        "host_clock_bound_us",
+        "project_clock_bound_us",
+        "earliest_expiry_us",
+        "latest_expiry_us",
+        "last_acknowledged_version",
+    ],
 )
 def test_only_operation_fields_are_accepted(boundary, field):
     with pytest.raises(ValidationError):
@@ -522,7 +573,7 @@ def test_inspection_requires_current_exact_confirmed_enforcement(
         intent.expected_version,
         130.0,
     )
-    boundary.binding = TrustedHostBinding(intent, change, intent.expires_at)
+    boundary.binding = TrustedHostBinding(intent, change, intent.expires_at, host_clock_bound_us=0)
     boundary.observation = NetworkGrantObservation(
         change.launch,
         change.destination,
@@ -533,15 +584,11 @@ def test_inspection_requires_current_exact_confirmed_enforcement(
         130.0,
         False,
     )
-    # The fixture supplies already acknowledged state; the adapter never applies or acks it.
-    boundary.store.record = replace(record, pending_operation=None)
-    boundary.store.current = replace(
-        boundary.store.current,
-        provider=replace(boundary.store.current.provider, version=intent.expected_version + 1),
-    )
-    if fault == "pending":
-        boundary.store.record = record
-    elif fault == "missing":
+    # Confirmation uses synthetic verifier inputs, without a host or provider-version update.
+    if fault != "pending":
+        receipt, _ = boundary.confirm()
+        assert receipt.confirmation == "confirmed"
+    if fault == "missing":
         boundary.observation = None
     elif fault == "deadline":
         boundary.binding = replace(boundary.binding, bound_expires_at=None)
@@ -583,7 +630,7 @@ def test_recovery_requires_trusted_evidence_and_keeps_one_attempt_budget(boundar
         "operation_id": "recovery-op",
         "expected_revision": 3,
         "expected_pending_operation": "revoke-op",
-        "expected_provider_version": 5,
+        "expected_provider_version": boundary.store.record.approval_intent.expected_version + 1,
     }
     with pytest.raises(GrantOperationError, match="unverified_recovery"):
         boundary.adapter.invoke(args)
@@ -591,13 +638,17 @@ def test_recovery_requires_trusted_evidence_and_keeps_one_attempt_budget(boundar
     intent = record.approval_intent
     generation = object()
     change = NetworkGrantChange(
-        intent.destination.host_launch, intent.destination.destination, generation, 4, 130.0
+        intent.destination.host_launch,
+        intent.destination.destination,
+        generation,
+        intent.expected_version,
+        130.0,
     )
-    bound = TrustedHostBinding(intent, change, intent.expires_at)
+    bound = TrustedHostBinding(intent, change, intent.expires_at, host_clock_bound_us=0)
     observed = NetworkGrantObservation(
         change.launch,
         change.destination,
-        GrantSnapshot(generation, 5, 130.0, False),
+        GrantSnapshot(generation, intent.expected_version + 1, 130.0, False),
         100.0,
         change,
         "grant",
@@ -610,4 +661,227 @@ def test_recovery_requires_trusted_evidence_and_keeps_one_attempt_budget(boundar
     assert recovered.receipt.status == "revoking" and not recovered.retry_recommended
     assert boundary.store.record.pending_operation == "recovery-op"
     assert len(boundary.store.lookups) == reads + 1 and boundary.store.commit_calls == writes + 1
+    assert boundary.sink_calls == 0
+
+
+@pytest.mark.parametrize("phase", ["request", "approve", "renewal"])
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("host", "host_clock_bound_unavailable"),
+        ("project", "project_clock_bound_unavailable"),
+        ("missing", "host_clock_bound_unavailable"),
+        ("invalid", "invalid_clock_bound"),
+        ("launch", "unverified_clock_provenance"),
+    ],
+)
+def test_clock_provenance_refuses_before_grant_mutation(boundary, phase, fault, reason):
+    fields = boundary.request_fields()
+    if phase == "approve":
+        boundary.request()
+        boundary.actor = boundary.store.current.reviewers[0]
+        fields = boundary.decide_fields()
+    elif phase == "renewal":
+        boundary.approve()
+        receipt, _ = boundary.confirm()
+        assert receipt.confirmation == "confirmed"
+        prior = boundary.store.record.request
+        boundary.store.current = replace(
+            boundary.store.current, now=boundary.store.current.now + timedelta(seconds=1)
+        )
+        boundary.actor = boundary.store.current.requester
+        fields = boundary.request_fields(
+            operation_id="renewal",
+            expected_revision=boundary.store.record.revision,
+            request_id="renewed",
+            previous_request_id=prior.request_id,
+            expires_at=prior.expires_at + timedelta(seconds=1),
+        )
+    if fault == "host":
+        boundary.clock = replace(boundary.clock, host_clock_bound_us=None)
+    elif fault == "project":
+        boundary.store.project_clock_bound_us = None
+    elif fault == "missing":
+        boundary.clock = None
+    elif fault == "invalid":
+        boundary.clock = replace(boundary.clock, host_clock_bound_us=True)
+    else:
+        target = boundary.clock.destination
+        boundary.clock = replace(
+            boundary.clock,
+            destination=replace(target, launch=replace(target.launch, generation="old")),
+        )
+    before = (
+        boundary.store.record,
+        dict(boundary.store.receipts),
+        list(boundary.store.audit),
+        boundary.store.commit_calls,
+    )
+    reads = len(boundary.store.lookups)
+    with pytest.raises(GrantOperationError, match=f"^{reason}$") as refused:
+        boundary.adapter.invoke(fields)
+    assert not refused.value.may_have_applied
+    assert (
+        boundary.store.record,
+        boundary.store.receipts,
+        boundary.store.audit,
+        boundary.store.commit_calls,
+    ) == before
+    assert len(boundary.store.lookups) == reads + 1 and boundary.sink_calls == 0
+
+
+@pytest.mark.parametrize("action", ["request", "approve"])
+def test_clock_loss_does_not_reissue_an_existing_operation_receipt(boundary, action):
+    first = boundary.request()
+    fields = boundary.request_fields()
+    if action == "approve":
+        boundary.actor = boundary.store.current.reviewers[0]
+        fields = boundary.decide_fields()
+        first = boundary.adapter.invoke(fields)
+    boundary.clock = None
+    writes = boundary.store.commit_calls
+    repeated = boundary.adapter.invoke(fields)
+    assert repeated.receipt == first.receipt
+    assert repeated.receipt.confirmation == "pending"
+    assert repeated.delivery is None and not repeated.retry_recommended
+    assert boundary.store.commit_calls == writes and boundary.sink_calls == 0
+
+
+@pytest.mark.parametrize(
+    "shortening_us,latest_offset_us,host_bound,confirmation,refusal",
+    [
+        (2, 0, 1, "confirmed", None),
+        (3, 0, 1, "pending", "expiry_outside_tolerance"),
+        (0, 1, 1, "pending", "expiry_overrun"),
+        (0, 0, None, "pending", "host_clock_bound_unavailable"),
+    ],
+)
+def test_verified_utc_reply_preserves_receipt_deadline_and_version(
+    boundary, shortening_us, latest_offset_us, host_bound, confirmation, refusal
+):
+    boundary.approve()
+    intent = boundary.store.record.intent
+    boundary.clock = replace(boundary.clock, host_clock_bound_us=host_bound)
+    receipt, boundary.reply = boundary.confirm(
+        shortening_us=shortening_us, latest_offset_us=latest_offset_us, host_bound=host_bound
+    )
+    assert receipt.confirmation == confirmation and receipt.refusal == refusal
+    assert receipt.may_have_applied and boundary.store.record.intent == intent
+    assert boundary.store.record.last_acknowledged_version == (1 if refusal is None else 0)
+    # The original provider snapshot remains untouched; only confirmed receipts advance versions.
+    assert boundary.store.current.provider.version == 4
+    reads, writes = len(boundary.store.lookups), boundary.store.commit_calls
+    result = boundary.adapter.invoke({"action": "inspect", "grant_id": "grant"})
+    assert result.inspection.confirmation == confirmation
+    assert result.inspection.actual_expires_at == receipt.actual_expires_at
+    assert result.inspection.requires_withdrawal is (refusal is not None)
+    assert result.retry_recommended is (refusal is None)
+    assert len(boundary.store.lookups) == reads + 1 and boundary.store.commit_calls == writes
+    assert boundary.sink_calls == 0
+
+
+@pytest.mark.parametrize("fault", ["missing", "launch", "bound", "invalid"])
+def test_inspection_cannot_borrow_clock_trust_from_a_reply(boundary, fault):
+    boundary.approve()
+    _, boundary.reply = boundary.confirm()
+    if fault == "missing":
+        boundary.clock = None
+    elif fault == "launch":
+        target = boundary.clock.destination
+        boundary.clock = replace(
+            boundary.clock,
+            destination=replace(target, launch=replace(target.launch, generation="old")),
+        )
+    else:
+        boundary.clock = replace(
+            boundary.clock, host_clock_bound_us=1 if fault == "bound" else False
+        )
+    before = (boundary.store.record, boundary.store.commit_calls)
+    result = boundary.adapter.invoke({"action": "inspect", "grant_id": "grant"})
+    assert result.inspection.confirmation == "unknown" and not result.retry_recommended
+    assert (boundary.store.record, boundary.store.commit_calls) == before
+
+
+@pytest.mark.parametrize("clock_loss", ["host", "project"])
+@pytest.mark.parametrize("mode", ["normal", "timeout_after", "unimplemented"])
+def test_exact_authorized_withdrawal_without_utc_cannot_resend_or_restore_access(
+    boundary, clock_loss, mode
+):
+    """Exercise existing operations with their memory-only service, never a real host."""
+    boundary.approve()
+    store = boundary.store
+    operations = GrantOperations(store)
+    provider = GrantProvider(store.destination.host_launch, store.destination.destination)
+    service = HostService(store, provider)
+    approval = binding_for(store, service, deadline=130.0)
+    reviewer = AuthenticatedGrantActor(boundary.actor, "account-1", 0)
+    approved = operations.apply_pending(
+        reviewer, store.key, "approve-op", "approval-ack", approval, service
+    )
+    assert approved.confirmation == "confirmed" and store.record.last_acknowledged_version == 1
+    if clock_loss == "host":
+        boundary.clock = replace(boundary.clock, host_clock_bound_us=None)
+    else:
+        store.project_clock_bound_us = None
+    fields = {
+        "action": "revoke",
+        "grant_id": "grant",
+        "operation_id": "withdraw",
+        "expected_revision": store.record.revision,
+    }
+    # Clock loss cannot turn the reviewer into an authorized requester or human owner.
+    with pytest.raises(GrantOperationError, match="cannot_revoke"):
+        boundary.adapter.invoke(fields)
+    boundary.actor = store.current.requester
+    result = boundary.adapter.invoke(fields)
+    assert result.receipt.status == "revoking" and not result.retry_recommended
+    withdrawal = store.record.intent
+    assert withdrawal.expected_version == withdrawal.last_acknowledged_version == 1
+    binding = replace(
+        binding_for(store, service), host_clock_bound_us=boundary.clock.host_clock_bound_us
+    )
+    actor = AuthenticatedGrantActor(boundary.actor, "account-1", 0)
+    service.mode = mode
+    reads, writes = len(store.lookups), store.commit_calls
+    pending = operations.apply_pending(
+        actor, store.key, "withdraw", "withdrawal-ack", binding, service
+    )
+    assert len(store.lookups) == reads + 1 and store.commit_calls == writes + 1
+    assert pending.confirmation == "pending" and pending.may_have_applied
+    assert pending.refusal == f"{clock_loss}_clock_bound_unavailable"
+    assert store.record.status == "revoking" and store.record.pending_operation == "withdraw"
+    assert store.record.last_acknowledged_version == 1
+    assert store.record.approval_intent == approval.intent
+    assert approval.change.expires_at == 130.0
+    boundary.binding = binding
+    boundary.observation = provider.inspect(binding.change.launch, binding.change.destination)
+    inspected = boundary.adapter.invoke({"action": "inspect", "grant_id": "grant"})
+    assert inspected.inspection.confirmation == (
+        "unknown" if mode == "unimplemented" else "pending"
+    )
+    assert not inspected.retry_recommended and not inspected.inspection.revocation_complete
+    before = (store.record, dict(store.receipts), store.commit_calls, len(service.calls))
+    assert (
+        operations.apply_pending(
+            actor, store.key, "withdraw", "withdrawal-ack", binding, service, retry=True
+        )
+        == pending
+    )
+    boundary.clock = replace(boundary.clock, host_clock_bound_us=0)
+    store.project_clock_bound_us = 0
+    trusted_binding = replace(binding, host_clock_bound_us=0)
+    with pytest.raises(GrantOperationError, match="withdrawal_required"):
+        operations.apply_pending(
+            actor, store.key, "withdraw", "another-ack", trusted_binding, service
+        )
+    closure = portable_confirmation(withdrawal)
+    with pytest.raises(GrantOperationError, match="withdrawal_required"):
+        operations.confirm(actor, store.key, "withdraw", "late-ack", closure)
+    boundary.binding = boundary.observation = None
+    boundary.reply = closure
+    restored = boundary.adapter.invoke({"action": "inspect", "grant_id": "grant"})
+    assert restored.inspection.confirmation == "pending" and not restored.retry_recommended
+    assert not restored.inspection.effective and not restored.inspection.revocation_complete
+    assert (store.record, store.receipts, store.commit_calls, len(service.calls)) == before
+    assert service.calls == [approval.change, binding.change] and not service.inspection_calls
     assert boundary.sink_calls == 0
