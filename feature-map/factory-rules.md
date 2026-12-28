@@ -94,6 +94,12 @@ kind an approval references become proposal cards only the owner can accept.
   No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
   only owners see board readers when returned. These are not product-approver roles.
+- `board-readers-tools`: In a turn the owner opened in the Lead's own session (with
+  no other person able to add input), the Lead reads board readers with
+  `board_readers_get` and replaces them with `board_readers_set`, passing the
+  `base_revision` it read. A changed list refuses the write with a conflict. Every write
+  is audited with the added and removed project ids. Other turns, roles and side
+  chats are refused; there is no proposal path. Links stay one way.
 - `copy-url`: Copy URL in Ownership & access copies a shareable project link with
   `tab=rules&rules_section=people`, not an open ticket or chat. A successful copy
   shows "Link copied"; a failed copy shows "Couldn't copy the link" with the URL
@@ -164,6 +170,8 @@ with **Back** above the content returning to that chat (its tooltip names it), i
 Under **Ticket kinds**, owners and Managers can choose **Edit** on a row or **Add kind**. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
 Use ticket search in the board controls row to return to matching tickets on Board.
+As the owner, ask the Lead in its chat to let another project read this board; after the
+Lead confirms, Config → Ownership & access lists that project as a board reader.
 In the Lead's chat, ask the Lead to change kinds or approvals. A change that needs the
 owner shows its proposal card there, with **Accept** for the owner and **Dismiss** for Managers.
 
