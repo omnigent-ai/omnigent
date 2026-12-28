@@ -6,7 +6,8 @@
 // shells, whose window-open policy routes links itself) to the platform.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setOmnigentHostConfig } from "@/lib/host";
 import type * as NativeBridge from "@/lib/nativeBridge";
@@ -52,13 +53,18 @@ const FILE_VIEWER = {
 };
 
 function renderExternalLink(href = LINK_URL, routedFrom?: string, basename?: string): HTMLElement {
+  renderMarkdown(`[docs](${href})`, routedFrom, basename);
+  return screen.getByText(/^docs(?: \[blocked\])?$/);
+}
+
+function renderMarkdown(text: string, routedFrom?: string, basename?: string): void {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
   });
   const markdown = (
     <QueryClientProvider client={client}>
       <FileViewerContext.Provider value={FILE_VIEWER}>
-        <FilePathAwareMessageResponse>{`[docs](${href})`}</FilePathAwareMessageResponse>
+        <FilePathAwareMessageResponse>{text}</FilePathAwareMessageResponse>
       </FileViewerContext.Provider>
     </QueryClientProvider>
   );
@@ -78,7 +84,6 @@ function renderExternalLink(href = LINK_URL, routedFrom?: string, basename?: str
       <RoutingProvider value={basenamedRouting(basename)}>{routed}</RoutingProvider>
     ),
   );
-  return screen.getByText(/^docs(?: \[blocked\])?$/);
 }
 
 function LocationProbe() {
@@ -324,5 +329,73 @@ describe("external chat link clicks", () => {
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
     expect(openSpy).not.toHaveBeenCalled();
     expect(followedLinks).toEqual([]);
+  });
+});
+
+describe("web addresses in inline code", () => {
+  const REPORT_URL = "http://localhost:3000/report#knowledge";
+
+  function renderAddressLink(text = `Open \`${REPORT_URL}\`:`): HTMLElement {
+    renderMarkdown(text);
+    return screen.getByRole("link");
+  }
+
+  it("links the code span to its own text in a new tab", () => {
+    const link = renderAddressLink();
+
+    expect(link).toHaveAttribute("href", REPORT_URL);
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    // The visible text stays the code span as written, without the trailing colon.
+    expect(within(link).getByText(REPORT_URL).tagName).toBe("CODE");
+    expect(link).toHaveTextContent(/^http:\/\/localhost:3000\/report#knowledge$/);
+    expect(link).not.toHaveAttribute("title");
+  });
+
+  it("adds http:// to a bare local address", () => {
+    const link = renderAddressLink("Open `localhost:3000/report`");
+
+    expect(link).toHaveAttribute("href", "http://localhost:3000/report");
+    expect(link).toHaveTextContent(/^localhost:3000\/report$/);
+  });
+
+  it("opens a plain click through the popup fallback", () => {
+    const popupDocument = document.implementation.createHTMLDocument();
+    const popup = { opener: window, document: popupDocument } as Window;
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(popup);
+
+    const event = click(within(renderAddressLink()).getByText(REPORT_URL));
+
+    expect(event.defaultPrevented).toBe(true);
+    expect(openSpy).toHaveBeenCalledWith("about:blank", "_blank");
+    expect(popup.opener).toBeNull();
+    expect(followedLinks).toHaveLength(1);
+    expect(followedLinks[0].ownerDocument).toBe(popupDocument);
+    expect(followedLinks[0].href).toBe(REPORT_URL);
+  });
+
+  it("opens on Enter once the link has focus", async () => {
+    const user = userEvent.setup();
+    const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+    const link = renderAddressLink();
+
+    await user.tab();
+    expect(link).toHaveFocus();
+    await user.keyboard("{Enter}");
+
+    expect(openSpy).toHaveBeenCalledWith("about:blank", "_blank");
+    expect(followedLinks).toHaveLength(1);
+    expect(followedLinks[0].href).toBe(REPORT_URL);
+  });
+
+  it.each([
+    ["a command", "Run `curl http://localhost:3000`"],
+    ["a script URL", "Avoid `javascript:alert(1)`"],
+    ["an address with credentials", "See `https://good.example@bad.example/`"],
+    ["a bare host", "Edit `example.com`"],
+  ])("keeps %s as code", (_label, text) => {
+    renderMarkdown(text);
+
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
   });
 });

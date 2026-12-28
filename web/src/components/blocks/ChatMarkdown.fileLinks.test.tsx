@@ -476,6 +476,69 @@ describe("markdown links to workspace files", () => {
   });
 });
 
+describe("web addresses in inline code", () => {
+  it("leaves an address in a fenced block as code", () => {
+    renderMarkdown("```\nhttp://localhost:3000/report\n```");
+
+    expect(screen.getByText("http://localhost:3000/report")).toBeInTheDocument();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("keeps a written link's own href when its text is a code-formatted address", () => {
+    renderMarkdown("[`http://localhost:3000/report`](https://example.com/elsewhere)");
+
+    const link = screen.getByRole("link");
+    expect(link).toHaveAttribute("href", "https://example.com/elsewhere");
+    expect(within(link).getByText("http://localhost:3000/report").tagName).toBe("CODE");
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+  });
+
+  it("still opens a workspace path in inline code beside an address", () => {
+    renderMarkdown("Open `localhost:3000/report` or `docs/notes.md`", ["docs/notes.md"]);
+
+    expect(screen.getByRole("link")).toHaveAttribute("href", "http://localhost:3000/report");
+    fireEvent.click(screen.getByRole("button", { name: "docs/notes.md" }));
+    expect(openFile).toHaveBeenCalledWith("docs/notes.md");
+  });
+
+  it("never looks up a bare local address as a workspace file", async () => {
+    fetchMock.mockResolvedValue(dirListing([]));
+    vi.spyOn(window, "open").mockReturnValue(null);
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    renderMarkdown("Open `localhost:3000/report`", [], FILE_VIEWER_WITH_SESSION);
+
+    const link = screen.getByRole("link", { name: "localhost:3000/report" });
+    expect(link).toHaveAttribute("href", "http://localhost:3000/report");
+    fireEvent.click(link);
+    // Let a lookup, had one been scheduled, reach fetch.
+    await act(async () => {});
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(openFile).not.toHaveBeenCalled();
+  });
+
+  it("links a video address without a player that would fetch it", () => {
+    renderMarkdown("See `https://example.com/demo.mp4`", [], FILE_VIEWER_WITH_SESSION);
+
+    expect(screen.getByRole("link", { name: "https://example.com/demo.mp4" })).toHaveAttribute(
+      "href",
+      "https://example.com/demo.mp4",
+    );
+    expect(screen.queryByRole("button", { name: /Play video/ })).toBeNull();
+    expect(document.querySelectorAll("video")).toHaveLength(0);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("shows a pull request address as written", () => {
+    const url = "https://github.com/example/repo/pull/12";
+    renderMarkdown(`Review \`${url}\``);
+
+    const link = screen.getByRole("link");
+    expect(link).toHaveAttribute("href", url);
+    expect(link).toHaveTextContent(new RegExp(`^${url}$`));
+    expect(link.querySelector("svg")).toBeNull();
+  });
+});
+
 // A markdown link destination is a URL, so a filename with spaces arrives
 // percent-encoded (`My%20Notes.md`). The stored path must be the real filename
 // — but an encoded `#` or `:` in a filename must never be decoded into citation
