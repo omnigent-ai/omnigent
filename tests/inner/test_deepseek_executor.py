@@ -23,9 +23,7 @@ from omnigent.inner.deepseek_executor import (
     DeepSeekRoute,
     _DeepSeekSessionState,
     _effort_for_dsh,
-    _split_prompt_content,
     _usage_from_dsh,
-    build_prompt,
     build_session_overlay,
     mcp_server_rows,
     resolve_route,
@@ -154,6 +152,7 @@ class _ScriptedPeer:
         self._buffer = bytearray()
         self._next_inbound_id = 0
         self.on_prompt: Any = None
+        self.emit_idle_before_prompt_ack: bool = False
 
     # -- the executor's side of the pipe
     def feed_client_bytes(self, data: bytes) -> None:
@@ -206,6 +205,15 @@ class _ScriptedPeer:
                 self.on_prompt()
             if not self._answer_prompt:
                 return
+            if self.emit_idle_before_prompt_ack:
+                self.emit_idle_before_prompt_ack = False
+                self.stdout.push(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "session.status",
+                        "params": {"sessionId": self._session_id, "status": "idle"},
+                    }
+                )
             self.stdout.push(
                 {"jsonrpc": "2.0", "id": request_id, "result": {"messageId": "msg-1"}}
             )
@@ -381,15 +389,13 @@ async def _collect(
 # ── overlay, route and translation units ────────────────────────────────────
 
 
-def test_overlay_for_the_official_provider_has_no_route_row() -> None:
-    entries = build_session_overlay(route=DeepSeekRoute(), instructions=None)
-    ids = [entry.get("id") for entry in entries]
-    assert "agent-default-model" in ids
-    assert "compaction-basic" not in ids
-    assert not any("insert" in entry for entry in entries)
-
-
 def test_overlay_mounts_a_gateway_route_with_compaction_and_mcp() -> None:
+    official_entries = build_session_overlay(route=DeepSeekRoute(), instructions=None)
+    official_ids = [entry.get("id") for entry in official_entries]
+    assert "agent-default-model" in official_ids
+    assert "compaction-basic" not in official_ids
+    assert not any("insert" in entry for entry in official_entries)
+
     route = resolve_route(
         model="qwen3.8-27b",
         base_url="http://127.0.0.1:18001/v1",
@@ -423,6 +429,7 @@ def test_overlay_mounts_a_gateway_route_with_compaction_and_mcp() -> None:
     assert config["apiKeyEnv"] == "OMNIGENT_DSH_GATEWAY_KEY"
     assert "apiKey" not in config
     assert config["defaultContextWindow"] == 40960
+    assert config["defaultMaxTokens"] == 8192
     mcp_row = next(row for row in rows if row["name"].endswith("mcp-manager/server"))
     assert mcp_row["config"]["serverName"] == "omnigent"
     assert mcp_row["config"]["transport"] == "stdio"
@@ -442,19 +449,14 @@ def test_overlay_mounts_a_gateway_route_with_compaction_and_mcp() -> None:
     assert {"id": "action-cards", "config": {"enabled": False}} in entries
     assert "reasoningEfforts" not in config["models"][0]
 
-
-def test_gateway_overlay_declares_reasoning_efforts_only_when_requested() -> None:
-    route = resolve_route(
-        model="qwen3.8-27b",
-        base_url="http://127.0.0.1:18001/v1",
-        api_key="k",
+    reasoning_entries = build_session_overlay(
+        route=route, instructions=None, reasoning=True, max_tokens_override=16384
     )
-    entries = build_session_overlay(route=route, instructions=None, reasoning=True)
-    provider_row = entries[0]["insert"][0]
-    efforts = provider_row["config"]["models"][0]["reasoningEfforts"]
-    assert efforts["off"] == "none"
-    assert efforts["medium"] == "medium"
-    assert efforts["xhigh"] == "xhigh"
+    reasoning_cfg = reasoning_entries[0]["insert"][0]["config"]
+    assert reasoning_cfg["defaultMaxTokens"] == 16384
+    assert reasoning_cfg["models"][0]["maxTokens"] == 16384
+    efforts = reasoning_cfg["models"][0]["reasoningEfforts"]
+    assert (efforts["off"], efforts["medium"], efforts["xhigh"]) == ("none", "medium", "xhigh")
 
 
 def test_effort_maps_onto_the_dsh_vocabulary() -> None:
@@ -489,65 +491,114 @@ def test_usage_counts_are_disjoint_in_the_harness_report() -> None:
     assert _usage_from_dsh({"inputTokens": 0}) is None
 
 
-def test_prompt_blocks_carry_inline_images_natively() -> None:
-    blocks = _split_prompt_content(
-        [
-            {"type": "input_text", "text": "look"},
-            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
-        ]
-    )
-    assert blocks[0] == {"type": "text", "text": "look"}
-    assert blocks[1] == {"type": "image", "data": "AAAA", "mimeType": "image/png"}
-
-
-def test_prompt_blocks_reject_a_remote_image_url() -> None:
-    with pytest.raises(ValueError, match="inline image bytes"):
-        _split_prompt_content([{"type": "input_image", "image_url": "https://example.com/a.png"}])
-
-
-def test_cold_rebuild_prefixes_the_transcript() -> None:
-    messages = [
-        {"role": "user", "content": "first"},
-        {"role": "assistant", "content": "answer"},
-        {"role": "user", "content": "second"},
-    ]
-    cold = build_prompt(messages, is_first_turn=True)
-    assert isinstance(cold, str)
-    assert "Conversation so far" in cold and "second" in cold
-    warm = build_prompt(messages, is_first_turn=False)
-    assert warm == "second"
-
-
-def test_a_broken_gateway_url_is_rejected_before_the_executor_is_built(
+def test_wrapper_validates_gateway_route_and_propagates_token_limits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One provider's bad URL must not take down the whole setup menu."""
+    """Wrapper rejects malformed gateway URLs and reconciles route vs per-turn token caps."""
     from omnigent.errors import OmnigentError
     from omnigent.inner import deepseek_harness
 
-    monkeypatch.setenv("HARNESS_DEEPSEEK_BASE_URL", "https://[")
-    with pytest.raises(OmnigentError):
-        deepseek_harness._build_deepseek_executor()
-    # The port is what rejects this one, and it raises later than the parse.
-    monkeypatch.setenv("HARNESS_DEEPSEEK_BASE_URL", "https://host:port/v1")
-    with pytest.raises(OmnigentError):
-        deepseek_harness._build_deepseek_executor()
-
-
-def test_a_sound_gateway_url_selects_the_mounted_route(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from omnigent.inner import deepseek_harness
+    for bad_url in ("https://[", "https://host:port/v1"):
+        monkeypatch.setenv("HARNESS_DEEPSEEK_BASE_URL", bad_url)
+        with pytest.raises(OmnigentError):
+            deepseek_harness._build_deepseek_executor()
 
     monkeypatch.setenv("HARNESS_DEEPSEEK_BASE_URL", "http://127.0.0.1:18001/v1/")
     monkeypatch.setenv("HARNESS_DEEPSEEK_MODEL", "qwen3.8-27b")
+    monkeypatch.setenv("HARNESS_DEEPSEEK_CONTEXT_WINDOW", "49152")
+    monkeypatch.setenv("HARNESS_DEEPSEEK_MAX_TOKENS", "6144")
+    monkeypatch.setenv("OMNIGENT_DSH_PATH", "/fake/dsh")
     executor = deepseek_harness._build_deepseek_executor()
-    route = executor._route  # type: ignore[attr-defined]
+    assert isinstance(executor, DeepSeekExecutor)
+    _BUILT.append(executor)
+    route = executor._route
     assert route is not None
-    # The trailing slash is trimmed, and the route is the mounted one.
     assert route.base_url == "http://127.0.0.1:18001/v1"
     assert route.mounts_provider is True
-    assert route.model == "qwen3.8-27b"
+    assert (route.model, route.context_window, route.max_tokens) == ("qwen3.8-27b", 49152, 6144)
+
+    peer1 = _ScriptedPeer(events=[_assistant(text="route cap"), _TURN_END])
+    peer2 = _ScriptedPeer(events=[_assistant(text="adapter cap"), _TURN_END], resume_ok=True)
+    peer3 = _ScriptedPeer(events=[_assistant(text="direct cap"), _TURN_END], resume_ok=True)
+
+    async def scenario() -> tuple[
+        list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]
+    ]:
+        _PEER["peer"] = peer1
+        e1 = await _collect(executor)
+        ov1 = yaml.safe_load(Path(peer1.argv[4]).read_text(encoding="utf-8"))
+        _PEER["peer"] = peer2
+        e2 = await _collect(executor, config=ExecutorConfig(extra={"max_tokens": 12288}))
+        ov2 = yaml.safe_load(Path(peer2.argv[4]).read_text(encoding="utf-8"))
+        _PEER["peer"] = peer3
+        e3 = await _collect(
+            executor,
+            config=ExecutorConfig(max_tokens=2048, extra={"max_tokens": 12288}),
+        )
+        bad = await _collect(executor, config=ExecutorConfig(extra={"max_tokens": 0}))
+        return e1, ov1, e2, ov2, e3, bad
+
+    e1, overlay1, e2, overlay2, e3, bad = _run(scenario())
+    assert "".join(e.text for e in e1 if isinstance(e, TextChunk)) == "route cap"
+    assert "".join(e.text for e in e2 if isinstance(e, TextChunk)) == "adapter cap"
+    assert "".join(e.text for e in e3 if isinstance(e, TextChunk)) == "direct cap"
+
+    init1 = next(r for r in peer1.requests if r["method"] == "initialize")
+    assert init1["params"]["maxTokens"] == 6144
+    assert overlay1[0]["insert"][0]["config"]["defaultContextWindow"] == 49152
+    assert overlay1[0]["insert"][0]["config"]["defaultMaxTokens"] == 6144
+
+    # Adapter extra["max_tokens"] overrides route cap and lifts the mounted model ceiling.
+    init2 = next(r for r in peer2.requests if r["method"] == "initialize")
+    assert init2["params"]["maxTokens"] == 12288
+    assert overlay2[0]["insert"][0]["config"]["defaultMaxTokens"] == 12288
+
+    # Direct ExecutorConfig.max_tokens wins over extra["max_tokens"].
+    init3 = next(r for r in peer3.requests if r["method"] == "initialize")
+    assert init3["params"]["maxTokens"] == 2048
+
+    assert isinstance(bad[0], ExecutorError) and bad[0].retryable is False
+
+
+def test_declared_env_passthrough_reaches_dsh_while_preserving_cleaner_denylist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wrapper -> executor -> subprocess forwards declared passthrough and strips secrets."""
+    from omnigent.inner import deepseek_harness
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
+    from omnigent.runtime.workflow import _serialize_os_env
+
+    os_spec = OSEnvSpec(
+        sandbox=OSEnvSandboxSpec(
+            type="none",
+            env_passthrough=[
+                "EXAMPLE_TOOL_TOKEN",
+                RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
+            ],
+        )
+    )
+    payload = _serialize_os_env(os_spec)
+    assert payload is not None
+    monkeypatch.setenv(deepseek_harness._ENV_OS_ENV, payload)
+    monkeypatch.setenv("OMNIGENT_DSH_PATH", "/fake/dsh")
+    monkeypatch.setenv("EXAMPLE_TOOL_TOKEN", "allowed-tool-secret")
+    monkeypatch.setenv("UNDECLARED_TOOL_TOKEN", "must-not-leak")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-host-secret")
+    monkeypatch.setenv(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, "runner-control-plane-secret")
+
+    executor = deepseek_harness._build_deepseek_executor()
+    assert isinstance(executor, DeepSeekExecutor)
+    _BUILT.append(executor)
+    peer = _ScriptedPeer(events=[_assistant(text="env ok"), _TURN_END])
+    _PEER["peer"] = peer
+    events = _run(_collect(executor))
+
+    assert isinstance(events[-1], TurnComplete)
+    assert peer.env.get("EXAMPLE_TOOL_TOKEN") == "allowed-tool-secret"
+    assert "UNDECLARED_TOOL_TOKEN" not in peer.env
+    assert "AWS_SECRET_ACCESS_KEY" not in peer.env
+    assert RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR not in peer.env
 
 
 # ── the turn, end to end against the peer ───────────────────────────────────
@@ -556,7 +607,9 @@ def test_a_sound_gateway_url_selects_the_mounted_route(
 def test_handshake_declares_both_inbound_capabilities() -> None:
     peer = _ScriptedPeer(events=[_assistant(text="hello"), _TURN_END])
     executor = _executor(peer)
-    events = _run(_collect(executor))
+    events = _run(
+        _collect(executor, config=ExecutorConfig(model=None, extra={"reasoning_effort": "high"}))
+    )
 
     initialize = next(r for r in peer.requests if r["method"] == "initialize")
     params = initialize["params"]
@@ -565,7 +618,19 @@ def test_handshake_declares_both_inbound_capabilities() -> None:
     assert params["approvalRequests"] is True
     assert params["capabilities"] == {"userQuestions": True}
     assert params["cwd"] == "/tmp"
+    assert params["reasoningEffort"] == "high"
+    assert "".join(e.text for e in events if isinstance(e, TextChunk)) == "hello"
     assert isinstance(events[-1], TurnComplete)
+
+    unspawned_peer = _ScriptedPeer(events=[])
+    bad = _run(
+        _collect(
+            _executor(unspawned_peer),
+            config=ExecutorConfig(model=None, extra={"reasoning_effort": "turbo"}),
+        )
+    )
+    assert isinstance(bad[0], ExecutorError) and bad[0].retryable is False
+    assert unspawned_peer.requests == []
 
 
 def test_reasoning_and_text_render_once_each() -> None:
@@ -638,6 +703,10 @@ def test_tool_cards_pair_on_the_harness_call_id() -> None:
                     },
                 },
             ),
+            _event(
+                "tool/call",
+                {"turn": 0, "step": 1, "callId": "call-2", "name": "bash", "arguments": "{}"},
+            ),
             _assistant(text="done"),
             _TURN_END,
         ]
@@ -645,31 +714,18 @@ def test_tool_cards_pair_on_the_harness_call_id() -> None:
     tools = [{"name": "web_search", "description": "", "parameters": {}}]
     events = _run(_collect(_executor(peer), tools=tools))
 
-    request = next(event for event in events if isinstance(event, ToolCallRequest))
-    assert request.name == "web_search"
-    assert request.args == {"query": "omnigent"}
-    assert request.metadata["call_id"] == "call-1"
-    # The bridged tool round-trips through Omnigent's dispatch, so the card is
-    # not marked as having run inside the vendor CLI.
-    assert request.metadata["internally_executed"] is False
+    requests = [event for event in events if isinstance(event, ToolCallRequest)]
+    assert len(requests) == 2
+    assert requests[0].name == "web_search"
+    assert requests[0].args == {"query": "omnigent"}
+    assert requests[0].metadata["call_id"] == "call-1"
+    # Bridged Omnigent tool vs vendor-owned built-in tool execution ownership.
+    assert requests[0].metadata["internally_executed"] is False
+    assert requests[1].name == "bash"
+    assert requests[1].metadata["internally_executed"] is True
     completion = next(event for event in events if isinstance(event, ToolCallComplete))
     assert completion.metadata["call_id"] == "call-1"
     assert completion.status is ToolCallStatus.SUCCESS
-
-
-def test_a_vendor_owned_tool_is_marked_internally_executed() -> None:
-    peer = _ScriptedPeer(
-        events=[
-            _event(
-                "tool/call",
-                {"turn": 0, "step": 0, "callId": "c", "name": "bash", "arguments": "{}"},
-            ),
-            _TURN_END,
-        ]
-    )
-    events = _run(_collect(_executor(peer)))
-    request = next(event for event in events if isinstance(event, ToolCallRequest))
-    assert request.metadata["internally_executed"] is True
 
 
 def test_a_policy_blocked_result_is_reported_as_blocked() -> None:
@@ -881,39 +937,6 @@ def test_eof_mid_turn_after_output_is_not_replay_safe() -> None:
 # ── policies, elicitation and questions ─────────────────────────────────────
 
 
-def test_approval_is_allowed_once_when_the_user_approves() -> None:
-    peer = _ScriptedPeer(
-        events=[_assistant(text="done"), _TURN_END],
-        inbound=[{"method": "approval/request", "params": {"toolName": "bash", "callId": "c"}}],
-    )
-    executor = _executor(peer)
-    asked: list[str] = []
-
-    async def elicitation(tool_name: str, _payload: dict[str, Any]) -> bool:
-        asked.append(tool_name)
-        return True
-
-    executor._elicitation_handler = elicitation  # type: ignore[assignment]
-    _run(_collect(executor))
-    assert asked == ["bash"]
-    assert peer.answers[0]["result"] == {"outcome": "allowed-once"}
-
-
-def test_approval_is_rejected_when_the_user_declines() -> None:
-    peer = _ScriptedPeer(
-        events=[_assistant(text="done"), _TURN_END],
-        inbound=[{"method": "approval/request", "params": {"toolName": "bash"}}],
-    )
-    executor = _executor(peer)
-
-    async def elicitation(_tool_name: str, _payload: dict[str, Any]) -> bool:
-        return False
-
-    executor._elicitation_handler = elicitation  # type: ignore[assignment]
-    _run(_collect(executor))
-    assert peer.answers[0]["result"] == {"outcome": "rejected"}
-
-
 def _real_policy_evaluator(
     verdict: str, *, reason: str = "", seen: list[tuple[str, dict[str, Any]]] | None = None
 ) -> Any:
@@ -969,78 +992,75 @@ def test_a_denying_policy_rejects_without_asking_the_user() -> None:
 
 
 def test_approval_forwards_observed_tool_arguments_to_policy_and_card() -> None:
-    peer = _ScriptedPeer(
-        events=[
-            _event(
-                "tool/call",
+    for approved, expected_outcome in ((True, "allowed-once"), (False, "rejected")):
+        peer = _ScriptedPeer(
+            events=[
+                _event(
+                    "tool/call",
+                    {
+                        "callId": "c1",
+                        "name": "bash",
+                        "arguments": '{"command":"rm -rf /tmp/x"}',
+                    },
+                ),
                 {
-                    "callId": "c1",
-                    "name": "bash",
-                    "arguments": '{"command":"rm -rf /tmp/x"}',
+                    "inbound": "approval/request",
+                    "params": {"callId": "c1", "toolName": "bash", "reason": "shell access"},
                 },
-            ),
-            {
-                "inbound": "approval/request",
-                "params": {"callId": "c1", "toolName": "bash", "reason": "shell access"},
-            },
-            _event(
-                "tool/result",
-                {"message": {"toolCallId": "c1", "isError": False, "content": "ok"}},
-            ),
-            _assistant(text="done"),
-            _TURN_END,
+                _event(
+                    "tool/result",
+                    {"message": {"toolCallId": "c1", "isError": not approved, "content": "ok"}},
+                ),
+                _assistant(text="done"),
+                _TURN_END,
+            ]
+        )
+        executor = _executor(peer)
+        seen_policy: list[tuple[str, dict[str, Any]]] = []
+        seen_card: list[tuple[str, dict[str, Any]]] = []
+
+        async def elicitation(
+            tool_name: str,
+            payload: dict[str, Any],
+            decision: bool = approved,
+            sink: list[tuple[str, dict[str, Any]]] = seen_card,
+        ) -> bool:
+            sink.append((tool_name, payload))
+            return decision
+
+        executor._policy_evaluator = _real_policy_evaluator("ASK", seen=seen_policy)  # type: ignore[attr-defined]
+        executor._elicitation_handler = elicitation  # type: ignore[assignment]
+        _run(_collect(executor))
+
+        assert seen_policy == [
+            ("PHASE_TOOL_CALL", {"name": "bash", "arguments": {"command": "rm -rf /tmp/x"}})
         ]
-    )
-    executor = _executor(peer)
-    seen_policy: list[tuple[str, dict[str, Any]]] = []
-    seen_card: list[tuple[str, dict[str, Any]]] = []
-
-    async def elicitation(tool_name: str, payload: dict[str, Any]) -> bool:
-        seen_card.append((tool_name, payload))
-        return True
-
-    executor._policy_evaluator = _real_policy_evaluator("ASK", seen=seen_policy)  # type: ignore[attr-defined]
-    executor._elicitation_handler = elicitation  # type: ignore[assignment]
-    _run(_collect(executor))
-
-    assert seen_policy == [
-        ("PHASE_TOOL_CALL", {"name": "bash", "arguments": {"command": "rm -rf /tmp/x"}})
-    ]
-    assert seen_card == [
-        ("bash", {"command": "rm -rf /tmp/x", "call_id": "c1", "reason": "shell access"})
-    ]
-    assert peer.answers[0]["result"] == {"outcome": "allowed-once"}
-    assert executor._observed_tool_args == {}
-
-
-def test_policy_ask_without_elicitation_handler_rejects_immediately() -> None:
-    peer = _ScriptedPeer(
-        events=[
-            _event(
-                "tool/call",
-                {"callId": "c1", "name": "bash", "arguments": '{"command":"ls"}'},
-            ),
-            {"inbound": "approval/request", "params": {"callId": "c1", "toolName": "bash"}},
-            _assistant(text="done"),
-            _TURN_END,
+        assert seen_card == [
+            ("bash", {"command": "rm -rf /tmp/x", "call_id": "c1", "reason": "shell access"})
         ]
-    )
-    executor = _executor(peer)
-    executor._policy_evaluator = _real_policy_evaluator("ASK")  # type: ignore[attr-defined]
-    _run(_collect(executor))
-
-    assert peer.answers[0]["result"] == {"outcome": "rejected"}
-    assert executor._observed_tool_args == {}
+        assert peer.answers[0]["result"] == {"outcome": expected_outcome}
+        assert executor._observed_tool_args == {}
 
 
 def test_approval_fails_closed_without_a_way_to_ask() -> None:
-    peer = _ScriptedPeer(
-        events=[_assistant(text="done"), _TURN_END],
-        inbound=[{"method": "approval/request", "params": {"toolName": "bash"}}],
-    )
-    _run(_collect(_executor(peer)))
-    # Only allowed-once permits the operation, so an unanswerable ask is a no.
-    assert peer.answers[0]["result"] == {"outcome": "rejected"}
+    for use_ask_policy in (False, True):
+        peer = _ScriptedPeer(
+            events=[
+                _event(
+                    "tool/call",
+                    {"callId": "c1", "name": "bash", "arguments": '{"command":"ls"}'},
+                ),
+                {"inbound": "approval/request", "params": {"callId": "c1", "toolName": "bash"}},
+                _assistant(text="done"),
+                _TURN_END,
+            ]
+        )
+        executor = _executor(peer)
+        if use_ask_policy:
+            executor._policy_evaluator = _real_policy_evaluator("ASK")  # type: ignore[attr-defined]
+        _run(_collect(executor))
+        assert peer.answers[0]["result"] == {"outcome": "rejected"}
+        assert executor._observed_tool_args == {}
 
 
 def _adapter_question_handler(elicit_result: Any) -> Any:
@@ -1137,74 +1157,109 @@ def test_a_repeated_request_id_is_refused() -> None:
 # ── session lifecycle ───────────────────────────────────────────────────────
 
 
-def test_a_resumable_session_skips_the_transcript_replay() -> None:
-    history = [
-        {"role": "user", "content": "first", "session_id": "s1"},
-        {"role": "assistant", "content": "answer", "session_id": "s1"},
-        {"role": "user", "content": "second", "session_id": "s1"},
-    ]
-    peer = _ScriptedPeer(events=[_assistant(text="warm ok"), _TURN_END], resume_ok=True)
-    executor = _executor(peer)
-    # A stored vendor session id is what makes the next turn warm.
-    executor._session_states["s1"] = _DeepSeekSessionState(dsh_session_id="stored-session")
-    events = _run(_collect(executor, messages=history))
-    prompt = next(r for r in peer.requests if r["method"] == "session/prompt")
-    blocks = prompt["params"]["contentBlocks"]
-    assert blocks[0]["text"] == "second"
-    assert "".join(e.text for e in events if isinstance(e, TextChunk)) == "warm ok"
-    assert isinstance(events[-1], TurnComplete)
-
-
 def test_a_declined_resume_rebuilds_the_conversation_cold() -> None:
     history = [
         {"role": "user", "content": "first", "session_id": "s1"},
         {"role": "assistant", "content": "answer", "session_id": "s1"},
         {"role": "user", "content": "second", "session_id": "s1"},
     ]
-    peer = _ScriptedPeer(events=[_assistant(text="cold ok"), _TURN_END], resume_ok=False)
-    executor = _executor(peer)
-    executor._session_states["s1"] = _DeepSeekSessionState(dsh_session_id="gone")
-    events = _run(_collect(executor, messages=history))
-    prompt = next(r for r in peer.requests if r["method"] == "session/prompt")
-    text = prompt["params"]["contentBlocks"][0]["text"]
+    # Warm resume suppresses cold transcript replay.
+    warm_peer = _ScriptedPeer(events=[_assistant(text="warm ok"), _TURN_END], resume_ok=True)
+    warm_executor = _executor(warm_peer)
+    warm_executor._session_states["s1"] = _DeepSeekSessionState(dsh_session_id="stored-session")
+    warm_events = _run(_collect(warm_executor, messages=history))
+    warm_prompt = next(r for r in warm_peer.requests if r["method"] == "session/prompt")
+    assert warm_prompt["params"]["contentBlocks"][0]["text"] == "second"
+    assert "".join(e.text for e in warm_events if isinstance(e, TextChunk)) == "warm ok"
+    assert isinstance(warm_events[-1], TurnComplete)
+
+    # Declined resume falls back cleanly to a cold transcript rebuild.
+    cold_peer = _ScriptedPeer(events=[_assistant(text="cold ok"), _TURN_END], resume_ok=False)
+    cold_executor = _executor(cold_peer)
+    cold_executor._session_states["s1"] = _DeepSeekSessionState(dsh_session_id="gone")
+    cold_events = _run(_collect(cold_executor, messages=history))
+    cold_prompt = next(r for r in cold_peer.requests if r["method"] == "session/prompt")
+    text = cold_prompt["params"]["contentBlocks"][0]["text"]
     assert "Conversation so far" in text and "first" in text and "second" in text
-    assert "".join(e.text for e in events if isinstance(e, TextChunk)) == "cold ok"
-    assert isinstance(events[-1], TurnComplete)
+    assert "".join(e.text for e in cold_events if isinstance(e, TextChunk)) == "cold ok"
+    assert isinstance(cold_events[-1], TurnComplete)
 
 
 def test_a_followup_reaches_the_live_session() -> None:
+    """Follow-ups steer active turns across pre-ack idle, reject post-idle, and isolate Turn 2."""
     peer = _ScriptedPeer(events=[_assistant(text="working")], go_idle=False)
     executor = _executor(peer)
 
-    async def scenario() -> tuple[bool, list[Any]]:
-        collected: list[Any] = []
-        turn_active = asyncio.Event()
+    async def scenario() -> tuple[bool, bool, bool, list[Any], list[Any]]:
+        turn1_events: list[Any] = []
+        working_seen = asyncio.Event()
+        steered_seen = asyncio.Event()
 
-        async def consume() -> None:
+        async def consume_turn1() -> None:
             async for event in executor.run_turn(
-                [{"role": "user", "content": "start", "session_id": "s1"}], [], "prompt", None
+                [{"role": "user", "content": "start", "session_id": "s1"}],
+                [],
+                "You are a test agent.",
+                None,
             ):
-                collected.append(event)
+                turn1_events.append(event)
                 if isinstance(event, TextChunk) and event.text == "working":
-                    turn_active.set()
+                    working_seen.set()
+                elif isinstance(event, TextChunk) and event.text == "steered ok":
+                    steered_seen.set()
 
-        task = asyncio.create_task(consume())
-        await asyncio.wait_for(turn_active.wait(), timeout=2.0)
-        peer._events = [_assistant(text="steered ok"), _TURN_END]
+        task = asyncio.create_task(consume_turn1())
+        await asyncio.wait_for(working_seen.wait(), timeout=2.0)
+
+        # 1. Normal mid-turn follow-up before any idle frame.
+        peer._events = [_assistant(text="steered ok")]
+        peer._go_idle = False
+        enqueued_mid = await executor.enqueue_session_message("s1", "also check the lint")
+        await asyncio.wait_for(steered_seen.wait(), timeout=2.0)
+
+        # 2. Boundary follow-up: peer emits an idle frame right before acknowledging
+        #    the accepted follow-up prompt; Turn 1 must keep streaming until the
+        #    follow-up's own terminal idle arrives.
+        peer._events = [_assistant(text="boundary ok"), _TURN_END]
         peer._go_idle = True
-        enqueued = await executor.enqueue_session_message("s1", "also check the lint")
+        peer.emit_idle_before_prompt_ack = True
+        enqueued_boundary = await executor.enqueue_session_message("s1", "before final idle")
         await asyncio.wait_for(task, timeout=2.0)
-        return enqueued, collected
 
-    enqueued, events = _run(scenario())
-    assert enqueued is True
+        # 3. Once Turn 1 has committed its final idle, enqueue refuses new messages
+        #    so ExecutorAdapter holds them for the next explicit run_turn call.
+        enqueued_after_idle = await executor.enqueue_session_message("s1", "after idle")
+
+        # 4. Subsequent Turn 2 gets only its own prompt and outputs.
+        peer._events = [_assistant(text="turn two reply"), _TURN_END]
+        peer._go_idle = True
+        turn2_events = await _collect(
+            executor,
+            messages=[
+                {"role": "user", "content": "start", "session_id": "s1"},
+                {"role": "assistant", "content": "boundary ok", "session_id": "s1"},
+                {"role": "user", "content": "second turn prompt", "session_id": "s1"},
+            ],
+        )
+        return enqueued_mid, enqueued_boundary, enqueued_after_idle, turn1_events, turn2_events
+
+    enq_mid, enq_boundary, enq_after_idle, turn1_events, turn2_events = _run(scenario())
+    assert (enq_mid, enq_boundary, enq_after_idle) == (True, True, False)
     prompts = [r for r in peer.requests if r["method"] == "session/prompt"]
     assert [p["params"]["contentBlocks"][0]["text"] for p in prompts] == [
         "start",
         "also check the lint",
+        "before final idle",
+        "second turn prompt",
     ]
-    assert [e.text for e in events if isinstance(e, TextChunk)] == ["working", "steered ok"]
-    assert isinstance(events[-1], TurnComplete)
+    assert [e.text for e in turn1_events if isinstance(e, TextChunk)] == [
+        "working",
+        "steered ok",
+        "boundary ok",
+    ]
+    assert isinstance(turn1_events[-1], TurnComplete)
+    assert [e.text for e in turn2_events if isinstance(e, TextChunk)] == ["turn two reply"]
+    assert isinstance(turn2_events[-1], TurnComplete)
 
 
 def test_followup_translates_inline_images_and_rejects_remote_urls() -> None:
@@ -1213,7 +1268,7 @@ def test_followup_translates_inline_images_and_rejects_remote_urls() -> None:
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.server.schemas import CreateResponseRequest, InjectionConsumedEvent
 
-    peer = _ScriptedPeer(events=[_assistant(text="ok"), _TURN_END])
+    peer = _ScriptedPeer(events=[_assistant(text="ok")], go_idle=False)
     executor = _executor(peer)
     assert executor.preserves_message_content_blocks() is True
     adapter = ExecutorAdapter(executor_factory=lambda: executor, session_key="s1")
@@ -1235,8 +1290,24 @@ def test_followup_translates_inline_images_and_rejects_remote_urls() -> None:
         def emit(self, event: Any) -> None:
             self.emitted.append(event)
 
-    async def scenario() -> list[Any]:
-        await _collect(executor)
+    async def scenario() -> tuple[list[Any], list[Any]]:
+        turn_started = asyncio.Event()
+        turn_events: list[Any] = []
+
+        async def consume() -> None:
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hi", "session_id": "s1"}],
+                [],
+                "You are a test agent.",
+                None,
+            ):
+                turn_events.append(event)
+                if isinstance(event, TextChunk):
+                    turn_started.set()
+
+        task = asyncio.create_task(consume())
+        await asyncio.wait_for(turn_started.wait(), timeout=2.0)
+
         ctx = _QueueCtx(
             [
                 CreateResponseRequest(
@@ -1291,13 +1362,40 @@ def test_followup_translates_inline_images_and_rejects_remote_urls() -> None:
                 ),
             ]
         )
+        # Keep the turn active across both accepted follow-ups, then push terminal idle.
+        peer._events = []
+        peer._go_idle = False
         await adapter._watch_injections(ctx, executor)  # type: ignore[arg-type]
-        return ctx.emitted
+        assert peer._session_id is not None
+        peer.stdout.push(
+            {
+                "jsonrpc": "2.0",
+                "method": "session.status",
+                "params": {"sessionId": peer._session_id, "status": "idle"},
+            }
+        )
+        await asyncio.wait_for(task, timeout=2.0)
 
-    emitted = _run(scenario())
+        remote_turn = await _collect(
+            executor,
+            messages=[
+                {
+                    "role": "user",
+                    "session_id": "s1",
+                    "content": [
+                        {"type": "input_image", "image_url": "https://example.com/remote.png"}
+                    ],
+                }
+            ],
+        )
+        return ctx.emitted, remote_turn
+
+    emitted, remote_turn = _run(scenario())
     consumed_ids = [e.injection_id for e in emitted if isinstance(e, InjectionConsumedEvent)]
     # Both inline-image injections were consumed; the remote URL injection was refused.
     assert consumed_ids == ["inj_text_img", "inj_img_only"]
+    assert isinstance(remote_turn[-1], ExecutorError)
+    assert "inline image bytes" in remote_turn[-1].message
 
     prompts = [r for r in peer.requests if r["method"] == "session/prompt"]
     assert len(prompts) == 3  # initial turn + 2 accepted injections
@@ -1408,57 +1506,3 @@ def test_the_overlay_handed_to_dsh_is_loadable_yaml(tmp_path: Path) -> None:
     assert peer.env["DSH_HOME"].endswith("dsh-home")
     assert (Path(peer.env["DSH_HOME"]) / "credentials.json").is_symlink()
     _run(executor.close())
-
-
-def test_reasoning_effort_reaches_the_handshake() -> None:
-    peer = _ScriptedPeer(events=[_assistant(text="ok"), _TURN_END])
-    config = ExecutorConfig(model=None, extra={"reasoning_effort": "high"})
-    _run(_collect(_executor(peer), config=config))
-    initialize = next(r for r in peer.requests if r["method"] == "initialize")
-    assert initialize["params"]["reasoningEffort"] == "high"
-
-
-def test_changing_reasoning_effort_rehandshakes_and_resumes_warm() -> None:
-    first_peer = _ScriptedPeer(events=[_assistant(text="one"), _TURN_END])
-    second_peer = _ScriptedPeer(events=[_assistant(text="two"), _TURN_END], resume_ok=True)
-    route = resolve_route(
-        model="omnigent-gateway-model",
-        base_url="http://127.0.0.1:18001/v1",
-        api_key="k",
-    )
-    executor = _executor(first_peer, route=route)
-
-    async def scenario() -> None:
-        await _collect(
-            executor,
-            messages=[{"role": "user", "content": "first", "session_id": "s1"}],
-            config=ExecutorConfig(model=None, extra={"reasoning_effort": "medium"}),
-        )
-        _PEER["peer"] = second_peer
-        await _collect(
-            executor,
-            messages=[
-                {"role": "user", "content": "first", "session_id": "s1"},
-                {"role": "assistant", "content": "one", "session_id": "s1"},
-                {"role": "user", "content": "second", "session_id": "s1"},
-            ],
-            config=ExecutorConfig(model=None, extra={"reasoning_effort": "high"}),
-        )
-
-    _run(scenario())
-    first_init = next(r for r in first_peer.requests if r["method"] == "initialize")
-    assert first_init["params"]["reasoningEffort"] == "medium"
-    second_init = next(r for r in second_peer.requests if r["method"] == "initialize")
-    assert second_init["params"]["reasoningEffort"] == "high"
-    assert any(r["method"] == "session/resume" for r in second_peer.requests)
-    prompt = next(r for r in second_peer.requests if r["method"] == "session/prompt")
-    assert prompt["params"]["contentBlocks"][0]["text"] == "second"
-
-
-def test_an_unknown_effort_fails_the_turn_without_spawning() -> None:
-    peer = _ScriptedPeer(events=[])
-    config = ExecutorConfig(model=None, extra={"reasoning_effort": "turbo"})
-    events = _run(_collect(_executor(peer), config=config))
-    assert isinstance(events[0], ExecutorError)
-    assert events[0].retryable is False
-    assert peer.requests == []

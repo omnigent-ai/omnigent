@@ -1435,6 +1435,8 @@ async def create_chat_completion(
     finish_reason = "tool_calls" if cc_tool_calls else "stop"
     content = qr.chat_content if qr.chat_content is not None else text or None
     cc_message: dict[str, object] = {"role": "assistant", "content": content}
+    if qr.thinking:
+        cc_message["reasoning_content"] = qr.thinking
     if cc_tool_calls:
         cc_message["tool_calls"] = cc_tool_calls
     resp_id = _response_id()
@@ -1458,6 +1460,8 @@ async def create_chat_completion(
     }
     if parsed.get("stream"):
         delta: dict[str, object] = {"role": "assistant", "content": content}
+        if qr.thinking:
+            delta["reasoning_content"] = qr.thinking
         if cc_tool_calls:
             delta["tool_calls"] = [{"index": i, **tc} for i, tc in enumerate(cc_tool_calls)]
         chunk = {

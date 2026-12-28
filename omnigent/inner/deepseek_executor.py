@@ -64,7 +64,7 @@ import yaml
 from omnigent._platform import resolve_cli_binary
 from omnigent.inner._acp_omnigent_mcp import OmnigentAcpMcp
 from omnigent.inner._subprocess_lifecycle import close_subprocess_transport, terminate_subprocess
-from omnigent.inner.agent_env import clean_agent_env
+from omnigent.inner.agent_env import clean_agent_env, declared_passthrough
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import (
     CompactionComplete,
@@ -133,6 +133,7 @@ _COMPACTION_MAX_HEADROOM_TOKENS = 16384
 
 _DEFAULT_CONTEXT_WINDOW = 131072
 _DEFAULT_MAX_TOKENS = 32768
+_UNSET_CONFIG_MAX_TOKENS = ExecutorConfig.max_tokens
 
 #: ``deepseek-official`` accepts off | low | high | max. Omnigent's OpenAI
 #: vocabulary is wider, so rungs resolve downward on the official route: asking
@@ -276,6 +277,7 @@ class DeepSeekRoute:
     wire_api: str = "openai-completions"
     context_window: int = _DEFAULT_CONTEXT_WINDOW
     max_tokens: int = _DEFAULT_MAX_TOKENS
+    configured_max_tokens: int | None = None
 
     @property
     def mounts_provider(self) -> bool:
@@ -294,6 +296,7 @@ class DeepSeekRoute:
             wire_api=self.wire_api,
             context_window=self.context_window,
             max_tokens=self.max_tokens,
+            configured_max_tokens=self.configured_max_tokens,
         )
 
 
@@ -307,6 +310,8 @@ def resolve_route(
     max_tokens: int | None = None,
 ) -> DeepSeekRoute:
     """Pick the model route from what the spawn environment carries."""
+    explicit_context = context_window if context_window and context_window > 0 else None
+    explicit_max_tokens = max_tokens if max_tokens and max_tokens > 0 else None
     if base_url:
         return DeepSeekRoute(
             provider=_GATEWAY_PROVIDER,
@@ -314,10 +319,45 @@ def resolve_route(
             base_url=base_url,
             api_key=api_key,
             wire_api=wire_api or "openai-completions",
-            context_window=context_window or _DEFAULT_CONTEXT_WINDOW,
-            max_tokens=max_tokens or _DEFAULT_MAX_TOKENS,
+            context_window=explicit_context or _DEFAULT_CONTEXT_WINDOW,
+            max_tokens=explicit_max_tokens or _DEFAULT_MAX_TOKENS,
+            configured_max_tokens=explicit_max_tokens,
         )
-    return DeepSeekRoute(provider=_OFFICIAL_PROVIDER, model=model or _OFFICIAL_MODEL)
+    return DeepSeekRoute(
+        provider=_OFFICIAL_PROVIDER,
+        model=model or _OFFICIAL_MODEL,
+        context_window=explicit_context or _DEFAULT_CONTEXT_WINDOW,
+        max_tokens=explicit_max_tokens or _DEFAULT_MAX_TOKENS,
+        configured_max_tokens=explicit_max_tokens,
+    )
+
+
+def _resolve_turn_max_tokens(config: ExecutorConfig | None, route: DeepSeekRoute) -> int | None:
+    """Resolve per-turn ``initialize.maxTokens`` with explicit precedence.
+
+    Precedence: explicit non-default ``config.max_tokens`` ->
+    ``config.extra["max_tokens"]`` (set by :class:`ExecutorAdapter` from
+    ``request.max_output_tokens``) -> ``route.configured_max_tokens`` (from
+    ``HARNESS_DEEPSEEK_MAX_TOKENS`` or provider ``max_output_tokens``) ->
+    ``None`` (defer to the route/catalog cap).
+    """
+    raw: object = None
+    if config is not None:
+        if config.max_tokens is not None and config.max_tokens != _UNSET_CONFIG_MAX_TOKENS:
+            raw = config.max_tokens
+        elif config.extra and config.extra.get("max_tokens") is not None:
+            raw = config.extra.get("max_tokens")
+    if raw is None:
+        return route.configured_max_tokens
+    if isinstance(raw, bool):
+        raise ValueError(f"max_tokens must be a positive integer, got {raw!r}")
+    try:
+        limit = int(cast(Any, raw))  # type: ignore[explicit-any]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"max_tokens must be a positive integer, got {raw!r}") from exc
+    if limit <= 0:
+        raise ValueError(f"max_tokens must be a positive integer, got {raw!r}")
+    return limit
 
 
 def _compaction_headroom(context_window: int) -> int:
@@ -332,6 +372,7 @@ def build_session_overlay(
     mcp_servers: Sequence[_JsonObject] = (),
     disable_tool_plugins: bool = True,
     reasoning: bool = False,
+    max_tokens_override: int | None = None,
 ) -> list[_JsonObject]:
     """Build the ``--patch`` overlay entries for one session.
 
@@ -349,15 +390,22 @@ def build_session_overlay(
         skills.
     :param reasoning: Whether an explicit reasoning effort was requested, so a
         mounted gateway model declares ``reasoningEfforts`` for ``initialize``.
+    :param max_tokens_override: Per-turn ``maxTokens`` cap, lifting the mounted
+        gateway model ceiling when larger than ``route.max_tokens``.
     """
     entries: list[_JsonObject] = []
     inserts: list[_JsonObject] = []
 
     if route.mounts_provider:
+        route_max_tokens = (
+            max(route.max_tokens, max_tokens_override)
+            if max_tokens_override is not None
+            else route.max_tokens
+        )
         model_entry: _JsonObject = {
             "id": route.model,
             "contextWindow": route.context_window,
-            "maxTokens": route.max_tokens,
+            "maxTokens": route_max_tokens,
             "input": ["text", "image"],
         }
         if reasoning:
@@ -373,7 +421,7 @@ def build_session_overlay(
                     "api": route.wire_api,
                     "baseURL": route.base_url,
                     "defaultContextWindow": route.context_window,
-                    "defaultMaxTokens": route.max_tokens,
+                    "defaultMaxTokens": route_max_tokens,
                     "models": [model_entry],
                 },
             }
@@ -699,8 +747,8 @@ class _DeepSeekRpcSession:
     question_handler: Callable[[_JsonObject], Awaitable[_JsonObject]] | None = None
     event_observer: Callable[[_JsonObject], None] | None = None
     process: Any = None  # type: ignore[explicit-any]
-    _events: asyncio.Queue[_JsonObject | None] = field(default_factory=asyncio.Queue)
-    _pending: dict[str, asyncio.Future[_JsonObject]] = field(default_factory=dict)
+    _events: asyncio.Queue[tuple[int, _JsonObject] | None] = field(default_factory=asyncio.Queue)
+    _pending: dict[str, asyncio.Future[tuple[int, _JsonObject]]] = field(default_factory=dict)
     _stdin_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     _read_task: asyncio.Task[None] | None = None
     _stderr_task: asyncio.Task[None] | None = None
@@ -711,6 +759,7 @@ class _DeepSeekRpcSession:
     _tmp_dir: str | None = None
     _progress_seen: bool = False
     _prompt_transmitted: bool = False
+    _rx_seq: int = 0
 
     def mark_turn_start(self) -> None:
         """Reset per-turn delivery markers before sending a new prompt."""
@@ -742,8 +791,10 @@ class _DeepSeekRpcSession:
         self._stderr_task = asyncio.create_task(self._stderr_reader())
 
     # ── wire ────────────────────────────────────────────────────────────────
-    async def request(self, method: str, params: _JsonObject | None = None) -> _JsonObject:
-        """Send a request and await its correlated response."""
+    async def request_with_seq(
+        self, method: str, params: _JsonObject | None = None
+    ) -> tuple[int, _JsonObject]:
+        """Send a request and await its correlated response and wire sequence."""
         is_prompt = method == "session/prompt"
         if self._transport_error is not None:
             raise HarnessTransportClosed(
@@ -751,14 +802,15 @@ class _DeepSeekRpcSession:
                 replay_safe=not self._prompt_transmitted,
             )
         request_id = uuid.uuid4().hex
-        future: asyncio.Future[_JsonObject] = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[tuple[int, _JsonObject]] = loop.create_future()
         self._pending[request_id] = future
         payload: _JsonObject = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
             payload["params"] = params
         try:
             await self._send(payload, marks_prompt=is_prompt)
-            response = await future
+            ack_seq, response = await future
         finally:
             self._pending.pop(request_id, None)
             if not future.done():
@@ -769,7 +821,12 @@ class _DeepSeekRpcSession:
         if error:
             raise RuntimeError(f"dsh {method} failed: {error}")
         result = response.get("result")
-        return result if isinstance(result, dict) else {}
+        return ack_seq, result if isinstance(result, dict) else {}
+
+    async def request(self, method: str, params: _JsonObject | None = None) -> _JsonObject:
+        """Send a request and await its correlated response."""
+        _, result = await self.request_with_seq(method, params)
+        return result
 
     async def _send(self, payload: _JsonObject, *, marks_prompt: bool = False) -> None:
         process = self.process
@@ -853,11 +910,13 @@ class _DeepSeekRpcSession:
                     continue
                 if not isinstance(message, dict):
                     continue
+                self._rx_seq += 1
+                rx_seq = self._rx_seq
                 if "id" in message and "method" not in message:
                     self._progress_seen = True
                     future = self._pending.pop(str(message["id"]), None)
                     if future is not None and not future.done():
-                        future.set_result(message)
+                        future.set_result((rx_seq, message))
                     continue
                 if "id" in message and "method" in message:
                     task = asyncio.create_task(self._handle_server_request(message))
@@ -870,7 +929,7 @@ class _DeepSeekRpcSession:
                         self.event_observer(message)
                     except Exception as exc:  # noqa: BLE001 — observer must not drop transport
                         logger.debug("DeepSeekExecutor: event observer failed: %s", exc)
-                await self._events.put(message)
+                await self._events.put((rx_seq, message))
         except asyncio.CancelledError:
             self._note_closed("dsh transport cancelled")
             raise
@@ -938,12 +997,19 @@ class _DeepSeekRpcSession:
             await self._respond_error(request_id, -32603, describe_exception(exc))
 
     # ── consumption ─────────────────────────────────────────────────────────
-    async def next_event(self, timeout: float = _TURN_IDLE_TIMEOUT_S) -> _JsonObject | None:
-        """The next notification, or ``None`` on EOF or idle timeout."""
+    async def next_event_with_seq(
+        self, timeout: float = _TURN_IDLE_TIMEOUT_S
+    ) -> tuple[int, _JsonObject] | None:
+        """The next notification with its wire sequence, or ``None`` on EOF/timeout."""
         try:
             return await asyncio.wait_for(self._events.get(), timeout=timeout)
         except TimeoutError:
             return None
+
+    async def next_event(self, timeout: float = _TURN_IDLE_TIMEOUT_S) -> _JsonObject | None:
+        """The next notification, or ``None`` on EOF or idle timeout."""
+        stamped = await self.next_event_with_seq(timeout=timeout)
+        return None if stamped is None else stamped[1]
 
     def at_eof(self) -> bool:
         """Whether the transport is finished, as opposed to merely idle."""
@@ -1002,9 +1068,17 @@ class _DeepSeekSessionState:
     provider: str | None = None
     model: str | None = None
     effort: str | None = None
+    max_tokens: int | None = None
     dsh_session_id: str | None = None
     has_prompted: bool = False
     abort_requested: bool = False
+    turn_active: bool = False
+    last_prompt_ack_seq: int = 0
+    in_flight_followups: int = 0
+    followups_settled: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def __post_init__(self) -> None:
+        self.followups_settled.set()
 
 
 class DeepSeekExecutor(Executor):
@@ -1034,6 +1108,7 @@ class DeepSeekExecutor(Executor):
         session_factory: Callable[[], _DeepSeekRpcSession] | None = None,
     ) -> None:
         reject_unsupported_harness_sandbox(os_env, "DeepSeek")
+        self._os_env = os_env
         self._dsh_path = dsh_path
         self._cwd = cwd
         self._env = dict(env) if env is not None else None
@@ -1099,6 +1174,7 @@ class DeepSeekExecutor(Executor):
         try:
             extra = (config.extra or {}) if config else {}
             effort = _effort_for_dsh(extra.get("reasoning_effort"), gateway=route.mounts_provider)
+            max_tokens = _resolve_turn_max_tokens(config, route)
         except ValueError as exc:
             yield ExecutorError(message=str(exc), retryable=False)
             return
@@ -1109,7 +1185,7 @@ class DeepSeekExecutor(Executor):
                 route=route,
                 tools=tools,
                 effort=effort,
-                max_tokens=config.max_tokens if config else None,
+                max_tokens=max_tokens,
             )
         except ImportError:
             raise
@@ -1143,14 +1219,17 @@ class DeepSeekExecutor(Executor):
         # parked belongs to this turn.
         consumed_abort = state.abort_requested
         state.abort_requested = False
+        state.turn_active = True
         rpc.mark_turn_start()
         try:
-            await rpc.request(
+            ack_seq, _ = await rpc.request_with_seq(
                 "session/prompt",
                 {"sessionId": state.dsh_session_id, "contentBlocks": blocks},
             )
+            state.last_prompt_ack_seq = max(state.last_prompt_ack_seq, ack_seq)
             state.has_prompted = True
         except Exception as exc:  # noqa: BLE001 — delivery boundary
+            state.turn_active = False
             if consumed_abort and not state.abort_requested:
                 state.abort_requested = True
             undelivered = isinstance(exc, HarnessTransportClosed) and exc.replay_safe
@@ -1184,8 +1263,8 @@ class DeepSeekExecutor(Executor):
 
         try:
             while True:
-                frame = await rpc.next_event()
-                if frame is None:
+                stamped = await rpc.next_event_with_seq()
+                if stamped is None:
                     if rpc.at_eof():
                         error = rpc.transport_error
                         self._evict(session_key, rpc)
@@ -1198,6 +1277,7 @@ class DeepSeekExecutor(Executor):
                         )
                         return
                     continue
+                frame_seq, frame = stamped
 
                 method = str(frame.get("method") or "")
                 params = frame.get("params")
@@ -1210,6 +1290,13 @@ class DeepSeekExecutor(Executor):
                         params.get("sessionId") == state.dsh_session_id
                         and params.get("status") == "idle"
                     ):
+                        if state.in_flight_followups > 0:
+                            await state.followups_settled.wait()
+                        if frame_seq < state.last_prompt_ack_seq:
+                            # Emitted before an accepted follow-up prompt woke the
+                            # session again; wait for the follow-up's own idle.
+                            continue
+                        state.turn_active = False
                         await rpc.drain_inbound_requests()
                         break
                     continue
@@ -1322,6 +1409,7 @@ class DeepSeekExecutor(Executor):
                         turn_error = None
                     continue
         finally:
+            state.turn_active = False
             session_calls = self._observed_session_calls.pop(state.dsh_session_id or "", set())
             for call_id in (*observed, *session_calls):
                 self._observed_tool_args.pop(call_id, None)
@@ -1397,6 +1485,7 @@ class DeepSeekExecutor(Executor):
             and state.provider == route.provider
             and state.model == route.model
             and state.effort == effort
+            and state.max_tokens == max_tokens
         ):
             return state, rpc, not state.has_prompted
         if rpc is not None:
@@ -1413,7 +1502,11 @@ class DeepSeekExecutor(Executor):
                 "Install it with: npm install -g @deepseek-ai/dsh"
             )
 
-        env = dict(self._env) if self._env is not None else _clean_dsh_env()
+        env = (
+            dict(self._env)
+            if self._env is not None
+            else _clean_dsh_env(declared_passthrough(self._os_env))
+        )
         if route.mounts_provider:
             # pi-ai reads its key from the environment even for a keyless
             # endpoint, so an empty route still gets a placeholder.
@@ -1434,6 +1527,7 @@ class DeepSeekExecutor(Executor):
             instructions=system_prompt or None,
             mcp_servers=mcp_server_rows(self._mcp_servers(tools)),
             reasoning=effort is not None,
+            max_tokens_override=max_tokens,
         )
         overlay_path = _write_overlay(tmp_dir, overlay)
         try:
@@ -1476,6 +1570,7 @@ class DeepSeekExecutor(Executor):
         state.provider = route.provider
         state.model = route.model
         state.effort = effort
+        state.max_tokens = max_tokens
         state.has_prompted = False
         resumed = await self._resume_if_stored(session, state)
         return state, session, not resumed
@@ -1650,7 +1745,12 @@ class DeepSeekExecutor(Executor):
     async def enqueue_session_message(self, session_key: str, content: object) -> bool:
         """Queue a mid-turn message; ``dsh`` runs it as its own later turn."""
         state = self._session_states.get(session_key)
-        if state is None or state.rpc is None or state.dsh_session_id is None:
+        if (
+            state is None
+            or not state.turn_active
+            or state.rpc is None
+            or state.dsh_session_id is None
+        ):
             return False
         if not isinstance(content, (str, Sequence)):
             return False
@@ -1661,18 +1761,28 @@ class DeepSeekExecutor(Executor):
             return False
         if not blocks:
             return False
+        state.in_flight_followups += 1
+        state.followups_settled.clear()
         try:
-            await state.rpc.request(
+            if not state.turn_active or state.rpc is None:
+                return False
+            ack_seq, _ = await state.rpc.request_with_seq(
                 "session/prompt",
                 {
                     "sessionId": state.dsh_session_id,
                     "contentBlocks": blocks,
                 },
             )
+            state.last_prompt_ack_seq = max(state.last_prompt_ack_seq, ack_seq)
             return True
         except Exception as exc:  # noqa: BLE001 — steering is best-effort
             logger.debug("DeepSeekExecutor: followup delivery failed: %s", exc)
             return False
+        finally:
+            state.in_flight_followups -= 1
+            if state.in_flight_followups <= 0:
+                state.in_flight_followups = 0
+                state.followups_settled.set()
 
     async def close_session(self, session_key: str) -> None:
         """Shut the subprocess for one Omnigent session."""

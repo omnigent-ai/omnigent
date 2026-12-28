@@ -976,6 +976,10 @@ def _apply_provider_to_deepseek(env: dict[str, str], family: FamilyConfig) -> No
         )
     if "HARNESS_DEEPSEEK_MODEL" not in env and family.default_model:
         env["HARNESS_DEEPSEEK_MODEL"] = family.default_model
+    if "HARNESS_DEEPSEEK_CONTEXT_WINDOW" not in env and family.context_window is not None:
+        env["HARNESS_DEEPSEEK_CONTEXT_WINDOW"] = str(family.context_window)
+    if "HARNESS_DEEPSEEK_MAX_TOKENS" not in env and family.max_output_tokens is not None:
+        env["HARNESS_DEEPSEEK_MAX_TOKENS"] = str(family.max_output_tokens)
 
 
 def _optional_provider_family(
@@ -2019,6 +2023,8 @@ def _build_deepseek_spawn_env(
     model = _resolve_bound_launch_model(spec, "deepseek")
     if model is not None:
         env["HARNESS_DEEPSEEK_MODEL"] = model
+    if spec.executor.context_window is not None:
+        env["HARNESS_DEEPSEEK_CONTEXT_WINDOW"] = str(spec.executor.context_window)
     provider = _resolve_provider_for_build(spec, harness_type="deepseek", for_launch=True)
     if provider is not None:
         configure_agent_harness_with_provider(env, provider, harness_type="deepseek")

@@ -27,6 +27,12 @@ the harness reaches a model:
 1. **A gateway or provider entry** in `~/.omnigent/config.yaml` — any
    OpenAI-compatible endpoint, including a local vLLM. Omnigent mounts it as a
    provider route in the session overlay and attaches compaction to that route.
+   When no explicit `executor.auth` or `inference.harnesses` binding is set,
+   Omnigent selects a compatible OpenAI-surface provider saved in
+   `~/.omnigent/config.yaml` (the OpenAI default first, then any saved
+   compatible non-default entry) ahead of `DEEPSEEK_API_KEY` or `dsh login`.
+   Unconfigured ambient credentials (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`)
+   never trigger gateway routing on their own.
 2. **`DEEPSEEK_API_KEY`** in the environment — the built-in `deepseek-official`
    provider, whose catalog ships `deepseek-flash` and `deepseek-v4-pro`.
 3. **`dsh login`** — `dsh` then reads its own credentials from `DSH_HOME`.
@@ -94,7 +100,7 @@ The harness wrap reads these; the parent process sets them from the agent spec.
 | `HARNESS_DEEPSEEK_BASE_URL` | OpenAI-compatible API root, selecting the gateway route |
 | `HARNESS_DEEPSEEK_API_KEY` | Key for that route; a keyless endpoint gets a placeholder, which the provider plugin requires |
 | `HARNESS_DEEPSEEK_WIRE_API` | `openai-completions` (default) or `openai-responses` |
-| `HARNESS_DEEPSEEK_CONTEXT_WINDOW`, `HARNESS_DEEPSEEK_MAX_TOKENS` | Route limits; they also size the compaction headroom |
+| `HARNESS_DEEPSEEK_CONTEXT_WINDOW`, `HARNESS_DEEPSEEK_MAX_TOKENS` | Route limits (defaulting to `131072` / `32768` on gateway overlays) populated from `executor.context_window` or the provider's `openai.context_window` / `openai.max_output_tokens`; context window also sizes compaction headroom. Per-turn output caps follow `ExecutorConfig.max_tokens` → `extra["max_tokens"]` (request `max_output_tokens`) → `HARNESS_DEEPSEEK_MAX_TOKENS` → route/catalog default |
 | `HARNESS_DEEPSEEK_OMNIGENT_MCP` | `0` keeps Omnigent's tools out of the overlay |
 | `HARNESS_DEEPSEEK_OS_ENV` | Serialized OS-environment policy |
 | `DEEPSEEK_API_KEY`, `DSH_HOME` | Passed through to the child for routes 2 and 3 |

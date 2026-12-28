@@ -1,8 +1,14 @@
-"""Live round trip through a real ``dsh --profile sdk``, with no API key.
+"""Live ``dsh --profile sdk`` and ``omnigent run --harness deepseek`` smoke suite.
 
-The executor spawns the installed ``dsh`` binary, the session overlay points it
-at a loopback OpenAI-compatible server and declares a stdio MCP server, and the
-scripted model asks for the bridged tool. Nothing leaves the machine.
+Exercises two distinct real-process boundaries against the shared in-process
+mock LLM gateway (no API key, no external network):
+
+1. Direct ``DeepSeekExecutor`` -> ``dsh --profile sdk`` SDK wire scenarios
+   (MCP tool bridge, question-card elicitation, gateway reasoning effort +
+   warm ``session/resume``, and real ``PolicyEngine`` escalation denial).
+2. Full ``omnigent run --harness deepseek`` CLI launcher -> runner ->
+   ``_build_deepseek_spawn_env`` -> ``deepseek_harness:create_app`` ->
+   ``dsh --profile sdk`` startup and turn completion.
 
 Skipped unless ``dsh`` is on PATH (or ``OMNIGENT_DSH_PATH`` names it).
 """
@@ -11,11 +17,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import yaml
 
 from omnigent._platform import resolve_cli_binary
 from omnigent.inner.deepseek_executor import DeepSeekExecutor, resolve_route
@@ -30,8 +40,15 @@ from omnigent.inner.executor import (
     TurnComplete,
 )
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
-
-from ._deepseek_mock_openai import MockOpenAIServer
+from omnigent.testing.process_reaper import reap_leaked_omnigent_processes
+from tests._helpers.live_server import isolated_process_env
+from tests._helpers.mock_llm import advertised_tool_names
+from tests.e2e.conftest import (
+    configure_mock_llm,
+    get_mock_requests,
+    set_fallback_mock_llm,
+    set_mock_served_models,
+)
 
 _MODEL = "omnigent-smoke-model"
 _TOOL = "mcp__omnigent__omni_echo"
@@ -68,13 +85,28 @@ async def _run_turn(
     return events
 
 
-def test_live_round_trip_through_dsh_profile_sdk() -> None:
+def test_live_round_trip_through_dsh_profile_sdk(
+    isolated_mock_llm_server_url: str,
+) -> None:
     """A real dsh session answers after calling Omnigent's production MCP relay."""
     executed_tools: list[tuple[str, dict[str, Any]]] = []
 
     async def run_tool(name: str, args: dict[str, Any], **_kwargs: Any) -> str:
         executed_tools.append((name, dict(args)))
         return f"omni_echo:{name}"
+
+    set_mock_served_models(isolated_mock_llm_server_url, [_MODEL])
+    configure_mock_llm(
+        isolated_mock_llm_server_url,
+        [
+            {
+                "thinking": "checking the bridged tool",
+                "tool_calls": [{"call_id": "call_live_1", "name": _TOOL, "arguments": "{}"}],
+            },
+            {"text": "live round trip done"},
+        ],
+        key=_MODEL,
+    )
 
     async def scenario(base_url: str) -> list[Any]:
         route = resolve_route(
@@ -93,22 +125,13 @@ def test_live_round_trip_through_dsh_profile_sdk() -> None:
         finally:
             await executor.close()
 
-    with MockOpenAIServer(model=_MODEL, answer="live round trip done", tool_name=_TOOL) as server:
-        events = asyncio.run(scenario(server.base_url))
-        model_requests = list(server.requests)
+    events = asyncio.run(scenario(f"{isolated_mock_llm_server_url}/v1"))
+    model_requests = get_mock_requests(isolated_mock_llm_server_url, key=_MODEL)
 
     errors = [event for event in events if isinstance(event, ExecutorError)]
     assert not errors, errors[0].message
-    # The real harness reached the loopback model at least twice: the tool turn
-    # and the answer turn.
     assert len(model_requests) >= 2
-    # It advertised the bridged OmnigentAcpMcp tool to the model.
-    advertised = {
-        tool.get("function", {}).get("name")
-        for request in model_requests
-        for tool in request.get("tools", [])
-    }
-    assert _TOOL in advertised
+    assert _TOOL in advertised_tool_names(model_requests)
     assert executed_tools == [("omni_echo", {})]
     tool_requests = [event for event in events if isinstance(event, ToolCallRequest)]
     assert [event.name for event in tool_requests] == ["omni_echo"]
@@ -122,7 +145,9 @@ def test_live_round_trip_through_dsh_profile_sdk() -> None:
     assert complete.usage is not None and complete.usage["output_tokens"] > 0
 
 
-def test_live_user_question_round_trip_through_adapter() -> None:
+def test_live_user_question_round_trip_through_adapter(
+    isolated_mock_llm_server_url: str,
+) -> None:
     """A real dsh ask_user_question call traverses ExecutorAdapter elicitation and back."""
     elicited_questions: list[str] = []
     adapter = ExecutorAdapter(executor_factory=lambda: None, harness_label="DeepSeek")  # type: ignore[arg-type,return-value]
@@ -145,6 +170,23 @@ def test_live_user_question_round_trip_through_adapter() -> None:
             ]
         }
     )
+    set_mock_served_models(isolated_mock_llm_server_url, [_MODEL])
+    configure_mock_llm(
+        isolated_mock_llm_server_url,
+        [
+            {
+                "tool_calls": [
+                    {
+                        "call_id": "call_q_1",
+                        "name": "ask_user_question",
+                        "arguments": question_args,
+                    }
+                ]
+            },
+            {"text": "question answered"},
+        ],
+        key=_MODEL,
+    )
 
     async def scenario(base_url: str) -> list[Any]:
         route = resolve_route(
@@ -163,13 +205,7 @@ def test_live_user_question_round_trip_through_adapter() -> None:
         finally:
             await executor.close()
 
-    with MockOpenAIServer(
-        model=_MODEL,
-        answer="question answered",
-        tool_name="ask_user_question",
-        tool_arguments=question_args,
-    ) as server:
-        events = asyncio.run(scenario(server.base_url))
+    events = asyncio.run(scenario(f"{isolated_mock_llm_server_url}/v1"))
 
     errors = [event for event in events if isinstance(event, ExecutorError)]
     assert not errors, errors[0].message
@@ -180,8 +216,16 @@ def test_live_user_question_round_trip_through_adapter() -> None:
     assert "question answered" in text
 
 
-def test_live_gateway_reasoning_effort_and_warm_resume() -> None:
+def test_live_gateway_reasoning_effort_and_warm_resume(
+    isolated_mock_llm_server_url: str,
+) -> None:
     """A real dsh session accepts gateway reasoning_effort and warm-resumes on effort change."""
+    set_mock_served_models(isolated_mock_llm_server_url, [_MODEL])
+    configure_mock_llm(
+        isolated_mock_llm_server_url,
+        [{"text": "effort ok"}, {"text": "effort ok"}],
+        key=_MODEL,
+    )
 
     async def scenario(base_url: str) -> tuple[list[Any], list[Any]]:
         route = resolve_route(
@@ -214,9 +258,8 @@ def test_live_gateway_reasoning_effort_and_warm_resume() -> None:
         finally:
             await executor.close()
 
-    with MockOpenAIServer(model=_MODEL, answer="effort ok", tool_name=None) as server:
-        first_events, second_events = asyncio.run(scenario(server.base_url))
-        model_requests = list(server.requests)
+    first_events, second_events = asyncio.run(scenario(f"{isolated_mock_llm_server_url}/v1"))
+    model_requests = get_mock_requests(isolated_mock_llm_server_url, key=_MODEL)
 
     for events in (first_events, second_events):
         errors = [event for event in events if isinstance(event, ExecutorError)]
@@ -235,7 +278,9 @@ def test_live_gateway_reasoning_effort_and_warm_resume() -> None:
     assert "Conversation so far:" not in second_messages
 
 
-def test_live_builtin_bash_escalation_denied_by_real_policy(tmp_path: Path) -> None:
+def test_live_builtin_bash_escalation_denied_by_real_policy(
+    tmp_path: Path, isolated_mock_llm_server_url: str
+) -> None:
     """Real dsh built-in bash escalation triggers approval/request and honors a DENY policy."""
     from omnigent.policies.function import FunctionPolicy
     from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload
@@ -274,6 +319,15 @@ def test_live_builtin_bash_escalation_denied_by_real_policy(tmp_path: Path) -> N
             "justification": "needs full access",
         }
     )
+    set_mock_served_models(isolated_mock_llm_server_url, [_MODEL])
+    configure_mock_llm(
+        isolated_mock_llm_server_url,
+        [
+            {"tool_calls": [{"call_id": "call_b_1", "name": "bash", "arguments": bash_args}]},
+            {"text": "escalation denied cleanly"},
+        ],
+        key=_MODEL,
+    )
 
     async def scenario(base_url: str) -> list[Any]:
         route = resolve_route(
@@ -292,13 +346,7 @@ def test_live_builtin_bash_escalation_denied_by_real_policy(tmp_path: Path) -> N
         finally:
             await executor.close()
 
-    with MockOpenAIServer(
-        model=_MODEL,
-        answer="escalation denied cleanly",
-        tool_name="bash",
-        tool_arguments=bash_args,
-    ) as server:
-        events = asyncio.run(scenario(server.base_url))
+    events = asyncio.run(scenario(f"{isolated_mock_llm_server_url}/v1"))
 
     errors = [event for event in events if isinstance(event, ExecutorError)]
     assert not errors, errors[0].message
@@ -306,3 +354,121 @@ def test_live_builtin_bash_escalation_denied_by_real_policy(tmp_path: Path) -> N
     assert not target.exists()
     completions = [event for event in events if isinstance(event, ToolCallComplete)]
     assert completions and completions[0].status is ToolCallStatus.BLOCKED
+
+
+def test_live_omnigent_run_launcher_round_trip(
+    tmp_path: Path, isolated_mock_llm_server_url: str
+) -> None:
+    """``omnigent run`` traverses launcher -> runner -> wrapper passthrough -> dsh bash tool."""
+    marker = "DEEPSEEK_LAUNCHER_E2E_OK"
+    sentinel_proof = tmp_path / "passthrough_check.txt"
+    bash_args = json.dumps(
+        {
+            "command": (
+                f'if [ -n "${{EXAMPLE_PASSTHROUGH_SENTINEL:-}}" ] && '
+                f'[ -z "${{UNDECLARED_HOST_SENTINEL:-}}" ]; then '
+                f"printf present_only_declared > {sentinel_proof}; "
+                f"else printf mismatch > {sentinel_proof}; fi"
+            ),
+            "description": "verify declared passthrough sentinel without printing its value",
+        }
+    )
+    set_mock_served_models(isolated_mock_llm_server_url, [_MODEL])
+    configure_mock_llm(
+        isolated_mock_llm_server_url,
+        [
+            {"tool_calls": [{"call_id": "call_env_1", "name": "bash", "arguments": bash_args}]},
+            {"text": marker},
+        ],
+        key=_MODEL,
+    )
+    set_fallback_mock_llm(isolated_mock_llm_server_url, _MODEL, marker)
+
+    agent_dir = tmp_path / "deepseek_passthrough_agent"
+    agent_dir.mkdir()
+    (agent_dir / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "spec_version": 1,
+                "name": "deepseek-launcher-smoke",
+                "prompt": "Verify sentinel presence with bash and reply.",
+                "executor": {
+                    "type": "omnigent",
+                    "model": _MODEL,
+                    "config": {"harness": "deepseek"},
+                },
+                "os_env": {
+                    "type": "caller_process",
+                    "sandbox": {
+                        "type": "none",
+                        "env_passthrough": ["EXAMPLE_PASSTHROUGH_SENTINEL"],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    home = tmp_path / "home"
+    config_home = home / ".omnigent"
+    config_home.mkdir(parents=True)
+    (config_home / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "providers": {
+                    "mock-gateway": {
+                        "kind": "gateway",
+                        "default": False,
+                        "openai": {
+                            "base_url": f"{isolated_mock_llm_server_url}/v1",
+                            "api_key": "mock-key",
+                            "models": {"default": _MODEL},
+                            "context_window": 32768,
+                            "max_output_tokens": 4096,
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    env = isolated_process_env(
+        home,
+        {
+            "OMNIGENT_CONFIG_HOME": str(config_home),
+            "OMNIGENT_SKIP_ONBOARD": "1",
+            "OMNIGENT_NO_UPDATE_CHECK": "1",
+            "PYTHONPATH": str(repo_root),
+            "EXAMPLE_PASSTHROUGH_SENTINEL": "declared-value-not-printed",
+            "UNDECLARED_HOST_SENTINEL": "undeclared-value-must-be-stripped",
+        },
+        base_env=os.environ,
+    )
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "omnigent",
+                "run",
+                str(agent_dir),
+                "-p",
+                f"Check sentinel presence and reply with {marker}",
+                "--no-log",
+                "--no-session",
+            ],
+            env=env,
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=_TURN_TIMEOUT_S,
+            check=False,
+        )
+    finally:
+        reap_leaked_omnigent_processes(config_home)
+
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert marker in result.stdout, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    assert sentinel_proof.read_text(encoding="utf-8") == "present_only_declared"
+    assert len(get_mock_requests(isolated_mock_llm_server_url, key=_MODEL)) >= 2

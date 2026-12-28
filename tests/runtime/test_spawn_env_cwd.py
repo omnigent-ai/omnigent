@@ -76,9 +76,14 @@ def test_builder_threads_session_cwd_distinct_from_bundle(
     env = builder(_make_spec(harness), cwd=workspace, workdir=bundle_dir)
 
     assert env[cwd_var] == str(workspace)
+    if harness == "deepseek":
+        assert cwd_var not in builder(_make_spec(harness), cwd=None, workdir=None)
 
 
-@pytest.mark.parametrize("harness,builder,cwd_var", _BUILDERS)
+@pytest.mark.parametrize(
+    "harness,builder,cwd_var",
+    [entry for entry in _BUILDERS if entry[0] != "deepseek"],
+)
 def test_builder_omits_cwd_when_none(harness: str, builder, cwd_var: str) -> None:
     """When no session workspace is provided the CWD var is absent, so the
     harness applies its own OMNIGENT_RUNNER_WORKSPACE / inherited-cwd fallback."""

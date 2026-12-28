@@ -2998,6 +2998,39 @@ def test_deepseek_spawn_env_skips_incompatible_defaults_and_rejects_explicit_uns
     assert env_explicit.get("HARNESS_DEEPSEEK_BASE_URL") == "https://openai.example.com/v1"
     assert env_explicit.get("HARNESS_DEEPSEEK_API_KEY")
 
+    # Saved non-default compatible OpenAI provider also wins over ambient DEEPSEEK_API_KEY
+    # and propagates configured context/output token limits (with spec context_window winning).
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "saved-vllm": {
+                    "kind": "gateway",
+                    "default": False,
+                    "openai": {
+                        "base_url": "https://vllm.example.com/v1",
+                        "api_key": "vllm-key",
+                        "models": {"default": "qwen3.8-27b"},
+                        "context_window": 65536,
+                        "max_output_tokens": 8192,
+                    },
+                }
+            }
+        },
+    )
+    env_nondefault = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert env_nondefault.get("HARNESS_DEEPSEEK_BASE_URL") == "https://vllm.example.com/v1"
+    assert env_nondefault.get("HARNESS_DEEPSEEK_API_KEY") == "vllm-key"
+    assert env_nondefault.get("HARNESS_DEEPSEEK_MODEL") == "qwen3.8-27b"
+    assert env_nondefault.get("HARNESS_DEEPSEEK_CONTEXT_WINDOW") == "65536"
+    assert env_nondefault.get("HARNESS_DEEPSEEK_MAX_TOKENS") == "8192"
+
+    spec_with_window = _make_spec(harness="deepseek")
+    spec_with_window.executor.context_window = 49152
+    env_spec_window = _build_deepseek_spawn_env(spec_with_window)
+    assert env_spec_window.get("HARNESS_DEEPSEEK_CONTEXT_WINDOW") == "49152"
+    assert env_spec_window.get("HARNESS_DEEPSEEK_MAX_TOKENS") == "8192"
+
     # 1. Anthropic-only default -> DeepSeek falls back to direct DEEPSEEK_API_KEY / dsh login.
     _write_config(config_home, _anthropic_default_config())
     env_ant = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))

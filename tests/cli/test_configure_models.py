@@ -2246,7 +2246,6 @@ def test_overview_truncates_long_status_for_narrow_terminal(isolated_config, mon
         ("14", "_manage_copilot_harness"),
         ("15", "_manage_kiro_harness"),
         ("16", "_manage_kimi_harness"),
-        ("17", "_manage_deepseek_harness"),
         ("19", "_add_acp_agent"),
     ],
 )
@@ -2270,6 +2269,51 @@ def test_overview_dispatches_to_correct_manager(
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=f"{choice}\nq\n")
     assert result.exit_code == 0, result.output
     assert called == [manager_attr]
+
+
+def test_setup_deepseek_drill_in_installs_logs_in_and_prints_route_help(
+    isolated_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Selecting row 17 runs the real DeepSeek manager through install, login, and route help."""
+    import omnigent.onboarding.harness_install as hi
+
+    state = {"installed": False}
+    installed_calls: list[str] = []
+    login_calls: list[str] = []
+
+    monkeypatch.setattr(
+        hi,
+        "harness_cli_installed",
+        lambda key, **_kwargs: state["installed"] if key == hi.DEEPSEEK_KEY else False,
+    )
+
+    def _fake_install(key: str) -> bool:
+        installed_calls.append(key)
+        state["installed"] = True
+        return True
+
+    def _fake_login(key: str) -> bool:
+        login_calls.append(key)
+        return True
+
+    monkeypatch.setattr(hi, "install_harness_cli", _fake_install)
+    monkeypatch.setattr(hi, "harness_login", _fake_login)
+
+    # Overview choice 17 -> DeepSeek drill-in:
+    # 1) uninstalled menu: [1 Install, 2 Sign in, 3 Show paths, 4 Back] -> pick 1
+    # 2) installed menu:   [1 Sign in, 2 Show paths, 3 Back] -> pick 1, 2, then 3
+    # 3) overview -> q
+    result = CliRunner().invoke(
+        cli,
+        ["setup", "--no-internal-beta"],
+        input="17\n1\n1\n2\n3\nq\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert installed_calls == [hi.DEEPSEEK_KEY]
+    assert login_calls == [hi.DEEPSEEK_KEY]
+    assert "Installing @deepseek-ai/dsh" in result.output
+    assert "DEEPSEEK_API_KEY" in result.output
+    assert "DSH_HOME" in result.output
 
 
 # Genie's onboarded config with a base_url urlparse rejects ("Invalid IPv6 URL").
