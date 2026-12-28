@@ -420,6 +420,7 @@ env > {env_file}
 printf 'opaque-token-value\\n'
 """
     _write_ucode(tmp_path / "ucode", script)
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}/usr/bin:/bin")
     for name in (
         "HTTP_PROXY",
@@ -474,6 +475,92 @@ async def test_ucode_helper_gets_an_owned_process_group(
         assert observed_kwargs["start_new_session"] is True
     else:
         assert "creationflags" in observed_kwargs
+
+
+def _argv_recording_helper(directory: Path) -> tuple[_TrustedExecutable, Path]:
+    args_file = directory / "args"
+    helper = directory / "profile-auth"
+    helper.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {args_file}\nprintf 'opaque-token-value\\n'\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o700)
+    info = helper.stat()
+    return _TrustedExecutable(helper, (info.st_dev, info.st_ino)), args_file
+
+
+_PROFILE_TOKEN_ARGS = ["auth-token", "--host", _HOST, "--profile", _PROFILE, "--force-refresh"]
+
+
+@pytest.mark.parametrize(
+    ("config", "use_pat"),
+    [
+        pytest.param(f"[{_PROFILE}]\ntoken = static\nauth_type = pat\n", True, id="explicit-pat"),
+        pytest.param(f"[{_PROFILE}]\nhost = {_HOST}\ntoken = static\n", True, id="implicit-pat"),
+        pytest.param(f"[{_PROFILE}]\nauth_type = databricks-cli\n", False, id="oauth"),
+        pytest.param(
+            f"[{_PROFILE}]\ntoken = stale\nauth_type = databricks-cli\n",
+            False,
+            id="oauth-with-token",
+        ),
+        pytest.param(
+            f"[DEFAULT]\ntoken = inherited\nauth_type = pat\n[{_PROFILE}]\nhost = {_HOST}\n",
+            False,
+            id="no-default-inheritance",
+        ),
+        pytest.param("[other-profile]\ntoken = static\n", False, id="profile-absent"),
+        pytest.param("token = static\n", False, id="unparseable"),
+        pytest.param(None, False, id="no-config"),
+    ],
+)
+async def test_profile_helper_requests_pat_route_only_for_static_token_profiles(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    config: str | None,
+    use_pat: bool,
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    if config is not None:
+        (home / ".databrickscfg").write_text(config, encoding="utf-8")
+    helper, args_file = _argv_recording_helper(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+
+    token = await mint_profile_token(host=_HOST, profile=_PROFILE, _executable=helper)
+
+    assert token == "opaque-token-value"
+    expected = [*_PROFILE_TOKEN_ARGS, "--use-pat"] if use_pat else _PROFILE_TOKEN_ARGS
+    assert args_file.read_text(encoding="utf-8").splitlines() == expected
+
+
+async def test_profile_helper_pat_route_reads_only_the_config_file_it_receives(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    pat_profile = f"[{_PROFILE}]\nhost = {_HOST}\ntoken = static\n"
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".databrickscfg").write_text(
+        f"[{_PROFILE}]\nauth_type = databricks-cli\n", encoding="utf-8"
+    )
+    helper_config = tmp_path / "helper.databrickscfg"
+    helper_config.write_text(pat_profile, encoding="utf-8")
+    parent_config = tmp_path / "parent.databrickscfg"
+    parent_config.write_text(pat_profile, encoding="utf-8")
+    helper, args_file = _argv_recording_helper(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(parent_config))
+
+    await mint_profile_token(host=_HOST, profile=_PROFILE, _executable=helper)
+    assert args_file.read_text(encoding="utf-8").splitlines() == _PROFILE_TOKEN_ARGS
+
+    await mint_profile_token(
+        host=_HOST, profile=_PROFILE, _executable=helper, _config_file=helper_config
+    )
+    assert args_file.read_text(encoding="utf-8").splitlines() == [
+        *_PROFILE_TOKEN_ARGS,
+        "--use-pat",
+    ]
 
 
 async def test_cancelled_ucode_mint_terminates_helper(
