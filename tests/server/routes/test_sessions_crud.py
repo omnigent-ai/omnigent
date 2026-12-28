@@ -24,6 +24,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 import pytest_asyncio
+from sqlalchemy import event as sa_event
 from sqlalchemy import update
 
 from omnigent.db.db_models import SqlConversation
@@ -1062,6 +1063,44 @@ async def test_listing_pull_requests_keeps_summaries_and_bounds_the_page(
     )
     # A refused page would come back as "has_more" with no rows.
     assert created == {"sub_agents": [], "sessions": []}
+
+
+async def test_a_full_page_keeps_pull_requests_under_the_d1_bind_cap(
+    auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 100-session page keeps every summary and listed PR when its database caps binds at 100."""
+    from omnigent.db.utils import D1_MAX_BOUND_PARAMETERS
+
+    session_ids = [await _create_owned_session(auth_client) for _ in range(100)]
+    for session_id in session_ids:
+        _seed_linked_pull_requests(db_uri, session_id, worked_on=1)
+    engine = get_or_create_engine(db_uri)
+    pull_request_reads: list[int] = []
+
+    def enforce_d1_cap(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "metadata.pull_requests" in statement:
+            pull_request_reads.append(len(parameters))
+            if len(parameters) > D1_MAX_BOUND_PARAMETERS:
+                raise RuntimeError("too many SQL variables")
+
+    monkeypatch.setattr(engine.dialect, "name", "cloudflare_d1")
+    sa_event.listen(engine, "before_cursor_execute", enforce_d1_cap)
+    try:
+        query = "/v1/sessions?visibility=mine&limit=100"
+        plain = await auth_client.get(query, headers=_OWNER)
+        expanded = await auth_client.get(f"{query}&pull_requests_limit=5", headers=_OWNER)
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", enforce_d1_cap)
+    assert plain.status_code == expanded.status_code == 200, expanded.text
+    assert pull_request_reads == [D1_MAX_BOUND_PARAMETERS, 2] * 2
+    for response in (plain, expanded):
+        rows = {row["id"]: row for row in response.json()["data"]}
+        assert set(rows) == set(session_ids)
+        for row in rows.values():
+            assert row["pull_request"]["number"] == 2, row
+            assert row["additional_pull_request_numbers"] == [1], row
+    for row in expanded.json()["data"]:
+        assert [pr["number"] for pr in row["pull_requests"]] == [1, 2], row
 
 
 async def test_get_session_not_found(client: httpx.AsyncClient) -> None:

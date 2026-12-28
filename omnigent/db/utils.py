@@ -1574,6 +1574,9 @@ _CREATE_FTS = text(
 # neither needs nor supports over the wire.)
 _FTS5_DIALECTS = frozenset({"sqlite", "cloudflare_d1"})
 
+# Cloudflare D1 caps a single query at 100 bound parameters.
+D1_MAX_BOUND_PARAMETERS = 100
+
 
 def _supports_fts5(dialect_name: str) -> bool:
     """

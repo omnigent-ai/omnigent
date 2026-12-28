@@ -23,10 +23,11 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
+from itertools import batched
 from typing import Literal, cast
 
 from pydantic import TypeAdapter, ValidationError
-from sqlalchemy import Select, select, update
+from sqlalchemy import Row, Select, select, update
 from sqlalchemy.orm import Session
 
 from omnigent.db import compression
@@ -36,6 +37,7 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.utils import (
+    D1_MAX_BOUND_PARAMETERS,
     get_or_create_conversation_engine,
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -470,6 +472,24 @@ class SessionPullRequestStore:
             SqlConversationMetadata.id.in_(conversation_ids),
         )
 
+    def _read_rows(
+        self, operation: str, conversation_ids: Sequence[str]
+    ) -> list[Row[tuple[str, str | None]]]:
+        """Read the sessions' rows, in one query except where D1's bind cap needs more."""
+        ids = list(dict.fromkeys(conversation_ids))
+        if not ids:
+            return []
+        with self._session(operation) as session:
+            # The workspace filter takes one of D1's binds.
+            size = (
+                D1_MAX_BOUND_PARAMETERS - 1
+                if session.get_bind().dialect.name == "cloudflare_d1"
+                else len(ids)
+            )
+            return [
+                row for chunk in batched(ids, size) for row in session.execute(self._rows(chunk))
+            ]
+
     def _load(self, session: Session, conversation_id: str, *, lock: bool) -> _Document | None:
         """Read the session's document, or ``None`` when the session does not exist."""
         stmt = self._rows([conversation_id])
@@ -576,13 +596,8 @@ class SessionPullRequestStore:
         :param conversation_ids: Sessions to read; ones without a metadata row are absent.
         :param strict: Raise for unreadable documents instead of returning unsynced entries.
         """
-        if not conversation_ids:
-            return {}
-        stmt = self._rows(list(dict.fromkeys(conversation_ids)))
-        with self._session("list_many_session_pull_requests") as session:
-            rows = session.execute(stmt).all()
         result: dict[str, SessionPullRequests] = {}
-        for row in rows:
+        for row in self._read_rows("list_many_session_pull_requests", conversation_ids):
             try:
                 result[row.id] = _result(_decode(row.pull_requests))
             except UnreadablePullRequestsError:
@@ -597,13 +612,8 @@ class SessionPullRequestStore:
 
         :param conversation_ids: Sessions to summarize; ones without a metadata row are absent.
         """
-        if not conversation_ids:
-            return {}
-        stmt = self._rows(list(dict.fromkeys(conversation_ids)))
-        with self._session("list_session_pull_request_summaries") as session:
-            rows = session.execute(stmt).all()
         summaries: dict[str, SessionSummary] = {}
-        for row in rows:
+        for row in self._read_rows("list_session_pull_request_summaries", conversation_ids):
             try:
                 document = _decode(row.pull_requests)
             except UnreadablePullRequestsError:
