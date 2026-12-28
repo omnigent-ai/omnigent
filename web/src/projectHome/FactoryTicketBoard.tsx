@@ -400,7 +400,11 @@ function FactoryProjectHome({
     };
   }, [viewerId, projectId]);
   // Only each viewer's first settled arrival may reopen the view left last; a view change settles it.
-  const viewRestore = useRef({ preference: viewPreference, pending: true });
+  const viewRestore = useRef({
+    preference: viewPreference,
+    pending: true,
+    inherited: null as typeof location | null,
+  });
   const ticketPanelSearch = new URLSearchParams();
   if (ticketId !== null && ticketId !== FACTORY_NEW_TICKET) {
     ticketPanelSearch.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
@@ -472,10 +476,17 @@ function FactoryProjectHome({
         unavailableTicket: null,
       };
     }
-    // Another viewer starts unsettled; resolving the first viewer keeps the arrival's state.
+    // Another viewer starts unsettled, and the URL they inherit isn't their choice until they
+    // navigate. Resolving the first viewer keeps the arrival's state.
     if (viewRestore.current.preference !== viewPreference) {
-      const { preference, pending } = viewRestore.current;
-      viewRestore.current = { preference: viewPreference, pending: preference !== null || pending };
+      viewRestore.current =
+        viewRestore.current.preference === null
+          ? { ...viewRestore.current, preference: viewPreference }
+          : {
+              preference: viewPreference,
+              pending: true,
+              inherited: panelLocation.current.location,
+            };
     }
     if (sessionPreference === null || ticketPreference === null || viewPreference === null) return;
     // A close before identity resolved still forgets the viewer's saved panel.
@@ -504,29 +515,33 @@ function FactoryProjectHome({
       panelRestore.current.restoredTicket = rememberedId;
       return true;
     };
+    const view = projectViewTab(searchParams.get("tab"));
+    const inherited = viewRestore.current.inherited === panelLocation.current.location;
     if (viewRestore.current.pending) {
       viewRestore.current.pending = false;
       const rememberedView = viewPreference.read();
       if (
-        !searchParams.has("tab") &&
-        !namesPanel &&
-        !panelRestore.current.handled &&
-        panelLocation.current.canRestore &&
+        // A tab inherited from the previous viewer gives way to this viewer's own view.
+        (inherited || !searchParams.has("tab")) &&
+        rememberedView !== view &&
         (rememberedView === "home"
           ? homeSpaceId !== null
-          : rememberedView === "rules" && rulesAvailable)
+          : rememberedView !== "rules" || rulesAvailable) &&
+        !namesPanel &&
+        !panelRestore.current.handled &&
+        panelLocation.current.canRestore
       ) {
         // The view and its ticket return in one replace, so Back skips the bare board.
         panelRestore.current.handled = true;
         const next = new URLSearchParams(searchParams);
-        next.set("tab", rememberedView);
+        if (rememberedView) next.set("tab", rememberedView);
+        else next.delete("tab");
         reopenTicket(next);
         replaceSearchParams(next);
         return;
       }
     }
-    const view = projectViewTab(searchParams.get("tab"));
-    if (viewPreference.read() !== view) viewPreference.write(view);
+    if (!inherited && viewPreference.read() !== view) viewPreference.write(view);
     if (sessionPanelId !== null) {
       panelRestore.current.handled = true;
       panelRestore.current.restoredTicket = null;

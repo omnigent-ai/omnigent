@@ -6827,27 +6827,68 @@ describe("Factory team session panel", () => {
         expect(location()).toBe("/projects/Payments");
       });
 
-      it("reopens the next viewer's remembered view when the viewer switches", async () => {
-        const otherViewKey = viewStorageKey.replace("viewer@", "other@");
-        localStorage.setItem(otherViewKey, "home");
-        localStorage.setItem(ticketStorageKey.replace("viewer@", "other@"), `ticket=${TICKET_ID}`);
+      it.each([
+        {
+          from: "Board",
+          tab: null,
+          remembered: "home",
+          view: "Home",
+          content: "factory-home-space",
+        },
+        {
+          from: "Home",
+          tab: "home",
+          remembered: "rules",
+          view: "Config",
+          content: "factory-rules-content",
+        },
+      ])(
+        "reopens the next viewer's remembered view when the viewer switches on $from",
+        async ({ tab, remembered, view, content }) => {
+          const otherViewKey = viewStorageKey.replace("viewer@", "other@");
+          localStorage.setItem(otherViewKey, remembered);
+          localStorage.setItem(
+            ticketStorageKey.replace("viewer@", "other@"),
+            `ticket=${TICKET_ID}`,
+          );
+          serveViews();
+          renderHome(true, `/projects/Payments${tab ? `?tab=${tab}` : ""}`, withViews);
+          if (tab) await screen.findByTestId("factory-home-space");
+          else await screen.findByRole("link", { name: /Fix the login redirect/ });
+          await act(async () => {});
+          expect(currentView()).toBe(tab ? "Home" : "Board");
+          expect(localStorage.getItem(viewStorageKey)).toBe(tab);
+
+          act(() => {
+            identity.owner = "other@example.test";
+            for (const listener of identity.listeners) listener();
+          });
+
+          expect(await screen.findByTestId(content)).toBeVisible();
+          await waitFor(() =>
+            expect(location()).toBe(`/projects/Payments?tab=${remembered}&ticket=${TICKET_ID}`),
+          );
+          expect(currentView()).toBe(view);
+          expect(localStorage.getItem(otherViewKey)).toBe(remembered);
+          expect(localStorage.getItem(viewStorageKey)).toBe(tab);
+        },
+      );
+
+      it("brings Home back without the remembered session, which returns on the Board", async () => {
+        localStorage.setItem(viewStorageKey, "home");
+        localStorage.setItem(storageKey, "lead-1");
         serveViews();
         renderHome(true, undefined, withViews);
-        await screen.findByRole("link", { name: /Fix the login redirect/ });
-        await act(async () => {});
-        expect(currentView()).toBe("Board");
-
-        act(() => {
-          identity.owner = "other@example.test";
-          for (const listener of identity.listeners) listener();
-        });
 
         expect(await screen.findByTestId("factory-home-space")).toBeVisible();
-        await waitFor(() =>
-          expect(location()).toBe(`/projects/Payments?tab=home&ticket=${TICKET_ID}`),
-        );
-        expect(currentView()).toBe("Home");
-        expect(localStorage.getItem(otherViewKey)).toBe("home");
+        await waitFor(() => expect(location()).toBe("/projects/Payments?tab=home"));
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        expect(localStorage.getItem(storageKey)).toBe("lead-1");
+
+        const views = within(screen.getByRole("navigation", { name: "Project views" }));
+        fireEvent.click(views.getByRole("link", { name: "Board" }));
+        expect(await screen.findByTestId("project-session-panel")).toBeVisible();
+        await waitFor(() => expect(location()).toBe("/projects/Payments?session=lead-1"));
         expect(localStorage.getItem(viewStorageKey)).toBeNull();
       });
     });
