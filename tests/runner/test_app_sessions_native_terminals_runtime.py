@@ -428,14 +428,13 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_credentia
     import omnigent.harnesses.codex_native.app_server as codex_app_mod
 
     loop = asyncio.get_running_loop()
-    lookups: asyncio.Queue[threading.Event] = asyncio.Queue()
+    lookup_started = asyncio.Event()
+    lookup_release = threading.Event()
     loop_progressed: list[bool] = []
 
     def wait_for_loop() -> None:
-        # Each lookup gets its own barrier, so the loop must run to release every one.
-        release = threading.Event()
-        loop.call_soon_threadsafe(lookups.put_nowait, release)
-        loop_progressed.append(release.wait(timeout=1.0))
+        loop.call_soon_threadsafe(lookup_started.set)
+        loop_progressed.append(lookup_release.wait(timeout=1.0))
 
     def resolve_host(profile: str | None) -> None:
         assert profile == "test-profile"
@@ -471,11 +470,6 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_credentia
     monkeypatch.setattr(codex_app_mod, "_databricks_gateway_host", resolve_host)
     monkeypatch.setattr(codex_app_mod, "resolve_native_codex_launch", resolve_launch)
 
-    async def release_each_lookup() -> None:
-        while True:
-            (await lookups.get()).set()
-
-    releaser = asyncio.create_task(release_each_lookup())
     task = asyncio.create_task(
         _auto_create_codex_terminal(
             uuid.uuid4().hex,
@@ -485,17 +479,15 @@ async def test_auto_create_codex_terminal_keeps_loop_responsive_during_credentia
         )
     )
     try:
+        await asyncio.wait_for(lookup_started.wait(), timeout=2.0)
+        lookup_release.set()
         with pytest.raises(OSError, match="profile 'test-profile'"):
-            await asyncio.wait_for(task, timeout=2.0)
+            await task
     finally:
-        releaser.cancel()
-        await asyncio.gather(task, releaser, return_exceptions=True)
+        lookup_release.set()
+        await asyncio.gather(task, return_exceptions=True)
 
-    # The store-backed profile listing may look the host up once before the builder does;
-    # every lookup must still leave the loop running.
-    assert loop_progressed and all(loop_progressed), (
-        f"{dependency} resolution blocked the runner's event loop"
-    )
+    assert loop_progressed == [True], f"{dependency} resolution blocked the runner's event loop"
 
 
 _FULL_ACCESS_ARGS = ["--sandbox", "danger-full-access", "--ask-for-approval", "never"]
