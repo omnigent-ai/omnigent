@@ -230,6 +230,10 @@ export type ConnectionState =
  *
  * Pure helper — exported for direct unit testing.
  *
+ * Note {@link WS_CLOSE_WRONG_REPLICA} (4400) is deliberately NOT in this
+ * set: how to recover depends on the deployment, and TerminalView owns that
+ * routing-specific recovery.
+ *
  * :param code: The WebSocket close code from the ``close`` event,
  *     e.g. ``1006``.
  * :returns: ``true`` when the close is transport-shaped and a
