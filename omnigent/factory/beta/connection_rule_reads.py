@@ -1,10 +1,11 @@
-"""Read a project's connection rules, with batched, side-effect-free watcher health."""
+"""Read connection rules with batched, side-effect-free health, and save reply settings."""
 
 from __future__ import annotations
 
 import asyncio
 import itertools
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -16,21 +17,26 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRuleStore,
     ConnectionRuleUnreadableError,
 )
+from omnigent.factory.beta.reply_settings import (
+    ReplySettingsBody,
+    read_reply_settings_body,
+    reply_view,
+    stored_reply_settings,
+)
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
 from omnigent.factory.beta.slack_manager import (
     manager_lead_started,
     manager_session_matches,
     sole_owner_grant,
 )
-from omnigent.factory.beta.watcher_health import WatcherHealth, watcher_health
+from omnigent.factory.beta.store import BetaRevisionConflictError
+from omnigent.factory.beta.watcher_health import STARTUP_LABEL_KEYS, WatcherHealth, watcher_health
 from omnigent.factory.connectors.types import RuleProvider
+from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
+from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.factory.ticket_store import parse_id
-from omnigent.server.routes.scheduled_task_permissions import (
-    owns_scheduled_task,
-    scheduled_task_owner_id,
-    scheduled_tasks_with_grants,
-)
+from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
 from omnigent.server.scheduled.fire import check_continued_session, continued_session_label_keys
 from omnigent.stores.host_store import Host
 from omnigent.stores.permission_store import PermissionStore
@@ -112,8 +118,13 @@ def source_label(rule: ConnectionRule) -> str:
     return label
 
 
-def rule_view(rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool) -> dict[str, Any]:
+def rule_view(
+    rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool, factory: FactoryRuntime
+) -> dict[str, Any]:
     """Allowlist stored rule fields: the project owner's full view or every other reader's."""
+    provider = PROVIDERS[rule.provider]
+    # `destination`, `post_ticket_link` and the owner's `destination_project_id` are
+    # deprecated fixed values for older clients; remove them in 0.29.0.
     result: dict[str, Any] = {
         "object": "project.connection_rule",
         "id": rule.id,
@@ -121,19 +132,20 @@ def rule_view(rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool) 
         "provider": rule.provider,
         "source_label": source_label(rule),
         "events": list(rule.events),
-        "destination": {"kind": rule.destination.kind},
+        "destination": {"kind": "lead"},
         "desired_state": rule.desired_state,
-        "post_ticket_link": rule.post_ticket_link,
+        "post_ticket_link": False,
         "health": {"state": health.state},
         "can_manage": can_manage,
+        **reply_view(provider, rule.extra, factory),
     }
     if can_manage:
         result.update(
             provider_instance=rule.provider_instance,
             source_scope=rule.source_scope,
             filters=rule.filters,
-            destination={"kind": rule.destination.kind, "stage_id": rule.destination.stage_id},
-            destination_project_id=rule.destination_project_id,
+            destination={"kind": "lead", "stage_id": None},
+            destination_project_id=rule.project_id,
             revision=rule.revision,
             health={"state": health.state, "action": health.action, "reason": health.reason},
             account_user_id=rule.account_ref.principal_user_id,
@@ -155,7 +167,7 @@ def _views(
         dict.fromkeys(task.session_id for task in tasks.values() if task.session_id)
     )
     conversations = factory.conversation_store
-    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL)
+    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL, *STARTUP_LABEL_KEYS)
     sessions: dict[str, Conversation] = {}
     if conversations is not None:
         # Sessions times label keys stay within the 500-key limit of one statement.
@@ -179,9 +191,9 @@ def _views(
     host_ids = {session.host_id for session in sessions.values() if session.host_id}
     hosts = host_store.get_hosts(host_ids) if host_store is not None and host_ids else {}
     configured = caller.project.config.get("agent_id")
-    project_agent = parse_id(configured) if isinstance(configured, str) else None
+    # None would skip the agent check; "" matches no agent when none is configured.
+    project_agent = (parse_id(configured) if isinstance(configured, str) else None) or ""
     lead_started = manager_lead_started(factory, caller.project)
-    owner = scheduled_task_owner_id(caller.project.user_id)
     # Only the project's owner manages rules; a Manager has the owner's level but not this view.
     can_manage = caller.is_owner
     result = []
@@ -198,18 +210,19 @@ def _views(
             hosts_by_id=hosts,
         )
         health = watcher_health(
-            rule,
+            PROVIDERS[rule.provider],
+            # Shallow: an unknown key may nest deeper than asdict can recurse.
+            {**rule.extra, **vars(rule), "account_ref": vars(rule.account_ref)},
             task,
             session,
-            project_agent_id=project_agent,
-            lead_started=lead_started,
-            grant="unknown",
-            can_manage=can_manage,
-            task_owned=task is not None and owns_scheduled_task(task, owner),
+            target=WatcherTarget(rule.project_id, rule.id, "connection_rule"),
+            lead_started=lambda: lead_started,
             task_has_grants=task is not None and task.id in shared_tasks,
             session_usable=usable,
+            expected_agent=project_agent,
+            can_manage=can_manage,
         )
-        result.append(rule_view(rule, health, can_manage=can_manage))
+        result.append(rule_view(rule, health, can_manage=can_manage, factory=factory))
     return result
 
 
@@ -217,9 +230,22 @@ def _missing() -> OmnigentError:
     return OmnigentError("Connection rule not found", code=ErrorCode.NOT_FOUND)
 
 
+def _read_rule(rules: ConnectionRuleStore, project_id: str, rule_id: str) -> ConnectionRule:
+    """The project's rule; a bad id, or a rule the list would skip as unreadable, isn't found."""
+    parsed_rule_id = parse_id(rule_id)
+    try:
+        rule = rules.get(project_id, parsed_rule_id) if parsed_rule_id is not None else None
+    except (ConnectionRuleUnreadableError, InvalidUuidError):
+        raise _missing() from None
+    if rule is None:
+        raise _missing()
+    return rule
+
+
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
-    """Register project-reader routes; they never provision, repair or change a watcher."""
+    """Register the rule routes; they never provision, repair or change a watcher."""
     reader = Depends(gate.project())
+    owner = Depends(gate.project(owner_only=True))
     base = "/v1/projects/{project_id}/connections/rules"
 
     async def views(
@@ -256,17 +282,29 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, rule_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """One rule; a rule the list would skip as unreadable is not found here either."""
-        parsed_rule_id = parse_id(rule_id)
-        if parsed_rule_id is None:
-            raise _missing()
+        rules = ConnectionRuleStore(request.app.state.factory.beta)
+        rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
+        return (await views(request, caller, [rule]))[0]
+
+    @router.put(base + "/{rule_id}/reply-settings")
+    async def put_connection_rule_reply_settings(
+        request: Request, rule_id: str, caller: BetaCaller = owner
+    ) -> dict[str, Any]:
+        """Replace the rule's reply settings; its watcher keeps running unchanged."""
+        body = await read_reply_settings_body(request, ReplySettingsBody)
+        rules = ConnectionRuleStore(request.app.state.factory.beta)
+
+        def save() -> ConnectionRule:
+            rule = _read_rule(rules, caller.project.id, rule_id)
+            settings = stored_reply_settings(PROVIDERS[rule.provider], body.model_dump())
+            saved = replace(rule, revision=rule.revision + 1, extra={**rule.extra, **settings})
+            if not rules.put(saved, expected_revision=rule.revision):
+                raise _missing()
+            return saved
+
         try:
-            rule = await asyncio.to_thread(
-                ConnectionRuleStore(request.app.state.factory.beta).get,
-                caller.project.id,
-                parsed_rule_id,
-            )
-        except (ConnectionRuleUnreadableError, InvalidUuidError):
-            raise _missing() from None
-        if rule is None:
-            raise _missing()
+            rule = await asyncio.to_thread(save)
+        except BetaRevisionConflictError:
+            # Read the rule again once; a second conflict answers 409.
+            rule = await asyncio.to_thread(save)
         return (await views(request, caller, [rule]))[0]

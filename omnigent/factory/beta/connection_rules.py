@@ -12,6 +12,7 @@ from omnigent.factory.beta.kinds import (
     payload_with_extensions,
 )
 from omnigent.factory.beta.store import (
+    BetaRevisionConflictError,
     BetaStoreError,
     BetaUnreadableDocumentError,
     Page,
@@ -34,17 +35,18 @@ class ConnectionRuleUnreadableError(BetaUnreadableDocumentError):
     """A present rule cannot be safely read or replaced by this reader."""
 
 
+def read_connection_rule(payload: dict[str, Any]) -> ConnectionRule:
+    """A stored rule, or :class:`ConnectionRuleUnreadableError` when it can't be read safely."""
+    try:
+        return ConnectionRule.from_payload(payload)
+    except (KeyError, TypeError, ValueError) as error:
+        raise ConnectionRuleUnreadableError("The connection rule cannot be read safely") from error
+
+
 @dataclass(frozen=True)
 class ConnectionAccountRef:
     connection_ref: str
     principal_user_id: str
-    extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
-
-
-@dataclass(frozen=True)
-class ConnectionDestination:
-    kind: Literal["lead", "factory_ticket"]
-    stage_id: str | None = None
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
@@ -59,30 +61,20 @@ class ConnectionRule:
     account_ref: ConnectionAccountRef
     events: list[str]
     filters: dict[str, Any]
-    destination: ConnectionDestination
-    destination_project_id: str
     desired_state: Literal["active", "paused"]
     revision: int
-    watcher_generation: int
     created_by: str
     created_at: int
     request_key: str
     manager_task_id: str | None = None
-    retiring_manager_task_id: str | None = None
     manager_operation: dict[str, Any] | None = None
-    # Post a link to the Factory ticket on the source item; off unless stored as JSON true.
-    post_ticket_link: bool = False
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> ConnectionRule:
         values = fields_with_extensions(cls, payload, version=1)
-        values["post_ticket_link"] = values.get("post_ticket_link") is True
         values["account_ref"] = ConnectionAccountRef(
             **fields_with_extensions(ConnectionAccountRef, values["account_ref"])
-        )
-        values["destination"] = ConnectionDestination(
-            **fields_with_extensions(ConnectionDestination, values["destination"])
         )
         rule = cls(**values)
         _require_field_types(rule)
@@ -129,7 +121,6 @@ def _require_field_types(rule: ConnectionRule) -> None:
         rule.project_id,
         rule.provider_instance,
         rule.scope_key,
-        rule.destination_project_id,
         rule.account_ref.connection_ref,
         rule.account_ref.principal_user_id,
     )
@@ -137,8 +128,6 @@ def _require_field_types(rule: ConnectionRule) -> None:
         all(isinstance(text, str) for text in texts)
         and rule.provider in RULE_PROVIDERS
         and rule.desired_state in ("active", "paused")
-        and rule.destination.kind in ("lead", "factory_ticket")
-        and (rule.destination.stage_id is None or isinstance(rule.destination.stage_id, str))
         and isinstance(rule.source_scope, dict)
         and isinstance(rule.filters, dict)
         and _within_depth(rule.source_scope)
@@ -158,7 +147,7 @@ def _require_field_types(rule: ConnectionRule) -> None:
 
 
 class ConnectionRuleStore:
-    """Store rule revisions without changing watcher generations or task state."""
+    """Store rule revisions without changing task state."""
 
     def __init__(self, store: SqlAlchemyBetaFactoryStore) -> None:
         self._store = store
@@ -168,26 +157,42 @@ class ConnectionRuleStore:
             doc = self._store.get_doc(
                 project_id, "connection_rule", rule_id, require_readable=True
             )
-            return ConnectionRule.from_payload(doc.payload) if doc is not None else None
         except (BetaUnreadableDocumentError, KeyError, TypeError, ValueError) as error:
             raise ConnectionRuleUnreadableError(
                 "The connection rule cannot be read safely"
             ) from error
+        return read_connection_rule(doc.payload) if doc is not None else None
 
     def put(self, rule: ConnectionRule, *, expected_revision: int | None) -> bool:
-        """Insert with no expected revision, or replace exactly the revision read."""
+        """Insert with no expected revision, or replace exactly the revision read.
+
+        Returns False only when the project's gate is closed; any other refusal raises.
+        """
         _require_field_types(rule)
         payload = asdict(rule)
-        for name in ("account_ref", "destination"):
-            payload[name] = payload_with_extensions(payload[name])
+        payload["account_ref"] = payload_with_extensions(payload["account_ref"])
         stored = payload_with_extensions(payload, version=1)
         require_decoded_limit("connection_rule", stored, label="A connection rule")
-        return self._store.put_connection_rule(
+        if stored.get("revision") != (1 if expected_revision is None else expected_revision + 1):
+            raise BetaRevisionConflictError("The next rule revision must advance by one")
+        if expected_revision is None:
+            return self._store.put_doc(
+                rule.project_id,
+                "connection_rule",
+                rule.id,
+                stored,
+                insert_only=True,
+                conflict_message="The connection rule changed; read it again",
+            )
+        return self._store.update_doc(
             rule.project_id,
+            "connection_rule",
             rule.id,
-            stored,
-            expected_revision=expected_revision,
-            expected_version=1,
+            lambda _current: stored,
+            matches=lambda current: (
+                current.get("v") == 1 and current.get("revision") == expected_revision
+            ),
+            conflict_message="The connection rule changed; read it again",
         )
 
     def list_by_project(

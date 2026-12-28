@@ -380,6 +380,8 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     sent = await session_instructions.with_session_instructions(sent, session)
     envelope = sent[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
+    # The claude-sdk part from the flag-on read doesn't outlive it.
+    assert "sdk_session_instructions" not in envelope
 
 
 @pytest.mark.parametrize(
