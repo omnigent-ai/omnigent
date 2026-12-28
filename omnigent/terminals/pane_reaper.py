@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import time
 from collections.abc import Awaitable, Callable
@@ -104,8 +105,10 @@ def _resolve_positive_seconds_env(env_name: str, default: float) -> float:
     except ValueError:
         _logger.warning("%s=%r is not a number; using default %ss", env_name, raw, default)
         return float(default)
-    if value <= 0:
-        _logger.warning("%s=%r is not positive; using default %ss", env_name, raw, default)
+    if not math.isfinite(value) or value <= 0:
+        _logger.warning(
+            "%s=%r is not a positive finite number; using default %ss", env_name, raw, default
+        )
         return float(default)
     return value
 
@@ -114,7 +117,7 @@ def resolve_pane_output_busy_window_s() -> float:
     """Return how recently pane output or input still counts as busy.
 
     Honors :envvar:`OMNIGENT_TEST_NATIVE_PANE_OUTPUT_BUSY_WINDOW_S` when it is
-    a positive number. Any other value keeps the 120 s default.
+    a positive finite number. Any other value keeps the 120 s default.
     """
     return _resolve_positive_seconds_env(_BUSY_WINDOW_ENV, _DEFAULT_PANE_OUTPUT_BUSY_WINDOW_S)
 
@@ -123,7 +126,7 @@ def resolve_native_pane_reaper_interval_s() -> float:
     """Return seconds between native-pane reaper scans.
 
     Honors :envvar:`OMNIGENT_TEST_NATIVE_PANE_REAPER_INTERVAL_S` when it is a
-    positive number. Any other value keeps the 60 s default.
+    positive finite number. Any other value keeps the 60 s default.
     """
     return _resolve_positive_seconds_env(_REAPER_INTERVAL_ENV, _DEFAULT_REAPER_INTERVAL_S)
 

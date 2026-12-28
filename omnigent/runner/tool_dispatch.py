@@ -5321,8 +5321,13 @@ async def _execute_timer_set(
         return json.dumps({"error": f"The timer was not set: {exc}."})
     durable_min_seconds = resolve_durable_timer_min_seconds()
     if seconds < durable_min_seconds:
-        minutes = int(durable_min_seconds) // 60
-        reason = f"timers under {minutes} minutes aren't saved on the server"
+        # Whole-minute minima keep the production wording. A shortened test
+        # minimum such as 30 s would otherwise say "under 0 minutes".
+        if durable_min_seconds % 60 == 0:
+            minutes = int(durable_min_seconds) // 60
+            reason = f"timers under {minutes} minutes aren't saved on the server"
+        else:
+            reason = f"timers under {durable_min_seconds:g} seconds aren't saved on the server"
     elif not await _server_saves_timers(server_client):
         reason = "this server doesn't save timers, or couldn't be reached to save it"
     else:

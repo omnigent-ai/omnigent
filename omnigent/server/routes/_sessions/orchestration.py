@@ -12319,7 +12319,7 @@ def resolve_runner_disconnect_grace_s() -> float:
     """Return the relay disconnect grace in seconds.
 
     Honors :envvar:`OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S` when it is a
-    positive number. Any other value keeps :data:`RUNNER_LIVENESS_TTL_S`.
+    positive finite number. Any other value keeps :data:`RUNNER_LIVENESS_TTL_S`.
     """
     default = float(RUNNER_LIVENESS_TTL_S)
     raw = os.environ.get(_RUNNER_DISCONNECT_GRACE_ENV)
@@ -12335,9 +12335,9 @@ def resolve_runner_disconnect_grace_s() -> float:
             default,
         )
         return default
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         _logger.warning(
-            "%s=%r is not positive; using default %ss",
+            "%s=%r is not a positive finite number; using default %ss",
             _RUNNER_DISCONNECT_GRACE_ENV,
             raw,
             default,

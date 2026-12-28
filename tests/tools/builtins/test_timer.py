@@ -359,7 +359,7 @@ def test_durable_timer_min_reads_the_test_override(monkeypatch: pytest.MonkeyPat
     assert resolve_durable_timer_min_seconds() == 30.0
 
 
-@pytest.mark.parametrize("bad", ["abc", "0", "-5", ""])
+@pytest.mark.parametrize("bad", ["abc", "0", "-5", "", "nan", "inf", "-inf"])
 def test_durable_timer_min_ignores_an_unusable_override(
     monkeypatch: pytest.MonkeyPatch, bad: str
 ) -> None:

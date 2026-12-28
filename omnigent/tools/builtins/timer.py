@@ -69,7 +69,7 @@ def resolve_durable_timer_min_seconds() -> float:
     """Return the shortest timer the server will save, in seconds.
 
     Honors :envvar:`OMNIGENT_TEST_DURABLE_TIMER_MIN_SECONDS` when it is a
-    positive number. Any other value keeps :data:`DURABLE_TIMER_MIN_SECONDS`.
+    positive finite number. Any other value keeps :data:`DURABLE_TIMER_MIN_SECONDS`.
     """
     raw = os.environ.get(_DURABLE_TIMER_MIN_ENV)
     if not raw:
@@ -84,9 +84,9 @@ def resolve_durable_timer_min_seconds() -> float:
             DURABLE_TIMER_MIN_SECONDS,
         )
         return float(DURABLE_TIMER_MIN_SECONDS)
-    if value <= 0:
+    if not math.isfinite(value) or value <= 0:
         _logger.warning(
-            "%s=%r is not positive; using default %ss",
+            "%s=%r is not a positive finite number; using default %ss",
             _DURABLE_TIMER_MIN_ENV,
             raw,
             DURABLE_TIMER_MIN_SECONDS,

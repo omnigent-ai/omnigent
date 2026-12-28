@@ -341,12 +341,18 @@ def test_repeating_timer_keeps_its_id_and_stays_cancelled_across_restarts(
 
         _restart_runner(stack, client, timer_env)
         stack.restart_server()
-        # Wait until the cancelled timer's next tick would have been due, then a
-        # firing slack. A cancelled timer never ticks again.
+        # Observe past the cancelled timer's next due time. If the restarts
+        # already consumed that instant, still watch a full interval so the
+        # restarted scheduler has a chance to fire a timer that came back.
+        restarted_at = time.time()
         next_tick_at = first_tick_at + cancelled_count * interval
+        observe_until = max(
+            next_tick_at + _FIRING_SLACK_S,
+            restarted_at + interval + _FIRING_SLACK_S,
+        )
         poll_until(
-            lambda: time.time() >= next_tick_at + _FIRING_SLACK_S,
-            timeout_s=max(1.0, next_tick_at + _FIRING_SLACK_S - time.time() + 5),
+            lambda: time.time() >= observe_until,
+            timeout_s=observe_until - time.time() + 5,
             interval_s=0.2,
         )
         assert len(_firings(client, session_id, timer_id)) == cancelled_count

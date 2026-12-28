@@ -711,7 +711,7 @@ def test_busy_window_and_reaper_interval_read_the_test_override(
     assert resolve_native_pane_reaper_interval_s() == 1.0
 
 
-@pytest.mark.parametrize("bad", ["abc", "0", "-1", ""])
+@pytest.mark.parametrize("bad", ["abc", "0", "-1", "", "nan", "inf", "-inf"])
 def test_busy_window_and_reaper_interval_ignore_an_unusable_override(
     monkeypatch: pytest.MonkeyPatch, bad: str
 ) -> None:

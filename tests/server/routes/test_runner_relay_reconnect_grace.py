@@ -356,7 +356,7 @@ def test_disconnect_grace_reads_the_test_override(monkeypatch: pytest.MonkeyPatc
     assert orchestration.resolve_runner_disconnect_grace_s() == 8.0
 
 
-@pytest.mark.parametrize("bad", ["abc", "0", "-2", ""])
+@pytest.mark.parametrize("bad", ["abc", "0", "-2", "", "nan", "inf", "-inf"])
 def test_disconnect_grace_ignores_an_unusable_override(
     monkeypatch: pytest.MonkeyPatch, bad: str
 ) -> None:
