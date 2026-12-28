@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -23,6 +24,7 @@ import httpx
 import pytest
 
 from omnigent.runner import subagent_work
+from tests._helpers.providers import isolate_provider_resolution
 
 
 def _spec_with_worker(
@@ -321,24 +323,37 @@ async def test_unreachable_parent_snapshot_skips_inheritance(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "child_harness",
+    [
+        pytest.param("opencode-native", id="opencode"),
+        pytest.param("antigravity-native", id="agy-native"),
+    ],
+)
 async def test_child_of_different_parent_harness_skips(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    child_harness: str,
 ) -> None:
     """
-    A child on a different harness vendor (opencode) than the parent (claude)
-    runs its own default: opencode resolves the parent's Claude id against its
-    own provider, where it need not be servable. The child is created with no
-    ``model_override``.
+    A child on a different harness vendor (opencode, agy) than the parent
+    (claude) runs its own default: both accept Claude ids, but resolve them
+    against their own provider or account catalog, where the parent's id need
+    not be servable. The child is created with no ``model_override``.
 
     :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Config home without an inference binding for the child.
+    :param child_harness: Child harness foreign to the Claude parent.
     """
+    isolate_provider_resolution(monkeypatch, tmp_path)
     _stub_worker_launchable(monkeypatch)
+    conv_id = f"conv_parent_foreign_{child_harness}"
     bodies = await _dispatch_without_model(
         monkeypatch,
-        agent_spec=_spec_with_worker("opencode-native"),
-        conv_id="conv_parent_opencode_foreign",
+        agent_spec=_spec_with_worker(child_harness),
+        conv_id=conv_id,
         parent_snapshot={
-            "id": "conv_parent_opencode_foreign",
+            "id": conv_id,
             "agent_id": "ag_parent",
             "harness": "claude-native",
             "model_override": "claude-opus-5",
@@ -584,3 +599,36 @@ async def test_binding_lets_foreign_multi_model_child_inherit(
         },
     )
     assert bodies[0]["model_override"] == "databricks-claude-opus-5"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parent_harness", "child_harness"),
+    [
+        pytest.param("antigravity", "antigravity-native", id="sdk-parent-native-child"),
+        pytest.param("antigravity-native", "antigravity", id="native-parent-sdk-child"),
+    ],
+)
+async def test_antigravity_sdk_and_native_do_not_inherit_each_other(
+    monkeypatch: pytest.MonkeyPatch,
+    parent_harness: str,
+    child_harness: str,
+) -> None:
+    """The SDK and native antigravity harnesses are foreign to each other for
+    inheritance: a Gemini id selected on one (API-key catalog vs signed-in agy
+    account) is not carried onto the other, which stays on its own default."""
+    _stub_worker_launchable(monkeypatch)
+    conv_id = f"conv_parent_agy_split_{child_harness}"
+    bodies = await _dispatch_without_model(
+        monkeypatch,
+        agent_spec=_spec_with_worker(child_harness),
+        conv_id=conv_id,
+        parent_snapshot={
+            "id": conv_id,
+            "agent_id": "ag_parent",
+            "harness": parent_harness,
+            "model_override": "gemini-2.5-pro",
+            "llm_model": None,
+        },
+    )
+    assert "model_override" not in bodies[0]
