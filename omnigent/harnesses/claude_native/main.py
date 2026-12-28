@@ -569,12 +569,13 @@ def _effective_claude_settings_env(
 ) -> dict[str, str]:
     """Each named variable as Claude Code applies it at launch.
 
-    A value comes from managed settings ``env``, else user ``settings.json``
-    ``env``, else the process env. Project settings are not read.
+    A value comes from the first of managed settings ``env``, user
+    ``settings.json`` ``env`` and the process env that has the name, even when
+    that layer sets it to ``""``. Project settings are not read.
 
     :param names: Variables to resolve, e.g. ``("ANTHROPIC_BASE_URL",)``.
     :param user_settings: Parsed user ``settings.json``, or ``None`` when absent.
-    :returns: The non-empty, stripped values; unset names are omitted.
+    :returns: The non-empty, stripped values; unset or cleared names are omitted.
     """
     from omnigent.onboarding.ambient import read_claude_managed_settings
 
@@ -585,9 +586,9 @@ def _effective_claude_settings_env(
     layers.append(os.environ)
     effective: dict[str, str] = {}
     for name in names:
-        values = (str(layer.get(name) or "").strip() for layer in layers)
-        value = next((value for value in values if value), None)
-        if value is not None:
+        layer = next((layer for layer in layers if name in layer), {})
+        value = str(layer.get(name) or "").strip()
+        if value:
             effective[name] = value
     return effective
 

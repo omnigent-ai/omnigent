@@ -874,27 +874,70 @@ _USER_GATEWAY_ENV = {
     "ANTHROPIC_BASE_URL": "http://user.gateway.example",
     "ANTHROPIC_AUTH_TOKEN": "sk-user",
 }
+_CLEARED_CREDENTIAL = {
+    "ANTHROPIC_AUTH_TOKEN": "",
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_CUSTOM_HEADERS": "",
+}
+_LISTING_CREDENTIAL_HEADERS = ("authorization", "x-api-key", "x-shell-key")
 
 
 @pytest.mark.parametrize(
-    ("managed_env", "user_env", "asked_host", "bearer"),
+    ("managed_env", "user_env", "asked"),
     [
         pytest.param(
             _MANAGED_GATEWAY_ENV,
             {},
-            "managed.gateway.example",
-            "Bearer sk-managed",
+            (
+                "managed.gateway.example",
+                {"authorization": "Bearer sk-managed", "x-shell-key": "shell-secret"},
+            ),
             id="managed-over-shell",
         ),
         pytest.param(
-            {}, _USER_GATEWAY_ENV, "user.gateway.example", "Bearer sk-user", id="user-over-shell"
+            {},
+            _USER_GATEWAY_ENV,
+            (
+                "user.gateway.example",
+                {"authorization": "Bearer sk-user", "x-shell-key": "shell-secret"},
+            ),
+            id="user-over-shell",
         ),
         pytest.param(
             _MANAGED_GATEWAY_ENV,
             _USER_GATEWAY_ENV,
-            "managed.gateway.example",
-            "Bearer sk-managed",
+            (
+                "managed.gateway.example",
+                {"authorization": "Bearer sk-managed", "x-shell-key": "shell-secret"},
+            ),
             id="managed-over-user",
+        ),
+        pytest.param(
+            {},
+            {**_USER_GATEWAY_ENV, **_CLEARED_CREDENTIAL},
+            None,
+            id="user-empty-override",
+        ),
+        pytest.param(
+            {**_MANAGED_GATEWAY_ENV, **_CLEARED_CREDENTIAL},
+            _USER_GATEWAY_ENV,
+            None,
+            id="managed-empty-override",
+        ),
+        pytest.param(
+            {},
+            {**_USER_GATEWAY_ENV, "ANTHROPIC_AUTH_TOKEN": "", "ANTHROPIC_API_KEY": "sk-user-api"},
+            ("user.gateway.example", {"x-api-key": "sk-user-api", "x-shell-key": "shell-secret"}),
+            id="user-clears-only-the-bearer",
+        ),
+        pytest.param(
+            {
+                "ANTHROPIC_BASE_URL": "http://managed.gateway.example",
+                "ANTHROPIC_CUSTOM_HEADERS": "",
+            },
+            _USER_GATEWAY_ENV,
+            ("managed.gateway.example", {"authorization": "Bearer sk-user"}),
+            id="managed-clears-only-the-headers",
         ),
     ],
 )
@@ -903,10 +946,14 @@ async def test_catalog_asks_the_settings_gateway_over_the_shell_env(
     tmp_path: Path,
     managed_env: dict[str, str],
     user_env: dict[str, str],
-    asked_host: str,
-    bearer: str,
+    asked: tuple[str, dict[str, str]] | None,
 ) -> None:
-    """Discovery asks the gateway Claude Code launches against: managed, else user, else shell."""
+    """Discovery asks the gateway Claude Code launches against, with the credential it sends.
+
+    Each variable comes from managed settings, else user settings, else the
+    shell; a settings value of ``""`` clears it. With no credential left,
+    nothing is asked and the CLI's rows stay.
+    """
     managed = tmp_path / "managed-settings.json"
     managed.write_text(json.dumps({"env": managed_env}))
     user_config = tmp_path / "user-claude-config"
@@ -917,15 +964,30 @@ async def test_catalog_asks_the_settings_gateway_over_the_shell_env(
         monkeypatch,
         _lists("anthropic/claude-sonnet-5"),
         url="http://shell.gateway.example",
-        env={"ANTHROPIC_AUTH_TOKEN": "sk-shell"},
+        env={
+            "ANTHROPIC_AUTH_TOKEN": "sk-shell",
+            "ANTHROPIC_CUSTOM_HEADERS": "x-shell-key: shell-secret",
+        },
     )
     monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
     _stub_picker(monkeypatch, _PASSTHROUGH_PICKER, default="claude-opus-5-5[1m]")
 
-    assert await claude_native.claude_model_catalog(None) == []
-    (request,) = requests
-    assert request.url.host == asked_host
-    assert request.headers["authorization"] == bearer
+    rows = await claude_native.claude_model_catalog(None)
+
+    assert rows is not None
+    assert [row["id"] for row in rows] == ([] if asked else _PASSTHROUGH_ROWS)
+    sent = [
+        (
+            request.url.host,
+            {
+                name: request.headers[name]
+                for name in _LISTING_CREDENTIAL_HEADERS
+                if name in request.headers
+            },
+        )
+        for request in requests
+    ]
+    assert sent == ([asked] if asked else [])
 
 
 async def test_catalog_sends_an_api_key_only_credential_as_x_api_key(
