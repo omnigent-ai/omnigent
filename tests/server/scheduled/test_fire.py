@@ -5021,20 +5021,14 @@ async def test_continued_timer_on_an_offline_host_is_skipped(
     conv_store = _ExistingConversationStore(_continued_session())
     task = _continuing_task(kind="timer", rrule=rrule)
     store = FakeScheduledTaskStore(rows={"task_1": task})
-    # With no row read before the wake, the offline check reads the host itself.
-    rows = (
-        {}
-        if host_state == "lookup_fails"
-        else {"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)}
-    )
-    hosts = FakeHostStore(rows)
+    hosts = FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)})
     online = host_state == "online"
     registry = FakeHostRegistry(online={"host_1"} if online else set())
 
     async def _launch(conv: Any, task: Any) -> None:
         if host_state == "lookup_fails":
-            # Only the offline check's read fails; the reads before the wake succeed.
-            hosts.get_host = Mock(side_effect=RuntimeError("store unavailable"))
+            # The offline check reuses the row read before the wake, so its registry read fails.
+            registry.get = Mock(side_effect=RuntimeError("registry unavailable"))
         raise fire_mod._SessionUnreachableError("no runner can be reached or woken")
 
     deps = _deps(store, conversation_store=conv_store, host_store=hosts, host_registry=registry)

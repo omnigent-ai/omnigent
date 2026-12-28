@@ -2270,17 +2270,17 @@ def continued_session_placement_problem(
                 "the session runs in a sandbox this automation did not start",
                 "continued_session_incompatible",
             )
-    if hosts_by_id is not None:
-        host = hosts_by_id.get(conv.host_id) if conv.host_id is not None else None
-    else:
-        host = (
-            host_store.get_host(conv.host_id)
-            if host_store is not None and conv.host_id is not None
-            else None
-        )
-    if host is not None:
-        assert conv.host_id is not None
+    host: Host | None = None
+    if conv.host_id is not None and hosts_by_id is not None:
+        host = hosts_by_id.get(conv.host_id)
+        # The map leaves out ids it never fetched, so only a found row is an observation.
+        if host is not None:
+            record_host_observation(conv.host_id, host)
+    elif conv.host_id is not None and host_store is not None:
+        host = host_store.get_host(conv.host_id)
+        # A missing row is recorded too, so the offline check does not read it again.
         record_host_observation(conv.host_id, host)
+    if host is not None:
         if task.execution_target == "managed_sandbox" and not _task_owns_host(task, host):
             return (
                 "the session runs in a sandbox the automation's owner does not own",

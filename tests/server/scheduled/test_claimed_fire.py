@@ -4311,30 +4311,35 @@ async def test_a_continued_automation_on_an_offline_host_still_fails(store) -> N
 
 
 @pytest.mark.parametrize(
-    ("legacy", "managed", "sharded", "expected_host_reads"),
+    ("legacy", "managed", "sharded", "row_exists", "expected_host_reads"),
     [
         # Nothing else read the host, so the offline check reads it once.
-        (False, False, False, 1),
+        (False, False, False, True, 1),
+        (False, False, False, False, 1),
         # The wake ladder reads the row twice; the offline check reuses it.
-        (False, True, False, 2),
+        (False, True, False, True, 2),
         # The sharded route read serves the offline check.
-        (False, False, True, 1),
-        (False, True, True, 3),
+        (False, False, True, True, 1),
+        (False, True, True, True, 3),
         # A legacy firing's placement check reads the row; the offline check reuses it.
-        (True, False, False, 1),
-        (True, True, False, 3),
+        (True, False, False, True, 1),
+        # A missing row is reused too, and a host without a row is not offline.
+        (True, False, False, False, 1),
+        (True, True, False, True, 3),
     ],
     ids=[
         "unloaded",
+        "unloaded_no_host_row",
         "wake_ladder",
         "sharded_route",
         "wake_ladder_and_sharded_route",
         "legacy",
+        "legacy_no_host_row",
         "legacy_wake_ladder",
     ],
 )
 async def test_an_offline_timer_host_check_reuses_the_host_rows_the_firing_read(
-    store, db_uri, monkeypatch, legacy, managed, sharded, expected_host_reads
+    store, db_uri, monkeypatch, legacy, managed, sharded, row_exists, expected_host_reads
 ) -> None:
     """Classifying an offline user host reads its row only when the firing has not read it."""
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
@@ -4353,8 +4358,9 @@ async def test_an_offline_timer_host_check_reuses_the_host_rows_the_firing_read(
         claimed = _claim_timer(store, repeat=True)
         task = claimed.task
     hosts = HostStore(db_uri)
-    hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
-    hosts.set_offline(_HOST_ID)
+    if row_exists:
+        hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+        hosts.set_offline(_HOST_ID)
     registry = FakeHostRegistry()
     sandbox_config = (
         ManagedSandboxDeployment.single(
@@ -4386,7 +4392,8 @@ async def test_an_offline_timer_host_check_reuses_the_host_rows_the_firing_read(
             await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
 
     [run] = _runs(store, task)
-    assert (run.status, run.error_code) == ("skipped", "host_offline")
+    outcome = ("skipped", "host_offline") if row_exists else ("failed", "launch_failed")
+    assert (run.status, run.error_code) == outcome
     host_reads = [sql for sql in statements if re.search(r"FROM hosts\b", sql)]
     assert len(host_reads) == expected_host_reads, host_reads
 
