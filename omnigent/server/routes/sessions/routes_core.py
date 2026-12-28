@@ -487,6 +487,17 @@ def _label_key_needs_owner(key: str) -> bool:
     return key.lower().rstrip(" ") in _OWNER_ONLY_PERMISSION_LABEL_KEYS
 
 
+def _owner_only_label_values(labels: Mapping[str, str], canonical_key: str) -> list[str]:
+    """Values of every body key that may be one owner-only key once the database folds it.
+    Any non-ASCII key counts too, since some fold onto the canonical key under the collation."""
+    canonical = _fold_label_key(canonical_key)
+    return [
+        value
+        for key, value in labels.items()
+        if _fold_label_key(key) == canonical or not all(" " <= char <= "~" for char in key)
+    ]
+
+
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
@@ -526,13 +537,16 @@ def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = 
     on Codex's sandbox bypass."""
     from omnigent.server.scheduled.fire import launch_args_skip_approval
 
+    labels = body.labels or {}
     return (
         body.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
         or body.approval_mode in APPROVAL_SKIPPING_PERMISSION_MODES
         or launch_args_skip_approval(body.terminal_launch_args or [], harness=harness)
-        or (body.labels or {}).get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
-        or (body.labels or {}).get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-        in APPROVAL_SKIPPING_PERMISSION_MODES
+        or "1" in _owner_only_label_values(labels, _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY)
+        or any(
+            value in APPROVAL_SKIPPING_PERMISSION_MODES
+            for value in _owner_only_label_values(labels, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        )
     )
 
 
@@ -564,9 +578,10 @@ def _validate_factory_role_edit(
             )
         if body.permission_mode is not None or body.approval_mode is not None:
             role_permission_args(harness, body.permission_mode or body.approval_mode)
-        labels = body.labels or {}
-        if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels:
-            role_permission_args("claude-native", labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY])
+        for value in _owner_only_label_values(
+            body.labels or {}, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+        ):
+            role_permission_args("claude-native", value)
         if body.terminal_launch_args is not None:
             body.terminal_launch_args = role_permission_args(harness, None)
 
