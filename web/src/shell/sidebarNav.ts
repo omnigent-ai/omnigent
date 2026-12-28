@@ -2,6 +2,7 @@ import { arrayMove } from "@dnd-kit/sortable";
 import type { Conversation, SessionSortBy } from "@/hooks/useConversations";
 import { nativeCodingAgentForWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
 import { getOptimisticTitle } from "@/lib/optimisticTitles";
+import { isOwnerLevel } from "@/lib/permissionsApi";
 import { PINNED_LABEL_KEY } from "@/lib/sessionListCache";
 import {
   DEFAULT_AUTOMATION_PROJECT,
@@ -173,18 +174,16 @@ export function getConversationAgentType(conversation: Conversation): string {
 }
 
 /**
- * Whether the viewer owns a session. A row with no ``owner`` (single-user mode,
- * or a store with no permission grants wired) reads as owned. ``viewerId`` is
- * ``null`` until identity resolves and is then treated as "not the owner" for
- * shared rows, so they never flash into the viewer's own lists.
+ * Whether the viewer owns a session. Prefer an explicit owner; otherwise use the
+ * permission level, with null preserving single-user ownership.
  */
 export function isOwnedByViewer(
-  conversation: Pick<Conversation, "owner">,
+  conversation: Pick<Conversation, "owner"> & Partial<Pick<Conversation, "permission_level">>,
   viewerId: string | null,
 ): boolean {
   const owner = conversation.owner ?? null;
-  if (owner === null) return true;
-  return owner === viewerId;
+  if (owner !== null) return owner === viewerId;
+  return isOwnerLevel(conversation.permission_level ?? null);
 }
 
 /** Project folders and Canvas tabs contain only viewer-owned members. */

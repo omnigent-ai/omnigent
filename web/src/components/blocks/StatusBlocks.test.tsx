@@ -124,6 +124,18 @@ describe("ErrorBanner", () => {
     expect(screen.queryByText("Expand for details")).toBeNull();
   });
 
+  it("offers to resume a session whose terminal the host's process limit killed", () => {
+    render(
+      <ErrorBanner
+        message="The host ran out of processes"
+        source="execution"
+        code="host_process_limit"
+        onRetry={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Resume session" })).toBeInTheDocument();
+  });
+
   it("offers Retry for a send refused while the sandbox started, but not on the chat's hold notice", () => {
     const { unmount } = render(
       <ErrorBanner
@@ -330,6 +342,11 @@ describe("ErrorBanner", () => {
       "codex_provider_auth_failed",
       "Codex couldn't get a token from the model provider's sign-in command on the host.",
     ],
+    [
+      "provider_auth_failed",
+      "The model provider didn't accept the agent's credentials. Sign in again on the host, then retry.",
+    ],
+    ["provider_invalid_request", "The model provider rejected a request as invalid."],
     [
       "content_policy_refusal",
       "The model's safeguards refused this message. Start a new session and rephrase it without the flagged content.",
@@ -687,6 +704,14 @@ describe("ErrorBanner", () => {
   it.each([
     { code: "context_length_exceeded", message: "The conversation is too long." },
     { code: "content_policy_refusal", message: "The model's safeguards blocked this message." },
+    {
+      code: "provider_auth_failed",
+      message: "Your apiKeyHelper script is failing. Run /status to see the script's error output.",
+    },
+    {
+      code: "provider_invalid_request",
+      message: "default_model: Extra inputs are not permitted",
+    },
   ])("does not invent retry for the $code variant", ({ code, message }) => {
     render(<ErrorBanner message={message} source="llm" code={code} onRetry={vi.fn()} />);
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();

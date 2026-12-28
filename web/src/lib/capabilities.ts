@@ -132,6 +132,8 @@ export interface ServerInfo {
   factory_project_updates?: boolean;
   /** The per-project updates socket pushes `settings_changed` to an opted-in owner. */
   factory_project_settings_changes?: boolean;
+  /** The server serves project ticket cleanup; absent when the probe didn't say. */
+  factory_ticket_cleanup?: boolean;
   /** The server enforces the browser's Admin view cookie; absent on older servers. */
   admin_view?: boolean;
   sibling_sessions?: boolean;
@@ -235,6 +237,12 @@ export interface ServerInfo {
   public_sharing_enabled: boolean;
   /** Public permission ceiling; older servers support Read only. */
   public_sharing_max_level?: "read" | "edit";
+  /**
+   * Whether comment-level grants (``LEVEL_COMMENT``) may be created. Drives
+   * the Share modal's "Commenter" option; the server rejects the grant when
+   * off. Fails closed to ``false`` — a missing field means an older server.
+   */
+  comment_sharing_enabled: boolean;
   /**
    * Installed omnigent server version (same value as ``/api/version``),
    * e.g. ``"0.3.0.dev0"``. Shown in the session info popover's version
@@ -682,6 +690,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   sharing_mode: "on",
   public_sharing_enabled: true,
   public_sharing_max_level: "read",
+  comment_sharing_enabled: false,
   server_version: null,
   smart_routing_enabled: false,
   smart_routing_sources: { external: false, oss: false },
@@ -941,6 +950,10 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         ticket_activity_push: data.ticket_activity_push === true,
         factory_project_updates: data.factory_project_updates === true,
         factory_project_settings_changes: data.factory_project_settings_changes === true,
+        factory_ticket_cleanup:
+          typeof data.factory_ticket_cleanup === "boolean"
+            ? data.factory_ticket_cleanup
+            : undefined,
         sandbox_provider: typeof data.sandbox_provider === "string" ? data.sandbox_provider : null,
         sandbox_providers: Array.isArray(data.sandbox_providers)
           ? data.sandbox_providers.filter((p): p is string => typeof p === "string")
@@ -960,6 +973,7 @@ async function readServerInfo(failures: number): Promise<ServerInfo> {
         // Fail open: only an explicit false disables the public toggle.
         public_sharing_enabled: data.public_sharing_enabled !== false,
         public_sharing_max_level: data.public_sharing_max_level === "edit" ? "edit" : "read",
+        comment_sharing_enabled: data.comment_sharing_enabled === true,
         server_version: typeof data.server_version === "string" ? data.server_version : null,
         smart_routing_enabled: smartRoutingEnabled,
         smart_routing_sources: parseSmartRoutingSources(
