@@ -1534,14 +1534,15 @@ function rehypePersonMentions(forms: readonly TicketMentionForm[], marker: strin
 /**
  * Wrap inline code that is exactly one web address in a link titled `marker`, so
  * {@link rehypeInlineCodeUrlLinks} can tell it from a written link. Fenced code and
- * code already inside a Markdown or raw HTML link stay literal.
+ * code already inside a Markdown or rendered raw HTML link stay literal.
  */
-function remarkInlineCodeUrls(marker: string) {
+function remarkInlineCodeUrls(marker: string, literalHtml: boolean) {
   const visit = (node: MarkdownTextNode) => {
     if (!node.children || ["link", "linkReference", "definition"].includes(node.type)) return;
-    const insideOpaqueHtml = createOpaqueHtmlTracker();
+    // Raw HTML shown as text wraps nothing, so it can't put code inside a link.
+    const insideOpaqueHtml = literalHtml ? undefined : createOpaqueHtmlTracker();
     node.children = node.children.map((child: MarkdownTextNode) => {
-      if (insideOpaqueHtml(child)) return child;
+      if (insideOpaqueHtml?.(child)) return child;
       if (child.type !== "inlineCode") {
         visit(child);
         return child;
@@ -1667,7 +1668,11 @@ export function FilePathAwareMessageResponse({
   const remarkPlugins = useMemo(
     () => [
       ...Object.values(defaultRemarkPlugins),
-      [remarkInlineCodeUrls, inlineCodeUrlMarker] as [typeof remarkInlineCodeUrls, string],
+      [remarkInlineCodeUrls, inlineCodeUrlMarker, literalHtml] as [
+        typeof remarkInlineCodeUrls,
+        string,
+        boolean,
+      ],
       // Before the leading command split: PR splitting rebuilds text nodes, which
       // would drop its `kbd` tag, and its new nodes have no source position.
       ...(linkPullRequestRefs

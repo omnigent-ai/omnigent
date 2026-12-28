@@ -502,6 +502,22 @@ describe("web addresses in inline code", () => {
     }
   });
 
+  it("links an address after raw HTML that is shown as text", () => {
+    renderMarkdown("", [], FILE_VIEWER, "loading", {
+      content: (
+        <FilePathAwareMessageResponse literalHtml>
+          {'<a href="https://example.com/outer"> then `https://example.com/inner`'}
+        </FilePathAwareMessageResponse>
+      ),
+    });
+
+    expect(screen.getByText(/<a href=/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "https://example.com/inner" })).toHaveAttribute(
+      "href",
+      "https://example.com/inner",
+    );
+  });
+
   it("never looks up a bare local address as a workspace file", async () => {
     fetchMock.mockResolvedValue(dirListing([]));
     vi.spyOn(window, "open").mockReturnValue(null);
