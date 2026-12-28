@@ -11474,6 +11474,11 @@
               }
             ],
             "title": "Representative Title"
+          },
+          "role_created": {
+            "default": false,
+            "title": "Role Created",
+            "type": "boolean"
           }
         },
         "required": [
