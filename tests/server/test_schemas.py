@@ -1467,7 +1467,7 @@ class _AgentCacheStub:
         spec = SimpleNamespace(
             mcp_servers=[_HTTP_SERVER, _STDIO_SERVER],
             description=None,
-            executor=SimpleNamespace(harness_kind="claude"),
+            executor=SimpleNamespace(harness_kind="claude", model=None),
             terminals={},
             skills=[],
             loads_user_settings=True,

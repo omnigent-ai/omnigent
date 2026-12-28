@@ -188,6 +188,39 @@ async def test_list_builtin_agents_exposes_harness_from_spec(
     assert entry["harness"] == harness
 
 
+@pytest.mark.parametrize("model", ["example-model", None])
+async def test_list_builtin_agents_exposes_model_from_spec(
+    agent_store: SqlAlchemyAgentStore,
+    artifact_store: LocalArtifactStore,
+    agents_client: httpx.AsyncClient,
+    model: str | None,
+) -> None:
+    """The new-session picker needs the spec's pinned model or an explicit null."""
+    bundle = build_agent_bundle(
+        name="custom-reviewer",
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "codex"},
+            **({"model": model} if model is not None else {}),
+        },
+        # An ``llm:`` block would pin its model through executor.model too.
+        include_llm=False,
+    )
+    _register_builtin_agent(
+        agent_store,
+        artifact_store,
+        agent_id="67914bd6ac8bd25239a14ef060e99e70",
+        name="custom-reviewer",
+        bundle=bundle,
+    )
+
+    resp = await agents_client.get("/v1/agents")
+
+    assert resp.status_code == 200, resp.text
+    entry = next(a for a in resp.json()["data"] if a["id"] == "67914bd6ac8bd25239a14ef060e99e70")
+    assert entry["model"] == model
+
+
 async def test_list_builtin_agents_exposes_declared_terminals_from_spec(
     agent_store: SqlAlchemyAgentStore,
     artifact_store: LocalArtifactStore,
