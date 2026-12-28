@@ -2671,7 +2671,7 @@ class SqlWorkflowAnswer(OmnigentBase):
     :param source: How the answer reached the server, one of
         ``ANSWER_SOURCES`` in ``omnigent.entities.workflow_questions``.
     :param authenticated_by: What identified the caller: ``"session_cookie"``,
-        ``"bearer"``, ``"proxy_header"`` or ``"none"``.
+        ``"bearer"``, ``"proxy_header"``, ``"other"`` (a custom provider) or ``"none"``.
     :param answered_by: The authenticated user, e.g. ``"alice@example.com"``;
         ``None`` in single-user mode.
     :param answered_at: Unix epoch seconds when the server recorded it.

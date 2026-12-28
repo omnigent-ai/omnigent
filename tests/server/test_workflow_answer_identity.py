@@ -15,6 +15,7 @@ _BROWSER = "Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15"
 class _CookieAuth:
     """Accounts-mode auth: the session cookie or a bearer token names the user."""
 
+    _source = "accounts"
     session_cookie_name = _COOKIE
 
     def get_user_id(self, request: Request) -> str | None:
@@ -161,3 +162,32 @@ async def test_a_non_request_caller_is_recorded_as_api_not_harness(monkeypatch) 
     )
     assert recorded and recorded[0]["source"] == "api"
     assert recorded[0]["authenticated_by"] == "none"
+
+
+def test_a_custom_provider_is_other_even_with_a_bearer_header(monkeypatch) -> None:
+    from omnigent.server import session_journal
+    from omnigent.server.routes._agent_origin import AgentOrigin
+
+    class _CustomAuth:
+        session_cookie_name = None
+
+        def get_user_id(self, request):
+            return "alice@example.com"
+
+    monkeypatch.setattr(
+        session_journal,
+        "resolve_agent_origin",
+        lambda *args, **kwargs: AgentOrigin(is_agent=False),
+    )
+    identity = workflow_answer_identity(
+        "s1",
+        _request({"X-API-Key": "k", "Authorization": "Bearer ignored", "User-Agent": _BROWSER}),
+        _CustomAuth(),  # type: ignore[arg-type]
+        None,
+        None,
+    )
+    assert identity == {
+        "source": "api",
+        "authenticated_by": "other",
+        "answered_by": "alice@example.com",
+    }

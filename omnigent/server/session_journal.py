@@ -243,13 +243,18 @@ def workflow_answer_identity(
     header_mode = getattr(auth_provider, "_source", None) == "header"
     if auth_provider is None or user_id is None or user_id == RESERVED_USER_LOCAL:
         authenticated_by = "none"
+    elif getattr(auth_provider, "_source", None) not in ("header", "oidc", "accounts"):
+        # A custom provider decides by its own rules, which the server cannot read.
+        authenticated_by = "other"
     elif header_mode:
         # Header mode reads only the trusted identity header; a bearer header
         # sent alongside it did not authenticate the request.
         authenticated_by = "proxy_header"
     elif isinstance(cookie_name, str) and request.cookies.get(cookie_name):
         authenticated_by = "session_cookie"
-    elif request.headers.get("Authorization", "").startswith("Bearer "):
+    elif request.headers.get("Authorization", "").startswith("Bearer ") and getattr(
+        auth_provider, "_source", None
+    ) in ("oidc", "accounts"):
         authenticated_by = "bearer"
     else:
         authenticated_by = "proxy_header"
