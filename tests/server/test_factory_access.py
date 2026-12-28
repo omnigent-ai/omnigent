@@ -578,18 +578,27 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
         project_cleanup_launch_withdrawn,
     )
 
+    owner_reads: list[str | None] = []
+
     class OwnerFlags(FeatureFlags):
         def enabled(self, feature: Feature) -> bool:
             return self.enabled_for(feature, current_user_id())
 
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return feature is Feature.FACTORY and user_id == (
-                ALICE if state == "owner-on" else BOB
+            if feature is Feature.FACTORY:
+                owner_reads.append(user_id)
+            return (
+                feature is Feature.FACTORY
+                and state != "gate-off"
+                and user_id == (ALICE if state == "owner-on" else BOB)
             )
 
+        def may_be_enabled(self, feature: Feature) -> bool:
+            # The deployment gate: off answers every flag off, as an empty flag set does.
+            return state != "gate-off" and super().may_be_enabled(feature)
+
     store = SqlAlchemyConversationStore(db_uri)
-    flags = "" if state == "gate-off" else OwnerFlags()
-    app, _ = _app(db_uri, tmp_path, flags, conversation_store=store)
+    app, _ = _app(db_uri, tmp_path, OwnerFlags(), conversation_store=store)
     async with _client(app) as client:
         session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
         other = await client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
@@ -625,7 +634,11 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
     loaded = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
     assert loaded is not None
     member = store.get_conversation(session_id)
+    owner_reads.clear()
     options = await runner_binding_options(factory, member, project=loaded)
+    if state == "gate-off":
+        # An inline create's launch reads no owner's flag and passes main's options.
+        assert owner_reads == [] and options == {"launch_binding": member}
     with recorded_statements(db_uri, own_work_only=True) as reused:
         assert store.set_runner_id(session_id, "9" * 32, **options)
     store.clear_runner_id(session_id)

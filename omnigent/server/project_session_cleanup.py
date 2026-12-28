@@ -60,9 +60,11 @@ async def runner_binding_options(
     """
     if factory is None or member.project_id is None:
         return {}
+    # With the deployment gate off, no owner's flag is read, as on main.
     if (
         project is not None
         and project.id == member.project_id
+        and factory.may_be_enabled()
         and not factory.enabled_for(project.user_id)
     ):
         return {}
