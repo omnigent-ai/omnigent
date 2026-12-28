@@ -422,7 +422,10 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, identity_id: IdentityId, caller: manager_in_person
     ) -> dict[str, Any]:
         """Delete a non-Lead identity; a Manager in person."""
-        return await run(request, caller, identities.delete_identity, identity_id)
+        deleted = await run(request, caller, identities.delete_identity, identity_id)
+        # Deleting the chosen router moves the connection authority back to the Lead.
+        refresh_after_project_text_edit(request.app, caller.project)
+        return deleted
 
     @router.post(identity_path + "/retire")
     async def retire_identity(
@@ -452,7 +455,10 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: RouterChoice, caller: manager_in_person
     ) -> dict[str, Any]:
         """Choose the identity that receives routed events; a Manager in person."""
-        return await run(request, caller, identities.set_router, body.identity_id)
+        chosen = await run(request, caller, identities.set_router, body.identity_id)
+        # Only the router's instructions carry the connection authority.
+        refresh_after_project_text_edit(request.app, caller.project)
+        return chosen
 
     @router.put("/projects/{project_id}/factory/reviewer")
     async def set_reviewer(

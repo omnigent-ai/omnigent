@@ -131,12 +131,13 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   (`restrict_to_agent_names`, see `native-harnesses.md`) does not offer, which
   New Chat reports as unavailable until the user picks an offered agent while
   project settings keeps storing it.
-- `project-factory-slack-links`: Connections → **Manage channel links** shows
-  **Slack channels** only to the project owner when Factory and beta storage
-  are available. The owner can page through linked channels and link or unlink
-  one immediately. Conflicts and other failures retain the
-  current list and form draft; unavailable or older servers make no Slack-link
-  request.
+- `project-factory-slack-links`: **Connections → Slack → Open** shows linked
+  channels to project readers when Factory and beta storage are available.
+  **Connection details** starts collapsed. Only the owner gets **Link channel**,
+  **Pause**/**Resume**, **Repair** and immediate **Disconnect**. **Show more**
+  pages through links; failures show **Retry** and retain existing rows and the
+  form draft. A direct connection link selects its row without granting access.
+  Unavailable settings make no Slack-links request.
 - `config-cycle-hotkeys`: Ctrl+Alt+M cycles models and Ctrl+Alt+E cycles effort
   in both composers (Ctrl on every platform). The relevant menu briefly opens
   with the selected choice highlighted, preserving draft and input focus. In an
@@ -881,7 +882,8 @@ and opens the composer with its prompt`).
   Claude Code, Codex, or Pi as the agent, then set **Model** and **Effort**.
   Click **New session in project** and check the pill shows both.
 - As the project owner with Factory and beta storage enabled, open **Connections
-  → Manage channel links** to page through, link and unlink Slack channels. Confirm
+  → Slack → Open** to page through links with **Show more**, **Link channel** or
+  **Disconnect**. Confirm
   changes save immediately and a channel-claim conflict preserves every field.
 - Attach files or type `/` before the first send.
 - For a managed sandbox, submit a prompt and close the browser once the session
@@ -1167,7 +1169,7 @@ composer with its prompt`).
   ladder and precedence cases in `web/src/shell/ProjectSettingsDialog.test.tsx`
   and `web/src/shell/NewChatDialog.projectPrefill.test.tsx`.
 - **`project-factory-slack-links`:**
-  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the main link/unlink
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the main **Link channel**/**Disconnect**
   flow and the project Factory opt-in boundary. The server authorization and
   uniqueness contract is covered by `tests/server/test_factory_beta_slack_link.py`.
 - **`effort-picker`, SDK in-session composer:**
