@@ -934,7 +934,8 @@ class ScheduledTaskStore(ABC):
         stale ``running`` runs BEFORE calling this so a dead orphan reports
         ``failed`` rather than a stuck ``running``. A retry that never started
         (``skipped``) is passed over, however many there are: the task reports its
-        newest run that is not one.
+        newest run that is not one. A retry skipped because its host was offline is
+        not passed over; it is the latest run.
 
         Workspace-scoped (filters on ``current_workspace_id()``) like every other
         read; an empty id list returns an empty map without a query.

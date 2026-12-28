@@ -90,6 +90,7 @@ from omnigent.server.scheduled.run_reconciler import (
 from omnigent.server.scheduled.schedule import (
     DEFERRED_START_DEADLINE_S,
     EVENT_TRIGGER_KEY_PREFIX,
+    HOST_OFFLINE_ERROR_CODES,
     RATE_LIMITED_STARTUP_ERROR_CODE,
     continued_sandbox_host_id,
     deferred_start_delay_s,
@@ -1040,6 +1041,15 @@ class _RequestsStillWaiting(Exception):
 def _is_skipped_retry(status: int, trigger_kind: int | None) -> bool:
     """Whether a run with these columns is a retry that never started."""
     return status == _SKIPPED and trigger_kind == _RETRY_KIND
+
+
+def _passes_over_newest(status: int, trigger_kind: int | None, error_code: str | None) -> bool:
+    """Whether the latest-run reads look past this newest run to the one before it.
+
+    A retry skipped because its host was offline is kept: it says how the task went, so
+    the reads need no extra lookups for it.
+    """
+    return _is_skipped_retry(status, trigger_kind) and error_code not in HOST_OFFLINE_ERROR_CODES
 
 
 # Every status and trigger kind a run can have, apart from a retry that never started.
@@ -2293,7 +2303,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             failures = []
             for task in page:
                 run = newest_runs.get(task.id)
-                if run is not None and _is_skipped_retry(run.status, run.trigger_kind):
+                if run is not None and _passes_over_newest(
+                    run.status, run.trigger_kind, run.error_code
+                ):
                     run = _latest_run(session, current_workspace_id(), task.id, newest=run)
                 if run is not None and (
                     run.status == encode_scheduled_task_run_status("failed")
@@ -2658,8 +2670,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         DESC, id DESC`` like :meth:`list_runs`. Each lookup seeks
         ``ix_scheduled_task_runs_scheduled_task_id``, so each task reads one run
         however long its history. A task whose newest run is a retry that never
-        started is read again for its newest run that is not one, in a fixed number
-        of seeks (see ``_latest_run``). Tasks with no runs are absent from the map.
+        started, other than one skipped while its host was offline, is read again for
+        its newest run that is not one, in a fixed number of seeks (see ``_latest_run``).
+        Tasks with no runs are absent from the map.
         """
         if not scheduled_task_ids:
             return {}
@@ -2711,7 +2724,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             for task_id, status, kind, error_code in rows:
                 if status is None:
                     continue
-                if _is_skipped_retry(status, kind):
+                if _passes_over_newest(status, kind, error_code):
                     run = _latest_run(session, workspace_id, task_id)
                     if run is not None:
                         status, error_code = run.status, run.error_code

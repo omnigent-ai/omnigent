@@ -3132,6 +3132,46 @@ def test_a_startup_skipped_for_an_offline_host_is_retried_and_stays_the_latest_r
     assert store.list_inbox_failures(owner_user_id=None)[0] == []
 
 
+def _offline_retried_task(store: SqlAlchemyScheduledTaskStore, seed: str):
+    """A task whose run and its one retry were both skipped while its host was offline."""
+    task = store.update(_due_task(store, seed).id, max_retries=1)
+    _failed_claim(store, task, status="skipped")
+    [retry] = _pending_retries(store, task.id)
+    _, claimed = store.claim_pending_run(retry, now=retry.scheduled_at, lease_seconds=120)
+    store.transition_starting_run(
+        claimed,
+        now=lambda: retry.scheduled_at + 5,
+        status="skipped",
+        error_code="host_offline",
+        retryable=True,
+    )
+    assert _pending_retries(store, task.id) == []
+    return task
+
+
+def test_latest_run_reads_stay_flat_while_hosts_stay_offline(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """A retry skipped for an offline host is the latest run, so it needs no extra reads."""
+
+    def run_reads(tasks) -> int:
+        with recorded_statements(engines=[store._engine]) as statements:
+            latest = store.list_latest_runs_for_tasks([task.id for task in tasks])
+            failures = store.list_inbox_failures(owner_user_id=None)[0]
+        assert latest == {
+            task.id: LatestRunSummary(status="skipped", error_code="host_offline")
+            for task in tasks
+        }
+        assert failures == []
+        return len([sql for sql in statements if "scheduled_task_runs" in sql])
+
+    tasks = [_offline_retried_task(store, "offline_0")]
+    assert run_reads(tasks) == 2
+    tasks += [_offline_retried_task(store, f"offline_{index}") for index in range(1, 5)]
+    # One latest-run read and one Inbox read, however many tasks are offline.
+    assert run_reads(tasks) == 2
+
+
 @pytest.mark.parametrize(
     ("edit", "error_code"),
     [
