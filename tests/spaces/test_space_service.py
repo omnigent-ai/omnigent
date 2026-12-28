@@ -5226,8 +5226,8 @@ def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
     assert batched == []
 
 
-def test_space_state_heads_are_read_once_per_request(spaces: Fixture, monkeypatch) -> None:
-    """A space's metadata, publication and settings heads are each read once per request:
+def test_space_state_heads_are_read_once_per_call(spaces: Fixture, monkeypatch) -> None:
+    """A space's metadata, publication and settings heads are each read once per call:
     on a remote store every read is a round trip. ``data.v1.create`` reads the space and its
     publication once, and listing one's spaces reads each space's settings head once, though
     the listing needs it for both its share mode and its pending draft."""
