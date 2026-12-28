@@ -5106,7 +5106,7 @@
       },
       "InboxItemAction": {
         "additionalProperties": false,
-        "description": "An agent-defined action: a button that opens a session prefilled with `prompt`.",
+        "description": "An agent-defined action: a button carrying `prompt`.\n\n`target` says where the prompt goes. `\"new_session\"` (the default when\nomitted) opens a new session prefilled with it; `\"source_session\"` sends\nit as the user's message to the session that posted the item.",
         "properties": {
           "label": {
             "maxLength": 60,
@@ -5119,6 +5119,21 @@
             "minLength": 1,
             "title": "Prompt",
             "type": "string"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "enum": [
+                  "source_session",
+                  "new_session"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
           }
         },
         "required": [

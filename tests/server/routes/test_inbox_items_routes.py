@@ -173,6 +173,58 @@ async def test_post_creates_an_item(client: httpx.AsyncClient, stores: SimpleNam
     assert (item["status"], item["resolution"]) == ("unread", "none")
 
 
+async def test_action_target_round_trips_and_an_omitted_one_stays_omitted(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    actions = [
+        {"label": "Go on", "prompt": "Yes, continue", "target": "source_session"},
+        {"label": "Separate", "prompt": "Do other work", "target": "new_session"},
+        {"label": "Plain", "prompt": "No target given"},
+    ]
+
+    resp = await client.post(
+        "/v1/inbox/items", json=_body(actions=actions), headers=_from(_session(stores))
+    )
+
+    assert resp.status_code == 200, resp.text
+    # The stored and returned actions carry exactly what was posted; no `target` appears.
+    assert resp.json()["item"]["actions"] == actions
+    assert "target" not in resp.json()["item"]["actions"][2]
+    listed = (await client.get("/v1/inbox/items")).json()["data"][0]["actions"]
+    assert listed == actions
+
+
+async def test_post_rejects_an_unknown_action_target(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    actions = [{"label": "Go on", "prompt": "Yes", "target": "elsewhere"}]
+
+    resp = await client.post(
+        "/v1/inbox/items", json=_body(actions=actions), headers=_from(_session(stores))
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"][0]["loc"] == ["body", "actions", 0, "target"]
+
+
+async def test_an_unknown_action_field_is_a_422_naming_it_in_loc(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    """The shape the runner relies on to spot a server that predates ``target``."""
+    actions = [{"label": "Go on", "prompt": "Yes", "extra_field": "x"}]
+
+    resp = await client.post(
+        "/v1/inbox/items", json=_body(actions=actions), headers=_from(_session(stores))
+    )
+
+    assert resp.status_code == 422, resp.text
+    (error,) = resp.json()["detail"]
+    assert (error["type"], error["loc"]) == (
+        "extra_forbidden",
+        ["body", "actions", 0, "extra_field"],
+    )
+
+
 async def test_post_event_identifies_owner_and_source_without_content(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:

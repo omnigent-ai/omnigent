@@ -1714,6 +1714,197 @@ describe("agent suggestions", () => {
     expect(peekNewSessionHandoff(token)).toEqual({ text: "Check the flag's metrics", files: [] });
   });
 
+  describe("reply actions", () => {
+    const replyActions = [
+      {
+        label: "Approve",
+        prompt: "Yes, go ahead with the rollout",
+        target: "source_session" as const,
+      },
+      { label: "Hold off", prompt: "Wait until Monday", target: "source_session" as const },
+      { label: "Separate", prompt: "Look at the dashboards" },
+    ];
+    const replyItem = (overrides: Partial<Suggestion> = {}) =>
+      suggestion({ agentId: "agent_other", status: "read", actions: replyActions, ...overrides });
+    const openCard = () =>
+      fireEvent.click(screen.getByRole("button", { name: /Ramp up the flag/ }));
+    const toastsDuringTest = () => {
+      const toasts: unknown[] = [];
+      const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+      window.addEventListener("omnigent:toast", onToast);
+      onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+      return toasts;
+    };
+
+    it("shows what each reply sends before any click", () => {
+      stub({ items: [replyItem()] });
+      renderPage();
+      openCard();
+
+      const replies = screen.getByTestId("inbox-suggestion-replies");
+      expect(replies).toHaveTextContent("Sent as your message to the source session");
+      expect(replies).toHaveTextContent("Yes, go ahead with the rollout");
+      expect(replies).toHaveTextContent("Wait until Monday");
+      // A new-session action sends nothing, so its prompt isn't listed.
+      expect(replies).not.toHaveTextContent("Look at the dashboards");
+      expect(screen.getByRole("button", { name: "Approve" })).toHaveAccessibleDescription(
+        "Yes, go ahead with the rollout",
+      );
+    });
+
+    it("sends the prompt to the source session in place, then resolves and toasts", async () => {
+      const toasts = toastsDuringTest();
+      const update = vi.fn().mockResolvedValue(true);
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([
+          conversation({ id: "sess_src", title: "Flag rollout", status: "idle" }),
+        ]),
+      );
+      stub({ items: [replyItem()], update });
+      renderPage();
+      openCard();
+
+      fireEvent.click(screen.getByRole("button", { name: "Hold off" }));
+
+      await waitFor(() =>
+        expect(update).toHaveBeenCalledWith("sug_1", {
+          resolution: "action_taken",
+          resolutionAction: 1,
+        }),
+      );
+      expect(sessionsApi.postEvent).toHaveBeenCalledOnce();
+      expect(sessionsApi.postEvent).toHaveBeenCalledWith(
+        "sess_src",
+        {
+          type: "message",
+          data: {
+            role: "user",
+            content: [{ type: "input_text", text: "Wait until Monday" }],
+            stable_id: expect.any(String),
+          },
+        },
+        { holdWhenHostOffline: true },
+      );
+      expect(toasts).toContain("Sent to Flag rollout");
+      // Never navigates: the router stays where it started, with no composer handoff.
+      expect(lastLocation.pathname).toBe("/");
+      expect(new URLSearchParams(lastLocation.search).get(NEW_SESSION_HANDOFF_PARAM)).toBeNull();
+    });
+
+    it("leaves the item open until the send is accepted, and sends once on a double click", async () => {
+      let accept: (value: { queued: boolean }) => void = () => {};
+      vi.mocked(sessionsApi.postEvent).mockReturnValueOnce(
+        new Promise((resolve) => {
+          accept = resolve;
+        }),
+      );
+      const update = vi.fn().mockResolvedValue(true);
+      stub({ items: [replyItem()], update });
+      renderPage();
+      openCard();
+
+      const approve = screen.getByRole("button", { name: "Approve" });
+      fireEvent.click(approve);
+      fireEvent.click(approve);
+      fireEvent.click(screen.getByRole("button", { name: "Hold off" }));
+
+      expect(sessionsApi.postEvent).toHaveBeenCalledOnce();
+      expect(update).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Hold off" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Dismiss" })).toBeDisabled();
+
+      accept({ queued: true });
+      await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    });
+
+    it("keeps the card with the reason on failure, and a retry reuses the stable id", async () => {
+      const update = vi.fn().mockResolvedValue(true);
+      vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
+        new sessionsApi.ApiError("Not accepted yet.", 503, sessionsApi.HOST_OFFLINE_CODE),
+      );
+      stub({ items: [replyItem()], update });
+      renderPage();
+      openCard();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "The host for that session is still offline",
+      );
+      expect(update).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(update).toHaveBeenCalledOnce());
+      const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
+      expect(second![1]).toEqual(first![1]);
+    });
+
+    it("sends a different action under a new stable id after a failure", async () => {
+      vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(new Error("boom"));
+      stub({ items: [replyItem()] });
+      renderPage();
+      openCard();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await screen.findByRole("alert");
+      fireEvent.click(screen.getByRole("button", { name: "Hold off" }));
+
+      await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(2));
+      const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
+      const stableId = (call: typeof first) =>
+        (call![1] as { data: { stable_id: string } }).data.stable_id;
+      expect(stableId(second)).not.toEqual(stableId(first));
+    });
+
+    it("explains a source session that is gone and keeps the card", async () => {
+      const update = vi.fn().mockResolvedValue(true);
+      vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
+        new sessionsApi.ApiError("Session not found", 404),
+      );
+      stub({ items: [replyItem()], update });
+      renderPage();
+      openCard();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "That session was deleted or you can no longer reply to it.",
+      );
+      expect(update).not.toHaveBeenCalled();
+      expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
+    });
+
+    it("keeps new-session behavior for Omni Advisor items, even with a source target", () => {
+      const update = vi.fn().mockResolvedValue(true);
+      stub({ items: [replyItem({ agentId: "agent_advisor" })], update });
+      renderPage();
+      openCard();
+
+      expect(screen.queryByTestId("inbox-suggestion-replies")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+      expect(sessionsApi.postEvent).not.toHaveBeenCalled();
+      const token = new URLSearchParams(lastLocation.search).get(NEW_SESSION_HANDOFF_PARAM);
+      expect(peekNewSessionHandoff(token)).toEqual({
+        text: "Yes, go ahead with the rollout",
+        files: [],
+      });
+    });
+
+    it("still opens the composer for new-session actions", () => {
+      stub({ items: [replyItem()] });
+      renderPage();
+      openCard();
+
+      fireEvent.click(screen.getByRole("button", { name: "Separate" }));
+
+      expect(sessionsApi.postEvent).not.toHaveBeenCalled();
+      const token = new URLSearchParams(lastLocation.search).get(NEW_SESSION_HANDOFF_PARAM);
+      expect(peekNewSessionHandoff(token)).toEqual({ text: "Look at the dashboards", files: [] });
+    });
+  });
+
   it("dismisses at once from the plain Dismiss half of the split button", async () => {
     const events: OmnigentAnalyticsEvent[] = [];
     setOmnigentHostConfig({ analytics: (event) => events.push(event) });

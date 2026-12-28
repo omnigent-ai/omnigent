@@ -97,12 +97,19 @@ class InboxItemLink(BaseModel):
 
 
 class InboxItemAction(BaseModel):
-    """An agent-defined action: a button that opens a session prefilled with ``prompt``."""
+    """
+    An agent-defined action: a button carrying ``prompt``.
+
+    ``target`` says where the prompt goes. ``"new_session"`` (the default when
+    omitted) opens a new session prefilled with it; ``"source_session"`` sends
+    it as the user's message to the session that posted the item.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     label: str = Field(min_length=1, max_length=60)
     prompt: str = Field(min_length=1, max_length=4000)
+    target: Literal["source_session", "new_session"] | None = None
 
 
 class CreateInboxItemRequest(BaseModel):
@@ -290,7 +297,7 @@ def create_inbox_items_router(
             title=body.title,
             body_md=body.body_md,
             links=links,
-            actions=[action.model_dump() for action in body.actions],
+            actions=[action.model_dump(exclude_none=True) for action in body.actions],
             media=media,
             primary_link=inputs.primary_link,
             topic=inputs.topic,

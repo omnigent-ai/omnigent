@@ -46,7 +46,7 @@ import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
@@ -57,6 +57,7 @@ import {
   LightbulbIcon,
   Loader2Icon,
   PlayIcon,
+  SendIcon,
   SquarePenIcon,
   UnplugIcon,
   ChevronDownIcon,
@@ -110,6 +111,7 @@ import {
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
   PROACTIVE_INBOX_QUERY_ROOT,
+  repliesToSourceSession,
   suggestionKindLabel,
   suggestionLinkTarget,
   suggestionPreview,
@@ -145,9 +147,67 @@ const INTERRUPTED_RUN_DETAIL =
 const INTERRUPTED_RUN_HOST_OFFLINE_DETAIL =
   "The host disconnected while the agent was working, so the run stopped before it finished. The host is still offline; resume once it reconnects.";
 
+const REPLY_HOST_OFFLINE_MESSAGE =
+  "The host for that session is still offline, so the reply can’t be sent yet. Try again once it reconnects.";
+const REPLY_SANDBOX_STARTING_MESSAGE =
+  "That session's sandbox is still starting, so the reply can’t be sent yet. Try again shortly.";
+const REPLY_SESSION_UNAVAILABLE_MESSAGE =
+  "That session was deleted or you can no longer reply to it. Dismiss this item or open a new session instead.";
+
 /** Per-interruption Resume state; absent means idle. `retryStableId` lets a retry dedupe. */
 type ResumeStatus =
   { state: "sending" } | { state: "failed"; message: string; retryStableId: string };
+
+/** Per-suggestion reply state; absent means idle. A retry of the same action reuses `retryStableId`. */
+type ReplyStatus =
+  | { state: "sending"; index: number }
+  | { state: "failed"; index: number; message: string; retryStableId: string };
+
+type SendOutcome = { ok: true } | { ok: false; message: string };
+
+/**
+ * Send *text* to *sessionId* as the viewer's message and say whether it was
+ * accepted. Failures come back as user-facing text, so callers keep their card
+ * open with the reason. *stableId* makes a repeat of the same send idempotent.
+ */
+async function sendUserMessage(
+  sessionId: string,
+  text: string,
+  stableId: string,
+  offlineMessages: { hostOffline: string; sandboxStarting: string; unavailable?: string },
+): Promise<SendOutcome> {
+  try {
+    const result = await postEvent(
+      sessionId,
+      {
+        type: "message",
+        data: {
+          role: "user",
+          content: [{ type: "input_text", text }],
+          stable_id: stableId,
+        },
+      },
+      // An offline host would otherwise record a failed turn while the POST answers `queued`.
+      { holdWhenHostOffline: true },
+    );
+    return result.denied ? { ok: false, message: "A policy blocked this message." } : { ok: true };
+  } catch (error: unknown) {
+    const code = error instanceof ApiError ? error.code : null;
+    return {
+      ok: false,
+      message:
+        code === HOST_OFFLINE_CODE
+          ? offlineMessages.hostOffline
+          : code === SANDBOX_STARTING_CODE
+            ? offlineMessages.sandboxStarting
+            : offlineMessages.unavailable !== undefined &&
+                error instanceof ApiError &&
+                (error.status === 404 || error.status === 403)
+              ? offlineMessages.unavailable
+              : describeSendFailure(error).message,
+    };
+  }
+}
 
 // The per-item fallback lists only unread items to mark read.
 const UNREAD_ONLY = ["unread"] as const;
@@ -253,6 +313,9 @@ export function InboxPage() {
   // stable when new items shift positions.
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const [resumeStatuses, setResumeStatuses] = useState<Record<string, ResumeStatus>>({});
+  const [replyStatuses, setReplyStatuses] = useState<Record<string, ReplyStatus>>({});
+  // Items with a reply on the wire; state alone lags a second click in the same tick.
+  const replyInFlight = useRef(new Set<string>());
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
@@ -549,51 +612,59 @@ export function InboxPage() {
       previous?.state === "failed" ? previous.retryStableId : randomUUID().replace(/-/g, "");
     const title = conversationDisplayLabel(item.row);
     setResumeStatuses((prev) => ({ ...prev, [statusKey]: { state: "sending" } }));
-    void postEvent(
-      sessionId,
-      {
-        type: "message",
-        data: {
-          role: "user",
-          content: [{ type: "input_text", text: RESUME_INTERRUPTED_RUN_PROMPT }],
-          stable_id: stableId,
-        },
-      },
-      // An offline host would otherwise record a failed turn while the POST answers `queued`.
-      { holdWhenHostOffline: true },
-    ).then(
-      (result) => {
-        if (result.denied) {
-          setResumeStatuses((prev) => ({
-            ...prev,
-            [statusKey]: {
-              state: "failed",
-              message: "A policy blocked this message.",
-              retryStableId: stableId,
-            },
-          }));
-          return;
-        }
-        dismissInterruptedRun(item);
-        // Resuming is reading: undo only an explicit "Mark as unread".
-        clearUnreadOverride(sessionId);
-        void queryClient.invalidateQueries({ queryKey: ["conversations"] });
-        showToast(`Resumed ${title}`);
-      },
-      (error: unknown) => {
-        const code = error instanceof ApiError ? error.code : null;
-        const message =
-          code === HOST_OFFLINE_CODE
-            ? HOST_OFFLINE_RESUME_MESSAGE
-            : code === SANDBOX_STARTING_CODE
-              ? SANDBOX_STARTING_RESUME_MESSAGE
-              : describeSendFailure(error).message;
+    void sendUserMessage(sessionId, RESUME_INTERRUPTED_RUN_PROMPT, stableId, {
+      hostOffline: HOST_OFFLINE_RESUME_MESSAGE,
+      sandboxStarting: SANDBOX_STARTING_RESUME_MESSAGE,
+    }).then((outcome) => {
+      if (!outcome.ok) {
         setResumeStatuses((prev) => ({
           ...prev,
-          [statusKey]: { state: "failed", message, retryStableId: stableId },
+          [statusKey]: { state: "failed", message: outcome.message, retryStableId: stableId },
         }));
-      },
-    );
+        return;
+      }
+      dismissInterruptedRun(item);
+      // Resuming is reading: undo only an explicit "Mark as unread".
+      clearUnreadOverride(sessionId);
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      showToast(`Resumed ${title}`);
+    });
+  };
+  /**
+   * Send a reply action's prompt to the session that posted the item, in place.
+   * The item resolves only once the send is accepted; a failure keeps the card
+   * with the reason, and retrying the same action reuses its stable id so a send
+   * that did land is not delivered twice.
+   */
+  const replyToSourceSession = (item: Suggestion, index: number, sessionTitle: string) => {
+    const action = item.actions[index];
+    if (!action || replyInFlight.current.has(item.id)) return;
+    const previous = replyStatuses[item.id];
+    // The same text may reuse a failed send's id; a different action is a different message.
+    const stableId =
+      previous?.state === "failed" && previous.index === index
+        ? previous.retryStableId
+        : randomUUID().replace(/-/g, "");
+    replyInFlight.current.add(item.id);
+    setReplyStatuses((prev) => ({ ...prev, [item.id]: { state: "sending", index } }));
+    void sendUserMessage(item.sourceSessionId, action.prompt, stableId, {
+      hostOffline: REPLY_HOST_OFFLINE_MESSAGE,
+      sandboxStarting: REPLY_SANDBOX_STARTING_MESSAGE,
+      unavailable: REPLY_SESSION_UNAVAILABLE_MESSAGE,
+    }).then((outcome) => {
+      replyInFlight.current.delete(item.id);
+      if (!outcome.ok) {
+        setReplyStatuses((prev) => ({
+          ...prev,
+          [item.id]: { state: "failed", index, message: outcome.message, retryStableId: stableId },
+        }));
+        return;
+      }
+      setReplyStatuses(({ [item.id]: _status, ...rest }) => rest);
+      void proactiveInbox.update(item.id, { resolution: "action_taken", resolutionAction: index });
+      void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+      showToast(`Sent to ${sessionTitle}`);
+    });
   };
   const rowsById = new Map(allRows.map((row) => [row.id, row]));
   const renderEntry = (entry: InboxEntry) => {
@@ -611,14 +682,25 @@ export function InboxPage() {
         }
         onToggle();
       };
+      const fromAdvisor = isAdvisorItem(item);
+      const sourceRow = rowsById.get(item.sourceSessionId);
+      const sourceTitle = sourceRow ? conversationDisplayLabel(sourceRow) : "the source session";
+      const replyStatus = replyStatuses[item.id];
+      const replying = replyStatus?.state === "sending";
       const takeAction = (index: number) => {
         const action = item.actions[index];
         if (!action) return;
+        if (repliesToSourceSession(action, fromAdvisor)) {
+          replyToSourceSession(item, index, sourceTitle);
+          return;
+        }
         resolve({ resolution: "action_taken", resolutionAction: index });
         // The user reviews and sends the prompt from the composer.
         navigate(newSessionLocation(action.prompt, []));
       };
-      const fromAdvisor = isAdvisorItem(item);
+      const replyActions = item.actions.flatMap((action, index) =>
+        repliesToSourceSession(action, fromAdvisor) ? [{ action, index }] : [],
+      );
       return (
         <InboxCard
           key={entry.key}
@@ -651,6 +733,14 @@ export function InboxPage() {
               row={rowsById.get(item.sourceSessionId)}
             />
           )}
+          {replyActions.length > 0 && (
+            <SuggestionReplies itemId={item.id} sessionTitle={sourceTitle} replies={replyActions} />
+          )}
+          {replyStatus?.state === "failed" && (
+            <p role="alert" className="text-sm text-status-red">
+              {replyStatus.message}
+            </p>
+          )}
           <InboxActions>
             {/* Split button: Dismiss closes the item at once; the caret opens
                 the reason menu for a dismissal that says why. */}
@@ -660,6 +750,7 @@ export function InboxPage() {
                 size="xs"
                 className={OUTLINE_ACTION}
                 componentId="inbox.suggestion.dismiss"
+                disabled={replying}
                 onClick={() => resolve(DISMISS_WITHOUT_REASON)}
               >
                 Dismiss
@@ -671,6 +762,7 @@ export function InboxPage() {
                     size="xs"
                     className={OUTLINE_ACTION}
                     aria-label="More dismiss options"
+                    disabled={replying}
                     componentId="inbox.suggestion.dismiss_options"
                   >
                     <ChevronDownIcon className="size-3.5" />
@@ -699,9 +791,18 @@ export function InboxPage() {
                 size="xs"
                 className={index === 0 ? PRIMARY_ACTION : OUTLINE_ACTION}
                 variant={index === 0 ? undefined : "outline"}
+                disabled={replying}
+                aria-describedby={
+                  repliesToSourceSession(action, fromAdvisor)
+                    ? replyPromptId(item.id, index)
+                    : undefined
+                }
                 onClick={() => takeAction(index)}
                 componentId="inbox.suggestion.action"
               >
+                {replying && replyStatus.index === index && (
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                )}
                 {action.label}
               </Button>
             ))}
@@ -1260,6 +1361,56 @@ function SessionLine({ title, detail }: { title: string; detail?: string }) {
       <span className="truncate">{title}</span>
       {detail && <span className="shrink-0">· {detail}</span>}
     </p>
+  );
+}
+
+const replyPromptId = (itemId: string, index: number) => `inbox-reply-${itemId}-${index}`;
+
+/**
+ * The messages a suggestion's reply buttons send, shown before any click: the
+ * agent wrote each prompt, but it goes out as the viewer's own message, so a
+ * button labelled "Approve" must not hide what it says. Plain text, so touch
+ * and keyboard users see it without hovering.
+ */
+function SuggestionReplies({
+  itemId,
+  sessionTitle,
+  replies,
+}: {
+  itemId: string;
+  sessionTitle: string;
+  replies: { action: { label: string; prompt: string }; index: number }[];
+}) {
+  const headingId = useId();
+  return (
+    <section
+      aria-labelledby={headingId}
+      className="flex flex-col gap-1 text-sm"
+      data-testid="inbox-suggestion-replies"
+    >
+      <h3
+        id={headingId}
+        className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground"
+      >
+        <SendIcon aria-hidden className="size-3 shrink-0" />
+        <span className="truncate">Sent as your message to {sessionTitle}</span>
+      </h3>
+      <ul className="flex flex-col gap-1">
+        {replies.map(({ action, index }) => (
+          <li key={index} className="flex flex-col rounded-md border border-border px-2 py-1">
+            <span className="text-xs font-medium">{action.label}</span>
+            <span
+              id={replyPromptId(itemId, index)}
+              className="max-h-32 overflow-auto whitespace-pre-wrap break-words text-muted-foreground"
+              // Long prompts scroll; the keyboard must be able to reach them.
+              tabIndex={0}
+            >
+              {action.prompt}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
