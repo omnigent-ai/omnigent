@@ -493,29 +493,42 @@ _PROFILE_TOKEN_ARGS = ["auth-token", "--host", _HOST, "--profile", _PROFILE, "--
 
 
 @pytest.mark.parametrize(
-    ("config", "use_pat"),
+    ("profile", "config", "use_pat"),
     [
-        pytest.param(f"[{_PROFILE}]\ntoken = static\nauth_type = pat\n", True, id="explicit-pat"),
-        pytest.param(f"[{_PROFILE}]\nhost = {_HOST}\ntoken = static\n", True, id="implicit-pat"),
-        pytest.param(f"[{_PROFILE}]\nauth_type = databricks-cli\n", False, id="oauth"),
         pytest.param(
+            _PROFILE, f"[{_PROFILE}]\ntoken = static\nauth_type = pat\n", True, id="explicit-pat"
+        ),
+        pytest.param(
+            _PROFILE, f"[{_PROFILE}]\nhost = {_HOST}\ntoken = static\n", True, id="implicit-pat"
+        ),
+        pytest.param(
+            "DEFAULT",
+            f"[DEFAULT]\nhost = {_HOST}\ntoken = static\nauth_type = pat\n",
+            True,
+            id="default-profile-pat",
+        ),
+        pytest.param(_PROFILE, f"[{_PROFILE}]\nauth_type = databricks-cli\n", False, id="oauth"),
+        pytest.param(
+            _PROFILE,
             f"[{_PROFILE}]\ntoken = stale\nauth_type = databricks-cli\n",
             False,
             id="oauth-with-token",
         ),
         pytest.param(
+            _PROFILE,
             f"[DEFAULT]\ntoken = inherited\nauth_type = pat\n[{_PROFILE}]\nhost = {_HOST}\n",
             False,
             id="no-default-inheritance",
         ),
-        pytest.param("[other-profile]\ntoken = static\n", False, id="profile-absent"),
-        pytest.param("token = static\n", False, id="unparseable"),
-        pytest.param(None, False, id="no-config"),
+        pytest.param(_PROFILE, "[other-profile]\ntoken = static\n", False, id="profile-absent"),
+        pytest.param(_PROFILE, "token = static\n", False, id="unparseable"),
+        pytest.param(_PROFILE, None, False, id="no-config"),
     ],
 )
 async def test_profile_helper_requests_pat_route_only_for_static_token_profiles(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    profile: str,
     config: str | None,
     use_pat: bool,
 ) -> None:
@@ -526,10 +539,12 @@ async def test_profile_helper_requests_pat_route_only_for_static_token_profiles(
     helper, args_file = _argv_recording_helper(tmp_path)
     monkeypatch.setenv("HOME", str(home))
 
-    token = await mint_profile_token(host=_HOST, profile=_PROFILE, _executable=helper)
+    token = await mint_profile_token(host=_HOST, profile=profile, _executable=helper)
 
     assert token == "opaque-token-value"
-    expected = [*_PROFILE_TOKEN_ARGS, "--use-pat"] if use_pat else _PROFILE_TOKEN_ARGS
+    expected = ["auth-token", "--host", _HOST, "--profile", profile, "--force-refresh"]
+    if use_pat:
+        expected.append("--use-pat")
     assert args_file.read_text(encoding="utf-8").splitlines() == expected
 
 
