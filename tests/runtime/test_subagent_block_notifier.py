@@ -1,21 +1,15 @@
-"""
-Unit tests for :mod:`omnigent.runtime.subagent_block_notifier`.
-
-The notifier observes elicitation publish events and wakes a blocked
-sub-agent's *immediate parent* once per distinct block, then re-arms
-when the block resolves. The wake delivery itself is an injected
-``WakeDispatch`` callback so this module stays free of HTTP / runner
-knowledge — these tests exercise every branch of the observer logic
-against a real :class:`SqlAlchemyConversationStore` (no mocks for the
-parent-resolve lookup) and a controllable async wake callback.
-"""
+"""Guard parent notifications, answer claims and child-question handoffs."""
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1981,3 +1975,402 @@ def test_parent_assignment_preserves_repark_fingerprint() -> None:
         )
         == fingerprint
     )
+
+
+@asynccontextmanager
+async def _held_claim_hop(*, exit_hop: bool = False):
+    """Gate real executor work at the thread boundary, retaining cancellation and lock behavior."""
+    entered, resume = threading.Event(), threading.Event()
+    selection = threading.Lock()
+    selected = False
+    loop = asyncio.get_running_loop()
+    previous_executor = loop._default_executor
+
+    class HeldExecutor(ThreadPoolExecutor):
+        def submit(self, fn, /, *args, **kwargs):
+            def hold() -> None:
+                nonlocal selected
+                operation = fn.args[0] if isinstance(fn, partial) else fn
+                eligible = (
+                    getattr(operation, "__name__", "") == "__exit__"
+                    if exit_hop
+                    else bool(pending_elicitations._answer_claims)
+                )
+                with selection:
+                    if selected or not eligible:
+                        return
+                    selected = True
+                entered.set()
+                assert resume.wait(15), "The test must release its executor job"
+
+            def run():
+                if exit_hop:
+                    hold()
+                result = fn(*args, **kwargs)
+                if not exit_hop:
+                    hold()
+                return result
+
+            return super().submit(run)
+
+    executor = HeldExecutor(max_workers=4)
+    loop.set_default_executor(executor)
+    try:
+        yield entered, resume
+    finally:
+        resume.set()
+        loop.set_default_executor(previous_executor)
+        executor.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["claude-native", "claude-sdk"])
+async def test_parent_wins_when_ui_acquires_answer_claim_first(db_uri: str, source: str) -> None:
+    from omnigent.server.child_questions import _handoffs
+    from tests._helpers.child_questions import question_event, question_family
+    from tests._helpers.polling import poll_until_async
+
+    async with question_family(db_uri, source) as family:
+        await family.offer(question_event(source, "Color?", ["Blue"]), source)
+        handoff = _handoffs[(family.child_id, "question")]
+        async with _held_claim_hop() as (entered, resume):
+            human = asyncio.create_task(
+                family.client.post(
+                    f"/v1/sessions/{family.child_id}/elicitations/question/resolve",
+                    json={"action": "accept", "content": {"Color?": "Green"}},
+                )
+            )
+            parent = None
+            try:
+                await poll_until_async(entered.is_set)
+                claim = pending_elicitations._answer_claims[(family.child_id, "question")]
+                parent = asyncio.create_task(family.answer())
+                # The real release-event wait proves the parent lost the first acquisition.
+                await poll_until_async(lambda: bool(claim.released._cond._waiters))
+                resume.set()
+                response = await human
+                assert response.status_code == 409, response.text
+                assert response.json()["error"]["code"] == "parent_answer_in_flight"
+                assert await parent == {"status": "answered"}
+                assert handoff.state == "answered"
+                assert len(family.answer_deliveries) == 1
+                assert family.answer_deliveries[0]["data"]["content"] == {"Color?": "Blue"}
+                assert (
+                    pending_elicitations.lookup("question", conversation_id=family.child_id)
+                    is None
+                )
+                assert not pending_elicitations._answer_claims
+            finally:
+                resume.set()
+                await asyncio.gather(human, *([parent] if parent else []), return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_parent_claim_wait_is_bounded_and_releases_its_handoff(db_uri: str) -> None:
+    from omnigent.server.child_questions import _handoffs
+    from tests._helpers.child_questions import question_event, question_family
+    from tests._helpers.polling import poll_until_async
+
+    async with question_family(db_uri, "claude-native") as family:
+        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
+        async with _held_claim_hop() as (entered, resume):
+            human = asyncio.create_task(
+                family.client.post(
+                    f"/v1/sessions/{family.child_id}/elicitations/question/resolve",
+                    json={"action": "accept", "content": {"Color?": "Green"}},
+                )
+            )
+            try:
+                await poll_until_async(entered.is_set)
+                assert await asyncio.wait_for(family.answer(), 5) == {"error": "stale"}
+                assert _handoffs[(family.child_id, "question")].state == "active"
+                assert family.answer_deliveries == []
+            finally:
+                human.cancel()
+                resume.set()
+                await asyncio.gather(human, return_exceptions=True)
+        assert not pending_elicitations._answer_claims
+        assert await family.answer() == {"status": "answered"}
+        assert len(family.answer_deliveries) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hop", ["enter", "exit"])
+async def test_cancelled_answer_claim_hop_is_joined(db_uri: str, hop: str) -> None:
+    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+    from tests._helpers.child_questions import question_event, question_family
+    from tests._helpers.polling import poll_until_async
+
+    async with question_family(db_uri, "claude-native") as family:
+        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
+        async with _held_claim_hop(exit_hop=hop == "exit") as (entered, resume):
+            answering = asyncio.create_task(
+                _resolve_elicitation(
+                    family.child_id,
+                    {
+                        "elicitation_id": "question",
+                        "action": "accept",
+                        "content": {"Color?": "Blue"},
+                    },
+                    None,
+                    family.store,
+                )
+            )
+            try:
+                await poll_until_async(entered.is_set)
+                answering.cancel()
+            finally:
+                resume.set()
+                result = await asyncio.gather(answering, return_exceptions=True)
+            assert isinstance(result[0], asyncio.CancelledError)
+        assert not pending_elicitations._answer_claims
+        assert len(family.answer_deliveries) == (1 if hop == "exit" else 0)
+        assert (
+            pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        ) == (hop == "exit")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["accepted", "delivery_unknown", "exception", "stale"])
+async def test_strict_answer_lookup_and_claim_cleanup(db_uri: str, outcome: str) -> None:
+    import httpx
+
+    from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+    from tests._helpers.child_questions import question_event, question_family
+
+    owner_thread = threading.get_ident()
+    index_lock = pending_elicitations._lock
+
+    class WorkerLock:
+        def __enter__(self):
+            assert threading.get_ident() != owner_thread, (
+                "Index locking must not block the event loop"
+            )
+            return index_lock.__enter__()
+
+        def __exit__(self, *args):
+            return index_lock.__exit__(*args)
+
+    received = []
+
+    async def runner_peer(request):
+        received.append(request)
+        if outcome == "exception":
+            raise RuntimeError("external peer failed")
+        return httpx.Response(200, json={"outcome": outcome})
+
+    async with question_family(db_uri, "claude-native") as family:
+        await family.offer(question_event("claude-native", "Color?", ["Blue"]), "claude-native")
+        generation = pending_elicitations.snapshot_for(family.child_id, include_generation=True)[
+            0
+        ]["generation"]
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(runner_peer), base_url="http://example.test"
+        ) as runner:
+            pending_elicitations._lock = WorkerLock()
+            try:
+                resolution = _resolve_elicitation(
+                    family.child_id,
+                    {
+                        "elicitation_id": "question",
+                        "action": "accept",
+                        "content": {"Color?": "Blue"},
+                    },
+                    None,
+                    family.store,
+                    generation="unknown-opening" if outcome == "stale" else generation,
+                    runner_client=runner,
+                )
+                if outcome == "exception":
+                    with pytest.raises(RuntimeError, match="external peer failed"):
+                        await resolution
+                else:
+                    assert await resolution == outcome
+            finally:
+                pending_elicitations._lock = index_lock
+        assert not pending_elicitations._answer_claims
+        assert len(received) == (0 if outcome == "stale" else 1)
+        assert (
+            pending_elicitations.lookup("question", conversation_id=family.child_id) is None
+        ) == (outcome == "accepted")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["accepted", "connect-error", "lost-response", "cancelled"])
+async def test_double_ui_submit_delivers_only_the_winner(db_uri: str, delivery: str) -> None:
+    """Only definite non-delivery lets a waiting human send a replacement verdict."""
+    import json
+    import tempfile
+
+    import httpx
+
+    from omnigent.runner import create_runner_app, pending_approvals
+    from omnigent.runtime import _globals, session_stream
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+    from tests._helpers.async_tasks import format_await_chain
+    from tests._helpers.child_questions import question_family
+    from tests._helpers.polling import poll_until_async
+
+    started, release = asyncio.Event(), asyncio.Event()
+    request_received, finish_request = asyncio.Event(), asyncio.Event()
+    received = []
+    failures = []
+    attempts = 0
+    # Short paths avoid the Unix socket address limit under xdist's per-test directories.
+    with tempfile.TemporaryDirectory(prefix="answer-") as network_dir:
+        live_socket = Path(network_dir) / "runner.sock"
+        async with question_family(db_uri, "claude-native") as family:
+            manager = HarnessProcessManager()
+            runner_app = create_runner_app(server_client=family.client, process_manager=manager)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=runner_app), base_url="http://runner"
+            ) as runner:
+
+                async def runner_connection(reader, writer):
+                    try:
+                        head = (await reader.readuntil(b"\r\n\r\n")).decode()
+                        target = head.splitlines()[0].split()[1]
+                        headers = httpx.Headers(
+                            [line.split(": ", 1) for line in head.splitlines()[1:] if line]
+                        )
+                        raw = await reader.readexactly(int(headers["content-length"]))
+                        received.append(json.loads(raw))
+                        if delivery == "cancelled":
+                            request_received.set()
+                            await finish_request.wait()
+                        response = await runner.post(target, content=raw)
+                        if delivery not in ("lost-response", "cancelled"):
+                            writer.write(
+                                f"HTTP/1.1 {response.status_code} OK\r\nContent-Length: 0\r\n"
+                                "Connection: close\r\n\r\n".encode()
+                            )
+                            await writer.drain()
+                        # Closing after the real handler ran loses only its HTTP acknowledgement.
+                    finally:
+                        writer.close()
+                        await writer.wait_closed()
+
+                server = await asyncio.start_unix_server(runner_connection, path=live_socket)
+                good = httpx.AsyncHTTPTransport(uds=str(live_socket))
+                missing = httpx.AsyncHTTPTransport(uds=str(Path(network_dir) / "missing.sock"))
+
+                class Network(httpx.AsyncBaseTransport):
+                    async def handle_async_request(self, request):
+                        nonlocal attempts
+                        attempts += 1
+                        if attempts == 1:
+                            started.set()
+                            await release.wait()
+                        transport = (
+                            missing if attempts == 1 and delivery == "connect-error" else good
+                        )
+                        try:
+                            return await transport.handle_async_request(request)
+                        except httpx.HTTPError as error:
+                            failures.append(type(error).__name__)
+                            raise
+
+                    async def aclose(self):
+                        await good.aclose()
+                        await missing.aclose()
+
+                async with (
+                    server,
+                    httpx.AsyncClient(transport=Network(), base_url="http://runner") as network,
+                ):
+                    previous = _globals._runner_client
+                    _globals._runner_client = network
+                    eid = "elicit_0123456789abcdef0123456789abcdef"
+                    waiter = asyncio.create_task(
+                        pending_approvals.wait_for_user_verdict(
+                            elicitation_id=eid,
+                            conversation_id=family.child_id,
+                            publish_event=session_stream.publish,
+                        )
+                    )
+                    await poll_until_async(lambda: pending_approvals.has_pending(family.child_id))
+                    session_stream.publish(
+                        family.child_id,
+                        {
+                            "type": "response.elicitation_request",
+                            "elicitation_id": eid,
+                            "params": {"mode": "form", "message": "Color?", "requestedSchema": {}},
+                        },
+                    )
+                    path = f"/v1/sessions/{family.child_id}/elicitations/{eid}/resolve"
+                    winner = asyncio.create_task(
+                        family.client.post(
+                            path, json={"action": "accept", "content": {"Color?": "Blue"}}
+                        )
+                    )
+                    loser = None
+                    try:
+                        await asyncio.wait_for(started.wait(), 5)
+                        loser = asyncio.create_task(
+                            family.client.post(
+                                path, json={"action": "accept", "content": {"Color?": "Green"}}
+                            )
+                        )
+                        await poll_until_async(
+                            lambda: any(
+                                "tasks.py:" in frame and frame.endswith(":wait_for")
+                                for frame in format_await_chain(loser.get_coro())
+                            )
+                        )
+                        release.set()
+                        if delivery == "cancelled":
+                            await asyncio.wait_for(request_received.wait(), 5)
+                            winner.cancel()
+                            cancelled = await asyncio.gather(winner, return_exceptions=True)
+                            assert isinstance(cancelled[0], asyncio.CancelledError)
+                        else:
+                            response = await winner
+                        losing_response = await loser
+                        if delivery == "cancelled":
+                            # Request bytes reached the peer; cancellation cannot authorize B.
+                            assert received[0]["data"]["content"] == {"Color?": "Blue"}
+                            finish_request.set()
+                            verdict = await asyncio.wait_for(asyncio.shield(waiter), 5)
+                        else:
+                            assert waiter.done(), (
+                                "The real runner must receive the surviving verdict"
+                            )
+                            verdict = await waiter
+                        expected = "Green" if delivery == "connect-error" else "Blue"
+                        assert verdict.approved and verdict.content == {"Color?": expected}
+                        assert [body["data"]["content"] for body in received] == [
+                            {"Color?": expected}
+                        ]
+                        if delivery != "cancelled":
+                            assert response.status_code == (
+                                503 if delivery == "connect-error" else 202
+                            )
+                        assert losing_response.status_code == 202, losing_response.text
+                        assert losing_response.json() == {"queued": False}
+                        assert attempts == (2 if delivery == "connect-error" else 1)
+                        assert (
+                            failures
+                            == {
+                                "accepted": [],
+                                "connect-error": ["ConnectError"],
+                                "lost-response": ["RemoteProtocolError"],
+                                "cancelled": [],
+                            }[delivery]
+                        )
+                        assert (
+                            pending_elicitations.lookup(eid, conversation_id=family.child_id)
+                            is None
+                        )
+                        assert not pending_elicitations._answer_claims
+                    finally:
+                        release.set()
+                        finish_request.set()
+                        for task in (winner, loser, waiter):
+                            if task is not None:
+                                task.cancel()
+                        await asyncio.gather(
+                            *(task for task in (winner, loser, waiter) if task is not None),
+                            return_exceptions=True,
+                        )
+                        _globals._runner_client = previous
+                await manager.shutdown()
