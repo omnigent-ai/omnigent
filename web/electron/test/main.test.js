@@ -61,6 +61,10 @@ async function until(condition, label, deadline = Date.now() + 1000) {
 const urlHelpers = require("../src/url");
 const { FLOATING_LAUNCH_NOTE_TIMEOUT_MS } = require("../src/floating_launch_notes");
 
+const DATABRICKS_APPS_DOMAIN = "databricksapps.com";
+const DATABRICKS_DOMAIN = "databricks.com";
+const APP_WORKSPACE_ORIGIN = `https://workspace.cloud.${DATABRICKS_DOMAIN}`;
+
 // Strip block comments, then line comments (leaving `://` in URLs intact).
 const liveCode = mainSource.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
 
@@ -184,6 +188,8 @@ function loadNavigationHarness({
   managedServerNames = {},
   // A createWorkspaceNetwork() to run the real session module against.
   network = null,
+  // Fakes for the real Databricks App session's discovery, browser login and token store.
+  databricksApp = {},
   manifest = {},
   deleteStoredToken,
   notificationsSupported = false,
@@ -213,6 +219,8 @@ function loadNavigationHarness({
     loadFile: [],
     loadURL: [],
     auth: [],
+    appSignIns: [],
+    appStoredTokens: [],
     manifests: [],
     progress: [],
     loading: [],
@@ -637,6 +645,28 @@ function loadNavigationHarness({
         calls.auth.push(args);
         return (network?.ensureDatabricksSession ?? ensureSession)(...args);
       },
+    },
+    "./databricks-app-session": {
+      ...require("../src/databricks-app-session"),
+      createDatabricksAppSession: () =>
+        require("../src/databricks-app-session").createDatabricksAppSession({
+          discoverWorkspace: async () => APP_WORKSPACE_ORIGIN,
+          login: async (workspaceOrigin) => {
+            calls.appSignIns.push(workspaceOrigin);
+            const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+            return {
+              tokens: { access_token: "app-token", expires_at: expiresAt },
+              issuerOrigin: workspaceOrigin,
+            };
+          },
+          storedToken: async (origin) => {
+            calls.appStoredTokens.push(origin);
+            throw Object.assign(new Error("none"), { errorCode: "NO_STORED_TOKEN" });
+          },
+          saveToken() {},
+          loadToken: () => null,
+          ...databricksApp,
+        }),
     },
     "./databricks-oauth": {
       deleteStoredToken: (origin) => {
@@ -1678,6 +1708,7 @@ describe("Arca auto-connect wiring", () => {
 
 describe("Databricks auth mode wiring", () => {
   const workspace = "https://workspace.cloud.databricks.com/omnigent";
+  const databricksApp = `https://demo-123.aws.${DATABRICKS_APPS_DOMAIN}/`;
 
   it("connects a pasted HTTP workspace URL using HTTPS auth and the Omnigent mount", async (t) => {
     const target = "https://workspace.cloud.databricks.com/omnigent?o=123";
@@ -2202,21 +2233,107 @@ describe("Databricks auth mode wiring", () => {
     assert.equal(h.calls.auth[0][1], "https://workspace.cloud.databricks.com");
   });
 
-  it("never opens browser OAuth for the explicit embedded rollback or non-workspace servers", async (t) => {
+  it("never opens browser OAuth for the explicit embedded rollback or non-Databricks servers", async (t) => {
     await Promise.all(
       [
         [workspace, "embedded"],
-        ["https://demo.databricksapps.com", "browser"],
+        [databricksApp, "embedded"],
         ["https://server.example", "browser"],
       ].map(async ([url, mode]) => {
         const h = loadNavigationHarness({ serverUrl: url, databricksMode: mode });
         t.after(h.cleanup);
         await h.api.loadServerUrl(h.win, url, undefined, { interactive: true });
         assert.deepEqual(h.calls.auth, []);
+        assert.deepEqual(h.calls.appSignIns, []);
+        assert.deepEqual(h.calls.appStoredTokens, []);
         assert.deepEqual(h.calls.loadURL, [[url]]);
         assert.equal(h.webRequest.beforeRequest, undefined);
       }),
     );
+  });
+
+  it("signs in to a Databricks App through its workspace in the system browser", async (t) => {
+    const app = new URL(databricksApp).origin;
+    const h = loadNavigationHarness({ serverUrl: databricksApp, databricksMode: "browser" });
+    t.after(h.cleanup);
+    await h.api.loadServerUrl(h.win, databricksApp, undefined, { interactive: true });
+    assert.deepEqual(h.calls.auth, [], "an App has no DBAUTH session to mint");
+    assert.deepEqual(h.calls.appStoredTokens, [app]);
+    assert.deepEqual(h.calls.appSignIns, [APP_WORKSPACE_ORIGIN]);
+    assert.deepEqual(h.calls.loadURL, [[databricksApp]]);
+
+    h.api.registerLocalhostAccess();
+    const hook = h.calls.localhostCors[3];
+    const request = (url, extra = {}) =>
+      hook({ url, webContentsId: h.webContents.id, requestHeaders: { Accept: "*/*" }, ...extra });
+    const signedIn = { Accept: "*/*", Authorization: "Bearer app-token" };
+    assert.deepEqual(request(`${app}/v1/sessions`), signedIn);
+    assert.deepEqual(request(`${app}/v1/sessions`, { initiatorOrigin: app }), signedIn);
+    assert.deepEqual(request(`${app.replace("https:", "wss:")}/v1/stream`), signedIn);
+    assert.equal(request(`${app}/v1/sessions`, { webContentsId: 99 }), null);
+    assert.equal(request(`${app}/x`, { initiatorOrigin: "https://other.example" }), null);
+    assert.equal(
+      request(`${app}/x`, { requestHeaders: { Origin: "https://other.example" } }),
+      null,
+    );
+    assert.equal(request(`https://other-app.aws.${DATABRICKS_APPS_DOMAIN}/x`), null);
+
+    assert.equal(await h.api.signOutOfServer(h.win), true);
+    assert.deepEqual(h.calls.forgottenTokens, [app]);
+    assert.equal(request(`${app}/v1/sessions`), null, "signing out drops the App's credential");
+  });
+
+  it("adds a developer's custom headers to an App's requests without replacing its credential", async (t) => {
+    const app = new URL(databricksApp).origin;
+    const h = loadNavigationHarness({ serverUrl: databricksApp, databricksMode: "browser" });
+    t.after(h.cleanup);
+    await h.api.loadServerUrl(h.win, databricksApp, undefined, { interactive: true });
+    fs.writeFileSync(
+      h.settingsPath,
+      JSON.stringify({
+        custom_request_headers: [{ name: "X-Route-Selector", value: "instance-7" }],
+      }),
+    );
+    h.api.registerLocalhostAccess();
+    const hook = h.calls.localhostCors[3];
+    assert.equal(h.calls.localhostCors[4], undefined, "developer mode sees every request");
+    assert.deepEqual(
+      hook({ url: `${app}/v1/sessions`, webContentsId: h.webContents.id, requestHeaders: {} }),
+      { Authorization: "Bearer app-token", "X-Route-Selector": "instance-7" },
+    );
+  });
+
+  it("renews an App's token instead of following its workspace sign-in redirect", async (t) => {
+    const app = new URL(databricksApp).origin;
+    let stored = 0;
+    const h = loadNavigationHarness({
+      serverUrl: databricksApp,
+      databricksMode: "browser",
+      databricksApp: {
+        storedToken: async () => `stored-${++stored}`,
+        loadToken: () => ({
+          access_token: `stored-${stored}`,
+          expires_at: Math.floor(Date.now() / 1000) + 3600,
+        }),
+      },
+    });
+    t.after(h.cleanup);
+    await h.api.loadServerUrl(h.win, databricksApp);
+    assert.deepEqual(h.calls.appSignIns, [], "a restore never opens the browser");
+    const cancelled = [];
+    h.webRequest.beforeRequest(
+      {
+        url: `${APP_WORKSPACE_ORIGIN}/oidc/oauth2/v2.0/authorize?client_id=app`,
+        resourceType: "mainFrame",
+        webContentsId: h.webContents.id,
+      },
+      (response) => cancelled.push(response.cancel === true),
+    );
+    await until(() => h.calls.loadURL.length === 2, "the renewed reload");
+    assert.deepEqual(cancelled, [true]);
+    assert.equal(stored, 2);
+    assert.deepEqual(h.calls.loadURL[1], [databricksApp]);
+    assert.equal(h.api.windows.get(h.win).origin, app);
   });
 
   it("excludes browser mode from legacy expiry reloads and the away banner", async (t) => {
@@ -3267,8 +3384,13 @@ describe("Debug → Custom Request Headers (src/main.js)", () => {
     fs.writeFileSync(h.settingsPath, JSON.stringify({ custom_request_headers: HEADERS }));
     h.api.buildMenu();
 
-    // No hook at all: the session keeps its localhost-only request listener.
-    assert.equal(requestHook(h), undefined);
+    // Only the Databricks App credential hook, on its narrow request listener.
+    const hook = requestHook(h);
+    assert.deepEqual(h.calls.localhostCors[4], [
+      "https://*.databricksapps.com/*",
+      "wss://*.databricksapps.com/*",
+    ]);
+    assert.equal(hook({ url: `${server}/v1/sessions`, requestHeaders: {} }), null);
     assert.equal(h.calls.appMenu.getMenuItemById("custom_request_headers"), null);
   });
 

@@ -49,6 +49,8 @@ afterEach(() => {
 
 const WS = "https://ws.cloud.databricks.com";
 const ACCT = { origin: "https://accounts.cloud.databricks.com", id: "acc-123" };
+const APPS_DOMAIN = "databricksapps.com";
+const APP = `https://demo-123.aws.${APPS_DOMAIN}`;
 const future = () => Math.floor(Date.now() / 1000) + 3600;
 const past = () => Math.floor(Date.now() / 1000) - 10;
 
@@ -543,6 +545,44 @@ describe("getValidStoredToken", () => {
     );
     await oauth.getValidStoredToken(WS);
     assert.equal(calls[0].url, `${ACCT.origin}/oidc/accounts/${ACCT.id}/v1/token`);
+  });
+
+  it("Databricks App: refreshes at the issuing workspace and keeps the App's store key", async () => {
+    oauth.saveDatabricksAppToken(
+      APP,
+      { access_token: "old", refresh_token: "r0", expires_at: past() },
+      WS,
+    );
+    const calls = mockTokenFetch(() =>
+      ok({ access_token: "new", refresh_token: "r1", expires_in: 3600 }),
+    );
+    assert.equal(await oauth.getValidStoredToken(APP), "new");
+    assert.equal(calls[0].url, `${WS}/oidc/v1/token`);
+    assert.equal(oauth.loadTokens(APP).issuer, WS);
+    assert.equal(oauth.loadTokens(APP).refresh_token, "r1");
+    assert.equal(oauth.loadTokens(WS), null);
+  });
+
+  it("refuses to store a Databricks App token from an untrusted issuer", () => {
+    const tokens = { access_token: "old", refresh_token: "r0", expires_at: past() };
+    assert.throws(
+      () => oauth.saveDatabricksAppToken(APP, tokens, "https://issuer.example"),
+      /untrusted issuer/,
+    );
+    assert.equal(oauth.loadTokens(APP), null);
+  });
+
+  it("refreshes a token that expires within the requested validity window", async () => {
+    const soon = Math.floor(Date.now() / 1000) + 60;
+    oauth.saveWorkspaceToken(
+      WS,
+      { access_token: "soon", refresh_token: "r0", expires_at: soon },
+      null,
+    );
+    const calls = mockTokenFetch(() => ok({ access_token: "new", expires_in: 3600 }));
+    assert.equal(await oauth.getValidStoredToken(WS), "soon");
+    assert.equal(await oauth.getValidStoredToken(WS, { minValiditySeconds: 120 }), "new");
+    assert.equal(calls.length, 1);
   });
 
   it("persists the rotated (single-use) refresh token", async () => {

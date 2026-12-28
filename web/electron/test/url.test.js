@@ -15,6 +15,7 @@ const {
   normalizeSavedServerUrl,
   isDatabricksManagedServerUrl,
   isDatabricksOAuthServerUrl,
+  isDatabricksAppServerUrl,
   databricksWorkspaceUiUrl,
   expandDatabricksWorkspaceUrl,
   WORKSPACE_UI_PATH,
@@ -218,6 +219,29 @@ describe("isDatabricksOAuthServerUrl", () => {
       "not a url",
     ]) {
       assert.equal(isDatabricksOAuthServerUrl(url), false, url);
+    }
+  });
+});
+
+describe("isDatabricksAppServerUrl", () => {
+  it("accepts only an https Databricks App host, on its default port", () => {
+    const appsDomain = "databricksapps.com";
+    const app = `demo-123.aws.${appsDomain}`;
+    for (const url of [`https://${app}`, `https://demo-123.azure.${appsDomain}/omnigent/c/chat`]) {
+      assert.equal(isDatabricksAppServerUrl(url), true, url);
+    }
+    for (const url of [
+      `http://${app}`,
+      `https://${app}:8443`,
+      `https://user@${app}`,
+      "https://databricksapps.com",
+      "https://demo.databricksapps.com.attacker.test",
+      "https://evil-databricksapps.com",
+      "https://accounts.cloud.databricks.com",
+      `wss://${app}`,
+      "not a url",
+    ]) {
+      assert.equal(isDatabricksAppServerUrl(url), false, url);
     }
   });
 });

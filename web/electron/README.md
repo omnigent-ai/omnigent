@@ -133,10 +133,18 @@ conversations can be watched at once.
 
 ## Databricks sign-in and embedded-auth rollback
 
-HTTPS Databricks workspace and account URLs use **system-browser OAuth** by
-default. Databricks Apps (`*.databricksapps.com`), localhost, and other servers
-keep their existing authentication behavior; the workspace session bridge is
-not used for them.
+HTTPS Databricks workspace, account, and App (`*.databricksapps.com`) URLs use
+**system-browser OAuth** by default. Localhost and other servers keep their
+existing authentication behavior.
+
+A Databricks App signs users in through its workspace. On Connect, the desktop
+finds that workspace from the App's sign-in redirect, signs in to it in the
+system browser, and sends the workspace access token as a bearer credential on
+that window's own requests to the App, including its WebSocket. The token is
+stored under the App's URL and refreshed at the workspace before it expires. When
+the App redirects to its workspace's sign-in, the window blocks that page and
+renews the token silently, as below. Requests other sites start from the page
+never carry the token.
 
 The desktop completes browser sign-in and creates a DBAUTH cookie before loading
 the workspace. It renews the cookie before its known expiry and on cookie removal.

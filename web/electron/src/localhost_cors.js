@@ -128,8 +128,16 @@ function headerValue(headers, name) {
  *   non-null replaces the request's headers, null leaves them alone.
  *   Providing it widens the onBeforeSendHeaders registration to all http(s)
  *   and WebSocket URLs; CORS admission stays scoped to localhost targets.
+ * @param {string[]} [requestHeadersUrls] URL patterns `requestHeadersHook`
+ *   needs, in place of every URL.
  */
-function registerLocalhostCors(ses, isTrustedPageOrigin, responseHeadersHook, requestHeadersHook) {
+function registerLocalhostCors(
+  ses,
+  isTrustedPageOrigin,
+  responseHeadersHook,
+  requestHeadersHook,
+  requestHeadersUrls,
+) {
   /**
    * In-flight localhost requests from trusted pages, keyed by webRequest
    * id: what to echo back in the injected CORS headers. Entries are
@@ -169,7 +177,12 @@ function registerLocalhostCors(ses, isTrustedPageOrigin, responseHeadersHook, re
     const requestHeaders = requestHeadersHook ? requestHeadersHook(details) : null;
     callback(requestHeaders ? { requestHeaders } : {});
   };
-  if (requestHeadersHook) {
+  if (requestHeadersHook && requestHeadersUrls) {
+    ses.webRequest.onBeforeSendHeaders(
+      { urls: [...LOCALHOST_URL_FILTER.urls, ...requestHeadersUrls] },
+      handleBeforeSendHeaders,
+    );
+  } else if (requestHeadersHook) {
     ses.webRequest.onBeforeSendHeaders(ALL_REQUESTS_URL_FILTER, handleBeforeSendHeaders);
   } else {
     ses.webRequest.onBeforeSendHeaders(LOCALHOST_URL_FILTER, handleBeforeSendHeaders);

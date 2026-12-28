@@ -37,6 +37,11 @@ backend — no real provider creds.
   with a cookie-carrying redirect follower, so it runs on macOS and Linux. Covers
   connect, silent renewal, relaunch, and sign-out, and asserts the app window
   never loads the IdP.
+- `desktop_databricks_app_sign_in.e2e.js` — connect to and relaunch a
+  Databricks App behind a company IdP that rejects embedded browsers.
+  `fixtures/fakeDatabricksApp.js` serves the App, workspace, and IdP hosts, and
+  `fixtures/databricksAppNetwork.cjs` routes them to it. Asserts the app window
+  never loads the IdP. Needs `openssl` for the stand-in certificate.
 - `desktop_connect.e2e.js` — the reference test to **copy** for a desktop bug:
   launch → setup page → type URL → Connect → land in the shell. Its `.webm` is
   the desktop journey footage.

@@ -276,7 +276,7 @@
     return isDatabricksWorkspaceHost(host);
   }
 
-  /** Browser OAuth/session bridging is workspace/account-only, not Databricks Apps. */
+  /** Workspace/account hosts, whose browser sign-in is bridged into a DBAUTH session cookie. */
   function isDatabricksOAuthServerUrl(rawUrl) {
     try {
       const url = new URL(rawUrl);
@@ -286,6 +286,22 @@
         !url.password &&
         !url.port &&
         WORKSPACE_DOMAINS.some((domain) => url.hostname.endsWith(`.${domain}`))
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** A Databricks App host, which accepts its workspace's OAuth tokens as bearer credentials. */
+  function isDatabricksAppServerUrl(rawUrl) {
+    try {
+      const url = new URL(rawUrl);
+      return (
+        url.protocol === "https:" &&
+        !url.username &&
+        !url.password &&
+        !url.port &&
+        url.hostname.endsWith(`.${DATABRICKS_APPS_HOST_SUFFIX}`)
       );
     } catch {
       return false;
@@ -544,6 +560,7 @@
     expandDatabricksWorkspaceUrl,
     isDatabricksManagedServerUrl,
     isDatabricksOAuthServerUrl,
+    isDatabricksAppServerUrl,
     WELL_KNOWN_MANIFEST_PATH,
     MANIFEST_FETCH_TIMEOUT_MS,
     PRE_MANIFEST_BASELINE,

@@ -1,7 +1,7 @@
 // Databricks browser-auth lifecycle. Embedded SSO never participates in this mode.
 "use strict";
 
-const { isDatabricksOAuthServerUrl } = require("./url");
+const { isDatabricksAppServerUrl, isDatabricksOAuthServerUrl } = require("./url");
 
 const DATABRICKS_BROWSER_AUTH_KEY = "DatabricksBrowserAuthEnabled";
 
@@ -23,20 +23,27 @@ function readDatabricksAuthMode({
 }
 
 function usesDatabricksBrowserAuth(url, mode) {
-  return mode === "browser" && isDatabricksOAuthServerUrl(url);
+  return mode === "browser" && (isDatabricksOAuthServerUrl(url) || isDatabricksAppServerUrl(url));
 }
 
 function isDatabricksLoginUrl(rawUrl, origin) {
   try {
     const url = new URL(rawUrl);
     const p = url.pathname.toLowerCase();
+    if (url.origin !== origin) {
+      // A Databricks App sends a signed-out request to its workspace's OAuth endpoints.
+      return (
+        isDatabricksAppServerUrl(origin) &&
+        isDatabricksOAuthServerUrl(url.origin) &&
+        p.startsWith("/oidc/")
+      );
+    }
     return (
-      url.origin === origin &&
-      (p === "/login" ||
-        p.startsWith("/login/") ||
-        p === "/login.html" ||
-        p.startsWith("/oidc/") ||
-        p.startsWith("/.auth/"))
+      p === "/login" ||
+      p.startsWith("/login/") ||
+      p === "/login.html" ||
+      p.startsWith("/oidc/") ||
+      p.startsWith("/.auth/")
     );
   } catch {
     return false;
@@ -88,6 +95,7 @@ function createDatabricksAuth({
   getOrigin,
   onAuthRequired,
   isSetupUrl = () => false,
+  getAppCredentialExpiry = () => null,
   now = Date.now,
   setTimeoutFn = setTimeout,
   clearTimeoutFn = clearTimeout,
@@ -145,14 +153,21 @@ function createDatabricksAuth({
   async function schedule(ctx) {
     const generation = ++ctx.scheduleGeneration;
     clearTimeoutFn(ctx.timer);
-    const cookies = await session.cookies.get({ url: ctx.serverUrl, name: "DBAUTH" });
-    if (!current(ctx) || generation !== ctx.scheduleGeneration) return;
-    if (!cookies.length) throw new Error("Databricks session cookie is missing");
-    const expiries = cookies.map((c) => c.expirationDate * 1000).filter(Number.isFinite);
-    // Session cookies have no local expiry timestamp; removal and auth rejection still recover.
-    if (!expiries.length) return;
+    let expiries;
+    if (isDatabricksAppServerUrl(ctx.origin)) {
+      const expiresAt = getAppCredentialExpiry(ctx.origin);
+      if (expiresAt == null) throw new Error("Databricks App credential is missing");
+      expiries = [expiresAt];
+    } else {
+      const cookies = await session.cookies.get({ url: ctx.serverUrl, name: "DBAUTH" });
+      if (!current(ctx) || generation !== ctx.scheduleGeneration) return;
+      if (!cookies.length) throw new Error("Databricks session cookie is missing");
+      expiries = cookies.map((c) => c.expirationDate * 1000).filter(Number.isFinite);
+      // Session cookies have no local expiry timestamp; removal and auth rejection still recover.
+      if (!expiries.length) return;
+    }
     const remaining = Math.min(...expiries) - now();
-    if (remaining <= 0) throw new Error("Databricks session cookie is expired");
+    if (remaining <= 0) throw new Error("Databricks session credential is expired");
     const delay = Math.max(
       1000,
       Math.min(2_147_483_647, remaining - Math.min(60_000, remaining / 5)),
@@ -253,7 +268,7 @@ function createDatabricksAuth({
 
   async function attach(win, serverUrl, loadUrl = serverUrl) {
     const origin = new URL(serverUrl).origin;
-    if (!isDatabricksOAuthServerUrl(origin) || getOrigin(win) !== origin) {
+    if (!usesDatabricksBrowserAuth(origin, "browser") || getOrigin(win) !== origin) {
       throw new Error("Browser session renewal requires a pinned Databricks workspace");
     }
     reset(win);

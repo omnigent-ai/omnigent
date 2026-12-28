@@ -128,6 +128,26 @@ function saveWorkspaceToken(workspaceOrigin, tokens, account) {
   });
 }
 
+/**
+ * Persist a workspace token keyed by the Databricks App origin it signs in to,
+ * so signing out of the App leaves the workspace's own credentials alone.
+ *
+ * @param {string} appOrigin
+ * @param {{ access_token: string, refresh_token?: string, expires_at: number }} tokens
+ * @param {string} issuerOrigin The workspace that issued the tokens and refreshes them.
+ */
+function saveDatabricksAppToken(appOrigin, tokens, issuerOrigin) {
+  if (!isTrustedDatabricksOrigin(issuerOrigin)) {
+    throw new Error(`refusing to store a token from an untrusted issuer: ${issuerOrigin}`);
+  }
+  saveTokens(appOrigin, {
+    access_token: tokens.access_token,
+    refresh_token: tokens.refresh_token,
+    expires_at: tokens.expires_at,
+    issuer: issuerOrigin,
+  });
+}
+
 // ── OAuth token endpoint ─────────────────────────────────────────────────────
 
 async function postToken(tokenUrl, body, { signal } = {}) {
@@ -224,10 +244,13 @@ async function exchangeCode(issuerOrigin, code, verifier, redirectUri, signal) {
  * every account, and a refresh carries no code for the server to resolve it
  * from (mirrors genie-one-desktop's account OIDC discovery).
  */
-function refreshEndpoint(workspaceOrigin, account) {
-  return account
-    ? `${account.origin}/oidc/accounts/${account.id}/v1/token`
-    : `${workspaceOrigin}/oidc/v1/token`;
+function refreshEndpoint(workspaceOrigin, { account, issuer }) {
+  if (account) return `${account.origin}/oidc/accounts/${account.id}/v1/token`;
+  if (issuer === undefined) return `${workspaceOrigin}/oidc/v1/token`;
+  if (!isTrustedDatabricksOrigin(issuer)) {
+    throw new Error(`refusing to refresh at an untrusted issuer: ${issuer}`);
+  }
+  return `${new URL(issuer).origin}/oidc/v1/token`;
 }
 
 // One in-flight refresh per store key. Single-use (rotating) refresh tokens
@@ -237,7 +260,7 @@ function refreshEndpoint(workspaceOrigin, account) {
 const inflightRefresh = new Map();
 
 async function doRefresh(workspaceOrigin, entry) {
-  const endpoint = refreshEndpoint(workspaceOrigin, entry.account);
+  const endpoint = refreshEndpoint(workspaceOrigin, entry);
   const body = new URLSearchParams({
     grant_type: "refresh_token",
     refresh_token: entry.refresh_token,
@@ -270,6 +293,7 @@ async function doRefresh(workspaceOrigin, entry) {
     refresh_token: minted.refresh_token ?? entry.refresh_token,
     expires_at: minted.expires_at,
     account: entry.account,
+    issuer: entry.issuer,
   };
   saveTokens(workspaceOrigin, next);
   console.log(
@@ -295,9 +319,10 @@ function refreshStoredToken(workspaceOrigin, entry) {
  * fails — the caller decides whether to fall back to an interactive login.
  *
  * @param {string} workspaceOrigin
+ * @param {{ minValiditySeconds?: number }} [options] Refresh a token that expires sooner.
  * @returns {Promise<string>} A bearer access token.
  */
-async function getValidStoredToken(workspaceOrigin) {
+async function getValidStoredToken(workspaceOrigin, { minValiditySeconds = 0 } = {}) {
   const entry = loadTokens(workspaceOrigin);
   if (!entry || typeof entry.access_token !== "string") {
     throw Object.assign(new Error(`no stored Databricks token for ${workspaceOrigin}`), {
@@ -309,7 +334,11 @@ async function getValidStoredToken(workspaceOrigin) {
   // access token as always expired, so the refresh path runs on every connect
   // and every session-expiry reload — no waiting for real expiry to exercise it.
   const forceRefresh = process.env.OMNIGENT_DATABRICKS_OAUTH_FORCE_REFRESH === "1";
-  if (!forceRefresh && typeof entry.expires_at === "number" && entry.expires_at > now) {
+  if (
+    !forceRefresh &&
+    typeof entry.expires_at === "number" &&
+    entry.expires_at > now + minValiditySeconds
+  ) {
     console.log(
       `[omnigent] databricks oauth: using cached token for ${workspaceOrigin} ` +
         `(valid ~${entry.expires_at - now}s)`,
@@ -483,6 +512,7 @@ module.exports = {
   expireStoredAccessToken,
   removeStoredRefreshToken,
   saveWorkspaceToken,
+  saveDatabricksAppToken,
   loadTokens,
   isTrustedDatabricksOrigin,
 };
