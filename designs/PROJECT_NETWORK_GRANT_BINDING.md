@@ -55,8 +55,8 @@ zero bound or UTC proof.
 
 Deadline arithmetic uses exact rational values for binary clock inputs and integer
 UTC microseconds for datetime inputs. The host deadline is the earlier of the
-approved deadline mapped with the full host uncertainty subtracted, and the initial
-provider duration limit. Conversion to a monotonic float rounds down only when
+approved deadline mapped with the full host and project uncertainty subtracted,
+and the initial provider duration limit. Conversion to a monotonic float rounds down only when
 needed. Thus aligned exact deadlines remain exact, while the host never extends
 approved access. The conservative earliest UTC expiry is floored to microseconds;
 even submicrosecond shortening cannot become an equal longer attestation.
@@ -80,12 +80,15 @@ private retention check is not a remote identity credential.
 
 The exported `TrustedUtcObservation` contains integer UTC epoch microseconds:
 `earliest_us` rounds the observation interval down, `latest_us` rounds it up,
-`expires_at_us` is the conservative earliest actual grant expiry (or None for
-withdrawal), and `host_clock_bound_us` is the explicit host guarantee rounded up.
+`expires_at_us` is the conservative earliest actual grant expiry, `latest_expiry_us`
+is its latest bound (both None for withdrawal), and `host_clock_bound_us` is the
+explicit host guarantee rounded up.
 Outward rounding includes negative epochs. Exported clock data does not confirm
 access or traffic closure. A consumer must establish its own project clock bound,
 validate freshness and still-live expiry, and apply current authority and exact
-operation checks. No bounded-acknowledgement field or wire encoding is assumed.
+operation checks. The local integration tests add the explicit project uncertainty
+to the host expiry interval before constructing a trusted confirmation. No wire
+encoding or live exporter is implemented.
 
 ## Lost UTC and ambiguous outcomes
 
@@ -93,20 +96,24 @@ An explicitly authorized conditional withdrawal retains the exact target,
 generation, operation ID and version and can execute once without usable UTC.
 It cannot create access or change the old monotonic expiry. Without UTC proof its
 remote receipt stays pending, even when the actual provider reports closed traffic.
-Repeated delivery only inspects; cached/stale closed replies never acknowledge
-that withdrawal. Project inspection must continue to report no effective grant
-and pending/unknown closure. This is the pending-receipt option, not synthetic UTC.
+Preparing withdrawal checks for known clock loss before exposing the binding.
+Project operations reserve a pending receipt before one untimed dispatch; repeated
+delivery returns that receipt without another dispatch or inspection. Direct owner
+retries only inspect. Cached/stale closed replies never acknowledge the withdrawal.
+Project inspection continues to report no effective grant and pending/unknown
+closure. This is the pending-receipt option, not synthetic UTC.
 
 A `GrantBindingError` describes local refusal of the current attempt; it never
 proves that an earlier delivery was rejected. Once the provider may have mutated,
 provider exceptions, reply validation failures, expired deadlines or lost clock
-trust return an unknown outcome (None), not a pre-apply error. Proof is discarded
-when clock or reply validation fails. There are no automatic retries or inspections.
+trust return an unknown outcome (None), not a pre-apply error. UTC proof is refused
+when clock validation fails; an actual conditional removal observation may still
+be retained without it. There are no automatic retries or inspections.
 
 ## Lifetime and ambiguity
 
 The adapter retains at most 32 approval mappings and 32 withdrawal mappings for
-its single registered lineage, with bounded delivered/shortened operation sets.
+its single registered lineage, with a bounded delivered-operation set.
 Withdrawals have separate capacity so approvals cannot exhaust recovery slots.
 Identifiers are limited to 256 characters and conditional versions to signed
 64-bit range. Reusing an operation with different
@@ -135,15 +142,22 @@ Temporary overlapping grants remain finite access and cannot confirm revocation;
 separately authorized, nonexpiring baseline access remains distinct under the existing confirmation
 contract. The adapter does not merge or synthesize effective-access evidence.
 
-`TrustedHostBinding.bound_expires_at` carries the conservative mapped project-time
-deadline, including provider caps and clock uncertainty, floored to microseconds.
-The attestation is no later than the earliest expiry within the trusted skew bound.
-It never replaces a shorter deadline with the requested longer one. Exact clock
-fixtures use zero skew because both injected clocks are known to coincide.
-Project operations require exact deadline equality before approval dispatch and
-confirmation. A cap or non-exact clock attestation therefore refuses that dispatch;
-it cannot acknowledge the original longer approval. Already-applied shorter access
-can still be inspected and withdrawn without claiming full-duration approval.
+`TrustedHostBinding.bound_expires_at` carries the nominal UTC center of the actual
+monotonic deadline, floored to microseconds, with a separate explicit
+`host_clock_bound_us`. Project operations combine it with their own bound and reuse
+`compare_grant_expiry` before local dispatch and acknowledgement. Planned clipping
+inside tolerance can be confirmed at the conservative earliest expiry, never the
+longer approval. The pure export retains the exact host interval; the local nominal
+window can be a microsecond more conservative because its uncertainty rounds up.
+Unexpected provider clipping that no longer matches the accepted command stays
+unknown after possible application; it cannot be reported as pre-apply rejection.
+
+Only `GrantRecord.last_acknowledged_version` supplies the next project version.
+An authenticated reply confirms the exact intent and conditional version through
+one authorized lookup and receipt mutation, without a separate provider version
+read. The tests leave the provider version in project context at its initial value;
+they never refresh it from a host snapshot. Late replies cannot acknowledge a
+superseding withdrawal, and duplicate receipts cannot extend permission.
 
 ## Conditional withdrawal recovery
 
@@ -156,8 +170,11 @@ Project retries use `apply_pending(..., retry=True)` so superseded operations ar
 filtered before host work. Callers read `GrantInspection.confirmation` and
 `pending_operation`, not receipts as evidence of access or completed closure.
 
-A caller can wrap the real original-approval observation in `TrustedRevokeEvidence`
-with the current revision and pending operation. Project-owned `recover_revoke`
+`export_revoke_evidence` is a pure removal-only export of the retained, actual
+original-approval observation with the current revision and pending operation.
+It validates the same original binding, launch, generation, accepted command and
+version as the UTC export. It can supply conditional removal evidence without UTC,
+but cannot attest permission or acknowledge closure. Project-owned `recover_revoke`
 rechecks current authority and creates a new conditional withdrawal at the observed
 version. The adapter permits that new withdrawal within its separate capacity;
 it never rewrites or retries the old mutation. Original generation, destination,
@@ -168,8 +185,10 @@ pending or unknown until a fresh exact withdrawal observation and acknowledgemen
 Recovery proof currently requires the original approval to remain live. Natural
 expiry of an already-conflicted withdrawal removes access but does not authorize
 its acknowledgement or a new correction; that operation stays unconfirmed. A
-fresh withdrawal from an approved, unconfirmed lineage can use the current expired
-grant version. This adapter does not expand the project's expired-proof semantics.
+fresh withdrawal from an approved, unconfirmed lineage still uses the stored
+acknowledged version, not the expired host version. It can fail that host version
+fence and remain pending even though access is off. This adapter does not expand
+the project's expired-proof semantics or invent a version acknowledgement.
 
 The focused tests reuse the local provider's HTTP origin/proxy/client and named
 TCP broker/socket scenarios. They drive committed project operations through the
@@ -187,22 +206,25 @@ withdrawal fails, the adapter supplies real proof, and one newly authorized
 conditional withdrawal closes the gate before its deadline. Held HTTP and TCP
 streams prove that closure stays unconfirmed while actual retirement is pending.
 
-## Bounded-acknowledgement integration gaps
+## Remaining integration boundaries
 
-The project contract on this branch still requires exact approved-expiry equality.
-It does not yet consume the clock export or acknowledge bounded shorter permission.
-Aligned original confirmation cases remain meaningful; nonzero-clock and clipped
-cases exercise honest shorter attestations and remain unconfirmed in that project
-contract. Existing recovery tests use small admissible clipping; large clipping is
-now a pre-dispatch refusal. Tests do not overwrite project versions or fabricate
-accepted provider commands to bypass this boundary.
+Natural expiry can advance the host version without advancing the stored project
+acknowledgement. The current recovery proof requires a live original approval;
+expired host evidence cannot finalize the pending withdrawal. Access is off but
+closure remains unconfirmed. Resolving this needs a separately authorized project
+contract for conditional removal evidence after expiry, not a live version lookup
+or a fabricated approval acknowledgement.
 
-An integrated project/transport change must consume the owner's integer interval
-and its own validated project bound, enforce still-live permission and the draft
-shortening formula, and report the conservative expiry rather than the approved
-longer one. It must preserve all authority, receipt, operation, nonce and launch
-checks. Add integrated tests for unavailable host trust, lost trust after an earlier
-grant, bounded clipping and precision edges, post-apply error disposition, explicit
-withdrawal with pending receipt and replayed closure. Provider-internal snapshots
-are distinct from explicit owner inspections. No exporter or live caller is wired
-here, and activation stays off.
+The trusted confirmation value carries an expiry interval, not the observation's
+UTC interval or a provenance credential. A future authenticated verifier must use
+the owner's export and its own clock guarantee to validate freshness and origin.
+Conditional removal proof likewise requires a fresh owner read; revision and
+pending-operation fences alone do not make a cached observation fresh. Host CAS
+still rejects stale conditional versions.
+
+Clock loss between binding and dispatch can leave an ambiguous outcome. The owner
+never acknowledges it or repeats a mutation; a future boundary must carry the
+post-dispatch clock disposition so the project can durably require withdrawal.
+No current environment supplies the required host guarantee. This combined stack
+tests local contracts only, with no live verifier, exporter or caller; activation
+stays off.

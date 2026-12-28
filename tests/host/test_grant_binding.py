@@ -584,7 +584,7 @@ def test_withdrawal_corrections_have_bounded_separate_capacity(scenario):
 
 
 def test_submicrosecond_shortening_is_not_attested_as_full_duration(scenario):
-    clock = replace(scenario.clock, max_skew=0, project_clock_bound_us=1)
+    clock = replace(scenario.clock, max_skew=2**-24, project_clock_bound_us=0)
     target = replace(scenario.target, max_duration=30 - 0.0000001)
     adapter = LaunchGrantAdapter(target, scenario.provider, clock, lambda: scenario.reading)
     binding = adapter.bind(scenario.intent)
@@ -633,10 +633,10 @@ def test_project_clock_input_is_explicit_and_validated(clock_scenario, bound):
     "skew,project_bound,limit,accepted",
     [
         (0, 0, 30, True),
-        (0.25, 750_000, 28.25, True),
-        (0.25, 750_000, 28.25 - 0.0000001, False),
+        (0.25, 750_000, 29, True),
+        (0.25, 750_000, 29 - 0.0000001, False),
         (0, 999_999, 28, False),
-        (0, 1_000_000, 28, True),
+        (0, 1_000_000, 29, True),
         (1.25, 0, 60, False),
         (0, 0, 5, False),
     ],
@@ -655,10 +655,7 @@ def test_local_clock_tolerance_precedes_dispatch(
         observed = adapter.apply_sandbox_network_change(state.intent, binding)
         assert state.provider.accepted == binding.change
         assert state.provider.grants.inspect(HTTP.host, HTTP.port).version == 1
-        if limit < 30 - skew:
-            assert observed is None
-        else:
-            assert change_confirmed(binding.change, observed)
+        assert change_confirmed(binding.change, observed)
     else:
         with pytest.raises(GrantBindingError, match="deadline_outside_tolerance"):
             adapter.bind(state.intent)
@@ -692,8 +689,13 @@ def test_pure_utc_observation_export_rounds_outward(
     assert exported.earliest_us == 1_767_225_600_000_000 + earliest_delta
     assert exported.latest_us == 1_767_225_600_000_000 + latest_delta
     assert exported.expires_at_us == 1_767_225_600_000_000 + expiry_delta
+    assert exported.latest_expiry_us == 1_767_225_630_000_000
     assert exported.host_clock_bound_us == adapter.host_clock_bound_us == bound
     assert type(exported.earliest_us) is int and type(exported.latest_us) is int
+    proof = adapter.export_revoke_evidence(
+        state.intent, binding, revision=1, pending_operation="withdraw"
+    )
+    assert proof.observation is observed and proof.approval == binding
 
 
 def test_negative_epoch_observation_bounds_use_floor_not_truncation(clock_scenario):

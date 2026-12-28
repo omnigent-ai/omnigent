@@ -20,15 +20,18 @@ from omnigent.host.network_control import (
 from omnigent.inner.egress.grants import GrantSnapshot
 from omnigent.planes.grant_decisions import HttpCapability, NamedTcpCapability
 from omnigent.planes.grant_operations import (
+    MAX_EXPIRY_SHORTENING_US,
     MAX_REQUEST_IDS,
     GrantDestination,
     GrantKey,
     NetworkIntent,
     TrustedHostBinding,
+    TrustedRevokeEvidence,
+    compare_grant_expiry,
 )
 
 MAX_WITHDRAWAL_IDS = 32
-MAX_ACKNOWLEDGEMENT_SLACK_US = 2_000_000
+MAX_ACKNOWLEDGEMENT_SLACK_US = MAX_EXPIRY_SHORTENING_US
 _MICROSECONDS = 1_000_000
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -66,6 +69,7 @@ class TrustedUtcObservation:
     latest_us: int
     expires_at_us: int | None
     host_clock_bound_us: int
+    latest_expiry_us: int | None = None
 
 
 @dataclass(frozen=True)
@@ -191,7 +195,6 @@ class LaunchGrantAdapter:
         self._retired = False
         self._bindings: dict[str, TrustedHostBinding] = {}
         self._delivered: set[str] = set()
-        self._shortened: set[str] = set()
         self._revoking = False
         self._lock = RLock()
 
@@ -201,7 +204,6 @@ class LaunchGrantAdapter:
             self._retired = True
             self._bindings.clear()
             self._delivered.clear()
-            self._shortened.clear()
             self._last_observation = None
 
     @property
@@ -211,7 +213,7 @@ class LaunchGrantAdapter:
             raise GrantBindingError("host_clock_guarantee_unavailable")
         return _ceiling(Fraction(self._correlation.max_skew) * _MICROSECONDS)
 
-    def _utc_interval(self, monotonic: float) -> tuple[int, int]:
+    def _utc_center_us(self, monotonic: float) -> Fraction:
         correlation = self._correlation
         if correlation is None or correlation.max_skew is None:
             raise GrantBindingError("host_clock_guarantee_unavailable")
@@ -220,10 +222,15 @@ class LaunchGrantAdapter:
             or not correlation.anchor.monotonic <= monotonic < correlation.valid_until
         ):
             raise GrantBindingError("observation_outside_clock_window")
-        center = (
+        return (
             Fraction(_utc_microseconds(correlation.anchor.wall))
             + (Fraction(monotonic) - Fraction(correlation.anchor.monotonic)) * _MICROSECONDS
         )
+
+    def _utc_interval(self, monotonic: float) -> tuple[int, int]:
+        center = self._utc_center_us(monotonic)
+        correlation = self._correlation
+        assert correlation is not None and correlation.max_skew is not None
         spread = Fraction(correlation.max_skew) * _MICROSECONDS
         return (center - spread).__floor__(), _ceiling(center + spread)
 
@@ -273,7 +280,7 @@ class LaunchGrantAdapter:
         with self._lock:
             if self._retired:
                 raise GrantBindingError("retired_binding")
-            now = self._now() if intent.expires_at is not None else None
+            now = self._now() if intent.expires_at is not None else self._optional_now()
             if intent.key != self._target.key or intent.destination != self._target.destination:
                 raise GrantBindingError("target_mismatch")
             if (
@@ -306,7 +313,6 @@ class LaunchGrantAdapter:
             ):
                 raise GrantBindingError("request_history_full_or_reused")
             deadline = None
-            shortened = False
             if intent.expires_at is not None:
                 if not _utc(intent.expires_at):
                     raise GrantBindingError("unsafe_deadline")
@@ -327,10 +333,10 @@ class LaunchGrantAdapter:
                     Fraction(correlation.anchor.monotonic)
                     + duration
                     - Fraction(correlation.max_skew)
+                    - Fraction(correlation.project_clock_bound_us, _MICROSECONDS)
                 )
                 provider_limit = Fraction(now.monotonic) + Fraction(self._target.max_duration)
                 deadline = _float_down(min(requested, provider_limit))
-                shortened = provider_limit < requested
                 if not _finite(deadline) or deadline > correlation.valid_until:
                     raise GrantBindingError("unsafe_deadline")
             change = NetworkGrantChange(
@@ -343,22 +349,34 @@ class LaunchGrantAdapter:
             bound_expires_at = None
             if deadline is not None:
                 assert intent.expires_at is not None
-                earliest_us, _ = self._utc_interval(deadline)
+                assert now is not None
                 correlation = self._correlation
                 assert correlation is not None and correlation.project_clock_bound_us is not None
-                tolerance = min(
-                    MAX_ACKNOWLEDGEMENT_SLACK_US,
-                    2 * (self.host_clock_bound_us + correlation.project_clock_bound_us),
+                # The project contract takes a nominal UTC center, not an earliest bound.
+                nominal_us = self._utc_center_us(deadline).__floor__()
+                uncertainty = self.host_clock_bound_us + correlation.project_clock_bound_us
+                compared = compare_grant_expiry(
+                    intent.expires_at,
+                    nominal_us - uncertainty,
+                    nominal_us + uncertainty,
+                    now.wall,
+                    host_clock_bound_us=self.host_clock_bound_us,
+                    project_clock_bound_us=correlation.project_clock_bound_us,
                 )
-                if _utc_microseconds(intent.expires_at) - earliest_us > tolerance:
-                    raise GrantBindingError("deadline_outside_tolerance")
-                bound_expires_at = _EPOCH + timedelta(microseconds=earliest_us)
-            binding = TrustedHostBinding(intent, change, bound_expires_at)
+                if compared.refusal is not None:
+                    raise GrantBindingError(
+                        "deadline_outside_tolerance"
+                        if compared.refusal == "expiry_outside_tolerance"
+                        else compared.refusal
+                    )
+                bound_expires_at = _EPOCH + timedelta(microseconds=nominal_us)
+            host_bound = None
+            if self._correlation is not None and not self._clock_failed:
+                host_bound = self.host_clock_bound_us
+            binding = TrustedHostBinding(intent, change, bound_expires_at, host_bound)
             if now is not None:
                 self._unexpired(binding, now)
             self._bindings[intent.operation_id] = binding
-            if shortened:
-                self._shortened.add(intent.operation_id)
             self._revoking = intent.expires_at is None
             return binding
 
@@ -369,7 +387,7 @@ class LaunchGrantAdapter:
             or binding.intent.expires_at is None
             or now.wall >= binding.intent.expires_at
             or binding.bound_expires_at is None
-            or _utc_microseconds(binding.bound_expires_at) <= self._utc_interval(now.monotonic)[1]
+            or self._utc_interval(deadline)[0] <= self._utc_interval(now.monotonic)[1]
         ):
             raise GrantBindingError("expired_grant")
 
@@ -453,9 +471,6 @@ class LaunchGrantAdapter:
                 if not supported:
                     return None
                 observed = self._apply(trusted)
-                # Project evidence cannot represent a provider-capped expiry yet.
-                if intent.operation_id in self._shortened:
-                    return None
                 return observed if change_confirmed(trusted.change, observed) else None
             except (TimeoutError, ConnectionError, NotImplementedError):
                 return None
@@ -494,39 +509,67 @@ class LaunchGrantAdapter:
         establish its own clock guarantee, freshness, authority and confirmation.
         """
         with self._lock:
-            if self._retired:
-                raise GrantBindingError("retired_binding")
             bound = self.host_clock_bound_us
-            saved = self._bindings.get(intent.operation_id)
-            captured = self._last_observation
-            if (
-                saved is None
-                or saved.intent != intent
-                or saved != binding
-                or binding.change.generation is not self._target.generation
-                or captured is None
-                or captured[0] != intent.operation_id
-                or captured[1] is not observation
-                or not captured[2]
-            ):
+            clock_proven = self._validate_captured_observation(intent, binding, observation)
+            if not clock_proven:
                 raise GrantBindingError("unverified_observation")
-            change = binding.change
-            if (
-                observation.launch != change.launch
-                or observation.destination != change.destination
-                or observation.grant.generation is not change.generation
-                or observation.grant.closed
-                or observation.last_change != change
-                or observation.last_change is None
-                or observation.last_change.generation is not change.generation
-                or observation.grant.version != change.expected_version + 1
-                or observation.grant.expires_at != change.expires_at
-            ):
-                raise GrantBindingError("unrelated_observation")
             earliest, latest = self._utc_interval(observation.observed_at)
-            expires = (
-                None
+            expires, latest_expiry = (
+                (None, None)
                 if observation.grant.expires_at is None
-                else self._utc_interval(observation.grant.expires_at)[0]
+                else self._utc_interval(observation.grant.expires_at)
             )
-            return TrustedUtcObservation(earliest, latest, expires, bound)
+            return TrustedUtcObservation(earliest, latest, expires, bound, latest_expiry)
+
+    def _validate_captured_observation(
+        self,
+        intent: NetworkIntent,
+        binding: TrustedHostBinding,
+        observation: NetworkGrantObservation,
+    ) -> bool:
+        if self._retired:
+            raise GrantBindingError("retired_binding")
+        saved = self._bindings.get(intent.operation_id)
+        captured = self._last_observation
+        if (
+            saved is None
+            or saved.intent != intent
+            or saved != binding
+            or binding.change.generation is not self._target.generation
+            or captured is None
+            or captured[0] != intent.operation_id
+            or captured[1] is not observation
+        ):
+            raise GrantBindingError("unverified_observation")
+        change = binding.change
+        if (
+            observation.launch != change.launch
+            or observation.destination != change.destination
+            or observation.grant.generation is not change.generation
+            or observation.grant.closed
+            or observation.last_change != change
+            or observation.last_change is None
+            or observation.last_change.generation is not change.generation
+            or observation.grant.version != change.expected_version + 1
+            or observation.grant.expires_at != change.expires_at
+        ):
+            raise GrantBindingError("unrelated_observation")
+        return captured[2]
+
+    def export_revoke_evidence(
+        self,
+        intent: NetworkIntent,
+        binding: TrustedHostBinding,
+        *,
+        revision: int,
+        pending_operation: str,
+    ) -> TrustedRevokeEvidence:
+        """Export only conditional removal evidence, without claiming UTC trust."""
+        with self._lock:
+            if self._last_observation is None:
+                raise GrantBindingError("unverified_observation")
+            observed = self._last_observation[1]
+            self._validate_captured_observation(intent, binding, observed)
+            if intent.expires_at is None or not change_confirmed(binding.change, observed):
+                raise GrantBindingError("unrelated_observation")
+            return TrustedRevokeEvidence(revision, pending_operation, binding, observed)
