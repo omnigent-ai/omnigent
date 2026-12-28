@@ -2153,7 +2153,7 @@ body {
 }
 
 .chat-code-block > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] {
-  @apply rounded-none border-x-0 border-b-0 px-0;
+  @apply rounded-none border-x-0 border-b-0 pr-0 pl-2;
 }
 
 /* Keep Streamdown's diagram actions aligned with the fullscreen control. */
