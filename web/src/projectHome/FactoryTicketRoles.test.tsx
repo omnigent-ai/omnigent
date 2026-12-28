@@ -71,7 +71,13 @@ afterEach(() => {
 });
 
 async function renderRoleRows(
-  responseReason?: "question" | "approval" | "terminal" | "terminal-question" | "approval-question",
+  responseReason?:
+    | "question"
+    | "others-question"
+    | "approval"
+    | "terminal"
+    | "terminal-question"
+    | "approval-question",
   harness: string | null = null,
 ) {
   const terminalWait = responseReason === "terminal" || responseReason === "terminal-question";
@@ -148,10 +154,14 @@ async function renderRoleRows(
                 ? {
                     reason: "question",
                     question: "Which approach?",
+                    responders: [
+                      responseReason === "others-question" ? "ann@example.com" : "you@example.com",
+                    ],
                     raised_by_session_id: "helper-session",
                   }
                 : null
             }
+            viewerId="you@example.com"
           />
           <Location />
         </TooltipProvider>
@@ -285,7 +295,13 @@ async function cardSocketJourney(
           <TooltipProvider>
             <SessionUpdatesProvider>
               {cards && (
-                <FactoryTicketRoles projectId="demo" ticketId="ticket" labels={[]} ask={null} />
+                <FactoryTicketRoles
+                  projectId="demo"
+                  ticketId="ticket"
+                  labels={[]}
+                  ask={null}
+                  viewerId={null}
+                />
               )}
               {readable && <Readable />}
             </SessionUpdatesProvider>
@@ -941,6 +957,7 @@ it("opens a session by clicking its row", async () => {
 it.each([
   // The ticket's question is answered on the ticket, so its asker's chat isn't highlighted.
   ["question", "Asked you a question", false],
+  ["others-question", "Asked a question", false],
   ["approval", "Needs response", true],
   ["terminal", "May need input", true],
   ["terminal-question", "May need input", true],

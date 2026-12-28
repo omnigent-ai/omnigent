@@ -31,6 +31,7 @@ import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryHarnessIcon, factorySessionHarness } from "./FactoryHarnessLabel";
 import { CARD_TOOLTIP_GUARDS } from "./FactoryTicketLabelControls";
+import { askAudience } from "./factoryTicketDecision";
 import { assigneeIsRole, ticketAssignee } from "./factoryTicketLabels";
 
 /** How often an open ticket rereads session status while HTTP polling is active. */
@@ -227,13 +228,13 @@ function statusText(
 
 function SessionCard({
   card,
-  raisedAsk,
+  askStatus,
   returnFocus,
   onFocusReturned,
 }: {
   card: TicketRoleCard & { sessionId: string };
-  /** The card's session raised the ticket's open question. */
-  raisedAsk: boolean;
+  /** Shown when the card's session raised the ticket's open question and has no other status. */
+  askStatus: string | null;
   /** Its chat just closed, so focus comes back here once. */
   returnFocus: boolean;
   onFocusReturned?: () => void;
@@ -259,8 +260,8 @@ function SessionCard({
   const status =
     respond && state?.kind === "awaiting"
       ? awaitingStateCopy(state).label
-      : live && raisedAsk && !sessionStatus
-        ? "Asked you a question"
+      : live && askStatus && !sessionStatus
+        ? askStatus
         : sessionStatus;
   return (
     <Tooltip>
@@ -345,6 +346,7 @@ export function FactoryTicketRoles({
   ticketId,
   labels,
   ask,
+  viewerId,
   returnFocusSessionId = null,
   onFocusReturned,
 }: {
@@ -352,6 +354,8 @@ export function FactoryTicketRoles({
   ticketId: string;
   labels: readonly TicketLabel[];
   ask: TicketAsk | null | undefined;
+  /** Whether the question waits on this person picks the asker's wording. */
+  viewerId: string | null;
   /** The role chat just closed, whose card takes focus back. */
   returnFocusSessionId?: string | null;
   onFocusReturned?: () => void;
@@ -371,6 +375,12 @@ export function FactoryTicketRoles({
   // Only a question raised by a session marks that session's card.
   const askSessionId = ask?.reason === "question" ? (ask.raised_by_session_id ?? null) : null;
   const cards = ticketRoleCards({ identities: identities.data, links, labels, askSessionId });
+  const askStatus =
+    ask && askSessionId
+      ? askAudience(ask, viewerId).kind === "you"
+        ? "Asked you a question"
+        : "Asked a question"
+      : null;
   // A server without the roles route answers 404; there's nothing to try again then.
   const rolesFailed =
     identities.isError &&
@@ -400,7 +410,7 @@ export function FactoryTicketRoles({
             {card.sessionId !== null ? (
               <SessionCard
                 card={{ ...card, sessionId: card.sessionId }}
-                raisedAsk={card.sessionId === askSessionId}
+                askStatus={card.sessionId === askSessionId ? askStatus : null}
                 returnFocus={card.sessionId === returnFocusSessionId}
                 onFocusReturned={onFocusReturned}
               />

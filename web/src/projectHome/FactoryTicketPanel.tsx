@@ -534,6 +534,7 @@ function FactoryTicketPanelBody({
           ticketId={ticketId}
           labels={ticket.labels}
           ask={ticket.ask}
+          viewerId={viewerId}
           returnFocusSessionId={returnFocusSessionId}
           onFocusReturned={onFocusReturned}
         />
