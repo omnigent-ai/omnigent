@@ -24,6 +24,7 @@ from sqlalchemy.exc import StatementError
 from omnigent.db.account_authority import current_account_user
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Project
+from omnigent.entities.project import is_project_owner
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.memory import (
     MemoryList,
@@ -64,7 +65,7 @@ class BetaCaller:
     @property
     def is_owner(self) -> bool:
         """Whether the caller owns the project, by ``projects.user_id``."""
-        return self.project.user_id == self.user_id
+        return is_project_owner(self.project, self.user_id)
 
 
 async def owner_scope(
@@ -120,7 +121,7 @@ class BetaGate:
                 project = factory.project(project_id)
                 if project is None or not factory.project_active(project):
                     raise _not_found()
-                if project.user_id == user_id:
+                if is_project_owner(project, user_id):
                     level: int | None = LEVEL_MANAGE
                 elif owner_only:
                     level = None
@@ -285,9 +286,11 @@ def mount(app: FastAPI, auth_provider: AuthProvider | None) -> None:
     from omnigent.factory.beta.mandates import add_routes as add_mandate_routes
     from omnigent.factory.beta.pr_metrics import add_routes as add_pr_metrics_routes
     from omnigent.factory.beta.slack_link import add_routes as add_slack_link_routes
+    from omnigent.factory.beta.work_rules_tools import add_routes as add_work_rules_routes
 
     router = APIRouter(route_class=BetaRoute, include_in_schema=False)
     gate = BetaGate(auth_provider)
+    add_work_rules_routes(router, gate)
     add_mandate_routes(router, gate)
     add_slack_link_routes(router, gate)
     add_connection_rule_routes(router, gate)

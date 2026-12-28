@@ -311,9 +311,11 @@ function sidebarTeamProjects(rows: Conversation[], folderProjectId: string | nul
   const loaded = new Map(rows.map((row) => [row.id, row]));
   const labelled = new Set<string>();
   const missingHeads = new Set<string>();
+  const roleCreated = new Set<string>();
   for (const row of rows) {
     if (!row.project_id) continue;
     if (isFactoryRoleSession(row)) labelled.add(row.project_id);
+    if (row.family?.role_created) roleCreated.add(row.project_id);
     if (
       (row.parent_session_id && !loaded.has(row.parent_session_id)) ||
       (row.family?.representative_id && !loaded.has(row.family.representative_id))
@@ -323,10 +325,16 @@ function sidebarTeamProjects(rows: Conversation[], folderProjectId: string | nul
   }
   return {
     projects: [
-      ...new Set([...labelled, ...missingHeads, ...(folderProjectId ? [folderProjectId] : [])]),
+      ...new Set([
+        ...labelled,
+        ...missingHeads,
+        ...roleCreated,
+        ...(folderProjectId ? [folderProjectId] : []),
+      ]),
     ],
     labelled,
     missingHeads,
+    roleCreated,
     loaded,
   };
 }
@@ -342,7 +350,7 @@ export function useSidebarTeamSessions(
   const info = useServerInfo();
   const available = useFactoryFeature();
   const enabled = available && isFeatureEnabled(info, "factory");
-  const { projects, labelled, missingHeads, loaded } = useMemo(
+  const { projects, labelled, missingHeads, roleCreated, loaded } = useMemo(
     () => sidebarTeamProjects(enabled ? rows : [], enabled ? folderProjectId : null),
     [enabled, rows, folderProjectId],
   );
@@ -351,8 +359,9 @@ export function useSidebarTeamSessions(
     queries: projects.map((id) => ({
       ...roleSettings(id),
       ...sidebarObserver,
-      // Only keep the avatar's existing settings read active after its row disappears.
-      enabled: (query: Pick<Query, "state">) => labelled.has(id) && query.state.data !== undefined,
+      // Read settings for a role-created family; otherwise only keep the avatar's existing read.
+      enabled: (query: Pick<Query, "state">) =>
+        roleCreated.has(id) || (labelled.has(id) && query.state.data !== undefined),
     })),
     combine: (results) => results.map((result) => result.data?.enabled),
   });
@@ -391,6 +400,11 @@ export function useSidebarTeamSessions(
     const summaries = new Map<string, Conversation>();
     projects.forEach((id, index) => {
       if (settings[index] === false || refused.has(id)) return;
+      // A worker left heading its role's family, as when a restart didn't seat the new role.
+      for (const row of settings[index] === true ? rows : []) {
+        const head = row.family?.role_created ? row.family.representative_id : null;
+        if (head && row.project_id === id) hidden.add(head);
+      }
       for (const role of rosters[index] ?? []) {
         const sessionId = role.active_session_id;
         if (!sessionId) continue;

@@ -2350,6 +2350,8 @@ class SqlScheduledTask(OmnigentBase):
         ),
         # Pages one agent's tasks across owners, e.g. every proactive-agent task.
         Index("ix_scheduled_tasks_agent", "workspace_id", "agent_id", "id"),
+        # Finds the tasks pinned to one host without scanning the workspace's tasks.
+        Index("ix_scheduled_tasks_host_id", "workspace_id", "host_id", "id"),
     )
 
 
