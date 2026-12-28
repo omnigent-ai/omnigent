@@ -4986,6 +4986,7 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
         onDenied: expect.any(Function),
       }),
     );
@@ -5124,7 +5125,11 @@ describe("Set up my project", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
-    const pinned = { pinnedConversationId: "lead-1", onDenied: expect.any(Function) };
+    const pinned = {
+      pinnedConversationId: "lead-1",
+      onError: expect.any(Function),
+      onDenied: expect.any(Function),
+    };
     if (sent === "skill") {
       await waitFor(() =>
         expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
@@ -5228,7 +5233,11 @@ describe("Set up my project", () => {
           "setup-project",
           BRIEF,
           "agent-lead",
-          { pinnedConversationId: "lead-1", onDenied: expect.any(Function) },
+          {
+            pinnedConversationId: "lead-1",
+            onError: expect.any(Function),
+            onDenied: expect.any(Function),
+          },
         ),
       );
     },
@@ -5255,6 +5264,7 @@ describe("Set up my project", () => {
         "agent-lead",
         {
           pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
           onDenied: expect.any(Function),
         },
       ),
@@ -5328,7 +5338,11 @@ describe("Set up my project", () => {
           "setup-project",
           BRIEF,
           "agent-lead",
-          { pinnedConversationId: "lead-1", onDenied: expect.any(Function) },
+          {
+            pinnedConversationId: "lead-1",
+            onError: expect.any(Function),
+            onDenied: expect.any(Function),
+          },
         );
         expect(error).not.toHaveBeenCalled();
       } else {
@@ -5503,6 +5517,7 @@ describe("Set up my project", () => {
         "agent-lead",
         {
           pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
           onDenied: expect.any(Function),
         },
       ),
@@ -5633,7 +5648,11 @@ describe("Set up my project", () => {
         "setup-project",
         BRIEF,
         "agent-lead",
-        { pinnedConversationId: "lead-1", onDenied: expect.any(Function) },
+        {
+          pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
+          onDenied: expect.any(Function),
+        },
       ),
     );
     expect(send).not.toHaveBeenCalled();
@@ -5672,6 +5691,7 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
         onDenied: expect.any(Function),
       }),
     );
@@ -5715,6 +5735,7 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
         onDenied: expect.any(Function),
       }),
     );
@@ -5747,6 +5768,7 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
         onDenied: expect.any(Function),
       }),
     );
@@ -5841,21 +5863,33 @@ describe("Set up my project", () => {
 
   it.each([
     [
-      "the skill",
+      "policy denies the skill",
       ["setup-project"],
+      200,
+      { queued: false, denied: true },
       { type: "slash_command", data: { name: "setup-project", arguments: BRIEF } },
     ],
     [
-      "the text",
+      "policy denies the text",
       [],
+      200,
+      { queued: false, denied: true },
       {
         type: "message",
         data: { content: [{ type: "input_text", text: `/setup-project ${BRIEF}` }] },
       },
     ],
+    [
+      // A coded 4xx comes before the server forwards the command, so the runner never got it.
+      "a coded 400 refuses the skill",
+      ["setup-project"],
+      400,
+      { error: { code: "skill_not_found", message: "Skill setup-project is not available" } },
+      { type: "slash_command", data: { name: "setup-project", arguments: BRIEF } },
+    ],
   ] as const)(
-    "ends the run and offers setup again with its brief when policy denies %s",
-    async (_case, skills, body) => {
+    "ends the run and offers setup again with its brief when %s",
+    async (_case, skills, status, answer, body) => {
       const error = vi.spyOn(toast, "error");
       const roster = serveRoster();
       const leadChat = serveLeadChat([...skills]);
@@ -5867,7 +5901,7 @@ describe("Set up my project", () => {
         betaAvailable: true,
         override: (method, path) =>
           method === "POST" && path === eventsPath
-            ? [200, { queued: false, denied: true }]
+            ? [status, answer]
             : (roster(method, path) ?? leadChat(method, path)),
       });
       // The real store sends, to a Lead chat whose stream is already live.
@@ -6143,6 +6177,7 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
         onDenied: expect.any(Function),
       }),
     );

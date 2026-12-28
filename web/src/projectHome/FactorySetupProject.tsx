@@ -480,17 +480,17 @@ function SetupCommand({
       const onDenied = () => {
         outcome.error = { reason: "", refused: true };
       };
+      const onError = (reason: string, refused?: boolean) => {
+        outcome.error = { reason, refused: refused === true };
+      };
       const sending = offered
-        ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agent, { ...options, onDenied })
-        : // Not the composer's own message, so its retry state and restored draft stay as they are.
-          chat.send(command, agent, undefined, {
+        ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agent, {
             ...options,
-            external: true,
-            onError: (reason, refused) => {
-              outcome.error = { reason, refused: refused === true };
-            },
+            onError,
             onDenied,
-          });
+          })
+        : // Not the composer's own message, so its retry state and restored draft stay as they are.
+          chat.send(command, agent, undefined, { ...options, external: true, onError, onDenied });
       onSent();
       await sending.catch(() => undefined);
       if (outcome.error?.refused) onFailed();
