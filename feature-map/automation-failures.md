@@ -35,8 +35,8 @@ and Kanban card instead.
   a "Sent to <session>" toast shows only after the send is accepted. A failed send
   keeps the card with the reason (including a send the session rejects); if only
   closing the item fails, retrying the button retries the close and never resends,
-  even after leaving and reopening the Inbox. A prompt the source session would run
-  as a direct shell command is marked "Shell command". Other actions, and every action on an
+  even after leaving and reopening the Inbox. The server refuses reply prompts
+  that a harness would run as a command (`!`, `/`, `exit`). Other actions, and every action on an
   Omni Advisor item, open the new-session composer.
   These automation-failure suggestions appear in
   All, and do not appear in Awaiting response or, where the server

@@ -2033,38 +2033,6 @@ describe("agent suggestions", () => {
       expect(stableIdOf(second!)).toEqual(stableIdOf(first!));
     });
 
-    it("labels a prompt the source session would run as a shell command", async () => {
-      useRealProactiveInbox();
-      vi.mocked(conversationsHook.useConversations).mockReturnValue(
-        conversationsStub([
-          conversation({
-            id: "sess_src",
-            title: "Flag rollout",
-            status: "idle",
-            harness: "claude-native",
-            permission_level: 4,
-          }),
-        ]),
-      );
-      fakeSuggestionServer(
-        [
-          replyItem({
-            actions: [
-              { label: "Run it", prompt: "!git status", target: "source_session" },
-              { label: "Ask", prompt: "Please check git status", target: "source_session" },
-            ],
-          }),
-        ],
-        identityModule.authenticatedFetch,
-      );
-      renderPage(undefined, false, {}, { inbox_items_available: true });
-      await openCard();
-
-      const replies = screen.getByTestId("inbox-suggestion-replies");
-      expect(within(replies).getAllByText(/Shell command/)).toHaveLength(1);
-      expect(replies.querySelectorAll("li")[0]).toHaveTextContent("Shell command");
-    });
-
     it.each([
       { name: "Omni Advisor confirmed", settings: "ready", failed: false },
       { name: "its settings still pending", settings: "pending", failed: false },

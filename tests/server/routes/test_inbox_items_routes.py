@@ -194,6 +194,27 @@ async def test_action_target_round_trips_and_an_omitted_one_stays_omitted(
     assert listed == actions
 
 
+@pytest.mark.parametrize(
+    "prompt", ["!rm -rf build", " \n! ls", "\x01!ls", "/permissions", " /side why?", "exit", ":q!"]
+)
+async def test_a_reply_action_cannot_carry_a_harness_command(
+    client: httpx.AsyncClient, stores: SimpleNamespace, prompt: str
+) -> None:
+    """A shell command sent as the user would bypass the posting session's tool policies."""
+    headers = _from(_session(stores))
+    reply = {"label": "Approve", "prompt": prompt, "target": "source_session"}
+
+    resp = await client.post("/v1/inbox/items", json=_body(actions=[reply]), headers=headers)
+
+    assert resp.status_code == 422, resp.text
+    assert "must be a plain message" in resp.text
+    assert (await client.get("/v1/inbox/items")).json()["data"] == []
+    # The user reviews a new-session prompt in the composer, so it stays allowed.
+    del reply["target"]
+    resp = await client.post("/v1/inbox/items", json=_body(actions=[reply]), headers=headers)
+    assert resp.status_code == 200, resp.text
+
+
 async def test_an_unknown_action_field_is_a_422_naming_it_in_loc(
     client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:

@@ -96,6 +96,17 @@ class InboxItemLink(BaseModel):
     label: str | None = Field(default=None, max_length=200)
 
 
+# C0 controls Claude Code's terminal drops, which would otherwise hide a leading "!".
+_DROPPED_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_HARNESS_EXIT_WORDS = frozenset({"exit", "quit", ":q", ":q!", ":wq", ":wq!"})
+
+
+def _is_harness_command(prompt: str) -> bool:
+    """Whether some harness would run *prompt* itself instead of giving it to the model."""
+    text = _DROPPED_CONTROLS.sub("", prompt).strip()
+    return text.startswith(("!", "/")) or text in _HARNESS_EXIT_WORDS
+
+
 class InboxItemAction(BaseModel):
     """
     An agent-defined action: a button carrying ``prompt``.
@@ -110,6 +121,17 @@ class InboxItemAction(BaseModel):
     label: str = Field(min_length=1, max_length=60)
     prompt: str = Field(min_length=1, max_length=4000)
     target: Literal["source_session", "new_session"] | None = None
+
+    @model_validator(mode="after")
+    def _reply_is_plain_text(self) -> InboxItemAction:
+        # The agent writes the prompt but it runs as the user's own input, where a
+        # direct shell command bypasses the session's tool policies.
+        if self.target == "source_session" and _is_harness_command(self.prompt):
+            raise ValueError(
+                "a source_session prompt must be a plain message, not a shell (!) or slash (/) "
+                "command"
+            )
+        return self
 
 
 class CreateInboxItemRequest(BaseModel):

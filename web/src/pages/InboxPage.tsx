@@ -68,10 +68,6 @@ import {
   useApprovalVerdicts,
   usePendingApprovalItems,
 } from "@/components/approvals/pendingApprovals";
-import {
-  nativeShellHarness,
-  splitNativeShellCommand,
-} from "@/components/composer/composerHighlight";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
   DropdownMenu,
@@ -729,9 +725,7 @@ export function InboxPage() {
         navigate(newSessionLocation(action.prompt, []));
       };
       const replyActions = item.actions.flatMap((action, index) =>
-        repliesInPlace(item, action)
-          ? [{ action, index, shell: runsAsShellCommand(action.prompt, sourceRow) }]
-          : [],
+        repliesInPlace(item, action) ? [{ action, index }] : [],
       );
       return (
         <InboxCard
@@ -1407,12 +1401,6 @@ function replyStableId(itemId: string, index: number): string {
     : randomUUID().replace(/-/g, "");
 }
 
-/** Whether the source session would run *prompt* as a direct shell command, as its composer would. */
-function runsAsShellCommand(prompt: string, row: Conversation | undefined): boolean {
-  const harness = row ? nativeShellHarness(row.harness, row.permission_level) : null;
-  return harness !== null && splitNativeShellCommand(prompt, harness) !== null;
-}
-
 const replyPromptId = (itemId: string, index: number) => `inbox-reply-${itemId}-${index}`;
 
 /** Show each agent-authored reply before it is sent as the viewer's message. */
@@ -1423,7 +1411,7 @@ function SuggestionReplies({
 }: {
   itemId: string;
   sessionTitle: string;
-  replies: { action: { label: string; prompt: string }; index: number; shell: boolean }[];
+  replies: { action: { label: string; prompt: string }; index: number }[];
 }) {
   const headingId = useId();
   return (
@@ -1440,12 +1428,9 @@ function SuggestionReplies({
         <span className="truncate">Sent as your message to {sessionTitle}</span>
       </h3>
       <ul className="flex flex-col gap-1">
-        {replies.map(({ action, index, shell }) => (
+        {replies.map(({ action, index }) => (
           <li key={index} className="flex flex-col rounded-md border border-border px-2 py-1">
-            <span className="text-xs font-medium">
-              {action.label}
-              {shell && <span className="ml-1.5 font-normal text-status-red">· Shell command</span>}
-            </span>
+            <span className="text-xs font-medium">{action.label}</span>
             <span
               id={replyPromptId(itemId, index)}
               className="max-h-32 overflow-auto whitespace-pre-wrap break-words text-muted-foreground"

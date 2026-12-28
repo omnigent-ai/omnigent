@@ -131,7 +131,8 @@ class SysUserInboxPostTool(Tool):
                                             "go on. The prompt is sent as is, as the user's "
                                             "own message to this session, with no editing, "
                                             "and the card shows it before the click, so "
-                                            "write it as the user's reply. Use "
+                                            "write it as the user's reply; shell (!) and slash "
+                                            "(/) commands are refused. Use "
                                             "'new_session' for separate work."
                                         ),
                                     },
