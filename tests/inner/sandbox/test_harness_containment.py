@@ -542,6 +542,64 @@ print(json.dumps({{'contained': True}}))
     assert not (writable / "denied.txt").exists()
 
 
+def test_codex_worker_sees_host_files_bridged_into_its_private_home(
+    tmp_path: Path, active_sandbox_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner.codex_executor import _populate_codex_home_config
+
+    workspace = tmp_path / "workspace"
+    host_codex = tmp_path / "home" / ".codex"
+    private_home = tmp_path / "private-codex-home"
+    install = tmp_path / "install" / "bin"
+    for directory in (workspace, host_codex, private_home, install):
+        directory.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(host_codex.parent))
+    (host_codex / "auth.json").write_text('{"auth_mode": "chatgpt"}')
+    (host_codex / "memories_1.sqlite").write_bytes(b"SQLite format 3\x00")
+    _populate_codex_home_config(private_home, host_codex)
+    probe = """
+import json, os, pathlib
+home = pathlib.Path(os.environ['CODEX_HOME'])
+print(json.dumps(sorted(entry.name for entry in home.iterdir() if not entry.exists())))
+"""
+    executable = install / "codex"
+    executable.write_text(
+        f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(probe)}\n"
+    )
+    executable.chmod(0o755)
+    spec = OSEnvSpec(
+        cwd=str(workspace),
+        sandbox=OSEnvSandboxSpec(
+            type=active_sandbox_type, write_paths=[str(workspace)], allow_network=False
+        ),
+    )
+    env = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(host_codex.parent),
+        "CODEX_HOME": str(private_home),
+    }
+    with contextlib.closing(
+        prepare_codex_worker(
+            codex_path=str(executable),
+            cwd=workspace,
+            codex_home=private_home,
+            os_env=spec,
+            spawn_env_names=list(env),
+            worker_env=env,
+        )
+    ) as worker:
+        completed = run_isolated(
+            [worker.launch_path, "app-server"],
+            cwd=workspace,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout) == []
+
+
 def test_installed_codex_native_commands_remain_inside_outer_sandbox(
     tmp_path: Path, active_sandbox_type: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
