@@ -4240,25 +4240,41 @@ async def test_a_timer_firing_is_skipped_only_when_its_own_host_is_offline(
     assert (run.status, run.error_code) == outcome
 
 
-async def test_a_continued_automation_on_an_offline_host_still_fails(store) -> None:
-    """Only a timer is skipped for its host; an automation's failure is unchanged."""
+@pytest.mark.parametrize(
+    ("host_status", "error_code", "message"),
+    [
+        ("offline", "host_offline", "Reconnect the session's host and run the automation again."),
+        ("online", "launch_failed", "The session's runner could not be reached or restarted."),
+    ],
+)
+async def test_a_continued_automation_reports_why_its_runner_is_unreachable(
+    store, host_status, error_code, message
+) -> None:
     claimed = _claim(store, session_mode="continue", session_id=_CONV_ID)
     conversations = _ExistingConversationStore(
         _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo")
     )
-    hosts = FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)})
+    hosts = FakeHostStore(
+        {_HOST_ID: _FakeHost(_HOST_ID, None, status=host_status, updated_at=int(time.time()))}
+    )
+    registry = FakeHostRegistry()
     deps = _deps(
         store,
         conversation_store=conversations,
         host_store=hosts,
-        host_registry=FakeHostRegistry(),
-        app_state=_wake_app_state(hosts, FakeHostRegistry()),
+        host_registry=registry,
+        app_state=_wake_app_state(hosts, registry),
     )
 
     await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
 
     [run] = _runs(store, claimed.task)
-    assert (run.status, run.error_code) == ("failed", "launch_failed")
+    assert (run.status, run.error_code, run.error, run.conversation_id) == (
+        "failed",
+        error_code,
+        message,
+        _CONV_ID,
+    )
 
 
 async def test_a_timer_host_that_reconnects_during_its_wake_is_not_skipped_as_offline(

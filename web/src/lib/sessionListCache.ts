@@ -491,7 +491,8 @@ export function refreshRecentlyCreated(item: SessionListWireItem): void {
 }
 
 /**
- * Sidebar row from a session snapshot; snapshots carry no `owner`, so it reads as viewer-owned.
+ * Sidebar row from a session snapshot. Snapshots carry no `owner`, so ownership falls back to
+ * the snapshot's permission level (see `isOwnedByViewer`).
  */
 export function conversationRowFromSession(session: Session): Conversation {
   return {
