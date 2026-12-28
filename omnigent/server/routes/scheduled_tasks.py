@@ -210,7 +210,10 @@ from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS,
     browser_agent_tools_creation_labels,
 )
-from omnigent.tools.builtins.timer import DURABLE_TIMER_MIN_SECONDS, validate_timer_set_args
+from omnigent.tools.builtins.timer import (
+    resolve_durable_timer_min_seconds,
+    validate_timer_set_args,
+)
 from omnigent.util.session_lifecycle import is_session_closed
 from omnigent.util.uuid import normalize_uuid
 
@@ -4235,9 +4238,10 @@ def create_scheduled_tasks_router(
                 f"a loop repeats at most every {LOOP_MAX_INTERVAL_SECONDS} seconds (7 days)",
                 code=ErrorCode.INVALID_INPUT,
             )
-        if seconds < DURABLE_TIMER_MIN_SECONDS:
+        durable_min_seconds = resolve_durable_timer_min_seconds()
+        if seconds < durable_min_seconds:
             raise OmnigentError(
-                f"The server saves timers of at least {DURABLE_TIMER_MIN_SECONDS} seconds; "
+                f"The server saves timers of at least {durable_min_seconds:g} seconds; "
                 "the runner keeps shorter ones",
                 code=ErrorCode.INVALID_INPUT,
             )
