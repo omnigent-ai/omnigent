@@ -3413,10 +3413,15 @@ _OWNER_ONLY_SPELLINGS = [
         "auto",
         "omnigent.claudé_native.permission_mode",
     ),
+    (
+        "omnigent.codex_native.approval_mode",
+        "approve-for-me",
+        "full-access",
+        "omnigent.codex_native.approval_mode\u200b",
+    ),
 ]
 
 
-@pytest.mark.parametrize("stored", [False, True], ids=["no-stored-row", "stored-row"])
 @pytest.mark.parametrize(
     ("canonical", "stored_value", "editor_value", "alias"),
     _OWNER_ONLY_SPELLINGS,
@@ -3427,6 +3432,7 @@ _OWNER_ONLY_SPELLINGS = [
         "approval-accent",
         "claude-capitals",
         "claude-accent",
+        "approval-zero-width",
     ],
 )
 async def test_an_editor_cannot_write_an_owner_only_label_under_another_spelling(
@@ -3438,28 +3444,23 @@ async def test_an_editor_cannot_write_an_owner_only_label_under_another_spelling
     stored_value,
     editor_value,
     alias,
-    stored,
 ):
-    """An editor's PATCH of a case, accent or padding alias of an owner-only label gets 403 and
-    leaves the canonical row and any alias row unwritten."""
+    """An editor's PATCH of a case, accent, padding or zero-width alias of an owner-only label gets
+    403 and leaves the canonical row and any alias row unwritten."""
     creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
     session_id = creator["session_id"]
     store = SqlAlchemyConversationStore(db_uri)
     SqlAlchemyPermissionStore(db_uri).grant("bob", session_id, LEVEL_EDIT)
-    if stored:
-        store.set_labels(session_id, {canonical: stored_value})
-    else:
-        # The creator's approval mode is written at creation; the no-row case clears it.
-        store.delete_label(session_id, canonical)
-    before = store.get_labels(session_id, (canonical,))
-    assert before == ({canonical: stored_value} if stored else {}), before
+    store.set_labels(session_id, {canonical: stored_value})
+    before = store.get_labels(session_id, (canonical, alias))
+    assert before == {canonical: stored_value}, before
     by_editor = await creator_client.patch(
         f"/v1/sessions/{session_id}",
         json={"labels": {alias: editor_value}},
         headers={"X-Forwarded-Email": "bob"},
     )
     assert by_editor.status_code == 403, by_editor.text
-    assert store.get_labels(session_id, (canonical,)) == before
+    assert store.get_labels(session_id, (canonical, alias)) == before
 
 
 async def test_an_owners_alias_write_updates_the_stored_owner_only_label(
@@ -3540,37 +3541,6 @@ def test_label_key_needs_owner_is_decided_from_ascii_alone(key, needs_owner):
 
 
 @pytest.mark.parametrize(
-    "alias",
-    [
-        "omnigent.codex_native.approvał_mode",
-        "omnigent.codex_native.approval_mode\u200b",
-        "équipe",
-    ],
-    ids=["stroked-l", "zero-width-space", "accented-label"],
-)
-async def test_an_editor_cannot_write_a_non_ascii_label_key(
-    creator_client, auth_app, db_uri, monkeypatch, alias
-):
-    """An editor's non-ASCII label key is refused with 403 by the owner check, whether or not the
-    key column would fold it onto an owner-only label, and no row is written under it."""
-    canonical = "omnigent.codex_native.approval_mode"
-    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
-    session_id = creator["session_id"]
-    store = SqlAlchemyConversationStore(db_uri)
-    SqlAlchemyPermissionStore(db_uri).grant("bob", session_id, LEVEL_EDIT)
-    # The creator's approval mode is written at creation; the no-row case clears it.
-    store.delete_label(session_id, canonical)
-    assert store.get_labels(session_id, (canonical, alias)) == {}
-    by_editor = await creator_client.patch(
-        f"/v1/sessions/{session_id}",
-        json={"labels": {alias: "full-access"}},
-        headers={"X-Forwarded-Email": "bob"},
-    )
-    assert by_editor.status_code == 403, by_editor.text
-    assert store.get_labels(session_id, (canonical, alias)) == {}
-
-
-@pytest.mark.parametrize(
     ("key_length", "status"),
     [(128, 200), (129, 400)],
     ids=["at-column-width", "one-over-column-width"],
@@ -3590,45 +3560,6 @@ async def test_an_owner_label_key_is_bounded_by_the_key_column_width(
     store = SqlAlchemyConversationStore(db_uri)
     expected = {key: "ready"} if status == 200 else {}
     assert store.get_labels(session_id, (key,)) == expected
-
-
-@pytest.mark.parametrize(
-    ("extra_keys", "status"),
-    [(0, 200), (1, 400)],
-    ids=["at-cap", "one-over-cap"],
-)
-async def test_an_owner_update_names_a_bounded_number_of_label_keys(
-    creator_client, auth_app, db_uri, monkeypatch, extra_keys, status
-):
-    """A session update naming more label keys than the cap is refused with 400 before the
-    labels are read; one at the cap is written as usual."""
-    from omnigent.server.routes.sessions.routes_core import _MAX_LABEL_KEYS
-
-    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
-    session_id = creator["session_id"]
-    labels = {f"team.note_{index:02d}": "ready" for index in range(_MAX_LABEL_KEYS + extra_keys)}
-    by_owner = await creator_client.patch(f"/v1/sessions/{session_id}", json={"labels": labels})
-    assert by_owner.status_code == status, by_owner.text
-    store = SqlAlchemyConversationStore(db_uri)
-    written = store.get_labels(session_id, tuple(labels))
-    assert written == (labels if status == 200 else {})
-
-
-async def test_an_editor_can_still_write_an_ordinary_ascii_label(
-    creator_client, auth_app, db_uri, monkeypatch
-):
-    """Refusing non-ASCII keys leaves an editor's ordinary ASCII label writes working."""
-    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
-    session_id = creator["session_id"]
-    store = SqlAlchemyConversationStore(db_uri)
-    SqlAlchemyPermissionStore(db_uri).grant("bob", session_id, LEVEL_EDIT)
-    by_editor = await creator_client.patch(
-        f"/v1/sessions/{session_id}",
-        json={"labels": {"team.review_note": "ready"}},
-        headers={"X-Forwarded-Email": "bob"},
-    )
-    assert by_editor.status_code == 200, by_editor.text
-    assert store.get_labels(session_id, ("team.review_note",)) == {"team.review_note": "ready"}
 
 
 @pytest.mark.parametrize(

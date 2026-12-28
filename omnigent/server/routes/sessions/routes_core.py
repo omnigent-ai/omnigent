@@ -454,8 +454,7 @@ _SESSION_LIST_BATCH_SIZE = 1000
 _SESSION_GRANT_BATCH_SIZE = 500
 # Four UTF-8 bytes per character keep each encoded slice within 16 KiB.
 _CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
-# How many exact label keys one labels read or session update may name; the largest
-# in-repo update sends three.
+# How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
 
 
@@ -5549,19 +5548,12 @@ def register_core_routes(
             raise OmnigentError(
                 "Move a session separately from other updates", code=ErrorCode.INVALID_INPUT
             )
-        # Bound the label keys before any per-key check: the column is narrower than a
-        # long key, and the count comes first so the length scan stays short.
-        if body.labels:
-            if len(body.labels) > _MAX_LABEL_KEYS:
-                raise OmnigentError(
-                    f"at most {_MAX_LABEL_KEYS} label keys can be set at once",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            if any(len(key) > LABEL_KEY_MAX_LEN for key in body.labels):
-                raise OmnigentError(
-                    f"label keys are at most {LABEL_KEY_MAX_LEN} characters",
-                    code=ErrorCode.INVALID_INPUT,
-                )
+        # Refuse a key longer than the key column before any per-key check runs.
+        if body.labels and any(len(key) > LABEL_KEY_MAX_LEN for key in body.labels):
+            raise OmnigentError(
+                f"label keys are at most {LABEL_KEY_MAX_LEN} characters",
+                code=ErrorCode.INVALID_INPUT,
+            )
         set_launch_args = (
             body.terminal_launch_args is not None
             or body.permission_mode is not None
