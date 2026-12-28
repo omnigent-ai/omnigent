@@ -20,12 +20,11 @@ from __future__ import annotations
 import enum
 import logging
 import time
-from collections import ChainMap
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC
 from functools import partial
-from typing import Any, TypeVar, cast
+from typing import Any, TypeVar
 
 import cachetools
 
@@ -763,8 +762,8 @@ def _worker_watch_skip_review(
         or ``None``.
     :param harness: The harness the conversation runs, e.g. ``"claude-native"``.
     :param conversation_store: The store the chain is read from.
-    :param loaded_rows: Ancestors the build already loaded with every watch-chain label,
-        by id, so the check does not read them again.
+    :param loaded_rows: The tree root the build already loaded with every watch-chain
+        label, by id, so the check does not read it again.
     :returns: A policy callable, or ``None`` when the ordinary review applies.
     """
     from omnigent.server.scheduled.harness_settings import (
@@ -965,7 +964,6 @@ def build_policy_engine(
     automation_owner: str | None = None,
     automation_task: Any = None,
     automation_delete_review: bool = False,
-    ancestry: Mapping[str, Conversation | None] | None = None,
 ) -> PolicyEngine:
     """
     Construct the :class:`PolicyEngine` for one workflow.
@@ -1052,9 +1050,6 @@ def build_policy_engine(
         calls, as ``POST /policies/evaluate`` does; a Pi session in ``ask`` mode then
         asks before every Pi tool but a read, and otherwise before Pi's guarded bridged
         tools (:data:`PI_NATIVE_ASK_BRIDGED_TOOLS`).
-    :param ancestry: Rows the request's access check already read, with every label, by
-        id. A watcher check reuses the ancestors among them; the fresh root row replaces
-        the reused copy of the root.
     :returns: A :class:`PolicyEngine` ready for evaluation.
     """
     guardrails = spec.guardrails
@@ -1228,13 +1223,9 @@ def build_policy_engine(
         # is genuinely gone (deleted mid-request). Read once to confirm before
         # deciding — never silently proceed on an absent root.
         root_conv = conversation_store.get_conversation(root_conversation_id)
-    # Reused ancestors carry every label, so a watcher check need not re-read them. A root
+    # The tree's root row is read in this build, so the watcher check reuses it. A root
     # missing from the tree maps to None: the check then reads it, and fails closed.
-    # ChainMap only writes to its first map, so the read-only ancestry is never mutated.
-    loaded_rows: Mapping[str, Conversation | None] = ChainMap(
-        {root_conversation_id: root_conv},
-        cast("MutableMapping[str, Conversation | None]", ancestry or {}),
-    )
+    loaded_rows: Mapping[str, Conversation | None] = {root_conversation_id: root_conv}
     initial_labels = _seed_and_load_labels(
         conversation_id=conversation_id,
         label_defs=label_defs,

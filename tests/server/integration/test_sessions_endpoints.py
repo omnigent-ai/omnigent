@@ -9748,9 +9748,9 @@ async def test_mcp_relay_tool_call_ask_approval_persists_checkpoint(
         )
         return allowed
 
-    async def capture_evaluation(session_id, spec, conversation_store, conv, context, **kwargs):
+    async def capture_evaluation(session_id, spec, conversation_store, conv, context):
         evaluations.append(context)
-        return await evaluate(session_id, spec, conversation_store, conv, context, **kwargs)
+        return await evaluate(session_id, spec, conversation_store, conv, context)
 
     def runner_response(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/mcp/execute"):

@@ -1019,3 +1019,31 @@ def test_watcher_skip_asks_when_a_chain_read_fails(
     finally:
         sa.event.remove(engine, "before_cursor_execute", refuse)
     assert "Could not check the session chain" in caplog.text
+
+
+def test_watcher_skip_reads_a_middle_session_fresh_over_its_cached_row(db_uri: str) -> None:
+    """A cached copy of a middle session still in automatic mode keeps the card.
+
+    The middle session moved to edit-automatic after the copy was read, so the check
+    must read its current launch settings from the store, not trust the copy.
+    """
+    root_id, middle_id, worker_id = _persist_chain(
+        db_uri, [_Member("auto"), _Member("auto"), _Member("auto")]
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    cached_middle = store.get_conversation(middle_id, label_keys=WATCH_CHAIN_LABEL_KEYS)
+    assert cached_middle is not None
+    store.update_conversation(
+        middle_id,
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"]["acceptEdits"],
+    )
+    store.set_labels(middle_id, {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: "acceptEdits"})
+    worker = _worker(db_uri, [root_id, middle_id, worker_id])
+    assert worker is not None
+    assert (
+        watcher_approval_skip_allowed(
+            worker, "claude-native", store, loaded_rows={middle_id: cached_middle}
+        )
+        is False
+    )

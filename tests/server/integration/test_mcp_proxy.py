@@ -21,9 +21,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from sqlalchemy import event
 
-from omnigent.db.utils import get_or_create_engine
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime import get_conversation_store
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
@@ -869,12 +867,16 @@ async def test_a_watch_hop_reads_the_chain_root_once(
     assert len(queries) == _WATCH_HOP_QUERIES, queries
 
 
-async def test_a_watch_hop_reuses_authorized_middle_ancestors(
+async def test_a_watch_hop_keeps_its_card_once_the_middle_session_is_edit_automatic(
     auth_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A non-admin's watch hop loads the authorized root and middle session once each."""
+    """A non-admin's watch keeps its card after the middle session moved to edit-automatic.
+
+    The middle session is changed through the store's mode update, so the hop must read
+    its current launch settings rather than an earlier copy.
+    """
     monkeypatch.delenv("OMNIGENT_LOCAL_SINGLE_USER", raising=False)
     caller = "watch-owner@example.test"
     auth_client.headers["X-Forwarded-Email"] = caller
@@ -897,42 +899,31 @@ async def test_a_watch_hop_reuses_authorized_middle_ancestors(
     permissions = SqlAlchemyPermissionStore(db_uri)
     assert not await asyncio.to_thread(permissions.is_admin, caller)
     await asyncio.to_thread(permissions.grant, caller, root_id, LEVEL_EDIT)
-    loads: list[str] = []
-
-    def record_load(
-        _connection: Any,
-        _cursor: Any,
-        statement: str,
-        _parameters: Any,
-        context: Any,
-        _executemany: bool,
-    ) -> None:
-        if statement.startswith("SELECT conversations."):
-            for parameters in context.compiled_parameters:
-                if (session_id := parameters.get("conversation_id")) in (root_id, middle_id):
-                    loads.append(session_id)
-
+    await asyncio.to_thread(
+        store.update_conversation,
+        middle_id,
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"]["acceptEdits"],
+    )
+    await asyncio.to_thread(
+        store.set_labels,
+        middle_id,
+        {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: "acceptEdits"},
+    )
     executions: list[dict[str, Any]] = []
 
     def runner(request: httpx.Request) -> httpx.Response:
         executions.append(json.loads(request.content))
         return httpx.Response(200, json={"result": {"output": "ran"}})
 
-    engine = get_or_create_engine(db_uri)
-    event.listen(engine, "before_cursor_execute", record_load)
-    try:
-        async with httpx.AsyncClient(
-            transport=httpx.MockTransport(runner), base_url="http://runner.test"
-        ) as runner_client:
-            watch = await _call_guarded_tool(
-                auth_client, worker_id, runner_client, monkeypatch, _WATCH_CALL
-            )
-    finally:
-        event.remove(engine, "before_cursor_execute", record_load)
-    assert watch["result"].get("resultType") != "input_required", watch
-    [execution] = executions
-    assert execution["params"]["watchApprovalChecked"] is True
-    assert {session_id: loads.count(session_id) for session_id in (root_id, middle_id)} == {
-        root_id: 1,
-        middle_id: 1,
-    }
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(runner), base_url="http://runner.test"
+    ) as runner_client:
+        watch = await _call_guarded_tool(
+            auth_client, worker_id, runner_client, monkeypatch, _WATCH_CALL
+        )
+    assert watch["result"].get("resultType") == "input_required", watch
+    [(elicitation_id, card)] = watch["result"]["inputRequests"].items()
+    assert _WATCH_CARD in card["params"]["message"], card
+    _pending_policy_ask_writes.pop(elicitation_id, None)
+    assert executions == []

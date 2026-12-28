@@ -542,7 +542,8 @@ def _chain_allows_watcher_skip(
 ) -> bool:
     """Walk the parents of *worker* and report whether its watchers may skip the card.
 
-    An ancestor in *loaded_rows* is not read again; the others are read from the store.
+    Only the root may come from *loaded_rows*. Every other ancestor is read from the
+    store now, so a mode changed after an earlier read is seen.
     """
     chain: list[tuple[Conversation, str | None]] = [(worker, canonicalize_harness(worker_harness))]
     while (member_id := chain[-1][0].parent_conversation_id) is not None:
@@ -550,7 +551,7 @@ def _chain_allows_watcher_skip(
             member.id == member_id for member, _ in chain
         ):
             return False
-        member = loaded_rows.get(member_id)
+        member = loaded_rows.get(member_id) if member_id == worker.root_conversation_id else None
         if member is None:
             member = conversation_store.get_conversation(
                 member_id, label_keys=WATCH_CHAIN_LABEL_KEYS
@@ -606,9 +607,8 @@ def watcher_approval_skip_allowed(
         :data:`WATCH_CHAIN_LABEL_KEYS`.
     :param worker_harness: The harness the worker runs, from its spec, or ``None``.
     :param conversation_store: The store the other ancestors are read from.
-    :param loaded_rows: Ancestors the caller already read with every
-        :data:`WATCH_CHAIN_LABEL_KEYS` label, by id, e.g. the spawn tree's root and
-        the request's authorized middle sessions.
+    :param loaded_rows: The tree root the caller already read with every
+        :data:`WATCH_CHAIN_LABEL_KEYS` label, by id. Other ancestors are read from the store.
     :returns: Whether the watcher skips the card.
     """
     try:
