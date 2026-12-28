@@ -776,9 +776,9 @@ def _owner_lead_source(call: _Call, action: str) -> tuple[Conversation, Project]
         "Board readers are read or changed only from a Lead session that is the owner's alone"
     )
     _require_owner_private_session(call, source, project, private)
-    # Project shares can add input to the Lead's session without a session grant.
+    # A project Editor or Manager can add input to the Lead's session without a session grant.
     try:
-        shared = call.factory.shares_input(project.user_id or "", source)
+        shared = call.factory.project_has_other_editors(project)
     except Exception as exc:
         raise OmnigentError(private, code=ErrorCode.FORBIDDEN) from exc
     if shared:
