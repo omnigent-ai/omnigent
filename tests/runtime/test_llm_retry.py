@@ -197,6 +197,13 @@ def test_classify_http_413_without_overflow_stays_permanent(
             int("9" * 2000) // 4,
             id="byte-cap-oversized-counts",
         ),
+        pytest.param(
+            400,
+            "prompt is too long: 210141 tokens > 200000 maximum " + "x" * 70000,
+            200000,
+            210141,
+            id="anthropic-prefix-over-detection-budget",
+        ),
     ],
 )
 def test_classify_http_context_overflow_survives_body_truncation(
@@ -224,10 +231,10 @@ def test_classify_http_context_overflow_survives_body_truncation(
     assert str(result) == expected_message
 
 
-def test_classify_http_skips_overflow_detection_above_body_budget(
+def test_classify_http_skips_json_parsing_above_body_budget(
     retryable_status_codes: list[int],
 ) -> None:
-    """Bodies larger than the detection budget skip parsing and fall back to status."""
+    """Oversized JSON bodies skip full JSON parsing while keeping display bounded."""
     body = json.dumps(
         {
             "error": {
@@ -249,6 +256,20 @@ def test_classify_http_skips_overflow_detection_above_body_budget(
     assert result.code == "400"
     assert result.detail is not None
     assert result.detail.response_body == body[:1000] + "..."
+
+
+def test_classify_http_oversized_prefix_preserves_digit_boundary(
+    retryable_status_codes: list[int],
+) -> None:
+    """Trimming at the detection budget does not fabricate a closing digit boundary."""
+    prefix = "100000 + 42000 > 12800"
+    body = " " * (_MAX_OVERFLOW_DETECTION_CHARS - len(prefix)) + prefix + "9" * 10
+    exc = _make_http_status_error(400, body=body)
+
+    result = classify_llm_error(exc, retryable_status_codes)
+
+    assert isinstance(result, PermanentLLMError)
+    assert result.code == "400"
 
 
 @pytest.mark.parametrize(

@@ -62,6 +62,18 @@ class _OverflowTokens:
     actual_tokens: int
 
 
+def _bounded_detection_prefix(body: str) -> str:
+    """Return a prefix within the detection budget without splitting a digit run."""
+    end = _MAX_OVERFLOW_DETECTION_CHARS
+    if len(body) <= end:
+        return body
+    # Drop a partial trailing digit run so regexes cannot see a fabricated boundary.
+    if body[end - 1].isdecimal() and body[end].isdecimal():
+        while end > 0 and body[end - 1].isdecimal():
+            end -= 1
+    return body[:end]
+
+
 def _detect_context_overflow(body: str) -> _OverflowTokens | None:
     """
     Parse provider-specific context-overflow error messages and
@@ -86,28 +98,32 @@ def _detect_context_overflow(body: str) -> _OverflowTokens | None:
     :returns: Parsed token counts, or ``None`` if the body does not
         match any known overflow pattern.
     """
-    # OpenAI: {"error": {"code": "context_length_exceeded", ...}}
-    try:
-        # Ignore unrelated JSON integers so huge numbers cannot hit Python's str-int limit.
-        parsed = json.loads(body, parse_int=lambda _raw: None)
-        error_obj = parsed.get("error", {})
-        if error_obj.get("code") == "context_length_exceeded":
-            msg = error_obj.get("message", "")
-            if isinstance(msg, str):
-                max_m = _OPENAI_MAX_CONTEXT_RE.search(msg)
-                act_m = _OPENAI_REQUESTED_RE.search(msg)
-                if max_m and act_m:
-                    return _OverflowTokens(
-                        max_context_tokens=int(max_m.group(1)),
-                        actual_tokens=int(act_m.group(1)),
-                    )
-    except (ValueError, AttributeError, RecursionError):
-        pass
+    within_budget = len(body) <= _MAX_OVERFLOW_DETECTION_CHARS
+    text = body if within_budget else _bounded_detection_prefix(body)
+
+    if within_budget:
+        # OpenAI: {"error": {"code": "context_length_exceeded", ...}}
+        try:
+            # Ignore unrelated JSON integers so huge numbers cannot hit Python's str-int limit.
+            parsed = json.loads(body, parse_int=lambda _raw: None)
+            error_obj = parsed.get("error", {})
+            if error_obj.get("code") == "context_length_exceeded":
+                msg = error_obj.get("message", "")
+                if isinstance(msg, str):
+                    max_m = _OPENAI_MAX_CONTEXT_RE.search(msg)
+                    act_m = _OPENAI_REQUESTED_RE.search(msg)
+                    if max_m and act_m:
+                        return _OverflowTokens(
+                            max_context_tokens=int(max_m.group(1)),
+                            actual_tokens=int(act_m.group(1)),
+                        )
+        except (ValueError, AttributeError, RecursionError):
+            pass
 
     # Anthropic: "{input} + {max_tokens} > {limit}"
     # The total request size is input + max_tokens; capture both so
     # actual_tokens reflects the full request (not just the prompt).
-    anthropic_sum = _ANTHROPIC_SUM_RE.search(body)
+    anthropic_sum = _ANTHROPIC_SUM_RE.search(text)
     if anthropic_sum:
         return _OverflowTokens(
             max_context_tokens=int(anthropic_sum.group(3)),
@@ -115,7 +131,7 @@ def _detect_context_overflow(body: str) -> _OverflowTokens | None:
         )
 
     # Anthropic: "prompt is too long: {actual} tokens > {limit} maximum"
-    anthropic_long = _ANTHROPIC_LONG_RE.search(body)
+    anthropic_long = _ANTHROPIC_LONG_RE.search(text)
     if anthropic_long:
         return _OverflowTokens(
             max_context_tokens=int(anthropic_long.group(2)),
@@ -123,7 +139,7 @@ def _detect_context_overflow(body: str) -> _OverflowTokens | None:
         )
 
     # Gemini: "input token count ({actual}) exceeds ... ({limit})"
-    gemini_match = _GEMINI_OVERFLOW_RE.search(body)
+    gemini_match = _GEMINI_OVERFLOW_RE.search(text)
     if gemini_match:
         return _OverflowTokens(
             max_context_tokens=int(gemini_match.group(2)),
@@ -133,7 +149,7 @@ def _detect_context_overflow(body: str) -> _OverflowTokens | None:
     # Deployment byte cap (e.g. the Databricks Apps front door) rejected the
     # request before the model saw it. Sizes are bytes, not tokens — carried
     # as approximate tokens; the raw body stays in the error detail.
-    size_overflow = detect_request_size_overflow(body)
+    size_overflow = detect_request_size_overflow(text)
     if size_overflow is not None:
         return _OverflowTokens(
             max_context_tokens=size_overflow.approx_limit_tokens,
@@ -200,10 +216,10 @@ def _classify_http_error(
     retry logic to surface ``ContextWindowExceededError`` so the
     workflow can compact and retry.
 
-    Overflow detection inspects bodies up to ``_MAX_OVERFLOW_DETECTION_CHARS``
-    (64 KiB) synchronously before display truncation; larger responses skip
-    parsing and fall back to status-based classification so event-loop work
-    stays bounded.
+    Overflow detection parses complete JSON only for bodies up to
+    ``_MAX_OVERFLOW_DETECTION_CHARS`` (64 KiB); larger responses skip JSON
+    parsing and scan a bounded prefix (without splitting trailing digits)
+    for text-pattern evidence so event-loop work stays bounded.
 
     :param exc: The HTTP status error from httpx.
     :param retryable_status_codes: Status codes that trigger retry.
@@ -221,7 +237,7 @@ def _classify_http_error(
 
     # HTTP 400, or a 413 byte-cap rejection from the edge, may be a context
     # overflow — check before the generic split so the workflow can compact.
-    if status in (400, 413) and len(raw_body) <= _MAX_OVERFLOW_DETECTION_CHARS:
+    if status in (400, 413):
         overflow = _detect_context_overflow(raw_body)
         if overflow is not None:
             # Bound the message too: full-body detection can capture huge counts.
