@@ -240,8 +240,13 @@ def workflow_answer_identity(
     """
     user_id = get_user_id(request, auth_provider)
     cookie_name = getattr(auth_provider, "session_cookie_name", None)
+    header_mode = getattr(auth_provider, "_source", None) == "header"
     if auth_provider is None or user_id is None or user_id == RESERVED_USER_LOCAL:
         authenticated_by = "none"
+    elif header_mode:
+        # Header mode reads only the trusted identity header; a bearer header
+        # sent alongside it did not authenticate the request.
+        authenticated_by = "proxy_header"
     elif isinstance(cookie_name, str) and request.cookies.get(cookie_name):
         authenticated_by = "session_cookie"
     elif request.headers.get("Authorization", "").startswith("Bearer "):
@@ -280,8 +285,8 @@ async def record_workflow_answer(
     """Record how a resolved workflow question set was answered; never raises.
 
     :param permission_store: Confirms that the caller owns the runner's sessions.
-    :param request: The HTTP request that resolved it, or the server's own context
-        for an event a runner relayed, which counts as ``"harness"``.
+    :param request: The HTTP request that resolved it. Anything that is not a
+        request is recorded as ``"api"`` with no identity; no caller passes one.
     :param question: :func:`pending_workflow_question`, read before resolving.
     :param data: The resolution: ``elicitation_id``, ``action`` and ``content``.
     """
@@ -300,7 +305,7 @@ async def record_workflow_answer(
                 session_id, request, auth_provider, conversation_store, permission_store
             )
             if isinstance(request, Request)
-            else {"source": "harness", "authenticated_by": "none", "answered_by": None}
+            else {"source": "api", "authenticated_by": "none", "answered_by": None}
         )
         record = {
             "request_id": question["request_id"],

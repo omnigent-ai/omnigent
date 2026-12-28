@@ -108,3 +108,56 @@ def test_a_runner_verified_for_another_session_is_not_the_harness(monkeypatch) -
     assert identity["source"] == "api"
     own = workflow_answer_identity("other", _request({}), None, None, None)  # type: ignore[arg-type]
     assert own["source"] == "harness"
+
+
+def test_header_mode_with_a_bearer_header_is_a_proxy_identity(monkeypatch) -> None:
+    from omnigent.server import session_journal
+    from omnigent.server.routes._agent_origin import AgentOrigin
+
+    class _HeaderAuth:
+        _source = "header"
+        session_cookie_name = None
+
+        def get_user_id(self, request):
+            return "alice@example.com"
+
+    monkeypatch.setattr(
+        session_journal,
+        "resolve_agent_origin",
+        lambda *args, **kwargs: AgentOrigin(is_agent=False),
+    )
+    identity = workflow_answer_identity(
+        "s1",
+        _request({"Authorization": "Bearer not-a-real-token", "User-Agent": _BROWSER}),
+        _HeaderAuth(),  # type: ignore[arg-type]
+        None,
+        None,
+    )
+    assert identity["authenticated_by"] == "proxy_header"
+    assert identity["source"] == "api"
+
+
+@pytest.mark.anyio
+async def test_a_non_request_caller_is_recorded_as_api_not_harness(monkeypatch) -> None:
+    from omnigent.server import session_journal
+
+    recorded: list[dict] = []
+
+    class _Captured:
+        def record_workflow_answer(self, record):
+            recorded.append(record)
+            return True
+
+    monkeypatch.setattr(session_journal, "open_store", lambda _cs: _Captured())
+    question = {"request_id": "r1", "step": "s", "questions": []}
+    await session_journal.record_workflow_answer(
+        None,
+        None,
+        object(),
+        None,
+        "s1",
+        {"action": "accept", "content": {}, "elicitation_id": "e"},
+        question,
+    )
+    assert recorded and recorded[0]["source"] == "api"
+    assert recorded[0]["authenticated_by"] == "none"
