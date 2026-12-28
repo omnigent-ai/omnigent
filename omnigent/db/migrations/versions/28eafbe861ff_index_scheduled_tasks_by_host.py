@@ -49,4 +49,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_index(_INDEX, table_name=_TABLE)
+    # The drop can commit before the revision stamp, so a rerun finds no index.
+    if sa.inspect(op.get_bind()).has_index(_TABLE, _INDEX):
+        op.drop_index(_INDEX, table_name=_TABLE)
