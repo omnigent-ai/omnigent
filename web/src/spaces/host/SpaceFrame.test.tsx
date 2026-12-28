@@ -3222,6 +3222,7 @@ describe("ticket read consent", () => {
       projectId: "project-remembered",
       revisionId: CONTENT.revision_id,
       ownsSpace: false,
+      capabilities: [],
     });
     const { list, responseFor } = connectTickets({ project: null });
 
@@ -3338,6 +3339,7 @@ describe("ticket read consent", () => {
         projectId: "project-3",
         revisionId: CONTENT.revision_id,
         ownsSpace: false,
+        capabilities: [],
       }),
     ).toBe(false);
   });
@@ -3364,6 +3366,7 @@ describe("ticket read consent", () => {
       projectId: "project-2",
       revisionId: CONTENT.revision_id,
       ownsSpace: false,
+      capabilities: [],
     });
     ticketRead.mockRejectedValueOnce(new ApiError("Project not found", 404, null));
     const { list, responseFor } = connectTickets({ project: null });
@@ -3387,6 +3390,7 @@ describe("ticket read consent", () => {
       projectId: "project-3",
       revisionId: CONTENT.revision_id,
       ownsSpace: false,
+      capabilities: [],
     });
     // Its panel is closed: the space still runs, but is not on screen.
     const { list, responseFor } = connectTickets({ project: null, active: false });
