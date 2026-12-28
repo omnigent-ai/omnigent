@@ -11,12 +11,14 @@ from omnigent.factory.instructions import fenced_data
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
+    from omnigent.factory.beta.connection_forwarding import ForwardRecord
     from omnigent.factory.connection_deliveries import ConnectionDelivery
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 # Clients cannot change this label, even when Factory is disabled.
 MANAGER_TARGET_LABEL = "omnigent.factory_slack_target"
+FORWARDING_UNAVAILABLE = "Connection forwarding is not available"
 
 
 @dataclass(frozen=True)
@@ -25,6 +27,11 @@ class ForwardingDestination:
     context: str
     #: What the forward's connection-delivery notice names.
     delivery: ConnectionDelivery | None = None
+    #: The whole forward the server rebuilt, its checked lines and then the sender's other
+    #: text fenced; ``None`` fences the sender's message after *context*.
+    text: str | None = None
+    #: Written once the input is saved, so a retry of a failed send isn't refused.
+    record: ForwardRecord | None = None
 
 
 def forwarding_destination(
@@ -33,15 +40,20 @@ def forwarding_destination(
     source: Conversation,
     *,
     input_available: bool = True,
+    message: str | None = None,
 ) -> ForwardingDestination | None:
-    """Run the beta hook only when the server has a Factory runtime."""
+    """Run the beta hook only when the server has a Factory runtime.
+
+    :param message: The sender's text, which a connection rule's forward checks; ``None``
+        only re-validates the sender.
+    """
     if factory is None:
         if source.labels.get(MANAGER_TARGET_LABEL):
-            raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+            raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
         return None
     from omnigent.factory.beta.slack_forwarding import forwarding_destination as destination
 
-    return destination(factory, tasks, source, input_available=input_available)
+    return destination(factory, tasks, source, input_available=input_available, message=message)
 
 
 def forwarding_context(
@@ -51,14 +63,26 @@ def forwarding_context(
     target_id: str,
     *,
     input_available: bool = True,
+    message: str | None = None,
 ) -> ForwardingDestination | None:
     """Validate a concrete destination after the messaging path resolves its alias."""
-    destination = forwarding_destination(factory, tasks, source, input_available=input_available)
+    destination = forwarding_destination(
+        factory, tasks, source, input_available=input_available, message=message
+    )
     if destination is None:
         return None
     if destination.session_id != target_id:
-        raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+        raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
     return destination
+
+
+def record_forward(factory: FactoryRuntime | None, destination: ForwardingDestination) -> None:
+    """Record a connection forward after its input is saved; other forwards record nothing."""
+    if factory is None or destination.record is None:
+        return
+    from omnigent.factory.beta.connection_forwarding import save_forward
+
+    save_forward(factory, destination.record)
 
 
 def link_context(project_id: str, binding_id: str, channel_id: str) -> str:

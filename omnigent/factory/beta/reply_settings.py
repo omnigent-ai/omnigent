@@ -21,8 +21,8 @@ ALLOW_LEAD_REPLY_DEFAULT = True
 #: The stored key for "Post as @omni", Slack's existing one; a link that never saved it
 #: posts as the bot.
 _POST_AS_BOT_KEY = "reply_as_bot"
-#: What the Lead is told when "Allow Lead to reply" is off for a Slack link.
-REPLIES_OFF = "The project owner turned off Lead replies to this Slack channel; do not post."
+#: What the Lead is told when "Allow Lead to reply" is off for a connection.
+REPLIES_OFF = "The project owner turned off Lead replies through this connection; do not post."
 #: A saved body is three booleans, far under this cap.
 REPLY_SETTINGS_MAX_BYTES = 4 * 1024
 

@@ -310,6 +310,18 @@ DOC_KINDS: dict[str, DocKind] = {
         key=key_format(literal("backlog")),
         max_decoded_bytes=DELIVERY_BACKLOG_MAX_BYTES,
     ),
+    # Each forwarded connection event, then each hour's forward counts for the project and
+    # for each rule. 60 forwards an hour fill it for 8 days, beside 2 days of counters.
+    "connection_forward": DocKind(
+        code=129,
+        cap=15_000,
+        key=one_of(
+            key_format(external_id("digest", "[0-9a-f]{64}", "0" * 64)),
+            key_format(HOUR, literal("project")),
+            key_format(HOUR, ID),
+        ),
+        ttl_days=7,
+    ),
     # Binding, then the thread's Slack timestamp.
     "slack_thread": DocKind(code=106, cap=10_000, key=key_format(ID, SLACK_TS), ttl_days=30),
     # Two documents per reply, enough for 20 replies an hour over 30 days.

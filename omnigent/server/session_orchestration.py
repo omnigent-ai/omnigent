@@ -417,7 +417,7 @@ def require_orchestration_source(
 
         if source.labels.get(MANAGER_TARGET_LABEL) and not manager_alias:
             raise OmnigentError(
-                "Associated Slack managers must message lead or orchestrator",
+                "Associated connection watchers must message lead or orchestrator",
                 code=ErrorCode.FORBIDDEN,
             )
         # Resolve the manager's live router before checking a stale destination,
@@ -436,9 +436,12 @@ def require_orchestration_source(
 
 
 def orchestration_message(
-    source_id: str, message: object, *, context: str | None = None
+    source_id: str, message: object, *, context: str | None = None, text: str | None = None
 ) -> SessionStartupInput:
-    """Build a text-only task with a display label, not proof of message origin."""
+    """Build a text-only task with a display label, not proof of message origin.
+
+    :param text: A forward the server rebuilt from *message*, sent in its place.
+    """
     if (
         not isinstance(message, str)
         or not message.strip()
@@ -448,7 +451,9 @@ def orchestration_message(
             f"Provide a message of 1–{SESSION_MESSAGE_MAX_CHARS} characters",
             code=ErrorCode.INVALID_INPUT,
         )
-    if context is not None:
+    if text is not None:
+        message = text
+    elif context is not None:
         from omnigent.factory.session_messaging import forwarded_message
 
         message = forwarded_message(context, message)
@@ -464,7 +469,12 @@ def orchestration_message(
 
 
 def peer_message_context(
-    state: Any, source: Conversation, target_id: str, *, input_available: bool = True
+    state: Any,
+    source: Conversation,
+    target_id: str,
+    *,
+    input_available: bool = True,
+    message: str | None = None,
 ) -> "ForwardingDestination | None":
     """Apply the associated manager's restriction after ordinary source verification."""
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_context
@@ -481,6 +491,7 @@ def peer_message_context(
         source,
         target_id,
         input_available=input_available,
+        message=message,
     )
 
 

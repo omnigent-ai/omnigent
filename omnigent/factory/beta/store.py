@@ -1969,6 +1969,53 @@ class SqlAlchemyBetaFactoryStore:
 
         return self._write("reserve_doc", write)
 
+    def record_connection_forward(
+        self, project_id: str, key: str, payload: dict[str, Any], counters: Sequence[str]
+    ) -> bool:
+        """Insert a forward's record and add one to each hourly counter, in one transaction.
+
+        An existing record is left as it is and counts nothing. Counters expire after a day.
+        Returns whether it inserted the record; False when gated off.
+        """
+        project = _project(project_id)
+        spec = _doc_kind("connection_forward", project)
+        raw_key = _key(spec, key)
+        raw_counters = [_key(spec, counter) for counter in counters]
+        _require_version(payload)
+        if not self._gate(project):
+            return False
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, project, "connection_forward", spec)
+
+        def write(session: Session) -> bool:
+            self._lock_kind(session, workspace, project, spec, now)
+            if (
+                _locked_payload(session, _doc_pk(workspace, project, spec.code, raw_key))
+                is not None
+            ):
+                return False
+            self._upsert(session, workspace, project, spec, raw_key, now, payload, exists=False)
+            for raw_counter in raw_counters:
+                current = _locked_payload(
+                    session, _doc_pk(workspace, project, spec.code, raw_counter)
+                )
+                count = (current or {}).get("n")
+                counted = {"v": 1, "n": (count if type(count) is int else 0) + 1}
+                self._upsert(
+                    session,
+                    workspace,
+                    project,
+                    spec,
+                    raw_counter,
+                    now,
+                    counted,
+                    exists=current is not None,
+                    ttl_days=1,
+                )
+            return True
+
+        return self._write("record_connection_forward", write)
+
     def update_doc(
         self,
         project_id: str,
