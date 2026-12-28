@@ -4258,7 +4258,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // a standalone error block so the user sees WHY nothing happened
           // instead of being left on a silent, empty composer. Skipped when the
           // caller owns the error UX (it surfaces the failure elsewhere).
-          failSet((s) => ({ blocks: [...s.blocks, failureCard] }));
+          appendSendFailureCard(failSet, failureCard, failure.recorded !== undefined);
         }
         // A message a rate limit put back in the queue changed nothing on the server. It waits
         // only behind a turn this session's stream reported, not a "running" replayed at open.
@@ -4284,7 +4284,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // would fail a live response, and settling status would end a turn that
         // is still running. Skipped when the caller owns the error UX.
         if (!callerHandlesError && failureCard !== null) {
-          failSet((s) => ({ blocks: [...s.blocks, failureCard] }));
+          appendSendFailureCard(failSet, failureCard, failure.recorded !== undefined);
         }
       }
     } finally {
@@ -4354,6 +4354,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
 
     // The session this command actually posts to, once resolved.
     let postedSessionId: string | null = null;
+    let blocksAtPost: readonly AnyBlock[] | null = null;
 
     try {
       await waitForPrior();
@@ -4363,8 +4364,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // Same wire shape the REPL sends (repl/_repl.py). The server resolves
       // the skill, persists a visible receipt + hidden `<skill>` meta
       // message, and forwards the meta to the runner.
-      const postResult = await withStillSendingMark(sessionId, tempId, () =>
-        postEvent(sessionId, {
+      const postResult = await withStillSendingMark(sessionId, tempId, () => {
+        blocksAtPost = setterForState(sessionId)?.blocks ?? null;
+        return postEvent(sessionId, {
           type: "slash_command",
           data: {
             kind: "skill",
@@ -4374,8 +4376,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ? { stable_id: randomUUID().replace(/-/g, "") }
               : {}),
           },
-        }),
-      );
+        });
+      });
       if (postResult.denied) {
         // Denied commands publish no receipt, so nothing will pop the
         // optimistic echo — roll it back here alongside the status settle.
@@ -4439,8 +4441,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       } else {
         // Same as `send`: surface the failure without settling a turn that may
         // still be live, so a failed command can't vanish silently.
-        const { code } = describeSendFailure(err);
-        failSet((s) => ({ blocks: [...s.blocks, makeClientErrorBlock(message, code)] }));
+        const failure = describeSendFailure(err);
+        if (failure.recorded === undefined) {
+          failSet((s) => ({ blocks: [...s.blocks, makeClientErrorBlock(message, failure.code)] }));
+        } else if (!statusShowedRefusal(failTarget, blocksAtPost, failure.recorded)) {
+          appendSendFailureCard(
+            failSet,
+            {
+              ...makeClientErrorBlock(failure.message, failure.code),
+              ...structuredErrorFields(failure.recorded),
+            },
+            true,
+          );
+        }
       }
     } finally {
       releaseSend();
@@ -11397,9 +11410,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           s.blocks.some(
             (block) =>
               block.type === "error" &&
-              (block.ctx.responseId === statusResponseId ||
-                // A refused send's own card, shown before a status edge that names no response.
-                (!event.responseId && block.ctx.responseId === "" && !block.fromSessionStatus)) &&
+              block.ctx.responseId === statusResponseId &&
               block.code === statusError.code &&
               block.message === statusError.message,
           );
@@ -12405,9 +12416,25 @@ function statusShowedRefusal(
         block.fromSessionStatus === true &&
         block.code === refusal.code &&
         block.message === refusal.message &&
-        !(blocksAtPost?.includes(block) ?? false),
+        blocksAtPost !== null &&
+        !blocksAtPost.includes(block),
     ) ?? false
   );
+}
+
+/**
+ * Append a send's failure card. A refusal the session also recorded is filed under the
+ * turn its failed status names, so that status edge folds into the card.
+ */
+function appendSendFailureCard(set: Setter, card: ErrorBlock, recorded: boolean): void {
+  set((s) => ({
+    blocks: [
+      ...s.blocks,
+      recorded
+        ? { ...card, ctx: { ...card.ctx, responseId: s.activeResponse?.responseId ?? "" } }
+        : card,
+    ],
+  }));
 }
 
 /**

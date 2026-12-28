@@ -2160,6 +2160,54 @@ describe("chatStore — delivered-but-unacked send", () => {
     },
   );
 
+  it.each([
+    ["arrived", true],
+    ["was missed", false],
+  ])(
+    "shows a later turn's failure after a refused send whose status %s",
+    async (_status, statusDelivered) => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+      });
+      const publishRefusal = refuseSends(false);
+      await useChatStore.getState().send("summarize the deploy status", "agent_xyz");
+      if (statusDelivered) publishRefusal();
+
+      useChatStore.setState({
+        status: "streaming",
+        activeResponse: { responseId: "resp_later", state: "streaming", error: null },
+      });
+      publishRefusal();
+
+      expect(errorCards()).toEqual([
+        expect.objectContaining(runnerRefusal),
+        expect.objectContaining({ ...runnerRefusal, fromSessionStatus: true }),
+      ]);
+    },
+  );
+
+  it.each([
+    ["before", true],
+    ["after", false],
+  ])(
+    "shows a refused slash command once mid-turn when its status arrives %s the POST answer",
+    async (_order, statusBeforeAnswer) => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+        status: "streaming",
+        activeResponse: { responseId: "resp_in_flight", state: "streaming", error: null },
+      });
+      const publishRefusal = refuseSends(statusBeforeAnswer);
+
+      await useChatStore.getState().sendSlashCommand("grill-me", "review this", "agent_xyz");
+      if (!statusBeforeAnswer) publishRefusal();
+
+      expect(errorCards()).toEqual([expect.objectContaining(runnerRefusal)]);
+    },
+  );
+
   it("shows a card for each refused send with the same reason", async () => {
     useChatStore.setState({
       conversationId: "conv_existing",

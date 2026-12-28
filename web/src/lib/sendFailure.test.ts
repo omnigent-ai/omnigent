@@ -49,6 +49,21 @@ describe("describeSendFailure", () => {
     );
   }
 
+  it("reads as the failure the session recorded when session_error is well formed", () => {
+    const recorded = {
+      code: "runner_rejected_event",
+      message: "runner_credentials_unavailable: no token",
+      title: "The host couldn't get workspace credentials, so this turn didn't start.",
+      cause: "",
+      remediation: "Check the host's workspace sign-in, then send the message again.",
+    };
+    expect(describeSendFailure(runnerRefusal(recorded))).toEqual({
+      message: recorded.message,
+      code: recorded.code,
+      recorded: { ...recorded, cause: undefined },
+    });
+  });
+
   it.each([null, "runner_rejected_event", { code: "runner_rejected_event" }, { message: "x" }])(
     "keeps the runner_unavailable reading when session_error is %j",
     (sessionError) => {
