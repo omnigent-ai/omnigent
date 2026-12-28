@@ -10,6 +10,7 @@ import type { Session } from "@/lib/types";
 import { ApiError } from "@/lib/sessionsApi";
 import { actionFailedMessage } from "@/lib/actionFailedToast";
 import { resetRateLimitWindowForTests } from "@/lib/throttleWindow";
+import { supersededWriteError } from "@/lib/supersededWrite";
 import * as identity from "@/lib/identity";
 import * as projectsApi from "@/lib/projectsApi";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
@@ -4326,53 +4327,102 @@ describe("fetchProjectSessionIds", () => {
 });
 
 describe("useReorderSessionFamily", () => {
-  it.each([true, false])("shows the new nest order at once (saved=%s)", async (saved) => {
-    const family = { id: "nest", representative_id: "head", pinned: false };
-    const rows = [
-      conversation({ id: "head", family }),
-      conversation({ id: "first", family: { ...family, position: 0 } }),
-      conversation({ id: "second", family: { ...family, position: 1 } }),
-      conversation({ id: "other", family: { ...family, id: "elsewhere", position: 0 } }),
-    ];
-    let respond!: (response: Response) => void;
-    fetchMock.mockReturnValue(
-      new Promise<Response>((done) => {
-        respond = done;
-      }),
-    );
+  const family = { id: "nest", representative_id: "head", pinned: false };
+  const key = ["conversations", "", false];
+  const rows = [
+    conversation({ id: "head", family }),
+    conversation({ id: "first", family: { ...family, position: 0 } }),
+    conversation({ id: "second", family: { ...family, position: 1 } }),
+    // Loaded but not shown in the section, so the reorder does not list it.
+    conversation({ id: "hidden", family: { ...family, position: 2 } }),
+    conversation({ id: "other", family: { ...family, id: "elsewhere", position: 0 } }),
+  ];
+  const original = infinitePage(rows);
+
+  function setup() {
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
-    const key = ["conversations", "", false];
-    const original = infinitePage(rows);
     queryClient.setQueryData(key, original);
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
     const { result } = renderHook(() => useReorderSessionFamily(), { wrapper });
-    result.current.mutate({ familyId: "nest", parentId: "head", order: ["second"] });
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
-    const [url, init] = fetchMock.mock.calls[0];
-    expect(url).toBe("/v1/sessions/head/family/order");
-    expect(init.method).toBe("PUT");
-    expect(JSON.parse(init.body)).toEqual({ session_ids: ["second"] });
     const shown = () =>
       queryClient
         .getQueryData<ConversationsInfiniteData>(key)!
         .pages[0].data.map((row) => [row.id, row.family?.position]);
-    // The parent keeps no place; an unlisted member loses its place; other nests are untouched.
-    expect(shown()).toEqual([
-      ["head", undefined],
-      ["first", null],
-      ["second", 0],
-      ["other", 0],
-    ]);
-    respond(
+    return { queryClient, result, shown };
+  }
+
+  function pendingResponses() {
+    const responders: ((response: Response) => void)[] = [];
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((respond) => {
+          responders.push(respond);
+        }),
+    );
+    return responders;
+  }
+
+  // The parent keeps no place, the unlisted member keeps its own, other nests are untouched.
+  const reordered = [
+    ["head", undefined],
+    ["first", 1],
+    ["second", 0],
+    ["hidden", 2],
+    ["other", 0],
+  ];
+
+  it.each([true, false])("shows the new nest order at once (saved=%s)", async (saved) => {
+    const responders = pendingResponses();
+    const { queryClient, result, shown } = setup();
+    result.current.mutate({ familyId: "nest", parentId: "head", order: ["second", "first"] });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/v1/sessions/head/family/order");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body)).toEqual({ session_ids: ["second", "first"] });
+    expect(shown()).toEqual(reordered);
+    responders[0](
       saved
-        ? mockResponse({ session_ids: ["second"] })
+        ? mockResponse({ session_ids: ["second", "first"] })
         : mockResponse({ detail: "Not nested with this session" }, { ok: false, status: 400 }),
     );
-    await waitFor(() => expect(result.current.isIdle).toBe(false));
     await waitFor(() => expect(result.current.isPending).toBe(false));
-    if (saved) expect(shown()[2]).toEqual(["second", 0]);
+    if (saved) expect(shown()).toEqual(reordered);
     else expect(queryClient.getQueryData(key)).toEqual(original);
+  });
+
+  it("keeps a newer reorder's order when an older one fails", async () => {
+    const responders = pendingResponses();
+    const { queryClient, result, shown } = setup();
+    result.current.mutate({ familyId: "nest", parentId: "head", order: ["second", "first"] });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    result.current.mutate({ familyId: "nest", parentId: "head", order: ["hidden", "first"] });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    // Differs from the original order, so rolling the older reorder back would show.
+    const newer = [
+      ["head", undefined],
+      ["first", 2],
+      ["second", 0],
+      ["hidden", 1],
+      ["other", 0],
+    ];
+    expect(shown()).toEqual(newer);
+    responders[0](mockResponse({ detail: "busy" }, { ok: false, status: 400 }));
+    const [older] = queryClient.getMutationCache().getAll();
+    await waitFor(() => expect(older.state.status).toBe("error"));
+    expect(shown()).toEqual(newer);
+    responders[1](mockResponse({ session_ids: ["hidden", "first"] }));
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+    expect(shown()).toEqual(newer);
+  });
+
+  it("leaves a superseded reorder's order to the newer write", async () => {
+    fetchMock.mockRejectedValueOnce(supersededWriteError());
+    const { result, shown } = setup();
+    result.current.mutate({ familyId: "nest", parentId: "head", order: ["second", "first"] });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(shown()).toEqual(reordered);
   });
 });
 

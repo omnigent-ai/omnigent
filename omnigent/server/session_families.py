@@ -17,7 +17,6 @@ from omnigent.server.session_orchestration import require_owned_session
 from omnigent.server.sharing_settings import SiblingSessionDestinations
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
-    FAMILY_POSITION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
@@ -26,6 +25,7 @@ from omnigent.stores.conversation_store import (
     family_pinned_label_key,
     family_representative,
     is_agent_created,
+    saved_family_position,
 )
 from omnigent.stores.permission_store import PermissionStore
 
@@ -154,26 +154,23 @@ def order_session_family(
     *,
     user_id: str | None,
 ) -> list[str]:
-    """Save the caller's order for the sessions nested with ``session_id``.
+    """Put the listed sessions nested with ``session_id`` in the caller's order.
 
-    Every listed session must be one the caller owns in that nest; the route
-    has already checked that the caller owns ``session_id``.
+    Every listed session must be one the caller owns in that nest. Only the
+    caller's own nested sessions are placed or moved; the route has already
+    checked that the caller owns ``session_id``.
     """
     if permissions is not None and user_id is None:
         raise OmnigentError("Sign in to order nested sessions", code=ErrorCode.FORBIDDEN)
-    owned = _owned_ids(permissions, user_id, ordered_ids)
+    members = [member.id for member in conversations.get_session_family(session_id)]
+    owned = _owned_ids(permissions, user_id, members)
     outside = [member_id for member_id in ordered_ids if member_id not in owned]
     if outside:
         raise OmnigentError(
             "Not nested with this session: " + ", ".join(outside),
             code=ErrorCode.INVALID_INPUT,
         )
-    return conversations.set_family_order(session_id, ordered_ids)
-
-
-def _family_position(member: Conversation) -> int | None:
-    value = member.labels.get(FAMILY_POSITION_LABEL_KEY)
-    return int(value) if value is not None and value.isdecimal() else None
+    return conversations.set_family_order(session_id, ordered_ids, member_ids=owned)
 
 
 def _role_created(representative: Conversation, members: list[Conversation]) -> bool:
@@ -240,7 +237,7 @@ def project_families(
             pinned_at=item.labels.get(pin_key),
         )
         for member in owned:
-            position = _family_position(member)
+            position = saved_family_position(member.labels)
             families[member.id] = (
                 info if position is None else info.model_copy(update={"position": position})
             )

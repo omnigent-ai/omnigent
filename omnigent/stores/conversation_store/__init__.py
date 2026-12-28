@@ -473,6 +473,40 @@ SESSION_FAMILY_LABEL_PREFIXES = (FAMILY_PIN_LABEL_PREFIX, FAMILY_POSITION_LABEL_
 MAX_SESSION_FAMILY_MEMBERS = 100
 
 
+def saved_family_position(labels: Mapping[str, str] | None) -> int | None:
+    """A nested member's saved place under its parent, or ``None`` when it has none."""
+    value = (labels or {}).get(FAMILY_POSITION_LABEL_KEY)
+    return int(value) if value is not None and value.isdecimal() else None
+
+
+def merge_family_order(
+    positions: Mapping[str, int | None], ordered_ids: Sequence[str]
+) -> dict[str, int | None]:
+    """Return each member's place after putting ``ordered_ids`` in that order.
+
+    Listed members fill the places they hold, unplaced ones ahead of every
+    placed member, so unlisted members keep their order and unplaced ones stay
+    unplaced. An empty list clears every place. Every listed id is a key of
+    ``positions``.
+    """
+    if not ordered_ids:
+        return dict.fromkeys(positions)
+    listed = set(ordered_ids)
+    placed = sorted(
+        (member for member, place in positions.items() if place is not None),
+        key=lambda member: (positions[member], member),
+    )
+    leading = sum(1 for member in ordered_ids if positions[member] is None)
+    remaining = iter(ordered_ids)
+    sequence = [
+        next(remaining) if slot is None or slot in listed else slot
+        for slot in [None] * leading + placed
+    ]
+    merged: dict[str, int | None] = dict.fromkeys(positions)
+    merged.update((member, index) for index, member in enumerate(sequence))
+    return merged
+
+
 def family_pinned_label_key(user_id: str | None) -> str:
     """Derive the caller's family pin key within the label column's length limit."""
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
@@ -2533,11 +2567,18 @@ class ConversationStore(ABC):
         """Pin a representative's family without changing individual session pins."""
         raise NotImplementedError
 
-    def set_family_order(self, session_id: str, ordered_ids: list[str]) -> list[str]:
-        """Save the order of a family's nested members.
+    def set_family_order(
+        self,
+        session_id: str,
+        ordered_ids: list[str],
+        *,
+        member_ids: Collection[str] | None = None,
+    ) -> list[str]:
+        """Put a family's listed nested members in order, as ``merge_family_order`` does.
 
-        ``session_id`` names any member. Listed members take positions in list
-        order and the rest lose theirs. Returns the stored ids that were ordered.
+        ``session_id`` names any member. Only members in ``member_ids`` (every
+        member when ``None``) are placed or moved; each listed id must be one of
+        them. Returns the stored ids that were ordered.
         """
         raise NotImplementedError
 

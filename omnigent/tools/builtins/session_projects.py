@@ -122,7 +122,8 @@ class SysSessionUpdateTool(Tool):
             "A family shares the project of the session its members list as moves_with. "
             "nested_order arranges the sessions nested under session_id in the sidebar, "
             "for example by urgency: pass it on its own, listing those sessions first to "
-            "last. Sessions left out list above the ordered ones. "
+            "last. Listed sessions take the places they hold in that order; others keep "
+            "theirs. "
             "Call once per session."
         )
 
@@ -168,7 +169,8 @@ class SysSessionUpdateTool(Tool):
                             "maxItems": MAX_NESTED_ORDER,
                             "description": (
                                 "IDs of the sessions nested with session_id, in the order "
-                                "to list them; [] clears the saved order. sys_project_list "
+                                "to list them; others keep their places and [] clears the "
+                                "saved order. sys_project_list "
                                 "shows them with moves_with and their nested_position."
                             ),
                         },

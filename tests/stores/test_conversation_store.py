@@ -14490,6 +14490,54 @@ def test_failed_family_membership_preserves_source_pin(
     assert not store.list_conversations(pinned=True, pinned_owner="alice").data
 
 
+@pytest.mark.parametrize(
+    ("positions", "order", "expected"),
+    [
+        ({"a": 0, "b": 1, "c": 2}, ["c", "a", "b"], {"c": 0, "a": 1, "b": 2}),
+        ({"a": 0, "b": 1, "c": 2}, ["b", "a"], {"b": 0, "a": 1, "c": 2}),
+        ({"d": None, "a": 0, "b": 1, "c": 2}, ["b", "d", "a"], {"b": 0, "d": 1, "a": 2, "c": 3}),
+        ({"h": None, "a": 0, "b": 1}, ["b", "a"], {"h": None, "b": 0, "a": 1}),
+        ({"a": 0, "b": 1}, [], {"a": None, "b": None}),
+    ],
+    ids=["all", "unlisted-keeps-place", "unplaced-listed-lead", "unplaced-unlisted-stay", "clear"],
+)
+def test_merge_family_order_moves_only_the_listed_members(positions, order, expected) -> None:
+    from omnigent.stores.conversation_store import merge_family_order
+
+    assert merge_family_order(positions, order) == expected
+
+
+@pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
+def test_ordering_a_nest_keeps_unlisted_and_out_of_scope_places(request, store_name) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.stores.conversation_store import FAMILY_POSITION_LABEL_KEY
+
+    store = request.getfixturevalue(store_name)
+    head = store.create_conversation()
+    first, second, third = (store.create_conversation() for _ in range(3))
+    for member in (first, second, third):
+        store.add_new_sibling(head.id, member.id, user_id="owner")
+
+    def places() -> list[str | None]:
+        return [
+            store.get_conversation(member.id).labels.get(FAMILY_POSITION_LABEL_KEY)
+            for member in (first, second, third)
+        ]
+
+    store.set_family_order(head.id, [first.id, second.id, third.id])
+    # A sidebar that shows only the first two moves them without dropping the third.
+    store.set_family_order(head.id, [second.id, first.id])
+    assert places() == ["1", "0", "2"]
+    # Only member_ids are renumbered: another user's member keeps its saved value,
+    # since each viewer's nest shows only the members they own.
+    store.set_family_order(head.id, [third.id, second.id], member_ids={second.id, third.id})
+    assert places() == ["1", "1", "0"]
+    with pytest.raises(OmnigentError, match="Not nested with this session"):
+        store.set_family_order(head.id, [first.id], member_ids={second.id})
+    store.set_family_order(head.id, [])
+    assert places() == [None, None, None]
+
+
 @pytest.mark.parametrize("store_name", ["conversation_store", "split_db_conversation_store"])
 def test_move_one_session_between_nests(request, store_name, monkeypatch):
     from omnigent.errors import OmnigentError

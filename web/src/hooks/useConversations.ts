@@ -96,6 +96,7 @@ import {
   renameProject as apiRenameProject,
   updateProjectConfig as apiUpdateProjectConfig,
 } from "@/lib/projectsApi";
+import { mergeNestOrder, savedNestPlace } from "@/lib/sessionFamilies";
 import { releaseConversation, useChatStore } from "@/store/chatStore";
 import type { Session, SessionFamily } from "@/lib/types";
 import type { SessionPullRequestSummary } from "@/hooks/useSessionPullRequests";
@@ -3076,21 +3077,29 @@ export function useMoveToNest() {
 }
 
 /** A family's nested sessions in `order` place their positions; the rest lose theirs. */
+function isNestedIn(row: Conversation, familyId: string): boolean {
+  return row.family?.id === familyId && row.family.representative_id !== row.id;
+}
+
 function withFamilyOrder(
   row: Conversation,
   familyId: string,
-  places: ReadonlyMap<string, number>,
+  places: ReadonlyMap<string, number | null>,
 ): Conversation {
-  if (row.family?.id !== familyId || row.family.representative_id === row.id) return row;
+  if (!isNestedIn(row, familyId) || !row.family || !places.has(row.id)) return row;
   const position = places.get(row.id) ?? null;
   return (row.family.position ?? null) === position
     ? row
     : { ...row, family: { ...row.family, position } };
 }
 
-/** Save the order of a family's nested sessions, shown at once and restored on failure. */
+/**
+ * Save the order of a family's nested sessions and show it at once. A failure
+ * restores the shown order unless a newer reorder of the same nest followed.
+ */
 export function useReorderSessionFamily() {
   const queryClient = useQueryClient();
+  const latestReorder = useRef(new Map<string, symbol>());
   return useMutation({
     mutationFn: async ({
       familyId,
@@ -3115,15 +3124,24 @@ export function useReorderSessionFamily() {
       return (await response.json()) as { session_ids: string[] };
     },
     onMutate: async ({ familyId, order }) => {
+      const reorder = Symbol(familyId);
+      latestReorder.current.set(familyId, reorder);
       await Promise.all(
         [["conversations"], ["project-sessions"], PINNED_CONVERSATIONS_KEY].map((queryKey) =>
           queryClient.cancelQueries({ queryKey }),
         ),
       );
-      const places = new Map(order.map((id, index) => [id, index]));
       const queries = ["conversations", "project-sessions"].flatMap((key) =>
         queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [key] }),
       );
+      const pins = queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
+      const known = new Map<string, number | null>();
+      const rows = [
+        ...queries.flatMap(([, data]) => data?.pages.flatMap((page) => page.data) ?? []),
+        ...(pins?.conversations ?? []),
+      ];
+      for (const row of rows) if (isNestedIn(row, familyId)) known.set(row.id, savedNestPlace(row));
+      const places = mergeNestOrder(known, order);
       for (const [key, data] of queries) {
         if (!data) continue;
         queryClient.setQueryData<ConversationsInfiniteData>(key, {
@@ -3134,17 +3152,18 @@ export function useReorderSessionFamily() {
           })),
         });
       }
-      const pins = queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
       if (pins)
         queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, {
           ...pins,
           conversations: pins.conversations.map((row) => withFamilyOrder(row, familyId, places)),
         });
-      return { queries, pins };
+      return { queries, pins, reorder };
     },
-    onError: (error, _variables, previous) => {
+    onError: (error, { familyId }, previous) => {
+      // A newer reorder of this nest replaced this one and owns the shown order.
+      if (isSupersededWrite(error)) return;
       showToast(error.message);
-      if (!previous) return;
+      if (!previous || latestReorder.current.get(familyId) !== previous.reorder) return;
       for (const [key, data] of previous.queries) if (data) queryClient.setQueryData(key, data);
       if (previous.pins) queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, previous.pins);
     },

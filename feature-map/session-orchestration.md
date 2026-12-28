@@ -171,7 +171,7 @@ MCP independent creation.
   Nested rows carry `moves_with` and, once ordered, `nested_position`.
   `sys_session_update` with only `session_id` (a nest's parent) and
   `nested_order` reorders that parent's nested sessions, for example by
-  urgency; unlisted members lose their place and `[]` clears the order
+  urgency; unlisted members keep their places and `[]` clears the order
   (servers must advertise `session_family_order`).
   `sys_session_update` files one of those sessions into a project by name,
   creating a missing project only once the session can move, or unfiles it
@@ -269,6 +269,9 @@ MCP independent creation.
 - Ask the same agent to rename, pin or archive a session, find sessions by a
   word in their title or transcript, or rename a project or give it an emoji;
   the sidebar reflects each change live.
+- In a parent session with nested sessions, ask its agent to order them, for
+  example "most urgent first"; the nest reorders live
+  (`tests/e2e_ui/sessions/test_nested_session_order.py::test_parent_agent_orders_its_nested_sessions_by_urgency`).
 - In a native Claude Code session's Chat or agent terminal, ask the same; the
   relay exposes `mcp__omnigent__sys_project_list`,
   `mcp__omnigent__sys_session_update` and `mcp__omnigent__sys_project_update`,

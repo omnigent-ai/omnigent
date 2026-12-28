@@ -49,6 +49,12 @@ def _client(handler) -> httpx.AsyncClient:
         ({"session_id": SOURCE, "pinned": "yes"}, "pinned must be true or false"),
         ({"session_id": SOURCE, "archived": 1}, "archived must be true or false"),
         ({"session_id": SOURCE, "archived": True, "pinned": True}, "cannot be pinned"),
+        ({"session_id": PARENT, "nested_order": FAMILY_MEMBER}, "must be a list"),
+        ({"session_id": PARENT, "nested_order": [SOURCE] * 101}, "must be a list"),
+        ({"session_id": PARENT, "nested_order": ["not-a-session"]}, "invalid session ID"),
+        ({"session_id": PARENT, "nested_order": [SOURCE, SOURCE]}, "more than once"),
+        ({"session_id": PARENT, "nested_order": [], "pinned": True}, "on its own"),
+        ({"session_id": "not-a-session", "nested_order": []}, "invalid session ID"),
     ],
 )
 async def test_update_rejects_invalid_arguments_before_any_request(args, message):
@@ -226,8 +232,9 @@ async def test_list_pages_projects_and_sessions_until_the_last_page():
                 "id": FAMILY_MEMBER,
                 "status": "idle",
                 "labels": {"omni_project": "Legacy folder"},
-                "family": {"id": SOURCE, "representative_id": SOURCE},
+                "family": {"id": SOURCE, "representative_id": SOURCE, "position": 1},
             },
+            {"id": SUB_AGENT, "family": {"id": SOURCE, "representative_id": SOURCE}},
         ]
         return httpx.Response(200, json={"data": rows, "has_more": True, "last_id": FAMILY_MEMBER})
 
@@ -259,6 +266,9 @@ async def test_list_pages_projects_and_sessions_until_the_last_page():
     }
     assert first["sessions"][1]["project"] is None
     assert first["sessions"][1]["moves_with"] == SOURCE
+    assert first["sessions"][1]["nested_position"] == 1
+    assert first["sessions"][2]["moves_with"] == SOURCE
+    assert "nested_position" not in first["sessions"][2]
     assert first["next_cursor"] == FAMILY_MEMBER and first["projects_next_cursor"] == "1" * 32
     assert seen["sessions"][1]["after"] == FAMILY_MEMBER
     assert seen["projects"][1]["after"] == "1" * 32
@@ -896,31 +906,12 @@ async def test_update_only_archives_another_sub_agent(session_id, args, error):
 
 
 @pytest.mark.parametrize(
-    ("args", "message"),
+    "info",
     [
-        ({"session_id": PARENT, "nested_order": FAMILY_MEMBER}, "must be a list"),
-        ({"session_id": PARENT, "nested_order": [SOURCE] * 101}, "must be a list"),
-        ({"session_id": PARENT, "nested_order": ["not-a-session"]}, "invalid session ID"),
-        ({"session_id": PARENT, "nested_order": [SOURCE, SOURCE]}, "more than once"),
-        ({"session_id": PARENT, "nested_order": [], "pinned": True}, "on its own"),
-        ({"session_id": "not-a-session", "nested_order": []}, "invalid session ID"),
+        ORGANIZE_INFO,
+        {**ORGANIZE_INFO, "session_family_order": True, "session_organize_source_checks": False},
     ],
-)
-async def test_nested_order_rejects_invalid_arguments_before_any_request(args, message):
-    requests: list[httpx.Request] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request)
-        return httpx.Response(500)
-
-    async with _client(handler) as client:
-        result = json.loads(await execute_session_update(args, client, SOURCE))
-    assert message in result["error"]
-    assert requests == []
-
-
-@pytest.mark.parametrize(
-    "info", [ORGANIZE_INFO, {**ORGANIZE_INFO, "session_organize_source_checks": False}]
+    ids=["no-family-order", "no-source-checks"],
 )
 async def test_nested_order_needs_the_family_order_and_source_checks(info):
     requests: list[httpx.Request] = []
@@ -980,23 +971,3 @@ async def test_nested_order_maps_a_server_refusal():
         "session_id": PARENT,
         "error": f"HTTP 400: Not nested with this session: {SOURCE}",
     }
-
-
-async def test_list_shows_each_nested_sessions_saved_position():
-    def handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/projects":
-            return httpx.Response(200, json={"data": []})
-        family = {"id": PARENT, "representative_id": PARENT}
-        rows = [
-            {"id": PARENT, "family": family},
-            {"id": FAMILY_MEMBER, "family": {**family, "position": 1}},
-            {"id": SUB_AGENT, "family": family},
-        ]
-        return httpx.Response(200, json={"data": rows, "has_more": False})
-
-    async with _client(handler) as client:
-        result = json.loads(await execute_project_list({}, client, SOURCE))
-    parent, ordered, unordered = result["sessions"]
-    assert "nested_position" not in parent and "moves_with" not in parent
-    assert ordered["moves_with"] == PARENT and ordered["nested_position"] == 1
-    assert unordered["moves_with"] == PARENT and "nested_position" not in unordered

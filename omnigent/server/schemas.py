@@ -3595,8 +3595,8 @@ class SessionFamilyOrderRequest(BaseModel):
     Request body for ``PUT /v1/sessions/{session_id}/family/order``.
 
     :param session_ids: Nested sessions in the order to show them, e.g.
-        ``["conv_b", "conv_a"]``. Members left out lose their saved place and
-        list above the ordered ones. An empty list clears the order.
+        ``["conv_b", "conv_a"]``. They take the places they hold, in this
+        order; members left out keep theirs. An empty list clears the order.
     """
 
     session_ids: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(max_length=100)

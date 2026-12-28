@@ -45,7 +45,9 @@ the header menu), and each place is a separate entry point.
   onto a sibling, or uses the row menu's **Move up**/**Move down**, to reorder the
   nest; the order is saved on the server (`PUT /v1/sessions/{id}/family/order`) and
   shown as `family.position`. Nested sessions without a saved place list first,
-  in the list's sort order; leaving or changing nests clears a session's place. The parent's
+  in the list's sort order. A reorder moves only the listed sessions among the
+  places they hold, so siblings hidden by **Show more** or a filter keep theirs;
+  leaving or changing nests clears a session's place. The parent's
   agent sets the same order with `sys_session_update` (see
   `session-orchestration.md`). Covered by `web/src/shell/Sidebar.pinReorder.test.tsx`
   and `tests/server/integration/test_session_orchestration_projects.py`.
@@ -2179,6 +2181,11 @@ feature overrides cannot enable unavailable ticket routes.
   Drag into the nest, then onto **Remove from nest** in the footer. Repeat through
   the sidebar kebab and right-click **Move session → Nests**, search by a nest or
   member title, and reload to confirm membership. **Projects** retains its own search.
+- **`siblings`, ordering a nest:** in a nest with three or more nested sessions,
+  drag one onto a sibling (wait for the insertion line), reload, then right-click
+  another and choose **Move up** or **Move down**; the order persists.
+  `tests/e2e_ui/sessions/test_nested_session_order.py::test_owner_reorders_nested_sessions_by_drag_and_menu`
+  drives it; `web/src/shell/Sidebar.pinReorder.test.tsx` covers drop targets.
 - **`siblings`, collapsed project folder:** component coverage at phone and
   desktop widths in `web/src/shell/Sidebar.heldFamily.test.tsx`. Open a nested
   session's parent while its project folder is collapsed and expect its nested

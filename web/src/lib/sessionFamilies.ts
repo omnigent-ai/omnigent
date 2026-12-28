@@ -118,6 +118,33 @@ export function savedNestPlace(row: Conversation): number | null {
   return typeof place === "number" ? place : null;
 }
 
+/**
+ * Each nested member's place after putting `order` in that order, as the server
+ * saves it: listed members fill the places they hold, unplaced ones ahead of every
+ * placed member, so unlisted members keep their order. An empty order clears all.
+ */
+export function mergeNestOrder(
+  places: ReadonlyMap<string, number | null>,
+  order: readonly string[],
+): Map<string, number | null> {
+  const merged = new Map<string, number | null>([...places.keys()].map((id) => [id, null]));
+  if (order.length === 0) return merged;
+  const listed = new Set(order);
+  const placed = [...places]
+    .filter((entry): entry is [string, number] => entry[1] !== null)
+    .sort(([leftId, left], [rightId, right]) =>
+      left !== right ? left - right : leftId < rightId ? -1 : leftId > rightId ? 1 : 0,
+    )
+    .map(([id]) => id);
+  const leading = order.filter((id) => (places.get(id) ?? null) === null).length;
+  let next = 0;
+  const slots: (string | null)[] = [...Array<null>(leading).fill(null), ...placed];
+  slots.forEach((slot, index) => {
+    merged.set(slot === null || listed.has(slot) ? order[next++] : slot, index);
+  });
+  return merged;
+}
+
 export function isIndentedSibling(row: Conversation): boolean {
   return !!row.family?.representative_id && row.family.representative_id !== row.id;
 }

@@ -11504,7 +11504,7 @@
         "description": "Request body for `PUT /v1/sessions/{session_id}/family/order`.",
         "properties": {
           "session_ids": {
-            "description": "Nested sessions in the order to show them, e.g. `[\"conv_b\", \"conv_a\"]`. Members left out lose their saved place and list above the ordered ones. An empty list clears the order.",
+            "description": "Nested sessions in the order to show them, e.g. `[\"conv_b\", \"conv_a\"]`. They take the places they hold, in this order; members left out keep theirs. An empty list clears the order.",
             "items": {
               "maxLength": 256,
               "minLength": 1,
@@ -26971,7 +26971,7 @@
     },
     "/v1/sessions/{session_id}/family/order": {
       "put": {
-        "description": "Save the order of the sessions nested with `session_id`.\n\nThe owner's sidebar and agents use this to arrange a nest. Each listed\nsession must be an owned member of the same nest, listed once. Members\nleft out lose their saved place.\n\n**Parameters**\n\n- `body` \u2014 The validated `SessionFamilyOrderRequest`.\n\n**Returns:** The ordered session ids, first to last.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 without access, 403 unless the caller owns the session, 400 when a listed id is not an owned member of the nest.",
+        "description": "Save the order of the sessions nested with `session_id`.\n\nThe owner's sidebar and agents use this to arrange a nest. Each listed\nsession must be an owned member of the same nest, listed once. Listed\nsessions take the places they hold, in this order; others keep theirs.\n\n**Parameters**\n\n- `body` \u2014 The validated `SessionFamilyOrderRequest`.\n\n**Returns:** The ordered session ids, first to last.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 without access, 403 unless the caller owns the session, 400 when a listed id is not an owned member of the nest.",
         "operationId": "put_session_family_order_v1_sessions__session_id__family_order_put",
         "parameters": [
           {

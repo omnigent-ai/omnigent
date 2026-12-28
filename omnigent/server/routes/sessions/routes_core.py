@@ -3749,8 +3749,8 @@ def register_core_routes(
         Save the order of the sessions nested with ``session_id``.
 
         The owner's sidebar and agents use this to arrange a nest. Each listed
-        session must be an owned member of the same nest, listed once. Members
-        left out lose their saved place.
+        session must be an owned member of the same nest, listed once. Listed
+        sessions take the places they hold, in this order; others keep theirs.
 
         :param request: The incoming FastAPI request (for auth).
         :param session_id: Any member of the nest, usually its parent.

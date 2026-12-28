@@ -208,11 +208,13 @@ from omnigent.stores.conversation_store import (
     StartupAttemptSuperseded,
     family_head_key,
     family_pinned_label_key,
+    merge_family_order,
     pending_input_is_waiting,
     pinned_label_key,
     project_cleanup_certificate_project,
     project_cleanup_launch_withdrawn,
     runner_seen_is_fresh,
+    saved_family_position,
 )
 from omnigent.stores.conversation_store.activity_error import (
     LATEST_ACTIVITY_ERROR_LABEL_KEY,
@@ -4576,7 +4578,13 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "pin_session_family", write)
 
-    def set_family_order(self, session_id: str, ordered_ids: list[str]) -> list[str]:
+    def set_family_order(
+        self,
+        session_id: str,
+        ordered_ids: list[str],
+        *,
+        member_ids: Collection[str] | None = None,
+    ) -> list[str]:
         source = self.get_conversation(session_id, label_keys=())
         if source is None:
             raise ConversationNotFoundError(session_id)
@@ -4588,10 +4596,19 @@ class SqlAlchemyConversationStore(ConversationStore):
             raise OmnigentError(
                 "Each session can appear only once in the order", code=ErrorCode.INVALID_INPUT
             )
+        orderable = (
+            None
+            if member_ids is None
+            else {self._conversation_storage_id(member_id) for member_id in member_ids}
+        )
 
         def write(session: Session) -> None:
             self._lock_session_family(session, family_id)
-            members = self._family_member_ids(session, family_id)
+            members = [
+                member
+                for member in self._family_member_ids(session, family_id)
+                if orderable is None or member in orderable
+            ]
             outside = [
                 requested
                 for requested, stored in zip(ordered_ids, stored_ids, strict=True)
@@ -4605,22 +4622,32 @@ class SqlAlchemyConversationStore(ConversationStore):
             with self._profile_label_session(
                 session, operation="order_session_family"
             ) as labels_session:
-                labels_session.execute(
-                    delete(SqlConversationLabel).where(
-                        SqlConversationLabel.workspace_id == current_workspace_id(),
-                        SqlConversationLabel.conversation_id.in_(
-                            [member for member in members if member not in stored_ids]
-                        ),
-                        SqlConversationLabel.key == FAMILY_POSITION_LABEL_KEY,
-                    )
+                saved = _fetch_labels_bulk(
+                    labels_session, members, keys=(FAMILY_POSITION_LABEL_KEY,)
                 )
-                for position, member_id in enumerate(stored_ids):
-                    _upsert_prepared_labels(
-                        labels_session,
-                        member_id,
-                        {FAMILY_POSITION_LABEL_KEY: str(position)},
-                        now_epoch(),
+                current = {member: saved_family_position(saved.get(member)) for member in members}
+                merged = merge_family_order(current, stored_ids)
+                cleared = [
+                    member
+                    for member, place in merged.items()
+                    if place is None and FAMILY_POSITION_LABEL_KEY in saved.get(member, {})
+                ]
+                if cleared:
+                    labels_session.execute(
+                        delete(SqlConversationLabel).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id.in_(cleared),
+                            SqlConversationLabel.key == FAMILY_POSITION_LABEL_KEY,
+                        )
                     )
+                for member, place in merged.items():
+                    if place is not None and place != current[member]:
+                        _upsert_prepared_labels(
+                            labels_session,
+                            member,
+                            {FAMILY_POSITION_LABEL_KEY: str(place)},
+                            now_epoch(),
+                        )
 
         run_write_transaction(self._session_immediate, "order_session_family", write)
         return [self._public_conversation_id(stored) for stored in stored_ids]

@@ -3558,7 +3558,7 @@ function ConversationList({
       if (family) {
         const from = family.ids.indexOf(fromId);
         const to = family.ids.indexOf(toId);
-        if (from < 0 || to < 0 || from === to || reorderFamily.isPending) return;
+        if (from < 0 || to < 0 || from === to) return;
         const order = arrayMove([...family.ids], from, to);
         reorderFamily.mutate({ familyId: family.familyId, parentId: family.parentId, order });
         return;

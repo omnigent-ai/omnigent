@@ -7,6 +7,7 @@ import {
   heldFolderRows,
   isIndentedSibling,
   isSessionPinned,
+  mergeNestOrder,
   orderSessionFamilies,
   savedNestPlace,
 } from "./sessionFamilies";
@@ -138,5 +139,24 @@ describe("session families", () => {
       "temp:creating",
       "temp:draft",
     ]);
+  });
+});
+
+// The same cases as the server's merge_family_order, so both save one order.
+describe("mergeNestOrder", () => {
+  it.each([
+    ["all", { a: 0, b: 1, c: 2 }, ["c", "a", "b"], { c: 0, a: 1, b: 2 }],
+    ["unlisted keeps place", { a: 0, b: 1, c: 2 }, ["b", "a"], { b: 0, a: 1, c: 2 }],
+    [
+      "unplaced listed lead",
+      { d: null, a: 0, b: 1, c: 2 },
+      ["b", "d", "a"],
+      { b: 0, d: 1, a: 2, c: 3 },
+    ],
+    ["unplaced unlisted stay", { h: null, a: 0, b: 1 }, ["b", "a"], { h: null, b: 0, a: 1 }],
+    ["clear", { a: 0, b: 1 }, [], { a: null, b: null }],
+  ] as const)("%s", (_name, places, order, expected) => {
+    const merged = mergeNestOrder(new Map(Object.entries(places)), order);
+    expect(Object.fromEntries(merged)).toEqual(expected);
   });
 });
