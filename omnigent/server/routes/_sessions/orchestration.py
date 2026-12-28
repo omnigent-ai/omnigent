@@ -7968,7 +7968,8 @@ async def _raise_if_managed_wake_misses_host_tunnel(
     default route. A wake run from any other replica lands its tunnel elsewhere,
     so the request parks for the whole wake. Answer ``WRONG_REPLICA`` first so
     the client re-addresses to the key that starts the wake where the tunnel
-    lands. A host connected on another replica (see
+    lands. Key matching applies only on a host-sharded deployment. On any
+    deployment, a host connected on another replica (see
     :func:`_managed_host_connected_elsewhere`) is never force-woken, which would
     restart it under every session it serves; the request is re-addressed
     instead. Only a fastapi ``Request`` names a
@@ -7990,15 +7991,14 @@ async def _raise_if_managed_wake_misses_host_tunnel(
     if not isinstance(request, Request):
         return
     host_registry = getattr(app_state, "host_registry", None)
-    if conv.host_id is None or host_registry is None or not _deployment_is_sharded():
+    if conv.host_id is None or host_registry is None:
         return
     if host_registry.get(conv.host_id) is not None or host.sandbox_provider is None:
         return
     keyed = _managed_wake_is_keyed(conv, request)
     routed_key = routed_slice_key(request)
-    if routed_key == (
-        conv.host_id if keyed else None
-    ) and not await _managed_host_connected_elsewhere(conv, host, app_state):
+    key_matches = not _deployment_is_sharded() or routed_key == (conv.host_id if keyed else None)
+    if key_matches and not await _managed_host_connected_elsewhere(conv, host, app_state):
         return
     if routed_key != conv.host_id and (keyed or routed_key is None):
         raise WrongReplicaError(

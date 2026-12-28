@@ -266,12 +266,13 @@ async def test_unkeyed_host_wakes_from_the_default_route(
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
 @pytest.mark.parametrize("labelled", [True, False], ids=["create", "joined"])
+@pytest.mark.parametrize("sharded", [True, False], ids=["sharded", "unsharded"])
 async def test_keyless_request_never_restarts_a_host_live_elsewhere(
-    two_replica_stack: Any, managed_wake: Any, db_uri: str, labelled: bool
+    two_replica_stack: Any, managed_wake: Any, db_uri: str, labelled: bool, sharded: bool
 ) -> None:
     """A keyless request is re-addressed by the host's id while the host is live elsewhere."""
     arrange, events = managed_wake
-    session_id = await arrange(keyed=labelled)
+    session_id = await arrange(keyed=labelled, sharded=sharded)
     HostStore(db_uri).upsert_on_connect(HOST_ID, "managed-wake-host", OWNER)
 
     response = await two_replica_stack.keyless_client.post(
@@ -281,6 +282,26 @@ async def test_keyless_request_never_restarts_a_host_live_elsewhere(
     assert _wrong_replica(response), response.text
     assert response.json()["error"]["slice_key"] == HOST_ID
     assert "resume" not in events, events
+
+
+@pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
+@pytest.mark.parametrize("labelled", [True, False], ids=["create", "joined"])
+async def test_unsharded_foreign_key_request_never_restarts_a_host_live_elsewhere(
+    two_replica_stack: Any, managed_wake: Any, db_uri: str, labelled: bool
+) -> None:
+    """Without host sharding, a request keyed for another host still re-addresses, not restarts."""
+    arrange, events = managed_wake
+    session_id = await arrange(keyed=labelled, sharded=False)
+    HostStore(db_uri).upsert_on_connect(HOST_ID, "managed-wake-host", OWNER)
+
+    response = await two_replica_stack.keyless_client.post(
+        f"/v1/sessions/{session_id}/events", headers=_headers(FOREIGN_KEY), json=MESSAGE
+    )
+
+    assert "resume" not in events, events
+    assert _wrong_replica(response), response.text
+    # A labelled host dials by its id; an unlabelled one dials the default route.
+    assert response.json()["error"].get("slice_key") == (HOST_ID if labelled else None)
 
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
@@ -306,16 +327,18 @@ async def test_host_keyed_request_to_a_host_live_on_the_default_route_is_sent_ba
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
 @pytest.mark.parametrize("labelled", [True, False], ids=["create", "joined"])
+@pytest.mark.parametrize("sharded", [True, False], ids=["sharded", "unsharded"])
 async def test_host_keyed_request_wakes_a_paused_host_whose_row_still_reads_live(
     two_replica_stack: Any,
     managed_wake: Any,
     db_uri: str,
     labelled: bool,
+    sharded: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A replica died with the host's tunnel: no replica holds it, but the row is still fresh."""
     arrange, events = managed_wake
-    session_id = await arrange(keyed=labelled)
+    session_id = await arrange(keyed=labelled, sharded=sharded)
     HostStore(db_uri).upsert_on_connect(HOST_ID, "managed-wake-host", OWNER)
     monkeypatch.setattr(orchestration, "host_sandbox_is_running", lambda _host, _config: False)
 
@@ -325,7 +348,8 @@ async def test_host_keyed_request_wakes_a_paused_host_whose_row_still_reads_live
 
     assert not _wrong_replica(response), response.text
     assert events.index("resume") < events.index("launch") < events.index("ready"), events
-    assert "slice_key_enabled=True" in events, events
+    # Unsharded, only a host's label keys its wake; the request's key does not.
+    assert f"slice_key_enabled={sharded or labelled}" in events, events
 
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
