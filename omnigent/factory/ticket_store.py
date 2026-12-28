@@ -127,6 +127,7 @@ TICKET_OWNER_PAYLOAD_KEY = "ticket_owner_id"
 # Readers must hide this key before digest workers begin writing frozen manifests.
 BATCH_PAYLOAD_KEY = "notification_batch"
 AGENT_MENTIONS_KEY = "agent_mentions_v1"
+NOTICE_KEY = "undelivered_v1"
 BATCH_TEXT_MAX_BYTES = 8192
 #: Every delivery state. The outbox reads and writes only these, so an outbox read runs
 #: at most one query for each of them.
@@ -613,9 +614,23 @@ def _update_notifications(
         # Keep envelope encryption batched even when a reply settles many handoffs.
         payload_type = table.c.payload.type
         assert isinstance(payload_type, EnvelopedJSON)
-        sealed = seal_envelope_values(
-            current_workspace_id(), [(payload, payload_type) for payload in payloads]
-        )
+        values = [(payload, payload_type) for payload in payloads]
+        try:
+            sealed = seal_envelope_values(current_workspace_id(), values)
+        except EnvelopeSizeError:
+            # Optional notices must never prevent a route or its receipts from fitting.
+            if not any(NOTICE_KEY in p.get(BATCH_PAYLOAD_KEY, {}) for p in payloads):
+                raise
+            from omnigent.factory.notification_outcomes import log_notice
+
+            for (event, _), payload in zip(changes, payloads, strict=True):
+                metadata = payload.get(BATCH_PAYLOAD_KEY, {})
+                if NOTICE_KEY in metadata:
+                    log_notice(event, "Dropping delivery notices from oversized batch")
+                    payload[BATCH_PAYLOAD_KEY] = {
+                        key: value for key, value in metadata.items() if key != NOTICE_KEY
+                    }
+            sealed = seal_envelope_values(current_workspace_id(), values)
         statement = statement.values(payload=bindparam("sealed", type_=LargeBinary))
         for params, value in zip(parameters, sealed, strict=True):
             params["sealed"] = value
@@ -758,17 +773,31 @@ def _reserve_ticket_numbers(
     return range(current + 1, current + count + 1)
 
 
-def _is_ticket_number_conflict(error: IntegrityError) -> bool:
+def _constraint_name(error: IntegrityError) -> str | None:
     constraint = getattr(getattr(error.orig, "diag", None), "constraint_name", None)
     if constraint is not None:
-        return constraint == "uq_project_tickets_number"
+        return constraint
     args = getattr(error.orig, "args", ())
     if len(args) > 1 and args[0] == 1062:
-        key = str(args[1]).rsplit("for key ", 1)[-1].strip("'`").rsplit(".", 1)[-1]
-        return key == "uq_project_tickets_number"
-    return str(error.orig) == (
+        return str(args[1]).rsplit("for key ", 1)[-1].strip("'`").rsplit(".", 1)[-1]
+    return None
+
+
+def _is_ticket_number_conflict(error: IntegrityError) -> bool:
+    return _constraint_name(error) == "uq_project_tickets_number" or str(error.orig) == (
         "UNIQUE constraint failed: project_tickets.workspace_id, "
         "project_tickets.project_id, project_tickets.number"
+    )
+
+
+def _duplicate_event_id(error: IntegrityError) -> bool:
+    """Only a collision on the event primary key proves the append already succeeded."""
+    return _constraint_name(error) in ("project_ticket_events_pkey", "PRIMARY") or str(
+        error.orig
+    ) == (
+        "UNIQUE constraint failed: project_ticket_events.workspace_id, "
+        "project_ticket_events.project_id, project_ticket_events.ticket_id, "
+        "project_ticket_events.id"
     )
 
 
@@ -2093,11 +2122,15 @@ class SqlAlchemyProjectTicketStore:
         actor: EventActor,
         latest_update: str | None = None,
         notification_state: int = NOTIFICATION_PENDING,
+        event_id: str | None = None,
+        ordinary_reserve: int = 0,
     ) -> TicketEvent | None:
-        """Append an event at the ticket's next position; ``None`` when the ticket is missing.
+        """Append at the next position. A missing ticket or repeated event ID returns ``None``.
 
         A ``comment`` also counts toward the ticket's comment count. The ticket row
         is locked for the append, so positions stay unique and gap-free.
+        A positive ``ordinary_reserve`` returns ``None`` if appending would leave
+        fewer ordinary positions than requested.
 
         :raises TicketEventCapError: When the ticket has no room left for it.
         """
@@ -2113,6 +2146,10 @@ class SqlAlchemyProjectTicketStore:
             row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
             if row is None:
                 return None
+            if ordinary_reserve > 0 and not _has_room(
+                row, stage_move=False, reserve=ordinary_reserve
+            ):
+                return None
             if latest_update is not None:
                 row.latest_update = latest_update
             event = _append(
@@ -2123,13 +2160,22 @@ class SqlAlchemyProjectTicketStore:
                 actor,
                 notification_state,
                 session_ids=self._session_ids,
+                event_id=event_id,
             )
             flush_envelope_rows(session)
             return _event(event, self._session_ids)
 
-        return _sized(
-            lambda: run_write_transaction(self._session_immediate, "append_ticket_event", write)
-        )
+        try:
+            return _sized(
+                lambda: run_write_transaction(
+                    self._session_immediate, "append_ticket_event", write
+                )
+            )
+        except IntegrityError as exc:
+            # Let the transaction roll back the position increment before accepting a duplicate.
+            if event_id is not None and _duplicate_event_id(exc):
+                return None
+            raise
 
     def list_events(
         self,
@@ -2514,7 +2560,11 @@ class SqlAlchemyProjectTicketStore:
         )
 
     def reserve_notification_route(
-        self, event: TicketEvent, candidate: dict[str, Any]
+        self,
+        event: TicketEvent,
+        candidate: dict[str, Any],
+        *,
+        notices: Sequence[tuple[str, str, str]] = (),
     ) -> TicketEvent | None:
         """Freeze the next tier, or reuse the tier another owner already chose."""
 
@@ -2607,7 +2657,7 @@ class SqlAlchemyProjectTicketStore:
                 else route
             )
 
-        return self._change_notification_route(event, reserve)
+        return self._change_notification_route(event, reserve, proposed=candidate, notices=notices)
 
     def defer_notification_capacity(
         self, event: _DeliveryT, deferrals: Mapping[str, tuple[int, int]]
@@ -2764,6 +2814,8 @@ class SqlAlchemyProjectTicketStore:
         change: Callable[[dict[str, Any], Session], dict[str, Any]],
         *,
         accepted_workers: Sequence[str] = (),
+        proposed: dict[str, Any] | None = None,
+        notices: Sequence[tuple[str, str, str]] = (),
     ) -> TicketEvent | None:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification route requires its workspace scope")
@@ -2791,7 +2843,16 @@ class SqlAlchemyProjectTicketStore:
             metadata = row.payload.get(BATCH_PAYLOAD_KEY, {})
             route = metadata.get("immediate_route", {})
             updated = change(route, session)
-            if updated != route:
+            # A second planner may discover a miss after reservation but before handoff.
+            save_notices = bool(notices) and NOTICE_KEY not in metadata
+            if updated != route or (
+                save_notices
+                and row.notification_state == NOTIFICATION_PENDING
+                and proposed is not None
+                and route.get("current") == proposed
+            ):
+                if save_notices:
+                    metadata = {**metadata, NOTICE_KEY: notices}
                 payload = {
                     **row.payload,
                     BATCH_PAYLOAD_KEY: {**metadata, "immediate_route": updated},
@@ -2820,6 +2881,7 @@ class SqlAlchemyProjectTicketStore:
         *,
         enabled: Callable[[], bool],
         accepted: bool = False,
+        notices: Sequence[tuple[str, str, str]] = (),
     ) -> TicketEvent | None:
         """Claim one fan-out, or acknowledge a standalone claim, without advancing its route."""
         if current_workspace_id() != event.workspace_id:
@@ -2854,6 +2916,8 @@ class SqlAlchemyProjectTicketStore:
                 if AGENT_MENTIONS_KEY in metadata:
                     return None
                 claims = dict.fromkeys(mention_ids, "spent")
+                if notices and NOTICE_KEY not in metadata:
+                    metadata = {**metadata, NOTICE_KEY: notices}
             payload = {
                 **row.payload,
                 BATCH_PAYLOAD_KEY: {**metadata, AGENT_MENTIONS_KEY: claims},
@@ -4074,6 +4138,7 @@ def _event_row(
     notification_state: int = NOTIFICATION_PENDING,
     *,
     label_routine: bool = False,
+    event_id: str | None = None,
 ) -> SqlProjectTicketEvent:
     stored_session = (
         _stored_session(session_ids, actor.session_id, "session")
@@ -4094,7 +4159,7 @@ def _event_row(
     return SqlProjectTicketEvent(
         project_id=ticket.project_id,
         ticket_id=ticket.id,
-        id=uuid.uuid4().hex,
+        id=uuid.uuid4().hex if event_id is None else _require_id(event_id, "event"),
         position=position,
         kind=EVENT_KINDS[kind],
         user_id=actor.user_id,
@@ -4106,9 +4171,9 @@ def _event_row(
     )
 
 
-def _has_room(ticket: SqlProjectTicket, *, stage_move: bool) -> bool:
+def _has_room(ticket: SqlProjectTicket, *, stage_move: bool, reserve: int = 0) -> bool:
     limit = TICKET_EVENT_CAP if stage_move else TICKET_EVENT_CAP - STAGE_MOVE_RESERVE
-    return ticket.next_event_position < limit
+    return ticket.next_event_position < limit - reserve
 
 
 def _append(
@@ -4122,6 +4187,7 @@ def _append(
     stage_move: bool = False,
     session_ids: SessionIdCodec,
     label_routine: bool = False,
+    event_id: str | None = None,
 ) -> SqlProjectTicketEvent:
     """Add an event at the locked ticket's next position and advance its counters."""
     if not _has_room(ticket, stage_move=stage_move):
@@ -4142,6 +4208,7 @@ def _append(
         session_ids,
         notification_state,
         label_routine=label_routine,
+        event_id=event_id,
     )
     session.add(event)
     ticket.next_event_position += 1

@@ -3311,6 +3311,12 @@ def create_app(
                 stop_when_closed=True, context=startup_context.copy(), project_plane=True
             )
 
+    def undelivered_notices_enabled() -> bool:
+        return deployment_gate_enabled(
+            lambda: app.state.feature_flags.enabled(Feature.FACTORY_UNDELIVERED_NOTICES),
+            "factory_undelivered_notices",
+        )
+
     def build_factory_notifications(*, project_plane: bool = False) -> FactoryNotifications | None:
         """The Factory outbox worker for this plane's owned projects; None without Factory.
 
@@ -3337,6 +3343,7 @@ def create_app(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
             ),
+            undelivered_notices_enabled=undelivered_notices_enabled,
             agent_role_mentions_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
                 "factory_agent_role_mentions",
@@ -4260,6 +4267,7 @@ def create_app(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
             ),
+            undelivered_notices_enabled=undelivered_notices_enabled,
             agent_role_mentions_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
                 "factory_agent_role_mentions",
