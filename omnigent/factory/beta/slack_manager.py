@@ -492,6 +492,10 @@ class _ManagerTargetChanged(_ManagerRetirementConflict):
     """A stale binding no longer has authority over this automation."""
 
 
+class _TeardownFailed(OmnigentError):
+    """A watcher's sandbox could not be stopped; its retirement waits for a retry."""
+
+
 def _require_retirement_snapshot(current: ScheduledTask | None, previous: ScheduledTask) -> None:
     try:
         if current is None or any(
@@ -576,48 +580,89 @@ def stop_manager(
     return "manager_removed" if grants_done else "manager_removed_grant_cleanup_failed"
 
 
-def retire_manager(
+def _removal_failed(provider: ConnectionProvider, retry: str) -> OmnigentError:
+    message = f"Could not remove the {provider.name} manager; retry {retry}"
+    return OmnigentError(message, code=ErrorCode.CONFLICT)
+
+
+def retire_watcher(
+    factory: FactoryRuntime,
     tasks: ScheduledTaskStore,
-    project_id: str,
+    kind: str,
+    target: tuple[str, str],
     document: dict[str, Any],
     *,
-    provider: ConnectionProvider,
+    owner: str | None,
     actor: str | None,
+    snapshot: ScheduledTask | None,
+    sandbox: ScheduledTask | None,
+    bounded: bool = False,
     defer_history: bool = False,
-    history_to_scheduler: bool = False,
-    permissions: PermissionStore | None,
-    snapshot: ScheduledTask | None = None,
-    target: tuple[str, str] | None = None,
+    retry: str = "cleanup",
 ) -> RetirementAction:
-    """Return the retirement audit outcome; keep owner edits as conflicts.
+    """Stop a watcher's sandbox, delete its task and audit it, then stop the sandbox again.
 
-    :param history_to_scheduler: A started scheduler's deleted-task purge takes the run
-        history past one page; otherwise it is drained inline. Grant cleanup is unchanged.
+    *sandbox* is the task row whose sandbox is stopped, or None to leave the sandbox alone.
+    *bounded* is a retention pass's step. Its errors propagate so the next pass resumes it,
+    and it stops the sandbox only once, keeping its cleanup lease off a second blocking stop.
+    *defer_history* cleans up in bounded steps and leaves the run history to the scheduler.
     """
+    provider = document_provider(kind, document)
+    assert provider is not None
+    project_id, connection_id = target
+    task_id = document["manager_task_id"]
+    if sandbox is not None:
+        teardown_watcher_sandbox(factory, sandbox, document, target, provider)
+    action: RetirementAction
     try:
-        return stop_manager(
+        action = stop_manager(
             tasks,
             project_id,
             document,
             provider=provider,
-            actor=actor,
-            bounded=defer_history,
+            actor=owner,
+            bounded=bounded or defer_history,
             wait_for_history=not defer_history,
-            drain_history=not history_to_scheduler,
-            permissions=permissions,
+            # A started scheduler's deleted-task purge finishes the run history.
+            drain_history=not factory.slack_manager_history_purged(),
+            permissions=factory.slack_manager_permissions,
             snapshot=snapshot,
             target=target,
         )
     except _ManagerRetirementConflict:
         raise
-    except Exception as error:  # noqa: BLE001 - Keep the original result.
+    except Exception as error:
+        if bounded:
+            raise
         _logger.warning(
-            "Could not retire %s manager %s (%s)",
-            provider.name,
-            document.get("manager_task_id"),
-            type(error).__name__,
+            "Could not retire %s manager %s (%s)", provider.name, task_id, type(error).__name__
         )
-        return "manager_removal_failed"
+        action = "manager_removal_failed"
+    _audit(
+        factory,
+        provider,
+        project_id,
+        action,
+        actor=actor,
+        binding_id=connection_id,
+        manager_task_id=task_id,
+    )
+    if action == "manager_removal_failed":
+        raise _removal_failed(provider, retry)
+    if sandbox is not None and not bounded:
+        # Again once the watcher is gone: a first start that registered in between
+        # saw it still present. A failed stop here is not retried.
+        try:
+            teardown_watcher_sandbox(factory, sandbox, document, target, provider)
+        except _TeardownFailed:
+            _logger.warning(
+                "Could not stop %s %s %s's sandbox",
+                provider.name,
+                provider.noun,
+                connection_id,
+                exc_info=True,
+            )
+    return action
 
 
 PENDING_MANAGER_RETIREMENT = "manager_pending_retirement"
@@ -636,10 +681,8 @@ def cleanup_pending_manager(
     *,
     provider: ConnectionProvider,
     actor: str | None,
-    strict: bool = True,
     bounded: bool = False,
     clear: bool = True,
-    retired: Callable[[], None] | None = None,
     expected_snapshot: ScheduledTask | None = None,
 ) -> RetirementAction | None:
     """Retire a displaced link-created watcher that still targets this link."""
@@ -670,42 +713,19 @@ def cleanup_pending_manager(
         _require_repair_operation(
             factory, project_id, connection_id, payload.get("manager_operation")
         )
-    displaced = {"manager_task_id": task_id, provider.created_task_field: task_id}
-    if bounded:
-        action = stop_manager(
-            tasks,
-            project_id,
-            displaced,
-            provider=provider,
-            actor=actor,
-            bounded=True,
-            permissions=factory.slack_manager_permissions,
-            snapshot=snapshot,
-            target=target,
-        )
-    else:
-        # A started scheduler's deleted-task purge finishes the run history.
-        action = retire_manager(
-            tasks,
-            project_id,
-            displaced,
-            provider=provider,
-            actor=actor,
-            history_to_scheduler=factory.slack_manager_history_purged(),
-            permissions=factory.slack_manager_permissions,
-            snapshot=snapshot,
-            target=target,
-        )
-    if retired is not None:
-        retired()
-    _audit(
+    # The payload, pointing at the displaced watcher instead.
+    displaced = {**payload, "manager_task_id": task_id, provider.created_task_field: task_id}
+    action = retire_watcher(
         factory,
-        provider,
-        project_id,
-        action,
+        tasks,
+        provider.kind,
+        target,
+        displaced,
+        owner=actor,
         actor=actor,
-        binding_id=connection_id,
-        manager_task_id=task_id,
+        snapshot=snapshot,
+        sandbox=None,
+        bounded=bounded,
     )
     if action in ("manager_removed", "manager_reference_cleared"):
         if clear:
@@ -726,10 +746,8 @@ def cleanup_pending_manager(
             ):
                 raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
             payload[PENDING_MANAGER_RETIREMENT] = None
-    elif strict:
-        raise OmnigentError(
-            f"Could not remove the {provider.name} manager; retry cleanup", code=ErrorCode.CONFLICT
-        )
+    else:
+        raise _removal_failed(provider, "cleanup")
     return action
 
 
@@ -1180,7 +1198,38 @@ def repair_sandbox_manager(
                 )
             payload.update(changes)
             if task_id is not None:
-                _delete_watcher(factory, tasks, task, payload, target, owner=project.user_id)
+                retire_watcher(
+                    factory,
+                    tasks,
+                    BINDING_KIND,
+                    target,
+                    payload,
+                    owner=project.user_id,
+                    actor=project.user_id,
+                    snapshot=tasks.get(task_id),
+                    # The row checked above, so its sandbox stops even if the row is purged.
+                    sandbox=task,
+                    defer_history=True,
+                    retry="Repair",
+                )
+                cleared = {
+                    "manager_task_id": None,
+                    "created_manager_task_id": None,
+                    INITIALIZING_FIELD: None,
+                    START_FAILURE_FIELD: None,
+                }
+                if not factory.beta.update_claim_metadata(
+                    project.id,
+                    BINDING_KIND,
+                    binding_id,
+                    cleared,
+                    claim_kind=CLAIM_KIND,
+                    expected_metadata={"manager_task_id": task_id, "manager_operation": operation},
+                ):
+                    raise OmnigentError(
+                        "The Slack link changed; retry Repair", code=ErrorCode.CONFLICT
+                    )
+                payload.update(cleared)
             # The guard checked the old watcher above; the new one starts on a clear pointer.
             found = ensure_manager(
                 factory,
@@ -1353,70 +1402,6 @@ def _unfinished_run(tasks: ScheduledTaskStore, task_id: str, since: int) -> Any 
     )
 
 
-def _delete_watcher(
-    factory: FactoryRuntime,
-    tasks: ScheduledTaskStore,
-    task: ScheduledTask | None,
-    payload: dict[str, Any],
-    target: tuple[str, str],
-    *,
-    owner: str | None,
-) -> None:
-    """Unlink's order: a retryable teardown, the retirement, then a best-effort teardown."""
-    project_id, binding_id = target
-    task_id = payload["manager_task_id"]
-    linked = dict(payload)
-    if task is not None:
-        teardown_watcher_sandbox(factory, task, linked, target, SLACK)
-    action = retire_manager(
-        tasks,
-        project_id,
-        linked,
-        provider=SLACK,
-        actor=owner,
-        defer_history=True,
-        permissions=factory.slack_manager_permissions,
-        snapshot=tasks.get(task_id),
-        target=target,
-    )
-    record(
-        factory.beta,
-        project_id,
-        action,
-        actor=owner,
-        binding_id=binding_id,
-        manager_task_id=task_id,
-    )
-    if action == "manager_removal_failed":
-        raise OmnigentError(
-            "Could not remove the old Slack manager; retry Repair", code=ErrorCode.CONFLICT
-        )
-    cleared = {
-        "manager_task_id": None,
-        "created_manager_task_id": None,
-        INITIALIZING_FIELD: None,
-        START_FAILURE_FIELD: None,
-    }
-    if not factory.beta.update_claim_metadata(
-        project_id,
-        BINDING_KIND,
-        binding_id,
-        cleared,
-        claim_kind=CLAIM_KIND,
-        expected_metadata={
-            "manager_task_id": task_id,
-            "manager_operation": payload["manager_operation"],
-        },
-    ):
-        raise OmnigentError("The Slack link changed; retry Repair", code=ErrorCode.CONFLICT)
-    payload.update(cleared)
-    if task is not None:
-        try:
-            teardown_watcher_sandbox(factory, task, linked, target, SLACK)
-        except OmnigentError:
-            _logger.warning("Could not stop Slack link %s's sandbox", binding_id, exc_info=True)
-
-
 def teardown_watcher_sandbox(
     factory: FactoryRuntime,
     task: ScheduledTask,
@@ -1433,13 +1418,13 @@ def teardown_watcher_sandbox(
         return
     teardown = factory.slack_manager_teardown
     if teardown is None:
-        raise OmnigentError(
+        raise _TeardownFailed(
             f"{provider.name} manager cleanup is unavailable; retry", code=ErrorCode.CONFLICT
         )
     try:
         teardown(task)
     except Exception as error:
-        raise OmnigentError(
+        raise _TeardownFailed(
             f"Could not stop the {provider.name} manager's sandbox; retry", code=ErrorCode.CONFLICT
         ) from error
 
@@ -1531,41 +1516,27 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                 if tasks is None:
                     raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
                 snapshot = tasks.get(doc.payload["manager_task_id"])
-                # A retried pass finds the watcher already retired, its teardown already run.
-                if snapshot is not None and snapshot.state != "deleted":
-                    try:
-                        teardown_watcher_sandbox(
-                            factory, snapshot, doc.payload, (project_id, doc.key), provider
-                        )
-                    except OmnigentError:
-                        # Kept for the next pass to stop again; the other documents go on.
-                        _logger.warning(
-                            "Could not stop %s %s %s's sandbox",
-                            provider.name,
-                            provider.noun,
-                            doc.key,
-                        )
-                        stuck = True
-                        continue
-                action = stop_manager(
-                    tasks,
-                    project_id,
-                    doc.payload,
-                    provider=provider,
-                    actor=owner,
-                    bounded=True,
-                    permissions=factory.slack_manager_permissions,
-                    snapshot=snapshot,
-                    target=(project_id, doc.key),
-                )
-                _audit(
-                    factory,
-                    provider,
-                    project_id,
-                    action,
-                    binding_id=doc.key,
-                    manager_task_id=doc.payload["manager_task_id"],
-                )
+                # A retried pass finds the watcher retired and its teardown already run.
+                live = snapshot if snapshot is not None and snapshot.state != "deleted" else None
+                try:
+                    retire_watcher(
+                        factory,
+                        tasks,
+                        kind,
+                        (project_id, doc.key),
+                        doc.payload,
+                        owner=owner,
+                        actor=None,
+                        snapshot=snapshot,
+                        sandbox=live,
+                        bounded=True,
+                    )
+                except _TeardownFailed:
+                    # Kept for the next pass to stop again; the other documents go on.
+                    _logger.warning(
+                        "Could not stop %s %s %s's sandbox", provider.name, provider.noun, doc.key
+                    )
+                    stuck = True
         # Keep all bindings authoritative until every manager page has been stopped.
         # Later pages go on; a link kept by a failed stop is retried from the start.
         completed = page.next_cursor is None and not stuck
