@@ -113,6 +113,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 ## Features
 
+- [Factory ticket delivery notices](./factory-ticket-notices.md) covers missed
+  role notifications in ticket activity and the router digest.
 - [Factory ticket responsibility](./factory-ticket-owner.md) covers the ticket property and its access/recovery states.
 - [Factory ticket creation and media](./factory-ticket-media.md) covers inline
   filing and image/video context in descriptions and comments.
@@ -242,7 +244,7 @@ map an area, remove it here in the same change.
 - GitHub integration: `tests/e2e_ui/github/`
 - Scheduled tasks: `tests/e2e_ui/scheduled/`
 - Saved workflows and cloning: `tests/e2e_ui/workflows/`
-- Project boards (ticket comments, stage moves, new tickets): `tests/e2e_ui/projects/`
+- Project boards (other ticket comment behavior, stage moves, new tickets): `tests/e2e_ui/projects/`
 - In-app browser: `tests/e2e_ui/browser/` (session cookie sharing is covered in
   Sessions; other browser behavior remains unmapped)
 - Desktop app: `tests/e2e_ui/desktop/`
