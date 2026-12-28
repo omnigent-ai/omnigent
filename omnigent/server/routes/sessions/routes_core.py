@@ -465,6 +465,11 @@ def _fold_label_key(key: str) -> str:
     return unaccented.casefold().rstrip(" ")
 
 
+def _is_printable_ascii(key: str) -> bool:
+    """Whether every character of a label key is printable ASCII (space through tilde)."""
+    return all(" " <= char <= "~" for char in key)
+
+
 # Labels only the session's owner may write, as folded keys: each sets how the
 # session's host runs it.
 _OWNER_ONLY_PERMISSION_LABEL_KEYS: frozenset[str] = frozenset(
@@ -5623,6 +5628,25 @@ def register_core_routes(
                 )
         if body.labels:
             _reject_server_reserved_label_seed(body.labels)
+            # The key column's collation folds some non-ASCII characters into ASCII keys, so
+            # only an owner may write them; the check reads grants only when such a key is sent.
+            if (
+                permission_store is not None
+                and not all(_is_printable_ascii(key) for key in body.labels)
+                and not await asyncio.to_thread(
+                    check_session_access,
+                    user_id,
+                    session_id,
+                    LEVEL_OWNER,
+                    permission_store,
+                    conversation_store,
+                    conversation=pre_write_conv,
+                )
+            ):
+                raise OmnigentError(
+                    "label keys must be printable ASCII unless you own the session",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             # Stored spellings use the key column's collation, including MySQL aliases.
             stored_labels = await asyncio.to_thread(
                 conversation_store.get_labels, session_id, tuple(body.labels)

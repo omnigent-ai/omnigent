@@ -3483,6 +3483,61 @@ async def test_an_owner_cannot_rewrite_a_stored_owner_only_label_under_an_alias(
         assert by_owner.status_code == 200, by_owner.text
 
 
+def test_is_printable_ascii_refuses_the_characters_a_key_column_can_fold():
+    """Only printable ASCII keys are exact on every collation; stroked letters, marks and
+    zero-width or control characters are not."""
+    from omnigent.server.routes.sessions.routes_core import _is_printable_ascii
+
+    assert _is_printable_ascii("omnigent.codex_native.approval_mode")
+    assert _is_printable_ascii(" ~")
+    for character in ("ł", "ø", "\u0640", "\u200b", "\u00ad", "\ufeff", "\ufe0f", "\x01", "\x7f"):
+        assert not _is_printable_ascii(f"omnigent.codex_native.approval{character}mode")
+
+
+@pytest.mark.parametrize(
+    "alias",
+    ["omnigent.codex_native.approvał_mode", "omnigent.codex_native.approval_mode\u200b"],
+    ids=["stroked-l", "zero-width-space"],
+)
+async def test_an_editor_cannot_write_a_non_ascii_label_key_with_no_stored_row(
+    creator_client, auth_app, db_uri, monkeypatch, alias
+):
+    """An editor's non-ASCII key that the key column folds onto an owner-only label is refused
+    with 400, and no row is written under it."""
+    canonical = "omnigent.codex_native.approval_mode"
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
+    session_id = creator["session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    SqlAlchemyPermissionStore(db_uri).grant("bob", session_id, LEVEL_EDIT)
+    # The creator's approval mode is written at creation; the no-row case clears it.
+    store.delete_label(session_id, canonical)
+    assert store.get_labels(session_id, (canonical, alias)) == {}
+    by_editor = await creator_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {alias: "full-access"}},
+        headers={"X-Forwarded-Email": "bob"},
+    )
+    assert by_editor.status_code == 400, by_editor.text
+    assert store.get_labels(session_id, (canonical, alias)) == {}
+
+
+async def test_an_editor_can_still_write_an_ordinary_ascii_label(
+    creator_client, auth_app, db_uri, monkeypatch
+):
+    """Refusing non-ASCII keys leaves an editor's ordinary ASCII label writes working."""
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
+    session_id = creator["session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    SqlAlchemyPermissionStore(db_uri).grant("bob", session_id, LEVEL_EDIT)
+    by_editor = await creator_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {"team.review_note": "ready"}},
+        headers={"X-Forwarded-Email": "bob"},
+    )
+    assert by_editor.status_code == 200, by_editor.text
+    assert store.get_labels(session_id, ("team.review_note",)) == {"team.review_note": "ready"}
+
+
 @pytest.mark.parametrize(
     ("config", "leaves_open"),
     [
