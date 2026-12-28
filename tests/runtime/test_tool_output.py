@@ -234,35 +234,87 @@ def _pdf_document(size_bytes: int) -> dict[str, Any]:
     }
 
 
-def test_cap_document_history_keeps_read_result_valid_json() -> None:
-    read_result = [
-        {"type": "text", "text": "PDF file read: /tmp/report.pdf"},
-        _pdf_document(2 * MAX_TOOL_OUTPUT_BYTES),
-    ]
-    output = json.dumps(read_result, separators=(",", ":"))
+# Escaping 200,000 CJK chars would take 1.2 MB, but their UTF-8 form fits the cap.
+@pytest.mark.parametrize(
+    "text", ["PDF file read: /tmp/report.pdf", "\u6f22" * 200_000], ids=["ascii", "cjk"]
+)
+def test_cap_document_history_keeps_read_result_valid_json(text: str) -> None:
+    read_result = [{"type": "text", "text": text}, _pdf_document(2 * MAX_TOOL_OUTPUT_BYTES)]
+    output = json.dumps(read_result, ensure_ascii=False, separators=(",", ":"))
 
     capped = cap_tool_output(output)
 
     assert len(capped.encode("utf-8")) <= MAX_TOOL_OUTPUT_BYTES
     assert _TRUNCATION_MARKER not in capped
     assert tool_result_content_blocks(capped).blocks == [
-        {"type": "text", "text": "PDF file read: /tmp/report.pdf"},
+        {"type": "text", "text": text},
         {"type": "text", "text": document_omitted_placeholder("application/pdf")},
     ]
     assert cap_tool_output(capped) == capped
 
 
+def test_cap_document_history_parses_once_and_reuses_retained_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output = json.dumps(
+        [{"type": "text", "text": "read"}, _pdf_document(8 * MAX_TOOL_OUTPUT_BYTES)]
+    )
+    original_raw_decode, original_dumps = json.JSONDecoder.raw_decode, json.dumps
+    parsed_chars = 0
+    serialized_bytes = 0
+
+    def counting_raw_decode(decoder: json.JSONDecoder, text: str, index: int = 0) -> Any:
+        nonlocal parsed_chars
+        value, end = original_raw_decode(decoder, text, index)
+        parsed_chars += end - index
+        return value, end
+
+    def counting_dumps(value: object, *args: Any, **kwargs: Any) -> str:
+        nonlocal serialized_bytes
+        serialized = original_dumps(value, *args, **kwargs)
+        serialized_bytes += len(serialized.encode("utf-8"))
+        return serialized
+
+    # The server runs this cap on its event loop, so it must not decode twice or re-encode data.
+    monkeypatch.setattr(json.JSONDecoder, "raw_decode", counting_raw_decode)
+    monkeypatch.setattr(json, "dumps", counting_dumps)
+    capped = cap_tool_output(output)
+
+    assert (
+        capped
+        == "["
+        + json.dumps({"type": "text", "text": "read"})
+        + ","
+        + json.dumps({"type": "text", "text": document_omitted_placeholder("application/pdf")})
+        + "]"
+    )
+    assert parsed_chars <= len(output)
+    assert serialized_bytes < 4096
+
+
+def test_cap_long_array_stops_scanning_for_documents(monkeypatch: pytest.MonkeyPatch) -> None:
+    output = json.dumps([{"type": "text", "text": "x" * 1024}] * 4096 + [_pdf_document(1024)])
+    original_raw_decode = json.JSONDecoder.raw_decode
+    decoded_values = 0
+
+    def counting_raw_decode(decoder: json.JSONDecoder, text: str, index: int = 0) -> Any:
+        nonlocal decoded_values
+        decoded_values += 1
+        return original_raw_decode(decoder, text, index)
+
+    monkeypatch.setattr(json.JSONDecoder, "raw_decode", counting_raw_decode)
+    capped = cap_tool_output(output)
+
+    assert capped.startswith(output[:MAX_TOOL_OUTPUT_BYTES])
+    assert _TRUNCATION_MARKER in capped
+    assert decoded_values <= 1024
+
+
 def test_cap_document_history_omits_largest_documents_first() -> None:
     small = _pdf_document(1_000)
     content = [small, {"type": "text", "text": "between"}, _pdf_document(MAX_TOOL_OUTPUT_BYTES)]
-    expected = json.dumps(
-        [
-            small,
-            {"type": "text", "text": "between"},
-            {"type": "text", "text": document_omitted_placeholder("application/pdf")},
-        ],
-        separators=(",", ":"),
-    )
+    placeholder = {"type": "text", "text": document_omitted_placeholder("application/pdf")}
+    expected = "[" + ",".join(map(json.dumps, [small, content[1], placeholder])) + "]"
 
     capped = cap_tool_output(json.dumps(content), max_bytes=len(expected))
 
@@ -270,6 +322,21 @@ def test_cap_document_history_omits_largest_documents_first() -> None:
     blocks = tool_result_content_blocks(capped).blocks
     assert blocks is not None
     assert blocks[0]["source"]["data"] == small["source"]["data"]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "[" * (MAX_TOOL_OUTPUT_BYTES + 1),
+        json.dumps([_pdf_document(MAX_TOOL_OUTPUT_BYTES)])[:-1],
+        json.dumps([_pdf_document(MAX_TOOL_OUTPUT_BYTES)]) + "]",
+    ],
+    ids=["deeply-nested", "unterminated", "trailing-data"],
+)
+def test_cap_invalid_json_array_uses_existing_byte_cap(output: str) -> None:
+    capped = cap_tool_output(output)
+    assert capped.startswith(output[:MAX_TOOL_OUTPUT_BYTES])
+    assert _TRUNCATION_MARKER in capped
 
 
 def test_cap_non_base64_document_uses_existing_byte_cap() -> None:
