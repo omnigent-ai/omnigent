@@ -697,6 +697,14 @@ describe("MessageResponse table fullscreen", () => {
     expect(document.documentElement).toHaveAttribute("data-fullscreen-overlay-open");
     expect(within(dialog).getByRole("cell", { name: "Alpha" })).toBeInTheDocument();
 
+    const copyMenu = within(dialog).getByRole("button", { name: "Copy table" });
+    expect(copyMenu).toHaveClass("button-standard-icons");
+    expect(copyMenu.querySelector("svg.lucide-copy")).toBeInTheDocument();
+    fireEvent.click(copyMenu);
+    for (const format of ["Markdown", "CSV", "TSV"]) {
+      expect(within(dialog).getByRole("button", { name: format })).toBeInTheDocument();
+    }
+
     fireEvent.click(within(dialog).getByRole("button", { name: "Exit fullscreen" }));
     expect(within(embedRoot).queryByRole("dialog", { name: "View fullscreen" })).toBeNull();
     expect(document.documentElement).not.toHaveAttribute("data-fullscreen-overlay-open");
@@ -810,7 +818,9 @@ describe("MessageResponse code-block copy", () => {
     await waitFor(() => {
       expect(copiedText).toEqual(["const value = 1;\nconsole.log(value);\n"]);
     });
-    expect(screen.getByRole("button", { name: "Download file" })).toBeInTheDocument();
+    const download = screen.getByRole("button", { name: "Download file" });
+    expect(download).toHaveClass("button-standard-icons");
+    expect(download.querySelector("svg.lucide-download")).toBeInTheDocument();
   });
 });
 
