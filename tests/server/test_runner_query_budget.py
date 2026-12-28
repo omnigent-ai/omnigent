@@ -27,8 +27,7 @@ from omnigent.entities.conversation import Conversation, MessageData, NewConvers
 from omnigent.runner import create_runner_app
 from omnigent.runtime import get_artifact_store, pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import session_live_state
-from omnigent.server import startup_inputs
+from omnigent.server import session_live_state, startup_inputs
 from omnigent.server.app import create_app
 from omnigent.server.bundles import bundle_location
 from omnigent.server.feature_flags import Feature, FeatureFlags
