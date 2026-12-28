@@ -148,6 +148,8 @@ export const SPACE_CONTENT_SECURITY_POLICY = [
   "form-action 'none'",
   "manifest-src 'none'",
   "base-uri 'none'",
+  // Not every browser enforces this; where it does, it closes WebRTC as a way out.
+  "webrtc 'none'",
 ].join("; ");
 
 /** Scripts only: an opaque origin, no forms, pop-ups, top navigation, or same-origin access. */

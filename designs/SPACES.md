@@ -246,12 +246,14 @@ stops the frame when a second document loads, and says so.
 
 Two things are not enforced. A frame's script can create a nested document, which runs with its
 own window where the frame's removals of browser APIs do not apply. Browsers offer no policy that
-closes that path in every case, and the policy sets no `webrtc` directive, since browsers that
-support one don't enforce it everywhere. So treat space code as able to send out anything it can
-read:
+closes that path in every case. The policy sets `webrtc 'none'`, but browsers that support the
+directive don't enforce it in every case, so it is not a barrier. Treat space code as able to
+send out anything it can read:
 
 - the space's own records and comments, which everyone the space is shared with can read
   anyway;
+- each viewer's private per-viewer records, which no one else can read and which space code
+  reads while that viewer has the space open;
 - the viewer's session list and session details, only after the viewer agreed to let that
   space read them (asked once per page load).
 

@@ -299,8 +299,7 @@ describe("buildSpaceFrameDocument", () => {
   it("sets a content security policy that lists no network sources", () => {
     expect(SPACE_CONTENT_SECURITY_POLICY).toContain("connect-src 'none'");
     expect(SPACE_CONTENT_SECURITY_POLICY).toContain("default-src 'none'");
-    // Not a directive every browser knows: it would only add a console warning on each load.
-    expect(SPACE_CONTENT_SECURITY_POLICY).not.toContain("webrtc");
+    expect(SPACE_CONTENT_SECURITY_POLICY).toContain("webrtc 'none'");
   });
 });
 
