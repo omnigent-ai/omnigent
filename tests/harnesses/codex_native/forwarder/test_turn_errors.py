@@ -1753,6 +1753,47 @@ async def test_handle_event_fails_retrying_turn_on_launcher_certificate_failure(
 
 
 @pytest.mark.asyncio
+async def test_handle_event_fails_retrying_turn_on_gateway_budget_403(tmp_path: Path) -> None:
+    """A retry the gateway rejected with a budget 403 fails the turn at once.
+
+    Retrying cannot clear an exhausted budget, so the forwarder interrupts the
+    turn and surfaces the gateway's message with a hint that is not "sign in".
+    """
+    client = _RecordingClient()
+    codex_client = _InterruptRecordingCodexClient()
+    _seed_active_turn(tmp_path, "turn_123")
+    forwarder_state = fwd._CodexForwarderState(
+        parent_session_id="conv_x",
+        codex_client=codex_client,  # type: ignore[arg-type]
+        model="gpt-5",
+    )
+    params = _connection_retry_params(http_status=403)
+    params["error"]["message"] = "PERMISSION_DENIED: Endpoint gpt-5 has reached its limit"
+
+    await fwd._handle_event(
+        client,  # type: ignore[arg-type]
+        session_id="conv_x",
+        bridge_dir=tmp_path,
+        event={"method": "error", "params": params},
+        usage_coalescer=fwd._SessionUsageCoalescer(client, "conv_x"),  # type: ignore[arg-type]
+        elicitation_tracker=fwd._CodexElicitationTaskTracker(),
+        expected_thread_id="thread_123",
+        codex_client=codex_client,  # type: ignore[arg-type]
+        forwarder_state=forwarder_state,
+    )
+
+    assert codex_client.requests == [
+        ("turn/interrupt", {"threadId": "thread_123", "turnId": "turn_123"})
+    ]
+    [(_url, body)] = client.posts
+    assert body["data"]["status"] == "failed"
+    assert "reauth_required" not in body["data"]
+    output = body["data"]["output"]
+    assert output.startswith("PERMISSION_DENIED: Endpoint gpt-5 has reached its limit")
+    assert "budget or rate limit was reached" in output
+
+
+@pytest.mark.asyncio
 async def test_handle_event_retry_after_mcp_certificate_line_is_left_to_codex(
     tmp_path: Path,
 ) -> None:

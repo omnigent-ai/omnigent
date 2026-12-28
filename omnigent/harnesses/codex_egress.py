@@ -103,7 +103,7 @@ def detect_certificate_failure(text: str | None) -> CertificateFailure | None:
     return CertificateFailure(evidence=evidence[:_EVIDENCE_LIMIT], expired=expired)
 
 
-def _http_status_from_error_info(info: object) -> object:
+def http_status_from_error_info(info: object) -> object:
     """Return ``codexErrorInfo``'s HTTP status, or :data:`_NO_STATUS_FIELD` when it has none."""
     if not isinstance(info, Mapping):
         return _NO_STATUS_FIELD
@@ -130,7 +130,7 @@ def is_connection_retry(params: Mapping[str, object]) -> bool:
     error = params.get("error")
     if not isinstance(error, Mapping):
         return False
-    status = _http_status_from_error_info(error.get("codexErrorInfo"))
+    status = http_status_from_error_info(error.get("codexErrorInfo"))
     if status is not _NO_STATUS_FIELD:
         return status is None
     return is_connection_failure_text(

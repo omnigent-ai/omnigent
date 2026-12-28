@@ -30,6 +30,7 @@ from omnigent.harnesses.claude_native.bridge import url_component
 from omnigent.harnesses.codex_egress import (
     CERTIFICATE_REMEDIATION,
     certificate_failure_message,
+    http_status_from_error_info,
     is_connection_retry,
 )
 from omnigent.harnesses.codex_native import side_chat
@@ -396,6 +397,10 @@ _CODEX_BUDGET_EXHAUSTED_FRAGMENTS = (
 )
 # A workspace IP access list refusal is also an HTTP 403; signing in cannot clear it.
 _CODEX_IP_ACCESS_LIST_FRAGMENTS = ("blocked by databricks ip acl",)
+_CODEX_BUDGET_EXHAUSTED_HINT = (
+    "The model gateway refused this request because a budget or rate limit was reached. "
+    "Signing in again will not fix it: ask a workspace admin to raise the limit, or switch models."
+)
 
 
 @dataclass
@@ -1796,6 +1801,29 @@ def _terminal_error_from_turn(params: _JsonObject) -> _CodexTerminalError | None
     if payload is None:
         return None
     message = _error_payload_message(payload)
+    return _CodexTerminalError(message=message, kind=_classify_codex_error(payload, message))
+
+
+def _gateway_rejection_from_retry(params: _JsonObject) -> _CodexTerminalError | None:
+    """
+    Return the failure for a Codex retry the gateway rejected with HTTP 401 or 403.
+
+    Retrying cannot clear a rejected credential or an exhausted budget, so the
+    turn should fail now with the gateway's own message and a recovery hint.
+
+    :param params: Codex ``error`` notification params carrying ``willRetry``.
+    :returns: The failure, or ``None`` for any other retry.
+    """
+    payload = params.get("error")
+    if not isinstance(payload, dict):
+        return None
+    if http_status_from_error_info(payload.get("codexErrorInfo")) not in _CODEX_AUTH_HTTP_STATUS:
+        return None
+    message = _error_payload_message(payload)
+    if any(fragment in message.lower() for fragment in _CODEX_BUDGET_EXHAUSTED_FRAGMENTS):
+        return _CodexTerminalError(
+            message=f"{message}\n\n{_CODEX_BUDGET_EXHAUSTED_HINT}", kind=_CODEX_ERROR_KIND_GENERIC
+        )
     return _CodexTerminalError(message=message, kind=_classify_codex_error(payload, message))
 
 
@@ -5372,10 +5400,11 @@ async def _maybe_fail_turn_on_certificate_failure(
     forwarder_state: _CodexForwarderState | None,
 ) -> bool:
     """
-    Fail a turn Codex keeps retrying when its launcher reported a bad TLS certificate.
+    Fail a turn Codex keeps retrying when retrying cannot succeed.
 
-    Codex never ends such a turn on its own, so the forwarder interrupts it and
-    surfaces the launcher's certificate cause and the next step as the failure.
+    That is a bad TLS certificate the launcher reported, or a gateway 401/403
+    (rejected credential, exhausted budget). The forwarder interrupts the turn
+    and surfaces the cause and the next step as the failure.
 
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
@@ -5387,10 +5416,9 @@ async def _maybe_fail_turn_on_certificate_failure(
     :param forwarder_state: Optional forwarder state for per-turn deduplication.
     :returns: ``True`` when the turn was failed, or already had been.
     """
-    if not is_connection_retry(params):
-        return False
-    failure = read_certificate_failure(bridge_dir)
-    if failure is None:
+    failure = read_certificate_failure(bridge_dir) if is_connection_retry(params) else None
+    rejection = None if failure is not None else _gateway_rejection_from_retry(params)
+    if failure is None and rejection is None:
         return False
     turn_id = _turn_id_from_payload(params)
     if forwarder_state is None or turn_id is None:
@@ -5398,8 +5426,7 @@ async def _maybe_fail_turn_on_certificate_failure(
         # the interrupt's own boundary could flip it back to idle; leave the
         # retry to Codex.
         _logger.info(
-            "Codex forwarder cannot fail retrying turn on certificate failure "
-            "without turn state: turn_id=%s",
+            "Codex forwarder cannot fail a doomed retrying turn without turn state: turn_id=%s",
             turn_id,
         )
         return False
@@ -5418,12 +5445,24 @@ async def _maybe_fail_turn_on_certificate_failure(
                 "Codex turn interrupt after a certificate failure failed", exc_info=True
             )
     clear_active_turn_id_if_matches(bridge_dir, turn_id)
-    _logger.warning(
-        "Codex forwarder failing turn on launcher certificate failure: turn_id=%s evidence=%s",
-        turn_id,
-        failure.evidence,
-    )
-    model = forwarder_state.model
+    if failure is not None:
+        _logger.warning(
+            "Codex forwarder failing turn on launcher certificate failure: turn_id=%s evidence=%s",
+            turn_id,
+            failure.evidence,
+        )
+        error = _CodexTerminalError(
+            message=(
+                f"{certificate_failure_message(failure, model=forwarder_state.model)}\n\n"
+                f"{CERTIFICATE_REMEDIATION}"
+            ),
+            kind=_CODEX_ERROR_KIND_GENERIC,
+        )
+        source = "error:certificate"
+    else:
+        _logger.warning("Codex forwarder failing turn on gateway 401/403: turn_id=%s", turn_id)
+        error = rejection
+        source = "error:gateway_rejected"
     async with _conversation_item_delivery_scope(session_id):
         if delta_coalescer is not None:
             await delta_coalescer.flush()
@@ -5433,14 +5472,8 @@ async def _maybe_fail_turn_on_certificate_failure(
             _CodexTurnStatusEdge(
                 status="failed",
                 turn_id=turn_id,
-                source="error:certificate",
-                error=_CodexTerminalError(
-                    message=(
-                        f"{certificate_failure_message(failure, model=model)}\n\n"
-                        f"{CERTIFICATE_REMEDIATION}"
-                    ),
-                    kind=_CODEX_ERROR_KIND_GENERIC,
-                ),
+                source=source,
+                error=error,
             ),
         )
         await usage_coalescer.flush()
