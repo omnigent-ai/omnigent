@@ -2980,9 +2980,13 @@ describe("Sidebar latest-activity error label", () => {
 describe("Sidebar sections", () => {
   it("splits owned and shared sessions across the My / Shared filters", () => {
     mockConversations([
-      conv("conv_mine_legacy", "Claude Code"), // owner absent = owned
+      conv("conv_mine_legacy", "Claude Code"), // owner absent, no level = owned
       conv("conv_mine_acl", "Claude Code", { owner: null }),
       conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+      // No owner-level grant left: the server returns owner: null, but the row
+      // still carries the viewer's own read grant in permission_level. It reads
+      // as shared, from the level, where a null owner alone read as owned.
+      conv("conv_shared_no_owner", "Claude Code", { owner: null, permission_level: 1 }),
     ]);
     renderSidebar();
 
@@ -2999,10 +3003,13 @@ describe("Sidebar sections", () => {
     expect(screen.getByText("conv_mine_legacy")).toBeInTheDocument();
     expect(screen.getByText("conv_mine_acl")).toBeInTheDocument();
     expect(screen.queryByText("conv_shared")).toBeNull();
+    expect(screen.queryByText("conv_shared_no_owner")).toBeNull();
 
-    // "Shared with me": only the shared one, owned ones hidden.
+    // "Shared with me": both shared ones (including the one with no owner),
+    // owned ones hidden.
     showSharedTab();
     expect(screen.getByText("conv_shared")).toBeInTheDocument();
+    expect(screen.getByText("conv_shared_no_owner")).toBeInTheDocument();
     expect(screen.queryByText("conv_mine_legacy")).toBeNull();
     expect(screen.queryByText("conv_mine_acl")).toBeNull();
   });
