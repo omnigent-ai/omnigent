@@ -297,13 +297,13 @@ jobs:
 
       - name: Install Claude Code CLI
         if: steps.creds.outputs.available == 'true'
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: claude
 
       - name: Install Codex CLI
         if: steps.creds.outputs.available == 'true'
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: codex
 
