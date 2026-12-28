@@ -1161,7 +1161,7 @@ async def test_recreation_binds_no_runner_to_a_session_cleanup_unfiled(
 
 
 @pytest.mark.parametrize(
-    "entry", ["compact", "message", "create", "fork", "move", "create-gate-off"]
+    "entry", ["compact", "message", "create", "bundle", "fork", "move", "create-gate-off"]
 )
 async def test_a_cleanup_archive_while_a_sandbox_provisions_binds_no_runner(
     db_uri: str, tmp_path: Path, runtime_init: None, monkeypatch: pytest.MonkeyPatch, entry: str
@@ -1231,6 +1231,22 @@ async def test_a_cleanup_archive_while_a_sandbox_provisions_binds_no_runner(
                 started = await client.post(path, json=body)
                 assert started.status_code in (201, 202), started.text
                 session_id, sent = started.json()["id"], None
+            elif entry == "bundle":
+                started = await client.post(
+                    "/v1/sessions",
+                    data={
+                        "metadata": json.dumps({"host_type": "managed", "project_id": project_id})
+                    },
+                    files={
+                        "bundle": (
+                            "agent.tar.gz",
+                            build_agent_bundle("wake-test"),
+                            "application/gzip",
+                        )
+                    },
+                )
+                assert started.status_code == 201, started.text
+                session_id, sent = started.json()["session_id"], None
             else:
                 session_id = env.conv.id
                 assert env.store.set_conversation_project(session_id, project_id)

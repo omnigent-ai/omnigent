@@ -3553,6 +3553,16 @@ def register_core_routes(
                     sandbox_provider=parsed_metadata.sandbox_provider,
                     workspaces=parsed_metadata.managed_repo_workspaces(),
                     requested_host_id=parsed_metadata.requested_host_id,
+                    # The row was just written in this project, unarchived: the only two
+                    # fields cleanup's guard reads. The other fields only fill the type.
+                    launch_read=Conversation(
+                        id=result.session_id,
+                        created_at=0,
+                        updated_at=0,
+                        root_conversation_id=result.session_id,
+                        project_id=parsed_metadata.project_id,
+                        archived=False,
+                    ),
                 )
             # Caller-supplied external host: bind + launch a runner on it,
             # exactly like the JSON create form (same authorization, atomic
