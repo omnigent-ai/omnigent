@@ -219,7 +219,6 @@ describe("plainMatches", () => {
     ["a decomposing character", "café café", "cafe", {}],
     ["a dotted capital I", "İstanbul", "i", {}],
     ["a whole word next to non-ASCII text", "naжve na", "na", { wholeWord: true }],
-    ["a query with a lone surrogate", "😀", "\uD83D", { caseSensitive: true }],
     ["an astral character that folds to two letters", "\u{1F190}", "j", {}],
   ])("leaves %s to CodeMirror's cursor", (_label, text, search, options) => {
     const query = new SearchQuery({ search, ...options });

@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -112,21 +112,26 @@ def scheduled_task_owner_id(user_id: str | None) -> str | None:
     return None if user_id == RESERVED_USER_LOCAL else user_id
 
 
+def owned_by_stored_owner(
+    task: ScheduledTask, owner_id: str | None, *, include_deleted: bool = False
+) -> bool:
+    """Whether the live *task* is stored as *owner_id*'s, without an account generation check.
+
+    Include deleted rows only when checking who may replace or retire them.
+    """
+    return (include_deleted or task.state != "deleted") and task.user_id == owner_id
+
+
 def owns_scheduled_task(
     task: ScheduledTask, owner_id: str | None, *, include_deleted: bool = False
 ) -> bool:
     """Whether *owner_id* (``None`` for the local user) owns the live *task*.
 
     In accounts mode, a re-registered name does not own the old account's tasks.
-    Include deleted rows only when checking who may replace or retire them.
     """
-    return (
-        (include_deleted or task.state != "deleted")
-        and task.user_id == owner_id
-        and (
-            current_account_user() is None
-            or task.account_generation == account_generation(owner_id or RESERVED_USER_LOCAL)
-        )
+    return owned_by_stored_owner(task, owner_id, include_deleted=include_deleted) and (
+        current_account_user() is None
+        or task.account_generation == account_generation(owner_id or RESERVED_USER_LOCAL)
     )
 
 
@@ -256,6 +261,15 @@ def has_scheduled_task_grants(permission_store: PermissionStore | None, task_id:
         return False
     grants, _ = permission_store.list_for_scheduled_task(task_id, limit=1)
     return bool(grants)
+
+
+def scheduled_tasks_with_grants(
+    permission_store: PermissionStore | None, task_ids: Collection[str]
+) -> frozenset[str]:
+    """The ids among *task_ids* that anyone holds a grant on, when the store supports sharing."""
+    if permission_store is None or not permission_store.supports_scheduled_task_grants:
+        return frozenset()
+    return permission_store.scheduled_task_ids_with_grants(task_ids)
 
 
 def without_legacy_sandbox_workspace(task: ScheduledTask) -> ScheduledTask:
