@@ -645,6 +645,47 @@ async def test_event_context_carries_usage(
 
 
 @pytest.mark.asyncio
+async def test_deferred_usage_seed_is_read_once_when_usage_is_used(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    Evaluating leaves a deferred seed unread; reading or recording usage loads it once.
+
+    The builder defers the seed only for policies that read no usage, so
+    evaluation must not pay for it, and recording must start from its total.
+    """
+    conv = conversation_store.create_conversation()
+    reads: list[str] = []
+
+    def _load_usage() -> dict[str, float]:
+        reads.append(conv.id)
+        return {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15, "total_cost_usd": 0.5}
+
+    bucket: dict[str, Any] = {}
+    engine = PolicyEngine(
+        policies=[_usage_capturing_policy(bucket)],
+        label_defs={},
+        ask_timeout=30,
+        conversation_id=conv.id,
+        initial_labels={},
+        conversation_store=conversation_store,
+        load_usage=_load_usage,
+    )
+    await engine.evaluate(EvaluationContext(phase=Phase.REQUEST, content="hi"))
+    assert bucket["usage"] == {}
+    assert reads == []
+
+    engine.record_usage(input_tokens=100, output_tokens=50, total_tokens=150)
+    assert engine.usage["input_tokens"] == 110
+    assert engine.usage["total_cost_usd"] == pytest.approx(0.5)
+    assert engine.usage["cache_read_input_tokens"] == 0
+    assert reads == [conv.id]
+    reloaded = conversation_store.get_conversation(conv.id)
+    assert reloaded is not None
+    assert reloaded.session_usage["input_tokens"] == 110
+
+
+@pytest.mark.asyncio
 async def test_record_usage_persists_to_store(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

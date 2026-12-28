@@ -22,6 +22,7 @@ from omnigent.entities import Policy as StoredPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.policies.function import FunctionPolicy
 from omnigent.policies.registry import load_registry
+from omnigent.policies.types import EvaluationContext
 from omnigent.runtime.policies.builder import (
     _DEFAULT_POLICY_SPECS_CACHE,
     _DEFAULT_POLICY_SPECS_KEY,
@@ -39,6 +40,8 @@ from omnigent.spec.types import (
     FunctionPolicySpec,
     FunctionRef,
     GuardrailsSpec,
+    Phase,
+    PolicyAction,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -507,6 +510,53 @@ def test_subagent_inherits_root_session_policies(db_uri: str) -> None:
     assert names.count("__ask_on_scheduled_task_change") == 1
     # Root policy should come before the ask_on_add_policy sentinel.
     assert names.index("root_guard") < names.index("__ask_on_add_policy")
+
+
+async def test_stale_row_moved_under_a_root_budget_is_gated_on_the_new_tree(
+    db_uri: str,
+) -> None:
+    """A caller's row naming a policy-free root cannot skip the spend its new root caps.
+
+    The sub-agent was recreated beneath a root whose session policy is a cost
+    budget. Only the fresh read sees that root, and it must load the new tree.
+    """
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    old_root = conv_store.create_conversation()
+    child = conv_store.create_conversation(parent_conversation_id=old_root.id, kind="sub_agent")
+    stale_row = conv_store.get_conversation(child.id)
+
+    await conv_store.delete_conversation(child.id)
+    new_root = conv_store.create_conversation()
+    conv_store.set_session_usage(new_root.id, {"total_cost_usd": 3.0})
+    conv_store.create_conversation(
+        conversation_id=child.id, parent_conversation_id=new_root.id, kind="sub_agent"
+    )
+    policy_store = SqlAlchemyPolicyStore(db_uri)
+    policy_store.create(
+        policy_id="4e7a1c9b2d6f40e8a3b5c7d9e1f2a4b6",
+        session_id=new_root.id,
+        name="root_budget",
+        type="python",
+        handler="omnigent.policies.builtins.cost.cost_budget",
+        factory_params={"max_cost_usd": 1.0},
+    )
+
+    engine = build_policy_engine(
+        spec=_make_minimal_spec(),
+        conversation_id=child.id,
+        conversation_store=conv_store,
+        policy_store=policy_store,
+        conversation=stale_row,
+    )
+    result = await engine.evaluate(
+        EvaluationContext(
+            phase=Phase.TOOL_CALL, content={"name": "Bash", "arguments": {}}, tool_name="Bash"
+        ),
+        read_only=True,
+    )
+
+    assert result.action == PolicyAction.DENY, result.reason
+    assert result.deciding_policies == ["root_budget"]
 
 
 def test_subagent_exact_duplicate_keeps_root_policy_order(db_uri: str) -> None:

@@ -485,3 +485,99 @@ async def test_usage_report_loads_each_session_tree_once(
         f"(expected one each); the harness roll-up should reuse the tree the sums "
         f"were computed from. statements={scans}"
     )
+
+
+async def _create_sub_agent(client: httpx.AsyncClient) -> tuple[str, str]:
+    """Create a root session and one sub-agent under it; return ``(root_id, child_id)``."""
+    agent = await create_test_agent(client)
+    root = await _create_session(client, agent["id"])
+    child = await client.post(
+        "/v1/sessions", json={"agent_id": agent["id"], "parent_session_id": root["id"]}
+    )
+    assert child.status_code == 201, child.text
+    return root["id"], child.json()["id"]
+
+
+async def _evaluate_hook_tool_call(client: httpx.AsyncClient, session_id: str) -> dict[str, Any]:
+    response = await client.post(
+        f"/v1/sessions/{session_id}/policies/evaluate",
+        json={
+            "event": {
+                "type": "PHASE_TOOL_CALL",
+                "target": "",
+                "data": {"name": "Bash", "arguments": {"command": "make test"}},
+                "context": {},
+            }
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+async def _relay_tool_call(client: httpx.AsyncClient, session_id: str) -> dict[str, Any]:
+    response = await client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "function_call",
+            "data": {
+                "evaluate_policy": True,
+                "name": "sys_os_shell",
+                "arguments": "{}",
+                "agent": "test-agent",
+                "call_id": "call_relay_gate",
+            },
+        },
+    )
+    assert response.status_code < 300, response.text
+    return response.json()
+
+
+async def test_relayed_tool_call_with_no_policies_scans_no_spawn_tree(
+    policy_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """The relay tool-call gate skips the spawn tree when no policy applies, like the hook."""
+    _root_id, child_id = await _create_sub_agent(policy_client)
+    await _evaluate_hook_tool_call(policy_client, child_id)
+    await _relay_tool_call(policy_client, child_id)
+
+    with _capture_sql(db_uri) as hook_statements:
+        hook = await _evaluate_hook_tool_call(policy_client, child_id)
+    with _capture_sql(db_uri) as relay_statements:
+        relay = await _relay_tool_call(policy_client, child_id)
+
+    assert hook["result"] == "POLICY_ACTION_ALLOW", hook
+    assert _conversation_tree_scans(hook_statements) == []
+    assert relay == {"verdict": "allow"}, relay
+    assert _conversation_tree_scans(relay_statements) == [], (
+        "a relayed tool call on a sub-agent with no policies listed its spawn tree: "
+        f"{_conversation_tree_scans(relay_statements)}"
+    )
+
+
+async def test_policy_build_without_a_usage_reader_scans_no_spawn_tree(
+    policy_client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """A sub-agent gate whose only inherited policy ignores spend needs no spawn-tree usage."""
+    root_id, child_id = await _create_sub_agent(policy_client)
+    attached = await policy_client.post(
+        f"/v1/sessions/{root_id}/policies",
+        json={
+            "name": "blocked_skills",
+            "type": "python",
+            "handler": "omnigent.policies.builtins.safety.block_skills",
+            "factory_params": {"blocked": ["deploy"]},
+        },
+    )
+    assert attached.status_code < 300, attached.text
+    await _evaluate_hook_tool_call(policy_client, child_id)
+
+    with _capture_sql(db_uri) as statements:
+        verdict = await _evaluate_hook_tool_call(policy_client, child_id)
+
+    assert verdict["result"] == "POLICY_ACTION_ALLOW", verdict
+    assert _conversation_tree_scans(statements) == [], (
+        "building an engine whose only policy never reads usage listed the spawn tree: "
+        f"{_conversation_tree_scans(statements)}"
+    )

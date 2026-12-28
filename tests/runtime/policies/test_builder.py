@@ -1728,6 +1728,67 @@ def test_build_issues_one_read_and_one_tree_scan(
     assert len(executed) == (4 if preloaded else 7), [q[:80] for q in executed]
 
 
+async def test_a_build_whose_policies_read_no_usage_scans_no_spawn_tree(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    An engine holding only usage-free policies reads its row and root, not the tree.
+
+    Its policies still enforce, and the usage it reports is read on first use
+    from the same session-wide seed a tree load gives.
+    """
+    from omnigent.spec.types import FunctionPolicySpec, FunctionRef
+
+    parent = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, title=_sub_agent_title()
+    )
+    sibling = conversation_store.create_conversation(
+        kind="sub_agent", parent_conversation_id=parent.id, title=_sub_agent_title()
+    )
+    conversation_store.set_session_usage(parent.id, {"total_cost_usd": 0.10})
+    conversation_store.set_session_usage(child.id, {"total_cost_usd": 0.05})
+    conversation_store.set_session_usage(sibling.id, {"total_cost_usd": 0.03})
+    blocked_skills = FunctionPolicySpec(
+        name="blocked_skills",
+        on=None,
+        function=FunctionRef(
+            path="omnigent.policies.builtins.safety.block_skills",
+            arguments={"blocked": ["deploy"]},
+        ),
+    )
+    call = {"name": "Skill", "arguments": {"skill": "deploy"}}
+
+    with _count_sql(conversation_store) as statements:
+        engine = build_policy_engine(
+            spec=AgentSpec(spec_version=1, name="child"),
+            conversation_id=child.id,
+            conversation_store=conversation_store,
+            default_policies=[blocked_skills],
+        )
+        result = await engine.evaluate(
+            EvaluationContext(phase=Phase.TOOL_CALL, content=call, tool_name="Skill"),
+            read_only=True,
+        )
+
+    assert result.action == PolicyAction.DENY
+    executed = [" ".join(q.split()) for q in statements if not q.startswith("PRAGMA")]
+    assert [q for q in executed if "root_conversation_id = " in q] == [], executed
+    assert engine._root_conversation_id == parent.id
+    assert engine.usage["total_cost_usd"] == pytest.approx(0.18)
+
+
+def test_every_approval_guard_is_usage_free() -> None:
+    """Guards that every engine carries must not by themselves force the tree load."""
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.spec.types import FunctionPolicySpec
+
+    guards = [spec for spec in vars(builder_mod).values() if isinstance(spec, FunctionPolicySpec)]
+    assert len(guards) >= 8
+    paths = {guard.function.path if guard.function else None for guard in guards}
+    assert paths <= builder_mod._USAGE_FREE_POLICY_PATHS
+
+
 @pytest.mark.parametrize("agent_policy", [False, True], ids=["guards-only", "agent-policy"])
 def test_a_pi_ask_hook_call_reads_the_spawn_tree_only_with_a_policy(
     tmp_path: Path, conversation_store: SqlAlchemyConversationStore, agent_policy: bool
@@ -2322,12 +2383,13 @@ def test_recreated_conversation_is_summed_in_its_new_tree(
     )
 
 
-class _MutateOnTreeLoad:
-    """Store proxy that commits *hazard* the first time the tree is scanned.
+class _MutateBeforeFreshRead:
+    """Store proxy that commits *hazard* just before the builder's fresh read.
 
-    The builder reads the conversation, then scans the spawn tree. Anything
-    committed in between makes the earlier read stale — which is the window
-    the freshness refresh exists to close, whoever performed that read.
+    The builder reads the conversation, then scans the spawn tree, or re-reads
+    only the row and its root when no policy reads usage. Anything committed
+    in between makes the earlier read stale — which is the window the
+    freshness refresh exists to close, whoever performed that read.
     """
 
     def __init__(self, inner: object, hazard: Callable[[], None]) -> None:
@@ -2348,16 +2410,24 @@ class _MutateOnTreeLoad:
             self._hazard()
         return self._inner.list_spawn_tree_for_policy_page(*args, **kwargs)  # type: ignore[attr-defined]
 
+    def get_conversations(self, *args: object, **kwargs: object) -> object:
+        if not self._fired:
+            self._fired = True
+            self._hazard()
+        return self._inner.get_conversations(*args, **kwargs)  # type: ignore[attr-defined]
+
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
 
 
+@pytest.mark.parametrize("reads_usage", [True, False], ids=["tree", "no-tree"])
 @pytest.mark.parametrize("preloaded", [True, False], ids=["preload", "no-preload"])
 @pytest.mark.parametrize("hazard", ["switch", "delete"])
 def test_mid_build_change_fails_closed_on_every_provenance(
     conversation_store: SqlAlchemyConversationStore,
     preloaded: bool,
     hazard: str,
+    reads_usage: bool,
 ) -> None:
     """
     A change landing between the conversation read and the tree scan must
@@ -2392,7 +2462,7 @@ def test_mid_build_change_fails_closed_on_every_provenance(
 
         expected = "disappeared"
 
-    store = _MutateOnTreeLoad(conversation_store, _apply)
+    store = _MutateBeforeFreshRead(conversation_store, _apply)
     with pytest.raises(OmnigentError, match=expected):
         build_policy_engine(
             spec=AgentSpec(spec_version=1, name="x"),
@@ -2400,6 +2470,9 @@ def test_mid_build_change_fails_closed_on_every_provenance(
             conversation_store=store,  # type: ignore[arg-type]
             conversation=row if preloaded else None,
             expected_agent_id=agent_a,
+            default_policies=[make_fixed_function_policy_spec("reads_usage")]
+            if reads_usage
+            else None,
         )
 
 
@@ -2586,6 +2659,8 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
                 conversation_id=child.id,
                 conversation_store=_MutateDuringPaging(conversation_store),  # type: ignore[arg-type]
                 conversation=row if preload else None,
+                # Only an engine whose policies may read usage pages the tree.
+                default_policies=[make_fixed_function_policy_spec("reads_usage")],
             )
     finally:
         builder_mod._SUBTREE_USAGE_PAGE_SIZE = original_page_size
