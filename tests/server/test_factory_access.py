@@ -840,12 +840,16 @@ async def _receipt_project(
 
     class OwnerFlags(FeatureFlags):
         owner = ALICE if state == "owner-on" else BOB
+        deployment = True
 
         def enabled(self, feature: Feature) -> bool:
             return self.enabled_for(feature, current_user_id())
 
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
-            return feature is Feature.FACTORY and user_id == self.owner
+            return self.deployment and feature is Feature.FACTORY and user_id == self.owner
+
+        def may_be_enabled(self, feature: Feature) -> bool:
+            return self.deployment
 
     flags = "" if state == "gate-off" else OwnerFlags()
     app, _ = _app(db_uri, tmp_path, flags, conversation_store=store)
@@ -863,7 +867,8 @@ async def test_cleared_runner_receipt_reads_its_labels_as_a_current_read(
     runtime_init: None, db_uri: str, tmp_path: Path
 ) -> None:
     """A placement locks the receipt and startup labels it decides from, so a MySQL
-    snapshot can't hide a start gone pending. Compiled for MySQL only: SQLite runs none."""
+    snapshot can't hide a start gone pending, and a drop locks the receipt it withdraws.
+    Compiled for MySQL only: SQLite runs none."""
     from sqlalchemy.dialects import mysql
     from sqlalchemy.orm import Session
 
@@ -885,10 +890,13 @@ async def test_cleared_runner_receipt_reads_its_labels_as_a_current_read(
     sa.event.listen(Session, "do_orm_execute", record_receipt_read)
     try:
         store.set_host_id(session_id, host_id, "/work")
+        assert has_cleared_runner_receipt(store.get_conversation(session_id))
+        store.replace_runner_id(session_id, "r" * 32)
+        store.clear_runner_id(session_id, withdraw_receipt=True)
     finally:
         sa.event.remove(Session, "do_orm_execute", record_receipt_read)
-    assert reads and all(sql.endswith("FOR UPDATE") for sql in reads), reads
-    assert has_cleared_runner_receipt(store.get_conversation(session_id))
+    assert len(reads) == 2 and all(sql.endswith("FOR UPDATE") for sql in reads), reads
+    assert not has_cleared_runner_receipt(store.get_conversation(session_id))
 
 
 @pytest.mark.asyncio
@@ -922,7 +930,7 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         created = site(
             "create",
             lambda: store.create_conversation(
-                project_id=project_id, host_id=host_id, workspace="/work/a"
+                project_id=project_id, host_id=host_id, workspace="/work/a", fence_project=True
             ),
         )
         site("set_host_id", lambda: store.set_host_id(created.id, host_id, "/work/b"))
@@ -998,28 +1006,34 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         writes = [sql for sql in ours[name] if sql.startswith("INSERT INTO conversation_labels")]
         # With the owner's flag on, each site writes its receipt in its own transaction.
         assert len(writes) == (1 if state == "owner-on" else 0), name
-        # Each site may add one projects primary-key read on its own connection.
+        # Each site adds one projects primary-key read on its own connection; fenced
+        # creation reuses the project row its fence locked.
         (project_read,) = [sql for sql in ours[name] if "FROM projects" in sql]
         assert project_read.endswith("WHERE projects.workspace_id = ? AND projects.id = ?")
         if state == "owner-off":
-            assert [sql for sql in ours[name] if sql != project_read] == main[name], name
+            added = [] if name == "create" else [project_read]
+            assert [sql for sql in ours[name] if sql not in added] == main[name], name
     withdrawing = {"rollback_runner_reassignment", "rollback_profiled_host", "clear_host_binding"}
     for name in ours.keys() - {*sites, *unread}:
-        # A bind writes as on main. A rollback or host clear that drops the session's runner
-        # withdraws with the gate on, whatever the owner's flag, and reads no project row.
+        # A bind writes as on main. With the gate on, whatever the owner's flag, a rollback or
+        # host clear that drops the session's runner locks its receipt label, reads no project
+        # row, and writes only over a live receipt; the profiled rollback finds one withdrawn.
         if state == "gate-off" or name not in withdrawing:
             assert ours[name] == main[name], name
             continue
-        withdrawn = [s for s in ours[name] if s.startswith("INSERT INTO conversation_labels")]
-        assert len(withdrawn) == 1, name
-        assert [sql for sql in ours[name] if sql not in withdrawn] == main[name], name
-    # The last rollback withdrew the receipt; clearing the already-empty binding keeps it so.
+        added = list(ours[name])
+        for sql in main[name]:
+            added.remove(sql)
+        live = state == "owner-on" and name != "rollback_profiled_host"
+        assert [sql.split()[0] for sql in added] == ["SELECT", *["INSERT"] * live], name
+        assert added[0].startswith("SELECT conversation_labels"), name
+    # A rollback withdrew the receipt; clearing the already-empty binding keeps it so.
     receipted = store.get_conversation(session_id)
     assert not has_cleared_runner_receipt(receipted)
     assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in store.get_conversation(main_session).labels
     if state != "owner-on":
-        withdrawn_label = None if state == "gate-off" else ""
-        assert receipted.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY) == withdrawn_label
+        # None was recorded, so no drop wrote one.
+        assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in receipted.labels
         return
     # A receipt from while the owner's flag and the project's opt-in were on is withdrawn
     # with either off, so it stays invalid once that is back on.
@@ -1140,7 +1154,8 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
         assert has_cleared_runner_receipt(unbound) and current.runner_id is None
         assert (current.host_id, current.workspace) == (host_id, unbound.workspace)
         assert not has_cleared_runner_receipt(current)
-    # One that never held a receipt is marked too, so a later placement records none.
+    # A drop writes only over a receipt, so one that never held one is left unmarked and
+    # a later placement records one: a known limit, though its runner may be live.
     unplaced = store.create_conversation(project_id=project_id)
     previous = store.bind_profiled_host(
         *(unplaced.id, host_id, "/w/u", _ACCEPTED_PROFILE), runner_id="u" * 32
@@ -1148,9 +1163,9 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
     assert store.rollback_profiled_host(
         previous, expected_host_id=host_id, expected_runner_id="u" * 32
     )
+    assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in store.get_conversation(unplaced.id).labels
     store.set_host_id(unplaced.id, host_id, "/w/u")
-    assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in unplaced.labels
-    assert not has_cleared_runner_receipt(store.get_conversation(unplaced.id))
+    assert has_cleared_runner_receipt(store.get_conversation(unplaced.id))
     # A host clear drops its runner unstopped, so placing the session back records none;
     # one without a runner keeps recording.
     moved = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/m")
@@ -1190,9 +1205,17 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
     register_test_runner(app, "f" * 32, owner=ALICE)
     rejecting = SimpleNamespace(post=AsyncMock(return_value=httpx.Response(409)))
     monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=rejecting))
-    # Without a profile catalog, and with one whose providers manage no profiles.
-    for catalog in (None, SandboxProfileCatalog(store, None, HostStore(db_uri))):
-        app.state.sandbox_profiles = catalog
+    flags = app.state.feature_flags
+    catalog = SandboxProfileCatalog(store, None, HostStore(db_uri))
+    # Without a profile catalog, with one whose providers manage no profiles, and with the
+    # owner's flag or the deployment gate turned off for the bind and its refusal.
+    for profiles, off in (
+        (None, {}),
+        (catalog, {}),
+        (None, {"owner": BOB}),
+        (None, {"deployment": False}),
+    ):
+        app.state.sandbox_profiles = profiles
         async with _client(app) as client:
             refused_id = (await create_test_agent(client, user=ALICE))["_session_id"]
             store.set_conversation_project(refused_id, project_id)
@@ -1200,6 +1223,8 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
             snapshot = {"runtime_config": {}, "harness": "claude-sdk"}
             save_inference_snapshot(db_uri, refused_id, snapshot)
             assert has_cleared_runner_receipt(store.get_conversation(refused_id))
+            for name, value in off.items():
+                setattr(flags, name, value)
             response = await client.patch(
                 f"/v1/sessions/{refused_id}", json={"runner_id": "f" * 32}, headers=AS_ALICE
             )
@@ -1207,13 +1232,16 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
             emptied = await client.patch(
                 f"/v1/sessions/{refused_id}", json={"runner_id": ""}, headers=AS_ALICE
             )
+            flags.owner, flags.deployment = ALICE, True
         assert response.status_code == 503, response.text
         assert "saved inference configuration" in response.text
         assert emptied.status_code == 200, emptied.text
         refused = store.get_conversation(refused_id)
         assert refused.runner_id is None and refused.host_id == host_id
-        assert refused.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == ""
-    assert rejecting.post.await_count == 2
+        # With the gate off the refusal reads and writes as on main, so the receipt matches
+        # again once it's back on: the accepted stale case.
+        assert has_cleared_runner_receipt(refused) == ("deployment" in off)
+    assert rejecting.post.await_count == 4
     # A refused sandbox move releases its claim on the restored host without a receipt.
     app.state.sandbox_profiles = None
     async with _client(app) as client:

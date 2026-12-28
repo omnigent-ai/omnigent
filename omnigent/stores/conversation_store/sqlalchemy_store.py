@@ -891,19 +891,20 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
     return {key: value[:LABEL_VALUE_MAX_LEN] for key, value in updates.items()}
 
 
-def _session_project_reader(session: Session) -> Callable[[str], Project | None]:
-    """Read a project row on the caller's own *session*."""
+def _session_project_reader(
+    session: Session, locked: SqlProject | None = None
+) -> Callable[[str], Project | None]:
+    """Read a project row on the caller's own *session*, reusing a row it already *locked*."""
 
     def read_project(project_id: str) -> Project | None:
-        row = session.get(SqlProject, (current_workspace_id(), project_id))
+        row = (
+            locked
+            if locked is not None and locked.id == project_id
+            else session.get(SqlProject, (current_workspace_id(), project_id))
+        )
         return project_entity(row) if row is not None else None
 
     return read_project
-
-
-def _withdraw_receipt(labels: Session, conversation_id: str) -> None:
-    """Mark a session's receipt withdrawn, recorded or not; only an explicit clear records one."""
-    _upsert_labels(labels, conversation_id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""}, now_epoch())
 
 
 # Why a Factory bind is refused: cleanup archived the session, or its binding changed.
@@ -2566,8 +2567,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
             def insert_metadata(meta_sess: Session) -> SqlConversationMetadata:
-                if fence_project:
+                locked = (
                     require_project_for_filing(meta_sess, project_id, fence_project=fence_project)
+                    if fence_project
+                    else None
+                )
                 lock_host_for_binding(meta_sess, host_id)
                 previous = (
                     meta_sess.get(SqlConversationMetadata, (current_workspace_id(), new_id))
@@ -2597,7 +2601,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     side_chat_parent_id=side_chat_parent_id,
                 )
                 meta_sess.add(meta)
-                receipt = self._record_cleared_runner_receipt(meta_sess, meta)
+                receipt = self._record_cleared_runner_receipt(meta_sess, meta, project=locked)
                 if receipt is not None:
                     creation_labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] = receipt
                 return meta
@@ -8900,19 +8904,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         return resolve(conversation, _session_project_reader(session))
 
     def _record_cleared_runner_receipt(
-        self, metadata: Session, meta: SqlConversationMetadata, *, explicit_clear: bool = False
+        self,
+        metadata: Session,
+        meta: SqlConversationMetadata,
+        *,
+        explicit_clear: bool = False,
+        project: SqlProject | None = None,
     ) -> str | None:
         """Record in the caller's transaction that this host binding has no runner.
 
         Only a project-filed, host-bound session without a runner needs the receipt; others
         skip the project read. Non-explicit writers keep a withdrawn receipt or a pending start.
 
+        :param project: The session's project row the transaction already locked, reused.
         :returns: The receipt value written, or ``None`` when none was.
         """
         if (
             meta.host_id is None
             or meta.runner_id is not None
-            or not self._keeps_cleared_runner_receipts(metadata, meta)
+            or not self._keeps_cleared_runner_receipts(metadata, meta, project)
         ):
             return None
         with self._profile_label_session(
@@ -8939,24 +8949,24 @@ class SqlAlchemyConversationStore(ConversationStore):
             return value
 
     def _keeps_cleared_runner_receipts(
-        self, metadata: Session, meta: SqlConversationMetadata
+        self, metadata: Session, meta: SqlConversationMetadata, project: SqlProject | None
     ) -> bool:
         """Whether the session's project keeps receipts; an unfiled session skips the read."""
         enabled = self.cleared_runner_receipts_enabled
         return (
             enabled is not None
             and meta.project_id is not None
-            and enabled(meta.project_id, _session_project_reader(metadata))
+            and enabled(meta.project_id, _session_project_reader(metadata, project))
         )
 
     def _withdraw_cleared_runner_receipt(
         self, metadata: Session, meta: SqlConversationMetadata
     ) -> None:
-        """Withdraw the receipt as a write drops a runner that may still be live.
+        """Withdraw a live receipt as a write drops a runner that may still be live.
 
         A filed session may hold one from while its owner and project kept receipts, so only
-        the deployment gate skips this. Split stores commit the withdraw first, so a failed
-        unbind leaves the runner bound.
+        the deployment gate skips the locked read; it writes only over a live receipt. Split
+        stores commit the withdraw first, so a failed unbind leaves the runner bound.
         """
         may_be_enabled = self.cleared_runner_receipts_may_be_enabled
         if meta.project_id is None or may_be_enabled is None or not may_be_enabled():
@@ -8964,7 +8974,13 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._profile_label_session(
             metadata, operation="withdraw_cleared_runner_receipt"
         ) as labels:
-            _withdraw_receipt(labels, meta.id)
+            stored = _fetch_labels(
+                labels, meta.id, keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,), for_update=True
+            )
+            if is_live_cleared_runner_receipt(stored.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)):
+                _upsert_labels(
+                    labels, meta.id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""}, now_epoch()
+                )
 
     @contextmanager
     def _runner_binding_scope(
@@ -9475,8 +9491,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")
-            # Only clearing a bound runner overrides a withdrawn receipt or a pending start.
-            cleared = meta.runner_id is not None
+            from omnigent.server.managed_hosts import is_move_claim
+
+            # Only clearing a real runner, not a move's claim, overrides a withdrawn receipt
+            # or a pending start.
+            cleared = meta.runner_id is not None and not is_move_claim(meta.runner_id)
             _bind_runner(meta, None)
             if withdraw_receipt:
                 self._withdraw_cleared_runner_receipt(session, meta)
