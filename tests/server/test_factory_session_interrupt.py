@@ -282,9 +282,9 @@ async def test_lead_interrupt_matches_a_persons_stop(
     published = []
     publish = session_stream.publish
 
-    def record_publish(session_id, event):
+    def record_publish(session_id, event, **kwargs):
         published.append((session_id, event.get("type")))
-        return publish(session_id, event)
+        return publish(session_id, event, **kwargs)
 
     monkeypatch.setattr(session_stream, "publish", record_publish)
     source = lead[ORCHESTRATION_SOURCE_HEADER]
