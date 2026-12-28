@@ -275,7 +275,7 @@ async def parent_runner(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Simple
     """The parent's runner behind a fake transport, recording each status it is sent."""
     runner = SimpleNamespace(
         online={_RUNNER},
-        capabilities={subagent_work.CAP_PROVISIONAL_SUBAGENT_FAILURE},
+        capabilities={"provisional_subagent_failure"},
         answer={"status_code": 204},
         received=[],
     )

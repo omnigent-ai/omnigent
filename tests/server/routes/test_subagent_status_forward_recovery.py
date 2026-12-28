@@ -9,6 +9,7 @@ the parent never receives the child result.
 
 from __future__ import annotations
 
+import json
 import types
 from typing import Any
 
@@ -574,17 +575,20 @@ def test_runner_owner_uses_the_launch_session_and_not_colocated_children() -> No
     assert _runner_owner_from_bound_sessions(store, "separate-runner") is None
 
 
-_MISSING_PARENT_INBOX = _RunnerForwardResult(
-    status_code=503,
-    body='{"error": "subagent_delivery_not_confirmed", "reason": "missing_parent_inbox"}',
-)
-
-
 @pytest.mark.parametrize(
     ("parent_runner_answer", "kept_for_recovery"),
     [
-        (_RunnerForwardResult(status_code=204, body=""), False),
-        (_MISSING_PARENT_INBOX, False),
+        ({"status_code": 204}, False),
+        (
+            {
+                "status_code": 503,
+                "json": {
+                    "error": "subagent_delivery_not_confirmed",
+                    "reason": "missing_parent_inbox",
+                },
+            },
+            False,
+        ),
         (None, True),
     ],
 )
@@ -592,7 +596,7 @@ _MISSING_PARENT_INBOX = _RunnerForwardResult(
 async def test_launch_failure_reaches_the_parent_when_the_child_runner_cannot(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    parent_runner_answer: _RunnerForwardResult | None,
+    parent_runner_answer: dict[str, Any] | None,
     kept_for_recovery: bool,
     prior_dispatch: str | None,
 ) -> None:
@@ -607,6 +611,8 @@ async def test_launch_failure_reaches_the_parent_when_the_child_runner_cannot(
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.create_conversation()
     child = store.create_conversation(kind="sub_agent", parent_conversation_id=parent.id)
+    store.set_runner_id(parent.id, "runner-parent")
+    store.set_runner_id(child.id, "runner-child")
     if prior_dispatch is not None:
         labels = {subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY: "subagent_prior"}
         if prior_dispatch == "delivered":
@@ -614,25 +620,43 @@ async def test_launch_failure_reaches_the_parent_when_the_child_runner_cannot(
         store.set_labels(child.id, labels)
     delivered: list[dict[str, Any]] = []
 
-    async def child_runner(*_args: Any, **_kwargs: Any) -> None:
-        return None
+    def child_runner(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("child runner unreachable", request=request)
 
-    async def parent_runner(_child: Any, _parent: Any, _router: Any, data: Any, **_kwargs: Any):
-        delivered.append(dict(data))
-        return parent_runner_answer
+    def parent_runner(request: httpx.Request) -> httpx.Response:
+        delivered.append(json.loads(request.content))
+        if parent_runner_answer is None:
+            raise httpx.ConnectError("parent runner unreachable", request=request)
+        return httpx.Response(**parent_runner_answer)
 
-    monkeypatch.setattr(orchestration, "_forward_session_change_to_runner", child_runner)
-    monkeypatch.setattr(orchestration, "_post_subagent_status_to_parent_runner", parent_runner)
+    router = types.SimpleNamespace(runner_is_online=lambda runner_id: runner_id == "runner-parent")
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(child_runner), base_url="http://child-runner"
+        ) as child_client,
+        httpx.AsyncClient(
+            transport=httpx.MockTransport(parent_runner), base_url="http://parent-runner"
+        ) as parent_client,
+    ):
 
-    await orchestration._forward_native_subagent_terminal_failure(
-        child.id,
-        store.get_conversation(child.id),
-        ErrorData(source="execution", code="workspace_missing", message="Workspace gone."),
-        None,
-        store,
-    )
+        async def resolve(session_id: str, *_args: Any, **_kwargs: Any) -> httpx.AsyncClient:
+            return parent_client if session_id == parent.id else child_client
 
-    assert delivered == [{"status": "failed", "output": "Workspace gone."}]
+        monkeypatch.setattr(sessions_mod, "_get_runner_client", resolve)
+        await orchestration._forward_native_subagent_terminal_failure(
+            child.id,
+            store.get_conversation(child.id),
+            ErrorData(source="execution", code="workspace_missing", message="Workspace gone."),
+            router,
+            store,
+        )
+
+    assert delivered == [
+        {
+            "type": "external_session_status",
+            "data": {"status": "failed", "output": "Workspace gone."},
+        }
+    ]
     dispatch_id = subagent_work.undelivered_subagent_dispatch_id(
         store.get_conversation(child.id).labels
     )
