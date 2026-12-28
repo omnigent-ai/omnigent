@@ -292,6 +292,29 @@ def test_cap_document_history_parses_once_and_reuses_retained_json(
     assert serialized_bytes < 4096
 
 
+def test_cap_document_history_bounds_media_type_label(monkeypatch: pytest.MonkeyPatch) -> None:
+    document = _pdf_document(1024)
+    document["source"]["media_type"] = "\U0001f642" * (2 * MAX_TOOL_OUTPUT_BYTES)
+    output = json.dumps([{"type": "text", "text": "read"}, document], ensure_ascii=False)
+    original_dumps = json.dumps
+    serialized_bytes = 0
+
+    def counting_dumps(value: object, *args: Any, **kwargs: Any) -> str:
+        nonlocal serialized_bytes
+        serialized = original_dumps(value, *args, **kwargs)
+        serialized_bytes += len(serialized.encode("utf-8"))
+        return serialized
+
+    monkeypatch.setattr(json, "dumps", counting_dumps)
+    capped = cap_tool_output(output)
+
+    assert tool_result_content_blocks(capped).blocks == [
+        {"type": "text", "text": "read"},
+        {"type": "text", "text": document_omitted_placeholder(None)},
+    ]
+    assert serialized_bytes < 4096
+
+
 def test_cap_long_array_stops_scanning_for_documents(monkeypatch: pytest.MonkeyPatch) -> None:
     output = json.dumps([{"type": "text", "text": "x" * 1024}] * 4096 + [_pdf_document(1024)])
     original_raw_decode = json.JSONDecoder.raw_decode
