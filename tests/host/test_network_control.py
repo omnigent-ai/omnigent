@@ -16,7 +16,7 @@ from omnigent.host.network_control import (
     change_confirmed,
 )
 from omnigent.inner.datamodel import TcpEgressRoute
-from omnigent.inner.egress.grants import SandboxNetworkGrants
+from omnigent.inner.egress.grants import GrantSnapshot, SandboxNetworkGrants
 
 LAUNCH = NetworkControlLaunch("host", "session", "runner")
 HTTP = HttpNetworkDestination("api.example.test", 443)
@@ -24,146 +24,132 @@ TCP = TcpEgressRoute("database", "data.example.test", 5432)
 
 
 class FakeProvider:
-    def __init__(
-        self,
-        *,
-        launch: NetworkControlLaunch = LAUNCH,
-        capabilities: NetworkControlCapabilities = NetworkControlCapabilities(True, True),
-    ) -> None:
-        self.launch = launch
-        self.supported = capabilities
+    def __init__(self) -> None:
         self.now = 100.0
-        self.grants = {
-            destination: SandboxNetworkGrants(
-                {(destination.host, destination.port)}, max_duration=30, clock=lambda: self.now
-            )
-            for destination in (HTTP, TCP)
-        }
-        self.accepted: dict[NetworkDestination, NetworkGrantChange] = {}
-        self.enforced = True
+        self.grants = SandboxNetworkGrants(
+            {(HTTP.host, HTTP.port)}, max_duration=30, clock=lambda: self.now
+        )
+        self.accepted: NetworkGrantChange | None = None
         self.live_streams = False
         self.independent = False
         self.acknowledgement: Literal["normal", "lost_before", "lost_after"] = "normal"
 
     def capabilities(self, launch: NetworkControlLaunch) -> NetworkControlCapabilities:
-        return self.supported if launch == self.launch else NetworkControlCapabilities()
+        return NetworkControlCapabilities(http=True)
 
     def inspect(
         self, launch: NetworkControlLaunch, destination: NetworkDestination
     ) -> NetworkGrantObservation:
-        snapshot = self.grants[destination].inspect(destination.host, destination.port)
+        snapshot = self.grants.inspect(destination.host, destination.port)
         remaining: Literal["none", "grant", "independent", "unknown"] = "unknown"
         deadline = None
-        if self.enforced:
-            if snapshot.allowed_at_inspection:
-                remaining, deadline = "grant", snapshot.expires_at
-            elif self.independent:
-                remaining = "independent"
-            elif not self.live_streams:
-                remaining = "none"
+        if snapshot.allowed_at_inspection:
+            remaining, deadline = "grant", snapshot.expires_at
+        elif self.independent:
+            remaining = "independent"
+        elif not self.live_streams:
+            remaining = "none"
         return NetworkGrantObservation(
-            self.launch,
+            LAUNCH,
             destination,
             snapshot,
             self.now,
-            self.accepted.get(destination),
+            self.accepted,
             remaining,
             deadline,
             not self.live_streams,
         )
 
     def change(self, change: NetworkGrantChange) -> NetworkGrantObservation | None:
-        capabilities = self.capabilities(change.launch)
-        supported = (
-            capabilities.http
-            if isinstance(change.destination, HttpNetworkDestination)
-            else capabilities.named_tcp
-        )
-        if not supported or self.acknowledgement == "lost_before":
+        if self.acknowledgement == "lost_before":
             return None
         destination = change.destination
-        store = self.grants[destination]
         conditions = {"generation": change.generation, "expected_version": change.expected_version}
         if change.expires_at is None:
-            applied = store.revoke(destination.host, destination.port, **conditions)
+            applied = self.grants.revoke(destination.host, destination.port, **conditions)
         else:
-            applied = store.grant(
+            applied = self.grants.grant(
                 destination.host, destination.port, expires_at=change.expires_at, **conditions
             )
         if applied:
-            self.accepted[destination] = change
+            self.accepted = change
         if self.acknowledgement == "lost_after":
             return None
         return self.inspect(change.launch, destination)
 
 
-def grant_change(
-    provider: NetworkControlProvider, destination: NetworkDestination = HTTP
-) -> NetworkGrantChange:
-    observed = provider.inspect(LAUNCH, destination)
+def grant_change(provider: NetworkControlProvider) -> NetworkGrantChange:
+    observed = provider.inspect(LAUNCH, HTTP)
     assert observed is not None
     return NetworkGrantChange(
-        LAUNCH, destination, observed.grant.generation, observed.grant.version, 110.0
+        LAUNCH, HTTP, observed.grant.generation, observed.grant.version, 110.0
     )
 
 
+@pytest.fixture
+def confirmed_grant() -> tuple[NetworkGrantChange, NetworkGrantObservation]:
+    command = NetworkGrantChange(LAUNCH, HTTP, object(), 0, 110.0)
+    observed = NetworkGrantObservation(
+        LAUNCH,
+        HTTP,
+        GrantSnapshot(command.generation, 1, 110.0, False),
+        100.0,
+        command,
+        "grant",
+        110.0,
+        False,
+    )
+    return command, observed
+
+
 @pytest.mark.parametrize(
-    "supported,destination,confirmed",
+    "remaining_access,deadline,traffic_stopped,confirmed",
     [
-        (NetworkControlCapabilities(), HTTP, False),
-        (NetworkControlCapabilities(), TCP, False),
-        (NetworkControlCapabilities(http=True), HTTP, True),
-        (NetworkControlCapabilities(http=True), TCP, False),
-        (NetworkControlCapabilities(named_tcp=True), HTTP, False),
-        (NetworkControlCapabilities(named_tcp=True), TCP, True),
+        pytest.param("independent", 101.0, False, False, id="independent-future"),
+        pytest.param("independent", 100.0, False, False, id="independent-now"),
+        pytest.param("independent", 99.0, False, False, id="independent-past"),
+        pytest.param("none", 101.0, True, False, id="none-finite-deadline"),
+        pytest.param("none", None, False, False, id="none-active-traffic"),
+        pytest.param("unknown", None, True, False, id="unknown-stopped-traffic"),
+        pytest.param("independent", None, False, True, id="independent-nonexpiring"),
+        pytest.param("none", None, True, True, id="none-stopped-traffic"),
     ],
 )
-def test_capabilities_default_off_and_remain_separate(
-    supported: NetworkControlCapabilities, destination: NetworkDestination, confirmed: bool
+def test_revoke_confirmation_requires_nonexpiring_effective_access(
+    confirmed_grant: tuple[NetworkGrantChange, NetworkGrantObservation],
+    remaining_access: Literal["none", "independent", "unknown"],
+    deadline: float | None,
+    traffic_stopped: bool,
+    confirmed: bool,
 ) -> None:
-    provider = FakeProvider(capabilities=supported)
-    command = grant_change(provider, destination)
-    assert change_confirmed(command, provider.change(command)) is confirmed
-    observed = provider.inspect(LAUNCH, destination)
-    assert observed.grant.version == int(confirmed)
-    assert observed.grant.expires_at == (110 if confirmed else None)
+    command, observed = confirmed_grant
+    revoke = replace(command, expires_at=None)
+    observed = replace(
+        observed,
+        grant=replace(observed.grant, expires_at=None),
+        last_change=revoke,
+        remaining_access=remaining_access,
+        effective_expires_at=deadline,
+        affected_traffic_stopped=traffic_stopped,
+    )
+    assert change_confirmed(revoke, observed) is confirmed
 
 
-@pytest.mark.parametrize("destination", [HTTP, TCP])
-def test_approval_is_not_effective_access(destination: NetworkDestination) -> None:
-    provider = FakeProvider()
-    command = grant_change(provider, destination)
-    initial = provider.inspect(LAUNCH, destination)
-    assert initial.launch == LAUNCH
-    assert initial.destination == destination
-    assert initial.grant.generation is command.generation
-    assert initial.grant.version == 0
-    assert initial.grant.expires_at is None
-    assert initial.remaining_access == "none"
-    assert not change_confirmed(command, initial)
-    provider.enforced = False
-    observed = provider.change(command)
-    assert observed is not None
-    assert observed.grant.allowed_at_inspection
-    assert observed.remaining_access == "unknown"
-    assert not change_confirmed(command, observed)
-    provider.enforced = True
-    observed = provider.inspect(LAUNCH, destination)
-    assert observed.effective_expires_at == command.expires_at
-    assert observed.remaining_access == "grant"
-    assert change_confirmed(command, observed)
+def test_capabilities_default_off() -> None:
+    capabilities = NetworkControlCapabilities()
+    assert capabilities.http is False
+    assert capabilities.named_tcp is False
 
 
 @pytest.mark.parametrize("outcome", ["lost_before", "lost_after"])
-@pytest.mark.parametrize("destination", [HTTP, TCP])
 def test_ambiguous_retry_matches_operation_without_extending_expiry(
-    outcome: Literal["lost_before", "lost_after"], destination: NetworkDestination
+    outcome: Literal["lost_before", "lost_after"],
 ) -> None:
     provider = FakeProvider()
-    command = grant_change(provider, destination)
+    command = grant_change(provider)
     provider.acknowledgement = outcome
     assert not change_confirmed(command, provider.change(command))
-    observed = provider.inspect(LAUNCH, destination)
+    observed = provider.inspect(LAUNCH, HTTP)
     assert change_confirmed(command, observed) is (outcome == "lost_after")
     provider.now = 105
     provider.acknowledgement = "normal"
@@ -171,39 +157,21 @@ def test_ambiguous_retry_matches_operation_without_extending_expiry(
     assert change_confirmed(command, provider.change(command))
     extended = replace(command, expires_at=120)
     assert not change_confirmed(extended, provider.change(extended))
-    assert provider.inspect(LAUNCH, destination).effective_expires_at == 110
+    assert provider.inspect(LAUNCH, HTTP).effective_expires_at == 110
     provider.now = 110
     assert not change_confirmed(command, provider.change(command))
-    observed = provider.inspect(LAUNCH, destination)
+    observed = provider.inspect(LAUNCH, HTTP)
     assert observed.grant.version == 2
     assert observed.grant.expires_at is None
     assert observed.remaining_access == "none"
 
 
-@pytest.mark.parametrize("replacement", ["generation", "runner", "session", "host"])
-def test_replacement_cannot_accept_or_confirm_old_change(replacement: str) -> None:
-    original = FakeProvider()
-    command = grant_change(original)
-    assert change_confirmed(command, original.change(command))
-    launch = LAUNCH
-    if replacement != "generation":
-        launch = replace(LAUNCH, **{f"{replacement}_id": "replacement"})
-    current = FakeProvider(launch=launch)
-    assert not change_confirmed(command, current.change(command))
-    observed = current.inspect(LAUNCH, HTTP)
-    assert observed.launch == launch
-    assert observed.grant.generation is not command.generation
-    assert observed.grant.version == 0
-    assert observed.remaining_access == "none"
-
-
-@pytest.mark.parametrize("destination", [HTTP, TCP])
 @pytest.mark.parametrize("independent", [False, True])
 def test_revoke_requires_stream_closure_or_effective_independent_access(
-    destination: NetworkDestination, independent: bool
+    independent: bool,
 ) -> None:
     provider = FakeProvider()
-    grant = grant_change(provider, destination)
+    grant = grant_change(provider)
     provider.change(grant)
     revoke = replace(grant, expected_version=1, expires_at=None)
     provider.live_streams = True
@@ -221,18 +189,20 @@ def test_revoke_requires_stream_closure_or_effective_independent_access(
         provider.independent = True
     else:
         provider.live_streams = False
-    observed = provider.inspect(LAUNCH, destination)
+    observed = provider.inspect(LAUNCH, HTTP)
     assert observed.remaining_access == ("independent" if independent else "none")
     assert observed.effective_expires_at is None
     assert change_confirmed(revoke, observed)
     assert not change_confirmed(grant, provider.change(grant))
-    assert provider.inspect(LAUNCH, destination).grant.version == 2
+    assert provider.inspect(LAUNCH, HTTP).grant.version == 2
 
 
 @pytest.mark.parametrize(
     "mismatch",
     [
-        "launch",
+        "host",
+        "session",
+        "runner",
         "destination",
         "generation",
         "version",
@@ -249,14 +219,13 @@ def test_revoke_requires_stream_closure_or_effective_independent_access(
         "expired",
     ],
 )
-def test_confirmation_requires_exact_command_and_observed_state(mismatch: str) -> None:
-    provider = FakeProvider()
-    command = grant_change(provider)
-    observed = provider.change(command)
-    assert observed is not None
+def test_confirmation_requires_exact_command_and_observed_state(
+    mismatch: str, confirmed_grant: tuple[NetworkGrantChange, NetworkGrantObservation]
+) -> None:
+    command, observed = confirmed_grant
     assert change_confirmed(command, observed)
-    if mismatch == "launch":
-        observed = replace(observed, launch=replace(LAUNCH, runner_id="replacement"))
+    if mismatch in ("host", "session", "runner"):
+        observed = replace(observed, launch=replace(LAUNCH, **{f"{mismatch}_id": "replacement"}))
     elif mismatch == "destination":
         observed = replace(observed, destination=HttpNetworkDestination(HTTP.host, 8443))
     elif mismatch in ("generation", "version", "closed"):

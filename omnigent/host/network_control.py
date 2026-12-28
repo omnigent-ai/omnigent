@@ -66,8 +66,8 @@ class NetworkGrantObservation:
     ``grant`` is the approval gate's snapshot, not proof of effective access.
     All times are local to the observing host. ``effective_expires_at`` bounds
     enforced grant access; None also represents unbounded independent access.
-    ``independent`` means all remaining access is confirmed under another bound
-    policy, without this grant. ``unknown`` never confirms a change.
+    ``independent`` means all remaining access is confirmed under another
+    nonexpiring bound policy, without this grant. ``unknown`` never confirms a change.
     """
 
     launch: NetworkControlLaunch
@@ -138,8 +138,7 @@ def change_confirmed(change: NetworkGrantChange, observed: NetworkGrantObservati
             and observed.effective_expires_at == change.expires_at
             and observed.observed_at < change.expires_at
         )
-    return observed.remaining_access == "independent" or (
-        observed.remaining_access == "none"
-        and observed.effective_expires_at is None
-        and observed.affected_traffic_stopped
+    return observed.effective_expires_at is None and (
+        observed.remaining_access == "independent"
+        or (observed.remaining_access == "none" and observed.affected_traffic_stopped)
     )
