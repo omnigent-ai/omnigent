@@ -3462,48 +3462,97 @@ async def test_an_editor_cannot_write_an_owner_only_label_under_another_spelling
     assert store.get_labels(session_id, (canonical,)) == before
 
 
-async def test_an_owner_cannot_rewrite_a_stored_owner_only_label_under_an_alias(
+async def test_an_owners_alias_write_updates_the_stored_owner_only_label(
     creator_client, auth_app, db_uri, monkeypatch
 ):
-    """A stored owner-only label keeps its spelling: on a case- and accent-insensitive column the
-    owner's alias write is refused, and elsewhere it is a separate key that leaves the label be."""
+    """An owner's accented alias of a stored owner-only label is an ordinary upsert: on a case-
+    and accent-insensitive column it updates the stored row, and elsewhere it is a separate key."""
     label = "omnigent.codex_native.approval_mode"
+    alias = "omnigent.códex_native.approval_mode"
     creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
     session_id = creator["session_id"]
     store = SqlAlchemyConversationStore(db_uri)
     store.set_labels(session_id, {label: "approve-for-me"})
     by_owner = await creator_client.patch(
         f"/v1/sessions/{session_id}",
-        json={"labels": {"omnigent.códex_native.approval_mode": "full-access"}},
+        json={"labels": {alias: "full-access"}},
     )
-    assert store.get_labels(session_id, (label,)) == {label: "approve-for-me"}
+    assert by_owner.status_code == 200, by_owner.text
     if db_uri.startswith(("mysql", "mariadb")):
-        assert by_owner.status_code == 400, by_owner.text
+        assert store.get_labels(session_id, (label,)) == {label: "full-access"}
     else:
-        assert by_owner.status_code == 200, by_owner.text
+        assert store.get_labels(session_id, (label,)) == {label: "approve-for-me"}
+        assert store.get_labels(session_id, (alias,)) == {alias: "full-access"}
 
 
-def test_is_printable_ascii_refuses_the_characters_a_key_column_can_fold():
-    """Only printable ASCII keys are exact on every collation; stroked letters, marks and
-    zero-width or control characters are not."""
-    from omnigent.server.routes.sessions.routes_core import _is_printable_ascii
+async def test_an_owners_canonical_write_updates_a_stored_alias_row(
+    creator_client, auth_app, db_uri, monkeypatch
+):
+    """An owner's canonical write to an owner-only label updates a stored accented alias row on a
+    case- and accent-insensitive column; elsewhere the canonical key is a new row beside it."""
+    label = "omnigent.codex_native.approval_mode"
+    alias = "omnigent.códex_native.approval_mode"
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
+    session_id = creator["session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    # The creator's approval mode is written at creation; clear it so only the alias row exists.
+    store.delete_label(session_id, label)
+    store.set_labels(session_id, {alias: "approve-for-me"})
+    by_owner = await creator_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {label: "full-access"}},
+    )
+    assert by_owner.status_code == 200, by_owner.text
+    if db_uri.startswith(("mysql", "mariadb")):
+        assert store.get_labels(session_id, (label,)) == {alias: "full-access"}
+    else:
+        assert store.get_labels(session_id, (alias,)) == {alias: "approve-for-me"}
+        assert store.get_labels(session_id, (label,)) == {label: "full-access"}
 
-    assert _is_printable_ascii("omnigent.codex_native.approval_mode")
-    assert _is_printable_ascii(" ~")
-    for character in ("ł", "ø", "\u0640", "\u200b", "\u00ad", "\ufeff", "\ufe0f", "\x01", "\x7f"):
-        assert not _is_printable_ascii(f"omnigent.codex_native.approval{character}mode")
+
+@pytest.mark.parametrize(
+    ("key", "needs_owner"),
+    [
+        ("omnigent.codex_native.approval_mode", True),
+        ("OMNIGENT.CLAUDE_NATIVE.PERMISSION_MODE  ", True),
+        ("omnigent.codex_native.approval_mode_extra", False),
+        ("team.review_note", False),
+        ("équipe", True),
+        ("omnigent.codex_native.approvał_mode", True),
+        ("omnigent.codex_native.approval_mode\u200b", True),
+    ],
+    ids=[
+        "canonical",
+        "canonical-caps-and-padding",
+        "longer-ascii-key",
+        "ordinary-ascii-key",
+        "accented-key",
+        "stroked-l",
+        "zero-width-space",
+    ],
+)
+def test_label_key_needs_owner_is_decided_from_ascii_alone(key, needs_owner):
+    """Any non-ASCII key needs owner access before the database is asked; an ASCII key needs it
+    only when it is an owner-only label spelled in any case or with trailing spaces."""
+    from omnigent.server.routes.sessions.routes_core import _label_key_needs_owner
+
+    assert _label_key_needs_owner(key) is needs_owner
 
 
 @pytest.mark.parametrize(
     "alias",
-    ["omnigent.codex_native.approvał_mode", "omnigent.codex_native.approval_mode\u200b"],
-    ids=["stroked-l", "zero-width-space"],
+    [
+        "omnigent.codex_native.approvał_mode",
+        "omnigent.codex_native.approval_mode\u200b",
+        "équipe",
+    ],
+    ids=["stroked-l", "zero-width-space", "accented-label"],
 )
-async def test_an_editor_cannot_write_a_non_ascii_label_key_with_no_stored_row(
+async def test_an_editor_cannot_write_a_non_ascii_label_key(
     creator_client, auth_app, db_uri, monkeypatch, alias
 ):
-    """An editor's non-ASCII key that the key column folds onto an owner-only label is refused
-    with 400, and no row is written under it."""
+    """An editor's non-ASCII label key is refused with 403 by the owner check, whether or not the
+    key column would fold it onto an owner-only label, and no row is written under it."""
     canonical = "omnigent.codex_native.approval_mode"
     creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
     session_id = creator["session_id"]
@@ -3517,8 +3566,52 @@ async def test_an_editor_cannot_write_a_non_ascii_label_key_with_no_stored_row(
         json={"labels": {alias: "full-access"}},
         headers={"X-Forwarded-Email": "bob"},
     )
-    assert by_editor.status_code == 400, by_editor.text
+    assert by_editor.status_code == 403, by_editor.text
     assert store.get_labels(session_id, (canonical, alias)) == {}
+
+
+@pytest.mark.parametrize(
+    ("key_length", "status"),
+    [(128, 200), (129, 400)],
+    ids=["at-column-width", "one-over-column-width"],
+)
+async def test_an_owner_label_key_is_bounded_by_the_key_column_width(
+    creator_client, auth_app, db_uri, monkeypatch, key_length, status
+):
+    """A label key longer than the key column is refused with 400 before any key check runs;
+    a key that fits the column is written as usual."""
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
+    session_id = creator["session_id"]
+    key = "team." + "k" * (key_length - len("team."))
+    by_owner = await creator_client.patch(
+        f"/v1/sessions/{session_id}", json={"labels": {key: "ready"}}
+    )
+    assert by_owner.status_code == status, by_owner.text
+    store = SqlAlchemyConversationStore(db_uri)
+    expected = {key: "ready"} if status == 200 else {}
+    assert store.get_labels(session_id, (key,)) == expected
+
+
+@pytest.mark.parametrize(
+    ("extra_keys", "status"),
+    [(0, 200), (1, 400)],
+    ids=["at-cap", "one-over-cap"],
+)
+async def test_an_owner_update_names_a_bounded_number_of_label_keys(
+    creator_client, auth_app, db_uri, monkeypatch, extra_keys, status
+):
+    """A session update naming more label keys than the cap is refused with 400 before the
+    labels are read; one at the cap is written as usual."""
+    from omnigent.server.routes.sessions.routes_core import _MAX_LABEL_KEYS
+
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
+    session_id = creator["session_id"]
+    labels = {f"team.note_{index:02d}": "ready" for index in range(_MAX_LABEL_KEYS + extra_keys)}
+    by_owner = await creator_client.patch(f"/v1/sessions/{session_id}", json={"labels": labels})
+    assert by_owner.status_code == status, by_owner.text
+    store = SqlAlchemyConversationStore(db_uri)
+    written = store.get_labels(session_id, tuple(labels))
+    assert written == (labels if status == 200 else {})
 
 
 async def test_an_editor_can_still_write_an_ordinary_ascii_label(

@@ -40,6 +40,7 @@ from starlette.websockets import WebSocketState
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
 )
+from omnigent.db.db_models import LABEL_KEY_MAX_LEN
 from omnigent.db.utils import (
     generate_agent_id,
     generate_conversation_id,
@@ -453,7 +454,8 @@ _SESSION_LIST_BATCH_SIZE = 1000
 _SESSION_GRANT_BATCH_SIZE = 500
 # Four UTF-8 bytes per character keep each encoded slice within 16 KiB.
 _CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
-# How many exact label keys one labels read may ask for.
+# How many exact label keys one labels read or session update may name; the largest
+# in-repo update sends three.
 _MAX_LABEL_KEYS = 16
 
 
@@ -465,21 +467,26 @@ def _fold_label_key(key: str) -> str:
     return unaccented.casefold().rstrip(" ")
 
 
-def _is_printable_ascii(key: str) -> bool:
-    """Whether every character of a label key is printable ASCII (space through tilde)."""
-    return all(" " <= char <= "~" for char in key)
-
-
-# Labels only the session's owner may write, as folded keys: each sets how the
+# Labels only the session's owner may write, as lowercase keys: each sets how the
 # session's host runs it.
 _OWNER_ONLY_PERMISSION_LABEL_KEYS: frozenset[str] = frozenset(
-    _fold_label_key(key)
+    key.lower()
     for key in (
         _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
         _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
         _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
     )
 )
+
+
+def _label_key_needs_owner(key: str) -> bool:
+    """Whether a request's label key needs owner access, checked before any Unicode work.
+    A non-ASCII key may fold onto an owner-only key in the database, so it always needs owner."""
+    if not all(" " <= char <= "~" for char in key):
+        return True
+    return key.lower().rstrip(" ") in _OWNER_ONLY_PERMISSION_LABEL_KEYS
+
+
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
@@ -5527,14 +5534,24 @@ def register_core_routes(
             raise OmnigentError(
                 "Move a session separately from other updates", code=ErrorCode.INVALID_INPUT
             )
+        # Bound the label keys before any per-key check: the column is narrower than a
+        # long key, and the count comes first so the length scan stays short.
+        if body.labels:
+            if len(body.labels) > _MAX_LABEL_KEYS:
+                raise OmnigentError(
+                    f"at most {_MAX_LABEL_KEYS} label keys can be set at once",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            if any(len(key) > LABEL_KEY_MAX_LEN for key in body.labels):
+                raise OmnigentError(
+                    f"label keys are at most {LABEL_KEY_MAX_LEN} characters",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         set_launch_args = (
             body.terminal_launch_args is not None
             or body.permission_mode is not None
             or body.approval_mode is not None
-            or any(
-                _fold_label_key(key) in _OWNER_ONLY_PERMISSION_LABEL_KEYS
-                for key in (body.labels or {})
-            )
+            or any(_label_key_needs_owner(key) for key in (body.labels or {}))
         )
         set_share_workspace = "share_workspace_files" in body.model_fields_set
         # Mute is a per-viewer preference like a pin, so it needs only READ too.
@@ -5628,25 +5645,6 @@ def register_core_routes(
                 )
         if body.labels:
             _reject_server_reserved_label_seed(body.labels)
-            # The key column's collation folds some non-ASCII characters into ASCII keys, so
-            # only an owner may write them; the check reads grants only when such a key is sent.
-            if (
-                permission_store is not None
-                and not all(_is_printable_ascii(key) for key in body.labels)
-                and not await asyncio.to_thread(
-                    check_session_access,
-                    user_id,
-                    session_id,
-                    LEVEL_OWNER,
-                    permission_store,
-                    conversation_store,
-                    conversation=pre_write_conv,
-                )
-            ):
-                raise OmnigentError(
-                    "label keys must be printable ASCII unless you own the session",
-                    code=ErrorCode.INVALID_INPUT,
-                )
             # Stored spellings use the key column's collation, including MySQL aliases.
             stored_labels = await asyncio.to_thread(
                 conversation_store.get_labels, session_id, tuple(body.labels)
@@ -5664,22 +5662,6 @@ def register_core_routes(
                 raise OmnigentError(
                     f"{user_id!r} needs owner permission on session {session_id!r}",
                     code=ErrorCode.FORBIDDEN,
-                )
-            # A write under another spelling would change the stored row, so only its exact key
-            # may be written.
-            stored_owner_only = [
-                key
-                for key in stored_labels
-                if _fold_label_key(key) in _OWNER_ONLY_PERMISSION_LABEL_KEYS
-            ]
-            if stored_owner_only and any(
-                key not in stored_labels
-                for key in body.labels
-                if _fold_label_key(key) in _OWNER_ONLY_PERMISSION_LABEL_KEYS
-            ):
-                raise OmnigentError(
-                    f"label {stored_owner_only[0]!r} must be written in its exact spelling",
-                    code=ErrorCode.INVALID_INPUT,
                 )
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
