@@ -27,9 +27,18 @@ def _restore_sys_modules() -> Iterator[None]:
     """Undo ``_purge`` so later tests keep the class identities they imported."""
     saved = dict(sys.modules)
     yield
-    for name in list(sys.modules):
-        if name not in saved:
-            del sys.modules[name]
+    for name, module in list(sys.modules.items()):
+        if saved.get(name) is module:
+            continue
+        del sys.modules[name]
+        # Importing a submodule also binds it on its parent package; undo that too.
+        parent_name, _, child_name = name.rpartition(".")
+        parent = saved.get(parent_name)
+        if parent is not None and getattr(parent, child_name, None) is module:
+            if name in saved:
+                setattr(parent, child_name, saved[name])
+            else:
+                delattr(parent, child_name)
     sys.modules.update(saved)
 
 
