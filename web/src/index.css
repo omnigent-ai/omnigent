@@ -2153,7 +2153,26 @@ body {
 }
 
 .chat-code-block > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] {
-  @apply rounded-none border-x-0 border-b-0 pr-0 pl-2;
+  @apply rounded-none border-x-0 border-b-0 px-0;
+}
+
+/* Streamdown puts each line number in ::before. Table layout sizes one shared
+ * column to the widest number and wraps the syntax tokens in the next cell. */
+.chat-code-block [data-streamdown="code-block-body"] pre > code {
+  display: table;
+  width: 100%;
+}
+
+.chat-code-block [data-streamdown="code-block-body"] pre > code > span {
+  display: table-row;
+}
+
+.chat-code-block [data-streamdown="code-block-body"] pre > code > span::before {
+  display: table-cell;
+  width: 0;
+  padding-inline: 0.5rem 1rem;
+  vertical-align: top;
+  white-space: nowrap;
 }
 
 /* Keep Streamdown's diagram actions aligned with the fullscreen control. */
@@ -2172,14 +2191,6 @@ body {
 .chat-code-wrap > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] code {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-/* Hang-indent wrapped continuation lines past the line-number gutter so they
- * align with the code, not under the numbers. Gutter = before:w-6 (1.5rem) +
- * before:mr-4 (1rem) = 2.5rem; the negative text-indent pulls the first line
- * (and its ::before number) back to the left edge. */
-.chat-code-wrap > [data-streamdown="code-block"] > [data-streamdown="code-block-body"] code > span {
-  padding-left: 2.5rem;
-  text-indent: -2.5rem;
 }
 
 /* Reserve the 1.5rem fullscreen button plus Streamdown's 0.5rem action gap.
