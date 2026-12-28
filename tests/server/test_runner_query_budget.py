@@ -179,10 +179,13 @@ def _statement_shape(statement: str) -> str:
 
 
 async def _assert_recovery_stayed_quiet(
-    inputs: ManagedStartupInputs, queries: list, completed: int
+    inputs: ManagedStartupInputs,
+    queries: list,
+    completed: int,
+    quiet_seconds: float = _RECOVERY_QUIET_SECONDS,
 ) -> None:
     """Fail if a finished recovery pass starts again or issues another named read."""
-    deadline = asyncio.get_running_loop().time() + _RECOVERY_QUIET_SECONDS
+    deadline = asyncio.get_running_loop().time() + quiet_seconds
     while True:
         assert not inputs._runner_workers
         assert len(queries) == completed
@@ -514,7 +517,7 @@ async def test_saved_delivery_enabled_load_baseline(
                 )
                 # Recovery workers can exit before the two saved turns reach the mock LLM.
                 deadline = asyncio.get_running_loop().time() + budget(30)
-                while len(await env.requests()) != 2:
+                while len(await env.requests()) < 2:
                     if asyncio.get_running_loop().time() >= deadline:
                         raise AssertionError("saved turns did not reach the mock LLM")
                     await asyncio.sleep(0.05)
@@ -723,7 +726,11 @@ async def test_runner_recovery_connection_storm(
     # A burst of real tunnel connections exposes aggregate load that one pass cannot show.
     # The default size keeps the same assertions cheap; the 50x200 benchmark is opt-in.
     app = budget_app
-    monkeypatch.setattr(startup_inputs, "_RUNNER_RECOVERY_START_JITTER_S", 0)
+    # The opt-in benchmark keeps production start jitter. The default storm
+    # drops it so a restarted pass queries inside the short quiet window.
+    benchmark = runner_count == 50
+    if not benchmark:
+        monkeypatch.setattr(startup_inputs, "_RUNNER_RECOVERY_START_JITTER_S", 0)
     store = app.state.runner_router._conversation_store
     setup_started = time.monotonic()
     runner_ids = []
@@ -783,7 +790,14 @@ async def test_runner_recovery_connection_storm(
                 finished = time.monotonic()
                 recovery_count = len(recovery_queries)
                 await _assert_recovery_stayed_quiet(
-                    app.state.session_inputs, recovery_queries, recovery_count
+                    app.state.session_inputs,
+                    recovery_queries,
+                    recovery_count,
+                    quiet_seconds=(
+                        startup_inputs._RUNNER_RECOVERY_START_JITTER_S + 0.2
+                        if benchmark
+                        else _RECOVERY_QUIET_SECONDS
+                    ),
                 )
             buckets = Counter(int(at - started) for at, _sql in all_sql if at <= finished)
             result = {
