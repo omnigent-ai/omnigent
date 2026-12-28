@@ -5,7 +5,7 @@ import type { FileDiffLoadedFiles, FileDiffMetadata } from "@pierre/diffs";
 
 /** Lines as the diff library splits them, each keeping its newline. */
 function splitLines(contents: string): string[] {
-  return contents === "" ? [] : contents.split(/(?<=\n)/);
+  return contents.match(/[^\n]*\n|[^\n]+/g) ?? [];
 }
 
 /** The same line, whether or not it ends the file without a newline. */
