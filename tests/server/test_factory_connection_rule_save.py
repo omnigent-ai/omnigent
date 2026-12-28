@@ -148,12 +148,20 @@ async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
     [partial] = rules.list_by_project(project).items
     reserved = rule_watcher._reserved_task(partial)
     assert reserved is not None and partial.manager_task_id is None
-    # A retry finishes the stopped start with its reserved watcher, and later ones change nothing.
+    # The next stops after the task is created; the Owner then edits that reserved task.
+    prepare = factory.slack_manager_create_session
+    monkeypatch.setattr(factory, "slack_manager_create_session", None)
+    assert (await save(client, project, _body())).status_code == 409
+    monkeypatch.setattr(factory, "slack_manager_create_session", prepare)
+    stored = tasks.get(reserved)
+    assert stored is not None and stored.session_id is None
+    tasks.update(reserved, rrule="FREQ=MINUTELY;INTERVAL=5")
+    # A retry restores and finishes the reserved watcher, and later ones change nothing.
     for _ in range(2):
         response = await save(client, project, _body())
         assert response.status_code == 200, response.text
         assert response.json()["id"] == partial.id
-    assert [task.id for task in watchers(app)] == [reserved]
+    assert [(task.id, task.rrule) for task in watchers(app)] == [(reserved, stored.rrule)]
 
     # A duplicate start that runs while the first is creating the watcher shares it.
     other = 1296270

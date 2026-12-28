@@ -226,6 +226,12 @@ def start_rule_watcher(
             task = tasks.get(task_id)
             if task is None:
                 raise
+    if not watcher_matches(
+        task, WatcherTarget(rule.project_id, rule.id, "connection_rule"), canonical=configuration
+    ):
+        # Until the rule records it, the reserved task is the server's: undo an edit made since.
+        restore = {name: value for name, value in configuration.items() if name != "kind"}
+        task = tasks.update(task_id, project_id=None, **restore) or task
     if task.session_id is None:
         _attach_session(factory, tasks, task, project, rule.desired_state)
     started = replace(
