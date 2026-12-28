@@ -15,7 +15,7 @@ from omnigent.factory.managed_tasks import (
     WatcherTarget,
     watcher_target,
 )
-from omnigent.server.scheduled.schedule import max_stagger_seconds, next_scheduled_time
+from omnigent.server.scheduled.schedule import next_scheduled_time
 from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
@@ -38,14 +38,11 @@ STARTING_TIMEOUT_SECONDS = 20 * 60
 
 
 def _first_start_deadline(task: ScheduledTask) -> int:
-    """When a marked first start counts as stalled: the timeout after the latest moment the
-    durable scheduler may claim its first scheduled fire."""
+    """A marked first start's timeout counts from its first scheduled fire: under the legacy
+    scheduler or a custom ``on_fire``, a watcher first fires on the hour, not at creation."""
     active = replace(task, state="active")  # A paused watcher keeps its deadline.
     first = next_scheduled_time(active, task.created_at)
-    following = next_scheduled_time(active, first) if first is not None else None
-    if first is None or following is None:
-        return task.created_at + STARTING_TIMEOUT_SECONDS
-    return first + max_stagger_seconds(first, following) + STARTING_TIMEOUT_SECONDS
+    return (task.created_at if first is None else first) + STARTING_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)

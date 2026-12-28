@@ -203,9 +203,8 @@ async def _first_start(make: Any) -> tuple[Any, Any, str, dict[str, Any], Any, A
 
 
 def _deadline(task: Any) -> int:
-    """When a marked first start stalls: 20 minutes after its first hourly fire, whose claim
-    the durable scheduler may stagger by up to half an hour."""
-    return (task.created_at // 3600 + 1) * 3600 + 30 * 60 + 20 * 60
+    """When a marked first start stalls: 20 minutes after its first fire, on the next hour."""
+    return (task.created_at // 3600 + 1) * 3600 + 20 * 60
 
 
 async def _shown(client: Any, project: str, binding_id: str) -> dict[str, Any]:
@@ -649,9 +648,8 @@ async def test_a_first_prompt_saved_before_unlink_is_never_delivered(
         await inputs.shutdown()
 
 
-# Guards Pause, Repair and Resume before any session exists, then a start on the first hourly
-# fire 55 minutes after the link; a reviewer would miss it because a paused replacement and a
-# Resume of a sessionless watcher each take their own branch, and other rows fire at once.
+# Guards Pause → Repair → Resume when the first hourly fire is 55 minutes away; a reviewer
+# would miss it because each takes its own sessionless branch and other rows fire at once.
 @pytest.mark.asyncio
 async def test_a_link_paused_repaired_and_resumed_before_its_first_fire_still_starts(
     make: Any,  # noqa: F811
