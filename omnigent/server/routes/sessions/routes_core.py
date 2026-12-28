@@ -162,6 +162,7 @@ from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
 from omnigent.server.project_session_cleanup import (
+    guarded_launch_read,
     project_fence_options,
     runner_binding_options,
 )
@@ -1497,6 +1498,7 @@ def register_core_routes(
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[bool | None]] | None = None,
         stopped_session_id: str | None = None,
+        launch_read: Conversation | None = None,
     ) -> None:
         """
         Provision a managed sandbox host for a session that has no host.
@@ -1543,6 +1545,8 @@ def register_core_routes(
             handling (startup label and tracker entry) and before it starts,
             e.g. a move detaching the old host. A role that lost its bind
             returns False to withdraw the launch.
+        :param launch_read: The session as this request read it, so the runner bind after
+            provisioning decides cleanup's guard from it.
         :raises OmnigentError: If managed hosts aren't configured or the
             provider isn't offered.
         """
@@ -1686,6 +1690,9 @@ def register_core_routes(
             role_session_ids=getattr(request.app.state, "factory_session_ids", None)
             if stopped_session_id
             else None,
+            original_launch=guarded_launch_read(
+                getattr(request.app.state, "factory", None), launch_read
+            ),
         )
         _start_managed_launch_task(
             session_id,
@@ -2897,6 +2904,7 @@ def register_core_routes(
                             role_session is not None and role_session.caller_slice_keyed
                         ),
                         before_start=functools.partial(bind_role, resp.id) if bind_role else None,
+                        launch_read=conv,
                         stopped_session_id=role_session.stopped_session_id
                         if role_session
                         else None,
@@ -7875,6 +7883,7 @@ def register_core_routes(
                     sandbox_provider=body.sandbox_provider,
                     workspaces=fork_workspaces,
                     requested_host_id=body.host_id,
+                    launch_read=new_conv,
                 )
         finally:
             # Push the forked session to this user's other open tabs — but NOT a
@@ -8257,6 +8266,7 @@ def register_core_routes(
                 requested_host_id=body.host_id,
                 held_runner_id=claim,
                 before_start=before_start,
+                launch_read=conv,
             )
         except BaseException as exc:
 

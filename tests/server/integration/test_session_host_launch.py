@@ -6188,7 +6188,7 @@ async def test_runner_bind_sites_refuse_sessions_cleanup_fenced(
                 return
             assert current is not None and current.archived
             if change == "owner":
-                # The owner's own archive binds, as on main.
+                # The owner's own archive writes no withdrawal, so it still binds.
                 assert response.status_code == 200, response.text
                 assert current.runner_id == response.json()["runner_id"]
                 return

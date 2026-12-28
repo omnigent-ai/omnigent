@@ -50,6 +50,15 @@ def runner_binding_project(
     return member.project_id if project_requires_session_cleanup(project, factory) else None
 
 
+def guarded_launch_read(
+    factory: FactoryRuntime | None, read: Conversation | None
+) -> Conversation | None:
+    """*read* when cleanup's guard may decide a later bind from it; reads nothing."""
+    if factory is None or not factory.may_be_enabled() or read is None or read.project_id is None:
+        return None
+    return read
+
+
 async def runner_binding_options(
     factory: FactoryRuntime | None, member: Conversation, *, project: Project | None = None
 ) -> RunnerBindingOptions:
@@ -60,7 +69,7 @@ async def runner_binding_options(
     """
     if factory is None or member.project_id is None:
         return {}
-    # With the deployment gate off, no owner's flag is read, as on main.
+    # With the deployment gate off, no owner flag is read.
     if (
         project is not None
         and project.id == member.project_id

@@ -228,6 +228,7 @@ from omnigent.server.managed_hosts import (
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
 from omnigent.server.project_session_cleanup import (
+    guarded_launch_read,
     project_fence_options,
     runner_binding_options,
 )
@@ -7656,6 +7657,7 @@ async def _maybe_relaunch_managed_sandbox(
     launch_wait_s: float | None = None,
     held_local_tunnel: bool = False,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> bool:
     """
     Relaunch a dead managed sandbox for a session, if it has one.
@@ -7772,6 +7774,7 @@ async def _maybe_relaunch_managed_sandbox(
                     or (isinstance(request, Request) if request_driven is None else request_driven)
                 ),
                 expected_host_id=expected_host_id,
+                original_launch=original_launch,
             )
         else:
             _kick_managed_relaunch(
@@ -7785,6 +7788,7 @@ async def _maybe_relaunch_managed_sandbox(
                 app_state=app_state,
                 keyed_wake=keyed_wake,
                 expected_host_id=expected_host_id,
+                original_launch=original_launch,
             )
         launch = tracker.get(session_id)
     if launch is not None:
@@ -7827,6 +7831,7 @@ async def _maybe_relaunch_managed_sandbox(
                     _managed_wake_is_keyed(conv, request) if keyed_wake is None else keyed_wake
                 ),
                 expected_host_id=expected_host_id,
+                original_launch=original_launch,
             )
             launch = tracker.get(session_id)
         if launch is not None:
@@ -8326,6 +8331,8 @@ async def ensure_runner_connected(
     # Host-bound but no runner: ask the still-online host to spawn one, or
     # relaunch a managed sandbox whose host tunnel is gone. Mirrors the
     # gating in post_event — host presence, then managed relaunch fallback.
+    # Cleanup's guard still decides from the read a wake started from.
+    launch_read = guarded_launch_read(getattr(app_state, "factory", None), woken_from)
     if runner_client is None and conv.host_id is not None:
         host_conn = host_registry.get(conv.host_id) if host_registry is not None else None
         relaunched_runner_id: str | None = None
@@ -8362,15 +8369,8 @@ async def ensure_runner_connected(
             launch_options: dict[str, Any] = (
                 {"expected_host_id": expected_host_id} if expected_host_id is not None else {}
             )
-            factory = getattr(app_state, "factory", None)
-            if (
-                woken_from is not None
-                and woken_from.project_id is not None
-                and factory is not None
-                and factory.may_be_enabled()
-            ):
-                # Cleanup's guard still decides from the read the wake started from.
-                launch_options["original_launch"] = woken_from
+            if launch_read is not None:
+                launch_options["original_launch"] = launch_read
             launch_attempt = await _launch_runner_on_host(
                 conv,
                 conversation_store,
@@ -8449,6 +8449,7 @@ async def ensure_runner_connected(
                     request_driven=request_driven,
                     unattended=unattended,
                     expected_host_id=expected_host_id,
+                    original_launch=launch_read,
                 )
             except _WakeBindingChanged as moved:
                 report(moved.outcome)
@@ -8825,6 +8826,7 @@ def _kick_managed_relaunch(
     app_state: Any,
     keyed_wake: bool | None = None,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> None:
     """
     Register and spawn the background relaunch for a dead sandbox.
@@ -8874,6 +8876,8 @@ def _kick_managed_relaunch(
             session_id,
             extra={"session_id": session_id},
         )
+    factory = getattr(app_state, "factory", None)
+    launch = original_launch if original_launch is not None else conv
     relaunch_task = conversation_store.create_background_task(
         _run_managed_launch(
             session_id=session_id,
@@ -8891,6 +8895,8 @@ def _kick_managed_relaunch(
             sandbox_profiles=getattr(app_state, "sandbox_profiles", None),
             keyed_wake=keyed_wake,
             expected_host_id=expected_host_id,
+            # Factory's stale-launch check needs the session the relaunch started from.
+            original_launch=guarded_launch_read(factory, launch),
         )
     )
     _managed_launch_tasks.add(relaunch_task)
@@ -8910,6 +8916,7 @@ def _kick_managed_wake(
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> None:
     """
     Spawn the background wake for a dormant resumable host.
@@ -8931,6 +8938,7 @@ def _kick_managed_wake(
         keyed_wake=keyed_wake,
         skip_if_running=skip_if_running,
         expected_host_id=expected_host_id,
+        original_launch=original_launch,
     )
 
 
@@ -8947,6 +8955,7 @@ def _kick_managed_wake_impl(
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> None:
     """
     Register and spawn the background WAKE for a dormant resumable host.
@@ -9008,10 +9017,8 @@ def _kick_managed_wake_impl(
             skip_if_running=skip_if_running,
             expected_host_id=expected_host_id,
             # Factory's stale-launch check needs the session the wake started from.
-            original_launch=(
-                conv
-                if conv.project_id is not None and factory is not None and factory.may_be_enabled()
-                else None
+            original_launch=guarded_launch_read(
+                factory, original_launch if original_launch is not None else conv
             ),
         )
     )
