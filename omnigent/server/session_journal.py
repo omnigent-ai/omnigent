@@ -178,18 +178,22 @@ def pending_workflow_question(session_id: str, elicitation_id: object) -> dict[s
     """The workflow question set an elicitation asks, while it is still pending.
 
     Read before the elicitation resolves, since resolving drains the pending index.
+    Every human answer passes through here, so it reads the live entry without
+    copying it, as :func:`pending_elicitations.identity_for` allows, and never
+    changes it.
 
     :param session_id: The session the resolution is for, e.g. ``"conv_abc123"``.
     :param elicitation_id: The resolution's ``elicitation_id``.
     :returns: ``{"request_id", "step", "questions"}``, or ``None`` for anything
-        but a pending ``sys_workflow_request_input`` question set.
+        but a pending ``sys_workflow_request_input`` question set. ``questions``
+        is the entry's own list, for reading only.
     """
     if not isinstance(elicitation_id, str) or not elicitation_id:
         return None
-    found = pending_elicitations.lookup(elicitation_id, conversation_id=session_id)
-    if found is None:
+    event = pending_elicitations.identity_for(session_id, elicitation_id)
+    if event is None:
         return None
-    params = found[1].get("params")
+    params = event.get("params")
     if not isinstance(params, dict) or params.get("phase") != _WORKFLOW_PHASE:
         return None
     if params.get("target_session_id") not in (None, session_id):
