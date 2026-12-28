@@ -2486,6 +2486,8 @@ class SessionFamily(BaseModel):
     role_created: bool = False
     pinned: bool = False
     pinned_at: str | None = None
+    # This member's saved place among its nest's members; None lists it above ordered ones.
+    position: int | None = None
 
 
 class SessionResponse(BaseModel):
@@ -3586,6 +3588,24 @@ class SessionContextBreakdown(BaseModel):
     estimates_exceed_measured: bool = False
     attachments: list[ContextBreakdownAttachment] = Field(default_factory=list)
     bytes_per_token: int
+
+
+class SessionFamilyOrderRequest(BaseModel):
+    """
+    Request body for ``PUT /v1/sessions/{session_id}/family/order``.
+
+    :param session_ids: Nested sessions in the order to show them, e.g.
+        ``["conv_b", "conv_a"]``. Members left out lose their saved place and
+        list above the ordered ones. An empty list clears the order.
+    """
+
+    session_ids: list[Annotated[str, Field(min_length=1, max_length=256)]] = Field(max_length=100)
+
+
+class SessionFamilyOrderResponse(BaseModel):
+    """The nested sessions that now have a saved order, first to last."""
+
+    session_ids: list[str]
 
 
 class ReadStatePutRequest(BaseModel):

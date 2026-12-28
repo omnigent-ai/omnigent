@@ -293,6 +293,8 @@ export interface SessionFamily {
   role_created?: boolean;
   pinned: boolean;
   pinned_at?: string | null;
+  /** This member's saved place among its nest's members; absent lists it above them. */
+  position?: number | null;
 }
 
 export interface Session {

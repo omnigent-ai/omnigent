@@ -168,6 +168,11 @@ MCP independent creation.
   their own sessions with each one's project, marking the calling session. It
   also forwards the sidebar's search (titles and transcripts), its pinned
   filter and its include-archived toggle, and marks pinned and archived rows.
+  Nested rows carry `moves_with` and, once ordered, `nested_position`.
+  `sys_session_update` with only `session_id` (a nest's parent) and
+  `nested_order` reorders that parent's nested sessions, for example by
+  urgency; unlisted members lose their place and `[]` clears the order
+  (servers must advertise `session_family_order`).
   `sys_session_update` files one of those sessions into a project by name,
   creating a missing project only once the session can move, or unfiles it
   with `""`, through the sidebar's move request; it also renames, pins or

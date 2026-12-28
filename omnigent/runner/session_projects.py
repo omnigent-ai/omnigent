@@ -14,10 +14,12 @@ from omnigent.session_host import normalize_session_id
 from omnigent.stores.conversation_store import PINNED_LABEL_KEY, RETIRED_PROJECT_LABEL_KEY
 from omnigent.tools.builtins.session_projects import (
     MAX_LISTED_SESSIONS,
+    MAX_NESTED_ORDER,
     MAX_PROJECT_ICON_LENGTH,
     MAX_PROJECT_NAME_LENGTH,
     MAX_SEARCH_LENGTH,
 )
+from omnigent.util.http_retry import wait_out_rate_limits
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
@@ -41,6 +43,7 @@ _MAX_LOOKUP_PAGES = 20
 _MOVE_SOURCE_CHECKS = "session_move_source_checks"
 _ORGANIZE_SOURCE_CHECKS = "session_organize_source_checks"
 _ARCHIVE_RUNNER_CHECKS = "session_archive_runner_checks"
+_FAMILY_ORDER = "session_family_order"
 
 
 async def resolve_project_id(
@@ -244,6 +247,8 @@ async def execute_project_list(
             entry["pinned"] = True
         if session.get("archived") is True:
             entry["archived"] = True
+        if isinstance(family.get("position"), int):
+            entry["nested_position"] = family["position"]
         if _same_session(session.get("id"), source_id):
             entry["this_session"] = True
         sessions.append(entry)
@@ -396,14 +401,14 @@ async def _patch_session(
     return "updated", None
 
 
-async def _server_checks_source(client: httpx.AsyncClient, flag: str) -> bool:
-    """Whether ``/v1/info`` says the server checks the calling session for these writes."""
+async def _server_checks_source(client: httpx.AsyncClient, *flags: str) -> bool:
+    """Whether ``/v1/info`` sets every flag, e.g. that it checks the calling session."""
     try:
         info = await client.get("/v1/info", timeout=30.0)
         body = info.json() if info.status_code == 200 else None
     except (httpx.HTTPError, ValueError):
         return False
-    return isinstance(body, dict) and body.get(flag) is True
+    return isinstance(body, dict) and all(body.get(flag) is True for flag in flags)
 
 
 def _unchecked_server_error(tool_name: str, where: str) -> str:
@@ -464,6 +469,68 @@ def _validated_session_changes(args: dict[str, Any]) -> tuple[dict[str, Any], st
     return changes, None
 
 
+def _validated_nested_order(value: Any) -> tuple[list[str], str | None]:
+    """Return the canonical session IDs of a ``nested_order``, or an error."""
+    if not isinstance(value, list) or len(value) > MAX_NESTED_ORDER:
+        return [], f"nested_order must be a list of at most {MAX_NESTED_ORDER} session IDs"
+    ordered: list[str] = []
+    for member_id in value:
+        try:
+            ordered.append(normalize_session_id(member_id))
+        except ValueError:
+            return [], f"nested_order has an invalid session ID: {member_id!r}"
+    if len(set(ordered)) != len(ordered):
+        return [], "nested_order lists a session more than once"
+    return ordered, None
+
+
+async def _order_nested_sessions(
+    args: dict[str, Any], client: httpx.AsyncClient | None, source_id: str | None
+) -> str:
+    """Save the order of the sessions nested with ``session_id``, as the sidebar's drag does."""
+    session_id = args["session_id"]
+    if any(key in args for key in _SESSION_UPDATE_FIELDS):
+        return json.dumps(
+            {
+                "session_id": session_id,
+                "error": "pass nested_order on its own, without project, title, pinned "
+                "or archived",
+            }
+        )
+    try:
+        canonical = normalize_session_id(session_id)
+    except ValueError:
+        return json.dumps({"session_id": session_id, "error": "invalid session ID"})
+    ordered, invalid = _validated_nested_order(args["nested_order"])
+    if invalid is not None:
+        return json.dumps({"session_id": session_id, "error": invalid})
+    if client is None or source_id is None:
+        return json.dumps({"error": "sys_session_update requires an authenticated runner"})
+    if not await _server_checks_source(client, _ORGANIZE_SOURCE_CHECKS, _FAMILY_ORDER):
+        return _unchecked_server_error("sys_session_update", "a nested session order")
+    try:
+        server = client
+        response = await wait_out_rate_limits(
+            lambda: server.put(
+                f"/v1/sessions/{canonical}/family/order",
+                json={"session_ids": ordered},
+                headers={ORCHESTRATION_SOURCE_HEADER: source_id},
+                timeout=30.0,
+            )
+        )
+    except httpx.HTTPError as exc:
+        return json.dumps(
+            {"session_id": session_id, "error": f"order could not be confirmed: {exc}"}
+        )
+    if response.is_error:
+        return json.dumps({"session_id": session_id, "error": _refusal(response)})
+    try:
+        saved = response.json().get("session_ids", ordered)
+    except (ValueError, AttributeError):
+        saved = ordered
+    return json.dumps({"session_id": session_id, "status": "updated", "nested_order": saved})
+
+
 async def execute_session_update(
     args: dict[str, Any], client: httpx.AsyncClient | None, source_id: str | None
 ) -> str:
@@ -482,8 +549,11 @@ async def execute_session_update(
     before the update and any project creation. A project is created only after
     the session is known to be updatable.
 
+    A ``nested_order`` instead arranges the sessions nested with ``session_id``.
+
     :param args: Tool arguments: ``session_id`` plus any of ``project``
-        (``""`` unfiles), ``title``, ``pinned`` and ``archived``.
+        (``""`` unfiles), ``title``, ``pinned`` and ``archived``, or only
+        ``nested_order``.
     :param client: HTTP client pointed at the Omnigent server.
     :param source_id: The calling session.
     :returns: JSON with ``session_id``, ``status`` and each requested field
@@ -493,12 +563,15 @@ async def execute_session_update(
     session_id = args.get("session_id")
     if not isinstance(session_id, str) or not session_id:
         return json.dumps({"error": "session_id must be a session ID"})
+    if "nested_order" in args:
+        return await _order_nested_sessions(args, client, source_id)
     requested = [key for key in _SESSION_UPDATE_FIELDS if key in args]
     if not requested:
         return json.dumps(
             {
                 "session_id": session_id,
-                "error": "nothing to update: pass project, title, pinned or archived",
+                "error": "nothing to update: pass project, title, pinned, archived or "
+                "nested_order",
             }
         )
     set_project = "project" in args

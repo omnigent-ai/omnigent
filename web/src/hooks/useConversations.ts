@@ -3075,6 +3075,83 @@ export function useMoveToNest() {
   });
 }
 
+/** A family's nested sessions in `order` place their positions; the rest lose theirs. */
+function withFamilyOrder(
+  row: Conversation,
+  familyId: string,
+  places: ReadonlyMap<string, number>,
+): Conversation {
+  if (row.family?.id !== familyId || row.family.representative_id === row.id) return row;
+  const position = places.get(row.id) ?? null;
+  return (row.family.position ?? null) === position
+    ? row
+    : { ...row, family: { ...row.family, position } };
+}
+
+/** Save the order of a family's nested sessions, shown at once and restored on failure. */
+export function useReorderSessionFamily() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      familyId,
+      parentId,
+      order,
+    }: {
+      familyId: string;
+      parentId: string;
+      order: string[];
+    }) => {
+      const response = await authenticatedFetch(
+        `/v1/sessions/${encodeURIComponent(parentId)}/family/order`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_ids: order }),
+          retryRateLimited: true,
+          replaces: `session-family:${familyId}:order`,
+        },
+      );
+      if (!response.ok) throw await apiErrorFromResponse(response);
+      return (await response.json()) as { session_ids: string[] };
+    },
+    onMutate: async ({ familyId, order }) => {
+      await Promise.all(
+        [["conversations"], ["project-sessions"], PINNED_CONVERSATIONS_KEY].map((queryKey) =>
+          queryClient.cancelQueries({ queryKey }),
+        ),
+      );
+      const places = new Map(order.map((id, index) => [id, index]));
+      const queries = ["conversations", "project-sessions"].flatMap((key) =>
+        queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [key] }),
+      );
+      for (const [key, data] of queries) {
+        if (!data) continue;
+        queryClient.setQueryData<ConversationsInfiniteData>(key, {
+          ...data,
+          pages: data.pages.map((page) => ({
+            ...page,
+            data: page.data.map((row) => withFamilyOrder(row, familyId, places)),
+          })),
+        });
+      }
+      const pins = queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
+      if (pins)
+        queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, {
+          ...pins,
+          conversations: pins.conversations.map((row) => withFamilyOrder(row, familyId, places)),
+        });
+      return { queries, pins };
+    },
+    onError: (error, _variables, previous) => {
+      showToast(error.message);
+      if (!previous) return;
+      for (const [key, data] of previous.queries) if (data) queryClient.setQueryData(key, data);
+      if (previous.pins) queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, previous.pins);
+    },
+    onSettled: () => invalidateFamilyLists(queryClient),
+  });
+}
+
 /** Move cached rows immediately, retaining membership until the server confirms it.
  * Failed writes restore the previous cached placement. */
 export function useMoveToProject() {

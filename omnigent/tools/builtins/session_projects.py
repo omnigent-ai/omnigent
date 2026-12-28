@@ -10,6 +10,8 @@ MAX_PROJECT_NAME_LENGTH = 100
 MAX_PROJECT_ICON_LENGTH = 16
 MAX_LISTED_SESSIONS = 200
 MAX_SEARCH_LENGTH = 200
+# Matches the server's cap on sessions in one family.
+MAX_NESTED_ORDER = 100
 
 
 class SysProjectListTool(Tool):
@@ -28,8 +30,9 @@ class SysProjectListTool(Tool):
             'tool. Filter sessions by project name, or pass project "" for unfiled '
             "sessions only; search matches titles and transcript text, pinned lists "
             "only pinned sessions, and include_archived adds archived ones. A session "
-            "with moves_with is in a family and shares that session's project. Use "
-            "sys_session_update to file, rename, pin or archive a session, and "
+            "with moves_with is nested under that session and shares its project; "
+            "nested_position is its saved place among those sessions. Use "
+            "sys_session_update to file, rename, pin, archive or order sessions, and "
             "sys_project_update to rename a project or change its icon."
         )
 
@@ -117,6 +120,9 @@ class SysSessionUpdateTool(Tool):
             "started, and closes it so its parent can start a new one with the same name. "
             "A sub-agent session cannot archive itself. "
             "A family shares the project of the session its members list as moves_with. "
+            "nested_order arranges the sessions nested under session_id in the sidebar, "
+            "for example by urgency: pass it on its own, listing those sessions first to "
+            "last. Sessions left out list above the ordered ones. "
             "Call once per session."
         )
 
@@ -154,6 +160,16 @@ class SysSessionUpdateTool(Tool):
                             "description": (
                                 "true archives the session and stops its runner; false "
                                 "restores it."
+                            ),
+                        },
+                        "nested_order": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": MAX_NESTED_ORDER,
+                            "description": (
+                                "IDs of the sessions nested with session_id, in the order "
+                                "to list them; [] clears the saved order. sys_project_list "
+                                "shows them with moves_with and their nested_position."
                             ),
                         },
                     },

@@ -57,6 +57,7 @@ export function conversationHooksMock() {
     }),
     useMoveToProject: () => ({ mutate: vi.fn() }),
     useMoveToNest: () => ({ mutate: vi.fn(), isPending: false }),
+    useReorderSessionFamily: () => ({ mutate: vi.fn(), isPending: false }),
     useSessionSearch: () => ({ data: undefined, isFetching: false }),
     useDeleteProject: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
     useRenameProject: () => ({ mutate: vi.fn(), isPending: false, isError: false }),

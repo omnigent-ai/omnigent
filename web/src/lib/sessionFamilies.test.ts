@@ -8,6 +8,7 @@ import {
   isIndentedSibling,
   isSessionPinned,
   orderSessionFamilies,
+  savedNestPlace,
 } from "./sessionFamilies";
 
 const member = (id: string, created_at: number, representative_id = "a") =>
@@ -75,6 +76,29 @@ describe("session families", () => {
     expect(isSessionPinned({ ...pinned, family: { ...pinned.family!, pinned: true } })).toBe(true);
     expect(isSessionPinned({ ...a, labels: { "omnigent.pinned": "50" } })).toBe(true);
     expect(isSessionPinned(b, new Set(["a"]))).toBe(true);
+  });
+
+  it("lists unplaced nested sessions first, then the saved order under the parent", () => {
+    const placed = (id: string, created_at: number, position: number | null) => {
+      const row = member(id, created_at);
+      return { ...row, family: { ...row.family!, position } } as Conversation;
+    };
+    const [a, b, c, d] = [
+      member("a", 1),
+      placed("b", 2, 1),
+      placed("c", 3, 0),
+      placed("d", 4, null),
+    ];
+    const draft = { ...member("draft", 5), nested_draft_source_id: "a" } as Conversation;
+    expect(orderSessionFamilies([d, c, b, a, draft]).map((row) => row.id)).toEqual([
+      "a",
+      "draft",
+      "d",
+      "c",
+      "b",
+    ]);
+    expect(savedNestPlace(b)).toBe(1);
+    expect(savedNestPlace(d)).toBeNull();
   });
 
   it("holds the open session's family under a collapsed folder", () => {

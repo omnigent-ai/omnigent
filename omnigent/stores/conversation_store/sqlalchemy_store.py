@@ -144,7 +144,7 @@ from omnigent.stores.conversation_store import (
     AUTO_COMPACT_WINDOW_LABEL_KEY,
     CREATED_BY_SESSION_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
-    FAMILY_PIN_LABEL_PREFIX,
+    FAMILY_POSITION_LABEL_KEY,
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
@@ -170,6 +170,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
     SCHEDULED_TASK_RUN_LABEL_KEY,
+    SESSION_FAMILY_LABEL_PREFIXES,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
@@ -881,7 +882,7 @@ def _created_session_from_rows(
 def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
     """Return the exact label values accepted by the persistence schema."""
     reject_profile_labels(updates)
-    if any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in updates):
+    if any(key.startswith(SESSION_FAMILY_LABEL_PREFIXES) for key in updates):
         raise OmnigentError("Session family labels are server-owned", code=ErrorCode.INVALID_INPUT)
     reject_recovery_labels(updates)
     # Clamp by characters, matching PostgreSQL ``VARCHAR(n)`` semantics.
@@ -4316,7 +4317,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     delete(SqlConversationLabel).where(
                         SqlConversationLabel.workspace_id == current_workspace_id(),
                         SqlConversationLabel.conversation_id.in_(leaving_ids),
-                        SqlConversationLabel.key == family_pin_key,
+                        SqlConversationLabel.key.in_((family_pin_key, FAMILY_POSITION_LABEL_KEY)),
                     )
                 )
 
@@ -4329,11 +4330,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             promote_pin: bool,
         ) -> None:
             if move_existing:
+                # A moved session starts unordered in its new nest.
                 labels_session.execute(
                     delete(SqlConversationLabel).where(
                         SqlConversationLabel.workspace_id == current_workspace_id(),
                         SqlConversationLabel.conversation_id == session_id,
-                        SqlConversationLabel.key == family_pin_key,
+                        SqlConversationLabel.key.in_((family_pin_key, FAMILY_POSITION_LABEL_KEY)),
                     )
                 )
             clear_departing_pins(labels_session, leaving_ids)
@@ -4537,7 +4539,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     delete(SqlConversationLabel).where(
                         SqlConversationLabel.workspace_id == current_workspace_id(),
                         SqlConversationLabel.conversation_id == session_id,
-                        SqlConversationLabel.key == family_pinned_label_key(user_id),
+                        SqlConversationLabel.key.in_(
+                            (family_pinned_label_key(user_id), FAMILY_POSITION_LABEL_KEY)
+                        ),
                     )
                 )
 
@@ -4571,6 +4575,55 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
 
         run_write_transaction(self._session_immediate, "pin_session_family", write)
+
+    def set_family_order(self, session_id: str, ordered_ids: list[str]) -> list[str]:
+        source = self.get_conversation(session_id, label_keys=())
+        if source is None:
+            raise ConversationNotFoundError(session_id)
+        if source.family_id is None:
+            raise OmnigentError("Session has no nested sessions", code=ErrorCode.INVALID_INPUT)
+        family_id = source.family_id
+        stored_ids = [self._conversation_storage_id(member_id) for member_id in ordered_ids]
+        if len(set(stored_ids)) != len(stored_ids):
+            raise OmnigentError(
+                "Each session can appear only once in the order", code=ErrorCode.INVALID_INPUT
+            )
+
+        def write(session: Session) -> None:
+            self._lock_session_family(session, family_id)
+            members = self._family_member_ids(session, family_id)
+            outside = [
+                requested
+                for requested, stored in zip(ordered_ids, stored_ids, strict=True)
+                if stored not in members
+            ]
+            if outside:
+                raise OmnigentError(
+                    "Not nested with this session: " + ", ".join(outside),
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            with self._profile_label_session(
+                session, operation="order_session_family"
+            ) as labels_session:
+                labels_session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id.in_(
+                            [member for member in members if member not in stored_ids]
+                        ),
+                        SqlConversationLabel.key == FAMILY_POSITION_LABEL_KEY,
+                    )
+                )
+                for position, member_id in enumerate(stored_ids):
+                    _upsert_prepared_labels(
+                        labels_session,
+                        member_id,
+                        {FAMILY_POSITION_LABEL_KEY: str(position)},
+                        now_epoch(),
+                    )
+
+        run_write_transaction(self._session_immediate, "order_session_family", write)
+        return [self._public_conversation_id(stored) for stored in stored_ids]
 
     def _require_family_representative(
         self, session: Session, ids: list[str], source_id: str, family_id: str
@@ -11416,7 +11469,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 and not key.startswith(f"{PINNED_LABEL_KEY}.")
                 and not key.startswith(f"{MUTED_LABEL_KEY}.")
-                and not key.startswith(FAMILY_PIN_LABEL_PREFIX)
+                and not key.startswith(SESSION_FAMILY_LABEL_PREFIXES)
                 # A loop's timer stays with its session; the fork has none.
                 and not key.startswith(LOOP_TIMER_LABEL_PREFIX)
                 and not key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX)

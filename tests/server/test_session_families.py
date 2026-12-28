@@ -106,3 +106,17 @@ def test_nesting_a_session_reads_only_fixed_label_keys(
 
     assert reads and None not in reads
     assert store.get_conversation(joining.id).family_id == source.id
+
+
+def test_each_member_carries_its_saved_place_in_the_nest(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    head, first, second, unordered = (store.create_conversation() for _ in range(4))
+    for member in (first, second, unordered):
+        store.add_new_sibling(head.id, member.id, user_id=None)
+    store.set_family_order(head.id, [second.id, first.id])
+    rows = [store.get_conversation(item.id) for item in (head, first, second, unordered)]
+
+    _, families = project_families(store, None, rows, None)
+
+    assert [families[row.id].position for row in rows] == [None, 1, 0, None]
+    assert {families[row.id].representative_id for row in rows} == {head.id}

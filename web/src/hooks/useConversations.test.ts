@@ -41,6 +41,7 @@ import {
   moveConversationToProject,
   useMoveToProject,
   useMoveToNest,
+  useReorderSessionFamily,
   withMoveTombstone,
   useRenameConversation,
   useStopAndDeleteConversation,
@@ -4321,6 +4322,57 @@ describe("fetchProjectSessionIds", () => {
       visibility: "all",
       include_archived: "true",
     });
+  });
+});
+
+describe("useReorderSessionFamily", () => {
+  it.each([true, false])("shows the new nest order at once (saved=%s)", async (saved) => {
+    const family = { id: "nest", representative_id: "head", pinned: false };
+    const rows = [
+      conversation({ id: "head", family }),
+      conversation({ id: "first", family: { ...family, position: 0 } }),
+      conversation({ id: "second", family: { ...family, position: 1 } }),
+      conversation({ id: "other", family: { ...family, id: "elsewhere", position: 0 } }),
+    ];
+    let respond!: (response: Response) => void;
+    fetchMock.mockReturnValue(
+      new Promise<Response>((done) => {
+        respond = done;
+      }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const key = ["conversations", "", false];
+    const original = infinitePage(rows);
+    queryClient.setQueryData(key, original);
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useReorderSessionFamily(), { wrapper });
+    result.current.mutate({ familyId: "nest", parentId: "head", order: ["second"] });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe("/v1/sessions/head/family/order");
+    expect(init.method).toBe("PUT");
+    expect(JSON.parse(init.body)).toEqual({ session_ids: ["second"] });
+    const shown = () =>
+      queryClient
+        .getQueryData<ConversationsInfiniteData>(key)!
+        .pages[0].data.map((row) => [row.id, row.family?.position]);
+    // The parent keeps no place; an unlisted member loses its place; other nests are untouched.
+    expect(shown()).toEqual([
+      ["head", undefined],
+      ["first", null],
+      ["second", 0],
+      ["other", 0],
+    ]);
+    respond(
+      saved
+        ? mockResponse({ session_ids: ["second"] })
+        : mockResponse({ detail: "Not nested with this session" }, { ok: false, status: 400 }),
+    );
+    await waitFor(() => expect(result.current.isIdle).toBe(false));
+    await waitFor(() => expect(result.current.isPending).toBe(false));
+    if (saved) expect(shown()[2]).toEqual(["second", 0]);
+    else expect(queryClient.getQueryData(key)).toEqual(original);
   });
 });
 

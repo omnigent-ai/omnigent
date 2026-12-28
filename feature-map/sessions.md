@@ -41,6 +41,14 @@ the header menu), and each place is a separate entry point.
   destination, or **Remove from nest** to detach just that session. Dragging a
   nested member into the session list above or below a nest removes it; a floating
   **Remove from nest** target is also available without shifting rows.
+  When the server reports `session_family_order`, the owner drags a nested session
+  onto a sibling, or uses the row menu's **Move up**/**Move down**, to reorder the
+  nest; the order is saved on the server (`PUT /v1/sessions/{id}/family/order`) and
+  shown as `family.position`. Nested sessions without a saved place list first,
+  in the list's sort order; leaving or changing nests clears a session's place. The parent's
+  agent sets the same order with `sys_session_update` (see
+  `session-orchestration.md`). Covered by `web/src/shell/Sidebar.pinReorder.test.tsx`
+  and `tests/server/integration/test_session_orchestration_projects.py`.
   Ordinary forks remain standalone and may reuse the source host.
 
 - `main-session`: with `main_session` (off by default), the sidebar's logo opens

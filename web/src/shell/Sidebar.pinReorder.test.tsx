@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   pinFn: vi.fn(),
   reorderPins: vi.fn(),
   moveNest: vi.fn(),
+  reorderFamily: vi.fn(),
   moveProject: vi.fn(),
   projects: [] as { id: string; name: string }[],
   projectRows: [] as ReturnType<typeof conv>[],
@@ -42,6 +43,7 @@ vi.mock("@/hooks/useConversations", async () => {
       }),
     useReorderPinnedConversations: () => ({ mutate: mocks.reorderPins }),
     useMoveToNest: () => ({ mutate: mocks.moveNest, isPending: false }),
+    useReorderSessionFamily: () => ({ mutate: mocks.reorderFamily, isPending: false }),
   };
 });
 vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
@@ -210,6 +212,81 @@ it("joins at a nest's center and detaches into the session list", async () => {
     fireEvent.mouseUp(document, drop);
   });
   expect(mocks.moveNest).toHaveBeenLastCalledWith({ id: "conv_member", destination: null });
+}, 15_000);
+
+it("reorders nested sessions under their parent by drag and from the row menu", async () => {
+  mocks.pinned = [];
+  const family = { id: "conv_head", representative_id: "conv_head", pinned: false };
+  const nested = (id: string, position: number | null) =>
+    conv(id, { family: { ...family, position } });
+  vi.mocked(useConversations).mockReturnValue(
+    conversationPage([
+      conv("conv_head", { family }),
+      nested("conv_new", null),
+      nested("conv_first", 0),
+      nested("conv_second", 1),
+      conv("conv_c"),
+    ]),
+  );
+  stubNestDropZoneRects();
+  const rowOrder = () =>
+    [...document.querySelectorAll("li[data-sidebar-session-id]")].map((row) =>
+      row.getAttribute("data-sidebar-session-id"),
+    );
+  const renderWith = (session_family_order: boolean) =>
+    renderSidebar({
+      info: {
+        ...FALLBACK_SERVER_INFO,
+        sibling_sessions: true,
+        session_nest_moves: true,
+        session_family_order,
+      },
+    });
+  const order = (...ids: string[]) => ({
+    familyId: "conv_head",
+    parentId: "conv_head",
+    order: ids,
+  });
+
+  renderWith(true);
+  // An unplaced nested session lists above the saved order.
+  expect(rowOrder()).toEqual(["conv_head", "conv_new", "conv_first", "conv_second", "conv_c"]);
+  await dropOnto("conv_second", "conv_new", { expectTarget: false });
+  expect(mocks.reorderFamily).toHaveBeenLastCalledWith(
+    order("conv_second", "conv_new", "conv_first"),
+  );
+  // Over its parent or a row outside the nest, a nested session doesn't reorder.
+  await dropOnto("conv_first", "conv_head", { expectTarget: false });
+  await dropOnto("conv_first", "conv_c", { expectTarget: false, offsetY: ROW_HEIGHT / 2 - 2 });
+  expect(mocks.reorderFamily).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+  });
+
+  fireEvent.contextMenu(screen.getByRole("link", { name: "conv_new" }));
+  expect(screen.getByTestId("move-session-up")).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByTestId("move-session-down"));
+  expect(mocks.reorderFamily).toHaveBeenLastCalledWith(
+    order("conv_first", "conv_new", "conv_second"),
+  );
+  fireEvent.contextMenu(screen.getByRole("link", { name: "conv_second" }));
+  expect(screen.getByTestId("move-session-down")).toHaveAttribute("aria-disabled", "true");
+  fireEvent.click(screen.getByTestId("move-session-up"));
+  expect(mocks.reorderFamily).toHaveBeenLastCalledWith(
+    order("conv_new", "conv_second", "conv_first"),
+  );
+
+  // A server that can't store the order keeps nested rows out of reordering.
+  cleanup();
+  mocks.reorderFamily.mockClear();
+  renderWith(false);
+  fireEvent.contextMenu(screen.getByRole("link", { name: "conv_new" }));
+  expect(screen.queryByTestId("move-session-down")).toBeNull();
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  await dropOnto("conv_second", "conv_new", { expectTarget: false });
+  expect(mocks.reorderFamily).not.toHaveBeenCalled();
 }, 15_000);
 
 it.each([

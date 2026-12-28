@@ -60,11 +60,18 @@ export function orderSessionFamilies(
   const families = sessionFamilyGroups(rows);
   const position = new Map(memberOrder.map((row, index) => [row.id, index]));
   const rank = (row: Conversation) => position.get(row.id) ?? position.size;
+  // Members without a saved place list first, in the list's order; the rest follow it.
+  const compare = (a: Conversation, b: Conversation) => {
+    const placeA = savedNestPlace(a);
+    const placeB = savedNestPlace(b);
+    if ((placeA === null) !== (placeB === null)) return placeA === null ? -1 : 1;
+    return (placeA ?? 0) - (placeB ?? 0) || rank(a) - rank(b);
+  };
   for (const members of families.values()) {
     const nested = members.splice(1);
     members.push(
       ...nested.filter(isLocalDraft),
-      ...nested.filter((row) => !isLocalDraft(row)).sort((a, b) => rank(a) - rank(b)),
+      ...nested.filter((row) => !isLocalDraft(row)).sort(compare),
     );
   }
   const emitted = new Set<string>();
@@ -103,6 +110,12 @@ export function heldFolderRows(
   return collapsedFamilies === EVERY_SESSION_FAMILY_COLLAPSED
     ? orderSessionFamilies(members, collapsedFamilies)
     : [open];
+}
+
+/** A nested member's saved place under its parent, or `null` when it has none. */
+export function savedNestPlace(row: Conversation): number | null {
+  const place = row.family?.position;
+  return typeof place === "number" ? place : null;
 }
 
 export function isIndentedSibling(row: Conversation): boolean {

@@ -31,6 +31,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
+    FAMILY_POSITION_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
@@ -1088,6 +1089,73 @@ async def test_the_tool_archives_sub_agents_in_any_of_the_owners_trees(
     assert "owns the runner it runs on" in refused["error"], refused
     assert store.get_conversation(owner.id).archived is not True
     assert stopped == []
+
+
+@_ONE_ENVIRONMENT
+async def test_the_parent_orders_its_nested_sessions(auth_client, peers, db_uri):
+    source, target, _ = peers
+    store = SqlAlchemyConversationStore(db_uri)
+    third = await _create_session_as(auth_client, "", "alice")
+    outsider = await _create_session_as(auth_client, "", "alice")
+    for member in (target, third):
+        store.set_session_nest(member["id"], source["id"], user_id="alice")
+
+    ordered = await _project_tool(
+        auth_client,
+        source,
+        "sys_session_update",
+        session_id=source["id"],
+        nested_order=[third["id"], target["id"]],
+    )
+    assert ordered == {
+        "session_id": source["id"],
+        "status": "updated",
+        "nested_order": [third["id"], target["id"]],
+    }
+    listed = await _project_tool(auth_client, source, "sys_project_list")
+    rows = {row["session_id"]: row for row in listed["sessions"]}
+    assert [rows[member["id"]].get("nested_position") for member in (source, third, target)] == [
+        None,
+        0,
+        1,
+    ]
+    sidebar = (await auth_client.get("/v1/sessions", params={"expand_families": "true"})).json()
+    positions = {row["id"]: (row.get("family") or {}).get("position") for row in sidebar["data"]}
+    assert positions[third["id"]] == 0 and positions[target["id"]] == 1
+    snapshot = (await auth_client.get(f"/v1/sessions/{third['id']}")).json()
+    assert snapshot["family"]["position"] == 0
+    # The saved place is server-owned: hidden from labels and refused as a label write.
+    assert FAMILY_POSITION_LABEL_KEY not in snapshot["labels"]
+    forged = await auth_client.patch(
+        f"/v1/sessions/{third['id']}", json={"labels": {FAMILY_POSITION_LABEL_KEY: "9"}}
+    )
+    assert forged.status_code == 400, forged.text
+
+    refused = await _project_tool(
+        auth_client,
+        source,
+        "sys_session_update",
+        session_id=source["id"],
+        nested_order=[outsider["id"]],
+    )
+    assert "Not nested with this session" in refused["error"]
+    assert store.get_conversation(third["id"]).labels[FAMILY_POSITION_LABEL_KEY] == "0"
+
+    # A session that leaves the nest drops its place; [] clears the rest.
+    store.set_session_nest(target["id"], None, user_id="alice")
+    assert FAMILY_POSITION_LABEL_KEY not in store.get_conversation(target["id"]).labels
+    cleared = await _project_tool(
+        auth_client, source, "sys_session_update", session_id=source["id"], nested_order=[]
+    )
+    assert cleared["nested_order"] == []
+    assert FAMILY_POSITION_LABEL_KEY not in store.get_conversation(third["id"]).labels
+
+    auth_client.headers["X-Forwarded-Email"] = "bob"
+    del auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER]
+    foreign = await auth_client.put(
+        f"/v1/sessions/{source['id']}/family/order", json={"session_ids": [third["id"]]}
+    )
+    assert foreign.status_code == 404, foreign.text
 
 
 @_ONE_ENVIRONMENT

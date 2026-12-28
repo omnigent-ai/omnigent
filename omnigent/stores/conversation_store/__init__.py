@@ -466,6 +466,10 @@ PROJECT_IDENTITY_LABEL_KEYS = frozenset(
 # Server-owned: the token count a Factory role session auto-compacts at, e.g. "250000".
 AUTO_COMPACT_WINDOW_LABEL_KEY = "omnigent.auto_compact_window"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
+# Server-owned: a nested member's saved place under its parent, e.g. "0".
+FAMILY_POSITION_LABEL_KEY = "omnigent.family_position"
+# Labels only the session-family store paths write.
+SESSION_FAMILY_LABEL_PREFIXES = (FAMILY_PIN_LABEL_PREFIX, FAMILY_POSITION_LABEL_KEY)
 MAX_SESSION_FAMILY_MEMBERS = 100
 
 
@@ -2527,6 +2531,14 @@ class ConversationStore(ABC):
 
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:
         """Pin a representative's family without changing individual session pins."""
+        raise NotImplementedError
+
+    def set_family_order(self, session_id: str, ordered_ids: list[str]) -> list[str]:
+        """Save the order of a family's nested members.
+
+        ``session_id`` names any member. Listed members take positions in list
+        order and the rest lose theirs. Returns the stored ids that were ordered.
+        """
         raise NotImplementedError
 
     @abstractmethod
