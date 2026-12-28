@@ -289,3 +289,13 @@ def test_reports_an_unparseable_proxy_setting(
     assert result.exit_code == 1
     assert "Traceback" not in result.output
     assert "proxy" in result.output.lower()
+
+
+def test_a_lost_session_read_says_nothing_was_launched(server: _FakeServer) -> None:
+    """A dropped connection before the launch is a plain retry, not "may be running"."""
+    server.snapshot.mock(side_effect=httpx.ReadTimeout("timed out"))
+
+    result = _invoke(_SESSION, "--workspace", "/srv/proj", "--host", _OTHER_HOST)
+
+    assert result.exit_code == 1
+    assert "before anything was launched; try again" in result.output

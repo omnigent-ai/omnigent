@@ -13134,7 +13134,8 @@ def host_attach(
 
     The command line for "Resume on a machine" in the web UI: it binds an
     imported or otherwise unbound session to an online host, starts its
-    runner there, and returns once the runner is connected.
+    runner there, and returns once the runner is connected. A side chat isn't
+    recognized as sharing its source session's runner, so don't attach one.
 
     \b
     Examples:
@@ -13204,6 +13205,8 @@ def host_attach(
             )
         return body
 
+    launch_started = False
+
     async def _attach() -> tuple[str, bool]:
         # The same client setup as chat: the auth re-sends a request unkeyed after a
         # wrong_replica miss (and the client then stays on that route), and finite
@@ -13227,6 +13230,8 @@ def host_attach(
                         f"Session {session_id!r} runs on its parent's runner, so it can't "
                         f"be attached on its own. Resume session {parent_id!r} instead."
                     )
+            nonlocal launch_started
+            launch_started = True
             runner_id = await launch_or_reuse_daemon_runner(
                 client,
                 host_id=target_host,
@@ -13234,8 +13239,6 @@ def host_attach(
                 workspace=workspace,
                 fresh=not existing,
             )
-            # A runner that dies on startup (missing binary, bad workspace) must not
-            # be reported as running.
             await wait_for_runner_online(
                 client,
                 runner_id,
@@ -13258,7 +13261,12 @@ def host_attach(
             f"Couldn't reach a server at {display_server_url(base_url)}: {exc}"
         ) from exc
     except httpx.TransportError as exc:
-        # The request may have reached the server, so the launch may have happened.
+        if not launch_started:
+            raise click.ClickException(
+                f"Lost the connection to {display_server_url(base_url)} ({exc!r}) before "
+                "anything was launched; try again."
+            ) from exc
+        # The launch request may have reached the server.
         raise click.ClickException(
             f"Lost the connection to {display_server_url(base_url)} ({exc!r}); the session "
             "may already be running. Check it before attaching again."
