@@ -2305,7 +2305,7 @@ def test_setup_deepseek_drill_in_installs_logs_in_and_prints_route_help(
     # 3) overview -> q
     result = CliRunner().invoke(
         cli,
-        ["setup", "--no-internal-beta"],
+        ["setup"],
         input="17\n1\n1\n2\n3\nq\n",
     )
     assert result.exit_code == 0, result.output
