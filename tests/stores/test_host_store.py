@@ -850,7 +850,8 @@ def test_reconnect_with_rotated_host_id_repoints_pinned_scheduled_tasks(
     # Another owner's task could never run on this host, so the rotation leaves it alone.
     foreign = pinned("erin@example.com")
 
-    rotated = host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+    with serving_features({Feature.ROTATION_MOVES_SCHEDULED_TASKS}):
+        rotated = host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
 
     assert rotated.host_id == new_host_id
     rebound = SqlAlchemyConversationStore(db_uri).get_conversation(conversation.id)
@@ -868,52 +869,64 @@ def test_reconnect_with_rotated_host_id_repoints_pinned_scheduled_tasks(
     assert tasks.get(foreign).host_id == old_host_id
 
 
-@pytest.mark.parametrize(
-    ("scan_budget", "moved", "ownerless_moved"),
-    [(100, 5, True), (3, 3, False)],
-    ids=["within_budget", "stops_at_budget"],
-)
-def test_rotated_host_moves_its_tasks_in_bounded_pages(
+@pytest.mark.parametrize(("pinned_count", "moved"), [(3, 3), (5, 3)], ids=["at_limit", "over"])
+def test_rotated_host_moves_at_most_its_pin_limit_in_one_bounded_read(
     host_store: HostStore,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
-    scan_budget: int,
+    pinned_count: int,
     moved: int,
-    ownerless_moved: bool,
 ) -> None:
-    """A rotation reads tasks in capped pages, writes them by key, and stops at its budget."""
+    """A rotation reads its pins once with a LIMIT, moves up to the limit by key, and warns."""
     from tests._helpers.statements import recorded_statements
 
-    monkeypatch.setattr("omnigent.stores.host_store._ROTATION_TASK_PAGE_SIZE", 2)
-    monkeypatch.setattr("omnigent.stores.host_store._ROTATION_TASK_SCAN_BUDGET", scan_budget)
+    monkeypatch.setattr("omnigent.stores.host_store.HOST_PINNED_TASK_LIMIT", 3)
     old_host_id, other_host_id, new_host_id = (uuid.uuid4().hex for _ in range(3))
     owner = "dana@example.com"
     host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
     tasks = _scheduled_task_store(db_uri)
-    # Ids rise in creation order, so the scan reads the five pinned tasks first.
-    task_ids = [f"{index:02x}{uuid.uuid4().hex[2:]}" for index in range(6)]
-    owned = [_create_pinned_task(tasks, owner, old_host_id, task_id=tid) for tid in task_ids[:5]]
-    elsewhere = _create_pinned_task(tasks, owner, other_host_id, task_id=task_ids[5])
-    ownerless = _create_pinned_task(tasks, None, old_host_id)
+    # Created with the flag off, so the pin limit doesn't stop the host passing it.
+    owned = [_create_pinned_task(tasks, owner, old_host_id) for _ in range(pinned_count)]
+    elsewhere = _create_pinned_task(tasks, owner, other_host_id)
 
-    with recorded_statements(engines=[host_store._engine]) as statements:
+    with (
+        serving_features({Feature.ROTATION_MOVES_SCHEDULED_TASKS}),
+        recorded_statements(engines=[host_store._engine]) as statements,
+    ):
         host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
 
     owned_hosts = [tasks.get(task_id).host_id for task_id in owned]
     assert owned_hosts.count(new_host_id) == moved
-    assert owned_hosts.count(old_host_id) == 5 - moved
+    assert owned_hosts.count(old_host_id) == pinned_count - moved
     assert tasks.get(elsewhere).host_id == other_host_id
-    assert tasks.get(ownerless).host_id == (new_host_id if ownerless_moved else old_host_id)
     task_statements = [sql for sql in statements if "scheduled_tasks" in sql]
-    reads = [sql for sql in task_statements if sql.lstrip().startswith("SELECT")]
-    writes = [sql for sql in task_statements if sql.lstrip().startswith("UPDATE")]
-    assert reads and all("LIMIT" in sql for sql in reads)
-    assert writes and all(re.search(r"scheduled_tasks\.id IN", sql) for sql in writes)
-    # Six owned rows in pages of two plus one owner-less page, or two pages up to the budget.
-    assert len(reads) == (4 + 1 if ownerless_moved else 2)
-    stopped = [record for record in caplog.records if "stopped after examining" in record.message]
-    assert bool(stopped) is not ownerless_moved
+    [read] = [sql for sql in task_statements if sql.lstrip().startswith("SELECT")]
+    assert "LIMIT" in read and "scheduled_tasks.host_id =" in read
+    [write] = [sql for sql in task_statements if sql.lstrip().startswith("UPDATE")]
+    assert re.search(r"scheduled_tasks\.id IN", write)
+    warned = [record for record in caplog.records if "stay on the old host id" in record.message]
+    assert bool(warned) is (pinned_count > moved)
+
+
+def test_rotation_with_the_flag_off_leaves_pinned_tasks_and_reads_none(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """With the rotation flag off, a rotation neither reads nor moves scheduled tasks."""
+    from tests._helpers.statements import recorded_statements
+
+    old_host_id, new_host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    tasks = _scheduled_task_store(db_uri)
+    pinned = [_create_pinned_task(tasks, user_id, old_host_id) for user_id in (owner, None)]
+
+    with recorded_statements(engines=[host_store._engine]) as statements:
+        rotated = host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    assert rotated.host_id == new_host_id
+    assert [tasks.get(task_id).host_id for task_id in pinned] == [old_host_id, old_host_id]
+    assert not [sql for sql in statements if "scheduled_tasks" in sql]
 
 
 def test_reown_host_id_across_owner_change_preserves_conversation_binding(

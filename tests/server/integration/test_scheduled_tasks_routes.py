@@ -455,6 +455,56 @@ async def test_create_lists_and_gets(
         auth_app.state.factory = previous_factory
 
 
+@pytest.mark.parametrize("flag_on", [True, False], ids=["flag_on", "flag_off"])
+@pytest.mark.parametrize("operation", ["create", "update"])
+async def test_a_full_host_refuses_another_pin_while_rotation_moves_tasks(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    flag_on: bool,
+) -> None:
+    """With the rotation flag on, a host at its pinned-task limit refuses one more pin."""
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    _make_user(db_uri)
+    monkeypatch.setattr("omnigent.stores.host_store.HOST_PINNED_TASK_LIMIT", 1)
+    full_host = "4b653f6031f35d168cc0b37caa1306d1"
+    other_host = uuid.uuid4().hex
+    # A second machine: another name, so it doesn't read as the first host rotating.
+    auth_app.state.host_store.upsert_on_connect(other_host, "alice-desktop", "alice@example.com")
+    url = "/v1/scheduled-tasks"
+    with serving_features({Feature.ROTATION_MOVES_SCHEDULED_TASKS} if flag_on else set()):
+        first = await auth_client.post(url, json=_create_body(), headers=_headers())
+        assert first.status_code == 200, first.text
+        if operation == "create":
+            response = await auth_client.post(url, json=_create_body(), headers=_headers())
+        else:
+            elsewhere = await auth_client.post(
+                url, json=_create_body(host_id=other_host), headers=_headers()
+            )
+            assert elsewhere.status_code == 200, elsewhere.text
+            task_id = elsewhere.json()["id"]
+            response = await auth_client.patch(
+                f"{url}/{task_id}", json={"host_id": full_host}, headers=_headers()
+            )
+
+    if not flag_on:
+        assert response.status_code == 200, response.text
+        assert response.json()["host_id"] == full_host
+        return
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["message"] == (
+        "This host already has the maximum of 1 scheduled tasks pinned to it"
+    )
+    listed = await auth_client.get(url, headers=_headers())
+    hosts = sorted(task["host_id"] for task in listed.json()["scheduled_tasks"])
+    expected = [full_host] if operation == "create" else sorted([full_host, other_host])
+    assert hosts == expected
+
+
 @pytest.mark.parametrize(
     ("method", "suffix", "expected_calls"),
     [
