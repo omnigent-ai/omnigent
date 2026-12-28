@@ -527,7 +527,9 @@ class FactoryInstructionsProvider:
                         conversation.id, expected, updates, **args_check
                     ):
                         if args_changed:
-                            fresh = store.get_conversation(conversation.id)
+                            fresh = store.get_conversation(
+                                conversation.id, label_keys=(ROLE_PERMISSION_CONFIG_LABEL_KEY,)
+                            )
                             if (
                                 fresh is not None
                                 and fresh.terminal_launch_args == args
