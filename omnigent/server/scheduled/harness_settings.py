@@ -449,25 +449,6 @@ def started_by_an_agent(session: Conversation) -> bool:
     )
 
 
-# Mode concepts from least to most loose; approval-skipping modes rank above all of them.
-_LOOSENESS_BY_CONCEPT: dict[str, int] = {
-    "read-only": 0,
-    "manual": 0,
-    "automatic": 1,
-    "edit-automatic": 2,
-    "full-access": 3,
-}
-_APPROVAL_SKIPPING_LOOSENESS = 3
-
-
-def _reviewer_sees_omnigent_tools(harness: str) -> bool:
-    """Whether *harness*'s built-in reviewer sees Omnigent's tools, so its review can cover them.
-
-    Genie's reviewer never does, so its sessions keep their card unless they skip approval.
-    """
-    return harness != "genie"
-
-
 # Labels that mark an automation's run, or a session it runs in, anywhere in a chain.
 _AUTOMATION_MARKER_LABEL_KEYS: tuple[str, ...] = (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
@@ -478,7 +459,7 @@ _AUTOMATION_MARKER_LABEL_KEYS: tuple[str, ...] = (
 )
 
 # Every label the watcher check reads from a session in the chain.
-WATCH_CHAIN_LABEL_KEYS: tuple[str, ...] = (
+_WATCH_CHAIN_LABEL_KEYS: tuple[str, ...] = (
     WRAPPER_LABEL_KEY,
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     *REVIEW_SELECTION_LABEL_KEYS,
@@ -514,8 +495,8 @@ def _confirmed_chain_mode(session: Conversation, harness: str) -> str | None:
     return launched
 
 
-def _permission_looseness(session: Conversation, harness: str) -> int | None:
-    """How loose *session*'s confirmed mode is, or ``None`` when it cannot be told or denies.
+def _chain_mode_concept(session: Conversation, harness: str) -> str | None:
+    """The mode concept *session* runs, or ``None`` when it cannot be confirmed or denies.
 
     Only harnesses with named mode concepts qualify, so SDK and ACP sessions always ask.
     """
@@ -525,96 +506,75 @@ def _permission_looseness(session: Conversation, harness: str) -> int | None:
     mode = _confirmed_chain_mode(session, harness)
     if mode is None:
         return None
-    concept = concepts.get(mode, "")
-    # dontAsk is in the approval-skipping set but denies, so a chain holding it asks.
-    if concept == "deny":
-        return None
-    if mode in APPROVAL_SKIPPING_PERMISSION_MODES:
-        return _APPROVAL_SKIPPING_LOOSENESS
-    return _LOOSENESS_BY_CONCEPT.get(concept)
+    concept = concepts.get(mode)
+    # dontAsk is an approval-skipping mode that denies, so a chain holding it asks.
+    return None if concept in (None, "deny") else concept
 
 
 def _chain_allows_watcher_skip(
-    worker: Conversation,
-    worker_harness: str | None,
-    conversation_store: ConversationStore,
-    loaded_rows: Mapping[str, Conversation | None],
+    worker_id: str, worker_harness: str | None, conversation_store: ConversationStore
 ) -> bool:
-    """Walk the parents of *worker* and report whether its watchers may skip the card.
+    """Walk up from the worker and report whether its watchers may skip the card.
 
-    Only the root may come from *loaded_rows*. Every other ancestor is read from the
-    store now, so a mode changed after an earlier read is seen.
+    Each session is read by primary key when the check runs, so a mode changed after the
+    policy build is seen.
     """
+    worker = conversation_store.get_conversation(worker_id, label_keys=_WATCH_CHAIN_LABEL_KEYS)
+    if worker is None:
+        return False
     chain: list[tuple[Conversation, str | None]] = [(worker, canonicalize_harness(worker_harness))]
-    while (member_id := chain[-1][0].parent_conversation_id) is not None:
-        if len(chain) >= MAX_WATCH_APPROVAL_CHAIN_SESSIONS or any(
-            member.id == member_id for member, _ in chain
-        ):
+    while (parent_id := chain[-1][0].parent_conversation_id) is not None:
+        # The cap also stops a cycle of parent links.
+        if len(chain) >= MAX_WATCH_APPROVAL_CHAIN_SESSIONS:
             return False
-        member = loaded_rows.get(member_id) if member_id == worker.root_conversation_id else None
-        if member is None:
-            member = conversation_store.get_conversation(
-                member_id, label_keys=WATCH_CHAIN_LABEL_KEYS
-            )
-        if member is None:
+        parent = conversation_store.get_conversation(parent_id, label_keys=_WATCH_CHAIN_LABEL_KEYS)
+        if parent is None:
             return False
-        chain.append((member, _chain_member_harness(member)))
+        chain.append((parent, _chain_member_harness(parent)))
     root, root_harness = chain[-1]
     if started_by_an_agent(root) or root_harness is None:
         return False
-    for member, _ in chain:
-        if any(key in member.labels for key in _AUTOMATION_MARKER_LABEL_KEYS):
-            return False
+    if scheduled_task_review(root, root_harness) == "ask":
+        return False
+    root_concept = _chain_mode_concept(root, root_harness)
+    if root_concept is None:
+        return False
     owners: set[str] = set()
-    for member, _ in chain:
+    for member, harness in chain:
+        if harness is None or any(key in member.labels for key in _AUTOMATION_MARKER_LABEL_KEYS):
+            return False
         # A bounded scan that is cut short cannot prove who owns the session.
         bounded = conversation_store.get_session_owner_bounded(member.id)
         if not bounded.complete or bounded.user_id is None:
             return False
         owners.add(bounded.user_id)
-    if len(owners) != 1:
-        return False
-    if scheduled_task_review(root, root_harness) == "ask":
-        return False
-    root_looseness = _permission_looseness(root, root_harness)
-    if root_looseness is None:
-        return False
-    for member, harness in chain:
-        if harness is None:
+        concept = _chain_mode_concept(member, harness)
+        # Approval-skipping modes are full-access, so they pass only under a full-access root.
+        if concept not in ("read-only", "manual", root_concept):
             return False
-        looseness = _permission_looseness(member, harness)
-        if looseness is None or looseness > root_looseness:
+        # Genie's automatic reviewer never sees Omnigent's tools, so only its full-access
+        # sessions can run in a chain.
+        if harness == "genie" and concept != "full-access":
             return False
-        # A stricter Genie session keeps no reviewer for Omnigent's tools, so it can't vouch.
-        if looseness < _APPROVAL_SKIPPING_LOOSENESS and not _reviewer_sees_omnigent_tools(harness):
-            return False
-    return True
+    return len(owners) == 1
 
 
 def watcher_approval_skip_allowed(
-    worker: Conversation,
-    worker_harness: str | None,
-    conversation_store: ConversationStore,
-    loaded_rows: Mapping[str, Conversation | None] | None = None,
+    worker_id: str, worker_harness: str | None, conversation_store: ConversationStore
 ) -> bool:
     """Whether a worker's ``sys_watch_set`` may run without its approval card.
 
-    Only a person's automatic or approval-skipping root, whose one owner runs every
-    session in the chain in its own mode or a stricter one, qualifies. Any gap or read
-    error answers ``False``, so the card stays.
+    Only a chain a person started, whose one owner runs every session in the root's own
+    mode concept or a stricter one, qualifies. Any gap or read error answers ``False``, so
+    the card stays.
 
-    :param worker: The worker session the caller already loaded, labelled with
-        :data:`WATCH_CHAIN_LABEL_KEYS`.
+    :param worker_id: The worker session, started by an agent.
     :param worker_harness: The harness the worker runs, from its spec, or ``None``.
-    :param conversation_store: The store the other ancestors are read from.
-    :param loaded_rows: The tree root the caller already read with every
-        :data:`WATCH_CHAIN_LABEL_KEYS` label, by id. Other ancestors are read from the store.
+    :param conversation_store: The store the chain is read from.
     :returns: Whether the watcher skips the card.
     """
     try:
-        return _chain_allows_watcher_skip(
-            worker, worker_harness, conversation_store, loaded_rows or {}
-        )
+        return _chain_allows_watcher_skip(worker_id, worker_harness, conversation_store)
     except Exception:
         _logger.warning("Could not check the session chain for a watcher; asking", exc_info=True)
         return False
@@ -656,10 +616,9 @@ def scheduled_task_review(
             return "ask"
     if harness == "claude-native" and mode in CLAUDE_PREAPPROVED_MODES:
         return "check_updates"
+    # Genie's reviewer never sees Omnigent's tools, so its automatic mode keeps the review.
     automatic = PERMISSION_MODE_CONCEPTS.get(harness, {}).get(mode) == "automatic"
-    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and (
-        not automatic or not _reviewer_sees_omnigent_tools(harness)
-    ):
+    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES and (not automatic or harness == "genie"):
         return "ask"
     # Other adapters recognize flags by presence, without parsing conflicts or option values.
     if mode == "dontAsk" or (

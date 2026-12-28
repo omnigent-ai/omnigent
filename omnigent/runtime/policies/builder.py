@@ -20,7 +20,7 @@ from __future__ import annotations
 import enum
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC
 from functools import partial
@@ -749,21 +749,17 @@ def _worker_watch_skip_review(
     conversation: Conversation | None,
     harness: str | None,
     conversation_store: ConversationStore,
-    loaded_rows: Mapping[str, Conversation | None] | None = None,
 ) -> Callable[[PolicyEvent], PolicyResponse] | None:
     """The scheduled-task review for a worker's ask spec, letting its watchers skip the card.
 
     Returns ``None`` unless *policy_spec* is an ask spec and *conversation* was started by
-    an agent, so no other session reads its chain. The chain itself is read only when a
+    an agent, so no other session reads its chain. The chain is read only when a
     ``sys_watch_set`` call reaches the check.
 
     :param policy_spec: The guard spec being instantiated.
-    :param conversation: The refreshed conversation row, labelled with the watch-chain keys,
-        or ``None``.
+    :param conversation: The session the policy build loaded, or ``None``.
     :param harness: The harness the conversation runs, e.g. ``"claude-native"``.
     :param conversation_store: The store the chain is read from.
-    :param loaded_rows: The tree root the build already loaded with every watch-chain
-        label, by id, so the check does not read it again.
     :returns: A policy callable, or ``None`` when the ordinary review applies.
     """
     from omnigent.server.scheduled.harness_settings import (
@@ -781,9 +777,7 @@ def _worker_watch_skip_review(
     assert fallback is not None
     return watcher_approval_skip(
         fallback,
-        partial(
-            watcher_approval_skip_allowed, conversation, harness, conversation_store, loaded_rows
-        ),
+        partial(watcher_approval_skip_allowed, conversation.id, harness, conversation_store),
     )
 
 
@@ -818,25 +812,16 @@ def build_guard_policy_engine(
     from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
     from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
     from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
-    from omnigent.server.scheduled.harness_settings import (
-        REVIEW_SELECTION_LABEL_KEYS,
-        WATCH_CHAIN_LABEL_KEYS,
-    )
+    from omnigent.server.scheduled.harness_settings import REVIEW_SELECTION_LABEL_KEYS
 
-    guard_label_keys = tuple(
-        dict.fromkeys(
-            (
-                WRAPPER_LABEL_KEY,
-                _TURN_ACTOR_LABEL,
-                *REVIEW_SELECTION_LABEL_KEYS,
-                *(AUTOMATION_SOURCE_LABEL_KEYS if automation_factory is not None else ()),
-            )
-        )
-    )
-    # The row also carries the watch-chain labels, so the watcher check does not read it again.
     conv = conversation_store.get_conversation(
         conversation_id,
-        label_keys=tuple(dict.fromkeys((*guard_label_keys, *WATCH_CHAIN_LABEL_KEYS))),
+        label_keys=(
+            WRAPPER_LABEL_KEY,
+            _TURN_ACTOR_LABEL,
+            *REVIEW_SELECTION_LABEL_KEYS,
+            *(AUTOMATION_SOURCE_LABEL_KEYS if automation_factory is not None else ()),
+        ),
     )
     if conv is None:
         raise OmnigentError(
@@ -852,15 +837,16 @@ def build_guard_policy_engine(
             code=ErrorCode.CONFLICT,
         )
     child_spec = _resolve_sub_agent_spec(spec, conv)
-    harness = _session_harness(conv, child_spec or spec)
-    required_specs = _required_approval_specs(conv, harness, native_tool_hook=native_tool_hook)
+    required_specs = _required_approval_specs(
+        conv, _session_harness(conv, child_spec or spec), native_tool_hook=native_tool_hook
+    )
 
     def instantiate(policy_spec: FunctionPolicySpec) -> Policy:
         fallback = _scheduled_task_policy_fallback(policy_spec)
         worker_review = _worker_watch_skip_review(
             policy_spec,
             conversation=conv,
-            harness=harness,
+            harness=_session_harness(conv, child_spec or spec),
             conversation_store=conversation_store,
         )
         if worker_review is not None:
@@ -887,9 +873,7 @@ def build_guard_policy_engine(
         ask_timeout=_engine_ask_timeout(spec, child_spec),
         conversation_id=conversation_id,
         conversation_title=conv.title,
-        initial_labels={
-            key: value for key, value in conv.labels.items() if key in guard_label_keys
-        },
+        initial_labels=dict(conv.labels),
         initial_session_state=dict(conv.session_state),
         conversation_store=conversation_store,
         root_conversation_id=conv.root_conversation_id,
@@ -1223,9 +1207,6 @@ def build_policy_engine(
         # is genuinely gone (deleted mid-request). Read once to confirm before
         # deciding — never silently proceed on an absent root.
         root_conv = conversation_store.get_conversation(root_conversation_id)
-    # The tree's root row is read in this build, so the watcher check reuses it. A root
-    # missing from the tree maps to None: the check then reads it, and fails closed.
-    loaded_rows: Mapping[str, Conversation | None] = {root_conversation_id: root_conv}
     initial_labels = _seed_and_load_labels(
         conversation_id=conversation_id,
         label_defs=label_defs,
@@ -1368,7 +1349,6 @@ def build_policy_engine(
             conversation=conv,
             harness=_session_harness(conv, child_spec or spec),
             conversation_store=conversation_store,
-            loaded_rows=loaded_rows,
         )
         if worker_review is not None:
             fallback = worker_review

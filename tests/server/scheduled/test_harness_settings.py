@@ -14,20 +14,14 @@ import yaml
 import omnigent.runtime.agent_cache as agent_cache_module
 from omnigent.db.db_models import SqlConversation
 from omnigent.db.utils import get_or_create_engine
-from omnigent.entities import Conversation
 from omnigent.entities.agent import Agent
 from omnigent.errors import OmnigentError
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
-from omnigent.server.routes._sessions.common import (
-    _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
-    _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
-    _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
-)
+from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY
 from omnigent.server.scheduled.harness_settings import (
     MAX_WATCH_APPROVAL_CHAIN_SESSIONS,
-    WATCH_CHAIN_LABEL_KEYS,
     _scheduled_agent_executor,
     automation_session_launch_options,
     creator_session_launch_options,
@@ -40,7 +34,11 @@ from omnigent.server.scheduled.harness_settings import (
     watcher_approval_skip_allowed,
 )
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.session import bundle_files
@@ -732,23 +730,9 @@ def test_genie_modes_keep_the_scheduled_task_review_unless_they_skip_approval(
     assert scheduled_task_review(session, "genie") == expected
 
 
-@pytest.mark.parametrize(
-    "launch_args",
-    [["-f"], ["--force"], ["--mode", "plan", "--yolo"]],
-    ids=["short-force", "force", "yolo-beside-a-preset"],
-)
-def test_cursor_yolo_flags_keep_the_scheduled_task_review(launch_args: list[str]) -> None:
-    """Only the watcher check reads Cursor's yolo flags; automation changes keep their card."""
-    session = SimpleNamespace(
-        parent_conversation_id=None, labels={}, terminal_launch_args=launch_args
-    )
-
-    assert scheduled_task_review(session, "cursor-native") == "ask"
-
-
 @dataclass(frozen=True)
 class _Member:
-    """A session in a watcher's chain, persisted in the store with its mode and owner."""
+    """A session in a watcher's chain, saved to the database with its mode and owner."""
 
     mode: str
     owner: str | None = "ana"
@@ -759,7 +743,7 @@ class _Member:
 
 
 def _persist_chain(db_uri: str, members: list[_Member]) -> list[str]:
-    """Persist *members* as one chain, each the child of the one before; return their ids."""
+    """Save *members* as one chain, each the child of the one before; return their ids."""
     store = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
     ids: list[str] = []
@@ -771,13 +755,11 @@ def _persist_chain(db_uri: str, members: list[_Member]) -> list[str]:
         store.update_conversation(
             session.id, harness_override=member.harness, terminal_launch_args=args
         )
+        labels = dict(member.labels)
         if member.harness == "claude-native":
-            store.set_labels(
-                session.id,
-                {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: member.mode, **member.labels},
-            )
-        elif member.labels:
-            store.set_labels(session.id, dict(member.labels))
+            labels[_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY] = member.mode
+        if labels:
+            store.set_labels(session.id, labels)
         if member.owner is not None:
             permissions.ensure_user(member.owner)
             permissions.grant(member.owner, session.id, LEVEL_OWNER)
@@ -789,23 +771,13 @@ def _persist_chain(db_uri: str, members: list[_Member]) -> list[str]:
     return ids
 
 
-def _worker(db_uri: str, ids: list[str]) -> Conversation | None:
-    """The last of *ids*, loaded the way the policy build loads a worker."""
-    return SqlAlchemyConversationStore(db_uri).get_conversation(
-        ids[-1], label_keys=WATCH_CHAIN_LABEL_KEYS
-    )
-
-
 _CODEX_APPROVE_FOR_ME = _Member(
     "approve-for-me",
     harness="codex-native",
-    labels={_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: "approve-for-me"},
+    labels={_CODEX_APPROVAL_MODE: "approve-for-me"},
 )
-_CODEX_LABEL_ONLY = _Member(
-    "approve-for-me",
-    harness="codex-native",
-    launch_args=[],
-    labels={_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: "approve-for-me"},
+_CURSOR_AUTO_REVIEW_ROOT = _Member(
+    "auto-review", harness="cursor-native", launch_args=["--auto-review"]
 )
 
 
@@ -814,28 +786,52 @@ _CODEX_LABEL_ONLY = _Member(
     [
         pytest.param([_Member("auto")] * 2, "claude-native", True, id="same-mode-chain"),
         pytest.param(
-            [_Member("auto"), _Member("default", owner="ana"), _Member("auto")],
+            [_Member("auto"), _Member("default"), _Member("auto")],
             "claude-native",
             True,
             id="stricter-middle-session",
         ),
         pytest.param(
+            [_Member("bypassPermissions"), _Member("default"), _Member("bypassPermissions")],
+            "claude-native",
+            True,
+            id="approval-skipping-root-and-worker",
+        ),
+        pytest.param(
+            [_CODEX_APPROVE_FOR_ME, _CODEX_APPROVE_FOR_ME],
+            "codex-native",
+            True,
+            id="codex-approve-for-me-chain",
+        ),
+        pytest.param(
+            [_Member("bypassPermissions"), _Member("auto")],
+            "claude-native",
+            False,
+            id="automatic-child-under-full-access-root",
+        ),
+        pytest.param(
             [_Member("auto"), _Member("dontAsk")],
             "claude-native",
             False,
-            id="deny-child-under-automatic-root",
+            id="deny-child",
         ),
         pytest.param(
-            [_Member("dontAsk"), _Member("dontAsk")],
+            [
+                _Member("auto", labels={CREATED_BY_SESSION_LABEL_KEY: "conv_parent"}),
+                _Member("auto"),
+            ],
             "claude-native",
             False,
-            id="deny-root-deny-child",
+            id="agent-started-root",
         ),
         pytest.param(
-            [_Member("auto"), _Member("auto", owner=None)],
+            [
+                _Member("auto"),
+                _Member("auto", labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: "sched_1"}),
+            ],
             "claude-native",
             False,
-            id="owner-missing",
+            id="automation-in-chain",
         ),
         pytest.param(
             [_Member("auto"), _Member("auto", owner="ben")],
@@ -844,79 +840,49 @@ _CODEX_LABEL_ONLY = _Member(
             id="different-owner",
         ),
         pytest.param(
-            [_Member("default"), _Member("default")],
-            "claude-native",
-            False,
-            id="manual-root",
-        ),
-        pytest.param(
-            [_Member("auto"), _Member("bypassPermissions")],
-            "claude-native",
-            False,
-            id="looser-child",
-        ),
-        pytest.param(
-            [
-                _Member("auto"),
-                _Member(
-                    "bypassPermissions",
-                    labels={_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY: "auto"},
-                ),
-            ],
-            "claude-native",
-            False,
-            id="label-hides-a-looser-launch",
-        ),
-        pytest.param(
-            [_Member("auto"), _Member("acceptEdits")],
-            "claude-native",
-            False,
-            id="edit-automatic-under-automatic",
-        ),
-        pytest.param(
-            [
-                _Member("auto"),
-                _Member("plan", harness="cursor-native", launch_args=["--mode", "plan", "--yolo"]),
-            ],
-            "cursor-native",
-            False,
-            id="cursor-yolo-beside-a-preset-under-automatic",
-        ),
-        pytest.param(
-            [_Member("acceptEdits"), _Member("auto")],
-            "claude-native",
-            False,
-            id="automatic-under-edit-automatic",
-        ),
-        pytest.param(
-            [_Member("dontAsk"), _Member("acceptEdits")],
-            "claude-native",
-            False,
-            id="edit-automatic-under-deny-root",
-        ),
-        pytest.param(
-            [_Member("dontAsk"), _CODEX_APPROVE_FOR_ME],
-            "codex-native",
-            False,
-            id="codex-approve-for-me-under-deny-root",
-        ),
-        pytest.param(
-            [_Member("auto"), _CODEX_LABEL_ONLY],
-            "codex-native",
-            False,
-            id="codex-worker-label-only",
-        ),
-        pytest.param(
             [_Member("auto"), _Member("auto", extra_readers=100)],
             "claude-native",
             False,
             id="owner-scan-cut-short",
         ),
         pytest.param(
+            [_Member("default"), _Member("default")],
+            "claude-native",
+            False,
+            id="manual-root",
+        ),
+        pytest.param(
+            [
+                _Member("auto"),
+                _Member("bypassPermissions", labels={_CLAUDE_PERMISSION_MODE: "auto"}),
+            ],
+            "claude-native",
+            False,
+            id="reported-mode-disagrees-with-launch",
+        ),
+        pytest.param(
+            [
+                _CURSOR_AUTO_REVIEW_ROOT,
+                _Member("plan", harness="cursor-native", launch_args=["--mode", "plan", "--yolo"]),
+            ],
+            "cursor-native",
+            False,
+            id="cursor-yolo-beside-a-preset",
+        ),
+        pytest.param(
+            [
+                _Member("auto"),
+                _Member("approve-for-me", harness="codex-native", launch_args=[]),
+            ],
+            "codex-native",
+            False,
+            id="mode-named-by-no-launch-arg",
+        ),
+        pytest.param(
             [_Member("auto"), _Member("auto")],
             "claude-sdk",
             False,
-            id="worker-harness-without-named-modes",
+            id="harness-without-named-modes",
         ),
         pytest.param(
             [_Member("auto")] * MAX_WATCH_APPROVAL_CHAIN_SESSIONS,
@@ -931,40 +897,43 @@ _CODEX_LABEL_ONLY = _Member(
             id="chain-past-the-depth-limit",
         ),
         pytest.param(
-            [_Member("auto"), _Member("ask-for-approval", harness="genie")],
-            "genie",
-            False,
-            id="genie-ask-for-approval-worker-under-automatic-root",
-        ),
-        pytest.param(
             [_Member("auto"), _Member("approve-for-me", harness="genie")],
             "genie",
             False,
-            id="genie-approve-for-me-worker-under-automatic-root",
-        ),
-        pytest.param(
-            [_Member("auto"), _Member("ask-for-approval", harness="genie"), _Member("auto")],
-            "claude-native",
-            False,
-            id="genie-ask-for-approval-middle-under-automatic-root",
-        ),
-        pytest.param(
-            [_Member("auto"), _Member("approve-for-me", harness="genie"), _Member("auto")],
-            "claude-native",
-            False,
-            id="genie-approve-for-me-middle-under-automatic-root",
+            id="genie-automatic-worker-under-automatic-root",
         ),
     ],
 )
 def test_watcher_skip_follows_only_a_chain_it_can_vouch_for(
     db_uri: str, members: list[_Member], worker_harness: str, expected: bool
 ) -> None:
-    """A worker's watchers skip the card only in one owner's chain no looser than its root."""
+    """A worker's watchers skip the card only in one owner's chain at the root's mode or less."""
     ids = _persist_chain(db_uri, members)
-    worker = _worker(db_uri, ids)
-    assert worker is not None
     store = SqlAlchemyConversationStore(db_uri)
-    assert watcher_approval_skip_allowed(worker, worker_harness, store) is expected
+    assert watcher_approval_skip_allowed(ids[-1], worker_harness, store) is expected
+
+
+def test_watcher_skip_reads_a_middle_session_at_the_check(db_uri: str) -> None:
+    """A middle session moved to edit-automatic after the chain was saved keeps the card."""
+    ids = _persist_chain(db_uri, [_Member("auto"), _Member("auto"), _Member("auto")])
+    store = SqlAlchemyConversationStore(db_uri)
+    store.update_conversation(
+        ids[1],
+        harness_override="claude-native",
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"]["acceptEdits"],
+    )
+    store.set_labels(ids[1], {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: "acceptEdits"})
+    assert watcher_approval_skip_allowed(ids[-1], "claude-native", store) is False
+
+
+def _set_parent(db_uri: str, conversation_id: str, parent_id: str) -> None:
+    """Point *conversation_id* at *parent_id* in the database, bypassing the store."""
+    with sa.orm.Session(get_or_create_engine(db_uri)) as session, session.begin():
+        session.execute(
+            sa.update(SqlConversation)
+            .where(SqlConversation.id == conversation_id)
+            .values(parent_conversation_id=parent_id)
+        )
 
 
 @pytest.mark.parametrize("broken_link", ["missing-parent", "cycle"])
@@ -978,34 +947,20 @@ def test_watcher_skip_asks_for_a_chain_with_a_broken_link(db_uri: str, broken_li
         _set_parent(db_uri, worker_id, "0" * 32)  # a well-formed id no row holds
     else:
         _set_parent(db_uri, root_id, worker_id)
-    worker = _worker(db_uri, [root_id, worker_id])
-    assert worker is not None
     store = SqlAlchemyConversationStore(db_uri)
-    assert watcher_approval_skip_allowed(worker, "claude-native", store) is False
-
-
-def _set_parent(db_uri: str, conversation_id: str, parent_id: str) -> None:
-    """Point *conversation_id* at *parent_id* in the database, bypassing the store."""
-    with sa.orm.Session(get_or_create_engine(db_uri)) as session, session.begin():
-        session.execute(
-            sa.update(SqlConversation)
-            .where(SqlConversation.id == conversation_id)
-            .values(parent_conversation_id=parent_id)
-        )
+    assert watcher_approval_skip_allowed(worker_id, "claude-native", store) is False
 
 
 @pytest.mark.parametrize(
     "failing_table",
     ["conversations", "session_permissions"],
-    ids=["ancestor-row", "owner-grants"],
+    ids=["session-rows", "owner-grants"],
 )
 def test_watcher_skip_asks_when_a_chain_read_fails(
     db_uri: str, failing_table: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A database error while reading the chain keeps the card and says why."""
     ids = _persist_chain(db_uri, [_Member("auto"), _Member("auto")])
-    worker = _worker(db_uri, ids)
-    assert worker is not None
     store = SqlAlchemyConversationStore(db_uri)
     engine = get_or_create_engine(db_uri)
 
@@ -1015,35 +970,7 @@ def test_watcher_skip_asks_when_a_chain_read_fails(
 
     sa.event.listen(engine, "before_cursor_execute", refuse)
     try:
-        assert watcher_approval_skip_allowed(worker, "claude-native", store) is False
+        assert watcher_approval_skip_allowed(ids[-1], "claude-native", store) is False
     finally:
         sa.event.remove(engine, "before_cursor_execute", refuse)
     assert "Could not check the session chain" in caplog.text
-
-
-def test_watcher_skip_reads_a_middle_session_fresh_over_its_cached_row(db_uri: str) -> None:
-    """A cached copy of a middle session still in automatic mode keeps the card.
-
-    The middle session moved to edit-automatic after the copy was read, so the check
-    must read its current launch settings from the store, not trust the copy.
-    """
-    root_id, middle_id, worker_id = _persist_chain(
-        db_uri, [_Member("auto"), _Member("auto"), _Member("auto")]
-    )
-    store = SqlAlchemyConversationStore(db_uri)
-    cached_middle = store.get_conversation(middle_id, label_keys=WATCH_CHAIN_LABEL_KEYS)
-    assert cached_middle is not None
-    store.update_conversation(
-        middle_id,
-        harness_override="claude-native",
-        terminal_launch_args=PERMISSION_LAUNCH_ARGS["claude-native"]["acceptEdits"],
-    )
-    store.set_labels(middle_id, {_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY: "acceptEdits"})
-    worker = _worker(db_uri, [root_id, middle_id, worker_id])
-    assert worker is not None
-    assert (
-        watcher_approval_skip_allowed(
-            worker, "claude-native", store, loaded_rows={middle_id: cached_middle}
-        )
-        is False
-    )
