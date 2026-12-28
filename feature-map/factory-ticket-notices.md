@@ -57,8 +57,9 @@ the Reviewer of an agent's comment in review. A removed role, or one
 mentioned by a name it no longer has, gets no line. Expiry reads only the
 project's first page of 100 roles, so a role past it, even a configured
 Reviewer, gets no line. Expiry compares the roles' current sessions with the
-sessions that saved the event, so a role whose session refused it, or one
-reassigned since delivery, can still be named. A second event that expires
+sessions that saved or wrote the event, so a role whose session refused it,
+or one reassigned since delivery, can still be named. A role that can't be
+read still lets its event's saved misses post. A second event that expires
 in the same UTC hour for the same ticket and role shares the first one's
 line. Expiry without a project, digest import expiry, digest expiry and
 expired handoff recovery post no "expired" line; naming the role in recovery

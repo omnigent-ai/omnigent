@@ -1515,7 +1515,12 @@ class FactoryNotifications:
             # Saved misses that already fill every slot leave no room to name a role, and a
             # closed write gate posts nothing, so neither reads the roles.
             if waiting is not None and eligible < AGENT_MENTION_LIMIT and can_write():
-                for role in self._waiting_roles(project, event, waiting):
+                try:
+                    waited = self._waiting_roles(project, event, waiting)
+                except Exception:  # noqa: BLE001 - Expiry is terminal, so saved misses post anyway.
+                    log_notice(event, "Could not name expired roles")
+                    waited = []
+                for role in waited:
                     decision.notices.setdefault(role.id, "expired")
                     decision.role_names.setdefault(role.id, role.name)
             if decision.notices and can_write():

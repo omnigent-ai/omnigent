@@ -11182,11 +11182,15 @@ async def test_expired_move_into_review_names_the_reviewer_that_never_saved_it(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved", [["Docs", "Build"], ["Docs", "Build", "Design"]])
+@pytest.mark.parametrize(
+    ("saved", "roles_fail"),
+    [(["Docs", "Build"], False), (["Docs", "Build", "Design"], False), (["Docs", "Build"], True)],
+)
 async def test_expiry_line_shares_the_cap_with_saved_misses(
-    board: _Board, saved: list[str]
+    board: _Board, monkeypatch: pytest.MonkeyPatch, saved: list[str], roles_fail: bool
 ) -> None:
-    """Saved misses come first, and an expired mention fills only a free slot of the three."""
+    """Saved misses come first, an expired mention fills only a free slot of the three, and
+    saved misses still post when the roles can't be read."""
     project = board.project()
     board.role(project, "QA", running=False)
     ticket = board.ticket(project)
@@ -11202,6 +11206,13 @@ async def test_expiry_line_shares_the_cap_with_saved_misses(
         notification_state=NOTIFICATION_PENDING,
     )
     assert event is not None
+    if roles_fail:
+        # Only the role listing fails: the pass also checks that the project's Lead exists.
+        # Expiry settles before it reads the roles, so a failed read can't be retried.
+        def unreadable(*_args: object, **_kwargs: object) -> None:
+            raise sa.exc.OperationalError("SELECT project_identities", {}, Exception("down"))
+
+        monkeypatch.setattr(board.factory.identities, "list_identities", unreadable)
     worker = FactoryNotifications(
         board.factory,
         board.sent,
@@ -11215,10 +11226,12 @@ async def test_expiry_line_shares_the_cap_with_saved_misses(
     events = store.list_events(project.id, ticket).items
     assert [e.payload["text"] for e in events if e.kind == "execution"] == [
         f"Not delivered to {name}: no available session" for name in saved
-    ] + (["Not delivered to QA: notification expired"] if len(saved) < 3 else [])
+    ] + (
+        ["Not delivered to QA: notification expired"] if len(saved) < 3 and not roles_fail else []
+    )
     # Full slots skip the role read that would name QA.
     role_reads = _role_reads(statements)
-    assert role_reads == (1 if len(saved) < 3 else 0)
+    assert role_reads == (1 if len(saved) < 3 and not roles_fail else 0)
 
 
 @pytest.mark.asyncio
