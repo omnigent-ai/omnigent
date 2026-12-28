@@ -400,6 +400,12 @@ class _Plan:
 _NO_TAKER: list[_Delivery] = []
 
 
+def _saved_notice_entries(event: TicketEvent | PendingNotification) -> Sequence[object]:
+    if not isinstance(event, TicketEvent):
+        return ()
+    return event.payload.get(BATCH_PAYLOAD_KEY, {}).get(NOTICE_KEY, ())
+
+
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
     """The agent sessions that wrote *comments*, in their order."""
     return [comment.actor.session_id for comment in comments if comment.actor.session_id]
@@ -651,6 +657,10 @@ class FactoryNotifications:
         self._relays: dict[tuple[int, str, str], deque[tuple[str, float]]] = {}
         self._mention_relays: OrderedDict[tuple[int, str, str], deque[float]] = OrderedDict()
         self._mention_retry_at: OrderedDict[tuple[int, str, str], tuple[int, float]] = (
+            OrderedDict()
+        )
+        # Background passes whose session reads had no principal to act as, by event or page.
+        self._principal_retry_at: OrderedDict[tuple[int, str, str], tuple[int, float]] = (
             OrderedDict()
         )
         # Each project's roles, loaded once per delivery pass.
@@ -1028,12 +1038,20 @@ class FactoryNotifications:
 
     async def _drop_lost_projects(self, resolve: ResolveProjects) -> None:
         """Recheck even quiet projects without resetting shared discovery cursors."""
-        retained = [key[1] for key in chain(self._retry_at, self._candidate_cursors, self._relays)]
+        retained = [
+            key[1]
+            for key in chain(
+                self._retry_at, self._principal_retry_at, self._candidate_cursors, self._relays
+            )
+        ]
         retained.extend(self._poll_delivery_tasks.values())
         ownership = await resolve(retained)
         for key in list(self._retry_at):
             if key[1] in ownership.not_owned:
                 self._forget_batch(key)
+        for key in list(self._principal_retry_at):
+            if key[1] in ownership.not_owned:
+                del self._principal_retry_at[key]
         for key in list(self._candidate_cursors):
             if key[1] in ownership.not_owned:
                 del self._candidate_cursors[key]
@@ -1239,6 +1257,10 @@ class FactoryNotifications:
             if opened.notification_state in DIGEST_STATES:
                 digests.append(opened)
                 continue
+            principal_key = self._singleton_retry_key(opened)
+            if self._principal_backoff_active(principal_key):
+                again = True
+                continue
             decision = Decision()
             try:
                 result = await self._event_or_backoff(project, opened, decision)
@@ -1248,6 +1270,14 @@ class FactoryNotifications:
                 # Lookup calls are spent this pass; the event stays pending, uncharged.
                 result = None
                 again = True
+            except BackgroundScopeUnavailableError as error:
+                _logger.warning(
+                    "Background principal unavailable for event %s (%s)",
+                    event.id,
+                    type(error).__name__,
+                )
+                self._defer_principal(principal_key)
+                result = None
             except EnvelopeCipherUnavailableError:
                 _logger.warning("Notification storage unavailable for event %s", event.id)
                 result = None
@@ -1257,16 +1287,29 @@ class FactoryNotifications:
             except Exception:
                 _logger.exception("Could not deliver ticket event %s", event.id)
                 result = None
+            else:
+                self._principal_retry_at.pop(principal_key, None)
             if result is None:
                 again = True
             else:
                 observed, state = result
                 await self._settle_all([observed], state, decision, project)
-        if digests:
+        digest_key = (digests[0].workspace_id, digests[0].project_id, "") if digests else None
+        if digest_key is not None and self._principal_backoff_active(digest_key):
+            again = True
+        elif digest_key is not None:
             try:
                 again |= await self._digest_events(project, digests)
             except EnvelopeWorkspaceError:
                 raise
+            except BackgroundScopeUnavailableError as error:
+                _logger.warning(
+                    "Background principal unavailable for a digest page (%d events, %s)",
+                    len(digests),
+                    type(error).__name__,
+                )
+                self._defer_principal(digest_key)
+                again = True
             except (
                 SQLAlchemyError,
                 EnvelopeDecodeError,
@@ -1275,7 +1318,21 @@ class FactoryNotifications:
             ):
                 _logger.warning("Could not deliver a digest page (%d events)", len(digests))
                 again = True
+            else:
+                self._principal_retry_at.pop(digest_key, None)
         return again
+
+    def _principal_backoff_active(self, retry_key: tuple[int, str, str]) -> bool:
+        """Whether a background read that had no principal still waits out its backoff."""
+        return self._clock() < self._principal_retry_at.get(retry_key, (0, 0.0))[1]
+
+    def _defer_principal(self, retry_key: tuple[int, str, str]) -> None:
+        attempts = self._principal_retry_at.get(retry_key, (0, 0.0))[0] + 1
+        delay = retry_delay(attempts, base_seconds=RETRY_SECONDS, max_seconds=RETRY_MAX_SECONDS)
+        self._principal_retry_at[retry_key] = (attempts, self._clock() + delay)
+        self._principal_retry_at.move_to_end(retry_key)
+        if len(self._principal_retry_at) > CANDIDATE_CURSORS_MAX:
+            self._principal_retry_at.popitem(last=False)
 
     async def _event_or_backoff(
         self, project: Project, event: TicketEvent, decision: Decision | None = None
@@ -1345,31 +1402,8 @@ class FactoryNotifications:
             if not self._runtime.tickets.set_notification_state(event, state):
                 return False
             decision.record(event, state)
-            if (
-                state == event.notification_state
-                or project is None
-                or event.actor.agent_id == SYSTEM_ACTOR
-            ):
-                return True
-            try:
-                if isinstance(event, TicketEvent):
-                    metadata = event.payload.get(BATCH_PAYLOAD_KEY, {})
-                    for entry in metadata.get(NOTICE_KEY, ()):
-                        match entry:
-                            case [str() as role, str() as reason, str() as name] if (
-                                role and reason in _NOTICE_REASONS
-                            ):
-                                decision.notices.setdefault(role, reason)
-                                decision.role_names.setdefault(role, name)
-                if (
-                    decision.notices
-                    and self._undelivered_notices_enabled()
-                    and self._batch_writes_enabled()
-                    and self._runtime.enabled_for(project.user_id)
-                ):
-                    self._append_notices(project, event, decision)
-            except Exception:  # noqa: BLE001 - Settlement has already committed.
-                log_notice(event, "Could not prepare delivery notices")
+            if state != event.notification_state and project is not None:
+                self._publish_notices(project, event, decision)
             return True
 
         settled_all = True
@@ -1379,6 +1413,53 @@ class FactoryNotifications:
                 continue
             self._candidate_cursors.pop((event.workspace_id, event.project_id, event.id), None)
         return settled_all
+
+    def _publish_notices(
+        self,
+        project: Project,
+        event: TicketEvent | PendingNotification,
+        decision: Decision | None = None,
+        *,
+        writes_enabled: bool | None = None,
+    ) -> None:
+        """Restore one event's saved misses and append only after its settlement commits."""
+        try:
+            if event.actor.agent_id == SYSTEM_ACTOR:
+                return
+            decision = decision or Decision()
+            entries = _saved_notice_entries(event)
+            # Most settles have nothing to post; skip the flag read for them.
+            if not entries and not decision.notices:
+                return
+            if not self._undelivered_notices_enabled():
+                return
+            if entries:
+                decision = replace(
+                    decision,
+                    missed=list(decision.missed),
+                    notices=dict(decision.notices),
+                    mention_order=(
+                        list(decision.mention_order)
+                        if decision.mention_order is not None
+                        else None
+                    ),
+                    role_names=dict(decision.role_names),
+                )
+                for entry in entries:
+                    match entry:
+                        case [str() as role, str() as reason, str() as name] if (
+                            role and reason in _NOTICE_REASONS
+                        ):
+                            decision.notices.setdefault(role, reason)
+                            decision.role_names.setdefault(role, name)
+            if (
+                decision.notices
+                and (self._batch_writes_enabled() if writes_enabled is None else writes_enabled)
+                and self._runtime.enabled_for(project.user_id)
+            ):
+                self._append_notices(project, event, decision)
+        except Exception:  # noqa: BLE001 - Settlement has already committed.
+            log_notice(event, "Could not prepare delivery notices")
 
     def _append_notices(
         self, project: Project, event: TicketEvent | PendingNotification, decision: Decision
@@ -2452,14 +2533,27 @@ class FactoryNotifications:
                 await asyncio.to_thread(
                     self._prefetch_sessions, project, handoff.get("pending", [])
                 )
-            recovered_state = await asyncio.to_thread(
+            writes_enabled = await asyncio.to_thread(self._batch_writes_enabled)
+            recovered = await to_thread_joined(
                 self._runtime.tickets.recover_notification_handoff,
                 event,
                 recover_state,
-                record_retry_reason=await asyncio.to_thread(self._batch_writes_enabled),
+                record_retry_reason=writes_enabled,
             )
-            if recovered_state == NOTIFICATION_SKIPPED:
-                record_skip(event, "expired")
+            if recovered is not None:
+                if recovered.state == NOTIFICATION_SKIPPED:
+                    record_skip(event, "expired")
+                if recovered.state in (
+                    NOTIFICATION_SKIPPED,
+                    NOTIFICATION_QUEUED,
+                    NOTIFICATION_AWAITING_WORKER,
+                ) and _saved_notice_entries(recovered.event):
+                    await to_thread_joined(
+                        self._publish_notices,
+                        project,
+                        recovered.event,
+                        writes_enabled=writes_enabled,
+                    )
         except EnvelopeWorkspaceError:
             raise
         except SessionLookupUnavailableError:

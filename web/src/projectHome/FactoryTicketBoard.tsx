@@ -130,11 +130,12 @@ import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import {
   FactorySetupProject,
   FactorySetupProjectSender,
+  FactorySetupUnderway,
   LEAD_STARTING_STATUS,
   useLeadTranscriptEmpty,
   useSetupCommandPending,
   useSetupKnownComplete,
-  useSetupPromptVisible,
+  useSetupPrompt,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
@@ -974,15 +975,20 @@ function FactoryProjectHome({
   );
   // Team setup needs beta; writing a mandate does not.
   const setupEligible = settings.data?.beta_available === true && canManageMandate;
-  const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+  const { visible: setupVisible, underway: setupUnderway } = useSetupPrompt(
+    projectId,
+    settings.data?.mandate,
+    setupEligible,
+  );
   const setupComplete = useSetupKnownComplete(projectId, settings.data?.mandate, setupEligible);
   const mandateEmpty =
     typeof settings.data?.mandate === "string" && settings.data.mandate.trim() === "";
   const proposalWaiting = mandateProposals.known && mandateProposals.count > 0;
+  // A setup run still underway may yet bring a mandate, so the missing-mandate notice waits.
   const mandateNotice =
     canManageMandate &&
     mandateProposals.known &&
-    (proposalWaiting || (setupVisible === false && mandateEmpty));
+    (proposalWaiting || (setupVisible === false && !setupUnderway && mandateEmpty));
   // Offer the Space the Lead recorded for Home once setup and mandate proposals are known, so one
   // prompt shows at a time. Older servers send no suggestion, so they show none.
   const homeSpaceSuggestionId =
@@ -1160,6 +1166,8 @@ function FactoryProjectHome({
                       </Button>
                     </Alert>
                   </div>
+                ) : setupUnderway ? (
+                  <FactorySetupUnderway />
                 ) : setupVisible && !sessionPanelIdentity?.is_lead ? (
                   <FactorySetupProject projectId={projectId} placement="board" />
                 ) : homeSpaceSuggestionId && suggestedHomeSpace ? (

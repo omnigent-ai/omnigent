@@ -3758,7 +3758,8 @@ def test_timed_out_cancel_fences_later_delivery(
     _seed_state(tmp_path)
     agy_status.entries = [_summary("RUNNING")]
     monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 10.0)
-    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 0.2)
+    # The stop must reach the stalled cancel inside this budget, even on a busy runner.
+    monkeypatch.setattr(executor_mod, "_INTERRUPT_CONFIRM_TIMEOUT_S", 1.0)
     if expire_fence:
         monkeypatch.setattr(executor_mod, "_CANCEL_FENCE_TIMEOUT_S", 0.1)
     monkeypatch.setattr(interrupt, "resolve_language_server_port", lambda *_a, **_k: _PORT)

@@ -1478,6 +1478,9 @@ class HostWorkspaceCallFrame:
         call, or ``None`` from an older server, which counts as on.
     :param github_etag_reads: The server's ``github_etag_reads`` flag on a pull request call,
         or ``None`` from an older server, which counts as off.
+    :param working_copy_snapshot: The server's ``working_copy_snapshot`` flag on a call that
+        reads snapshots; ``True`` turns them on for the call, anything else leaves the
+        host's own flag.
     """
 
     request_id: str
@@ -1489,6 +1492,7 @@ class HostWorkspaceCallFrame:
     account_rights: bool = False
     github_read_budget: bool | None = None
     github_etag_reads: bool | None = None
+    working_copy_snapshot: bool | None = None
 
 
 @dataclass
@@ -2862,6 +2866,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                     if frame.github_etag_reads is not None
                     else {}
                 ),
+                **(
+                    {"working_copy_snapshot": frame.working_copy_snapshot}
+                    if frame.working_copy_snapshot is not None
+                    else {}
+                ),
             }
         )
     if isinstance(frame, HostWorkspaceCancelFrame):
@@ -3739,6 +3748,11 @@ def _decode_known_host_frame(
                 github_etag_reads=(
                     _optional_bool(msg, "github_etag_reads")
                     if msg.get("github_etag_reads") is not None
+                    else None
+                ),
+                working_copy_snapshot=(
+                    _optional_bool(msg, "working_copy_snapshot")
+                    if msg.get("working_copy_snapshot") is not None
                     else None
                 ),
             )

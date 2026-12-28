@@ -26,6 +26,7 @@ from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.entities import Conversation
 from omnigent.factory.background import set_background_scope
 from omnigent.factory.beta.memory import memory_index
+from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
 from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
@@ -209,6 +210,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
 
     monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", no_memory)
     monkeypatch.setattr(runner_instructions, "_latest", {})
+    monkeypatch.setattr(runner_instructions, "_latest_sdk", {})
     owner_id = "pilot@example.com" if server == "allowlisted-owner" else None
     conversation = _reviewer_session(db_uri, owner_id=owner_id)
     ordinary = conversation
@@ -270,6 +272,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
         assert provider._runtime is app.state.factory
     envelope = json.loads(body)[SESSION_INIT_PAYLOAD_KEY]
     text = envelope.pop("session_instructions", None)
+    sdk_text = envelope.pop("sdk_session_instructions", None)
     # Only the Lead's session of an active project is offered its setup skill.
     assert envelope.pop("session_skills", None) == (["setup-project"] if empty_lead else [])
     unregistered_envelope = json.loads(unregistered)[SESSION_INIT_PAYLOAD_KEY]
@@ -298,11 +301,14 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
                 identity_block("Lead", ""),
                 index,
                 LEAD_SKILL,
+                CONNECTION_DELIVERY_AUTHORITY,
                 DEFAULT_HELPERS,
             )
         )
         assert dispatch in " ".join(text.split())
     assert text == (expected if enabled else "")
+    # claude-sdk gets the same Factory text; with Factory off the init leaves the part out.
+    assert sdk_text == (expected if enabled else None)
     if server == "flag-off":
         # No Factory or project table is read, and no Factory store is even opened.
         tables = (*FACTORY_TABLES, "beta_factory", "projects")
@@ -318,6 +324,16 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     launch = await _launch_text(conversation.id)
     provider_less = await _launch_text("conv_never_initialized")
     assert launch == (f"{provider_less}\n\n{expected}" if enabled else provider_less)
+    runner_instructions.remember_sdk_session_instructions(
+        conversation.id, "Earlier text.", session_instructions="Earlier text."
+    )
+    runner_instructions.remember_sdk_session_instructions(
+        conversation.id,
+        parsed.sdk_session_instructions,
+        session_instructions=parsed.session_instructions,
+    )
+    sdk_launch = runner_instructions.claude_sdk_session_instructions("claude-sdk", conversation.id)
+    assert sdk_launch == ((expected,) if enabled else ())
 
 
 async def test_the_factory_provider_reads_the_spaces_gate_at_each_use(
