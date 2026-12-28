@@ -596,7 +596,7 @@ class HostStore:
         now: int,
         harnesses_json: str | None,
     ) -> SqlHost:
-        """Replace a host row's host_id while repointing its conversations.
+        """Replace a host row's host_id while repointing its conversations and tasks.
 
         ``host_id`` is now part of the PK, so an in-place UPDATE is not
         possible via the ORM. The rotation is:
@@ -606,6 +606,8 @@ class HostStore:
         3. DELETE the old row (host_id was the PK member being changed).
         4. INSERT a new row with the new host_id, preserving ``created_at``.
         5. Reattach the captured conversations to the new host_id.
+        6. Repoint the owner's scheduled tasks (automations, reminders and timers)
+           pinned to the old host_id, so their runs don't fail with host_not_found.
 
         All steps run inside the caller's transaction so a failure rolls
         the whole upsert back.
@@ -686,6 +688,24 @@ class HostStore:
                 .values(host_id=new_host_id)
             )
             session.flush()
+
+        # A task's run only accepts a host its owner owns, so this owner's tasks are all
+        # that can be pinned here; owner-less tasks come from servers without accounts.
+        # One UPDATE per owner value keeps each on the (workspace_id, user_id) index.
+        for task_owner in (
+            SqlScheduledTask.user_id == user_id,
+            SqlScheduledTask.user_id.is_(None),
+        ):
+            session.execute(
+                update(SqlScheduledTask)
+                .where(
+                    SqlScheduledTask.workspace_id == current_workspace_id(),
+                    task_owner,
+                    SqlScheduledTask.host_id == old_host_id,
+                )
+                .values(host_id=new_host_id)
+            )
+        session.flush()
 
         return new_row
 

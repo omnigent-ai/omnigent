@@ -788,6 +788,72 @@ def test_reconnect_with_rotated_host_id_repoints_bound_conversations(
     )
 
 
+def test_reconnect_with_rotated_host_id_repoints_pinned_scheduled_tasks(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """A machine that lost its identity file keeps its automations and timers on reconnect."""
+    from omnigent.server.scheduled.fire import _require_pinned_host
+    from omnigent.server.scheduled.schedule import timer_rule
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+        SqlAlchemyScheduledTaskStore,
+    )
+
+    old_host_id, new_host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    conversation = SqlAlchemyConversationStore(db_uri).create_conversation(
+        host_id=old_host_id, workspace="/work/proj"
+    )
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+
+    def pinned(user_id: str | None, **fields: Any) -> str:
+        fields.setdefault("rrule", "FREQ=DAILY;BYHOUR=9;BYMINUTE=0")
+        task = tasks.create(
+            scheduled_task_id=uuid.uuid4().hex,
+            name="Nightly triage",
+            prompt="Triage the inbox",
+            user_id=user_id,
+            agent_id=uuid.uuid4().hex,
+            timezone="UTC",
+            host_id=old_host_id,
+            **fields,
+        )
+        return task.id
+
+    automation = pinned(owner)
+    ownerless = pinned(None)
+    first_run_at = now_epoch() + 600
+    timer = pinned(
+        owner,
+        rrule=timer_rule(600, repeat=True),
+        session_mode="continue",
+        session_id=conversation.id,
+        first_run_at=first_run_at,
+        kind="timer",
+        schedule_anchor=first_run_at - 600,
+    )
+    # Another owner's task could never run on this host, so the rotation leaves it alone.
+    foreign = pinned("erin@example.com")
+
+    rotated = host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    assert rotated.host_id == new_host_id
+    rebound = SqlAlchemyConversationStore(db_uri).get_conversation(conversation.id)
+    assert rebound is not None and rebound.host_id == new_host_id
+    for task_id in (automation, ownerless, timer):
+        task = tasks.get(task_id)
+        assert task is not None and task.host_id == new_host_id
+        host = _require_pinned_host(
+            host_store.get_host(task.host_id),
+            task.user_id,
+            rotated.account_generation,
+            task.host_id,
+        )
+        assert host.host_id == new_host_id
+    assert tasks.get(foreign).host_id == old_host_id
+
+
 def test_reown_host_id_across_owner_change_preserves_conversation_binding(
     host_store: HostStore,
     db_uri: str,
