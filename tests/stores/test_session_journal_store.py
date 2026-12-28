@@ -402,7 +402,6 @@ def _answer(request_id: str, session: str, answer: str) -> dict[str, object]:
         "step": "deploy",
         "action": "accept",
         "source": "web_form",
-        "authenticated_by": "session_cookie",
         "answered_by": "alice@example.com",
         "answered_at": 1_800_000_000,
         "content": {"questions": [], "answers": [{"answer": answer}]},

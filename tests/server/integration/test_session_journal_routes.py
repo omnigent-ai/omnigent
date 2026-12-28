@@ -1167,7 +1167,6 @@ async def test_the_server_records_who_answered_a_workflow_question(
         "action": "accept",
         # A proxy-asserted identity names the user but not the app they answered in.
         "source": "api",
-        "authenticated_by": "proxy_header",
         "answered_by": ALICE,
         "answers": [{"question": question, "answer": "Hold", "input": "option"}],
     }
@@ -1182,6 +1181,28 @@ async def test_the_server_records_who_answered_a_workflow_question(
         "/v1/workflow-answers/elicit_journal_unknown", headers=_headers(ALICE)
     )
     assert missing.status_code == 404, missing.text
+
+
+@pytest.mark.parametrize("outcome", ["in_flight", "stale", "expired"])
+async def test_an_answer_that_did_not_apply_writes_no_record(
+    client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """Only a resolution that applied is recorded; a late or stale answer leaves no row."""
+    from omnigent.server.routes.sessions import routes_elicitations
+
+    async def _resolved_as(*args: object, **kwargs: object) -> str:
+        return outcome
+
+    monkeypatch.setattr(routes_elicitations, "_resolve_elicitation", _resolved_as)
+    session_id, request_id = await _asked(client, db_uri)
+    question = _DEPLOY_QUESTION["question"]
+    await client.post(
+        f"/v1/sessions/{session_id}/elicitations/{request_id}/resolve",
+        json={"action": "accept", "content": {question: "Hold (recommended)"}},
+        headers=_headers(ALICE),
+    )
+    record = await client.get(f"/v1/workflow-answers/{request_id}", headers=_headers(ALICE))
+    assert record.status_code == 404, record.text
 
 
 async def test_an_answer_relayed_by_the_runner_is_recorded_as_the_harness(

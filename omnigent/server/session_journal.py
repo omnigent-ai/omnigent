@@ -236,28 +236,14 @@ def workflow_answer_identity(
     ``web_form`` shows that the cookie was presented from an app surface, not that
     a person's browser sent it. Everything else is ``"api"``.
 
-    :returns: ``{"source", "authenticated_by", "answered_by"}``.
+    :returns: ``{"source", "answered_by"}``.
     """
     user_id = get_user_id(request, auth_provider)
     cookie_name = getattr(auth_provider, "session_cookie_name", None)
-    header_mode = getattr(auth_provider, "_source", None) == "header"
-    if auth_provider is None or user_id is None or user_id == RESERVED_USER_LOCAL:
-        authenticated_by = "none"
-    elif getattr(auth_provider, "_source", None) not in ("header", "oidc", "accounts"):
-        # A custom provider decides by its own rules, which the server cannot read.
-        authenticated_by = "other"
-    elif header_mode:
-        # Header mode reads only the trusted identity header; a bearer header
-        # sent alongside it did not authenticate the request.
-        authenticated_by = "proxy_header"
-    elif isinstance(cookie_name, str) and request.cookies.get(cookie_name):
-        authenticated_by = "session_cookie"
-    elif request.headers.get("Authorization", "").startswith("Bearer ") and getattr(
-        auth_provider, "_source", None
-    ) in ("oidc", "accounts"):
-        authenticated_by = "bearer"
-    else:
-        authenticated_by = "proxy_header"
+    signed_in = (
+        auth_provider is not None and user_id is not None and user_id != RESERVED_USER_LOCAL
+    )
+    cookie_sent = isinstance(cookie_name, str) and bool(request.cookies.get(cookie_name))
     origin = resolve_agent_origin(
         request,
         owner=user_id,
@@ -267,15 +253,16 @@ def workflow_answer_identity(
     )
     if origin.is_agent:
         source = "harness" if session_id in origin.session_ids else "api"
-    elif authenticated_by == "session_cookie" and _app_surface(request.headers):
+    elif (
+        signed_in
+        and cookie_sent
+        and getattr(auth_provider, "_source", None) in ("oidc", "accounts")
+        and _app_surface(request.headers)
+    ):
         source = "web_form"
     else:
         source = "api"
-    return {
-        "source": source,
-        "authenticated_by": authenticated_by,
-        "answered_by": attribution_user(user_id),
-    }
+    return {"source": source, "answered_by": attribution_user(user_id)}
 
 
 async def record_workflow_answer(
@@ -310,7 +297,7 @@ async def record_workflow_answer(
                 session_id, request, auth_provider, conversation_store, permission_store
             )
             if isinstance(request, Request)
-            else {"source": "api", "authenticated_by": "none", "answered_by": None}
+            else {"source": "api", "answered_by": None}
         )
         record = {
             "request_id": question["request_id"],
@@ -875,7 +862,7 @@ def create_session_journal_router(
         """How a ``sys_workflow_request_input`` question set was answered.
 
         Returns the record the server wrote when the question resolved: the
-        verdict, ``source`` and ``authenticated_by``, ``answered_by``, the
+        verdict, ``source``, ``answered_by``, the
         questions as shown and each answer with its ``input`` kind. Only the
         owner of the session that asked may read it; an unknown request is 404.
         """

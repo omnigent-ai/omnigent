@@ -2670,8 +2670,6 @@ class SqlWorkflowAnswer(OmnigentBase):
     :param action: The verdict: ``"accept"``, ``"decline"`` or ``"cancel"``.
     :param source: How the answer reached the server, one of
         ``ANSWER_SOURCES`` in ``omnigent.entities.workflow_questions``.
-    :param authenticated_by: What identified the caller: ``"session_cookie"``,
-        ``"bearer"``, ``"proxy_header"``, ``"other"`` (a custom provider) or ``"none"``.
     :param answered_by: The authenticated user, e.g. ``"alice@example.com"``;
         ``None`` in single-user mode.
     :param answered_at: Unix epoch seconds when the server recorded it.
@@ -2689,7 +2687,6 @@ class SqlWorkflowAnswer(OmnigentBase):
     step: Mapped[str] = mapped_column(String(64), nullable=False)
     action: Mapped[str] = mapped_column(String(16), nullable=False)
     source: Mapped[str] = mapped_column(String(16), nullable=False)
-    authenticated_by: Mapped[str] = mapped_column(String(16), nullable=False)
     answered_by: Mapped[str | None] = mapped_column(String(128), nullable=True)
     answered_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     content: Mapped[dict[str, Any]] = mapped_column(

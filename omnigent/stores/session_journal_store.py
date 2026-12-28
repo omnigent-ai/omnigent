@@ -1012,7 +1012,6 @@ class SessionJournalStore:
                 "step": row.step,
                 "action": row.action,
                 "source": row.source,
-                "authenticated_by": row.authenticated_by,
                 "answered_by": row.answered_by,
                 "answered_at": row.answered_at,
                 "questions": row.content.get("questions", []),

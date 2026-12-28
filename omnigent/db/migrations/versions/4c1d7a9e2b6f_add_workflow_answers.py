@@ -60,7 +60,6 @@ def upgrade() -> None:
         sa.Column("step", sa.String(64), nullable=False),
         sa.Column("action", sa.String(16), nullable=False),
         sa.Column("source", sa.String(16), nullable=False),
-        sa.Column("authenticated_by", sa.String(16), nullable=False),
         sa.Column("answered_by", sa.String(128), nullable=True),
         sa.Column("answered_at", sa.BigInteger(), nullable=False),
         sa.Column("content", _ENVELOPE, nullable=False),
