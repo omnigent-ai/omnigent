@@ -6,8 +6,9 @@ import json
 from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -25,8 +26,13 @@ from omnigent.factory.beta.connection_rule_reads import (
 )
 from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
+from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
 from omnigent.factory.beta.slack_manager import _usable_manager_session
-from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore
+from omnigent.factory.beta.store import (
+    BetaRevisionConflictError,
+    BetaStoreError,
+    SqlAlchemyBetaFactoryStore,
+)
 from omnigent.factory.beta.watcher_health import STARTUP_LABEL_KEYS, WatcherHealth
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.server.auth import (
@@ -291,6 +297,49 @@ async def test_non_member_gets_404(rule_server: Any, db_uri: str) -> None:
                 "error": {"code": "not_found", "message": "Project not found"}
             }
     assert not any(is_write_statement(sql) for sql in statements)
+
+
+async def test_only_the_owner_saves_reply_settings(rule_server: Any, db_uri: str) -> None:
+    app, client, project = rule_server[:3]
+    rule = _seed(rule_server, state="usable")
+    url = _url(project, rule) + "/reply-settings"
+    tasks = _snapshot(db_uri)[1]
+
+    async def put(body: Any, user: str = OWNER) -> Any:
+        content = body if isinstance(body, bytes) else json.dumps(body)
+        headers = {"X-Forwarded-Email": user, "Content-Type": "application/json"}
+        return await client.put(url, content=content, headers=headers)
+
+    off = {"allow_lead_reply": False, "ask_ticket_link": True}
+    # The owner gate answers before the body is read, and the body is capped.
+    padded = json.dumps(off).encode() + b" " * REPLY_SETTINGS_MAX_BYTES
+    for body, user, status in (
+        (b"{", MANAGER, 404),
+        (b"{", OWNER, 422),
+        (b"\xff", OWNER, 422),
+        (padded, OWNER, 413),
+    ):
+        assert (await put(body, user)).status_code == status, (body[:8], user)
+    for refused in (
+        {"allow_lead_reply": True},
+        {**off, "ask_ticket_link": "true"},
+        {**off, "post_as_bot": False},
+        {**off, "post_ticket_link": False},
+    ):
+        assert (await put(refused)).status_code == 422, refused
+    saved = (await put(off)).json()
+    assert (saved["allow_lead_reply"], saved["ask_ticket_link"]) == (False, False)
+    assert saved["revision"] == rule.revision + 1
+    assert (await _get(rule_server, _url(project, rule), OWNER)).json() == saved
+    stored = app.state.factory.beta.get_doc(project.id, "connection_rule", rule.id).payload
+    assert stored["allow_lead_reply"] is stored["ask_ticket_link"] is False
+    assert (await put({**off, "allow_lead_reply": True})).json()["ask_ticket_link"] is True
+    # Saving never touches the watcher, and one conflict reads the rule again before a 409.
+    assert _snapshot(db_uri)[1] == tasks
+    conflict = BetaRevisionConflictError("The connection rule changed; read it again")
+    with patch.object(ConnectionRuleStore, "put", side_effect=conflict) as conflicted:
+        assert (await put(off)).status_code == 409
+    assert conflicted.call_count == 2
 
 
 def _snapshot(db_uri: str) -> Any:
@@ -759,6 +808,15 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
 @pytest.mark.parametrize("label", [OWNER, "https://example.test/account", "example"])
 def test_source_labels_omit_account_data(label: str) -> None:
     rule = replace(_rule(uuid4().hex, None, "jira", "missing"), source_scope={}, scope_key=label)
-    view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=False, factory=Mock())
+    factory: Any = SimpleNamespace(slack_reply_instructions=None)
+    view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=False, factory=factory)
     assert view["source_label"] == "Jira"
     assert "account_ref" not in view and "account_user_id" not in view
+
+
+def test_a_wired_bot_hook_never_offers_rules_post_as_bot() -> None:
+    # No rule provider has a bot sender, so the deployment's hook alone doesn't offer it.
+    factory: Any = SimpleNamespace(slack_reply_instructions=lambda *_: "Reply as the bot.")
+    rule = _rule(uuid4().hex, None, "jira", "missing")
+    view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=True, factory=factory)
+    assert view["post_as_bot"] is view["post_as_bot_available"] is False

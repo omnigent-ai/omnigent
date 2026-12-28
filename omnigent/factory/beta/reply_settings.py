@@ -6,7 +6,12 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
+
 from omnigent.factory.managed_tasks import ConnectionProvider
+from omnigent.server.preference_requests import read_preference_payload
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
@@ -16,6 +21,10 @@ ALLOW_LEAD_REPLY_DEFAULT = True
 #: The stored key for "Post as @omni", Slack's existing one; a link that never saved it
 #: posts as the bot.
 _POST_AS_BOT_KEY = "reply_as_bot"
+#: What the Lead is told when "Allow Lead to reply" is off for a Slack link.
+REPLIES_OFF = "The project owner turned off Lead replies to this Slack channel; do not post."
+#: A saved body is three booleans, far under this cap.
+REPLY_SETTINGS_MAX_BYTES = 4 * 1024
 
 
 @dataclass(frozen=True)
@@ -56,21 +65,44 @@ def reply_view(
     return {**asdict(reply_settings(provider, stored)), "post_as_bot_available": available}
 
 
+class ReplySettingsBody(BaseModel):
+    """A full replace of a connection's reply settings; any other key is refused."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allow_lead_reply: StrictBool
+    ask_ticket_link: StrictBool
+
+
+class SlackReplySettingsBody(ReplySettingsBody):
+    post_as_bot: StrictBool
+
+
+async def read_reply_settings_body[Body: ReplySettingsBody](
+    request: Request, model: type[Body]
+) -> Body:
+    """The capped body, read once the owner gate has passed; a bad one gets FastAPI's 422."""
+    payload = await read_preference_payload(
+        request, REPLY_SETTINGS_MAX_BYTES, action="Reply settings"
+    )
+    try:
+        return model.model_validate_json(payload)
+    except ValidationError as exc:
+        # The raw input can be bytes and the context an exception, neither JSON-encodable.
+        errors = exc.errors(include_url=False, include_input=False, include_context=False)
+        raise RequestValidationError(
+            [{**error, "loc": ("body", *error["loc"])} for error in errors]
+        ) from None
+
+
 def stored_reply_settings(
     provider: ConnectionProvider, requested: Mapping[str, bool]
 ) -> dict[str, bool]:
-    """The document fields that save *requested*, as :func:`reply_settings` reads them.
-
-    :raises ValueError: When *requested* sets Post as @omni for a provider without a bot.
-    """
-    if "post_as_bot" in requested and not provider.bot_sender:
-        raise ValueError(f"A {provider.name} connection can't post as @omni")
-    candidate = {
-        "allow_lead_reply": requested.get("allow_lead_reply", ALLOW_LEAD_REPLY_DEFAULT),
-        "ask_ticket_link": requested.get("ask_ticket_link", False),
-        _POST_AS_BOT_KEY: requested.get("post_as_bot", True),
-    }
-    settings = reply_settings(provider, candidate)
+    """The document fields, as JSON booleans, that save *requested* as it will read."""
+    names = {"post_as_bot": _POST_AS_BOT_KEY}
+    settings = reply_settings(
+        provider, {names.get(name, name): value for name, value in requested.items()}
+    )
     stored = {
         "allow_lead_reply": settings.allow_lead_reply,
         "ask_ticket_link": settings.ask_ticket_link,
