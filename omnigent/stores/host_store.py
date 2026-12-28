@@ -17,7 +17,7 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 from sqlalchemy import Engine, bindparam, case, or_, select, true, update
 from sqlalchemy import delete as sql_delete
@@ -31,10 +31,17 @@ from omnigent.db.db_models import (
     SqlHost,
     SqlPreference,
     SqlScheduledTask,
+    SqlScheduledTaskRun,
     SqlSessionPermission,
     current_workspace_id,
 )
-from omnigent.db.enum_codecs import decode_host_status, encode_host_status
+from omnigent.db.enum_codecs import (
+    decode_host_status,
+    encode_host_status,
+    encode_scheduled_task_kind,
+    encode_scheduled_task_run_status,
+    encode_scheduled_task_state,
+)
 from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -46,6 +53,7 @@ from omnigent.db.utils import (
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.feature_flags import managed_resume_single_flight_enabled
 
 # A host is considered live only if its row was touched (connect or
@@ -61,6 +69,12 @@ from omnigent.server.feature_flags import managed_resume_single_flight_enabled
 # host list and detail, the absent-host answer and the import offline message
 # (host_is_live's ttl_s); every other check keeps this one.
 HOST_LIVENESS_TTL_S = 90
+
+# Tasks one forget examines while holding the host lock, a page at a time.
+_PINNED_TASK_PAGE = 500
+_PINNED_TASK_SCAN_LIMIT = 10_000
+# Pinned tasks a refusal names; the rest are counted.
+_PINNED_TASKS_NAMED = 10
 
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
@@ -296,14 +310,29 @@ def delete_host_in_session(session: Session, row: SqlHost) -> Host:
     """Delete an already locked host while retaining pending provider cleanup."""
     host_id = row.host_id
     deleted = _row_to_host(row)
-    session.execute(
-        update(SqlConversationMetadata)
-        .where(
-            SqlConversationMetadata.workspace_id == current_workspace_id(),
-            SqlConversationMetadata.host_id == host_id,
-        )
-        .values(host_id=None)
+    bound = (
+        SqlConversationMetadata.workspace_id == current_workspace_id(),
+        SqlConversationMetadata.host_id == host_id,
     )
+    if row.sandbox_provider is None:
+        # The machine is gone, so clear what ConversationStore.clear_host_binding
+        # clears: a surviving runner_id blocks every later bind, and the workspace
+        # and branch are paths on that machine.
+        session.execute(
+            update(SqlConversationMetadata)
+            .where(*bound)
+            .values(
+                host_id=None,
+                runner_id=None,
+                workspace=None,
+                git_branch=None,
+                background_work_running=None,
+                background_work_reported_at=None,
+            )
+        )
+    else:
+        # A managed sandbox can be replaced under its session, which keeps the rest.
+        session.execute(update(SqlConversationMetadata).where(*bound).values(host_id=None))
     if row.sandbox_provider is None or (
         row.sandbox_id is None and row.terminating_sandbox_id is None
     ):
@@ -316,8 +345,14 @@ def delete_host_in_session(session: Session, row: SqlHost) -> Host:
     return _row_to_host(row)
 
 
-def lock_host_for_binding(session: Session, host_id: str | None) -> None:
-    """Serialize new bindings with automatic sandbox teardown."""
+def lock_host_for_binding(
+    session: Session, host_id: str | None, *, registered: bool = False
+) -> None:
+    """Serialize new bindings with a host's teardown.
+
+    :param registered: Refuse a host that isn't registered, e.g. one forgotten since
+        the caller read it.
+    """
     if host_id is None:
         return
     host = session.get(SqlHost, (current_workspace_id(), host_id), with_for_update=True)
@@ -325,6 +360,149 @@ def lock_host_for_binding(session: Session, host_id: str | None) -> None:
     # still requires a registered host. A tombstone can never accept new work.
     if host is not None and host.deleted_at is not None:
         raise OmnigentError("Host is being deleted", code=ErrorCode.CONFLICT)
+    if registered and host is None:
+        raise OmnigentError("host not found", code=ErrorCode.NOT_FOUND)
+
+
+def lock_registered_host(session: Session, host_id: str) -> bool:
+    """Lock *host_id*'s row and return whether it is still registered."""
+    host = session.get(SqlHost, (current_workspace_id(), host_id), with_for_update=True)
+    return host is not None and host.deleted_at is None
+
+
+def lock_host_for_pin(session: Session, host_id: str) -> None:
+    """Hold a registered host while a task is pinned to it.
+
+    :meth:`HostStore.forget_host` checks for pins under the same row lock, so a pin
+    either commits first and refuses the forget, or finds the host gone here.
+
+    :raises OmnigentError: ``NOT_FOUND`` when the host is no longer registered.
+    """
+    if not lock_registered_host(session, host_id):
+        raise OmnigentError("host not found", code=ErrorCode.NOT_FOUND)
+
+
+def _pinned_task_names(session: Session, row: SqlHost) -> list[str]:
+    """Name the unfinished automations pinned to *row*, reading its owner's tasks by index.
+
+    Only the host's owner can run an automation on it, and no index leads with
+    ``host_id``. A completed task counts only while a run of it is still waiting or
+    starting. Agent timers and loops don't count: they belong to a session, whoever
+    set them, and follow it to its next host.
+
+    :raises OmnigentError: ``CONFLICT`` when the owner has more tasks than one
+        transaction may examine and none of those examined uses the host.
+    """
+    # Without an auth provider, hosts belong to "local" and tasks to no user.
+    owners = [None, row.user_id] if row.user_id == RESERVED_USER_LOCAL else [row.user_id]
+    dialect_name = session.get_bind().dialect.name
+    unfinished = {encode_scheduled_task_state(state) for state in ("active", "paused")}
+    completed = encode_scheduled_task_state("completed")
+    timer = encode_scheduled_task_kind("timer")
+    names: list[str] = []
+    examined = 0
+    for owner in owners:
+        key = (SqlScheduledTask.created_at, SqlScheduledTask.id)
+        order: tuple[Any, ...] = key
+        if owner is None and dialect_name != "mysql":
+            # Only MySQL serves the key order under ``IS NULL`` without the null column.
+            order = (SqlScheduledTask.user_id, *key)
+        after: tuple[int, str] | None = None
+        while True:
+            # One row past the limit tells "exactly at it" from "over it".
+            size = min(_PINNED_TASK_PAGE, _PINNED_TASK_SCAN_LIMIT + 1 - examined)
+            page_query = select(
+                SqlScheduledTask.created_at,
+                SqlScheduledTask.id,
+                SqlScheduledTask.name,
+                SqlScheduledTask.host_id,
+                SqlScheduledTask.state,
+                SqlScheduledTask.kind,
+            ).where(
+                SqlScheduledTask.workspace_id == current_workspace_id(),
+                SqlScheduledTask.user_id == owner,
+            )
+            if after is not None:
+                page_query = page_query.where(keyset_after(dialect_name, key, after))
+            page = session.execute(page_query.order_by(*order).limit(size)).all()
+            pinned = [t for t in page if t.host_id == row.host_id and t.kind != timer]
+            running = _tasks_with_unfinished_runs(
+                session, [t.id for t in pinned if t.state == completed]
+            )
+            names.extend(
+                f'"{task.name}"'
+                for task in pinned
+                if task.state in unfinished or task.id in running
+            )
+            examined += len(page)
+            if examined > _PINNED_TASK_SCAN_LIMIT:
+                if names:
+                    return names
+                raise OmnigentError(
+                    "You have too many scheduled tasks to check whether any use this host. "
+                    "Delete some you no longer need and try again.",
+                    code=ErrorCode.CONFLICT,
+                )
+            if len(page) < size:
+                break
+            after = (page[-1].created_at, page[-1].id)
+    return names
+
+
+def _tasks_with_unfinished_runs(session: Session, task_ids: list[str]) -> set[str]:
+    """Return which of *task_ids* have a run that is still waiting or starting."""
+    if not task_ids:
+        return set()
+    # One index probe per task and status, however many runs a task has.
+    has_run = [
+        select(SqlScheduledTaskRun.id)
+        .where(
+            SqlScheduledTaskRun.workspace_id == current_workspace_id(),
+            SqlScheduledTaskRun.scheduled_task_id == SqlScheduledTask.id,
+            SqlScheduledTaskRun.status == encode_scheduled_task_run_status(status),
+        )
+        .correlate(SqlScheduledTask)
+        .exists()
+        for status in ("scheduled", "starting")
+    ]
+    return set(
+        session.scalars(
+            select(SqlScheduledTask.id).where(
+                SqlScheduledTask.workspace_id == current_workspace_id(),
+                SqlScheduledTask.id.in_(task_ids),
+                or_(*has_run),
+            )
+        )
+    )
+
+
+def _host_has_live_runner(
+    session: Session, host_id: str, runner_connected: Callable[[str], bool]
+) -> bool:
+    """Whether a session's runner on this host is connected, which outlives the host's tunnel.
+
+    Reads the same index range that deleting the host then rewrites.
+
+    :param runner_connected: Whether this replica holds a runner's tunnel. The saved
+        stamp covers the other replicas.
+    """
+    # Imported here because the conversation store imports this module.
+    from omnigent.stores.conversation_store import runner_seen_is_fresh
+
+    now = now_epoch()
+    bound = session.execute(
+        select(SqlConversationMetadata.runner_id, SqlConversationMetadata.runner_last_seen).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.host_id == host_id,
+            SqlConversationMetadata.runner_id.is_not(None),
+        ),
+        execution_options={"yield_per": 500},
+    )
+    with bound:
+        return any(
+            runner_seen_is_fresh(last_seen, now) or runner_connected(cast(str, runner_id))
+            for runner_id, last_seen in bound
+        )
 
 
 def delete_unused_host_in_session(session: Session, row: SqlHost) -> Host | None:
@@ -341,8 +519,6 @@ def host_has_bindings_in_session(
 
     :param except_conversation_id: A session to ignore, e.g. the one being retired.
     """
-    from omnigent.db.enum_codecs import encode_scheduled_task_state
-
     # Current reads see admissions committed after a MySQL REPEATABLE READ snapshot.
     retained = session.get(
         SqlPreference,
@@ -541,12 +717,15 @@ class HostStore:
                     return reowned
 
             existing_by_name = session.execute(
-                select(SqlHost).where(
+                select(SqlHost)
+                .where(
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.user_id == user_id,
                     SqlHost.name == name,
                     SqlHost.deleted_at.is_(None),
                 )
+                # Host before its sessions, the order every teardown locks them in.
+                .with_for_update()
             ).scalar_one_or_none()
             if existing_by_name is not None:
                 # Same (user_id, name), different host_id: identity rotation.
@@ -1799,6 +1978,79 @@ class HostStore:
             return delete_host_in_session(session, row)
 
         return run_write_transaction(self._lifecycle_session, "delete_host", write)
+
+    def forget_host(
+        self,
+        host_id: str,
+        *,
+        user_id: str | None,
+        connected: bool = False,
+        runner_connected: Callable[[str], bool] = lambda _runner_id: False,
+        liveness_ttl_s: int | None = None,
+    ) -> Host:
+        """
+        Delete a retired external host for its owner, or refuse with the reason.
+
+        Every check runs under the host's row lock, which registration
+        (:meth:`upsert_on_connect`) and task pinning (:func:`lock_host_for_pin`)
+        also take. A host that reconnects first is refused as online; one that
+        reconnects afterwards registers again as a new host.
+
+        :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
+        :param user_id: Authenticated caller, or ``None`` when auth is disabled,
+            which skips the ownership check.
+        :param connected: Whether this replica holds the host's tunnel. Refuses a
+            host whose heartbeats stopped being saved but which is still attached.
+        :param runner_connected: The same for a runner, by its id.
+        :param liveness_ttl_s: The deployment's liveness window; see
+            :func:`host_is_live`.
+        :returns: The host as it was before deletion.
+        :raises OmnigentError: ``NOT_FOUND`` when no such host is registered,
+            ``FORBIDDEN`` when it isn't the caller's, or ``CONFLICT`` when it is
+            server-managed, online, still running a session, or used by an
+            unfinished automation.
+        """
+
+        def write(session: Session) -> Host:
+            # Account, host, then sessions: the order account removal locks them in.
+            require_active_account(session, user_id)
+            row = session.get(SqlHost, (current_workspace_id(), host_id), with_for_update=True)
+            if row is None or row.deleted_at is not None:
+                raise OmnigentError("host not found", code=ErrorCode.NOT_FOUND)
+            if user_id is not None and row.user_id != user_id:
+                raise OmnigentError("not your host", code=ErrorCode.FORBIDDEN)
+            if row.sandbox_provider is not None:
+                raise OmnigentError(
+                    "This host is a sandbox the server manages. "
+                    "Delete the sessions that use it instead.",
+                    code=ErrorCode.CONFLICT,
+                )
+            if connected or host_is_live(_row_to_host(row), ttl_s=liveness_ttl_s):
+                raise OmnigentError(
+                    "This host is online. Stop Omnigent on that machine and try again.",
+                    code=ErrorCode.CONFLICT,
+                )
+            pinned = _pinned_task_names(session, row)
+            if pinned:
+                # Unpinning would silently move the work to another machine.
+                named = ", ".join(pinned[:_PINNED_TASKS_NAMED])
+                if len(pinned) > _PINNED_TASKS_NAMED:
+                    named += f" and {len(pinned) - _PINNED_TASKS_NAMED} more"
+                raise OmnigentError(
+                    f"Automations use this host: {named}. "
+                    "Move them to another host or delete them first.",
+                    code=ErrorCode.CONFLICT,
+                )
+            # Last, so a runner that reconnected during the checks above still counts.
+            if _host_has_live_runner(session, host_id, runner_connected):
+                raise OmnigentError(
+                    "A session is still running on this host. Stop it, or if the machine is "
+                    "already off, try again in two minutes.",
+                    code=ErrorCode.CONFLICT,
+                )
+            return delete_host_in_session(session, row)
+
+        return run_write_transaction(self._lifecycle_session, "forget_host", write)
 
     def detach_stale_managed_sandbox(
         self,

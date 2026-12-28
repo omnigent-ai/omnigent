@@ -30,6 +30,7 @@ from omnigent.server.scheduled.schedule import (
     next_scheduled_time,
     timer_rule,
 )
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
     SqlAlchemyScheduledTaskStore,
@@ -4470,8 +4471,16 @@ def _session_task(store: SqlAlchemyScheduledTaskStore, seed: str, **kwargs: Any)
 
 
 def test_adopting_a_session_pins_its_host_only_on_an_unpinned_task(
-    store: SqlAlchemyScheduledTaskStore,
+    store: SqlAlchemyScheduledTaskStore, db_uri: str
 ) -> None:
+    forgotten = _session_task(store, "st_pin_gone", session_mode="continue")
+    assert (
+        store.adopt_session(forgotten.id, _uid("c0"), snapshot=forgotten, host_id=_uid("h1"))
+        == "adopted"
+    )
+    assert store.get(forgotten.id).host_id is None  # The host was forgotten meanwhile.
+
+    HostStore(db_uri).upsert_on_connect(_uid("h1"), "laptop", "bob@example.com")
     unpinned = _session_task(store, "st_pin_none", session_mode="continue")
     assert (
         store.adopt_session(unpinned.id, _uid("c1"), snapshot=unpinned, host_id=_uid("h1"))

@@ -370,6 +370,7 @@ vi.mock("@/hooks/useHosts", async (importOriginal) => {
     withoutSandboxHosts: actual.withoutSandboxHosts,
     // The setup dialog mounts these; default to inert so tests that don't
     // exercise install / credential-write don't need to wire them up.
+    useForgetHost: vi.fn(() => ({ mutateAsync: vi.fn() })),
     useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
     useInstallingHarnesses: vi.fn(() => new Set<string>()),
     useStoreCredential: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
@@ -4246,6 +4247,25 @@ describe("NewChatLandingScreen", () => {
       expect(localStorage.getItem("omnigent:last-host-choice")).toBe("host_1");
     },
   );
+
+  it("offers to forget only offline hosts the user connected", async () => {
+    const sandbox = { ...host("offline", 3), sandbox_provider: "modal" };
+    mockHosts([host("online", 1), sandbox]);
+    const { unmount } = renderLanding();
+    const open = () =>
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+    open();
+    expect(screen.queryByRole("menuitem", { name: "Forget offline hosts…" })).toBeNull();
+    unmount();
+
+    mockHosts([host("online", 1), host("offline", 2), sandbox]);
+    renderLanding();
+    open();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Forget offline hosts…" }));
+    const dialog = await screen.findByTestId("forget-hosts-dialog");
+    expect(within(dialog).getAllByRole("checkbox")).toHaveLength(1);
+    expect(within(dialog).getByRole("checkbox", { name: "machine-2" })).toBeInTheDocument();
+  });
 
   it("keeps offline hosts collapsed and reveals them five at a time", async () => {
     mockHosts([

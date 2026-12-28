@@ -17,6 +17,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
 
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.host.frames import (
     CAP_CHROME_COPY_SIGN_INS,
@@ -51,6 +52,9 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.sandbox_profile_store import SandboxProfileStore
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+    SqlAlchemyScheduledTaskStore,
+)
 from tests.budgets import budget
 from tests.server.helpers import websocket_scope as _websocket_scope
 
@@ -195,6 +199,20 @@ def _build_host_api_app(
         )
 
     return app, registry, host_store, conv_store
+
+
+@pytest.fixture()
+def host_api_app_with_tasks(
+    db_uri: str,
+) -> tuple[FastAPI, HostStore, SqlAlchemyScheduledTaskStore]:
+    """Host REST app plus a scheduled-task store on the same database.
+
+    :param db_uri: SQLite URI from the shared fixture.
+    :returns: Tuple of (app, host_store, scheduled_task_store).
+    """
+    app, _registry, host_store, _conversations = _build_host_api_app(db_uri)
+    task_store = SqlAlchemyScheduledTaskStore(db_uri)
+    return app, host_store, task_store
 
 
 async def _connect_host(
@@ -840,6 +858,177 @@ async def test_get_host_404(
     assert resp.status_code == 404
 
 
+async def test_forget_host_lifecycle(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """Register, disconnect, forget and reconnect over the real tunnel.
+
+    The host is refused while online or running a session, then leaves the list for
+    good. Its session keeps its history and stays off the host when the same machine
+    registers again.
+    """
+    app, registry, _host_store, conv_store = host_api_app
+    comm = await _connect_host(app, registry)
+    session = conv_store.create_conversation(
+        host_id=_HOST_ID, workspace="/tmp/ws", runner_id="runner_token_cafe"
+    )
+    runners = {"runner_token_cafe": object()}
+    app.state.tunnel_registry = runners
+    conv_store.append(
+        session.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="r1",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "Hi"}]),
+            )
+        ],
+    )
+    url = f"/v1/hosts/{_HOST_ID}"
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        online = await client.delete(url)
+        assert online.status_code == 409
+        assert "online" in online.json()["error"]["message"]
+        assert conv_store.get_conversation(session.id).host_id == _HOST_ID
+
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=budget(5))
+        busy = await client.delete(url)
+        assert busy.status_code == 409
+        assert "still running" in busy.json()["error"]["message"]
+        runners.clear()
+        assert (await client.delete(url)).status_code == 204
+        assert (await client.get("/v1/hosts")).json()["hosts"] == []
+        assert (await client.delete(url)).status_code == 404
+
+        # Held, since dropping it disconnects the host.
+        returned = await _connect_host(app, registry)
+        listed = (await client.get("/v1/hosts")).json()["hosts"]
+    assert [(host["host_id"], host["status"]) for host in listed] == [(_HOST_ID, "online")]
+    returned.stop()
+    assert conv_store.get_conversation(session.id).host_id is None
+    items = conv_store.list_items(session.id).data
+    assert [item.data.content[0]["text"] for item in items] == ["Hi"]
+
+
+@pytest.mark.parametrize("attached", [True, False])
+async def test_forget_host_uses_tunnel_and_configured_liveness(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    attached: bool,
+) -> None:
+    """A host is refused while its tunnel is attached here, or its row is fresh
+    under the deployment's own window, even once the default window has passed."""
+    app, registry, host_store, _conversations = host_api_app
+    if attached:
+        host = await _connect_host(app, registry)
+    else:
+        host_store.upsert_on_connect(_HOST_ID, "laptop", "local")
+        app.state.host_liveness_ttl_s = lambda: 600
+    later = int(time.time()) + 300
+    monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: later)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.delete(f"/v1/hosts/{_HOST_ID}")
+
+    assert resp.status_code == 409, resp.text
+    if attached:
+        host.stop()
+
+
+async def test_delete_host_404_unknown(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """DELETE returns 404 for a host_id that does not exist."""
+    app, _reg, _hs, _cs = host_api_app
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.delete("/v1/hosts/aababcc3941edb738172734a9ab7bb8c")
+    assert resp.status_code == 404
+
+
+async def test_delete_host_409_managed_sandbox(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """
+    DELETE refuses a server-managed sandbox host with 409: its lifecycle
+    belongs to the server that created it, and deleting only the row
+    would orphan the live sandbox.
+    """
+    app, _reg, host_store, _cs = host_api_app
+    managed_id = "b8a8862c405a01143b4373e2b155b02a"
+    host_store.register_managed_host(
+        host_id=managed_id,
+        name="sandbox-host",
+        user_id="local",
+        token="launch-token-secret",
+        provider="modal",
+        sandbox_id="sb-12345",
+        token_expires_at=int(time.time()) + 3600,
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.delete(f"/v1/hosts/{managed_id}")
+
+    assert resp.status_code == 409, f"expected 409 for a managed host, got {resp.status_code}"
+    assert host_store.get_host(managed_id) is not None
+
+
+def _pin_task(
+    task_store: SqlAlchemyScheduledTaskStore,
+    task_id: str,
+    host_id: str | None,
+    *,
+    state: str = "active",
+) -> str:
+    """Create a scheduled task pinned to *host_id*.
+
+    :param task_store: Store to create the task in.
+    :param task_id: Readable seed for the task's hex id.
+    :param host_id: Host to pin to, or ``None`` for an unpinned task.
+    :param state: Lifecycle state, e.g. ``"paused"``.
+    :returns: The created task's id.
+    """
+    return task_store.create(
+        scheduled_task_id=uuid.uuid5(uuid.NAMESPACE_DNS, task_id).hex,
+        name=task_id,
+        prompt="Triage the inbox",
+        rrule="FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+        user_id="local",
+        agent_id=uuid.uuid5(uuid.NAMESPACE_DNS, "agent").hex,
+        timezone="UTC",
+        workspace="/tmp/ws",
+        host_id=host_id,
+        state=state,
+    ).id
+
+
+async def test_delete_host_409_when_scheduled_task_pinned(
+    host_api_app_with_tasks: tuple[FastAPI, HostStore, SqlAlchemyScheduledTaskStore],
+) -> None:
+    """
+    DELETE refuses a host that scheduled tasks pin, and names them.
+
+    ``scheduled_tasks.host_id`` is a soft reference with no FK, so
+    deleting the host would leave every fire failing with
+    ``host_not_found`` — and the PATCH surface cannot null a pin, so the
+    task could only be recovered by recreating it.
+    """
+    app, host_store, task_store = host_api_app_with_tasks
+    host_store.upsert_on_connect(_HOST_ID, "retired-vm", "local")
+    host_store.set_offline(_HOST_ID)
+    _pin_task(task_store, "st_pinned", _HOST_ID)
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.delete(f"/v1/hosts/{_HOST_ID}")
+
+    assert resp.status_code == 409, f"expected 409 for a pinned host, got {resp.status_code}"
+    message = resp.json()["error"]["message"]
+    assert '"st_pinned"' in message, "the 409 must name the blocking tasks"
+    # The host survives so the pinned task keeps working.
+    assert host_store.get_host(_HOST_ID) is not None
+
+
 async def test_list_and_get_host_report_online_from_other_replica(
     host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
     db_uri: str,
@@ -1382,6 +1571,14 @@ def multi_user_app(
         ),
         prefix="/v1",
     )
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_omnigent_error(request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"error": {"code": exc.code, "message": exc.message}},
+        )
+
     return app, registry, host_store, conv_store
 
 
@@ -1502,6 +1699,35 @@ async def test_host_skills_requires_owner(
     assert response.status_code == status, response.text
     assert conn.outbound_queue.empty()
     assert conn.pending_skills == {}
+
+
+async def test_delete_host_403_wrong_owner(
+    multi_user_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+) -> None:
+    """
+    DELETE /v1/hosts/{id} returns 403 when the caller doesn't own the
+    host, and the host is left in place.
+
+    If it returned 204, one user could deregister another user's host
+    out of their picker (and revoke its launch token).
+    """
+    _app, _reg, host_store, _cs = multi_user_app
+    host_store.upsert_on_connect(
+        "294391bc835cde1130ef2a02dcd2b7b3", "alice-laptop", "alice@test.com"
+    )
+    host_store.set_offline("294391bc835cde1130ef2a02dcd2b7b3")
+
+    async with AsyncClient(transport=ASGITransport(app=_app), base_url="http://test") as client:
+        resp = await client.delete(
+            "/v1/hosts/294391bc835cde1130ef2a02dcd2b7b3",
+            headers={"x-test-user": "bob@test.com"},
+        )
+    assert resp.status_code == 403, (
+        f"Expected 403 for wrong owner on delete, got {resp.status_code}. "
+        "Owner check on DELETE /v1/hosts/{{id}} is missing."
+    )
+    # Alice's host survives Bob's attempt.
+    assert host_store.get_host("294391bc835cde1130ef2a02dcd2b7b3") is not None
 
 
 async def test_launch_runner_403_wrong_owner(

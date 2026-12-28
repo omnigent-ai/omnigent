@@ -3344,6 +3344,7 @@ class ConversationStore(ABC):
         git_branch: str | None = None,
         *,
         expected_runner_id: str | None = None,
+        require_host: bool = False,
         expected_host_id: str | None = None,
     ) -> Conversation:
         """
@@ -3376,6 +3377,7 @@ class ConversationStore(ABC):
         :param expected_runner_id: Bind only while the session's runner is
             still this one and it has no other host, checked atomically with
             the write, e.g. the claim a move holds on the session.
+        :param require_host: Refuse a host that is no longer registered.
         :param expected_host_id: Preserve a concurrent move by checking the locked host binding.
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row

@@ -27,6 +27,7 @@ from omnigent.server.scheduled.schedule import (
     scheduled_trigger_key,
     timer_rule,
 )
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests._helpers.polling import poll_until_async
 from tests.server.scheduled.test_scheduler import FakeClock
@@ -2945,7 +2946,7 @@ async def test_run_now_moves_to_the_new_host_owner_after_a_target_change(store) 
 
 
 async def test_a_continue_task_runs_where_its_session_host_is_not_the_workspace_owner(
-    store, monkeypatch
+    store, db_uri, monkeypatch
 ) -> None:
     """Replica A holds the session's host and B owns the workspace key. Once the
     first run records the session, its host is pinned, so A claims every run."""
@@ -2953,6 +2954,7 @@ async def test_a_continue_task_runs_where_its_session_host_is_not_the_workspace_
     task = _task(store, "continue_unpinned", session_mode="continue")
     assert task.host_id is None
     session_host = uuid.uuid4().hex
+    HostStore(db_uri).upsert_on_connect(session_host, "laptop", "alice@example.com")
     assert (
         store.adopt_session(task.id, uuid.uuid4().hex, snapshot=task, host_id=session_host)
         == "adopted"
