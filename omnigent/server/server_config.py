@@ -30,8 +30,11 @@ Resolution order for the config path:
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
+import threading
+import time
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -41,7 +44,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import yaml
-from PIL import Image, ImageSequence, UnidentifiedImageError
 
 from omnigent.server.admin_list import resolve_data_dir
 
@@ -72,18 +74,42 @@ def resolve_config_path() -> Path | None:
     return default if default.is_file() else None
 
 
+#: The last config file parsed: ``(identity, mapping)``, where the identity is
+#: the file's path, inode, size, and modification and change times.
+_cached_config: tuple[tuple[str, int, int, int, int], dict[str, Any]] | None = None
+_cached_config_lock = threading.Lock()
+#: File timestamps are coarse, so two quick same-size rewrites can share an
+#: identity. A file changed more recently than this is re-read on every call.
+_CONFIG_SETTLE_NS = 1_000_000_000
+
+
 def load_server_config() -> dict[str, Any]:
     """Load the resolved server config file into a dict.
+
+    Request handlers call this on the event loop, so the parsed file is
+    cached: while the file is unchanged, a call costs one ``stat`` instead
+    of a read and a YAML parse. An edit to the file applies on the next
+    call. Each call returns its own deep copy, which the caller may mutate.
 
     :returns: The parsed mapping, or an empty dict when no config file is
         resolved. A present-but-unreadable / malformed file logs a
         warning and returns ``{}`` rather than crashing startup — the
         entrypoint then falls back to env + defaults.
     """
+    global _cached_config
     path = resolve_config_path()
     if path is None:
         return {}
     try:
+        # Read the clock before the stat: a slow parse must not make a snapshot
+        # that was unsettled when it was taken look settled.
+        checked_at_ns = time.time_ns()
+        stat = os.stat(path)
+        identity = (str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        with _cached_config_lock:
+            cached = _cached_config
+        if cached is not None and cached[0] == identity:
+            return copy.deepcopy(cached[1])
         with open(path, encoding="utf-8") as handle:
             data = yaml.safe_load(handle)
     except (OSError, yaml.YAMLError) as exc:
@@ -93,7 +119,11 @@ def load_server_config() -> dict[str, Any]:
         logger.warning("server config %s is not a mapping — ignoring", path)
         return {}
     logger.info("loaded server config from %s", path)
-    return data
+    if checked_at_ns - max(stat.st_mtime_ns, stat.st_ctime_ns) < _CONFIG_SETTLE_NS:
+        return data
+    with _cached_config_lock:
+        _cached_config = (identity, data)
+    return copy.deepcopy(data)
 
 
 def config_str_list(value: Any) -> list[str]:
@@ -299,6 +329,18 @@ def image_compression_concurrency() -> int:
     from omnigent.runtime.content_resolver import MAX_IMAGE_COMPRESSION_CONCURRENCY
 
     return _config_positive_int("image_compression_concurrency", MAX_IMAGE_COMPRESSION_CONCURRENCY)
+
+
+def terminal_file_upload_concurrency() -> int:
+    """Max files sent to terminals that one server process holds in memory at once.
+
+    At the 10 MB per-file cap each holds about 61 MB at its peak: the file, its
+    base64 body, and the tunnel frame's JSON. At the default of 2 that is about
+    120 MB per process; multiply by workers and replicas. A session and a user
+    each hold at most one. Config key
+    ``terminal_file_upload_concurrency``; defaults to 2.
+    """
+    return _config_positive_int("terminal_file_upload_concurrency", 2)
 
 
 def filesystem_attachment_upload_limit() -> int:
@@ -667,6 +709,8 @@ class _IcoEntry:
 
 
 def _valid_ico(content: bytes) -> bool:
+    from PIL import Image
+
     if len(content) < 6 or content[:4] != b"\x00\x00\x01\x00":
         return False
     image_count = int.from_bytes(content[4:6], "little")
@@ -731,6 +775,8 @@ def _valid_ico(content: bytes) -> bool:
 
 
 def _raster_media_type(path: Path, content: bytes) -> str | None:
+    from PIL import Image, ImageSequence, UnidentifiedImageError
+
     expected = _RASTER_FORMATS.get(path.suffix.lower())
     if expected is None:
         return None
@@ -887,3 +933,28 @@ def branding_logo_asset(variant: str = "main") -> BrandingAsset | None:
 def branding_config() -> dict[str, Any]:
     """Branding block surfaced by ``GET /v1/info`` for the web UI."""
     return load_branding_snapshot().config()
+
+
+def read_only_code_hosts(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """Host patterns whose pull requests this server serves read-only.
+
+    :param config: Loaded server config with the optional ``read_only_code_hosts`` key, a
+        list of host names where ``*`` matches any run of characters, such as
+        ``["*.code.example.com"]``. Their pull requests can be read, but they offer no write
+        capabilities and the server refuses their writes. A URL or a path isn't a host name
+        and is ignored.
+    """
+    from omnigent.server.read_only_code_hosts import is_host_pattern, parse_patterns
+
+    raw = config.get("read_only_code_hosts")
+    if "read_only_code_hosts" in config and not isinstance(raw, list):
+        logger.warning("server config read_only_code_hosts=%r is not a list, ignoring", raw)
+        return ()
+    for entry in raw or ():
+        if not is_host_pattern(entry):
+            logger.warning(
+                "server config read_only_code_hosts entry %r is not a host name, such as "
+                "code.example.com, ignoring",
+                entry,
+            )
+    return parse_patterns(raw)

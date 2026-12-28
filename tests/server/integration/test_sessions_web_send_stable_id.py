@@ -8,18 +8,27 @@ seeded ``initial_items`` keep store-assigned ids.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from contextlib import AsyncExitStack
+from copy import deepcopy
 from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
+from starlette.datastructures import Headers
 
 from omnigent.entities import NewConversationItem
 from omnigent.entities.conversation import ConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.helpers import _stable_id_reuse_is_exact_retry
 from omnigent.server.routes.sessions import _build_new_item
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import ManagedStartupInputs
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.helpers import create_test_agent
 
 _STABLE_ID = "0f" * 16  # 32 lowercase hex chars, the shape web clients mint
@@ -115,6 +124,34 @@ def test_stable_id_reuse_by_another_author_is_refused() -> None:
             _persisted(created_by="user_a"), _resend(created_by="user_b")
         )
     assert excinfo.value.code == ErrorCode.CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_saved_agent_retry_preserves_non_person_provenance(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    event = SessionEventInput(type="message", data=_user_message())
+    saved = await inputs.enqueue(
+        session_id,
+        event,
+        user_id="person@example.com",
+        headers=Headers({ORCHESTRATION_SOURCE_HEADER: session_id}),
+        first=False,
+    )
+    retried = await inputs.enqueue(
+        session_id,
+        event,
+        user_id="person@example.com",
+        headers=Headers(),
+        first=False,
+        user_authored=True,
+    )
+    assert retried.deduplicated and retried.id == saved.id
+    assert not retried.data.startup_options.user_authored
+    assert retried.data.startup_options.automatic is None
+    event.data["startup_options"] = {"user_authored": True}
+    assert not _build_new_item(event, "seed").data.startup_options.user_authored
 
 
 def _stub_runner(
@@ -218,47 +255,135 @@ async def test_runner_rejected_send_stays_persisted_without_delivery_acknowledge
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("previous_turn", ["running", "completed"])
 async def test_web_send_of_an_edited_body_under_a_persisted_stable_id_gets_a_fresh_id(
-    client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
+    app: FastAPI, db_uri: str, previous_turn: str
 ) -> None:
-    """A pre-adoption web bundle's edited retry keeps working: new item, new id, still run.
+    """Real intake must execute edited sends despite an alias shared with an earlier turn."""
+    from omnigent.runner import create_runner_app
+    from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+    from omnigent.server.routes import sessions
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from tests._helpers.polling import poll_until_async
+    from tests.runner.conftest import (
+        _BlockingHarnessClient,
+        _FakeProcessManager,
+        _ordered_user_texts,
+        _sse,
+    )
+    from tests.runner.test_routing import _FakeWebSocket
 
-    Older bundles retain a failed send's stable id even after the user edits the
-    restored text. The edited body must neither be refused (the old client would
-    restore and resend it under the same id forever) nor run under the ORIGINAL
-    item: it is persisted under a store-assigned id, as before adoption.
-    """
+    class ExecutionHarness(_BlockingHarnessClient):
+        def stream(self, method: str, url: str, *, json: dict[str, Any], timeout: Any) -> Any:
+            context = super().stream(method, url, json=json, timeout=timeout)
+            # The runner can append to its history later; capture what execution received.
+            self.posted_bodies[-1] = deepcopy(json)
+            return context
+
+    gate = asyncio.Event()
+    harness = ExecutionHarness(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_test"}}),
+            _sse({"type": "response.completed", "response": {"id": "resp_test"}}),
+        ],
+        gate,
+    )
     forwarded: list[dict[str, Any]] = []
-    fake_runner = _stub_runner(monkeypatch, forwarded)
     edited_text = f"{_TEXT}, but edited"
-    try:
-        agent = await create_test_agent(client)
-        create = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
-        assert create.status_code == 201, create.text
-        session_id = create.json()["id"]
-        events = f"/v1/sessions/{session_id}/events"
+    async with AsyncExitStack() as clients:
+        client = await clients.enter_async_context(
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+        )
+        receiver = create_runner_app(
+            server_client=client,
+            process_manager=_FakeProcessManager(harness),  # type: ignore[arg-type]
+        )
+        transport = httpx.ASGITransport(app=receiver)
 
-        first = await client.post(events, json={"type": "message", "data": _user_message()})
-        assert first.status_code == 202, first.text
-        edited = _user_message()
-        edited["content"] = [{"type": "input_text", "text": edited_text}]
-        resend = await client.post(events, json={"type": "message", "data": edited})
-        assert resend.status_code == 202, resend.text
-    finally:
-        await fake_runner.aclose()
+        class RunnerStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"type":"session.heartbeat"}\n\n'
+                await asyncio.Future()
 
-    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
-    messages = [it for it in items if it["type"] == "message"]
-    assert [m["content"][0]["text"] for m in messages] == [_TEXT, edited_text]
-    assert messages[0]["id"] == _STABLE_ID
-    assert messages[1]["id"] != _STABLE_ID
-    # Each body ran under the item that actually holds it.
-    turns = [turn for turn in forwarded if turn.get("type") == "message"]
-    assert [(turn["content"][0]["text"], turn["persisted_item_id"]) for turn in turns] == [
-        (_TEXT, _STABLE_ID),
-        (edited_text, messages[1]["id"]),
-    ]
+        async def wire(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path.endswith("/stream"):
+                return httpx.Response(
+                    200, stream=RunnerStream(), headers={"content-type": "text/event-stream"}
+                )
+            if request.method == "POST" and request.url.path.endswith("/events"):
+                forwarded.append(json.loads(request.content))
+            return await transport.handle_async_request(request)
+
+        runner = await clients.enter_async_context(
+            httpx.AsyncClient(transport=httpx.MockTransport(wire), base_url="http://runner")
+        )
+        app.state.runner_router._clients["test-runner"] = runner
+        app.state.tunnel_registry.register(
+            "test-runner",
+            _FakeWebSocket(),
+            HelloFrame(
+                runner_version="test",
+                frame_protocol_version=1,
+                harnesses=["claude-sdk"],
+                envs=["os_sandbox"],
+                capabilities=[],
+            ),
+        )
+        try:
+            agent = await create_test_agent(client)
+            create = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+            assert create.status_code == 201, create.text
+            session_id = create.json()["id"]
+            assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, "test-runner")
+            events = f"/v1/sessions/{session_id}/events"
+            first = await client.post(events, json={"type": "message", "data": _user_message()})
+            assert first.status_code == 202, first.text
+            await asyncio.wait_for(harness.post_seen.wait(), timeout=10)
+            if previous_turn == "completed":
+                gate.set()
+                await poll_until_async(lambda: session_id not in receiver.state.active_turns)
+            edited = _user_message()
+            edited["content"] = [{"type": "input_text", "text": edited_text}]
+            resend = await client.post(events, json={"type": "message", "data": edited})
+            assert resend.status_code == 202, resend.text
+            gate.set()
+            await poll_until_async(
+                lambda: (
+                    session_id not in receiver.state.active_turns
+                    and not receiver.state.session_message_buffers.get(session_id)
+                )
+            )
+            assert [_ordered_user_texts(body)[-1] for body in harness.posted_bodies] == [
+                _TEXT,
+                edited_text,
+            ]
+            items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+            messages = [it for it in items if it["type"] == "message" and it["role"] == "user"]
+            assert [m["content"][0]["text"] for m in messages] == [_TEXT, edited_text]
+            assert messages[0]["id"] == _STABLE_ID
+            assert messages[1]["id"] != _STABLE_ID
+            turns = [turn for turn in forwarded if turn.get("type") == "message"]
+            assert [turn["persisted_item_id"] for turn in turns] == [m["id"] for m in messages]
+            for alias_only in (False, True):
+                retry_body = dict(turns[-1])
+                if alias_only:
+                    retry_body.pop("persisted_item_id")
+                retry = await runner.post(events, json=retry_body)
+                assert retry.status_code == 202, retry.text
+                assert retry.json()["status"] == "duplicate"
+            assert len(harness.posted_bodies) == 2
+        finally:
+            gate.set()
+            tasks = [
+                task
+                for task in receiver.state.active_turns.values()
+                if isinstance(task, asyncio.Task)
+            ]
+            tasks.extend(handle.task for handle in list(sessions._runner_relay_tasks.values()))
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await app.state.runner_router.aclose()
 
 
 @pytest.mark.asyncio

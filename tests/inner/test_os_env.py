@@ -1,10 +1,11 @@
-"""Unit tests for :mod:`omnigent.inner.os_env` helper-env construction."""
+"""Guard OS helper environments, command execution and file operations."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
 import io
+import json
 import os
 import shlex
 import shutil
@@ -21,12 +22,13 @@ from unittest.mock import Mock
 
 import pytest
 
-from omnigent.inner._proc import process_alive
+from omnigent.inner._proc import kill_tree, process_alive, spawn_kwargs
 from omnigent.inner.datamodel import CredentialProxySpec, OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import (
     CallerProcessOSEnvironment,
     _child_shell_env,
     _handle_helper_request,
+    _HelperProcessClient,
     _project_root,
     _read_impl,
     _shell_impl,
@@ -166,7 +168,7 @@ def test_build_helper_env_desktop_session_policy(active: bool, explicit: bool) -
 
 
 # ---------------------------------------------------------------------------
-# _shell_impl — timeout result shape
+# _shell_impl — command input and lifetime
 # ---------------------------------------------------------------------------
 
 
@@ -187,6 +189,52 @@ def test_shell_impl_timeout_includes_exit_code(tmp_path: Path) -> None:
     assert result["exit_code"] is None
     assert result["timed_out"] is True
     assert result["error"] == "Command timed out after 1 seconds"
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("shell_name", ["bash", "zsh"])
+@pytest.mark.parametrize(
+    ("command", "exit_code", "stdout"),
+    [
+        pytest.param("cat", 0, "", id="cat-eof"),
+        pytest.param("read x", 1, "", id="read-eof"),
+        # Explicit heredoc input must survive while a later stray read reaches EOF.
+        pytest.param("cat <<'END'\nheredoc\nEND\ncat", 0, "heredoc\n", id="heredoc-then-read"),
+    ],
+)
+def test_shell_impl_empty_stdin_grid(
+    tmp_path: Path, shell_name: str, command: str, exit_code: int, stdout: str
+) -> None:
+    # An open parent pipe exposes inherited-stdin hangs that pytest's own stdin can hide.
+    shell = shutil.which(shell_name)
+    if shell is None:
+        pytest.skip(f"{shell_name} is not installed")
+    script = (
+        "import json, sys; from pathlib import Path; "
+        "from omnigent.inner.os_env import _shell_impl; "
+        "print(json.dumps(_shell_impl(command=sys.argv[1], timeout=2, "
+        "shell_path=sys.argv[2], cwd=Path.cwd())))"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", script, command, shell],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        cwd=tmp_path,
+        **spawn_kwargs(),
+    ) as process:
+        try:
+            process.wait(timeout=15)
+        finally:
+            if process.poll() is None:
+                kill_tree(process)
+        output, error = process.communicate()
+    assert process.returncode == 0, error
+    result = json.loads(output)
+    assert not result["timed_out"], result
+    assert result["exit_code"] == exit_code, result
+    assert result["stdout"] == stdout
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
@@ -753,6 +801,10 @@ def test_git_reads_preserve_filters_inside_the_session_sandbox(
     index = (repo / ".git/index").read_bytes()
     monkeypatch.setenv("HOME", str(workspace))
     monkeypatch.setenv("GIT_DIR", str(tmp_path / "missing-git-dir"))
+    if backend == "none":
+        # Unsandboxed reads run hardened by default and never start the repository's filter;
+        # this case pins the switched-off behavior, the hardened one is tested separately.
+        monkeypatch.setenv("OMNIGENT_UNCONTAINED_GIT_READ_HARDENING", "0")
     os_env = _helper_env(workspace, backend)
     try:
         result = os_env.run_git(["status", "--porcelain", "--", "file"], repo, 5)
@@ -874,6 +926,73 @@ class _UnreadReply:
 
     def close(self) -> None:
         self._stdout.close()
+
+
+@pytest.mark.parametrize("failure_at", ["write", "flush"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"op": "read", "path": "notes.txt"}, id="read"),
+        pytest.param({"op": "write", "path": "notes.txt", "content": "next"}, id="write"),
+        pytest.param(
+            {"op": "edit", "path": "notes.txt", "oldText": "before", "newText": "after"},
+            id="edit",
+        ),
+        pytest.param({"op": "delete", "path": "notes.txt"}, id="delete"),
+        pytest.param({"op": "shell", "command": "true", "timeout": 1}, id="shell"),
+    ],
+)
+def test_helper_send_failure_does_not_prove_the_request_was_undelivered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, object],
+    failure_at: str,
+) -> None:
+    helper = _HelperProcessClient(cwd=tmp_path, shell_path="/bin/sh", sandbox=_inactive_policy())
+    delivered: list[dict[str, object]] = []
+    processes: list[Mock] = []
+
+    def start() -> None:
+        if helper._proc is not None:
+            return
+        first = not processes
+        process = Mock()
+
+        def write(line: str) -> int:
+            delivered.append(json.loads(line))
+            if first and failure_at == "write":
+                raise BrokenPipeError("request accepted before the write failed")
+            return len(line)
+
+        process.stdin.write.side_effect = write
+        if first and failure_at == "flush":
+            process.stdin.flush.side_effect = BrokenPipeError(
+                "request accepted before flush failed"
+            )
+        process.stdout.readline.return_value = '{"content": "observed"}\n'
+        processes.append(process)
+        helper._proc = process
+
+    def stop() -> None:
+        helper._proc = None
+
+    monkeypatch.setattr(helper, "_ensure_started_locked", start)
+    monkeypatch.setattr(helper, "_stop_locked", stop)
+    try:
+        result = helper.request(payload)
+        if payload["op"] == "read":
+            assert result == {"content": "observed"}
+            assert delivered == [payload, payload]
+            assert len(processes) == 2
+        else:
+            assert "may already have run" in result.get("error", ""), result
+            assert "not sent again" in result["error"]
+            assert delivered == [payload]
+            assert len(processes) == 1 and helper._proc is None
+            assert helper.request({"op": "read", "path": "notes.txt"}) == {"content": "observed"}
+            assert delivered == [payload, {"op": "read", "path": "notes.txt"}]
+    finally:
+        helper.close()
 
 
 def _fail_next_request(
@@ -1034,15 +1153,17 @@ def test_read_is_answered_by_a_new_helper_when_the_first_dies_before_replying(
 
 
 @pytest.mark.parametrize("backend", _HELPER_BACKENDS)
-def test_request_that_never_reached_its_helper_runs_once_on_a_new_one(
-    tmp_path: Path, backend: str
-) -> None:
-    """Any op is safe to send again when the helper never received it."""
+def test_mutation_send_failure_requires_an_explicit_retry(tmp_path: Path, backend: str) -> None:
+    """A failed send leaves delivery uncertain even when this fault sent no bytes."""
     workspace = tmp_path.resolve()
     os_env = _helper_env(workspace, backend)
     try:
         assert asyncio.run(os_env.shell("true")).get("exit_code") == 0
         first_helper = _fail_next_request(os_env, delivered=False)
+        result = asyncio.run(os_env.shell("echo once >> marker.txt"))
+        assert "may already have run" in result.get("error", ""), result
+        assert not (workspace / "marker.txt").exists()
+        assert os_env._helper._proc is None
         result = asyncio.run(os_env.shell("echo once >> marker.txt"))
         assert result.get("exit_code") == 0, result
         assert (workspace / "marker.txt").read_text() == "once\n"
@@ -1097,3 +1218,116 @@ def test_close_stops_the_helper_and_releases_its_spawner_thread(
         assert not thread.is_alive()
     os_env.close()
     assert asyncio.run(os_env.shell("true")) == {"error": "OS environment helper is closed"}
+
+
+def _workspace_with_unresolved_symlink(tmp_path: Path) -> tuple[Path, Path]:
+    home = tmp_path / "home"
+    workspace = home / "project"
+    workspace.mkdir(parents=True)
+    (home / "document.txt").write_text("original")
+    (workspace / "readme.txt").write_text("readme")
+    (workspace / "loop").symlink_to("loop")
+    (workspace / "parent").symlink_to("..")
+    (workspace / "docs").symlink_to("loop/../parent")
+    return home, workspace.resolve()
+
+
+def test_contained_realpath_checks_resolved_components(tmp_path: Path) -> None:
+    from omnigent.inner.sandbox import (
+        contained_realpath,
+        containment_prefix,
+        has_unresolved_symlink,
+    )
+
+    _, workspace = _workspace_with_unresolved_symlink(tmp_path)
+    prefix = containment_prefix(workspace)
+    assert contained_realpath(str(workspace / "docs" / "document.txt"), prefix) is None
+    assert contained_realpath(str(workspace / "loop"), prefix) is None
+    assert contained_realpath(str(workspace / "readme.txt"), prefix) == str(
+        workspace / "readme.txt"
+    )
+    assert has_unresolved_symlink(str(workspace / "parent" / "document.txt"))
+    assert has_unresolved_symlink(str(workspace / "parent"))
+    assert not has_unresolved_symlink(str(workspace / "readme.txt"))
+    assert not has_unresolved_symlink(str(workspace / "missing" / "file"))
+
+
+def test_file_operations_refuse_unresolved_components(tmp_path: Path) -> None:
+    home, workspace = _workspace_with_unresolved_symlink(tmp_path)
+
+    def request(**kwargs: object) -> dict[str, object]:
+        return _handle_helper_request(
+            request=kwargs, cwd=workspace, shell_path="/bin/sh", sandbox=_inactive_policy()
+        )
+
+    for operation in (
+        {"op": "read", "path": "docs/document.txt"},
+        {"op": "write", "path": "docs/document.txt", "content": "changed"},
+        {"op": "edit", "path": "docs/document.txt", "oldText": "original", "newText": "changed"},
+    ):
+        assert "error" in request(**operation)
+    assert request(op="delete", path="docs/document.txt").get("code") == "invalid_path"
+    assert (home / "document.txt").read_text() == "original"
+    assert "readme" in str(request(op="read", path="readme.txt").get("content"))
+    assert "error" not in request(op="write", path="notes.txt", content="hi")
+    assert (workspace / "notes.txt").read_text() == "hi"
+    assert "error" not in request(op="delete", path="docs")
+    assert not (workspace / "docs").is_symlink()
+
+
+def test_workspace_and_grant_reject_unresolved_components(tmp_path: Path) -> None:
+    from omnigent.inner.bwrap_sandbox import _resolve_grant
+    from omnigent.workspace_fs import WorkspaceReaderError, _resolve_workspace_path
+
+    _, workspace = _workspace_with_unresolved_symlink(tmp_path)
+    with pytest.raises(WorkspaceReaderError):
+        _resolve_workspace_path(workspace, "docs/document.txt")
+    assert _resolve_workspace_path(workspace, "readme.txt") == workspace / "readme.txt"
+    with pytest.raises(ValueError, match="outside its working directory"):
+        _resolve_grant(workspace, "./docs/document.txt")
+    assert _resolve_grant(workspace, "./readme.txt") == workspace / "readme.txt"
+
+
+def test_file_readers_refuse_unresolved_components(tmp_path: Path) -> None:
+    from omnigent.inner.loader import _read_contained_file as loader_read
+    from omnigent.spec.parser import _read_contained_file as parser_read
+    from omnigent.tools.builtins.read_skill_file import _read_file_safely
+    from omnigent.tools.builtins.upload_file import safe_resolve
+
+    _, workspace = _workspace_with_unresolved_symlink(tmp_path)
+    with pytest.raises(ValueError, match="resolves through a symlink loop"):
+        safe_resolve("docs/document.txt", workspace)
+    assert safe_resolve("readme.txt", workspace) == workspace / "readme.txt"
+    assert _read_file_safely(workspace, "docs/document.txt") == (
+        "Error: path resolves through a symlink loop"
+    )
+    assert _read_file_safely(workspace, "readme.txt") == "readme"
+    for read in (loader_read, parser_read):
+        assert read(workspace, "docs/document.txt") is None
+        assert read(workspace, "readme.txt") == "readme"
+
+
+@pytest.mark.parametrize("use_alias", [False, True], ids=["workspace", "symlinked_alias"])
+def test_file_readers_accept_resolved_symlinks(tmp_path: Path, use_alias: bool) -> None:
+    from omnigent.inner.loader import _read_contained_file as loader_read
+    from omnigent.spec.parser import _read_contained_file as parser_read
+    from omnigent.tools.builtins.read_skill_file import _read_file_safely
+    from omnigent.tools.builtins.upload_file import safe_resolve
+
+    workspace = tmp_path / "project"
+    (workspace / "guides").mkdir(parents=True)
+    (workspace / "readme.txt").write_text("readme")
+    (workspace / "guides" / "setup.txt").write_text("setup")
+    (workspace / "file-link").symlink_to("readme.txt")
+    (workspace / "docs").symlink_to("guides")
+    alias = tmp_path / "alias"
+    alias.symlink_to(workspace)
+    root = alias if use_alias else workspace
+    for name, target, content in (
+        ("file-link", workspace / "readme.txt", "readme"),
+        ("docs/setup.txt", workspace / "guides" / "setup.txt", "setup"),
+    ):
+        assert safe_resolve(name, root) == target
+        assert _read_file_safely(root, name) == content
+        assert parser_read(root, name) == content
+        assert loader_read(root, name) == content

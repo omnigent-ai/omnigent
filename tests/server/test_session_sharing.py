@@ -16,8 +16,19 @@ import pytest
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_MANAGE,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    RESERVED_USER_PUBLIC,
+    SharingMode,
+)
 from omnigent.server.session_sharing import (
+    LEVEL_SPACE_TEMPLATE,
+    SPACE_EXTRA_READ_ONLY_LEVELS,
+    drop_disallowed_continuation_grants,
     require_public_grant_allowed,
     require_sharing_mode_allows_grant,
 )
@@ -139,7 +150,8 @@ def test_workspace_is_loaded_only_under_restricted_mode(
 
 
 def test_read_only_levels_constant_is_the_overlay_seam(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert frozenset({LEVEL_READ}) == session_sharing.READ_ONLY_MODE_LEVELS
+    # Read-only modes accept comment grants as well as read grants.
+    assert frozenset({LEVEL_READ, LEVEL_COMMENT}) == session_sharing.READ_ONLY_MODE_LEVELS
     # A downstream deployment widens read-only modes by patching this constant.
     monkeypatch.setattr(
         session_sharing, "READ_ONLY_MODE_LEVELS", frozenset({LEVEL_READ, LEVEL_EDIT})
@@ -197,3 +209,228 @@ def test_hand_built_state_defaults_to_on_and_public_read() -> None:
     with pytest.raises(OmnigentError, match=re.escape("limited to read (level 1)")) as refused:
         require_public_grant_allowed(state, level=LEVEL_EDIT)
     assert refused.value.code == ErrorCode.INVALID_INPUT
+
+
+@pytest.mark.parametrize("mode", READ_ONLY_MODES)
+def test_read_only_modes_refuse_template_use_unless_the_caller_allows_it(
+    mode: SharingMode,
+) -> None:
+    # Sessions, automations and workflows keep the read-only default, so level 0 stays refused.
+    with pytest.raises(OmnigentError, match="read-only access"):
+        _check_mode(_state(mode), LEVEL_SPACE_TEMPLATE)
+    require_sharing_mode_allows_grant(
+        _state(mode),
+        level=LEVEL_SPACE_TEMPLATE,
+        load_workspace=lambda: ORDINARY_WORKSPACE,
+        also_read_only=SPACE_EXTRA_READ_ONLY_LEVELS,
+    )
+    with pytest.raises(OmnigentError, match="read-only access"):
+        require_sharing_mode_allows_grant(
+            _state(mode),
+            level=LEVEL_EDIT,
+            load_workspace=lambda: ORDINARY_WORKSPACE,
+            also_read_only=SPACE_EXTRA_READ_ONLY_LEVELS,
+        )
+
+
+# ── Continuation grant recheck ──────────────────────────────────────────────
+
+_CONTINUATION_GRANTS = {
+    "owner@example.com": LEVEL_OWNER,
+    "reader@example.com": LEVEL_READ,
+    "editor@example.com": LEVEL_EDIT,
+    "manager@example.com": LEVEL_MANAGE,
+    RESERVED_USER_PUBLIC: LEVEL_READ,
+}
+
+
+def _kept_continuation_grants(
+    state: Any,
+    grants: dict[str, int] | None = None,
+    *,
+    workspace: str | None = ORDINARY_WORKSPACE,
+) -> dict[str, int]:
+    return drop_disallowed_continuation_grants(
+        state,
+        _CONTINUATION_GRANTS if grants is None else grants,
+        load_workspace=lambda: workspace,
+    )
+
+
+def test_continuation_sharing_on_keeps_every_grant() -> None:
+    assert _kept_continuation_grants(_state()) == _CONTINUATION_GRANTS
+
+
+def test_continuation_sharing_off_keeps_only_owner() -> None:
+    assert _kept_continuation_grants(_state(SharingMode.OFF)) == {
+        "owner@example.com": LEVEL_OWNER,
+    }
+
+
+@pytest.mark.parametrize("mode", READ_ONLY_MODES)
+def test_continuation_read_only_modes_keep_owner_and_read_only(mode: SharingMode) -> None:
+    assert _kept_continuation_grants(_state(mode)) == {
+        "owner@example.com": LEVEL_OWNER,
+        "reader@example.com": LEVEL_READ,
+        RESERVED_USER_PUBLIC: LEVEL_READ,
+    }
+
+
+@pytest.mark.parametrize("workspace", HOME_OR_ROOT_WORKSPACES)
+def test_continuation_restricted_mode_drops_all_non_owner_on_home_or_root(
+    workspace: str,
+) -> None:
+    assert _kept_continuation_grants(
+        _state(SharingMode.RESTRICTED_READ_ONLY), workspace=workspace
+    ) == {"owner@example.com": LEVEL_OWNER}
+
+
+def test_continuation_read_only_ignores_home_workspace() -> None:
+    kept = _kept_continuation_grants(_state(SharingMode.READ_ONLY), workspace="/home/alice")
+    assert kept["reader@example.com"] == LEVEL_READ
+
+
+def test_continuation_restricted_mode_keeps_read_for_unknown_workspace() -> None:
+    kept = _kept_continuation_grants(_state(SharingMode.RESTRICTED_READ_ONLY), workspace=None)
+    assert kept == {
+        "owner@example.com": LEVEL_OWNER,
+        "reader@example.com": LEVEL_READ,
+        RESERVED_USER_PUBLIC: LEVEL_READ,
+    }
+
+
+def test_continuation_public_switch_off_drops_only_public_grant() -> None:
+    kept = _kept_continuation_grants(_state(public=False))
+    assert kept == {
+        name: level for name, level in _CONTINUATION_GRANTS.items() if name != RESERVED_USER_PUBLIC
+    }
+
+
+def test_continuation_public_ceiling_drops_public_grant_above_ceiling() -> None:
+    grants = {"owner@example.com": LEVEL_OWNER, RESERVED_USER_PUBLIC: LEVEL_EDIT}
+    assert _kept_continuation_grants(_state(ceiling=PublicSharingMaxLevel.READ), grants) == {
+        "owner@example.com": LEVEL_OWNER,
+    }
+    assert _kept_continuation_grants(_state(ceiling=PublicSharingMaxLevel.EDIT), grants) == grants
+
+
+@pytest.mark.parametrize("public_spelling", ["__PUBLIC__", " __public__ ", "  __Public__  "])
+def test_continuation_public_spelling_variants_hit_public_gate(public_spelling: str) -> None:
+    """Case and outer-whitespace variants of __public__ cannot bypass public_sharing or ceiling."""
+    read_grants = {
+        "owner@example.com": LEVEL_OWNER,
+        "reader@example.com": LEVEL_READ,
+        public_spelling: LEVEL_READ,
+    }
+    assert _kept_continuation_grants(_state(public=False), read_grants) == {
+        "owner@example.com": LEVEL_OWNER,
+        "reader@example.com": LEVEL_READ,
+    }
+    edit_grants = {"owner@example.com": LEVEL_OWNER, public_spelling: LEVEL_EDIT}
+    assert _kept_continuation_grants(_state(ceiling=PublicSharingMaxLevel.READ), edit_grants) == {
+        "owner@example.com": LEVEL_OWNER,
+    }
+    assert (
+        _kept_continuation_grants(_state(ceiling=PublicSharingMaxLevel.EDIT), edit_grants)
+        == edit_grants
+    )
+
+
+@pytest.mark.parametrize("comment_sharing", [False, True])
+def test_continuation_copies_comment_grants_only_while_comment_sharing_is_on(
+    comment_sharing: bool,
+) -> None:
+    """Off, a continuation writes no comment grant, as the share route refuses one."""
+    reads = 0
+
+    def read_comment_sharing() -> bool:
+        nonlocal reads
+        reads += 1
+        return comment_sharing
+
+    state = _state()
+    state.comment_sharing = read_comment_sharing
+    grants = {
+        "owner@example.com": LEVEL_OWNER,
+        "reviewer@example.com": LEVEL_COMMENT,
+        "second-reviewer@example.com": LEVEL_COMMENT,
+        "reader@example.com": LEVEL_READ,
+    }
+    kept = _kept_continuation_grants(state, grants)
+    if comment_sharing:
+        assert kept == grants
+    else:
+        assert kept == {"owner@example.com": LEVEL_OWNER, "reader@example.com": LEVEL_READ}
+    assert reads == 1
+
+
+def test_continuation_hand_built_state_defaults_to_allowing_grants() -> None:
+    grants = {"owner@example.com": LEVEL_OWNER, "reader@example.com": LEVEL_READ}
+    assert (
+        drop_disallowed_continuation_grants(SimpleNamespace(), grants, load_workspace=lambda: None)
+        == grants
+    )
+
+
+def test_continuation_policy_is_evaluated_at_most_once_per_continuation() -> None:
+    """With 50 grants, each policy callable and load_workspace runs at most once."""
+    counts = {"mode": 0, "public": 0, "ceiling": 0, "workspace": 0}
+
+    def read_mode() -> SharingMode:
+        counts["mode"] += 1
+        return SharingMode.RESTRICTED_READ_ONLY
+
+    def read_public() -> bool:
+        counts["public"] += 1
+        return True
+
+    def read_ceiling() -> PublicSharingMaxLevel:
+        counts["ceiling"] += 1
+        return PublicSharingMaxLevel.READ
+
+    def read_workspace() -> str:
+        counts["workspace"] += 1
+        return ORDINARY_WORKSPACE
+
+    state = SimpleNamespace(
+        sharing_mode=read_mode,
+        public_sharing=read_public,
+        public_sharing_max_level=read_ceiling,
+    )
+    grants: dict[str, int] = {"owner@example.com": LEVEL_OWNER, RESERVED_USER_PUBLIC: LEVEL_READ}
+    for index in range(50):
+        grants[f"user-{index}@example.com"] = LEVEL_READ if index % 2 == 0 else LEVEL_EDIT
+
+    kept = drop_disallowed_continuation_grants(state, grants, load_workspace=read_workspace)
+
+    expected_kept = {
+        "owner@example.com": LEVEL_OWNER,
+        RESERVED_USER_PUBLIC: LEVEL_READ,
+        **{f"user-{index}@example.com": LEVEL_READ for index in range(0, 50, 2)},
+    }
+    assert counts == {"mode": 1, "public": 1, "ceiling": 1, "workspace": 1}
+    assert kept == expected_kept
+
+    # Owner-only session skips every policy evaluation altogether.
+    owner_only_counts = {"mode": 0, "public": 0, "ceiling": 0, "workspace": 0}
+    kept_owner_only = drop_disallowed_continuation_grants(
+        SimpleNamespace(
+            sharing_mode=lambda: (
+                owner_only_counts.__setitem__("mode", owner_only_counts["mode"] + 1)
+                or SharingMode.OFF
+            ),
+            public_sharing=lambda: (
+                owner_only_counts.__setitem__("public", owner_only_counts["public"] + 1) or False
+            ),
+            public_sharing_max_level=lambda: (
+                owner_only_counts.__setitem__("ceiling", owner_only_counts["ceiling"] + 1)
+                or PublicSharingMaxLevel.READ
+            ),
+        ),
+        {"owner@example.com": LEVEL_OWNER},
+        load_workspace=lambda: (
+            owner_only_counts.__setitem__("workspace", owner_only_counts["workspace"] + 1) or "/"
+        ),
+    )
+    assert kept_owner_only == {"owner@example.com": LEVEL_OWNER}
+    assert owner_only_counts == {"mode": 0, "public": 0, "ceiling": 0, "workspace": 0}

@@ -534,53 +534,32 @@ async def test_prompt_defaults_to_steer_without_files() -> None:
     await client.aclose()
 
 
-async def test_seed_context_records_without_resuming() -> None:
+async def test_seed_context_posts_synthetic_without_resuming() -> None:
     requests: list[tuple[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         requests.append((request.url.path, json.loads(request.content)))
-        return httpx.Response(200, json={"data": {"id": "msg_1", "type": "user"}})
+        return httpx.Response(200, json={"data": {"id": "msg_1", "type": "synthetic"}})
 
     client = _client(handler)
-    await client.seed_context("ses_1", "prior transcript")
+    await client.seed_context("ses_1", "prior transcript", description="Restored")
+    # A user prompt with resume=false stays pending and joins the next turn.
     assert requests == [
-        ("/api/session/ses_1/prompt", {"text": "prior transcript", "resume": False})
+        (
+            "/api/session/ses_1/synthetic",
+            {"text": "prior transcript", "description": "Restored", "resume": False},
+        )
     ]
     await client.aclose()
 
 
-async def test_seed_context_falls_back_to_synthetic_on_rejection() -> None:
-    requests: list[tuple[str, object]] = []
-
+async def test_seed_context_raises_on_rejection() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
-        requests.append((request.url.path, json.loads(request.content)))
-        if request.url.path.endswith("/prompt"):
-            return httpx.Response(
-                400, json={"_tag": "InvalidRequestError", "message": "resume unsupported"}
-            )
-        return httpx.Response(200, json={"data": {"id": "msg_2", "type": "synthetic"}})
-
-    client = _client(handler)
-    await client.seed_context("ses_1", "ctx")
-    assert [path for path, _ in requests] == [
-        "/api/session/ses_1/prompt",
-        "/api/session/ses_1/synthetic",
-    ]
-    assert requests[1][1] == {"text": "ctx", "resume": False}
-    await client.aclose()
-
-
-async def test_seed_context_server_error_is_not_retried() -> None:
-    requests: list[str] = []
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        requests.append(request.url.path)
-        return httpx.Response(500, json={"_tag": "UnknownError", "message": "boom"})
+        return httpx.Response(404, json={"_tag": "SessionNotFoundError", "message": "gone"})
 
     client = _client(handler)
     with pytest.raises(OpenCodeClientError):
-        await client.seed_context("ses_1", "ctx")
-    assert requests == ["/api/session/ses_1/prompt"]
+        await client.seed_context("ses_1", "ctx", description="Restored")
     await client.aclose()
 
 

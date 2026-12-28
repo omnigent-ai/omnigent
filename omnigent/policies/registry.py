@@ -22,9 +22,14 @@ from __future__ import annotations
 
 import importlib
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import cast
 
 _logger = logging.getLogger(__name__)
+
+# A handler's check beyond its params schema: returns an error message, or None.
+ParamsValidator = Callable[[dict[str, object]], str | None]
 
 # Bundle-fetch response headers. The server sends its configured policy_modules and whether it
 # is a local single-user server; the runner uses them to decide handler authority for a bundle.
@@ -53,6 +58,12 @@ class PolicyRegistryEntry:
         factory parameters. Only meaningful when ``kind`` is
         ``"factory"``. ``None`` when the handler takes no
         factory params.
+    :param automation_default: How a new automation gets this policy by
+        default: its ``name`` on the automation and, for a factory, its
+        ``factory_params``, e.g. ``{"name": "no_gmail", "factory_params":
+        {"allow_read": False}}``. ``None`` when it is not a default. Clients
+        that create automations for a person pre-select these; the server
+        adds none itself.
     """
 
     handler: str
@@ -61,12 +72,15 @@ class PolicyRegistryEntry:
     description: str
     params_schema: dict[str, object] | None = None
     internal_only: bool = False
+    automation_default: dict[str, object] | None = None
 
 
 # Module-level singleton. Populated by load_registry().
 _registry: list[PolicyRegistryEntry] = []
 # Lookup by handler path for O(1) schema retrieval.
 _registry_by_handler: dict[str, PolicyRegistryEntry] = {}
+# Declared params validators by handler path; kept off the served entries.
+_params_validators: dict[str, ParamsValidator] = {}
 
 
 def _string_object_dict(value: object) -> dict[str, object] | None:
@@ -104,6 +118,9 @@ def load_registry(
     logged and skipped — a broken module should not prevent
     the server from starting.
 
+    An entry may declare a ``params_validator`` callable, which
+    :func:`validate_factory_params` runs after its schema checks pass.
+
     :param extra_modules: Additional dotted module paths to
         scan for ``POLICY_REGISTRY`` lists. Sourced from the
         server config's ``policy_modules`` key. ``None`` and
@@ -113,6 +130,7 @@ def load_registry(
 
     _registry.clear()
     _registry_by_handler.clear()
+    _params_validators.clear()
 
     all_modules = list(BUILTIN_POLICY_MODULES) + list(extra_modules or [])
     for module_path in all_modules:
@@ -163,15 +181,47 @@ def load_registry(
                 internal_only=(
                     internal_only_value if isinstance(internal_only_value, bool) else False
                 ),
+                automation_default=_automation_default(declaration, module_path),
             )
             _registry.append(entry)
             _registry_by_handler[entry.handler] = entry
+            params_validator = declaration.get("params_validator")
+            if callable(params_validator):
+                _params_validators[entry.handler] = cast(ParamsValidator, params_validator)
 
     _logger.info(
         "Policy registry loaded: %d entries from %d modules",
         len(_registry),
         len(all_modules),
     )
+
+
+def _automation_default(
+    declaration: dict[str, object], module_path: str
+) -> dict[str, object] | None:
+    """Read an entry's ``automation_default``, dropping one that is malformed.
+
+    :param declaration: The raw registry entry.
+    :param module_path: The declaring module, for the warning.
+    :returns: ``{"name": ...}`` with ``factory_params`` when given, or ``None``.
+    """
+    raw = declaration.get("automation_default")
+    if raw is None:
+        return None
+    default = _string_object_dict(raw)
+    name = default.get("name") if default is not None else None
+    factory_params = default.get("factory_params") if default is not None else None
+    if (
+        default is None
+        or not isinstance(name, str)
+        or not name
+        or (factory_params is not None and _string_object_dict(factory_params) is None)
+    ):
+        _logger.warning("Ignoring malformed automation_default in %s: %r", module_path, raw)
+        return None
+    if factory_params is None:
+        return {"name": name}
+    return {"name": name, "factory_params": factory_params}
 
 
 def get_registry() -> list[PolicyRegistryEntry]:
@@ -256,6 +306,27 @@ def function_policy_handler_allowed(
     return False
 
 
+def resolve_function_policy(
+    path: str,
+    arguments: dict[str, object] | None,
+) -> tuple[str, dict[str, object] | None]:
+    """Resolve a legacy-shim-wrapped function policy to its real handler and params.
+
+    :param path: The policy's function path, possibly the legacy shim.
+    :param arguments: The policy's factory arguments.
+    :returns: ``(handler, factory_params)``; unchanged unless *path* is the shim.
+    """
+    from omnigent.spec._omnigent_legacy_shim import BUILD_PATH as _SHIM_BUILD_PATH
+
+    if path != _SHIM_BUILD_PATH or not isinstance(arguments, dict):
+        return path, arguments
+    target = arguments.get("target")
+    kwargs = arguments.get("factory_kwargs")
+    if not isinstance(target, str):
+        return path, arguments
+    return target, kwargs if isinstance(kwargs, dict) else None
+
+
 def get_params_schema(handler: str) -> dict[str, object] | None:
     """Look up the params schema for a handler path.
 
@@ -279,6 +350,8 @@ def validate_factory_params(
     Returns an error message string if validation fails, or
     ``None`` if valid. Does not validate if the handler is not
     in the registry (custom policies are allowed without schema).
+    Params that pass the schema then go to the handler's declared
+    ``params_validator``, if any (e.g. the CEL policy's dry run).
 
     :param handler: Full dotted import path.
     :param factory_params: The params to validate.
@@ -343,7 +416,8 @@ def validate_factory_params(
                 f"got {type(value).__name__}"
             )
 
-    return None
+    params_validator = _params_validators.get(handler)
+    return params_validator(factory_params) if params_validator is not None else None
 
 
 def _type_matches(value: object, json_type: str) -> bool:

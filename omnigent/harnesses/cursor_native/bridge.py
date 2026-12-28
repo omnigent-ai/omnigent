@@ -62,6 +62,7 @@ _CURSOR_AUTO_APPROVE_TOOLS = [
     "sys_project_list",
     "sys_project_update",
     "sys_session_close",
+    "sys_session_compact",
     "sys_session_create",
     "sys_session_get_history",
     "sys_session_get_info",
@@ -703,6 +704,44 @@ def send_cursor_pane_keys(bridge_dir: Path, *keys: str) -> None:
     if info is None:
         raise RuntimeError("cursor-native tmux target not advertised")
     _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], *keys)
+
+
+def _literal_pane_text(text: str) -> str:
+    """Make free-form ``text`` safe to type with ``send-keys -l``.
+
+    Line breaks and tabs become spaces (one line, so the text cannot submit or
+    move focus by itself), C0/DEL/C1 control characters are dropped, and a
+    trailing ``;`` is escaped because tmux treats an argument ending in ``;`` as
+    a command separator even in argv form.
+    """
+    flattened = text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    cleaned = "".join(ch for ch in flattened if not (ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F))
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1] + "\\;"
+    return cleaned
+
+
+def send_cursor_pane_text(bridge_dir: Path, text: str) -> None:
+    """
+    Type ``text`` into the Cursor pane literally (tmux ``send-keys -l --``).
+
+    Unlike :func:`send_cursor_pane_keys`, the text is never read as tmux key
+    names, ``send-keys`` options or ``#(...)`` format jobs: ``-l`` types it as
+    characters and ``--`` ends option parsing, so a free-form AskQuestion
+    answer stays an answer. See :func:`_literal_pane_text` for the cleaning.
+
+    :param bridge_dir: The cursor-native bridge dir holding ``tmux.json``.
+    :param text: The text to type.
+    :raises RuntimeError: If the tmux target is not advertised or the
+        ``send-keys`` invocation fails.
+    """
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        raise RuntimeError("cursor-native tmux target not advertised")
+    cleaned = _literal_pane_text(text)
+    if not cleaned:
+        return
+    _run_tmux(info["socket_path"], "send-keys", "-t", info["tmux_target"], "-l", "--", cleaned)
 
 
 def _submit_needle(content: str) -> str:

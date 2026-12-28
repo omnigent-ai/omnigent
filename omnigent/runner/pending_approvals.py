@@ -69,17 +69,21 @@ class Verdict:
         timeout).
     :param timed_out: ``True`` when nobody answered before the wait expired,
         as opposed to a decline.
+    :param resolved_by: The user the server says answered or dismissed it, when
+        it says; a message that reports the answer later is posted as theirs.
     """
 
     approved: bool
     content: ElicitContent | None = None
     timed_out: bool = False
+    resolved_by: str | None = None
 
 
 # Module-global registry: elicitation_id → asyncio.Future[Verdict].
 # Future is owned by the caller that registered it — this module is just
 # the routing table the session-event handler reads to set the result.
 _pending: dict[str, asyncio.Future[Verdict]] = {}
+_pending_sessions: dict[str, str] = {}
 
 # Waits whose presentation state belongs to the disconnected server. Their
 # callers decide whether to recreate a policy gate or re-publish a suspended
@@ -192,6 +196,7 @@ def cleanup(elicitation_id: str) -> None:
     :param elicitation_id: Correlation id to drop.
     """
     _pending.pop(elicitation_id, None)
+    _pending_sessions.pop(elicitation_id, None)
     _retry_on_server_reconnect.discard(elicitation_id)
 
 
@@ -244,10 +249,26 @@ def notify_server_reconnect() -> int:
     return notified
 
 
+def resolve_pending(
+    conversation_id: str,
+    elicitation_id: str,
+    approved: bool,
+    content: ElicitContent | None,
+    *,
+    resolved_by: str | None = None,
+) -> bool:
+    """Refuse a strict answer to another session's waiter, including reused IDs."""
+    return _pending_sessions.get(elicitation_id) == conversation_id and resolve(
+        elicitation_id, approved, content, resolved_by=resolved_by
+    )
+
+
 def resolve(
     elicitation_id: str,
     approved: bool,
     content: ElicitContent | None = None,
+    *,
+    resolved_by: str | None = None,
 ) -> bool:
     """
     Set the verdict on a registered Future.
@@ -263,6 +284,7 @@ def resolve(
     :param content: The ``content`` map the resolver sent, when the
         prompt asked for more than consent. ``None`` for a bare
         approve/reject.
+    :param resolved_by: The user who answered, as the server reports it.
     :returns: ``True`` if the Future was unresolved and was set;
         ``False`` if no Future was registered or it was already
         completed (e.g. timed out before the verdict arrived).
@@ -272,7 +294,13 @@ def resolve(
         return False
     # A refusal is not an answer, so nothing the form collected travels with
     # it. Normalising here means no consumer has to remember to drop it.
-    fut.set_result(Verdict(approved=approved, content=content if approved else None))
+    fut.set_result(
+        Verdict(
+            approved=approved,
+            content=content if approved else None,
+            resolved_by=resolved_by,
+        )
+    )
     return True
 
 
@@ -330,6 +358,7 @@ async def wait_for_user_verdict(
         elicitation_id,
         retry_on_server_reconnect=retry_on_server_reconnect,
     )
+    _pending_sessions[elicitation_id] = conversation_id
     # Mark the session as awaiting approval for the lifetime of this park
     # so ``has_pending`` reports it. Decremented in ``finally`` on every
     # exit path (verdict, timeout, cancellation) so the flag never leaks.
@@ -406,6 +435,7 @@ def reset_for_tests() -> None:
     """
     global _server_generation
     _pending.clear()
+    _pending_sessions.clear()
     _retry_on_server_reconnect.clear()
     _session_pending.clear()
     _detached.clear()

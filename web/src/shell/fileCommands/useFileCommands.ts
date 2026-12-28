@@ -28,6 +28,8 @@ export interface FileCommandOptions {
   onOpenAsRoot?: (() => void) | null;
   /** The query parameters a copied link keeps, read when it's copied, such as the viewer's diff state. */
   linkState?: () => string;
+  /** Offers Share file, for a surface showing the session's workspace files. */
+  shareable?: boolean;
 }
 
 /** The actions for `path` as this surface names it. */
@@ -38,22 +40,36 @@ export function useFileCommands(
     onOpenInNewTab,
     onOpenAsRoot,
     linkState,
+    shareable,
     ...targetOptions
   }: FileCommandOptions & FileCommandTargetOptions = {},
 ): FileCommandsForPath {
   const target = useFileCommandTarget(path, targetOptions);
-  return useFileCommandsForTarget(target, { onOpen, onOpenInNewTab, onOpenAsRoot, linkState });
+  return useFileCommandsForTarget(target, {
+    onOpen,
+    onOpenInNewTab,
+    onOpenAsRoot,
+    linkState,
+    shareable,
+  });
 }
 
 /** The actions for an already resolved `target`. */
 export function useFileCommandsForTarget(
   target: FileCommandTarget | null,
-  { onOpen = null, onOpenInNewTab = null, onOpenAsRoot = null, linkState }: FileCommandOptions = {},
+  {
+    onOpen = null,
+    onOpenInNewTab = null,
+    onOpenAsRoot = null,
+    linkState,
+    shareable = false,
+  }: FileCommandOptions = {},
 ): FileCommandsForPath {
   const facts = useFileCommandFacts(target, {
     openable: onOpen !== null,
     newTabOpenable: onOpenInNewTab !== null,
     rootable: onOpenAsRoot !== null,
+    shareable,
   });
   const commands = useMemo(() => (facts ? fileCommands(facts) : NO_COMMANDS), [facts]);
   const run = useCallback(

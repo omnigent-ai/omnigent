@@ -1,4 +1,4 @@
-// A command's options in ⌘K, such as where Move Pane… puts the pane, on a page opened from the
+// A command's options in ⌘K, such as where Move pane… puts the pane, on a page opened from the
 // command's row. The page stays bound to that row and command target: once the command goes
 // away the page leaves, and a choice runs only an option the command still offers then.
 

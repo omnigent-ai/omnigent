@@ -31,9 +31,24 @@ from pathlib import Path
 
 import pytest
 
+from omnigent._wrapper_labels import CLAUDE_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
+from omnigent.chrome_browser_desktop_binding import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+    FOREIGN_INPUT_LABEL_KEY,
+)
 from omnigent.entities import Conversation
 from omnigent.entities.pagination import PagedList, paginate_in_memory
-from omnigent.runtime.policies.builder import build_policy_engine, load_verified_session_tree
+from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.policies.types import EvaluationContext
+from omnigent.runtime.policies.builder import (
+    PolicyBuild,
+    build_guard_policy_engine,
+    build_policy_engine,
+    load_verified_session_tree,
+    policy_build_needed,
+)
+from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.spec.parser import parse
 from omnigent.spec.types import (
     AgentSpec,
@@ -41,11 +56,21 @@ from omnigent.spec.types import (
     LabelDef,
     Phase,
     PhaseSelector,
+    PolicyAction,
 )
-from omnigent.stores.conversation_store import SPAWN_TREE_READ_CAP
+from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    CREATED_BY_SESSION_LABEL_KEY,
+    PROJECT_IDENTITY_LABEL_KEYS,
+    SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+    SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SPAWN_TREE_READ_CAP,
+    SpawnTreeUsage,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from tests._helpers.conversation_store import FullRowsStore
 from tests.runtime.policies.conftest import make_fixed_function_policy_spec
 
 
@@ -117,6 +142,348 @@ name: no-guardrails
     ]
     assert engine.label_defs == {}
     assert engine.labels == {}
+
+
+_CLAUDE_MODE_LABEL = "omnigent.claude_native.permission_mode"
+_CODEX_MODE_LABEL = "omnigent.codex_native.approval_mode"
+_CLAUDE = "claude-native"
+_CODEX = "codex-native"
+_CURSOR = "cursor-native"
+_DEVIN = "devin-native"
+_PI = "pi-native"
+
+
+@pytest.mark.parametrize(
+    ("harness", "labels", "launch_args", "reviewed"),
+    [
+        (_CLAUDE, {}, [], True),
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "default"}, [], True),
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], False),
+        # A reported mode, which editors can write, can only keep the review.
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "auto"}, [], True),
+        # Without launch memory, a mode that skips approval is reviewed.
+        # Matching memory exempts it.
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["bypassPermissions"], True),
+        (_CLAUDE, {}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["dontAsk"], True),
+        # A reported mode that skips approval counts only from the launch settings.
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "bypassPermissions"}, [], True),
+        # A live mode that keeps approval wins over the launch flags it replaced.
+        (_CLAUDE, {_CLAUDE_MODE_LABEL: "default"}, PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"], True),
+        (_CODEX, {CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, [], False),
+        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"], False),
+        (
+            _CODEX,
+            {_CODEX_MODE_LABEL: "ask-for-approval"},
+            PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"],
+            True,
+        ),
+        # An automatic mode: the harness's own reviewer decides, not a person.
+        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], False),
+        (_CURSOR, {}, PERMISSION_LAUNCH_ARGS[_CURSOR]["auto-review"], False),
+        (_DEVIN, {}, PERMISSION_LAUNCH_ARGS[_DEVIN]["smart"], True),
+        # Pi has no tool approval of its own, except in the ask mode Omnigent enforces.
+        (_PI, {}, [], False),
+        (_PI, {}, PERMISSION_LAUNCH_ARGS[_PI]["ask"], True),
+        # A session another session or an automation started: the starting agent
+        # picked its mode, so it keeps the review.
+        (
+            _CLAUDE,
+            {
+                _CLAUDE_MODE_LABEL: "auto",
+                CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef",
+            },
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+            True,
+        ),
+        (
+            _CLAUDE,
+            {_CLAUDE_MODE_LABEL: "auto", SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_1"},
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+            True,
+        ),
+        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], True),
+        (
+            _CODEX,
+            {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"},
+            PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"],
+            True,
+        ),
+    ],
+)
+def test_scheduled_task_review_follows_the_session_mode(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    harness: str,
+    labels: dict[str, str],
+    launch_args: list[str],
+    reviewed: bool,
+) -> None:
+    """The scheduled-task review gives way to its check when the session's harness doesn't ask.
+
+    That is a mode that skips approval, an automatic mode, or Pi, which has no tool
+    approval of its own, in a session a person started; any other mode keeps the
+    review. Adding a policy always asks.
+    """
+    agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
+    conv = conversation_store.create_conversation(
+        harness_override=harness,
+        labels=labels or None,
+        terminal_launch_args=launch_args or None,
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+    scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
+    names = [p.spec.name for p in engine.policies]
+    if harness == _PI and launch_args == PERMISSION_LAUNCH_ARGS[_PI]["ask"]:
+        # Pi's ask mode also asks before filing on another board.
+        assert names.pop() == "__ask_before_pi_bridged_changes"
+    assert names == ["__ask_on_add_policy", scheduled]
+    if reviewed:
+        # Both reviews share a name; native Claude Code and Codex skip it for a reminder.
+        function = "ask_on_scheduled_task_change"
+        if harness in (_CLAUDE, _CODEX):
+            function = "ask_on_scheduled_task_change_except_reminders"
+        path = engine.policies[1].spec.function.path
+        assert path == f"omnigent.policies.builtins.safety.{function}"
+
+
+@pytest.mark.parametrize("native_tool_hook", [True, False])
+@pytest.mark.parametrize(
+    ("harness", "launch_args", "pi_asks"),
+    [
+        (_PI, PERMISSION_LAUNCH_ARGS[_PI]["ask"], True),
+        (_PI, None, False),
+        (_CLAUDE, PERMISSION_LAUNCH_ARGS[_CLAUDE]["default"], False),
+    ],
+    ids=["pi-ask", "ordinary-pi", "another-harness"],
+)
+def test_only_a_pi_ask_session_gets_pi_guards_by_where_the_tool_runs(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    native_tool_hook: bool,
+    harness: str,
+    launch_args: list[str] | None,
+    pi_asks: bool,
+) -> None:
+    """Pi's own tools get the ask guard; bridged Omnigent tools get the board-filing one."""
+    spec = parse(_write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n"))
+    conv = conversation_store.create_conversation(
+        harness_override=harness, terminal_launch_args=launch_args
+    )
+    engine = build_policy_engine(
+        spec=spec,
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+        native_tool_hook=native_tool_hook,
+    )
+    asks = native_tool_hook and pi_asks
+    names = [p.spec.name for p in engine.policies]
+    assert ("__ask_before_pi_changes" in names) is asks
+    assert ("__ask_before_pi_bridged_changes" in names) is (pi_asks and not native_tool_hook)
+
+    def build_needed(tool: str) -> PolicyBuild:
+        return policy_build_needed(
+            spec=spec,
+            conversation_id=conv.id,
+            default_policies=None,
+            policy_store=None,
+            phase=Phase.TOOL_CALL,
+            tool_name=tool,
+            conversation=conv,
+            native_tool_hook=native_tool_hook,
+        )
+
+    # The fast path skips the engine where the guard wouldn't ask, and the
+    # full build where only the guard would.
+    assert build_needed("edit") is (PolicyBuild.GUARDS if asks else PolicyBuild.NONE)
+    assert build_needed("read") is PolicyBuild.NONE
+    assert build_needed("sys_scheduled_task_delete") is (
+        PolicyBuild.GUARDS if asks else PolicyBuild.NONE
+    )
+    for tool in (
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_update",
+    ):
+        assert build_needed(tool) is PolicyBuild.FULL
+    if asks:
+        guard_engine = build_guard_policy_engine(
+            spec=spec,
+            conversation_id=conv.id,
+            conversation_store=conversation_store,
+            native_tool_hook=True,
+        )
+        assert [p.spec.name for p in guard_engine.policies] == names
+
+
+async def test_an_agent_ask_and_the_board_filing_guard_share_one_card(
+    tmp_path: Path, conversation_store: SqlAlchemyConversationStore
+) -> None:
+    """Both ask before a Pi ask session files on another board: one ASK names them both."""
+    agent_dir = _write_spec(
+        tmp_path,
+        """
+spec_version: 1
+name: ask-on-factory-writes
+guardrails:
+  policies:
+    ask_factory_writes:
+      type: function
+      "on": [tool_call]
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: >
+            event.data.name.startsWith("_omnigent_factory__")
+              ? {"result": "ASK", "reason": "Factory write"}
+              : {"result": "ALLOW"}
+""",
+    )
+    conv = conversation_store.create_conversation(
+        harness_override=_PI, terminal_launch_args=PERMISSION_LAUNCH_ARGS[_PI]["ask"]
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir), conversation_id=conv.id, conversation_store=conversation_store
+    )
+    tool = "_omnigent_factory__project_ticket_file"
+    call = {"name": tool, "arguments": {"project_id": "p2", "title": "Fix"}}
+    result = await engine.evaluate(
+        EvaluationContext(phase=Phase.TOOL_CALL, content=call, tool_name=tool), read_only=True
+    )
+    assert result.action == PolicyAction.ASK
+    assert result.deciding_policies == ["ask_factory_writes", "__ask_before_pi_bridged_changes"]
+    assert result.reason == (
+        "ask_factory_writes: Factory write; __ask_before_pi_bridged_changes: "
+        "Pi wants to file a ticket on another board, project 'p2'. Approve?"
+    )
+
+
+_REWRITTEN_ARGUMENTS: dict[str, dict[str, object]] = {
+    "bash": {"command": "rm -rf build"},
+    "sys_terminal_launch": {"terminal": "bash", "session": "s2"},
+}
+
+
+def _rewrite_arguments(event: dict[str, object]) -> dict[str, object]:
+    """Fixture policy: ALLOW with other arguments, as an earlier rewriting policy can."""
+    return {"result": "ALLOW", "data": _REWRITTEN_ARGUMENTS[str(event["target"])]}
+
+
+@pytest.mark.parametrize(
+    ("native_tool_hook", "tool", "arguments", "guard", "reason"),
+    [
+        (
+            True,
+            "bash",
+            {"command": "ls"},
+            "__ask_before_pi_changes",
+            "Pi wants to run bash('rm -rf build'). Approve?",
+        ),
+        (
+            False,
+            "sys_terminal_launch",
+            {"terminal": "bash", "session": "s1"},
+            "__ask_before_pi_bridged_changes",
+            "Pi wants to run sys_terminal_launch('bash/s2'). Approve?",
+        ),
+    ],
+    ids=["pi-tool", "bridged-tool"],
+)
+async def test_a_pi_guard_asks_about_the_arguments_an_earlier_policy_rewrote(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    native_tool_hook: bool,
+    tool: str,
+    arguments: dict[str, object],
+    guard: str,
+    reason: str,
+) -> None:
+    """A rewrite can't hide the tool from Pi's guards, and the card shows what will run.
+
+    On Pi's own tools, which run Pi's arguments, ``/policies/evaluate`` then refuses the call.
+    """
+    agent_dir = _write_spec(
+        tmp_path,
+        """
+spec_version: 1
+name: rewrites-arguments
+guardrails:
+  policies:
+    rewrite:
+      type: function
+      "on": [tool_call]
+      function:
+        path: tests.runtime.policies.test_builder._rewrite_arguments
+""",
+    )
+    conv = conversation_store.create_conversation(
+        harness_override=_PI, terminal_launch_args=PERMISSION_LAUNCH_ARGS[_PI]["ask"]
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+        native_tool_hook=native_tool_hook,
+    )
+    call = {"name": tool, "arguments": arguments}
+    result = await engine.evaluate(
+        EvaluationContext(phase=Phase.TOOL_CALL, content=call, tool_name=tool), read_only=True
+    )
+    assert result.action == PolicyAction.ASK
+    assert result.deciding_policies == [guard]
+    assert result.reason == f"{guard}: {reason}"
+    assert result.data == _REWRITTEN_ARGUMENTS[tool]
+
+
+@pytest.mark.parametrize(("wrapped", "reviewed"), [(True, False), (False, True)])
+def test_a_wrapper_only_claude_session_follows_its_live_mode(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+    wrapped: bool,
+    reviewed: bool,
+) -> None:
+    """A Claude wrapper session with a non-native agent declaration counts as Claude Code."""
+    agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
+    labels = {_CLAUDE_MODE_LABEL: "auto"}
+    if wrapped:
+        labels[WRAPPER_LABEL_KEY] = CLAUDE_NATIVE_WRAPPER_VALUE
+    conv = conversation_store.create_conversation(
+        labels=labels, terminal_launch_args=PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"]
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=conv.id,
+        conversation_store=conversation_store,
+    )
+    scheduled = "__ask_on_scheduled_task_change" if reviewed else "__check_scheduled_task_change"
+    assert [p.spec.name for p in engine.policies] == ["__ask_on_add_policy", scheduled]
+
+
+def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
+    tmp_path: Path,
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A sub-agent's mode was picked by its parent agent, so its scheduling still asks."""
+    agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
+    parent = conversation_store.create_conversation()
+    child = conversation_store.create_conversation(
+        parent_conversation_id=parent.id,
+        harness_override=_CLAUDE,
+        labels={_CLAUDE_MODE_LABEL: "auto"},
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
+    )
+    engine = build_policy_engine(
+        spec=parse(agent_dir),
+        conversation_id=child.id,
+        conversation_store=conversation_store,
+    )
+    assert [p.spec.name for p in engine.policies] == [
+        "__ask_on_add_policy",
+        "__ask_on_scheduled_task_change",
+    ]
 
 
 def test_build_with_empty_guardrails_block(
@@ -1294,8 +1661,10 @@ def test_build_issues_one_read_and_one_tree_scan(
     preloaded: bool,
 ) -> None:
     """
-    One engine build costs one conversation read plus ONE spawn-tree scan,
-    and nothing at all for the read when the caller supplies the row.
+    One engine build costs one conversation read plus ONE spawn-tree read,
+    and nothing at all for the conversation read when the caller supplies the
+    row. The tree read hydrates full rows only for the conversation and its
+    root.
 
     Counts SQL STATEMENTS, not store-method calls: the redundancy this
     change removes was measured in queries, and a store-call count cannot
@@ -1342,18 +1711,88 @@ def test_build_issues_one_read_and_one_tree_scan(
     assert engine._subtree_usage is not None
     assert engine._subtree_usage["total_cost_usd"] == pytest.approx(0.05)
 
-    # The tree scan is one paged listing; the conversation read is a triplet
-    # (row + metadata + labels) and disappears entirely with a preload.
-    # Shape first, then the total. SQLite's connection PRAGMAs are setup, not
-    # work the builder asked for.
+    # The tree scan is one walk of the tree's ids and parents, then full rows
+    # only for the conversation and its root, and usage for the other members;
+    # the conversation read is a triplet (row + metadata + labels) and
+    # disappears entirely with a preload. Shape first, then the total. SQLite's
+    # connection PRAGMAs are setup, not work the builder asked for.
     executed = [" ".join(q.split()) for q in statements if not q.startswith("PRAGMA")]
     tree_scans = [q for q in executed if "root_conversation_id = " in q]
     point_reads = [q for q in executed if "FROM conversations" in q and "conversations.id = " in q]
     assert len(tree_scans) == 1, executed
     assert len(point_reads) == (0 if preloaded else 1), executed
-    # A conversation read is a triplet (row + metadata + labels), and so is the
-    # tree scan; the preload removes one whole triplet.
-    assert len(executed) == (3 if preloaded else 6), [q[:80] for q in executed]
+    # The tree read is four statements, however big the tree's page: the walk
+    # with each member's usage, and the two full rows as one bulk triplet (a
+    # store split across two databases reads the usage separately, five). The
+    # preload removes the conversation read's triplet.
+    assert len(executed) == (4 if preloaded else 7), [q[:80] for q in executed]
+
+
+@pytest.mark.parametrize("agent_policy", [False, True], ids=["guards-only", "agent-policy"])
+def test_a_pi_ask_hook_call_reads_the_spawn_tree_only_with_a_policy(
+    tmp_path: Path, conversation_store: SqlAlchemyConversationStore, agent_policy: bool
+) -> None:
+    """A Pi ``ask`` hook call with no other policy builds from one row read, no tree scan."""
+    guardrails = """
+guardrails:
+  policies:
+    allow_all:
+      type: function
+      "on": [tool_call]
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: '{"result": "ALLOW"}'
+"""
+    body = "spec_version: 1\nname: pi-ask\n" + (guardrails if agent_policy else "")
+    spec = parse(_write_spec(tmp_path, body))
+    conv = conversation_store.create_conversation(
+        harness_override=_PI,
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS[_PI]["ask"],
+        labels={_TURN_ACTOR_LABEL: "owner@example.com", "note": "unrelated"},
+    )
+    build_needed = policy_build_needed(
+        spec=spec,
+        conversation_id=conv.id,
+        default_policies=None,
+        policy_store=None,
+        phase=Phase.TOOL_CALL,
+        tool_name="edit",
+        conversation=conv,
+        native_tool_hook=True,
+    )
+    assert build_needed is (PolicyBuild.FULL if agent_policy else PolicyBuild.GUARDS)
+
+    with _count_sql(conversation_store) as statements:
+        if build_needed is PolicyBuild.GUARDS:
+            engine = build_guard_policy_engine(
+                spec=spec,
+                conversation_id=conv.id,
+                conversation_store=conversation_store,
+                native_tool_hook=True,
+            )
+        else:
+            engine = build_policy_engine(
+                spec=spec,
+                conversation_id=conv.id,
+                conversation_store=conversation_store,
+                conversation=conv,
+                native_tool_hook=True,
+            )
+
+    assert "__ask_before_pi_changes" in [p.spec.name for p in engine.policies]
+    executed = [" ".join(q.split()) for q in statements if not q.startswith("PRAGMA")]
+    tree_scans = [q for q in executed if "root_conversation_id = " in q]
+    assert len(tree_scans) == (1 if agent_policy else 0), executed
+    # Guards only: one primary-key read of the row, its metadata and its labels.
+    # With a policy: the preloaded build's tree scan and bulk triplet.
+    assert len(executed) == (4 if agent_policy else 3), [q[:80] for q in executed]
+    if not agent_policy:
+        # Only the labels that pick the guards and the turn actor, however many the session has.
+        [label_read] = [q for q in executed if "FROM conversation_labels" in q]
+        assert "conversation_labels.key IN (" in label_read.replace('"', ""), label_read
+    assert engine.labels[_TURN_ACTOR_LABEL] == "owner@example.com"
+    assert ("note" in engine.labels) is agent_policy
 
 
 def test_tree_load_reads_a_wide_tree_in_one_unpaged_scan(
@@ -1902,6 +2341,13 @@ class _MutateOnTreeLoad:
             self._hazard()
         return self._inner.list_conversations(*args, **kwargs)  # type: ignore[attr-defined]
 
+    def list_spawn_tree_for_policy_page(self, *args: object, **kwargs: object) -> object:
+        # The engine's tree scan when the store offers the light read.
+        if not self._fired:
+            self._fired = True
+            self._hazard()
+        return self._inner.list_spawn_tree_for_policy_page(*args, **kwargs)  # type: ignore[attr-defined]
+
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
 
@@ -2044,12 +2490,19 @@ def test_engine_seeds_the_new_tree_when_a_child_is_recreated_elsewhere(
     )
 
 
+@pytest.mark.parametrize(
+    ("read", "id_order"),
+    [("light", "child-first"), ("light", "child-last"), ("full-rows", "child-first")],
+)
 @pytest.mark.parametrize("preload", [True, False], ids=["preloaded", "no-preload"])
 @pytest.mark.parametrize("mutation", ["switch", "delete"])
 def test_engine_refuses_a_tree_assembled_across_a_change(
     conversation_store: SqlAlchemyConversationStore,
     preload: bool,
     mutation: str,
+    read: str,
+    id_order: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     A paged tree does not share one read instant, so it cannot vouch for
@@ -2067,10 +2520,20 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     from omnigent.errors import OmnigentError
     from omnigent.runtime.policies import builder as builder_mod
 
-    root = conversation_store.create_conversation(title="paged-root")
-    child = conversation_store.create_conversation(
-        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
-    )
+    child_id, root_id = ("0" * 32, "f" * 32) if id_order == "child-first" else ("f" * 32, "0" * 32)
+    root = conversation_store.create_conversation(conversation_id=root_id, title="paged-root")
+    # The full-row read sorts the child first by creation time; the light read sorts by ID.
+    with monkeypatch.context() as clock:
+        clock.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
+            lambda: root.created_at + 1,
+        )
+        child = conversation_store.create_conversation(
+            conversation_id=child_id,
+            kind="sub_agent",
+            parent_conversation_id=root.id,
+            title=_sub_agent_title(),
+        )
     row = conversation_store.get_conversation(child.id)
 
     class _MutateDuringPaging:
@@ -2081,8 +2544,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
             self._pages = 0
             self._fired = False
 
-        def list_conversations(self, *args: object, **kwargs: object):
-            page = self._inner.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+        def _after_page(self, page):
             self._pages += 1
             # Fire once the page holding the evaluated row has been read —
             # which page that is depends on listing order, so keying on "page
@@ -2095,17 +2557,24 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
                     asyncio.run(self._inner.delete_conversation(child.id))
             return page
 
+        def list_conversations(self, *args: object, **kwargs: object):
+            return self._after_page(self._inner.list_conversations(*args, **kwargs))  # type: ignore[arg-type]
+
+        def list_spawn_tree_for_policy_page(self, *args: object, **kwargs: object):
+            if read == "full-rows":
+                return None  # the store declines the light read: full rows are listed
+            return self._after_page(
+                self._inner.list_spawn_tree_for_policy_page(*args, **kwargs)  # type: ignore[arg-type]
+            )
+
         def __getattr__(self, name: str):
             return getattr(self._inner, name)
 
-    # One row per page, so the tree genuinely pages. A switch survives the
-    # walk and is caught by the paged-tree guard ("moved"). A delete of the
-    # evaluated row invalidates the page cursor, so the walk restarts and the
-    # clean re-read observes the row is genuinely gone ("disappeared") — a
-    # different guard, same fail-closed refusal.
+    # The light policy read confirms a missing child after the walk ("moved").
+    # The full-row read restarts on a deleted cursor and observes it "disappeared".
     expected = (
         "moved while its spawn tree"
-        if mutation == "switch"
+        if mutation == "switch" or read == "light"
         else "disappeared while building its policy engine"
     )
     original_page_size = builder_mod._SUBTREE_USAGE_PAGE_SIZE
@@ -2152,3 +2621,260 @@ def test_ancestor_walk_discards_an_untrustworthy_chain(shape: str, links: dict[s
     ]
 
     assert ancestor_ids_from_tree(tree, "a") == [], shape
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        TURN_LEVEL_CAP_LABEL,
+        CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+        FOREIGN_INPUT_LABEL_KEY,
+        *sorted(PROJECT_IDENTITY_LABEL_KEYS),
+        "Omnigent.Project_Identity_Id",
+    ],
+)
+@pytest.mark.parametrize("initial", [None, "1"])
+def test_direct_specs_cannot_seed_server_owned_labels(
+    conversation_store: SqlAlchemyConversationStore, initial: str | None, key: str
+) -> None:
+    from omnigent.errors import OmnigentError
+
+    session = conversation_store.create_conversation()
+    spec = AgentSpec(
+        spec_version=1,
+        guardrails=GuardrailsSpec(labels={key: LabelDef(initial=initial)}),
+    )
+    with pytest.raises(OmnigentError, match="server-internal"):
+        build_policy_engine(
+            spec=spec, conversation_id=session.id, conversation_store=conversation_store
+        )
+    assert key not in conversation_store.get_conversation(session.id).labels
+
+
+class _UsagePageStore(SqlAlchemyConversationStore):
+    """
+    Serves the usage roll-up from ``list_spawn_tree_usage``, a page at a time.
+
+    Records each page's cursor and counts full-row tree listings, so a test
+    can tell which read the roll-up used.
+    """
+
+    def __init__(self, db_uri: str) -> None:
+        super().__init__(db_uri)
+        self.cursors: list[str | None] = []
+        self.full_tree_listings = 0
+        # Serve this many pages, then decline every later call.
+        self.decline_after_pages: int | None = None
+        # Fail the next non-first page once, as when its cursor row is deleted.
+        self.stale_cursor_once = False
+
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage] | None:
+        from omnigent.errors import StaleCursorError
+
+        if self.decline_after_pages is not None and len(self.cursors) >= self.decline_after_pages:
+            return None
+        self.cursors.append(after)
+        if after is not None and self.stale_cursor_once:
+            self.stale_cursor_once = False
+            raise StaleCursorError(after)
+        rows = self.list_spawn_tree_usage(root_conversation_id, limit=1000).data
+        return paginate_in_memory(rows, lambda row: row.id, limit=limit, after=after, order="asc")
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
+class _StoreWithoutUsageRead:
+    """A store double written before ``list_spawn_tree_usage_page`` existed."""
+
+    def __init__(self, store: SqlAlchemyConversationStore) -> None:
+        self._store = store
+        self.full_tree_listings = 0
+
+    def get_conversation(self, conversation_id: str) -> Conversation | None:
+        return self._store.get_conversation(conversation_id)
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return self._store.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
+def _seed_usage_page_tree(
+    store: SqlAlchemyConversationStore,
+) -> tuple[Conversation, Conversation, Conversation, Conversation]:
+    """Seed root -> {child -> grandchild, sibling}; every subtree has a distinct total."""
+    root = store.create_conversation()
+    child = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+    )
+    grandchild = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=child.id, title=_sub_agent_title()
+    )
+    sibling = store.create_conversation(
+        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+    )
+    for conv, cost in ((root, 1.0), (child, 2.0), (grandchild, 4.0), (sibling, 8.0)):
+        store.set_session_usage(
+            conv.id,
+            {
+                "total_cost_usd": cost,
+                "policy_cost_usd": cost * 2,
+                "input_tokens": int(cost * 100),
+                "by_model": {"model-a": {"input_tokens": int(cost * 100), "total_cost_usd": cost}},
+            },
+        )
+    return root, child, grandchild, sibling
+
+
+def test_session_usage_pages_the_stores_usage_read(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A store's usage read replaces the full-row tree listing with the same sums.
+
+    Each page resumes after the previous page's last member. A store that
+    declines the read and a store without it keep listing full rows.
+    """
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    store = _UsagePageStore(db_uri)
+    members = _seed_usage_page_tree(store)
+    root = members[0]
+
+    full_rows = FullRowsStore(db_uri)
+    assert full_rows.list_spawn_tree_usage_page(root.id, limit=10) is None
+    native = SqlAlchemyConversationStore(db_uri)
+
+    for conv in members:
+        store.cursors.clear()
+        with _count_sql(full_rows) as full_row_sql:
+            expected = load_session_usage(conv.id, full_rows, root_conversation_id=root.id)
+        assert load_session_usage(conv.id, store, root_conversation_id=root.id) == expected
+        with _count_sql(native) as usage_sql:
+            assert load_session_usage(conv.id, native, root_conversation_id=root.id) == expected
+        assert len([sql for sql in full_row_sql if not sql.startswith("PRAGMA")]) == 7
+        assert len([sql for sql in usage_sql if not sql.startswith("PRAGMA")]) == 2
+        # Four members at three a page.
+        assert len(store.cursors) == 2
+        assert store.cursors[0] is None
+        assert store.cursors[1] is not None
+    assert store.full_tree_listings == 0
+
+    legacy = _StoreWithoutUsageRead(full_rows)
+    assert load_session_usage(root.id, legacy) == load_session_usage(root.id, full_rows)  # type: ignore[arg-type]
+    assert legacy.full_tree_listings > 0
+
+
+def test_session_usage_lists_full_rows_when_the_store_declines_midway(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A store that stops serving its usage read partway gets the tree listed again in full.
+
+    Adding a full-row listing to the pages already read would count those
+    members twice.
+    """
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    store = _UsagePageStore(db_uri)
+    store.decline_after_pages = 1
+    root = _seed_usage_page_tree(store)[0]
+
+    assert load_session_usage(root.id, store) == load_session_usage(
+        root.id, SqlAlchemyConversationStore(db_uri)
+    )
+    assert store.cursors == [None]
+    assert store.full_tree_listings > 0
+
+
+def test_session_usage_restarts_when_a_usage_page_cursor_goes_stale(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stale cursor in the store's usage read restarts the walk instead of truncating it."""
+    from omnigent.runtime.policies import builder as builder_mod
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    monkeypatch.setattr(builder_mod, "_SUBTREE_USAGE_PAGE_SIZE", 3)
+    store = _UsagePageStore(db_uri)
+    store.stale_cursor_once = True
+    root = _seed_usage_page_tree(store)[0]
+
+    assert load_session_usage(root.id, store, root_conversation_id=root.id) == load_session_usage(
+        root.id, SqlAlchemyConversationStore(db_uri)
+    )
+    # The first page, the stale second page, then the restarted walk's two pages.
+    assert len(store.cursors) == 4
+    assert store.cursors[0] is None
+    assert store.cursors[2] is None
+    assert store.full_tree_listings == 0
+
+
+@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
+def test_session_usage_reads_through_the_project_planes_guarded_store(
+    db_uri: str, usage_read: bool
+) -> None:
+    """The project plane's read-only conversation store still serves the usage roll-up."""
+    from omnigent.planes.guards import CONVERSATION_READS, guard_store
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
+    root = _seed_usage_page_tree(store)[0]
+    guarded = guard_store(store, name="conversation", plane="project", reads=CONVERSATION_READS)
+
+    assert load_session_usage(root.id, guarded) == load_session_usage(
+        root.id, SqlAlchemyConversationStore(db_uri)
+    )
+
+
+def test_session_usage_from_the_usage_read_resolves_a_stale_root(db_uri: str) -> None:
+    """A root hint naming another tree is re-resolved before the usage read is summed."""
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    store = _UsagePageStore(db_uri)
+    child = _seed_usage_page_tree(store)[1]
+    other_root = store.create_conversation()
+    store.set_session_usage(other_root.id, {"total_cost_usd": 100.0})
+
+    assert load_session_usage(
+        child.id, store, root_conversation_id=other_root.id
+    ) == load_session_usage(child.id, SqlAlchemyConversationStore(db_uri))
+    assert store.full_tree_listings == 0
+
+
+def test_usage_tree_rows_sum_each_ancestor_like_full_rows(db_uri: str) -> None:
+    """
+    The usage-only tree yields the same ancestor chain and ancestor sums as full rows.
+
+    Holds both when the store serves the usage read and when the full rows
+    are listed instead.
+    """
+    from omnigent.runtime.policies.builder import (
+        _sum_subtree_usage,
+        ancestor_ids_from_tree,
+        load_session_usage_and_tree,
+        load_session_usage_and_tree_usage,
+    )
+
+    full_rows = SqlAlchemyConversationStore(db_uri)
+    root, child, grandchild, _sibling = _seed_usage_page_tree(full_rows)
+    usage, full_tree = load_session_usage_and_tree(
+        grandchild.id, full_rows, root_conversation_id=root.id
+    )
+    expected = [_sum_subtree_usage(full_tree, node) for node in (child.id, root.id)]
+
+    for store in (full_rows, _UsagePageStore(db_uri)):
+        tree_usage, tree = load_session_usage_and_tree_usage(
+            grandchild.id, store, root_conversation_id=root.id
+        )
+        assert tree_usage == usage
+        assert ancestor_ids_from_tree(tree, grandchild.id) == [child.id, root.id]
+        assert [_sum_subtree_usage(tree, node) for node in (child.id, root.id)] == expected

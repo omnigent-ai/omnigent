@@ -10,7 +10,7 @@ import {
   useWorkspaceChangedFiles,
   useWorkspaceEnvironment,
 } from "@/hooks/useWorkspaceChangedFiles";
-import { isEditorLevel } from "@/lib/permissionsApi";
+import { canCommentLevel } from "@/lib/permissionsApi";
 
 const NO_CHANGED_FILES: readonly WorkspaceChangedFile[] = [];
 
@@ -19,17 +19,21 @@ export function useWorkspaceResources({
   sessionId,
   permissionLevel,
   shareWorkspaceFiles,
+  workspace,
   terminalFirst = false,
   terminalPending = false,
 }: {
   sessionId: string | undefined;
   permissionLevel: number | null;
   shareWorkspaceFiles?: boolean;
+  /** The session's bound workspace, which chat links fall back to before the environment answers. */
+  workspace?: string | null;
   terminalFirst?: boolean;
   terminalPending?: boolean;
 }) {
-  // View grants don't include files. Unknown levels stay permissive; the server enforces access.
-  const canBrowseWorkspace = isEditorLevel(permissionLevel) || shareWorkspaceFiles === true;
+  // Comment and up always browse files; Read only when the owner shares them.
+  // Unknown levels stay permissive; the server enforces access.
+  const canBrowseWorkspace = canCommentLevel(permissionLevel) || shareWorkspaceFiles === true;
   const environmentQuery = useWorkspaceEnvironment(sessionId, { enabled: canBrowseWorkspace });
   const changedFiles = useWorkspaceChangedFiles(sessionId, { enabled: canBrowseWorkspace });
   const changedPaths = useMemo(
@@ -47,6 +51,9 @@ export function useWorkspaceResources({
   return {
     canBrowseWorkspace,
     environmentQuery,
+    // Until the environment answers (an asleep host), the server reports the bound workspace as root.
+    pendingWorkspaceRoot:
+      canBrowseWorkspace && !environmentQuery.data && workspace?.startsWith("/") ? workspace : null,
     showFilesPanel: canBrowseWorkspace && environmentQuery.data?.available !== false,
     changedCount: changedFiles.data?.data.length ?? 0,
     changedFiles: changedFiles.data?.data ?? NO_CHANGED_FILES,

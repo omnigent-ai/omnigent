@@ -96,7 +96,7 @@ def test_pi_launch_waits_for_its_input_ready_marker(tmp_path: Path, monkeypatch,
 
     if startup in ("ready", "model-after-link"):
         try:
-            launched, server, conversation = journey._launch_pi(env)
+            launched, server, conversation = journey._launch_pi(env, "http://127.0.0.1:6767")
             assert launched is child and conversation == session
             assert server == "http://127.0.0.1:6767"
             assert marker.is_file() and len(drained) == 2
@@ -106,7 +106,7 @@ def test_pi_launch_waits_for_its_input_ready_marker(tmp_path: Path, monkeypatch,
     else:
         expected = journey.pexpect.EOF if startup == "exit" else AssertionError
         with pytest.raises(expected) as failure:
-            journey._launch_pi(env)
+            journey._launch_pi(env, "http://127.0.0.1:6767")
         assert stopped == [child] and child.logfile_read.closed
         if startup == "wrong-session":
             assert 1 <= clock.now <= 1.1, "readiness reset the original launch budget"

@@ -35,6 +35,8 @@ export interface MessageItem extends BaseItem {
   /** Explicit user action, possibly server-expanded skill instructions.
    * Independent of is_meta; client-settable by convention, not a trust signal. */
   user_authored?: boolean;
+  /** Message source, e.g. `"loop"`; used for display and pending-input reconciliation. */
+  origin?: string;
   /** Hidden durable context such as injected skill instructions. */
   is_meta?: boolean;
   /** Assistant-only marker for durable partial text from an interrupted turn. */
@@ -68,6 +70,7 @@ export interface FunctionCallOutputItem extends BaseItem {
   type: "function_call_output";
   call_id: string;
   output: string;
+  cancelled?: boolean;
 }
 
 /**

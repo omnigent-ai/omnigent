@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
 from unittest.mock import Mock, sentinel
@@ -171,6 +173,28 @@ def test_set_remote_routing_available_before_first_caps_read(
     assert runtime.get_caps().remote_routing_available is True
     runtime.set_remote_routing_available(False)
     assert runtime.get_caps().remote_routing_available is False
+
+
+def test_runner_caps_path_imports_no_db() -> None:
+    """Session init builds default caps on the runner's event loop.
+
+    That path must stay import-light: pulling the server's smart-routing or
+    db modules would drag SQLAlchemy into every runner process — including
+    deployments that never enable smart routing — and stall session init.
+    Runs in a subprocess so the check observes a pristine interpreter.
+    """
+    code = (
+        "from omnigent.runtime import get_caps, set_remote_routing_available; "
+        "get_caps(); "
+        "set_remote_routing_available(True); "
+        "import sys; "
+        "heavy = [m for m in sys.modules "
+        "if m == 'sqlalchemy' or m.startswith('sqlalchemy.') "
+        "or m == 'omnigent.db' or m.startswith('omnigent.db.') "
+        "or m.startswith('omnigent.server')]; "
+        "assert not heavy, f'runner caps path imported {heavy}'"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_runtime_caps_default_value() -> None:

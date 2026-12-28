@@ -71,14 +71,19 @@ _INDEX_NOTE = (
 
 _SEARCH_TOOLS = "memory_search, memory_get, memory_list, memory_write and memory_delete"
 _PATH_TOOLS = "memory_get, memory_list, memory_write and memory_delete"
+_WHEN_TO_RECALL = (
+    "- Consult memory when the user asks you to recall something or when their "
+    "preferences, earlier work, or project decisions could change the answer. A "
+    "question like 'Where did we leave off?' is enough. Skip the lookup for "
+    "self-contained questions. If the user asks you to ignore memory, leave it out.\n"
+)
 _SEARCH_FIRST = (
-    "- Search it before starting non-trivial work, and whenever the user refers to "
-    "something from the past.\n"
+    "- If a path in the index matches the task, read it with memory_get. Otherwise "
+    "use memory_search with the project, topic, or decision you need.\n"
 )
 _CHECK_FIRST = (
-    "- Check the saved memories below before starting non-trivial work, and whenever "
-    "the user refers to something from the past; memory_list lists the paths under a "
-    "prefix.\n"
+    "- If a path in the index matches the task, read it with memory_get. Otherwise "
+    "use memory_list under the relevant prefix, then read the matching entry.\n"
 )
 _GUIDANCE_RULES = (
     "- Save what a later session could not work out on its own, with memory_write, "
@@ -92,6 +97,8 @@ _GUIDANCE_RULES = (
     "dashboard or an issue tracker.\n"
     "- Don't save what the code, its git history or the repository's instruction files "
     "already say, and never save secrets, credentials or one-off task details.\n"
+    "- When the user asks you to remember something or corrects a saved fact, use "
+    "memory_write. When they ask you to forget it, use memory_delete.\n"
     "- Before saving, check whether a memory already covers it; if one does, read it and "
     "update it instead of adding a near-duplicate. Give every memory a one-line "
     "description: it is listed when sessions start. Delete memories that turn out to be "
@@ -120,6 +127,7 @@ def memory_guidance(*, search: bool, project: str | None = None) -> str:
         "You have long-term memory that persists across sessions and is shared by every "
         f"harness and model the user works with. Use it through "
         f"{_SEARCH_TOOLS if search else _PATH_TOOLS}.\n"
+        + _WHEN_TO_RECALL
         + (_SEARCH_FIRST if search else _CHECK_FIRST)
         + _GUIDANCE_RULES
         + project_line
@@ -371,9 +379,7 @@ _CLAUDE_INDEX_NAME = "MEMORY.md"
 # Caps that keep the count cheap on a large or unusual config dir.
 _CLAUDE_PROJECTS_SCAN_LIMIT = 500
 _CLAUDE_ENTRIES_SCAN_LIMIT = 1000
-# Codex keeps its notes in <Codex home>/memories/: MEMORY.md holds them and
-# memory_summary.md is the digest Codex loads into its prompt.
-_CODEX_MEMORY_DIR_NAME = "memories"
+_CODEX_MEMORY_DIRS = ("memories", "memories_v2")
 _CODEX_NOTE_NAMES = ("MEMORY.md", "memory_summary.md")
 # A slow disk must not delay a harness launch.
 _IMPORT_COUNT_SECONDS = 2.0
@@ -393,7 +399,7 @@ _CLAUDE_MEMORY_IMPORT_NOTE = (
 _CODEX_MEMORY_IMPORT_NOTE = (
     "## Codex's own memory\n"
     "Codex's own memory is off in this session because Omnigent memory is on, so its notes "
-    "are not loaded here. They are still on this machine under {directory}. " + _IMPORT_OFFER_ASK
+    "are not loaded here. Check {directories} for notes on this machine. " + _IMPORT_OFFER_ASK
 )
 
 
@@ -459,17 +465,20 @@ def count_codex_memory_notes(codex_home: Path) -> int:
     """
     Count Codex's note files under *codex_home* without reading them.
 
-    Only the two files Codex's notes end up in count. The rest of the directory
-    is the working material Codex distilled them from.
-
     :param codex_home: A Codex home, e.g. ``Path("/home/me/.codex")``.
-    :returns: How many of ``MEMORY.md`` and ``memory_summary.md`` hold text.
+    :returns: The number of nonempty memory files, including v2 ad-hoc notes.
     :raises OSError: When the memory directory exists but cannot be read.
     """
     count = 0
-    for name in _CODEX_NOTE_NAMES:
+    summaries = (
+        codex_home / directory / name
+        for directory in _CODEX_MEMORY_DIRS
+        for name in _CODEX_NOTE_NAMES
+    )
+    ad_hoc_notes = (codex_home / "memories_v2/extensions/ad_hoc/notes").glob("*.md")
+    for path in itertools.chain(summaries, ad_hoc_notes):
         try:
-            status = (codex_home / _CODEX_MEMORY_DIR_NAME / name).stat()
+            status = path.stat()
         except (FileNotFoundError, NotADirectoryError):
             continue
         if stat.S_ISREG(status.st_mode) and status.st_size > 0:
@@ -579,7 +588,7 @@ async def codex_memory_import_note(codex_home: Path) -> str | None:
 
     :param codex_home: The user's Codex home, e.g. ``Path("/home/me/.codex")``,
         not a session's private one.
-    :returns: Launch instructions naming the notes' directory, or ``None``.
+    :returns: Launch instructions naming the memory directories, or ``None``.
     """
     try:
         count = await _notes_to_offer("codex", codex_home, count_codex_memory_notes)
@@ -589,5 +598,8 @@ async def codex_memory_import_note(codex_home: Path) -> str | None:
     if not count:
         return None
     return _CODEX_MEMORY_IMPORT_NOTE.format(
-        directory=json.dumps(str(codex_home / _CODEX_MEMORY_DIR_NAME), ensure_ascii=False)
+        directories=" and ".join(
+            json.dumps(str(codex_home / directory), ensure_ascii=False)
+            for directory in _CODEX_MEMORY_DIRS
+        )
     )

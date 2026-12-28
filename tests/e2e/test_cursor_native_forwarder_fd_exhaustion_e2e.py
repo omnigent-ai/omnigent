@@ -258,7 +258,7 @@ def emfile_server() -> Iterator[str]:
                 resp = httpx.get(f"{base_url}/health", timeout=2.0)
                 if resp.status_code == 200:
                     break
-            except (httpx.ConnectError, httpx.ReadError):
+            except httpx.TransportError:
                 pass
             time.sleep(0.2)
         else:
@@ -299,7 +299,10 @@ def emfile_session_id(emfile_server: str) -> str:
 
 
 async def test_fd_exhaustion_polls_do_not_emit_error_signature_and_mirror_recovers(
-    emfile_server: str, emfile_session_id: str, tmp_path: Path
+    emfile_server: str,
+    emfile_session_id: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """fd exhaustion during store polling must not emit the per-poll ERROR signature.
 
@@ -312,6 +315,8 @@ async def test_fd_exhaustion_polls_do_not_emit_error_signature_and_mirror_recove
     exact signature tracked by the ticket.
     """
     from omnigent.harnesses.cursor_native import forwarder as fwd
+
+    monkeypatch.setattr(fwd, "_cursor_chats_root", lambda: tmp_path / "chats")
 
     capture = _RecordCapture()
     fwd_logger = logging.getLogger("omnigent.harnesses.cursor_native.forwarder")

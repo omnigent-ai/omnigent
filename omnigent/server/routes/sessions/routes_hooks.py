@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import itertools
 import json
 import math
+import os
+import re
+import time
 import weakref
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import PurePosixPath
 from typing import Any, NamedTuple
+from urllib.parse import urlsplit
 
 from fastapi import (
     APIRouter,
@@ -17,6 +25,7 @@ from fastapi import (
 )
 from fastapi.responses import Response
 
+from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Conversation
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
@@ -27,7 +36,8 @@ from omnigent.native.native_coding_agents import (
 )
 from omnigent.native.policy_allow_cache import ALLOW_CACHE_FIELD, MAX_ALLOW_CACHE_SECONDS
 from omnigent.pi_extension_ui import timeout_seconds, to_elicitation_params, to_ui_response
-from omnigent.runner.routing import RunnerRouter
+from omnigent.policies.types import EvaluationContext, PolicyResult
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter, routing_host_session
 from omnigent.runtime import (
     get_agent_cache,
     get_caps,
@@ -38,8 +48,11 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.runtime.caps import RuntimeCaps
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
 from omnigent.runtime.policies.builder import (
-    any_policies_apply,
+    ASK_BEFORE_PI_CHANGES_POLICY,
+    PolicyBuild,
+    build_guard_policy_engine,
     build_policy_engine,
+    policy_build_needed,
     policy_specs_cache_age,
 )
 from omnigent.runtime.policies.engine import PolicyEngine
@@ -48,6 +61,7 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_registry,
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
+    _HarnessElicitationEffects,
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
@@ -55,6 +69,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
     AuthProvider,
+    level_satisfies,
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._auth_helpers import (
@@ -66,7 +81,10 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._auth_helpers import (
     require_access_and_level as _require_access_and_level,
 )
-from omnigent.server.routes._codex_elicitation import parse_codex_elicitation_request
+from omnigent.server.routes._codex_elicitation import (
+    _json_preview,
+    parse_codex_elicitation_request,
+)
 from omnigent.server.routes._content_type import (
     require_json_content_type,
 )
@@ -81,6 +99,7 @@ from omnigent.server.routes._sessions.common import (
     set_server_runner_router,
 )
 from omnigent.server.routes._sessions.helpers import (
+    CWD_PLACED_TOOLS,
     _allow_all_edits_eligible,
     _allow_auto_mode_eligible,
     _allow_remember_eligible,
@@ -99,14 +118,18 @@ from omnigent.server.routes._sessions.helpers import (
 )
 from omnigent.server.routes._sessions.orchestration import (
     _hold_native_ask_gate,
+    _join_parked_harness_elicitation,
+    _native_ask_elicitation_params,
+    _open_parked_harness_elicitation,
     _publish_and_wait_for_harness_elicitation,
-    _spawn_gateway_backed,
     _spawn_native_blocked_notice_forward,
+    _spawn_routing_backing,
 )
 from omnigent.server.schemas import (
     ElicitationRequestParams,
 )
 from omnigent.spec.types import (
+    DEFAULT_ASK_TIMEOUT,
     Phase,
     PolicyAction,
 )
@@ -119,9 +142,181 @@ from omnigent.stores.policy_store import PolicyStore
 #: a card's glyph and name from the ``<vendor>_native_`` prefix.
 _NATIVE_POLICY_VENDORS: dict[str, str] = {"antigravity": "agy"}
 
+# Configuration paths covered by the Claude-native edit guard.
+_CLAUDE_CONFIG_EDIT_DIRS = frozenset({"agents", "skills", "commands", "hooks", "output-styles"})
+_CLAUDE_MCP_SERVER_FILES = frozenset({".mcp.json", ".claude.json"})
+# A config-edit card waits this long, then resolves to a deny. The usual day-long wait
+# ends in Claude's TUI prompt, which an unattended run never answers.
+_CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S = 600.0
+# The antigravity bridge's ids: "elicit_agy_" + 32 hex chars.
+_ANTIGRAVITY_ELICITATION_ID_RE = re.compile(r"^elicit_agy_[0-9a-f]{32}$")
+_UNANSWERED_CONFIG_EDIT_DENIAL = (
+    "Editing Claude Code configuration needs a person's approval, and nobody answered "
+    "within 10 minutes. The file was not changed."
+)
+# Each config-edit card's deadline (``time.monotonic()``), by session and then elicitation
+# id, set when the id first parks. The hook re-POSTs the same id after every held poll
+# (330 s) and a gateway cuts an idle poll at 300 s, so a per-POST timeout restarts on each
+# retry and never fires. Lookups are keyed; expiration is bounded and incremental (see
+# :func:`_config_edit_card_deadline`), so no request scans the workspace's retained cards.
+_config_edit_card_deadlines: WorkspaceScopedCache[str, dict[str, float]] = WorkspaceScopedCache()
+# Retained deadlines per session. At the cap that session's new card denies at once instead
+# of evicting, because eviction could hand a still-retrying card a fresh deadline.
+_MAX_CONFIG_EDIT_CARD_DEADLINES = 64
+# Sessions with retained deadlines per workspace. At the cap a new session's card still
+# parks with the whole timeout but isn't retained, so other sessions never lose capacity.
+_MAX_CONFIG_EDIT_DEADLINE_SESSIONS = 1024
+# Oldest retained entries examined per insert; every deadline is its insert time plus the
+# same timeout, so insertion order tracks deadline order and the first non-stale entry
+# means the rest are newer.
+_CONFIG_EDIT_DEADLINE_CHECKS_PER_INSERT = 8
+# asyncio may end a wait up to its clock resolution before the timeout.
+_CONFIG_EDIT_DEADLINE_SLACK_S = 0.05
+
+
+def _drop_stale_config_edit_deadlines(cards: dict[str, float], stale_before: float) -> None:
+    """Drop up to the per-insert budget of ``cards``' oldest deadlines before ``stale_before``."""
+    for oldest in list(itertools.islice(cards, _CONFIG_EDIT_DEADLINE_CHECKS_PER_INSERT)):
+        if cards[oldest] >= stale_before:
+            break
+        del cards[oldest]
+
+
+def _drop_stale_config_edit_sessions(stale_before: float) -> None:
+    """Drop up to the per-insert budget of the oldest sessions with no live deadline left."""
+    oldest_sessions = itertools.islice(
+        _config_edit_card_deadlines, _CONFIG_EDIT_DEADLINE_CHECKS_PER_INSERT
+    )
+    for oldest in list(oldest_sessions):
+        cards = _config_edit_card_deadlines[oldest]
+        # The newest deadline is last; a session is stale once its newest one is.
+        if cards and cards[next(reversed(cards))] >= stale_before:
+            break
+        del _config_edit_card_deadlines[oldest]
+
+
+def _config_edit_card_deadline(session_id: str, elicitation_id: str | None) -> float:
+    """
+    The ``time.monotonic()`` deadline of a config-edit card, started on its first park.
+
+    Only this key's own entry is read. On a miss, at most
+    :data:`_CONFIG_EDIT_DEADLINE_CHECKS_PER_INSERT` of the session's oldest retained
+    entries are checked for staleness — a card whose deadline is older than the hook's
+    day-long retry budget has no caller left, and entries past their 10-minute deadline
+    are deliberately kept so a late retry is still denied at once rather than handed a
+    fresh window. Capacity is per session: at :data:`_MAX_CONFIG_EDIT_CARD_DEADLINES`
+    that session's new card fails closed with an already-passed deadline, and another
+    session is unaffected. When :data:`_MAX_CONFIG_EDIT_DEADLINE_SESSIONS` sessions are
+    retained, a new session's card gets the whole timeout without being retained.
+
+    :param session_id: Session the prompt is for, e.g. ``"conv_abc123"``.
+    :param elicitation_id: The hook's stable per-prompt id, e.g.
+        ``"elicit_claude_0f3a..."``; ``None`` (no id to re-attach by) gives this POST
+        the whole timeout.
+    :returns: When the card resolves to a deny; a value at or before ``now`` denies at once.
+    """
+    from omnigent.server.routes import sessions as _sf
+
+    now = time.monotonic()
+    deadline = now + _CLAUDE_CONFIG_EDIT_CARD_TIMEOUT_S
+    if elicitation_id is None:
+        return deadline
+    cards = _config_edit_card_deadlines.get(session_id)
+    if cards is not None:
+        cached = cards.get(elicitation_id)
+        if cached is not None:
+            return cached
+    # A hook gives up within its day-long budget, so an older deadline has no caller left.
+    stale_before = now - _sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S
+    if cards is None:
+        _drop_stale_config_edit_sessions(stale_before)
+        if len(_config_edit_card_deadlines) >= _MAX_CONFIG_EDIT_DEADLINE_SESSIONS:
+            return deadline
+        cards = {}
+        _config_edit_card_deadlines[session_id] = cards
+    _drop_stale_config_edit_deadlines(cards, stale_before)
+    if len(cards) >= _MAX_CONFIG_EDIT_CARD_DEADLINES:
+        # Cap pressure denies this session's card now; evicting could reset a retained clock.
+        return now
+    cards[elicitation_id] = deadline
+    return deadline
+
+
+def _forget_config_edit_card_deadline(session_id: str, elicitation_id: str) -> None:
+    """Drop an answered card's deadline, and its session's entry once that is empty."""
+    cards = _config_edit_card_deadlines.get(session_id)
+    if cards is None:
+        return
+    cards.pop(elicitation_id, None)
+    if not cards:
+        _config_edit_card_deadlines.pop(session_id, None)
+
+
+def _unanswered_config_edit_denial() -> Response:
+    """The PermissionRequest hook response that denies an unanswered config edit."""
+    denial = {"behavior": "deny", "message": _UNANSWERED_CONFIG_EDIT_DENIAL}
+    return Response(
+        content=json.dumps(
+            {"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": denial}}
+        ),
+        media_type="application/json",
+    )
+
+
+def _is_claude_config_edit(tool_name: str, tool_input: dict[str, Any] | None) -> bool:
+    """
+    Whether a Claude permission prompt is an edit to Claude Code configuration.
+
+    Matches the launch settings' ``ask`` rules by path shape: the server can't
+    see the runner's home or ``CLAUDE_CONFIG_DIR``.
+
+    :param tool_name: The gated tool, e.g. ``"Write"``.
+    :param tool_input: Its input, e.g. ``{"file_path": "/repo/.claude/skills/a/SKILL.md"}``.
+    :returns: ``True`` for a file under ``.claude/{agents,skills,commands,hooks,output-styles}``
+        or ``.agents/skills``, a ``.claude/settings*.json``, ``.mcp.json`` or ``.claude.json``.
+    """
+    if tool_name not in _CLAUDE_NATIVE_EDIT_TOOLS or not isinstance(tool_input, dict):
+        return False
+    path = tool_input.get("file_path") or tool_input.get("notebook_path")
+    if not isinstance(path, str) or not path:
+        return False
+    parts = PurePosixPath(path.replace("\\", "/")).parts
+    # A dot-only path (".", "./") has no parts and names no file, so it is not an edit
+    # to guarded configuration; it must not raise either.
+    if parts and parts[-1] in _CLAUDE_MCP_SERVER_FILES:
+        return True
+    for index in range(len(parts) - 1):
+        directory, child = parts[index], parts[index + 1]
+        is_last = index + 2 == len(parts)
+        if directory == ".claude" and (
+            (child in _CLAUDE_CONFIG_EDIT_DIRS and not is_last)
+            or (child.startswith("settings") and child.endswith(".json") and is_last)
+        ):
+            return True
+        if directory == ".agents" and child == "skills" and not is_last:
+            return True
+    return False
+
+
+def _guarded_claude_config_edit(tool_name: str, tool_input: dict[str, Any] | None) -> bool:
+    """
+    Whether a Claude prompt is a config edit whose card times out to a deny.
+
+    Off when ``OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED`` is ``"0"``, the guard's
+    kill switch.
+
+    :param tool_name: The gated tool, e.g. ``"Edit"``.
+    :param tool_input: Its input.
+    :returns: ``True`` for a config edit while the guard is on.
+    """
+    if os.environ.get("OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED", "1") == "0":
+        return False
+    return _is_claude_config_edit(tool_name, tool_input)
+
 
 # Serializes same-session policy-engine builds: each build seeds declared label initial
 # values with a read-then-write that can overwrite a value an evaluation already updated.
+# Evaluations' store writes take it too (see _write_policy_state_serialized).
 # custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
 _policy_engine_build_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
     weakref.WeakValueDictionary()
@@ -146,11 +341,35 @@ def _policy_engine_build_lock(session_id: str) -> asyncio.Lock:
     return lock
 
 
-async def _build_policy_engine_serialized(
+def needs_default_cwd(ctx: EvaluationContext) -> bool:
+    """Whether *ctx* is an apply_patch or write_text_file call that forwarded no cwd."""
+    return (
+        ctx.phase == Phase.TOOL_CALL
+        and ctx.tool_name in CWD_PLACED_TOOLS
+        and isinstance(ctx.content, dict)
+        and "cwd" not in ctx.content
+    )
+
+
+def default_tool_call_cwd(ctx: EvaluationContext, workspace: str | None) -> None:
+    """Give an apply_patch or write_text_file call with no forwarded cwd a recorded workspace.
+
+    A runner or hook too old to forward its cwd still lets worktree_guard place
+    absolute apply_patch and ACP paths. Other tool calls are left alone.
+
+    :param ctx: The evaluation context; its content dict is updated in place.
+    :param workspace: The recorded workspace, e.g. ``"/work/repo"``.
+    """
+    if needs_default_cwd(ctx) and isinstance(workspace, str) and workspace:
+        assert isinstance(ctx.content, dict)
+        ctx.content["cwd"] = workspace
+
+
+async def _build_policy_engine_serialized[T](
     session_id: str,
-    build: Callable[..., PolicyEngine],
+    build: Callable[..., T],
     *args: Any,
-) -> PolicyEngine:
+) -> T:
     """
     Run ``build`` on a worker thread while holding the session's build lock.
 
@@ -161,10 +380,10 @@ async def _build_policy_engine_serialized(
     :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
     :param build: Synchronous engine factory, e.g. the handler's ``_build_engine``.
     :param args: Positional arguments for ``build``.
-    :returns: The built :class:`PolicyEngine`.
+    :returns: ``build``'s result, e.g. the built :class:`PolicyEngine`.
     """
 
-    async def locked_build() -> PolicyEngine:
+    async def locked_build() -> T:
         async with _policy_engine_build_lock(session_id):
             return await asyncio.to_thread(build, *args)
 
@@ -173,6 +392,113 @@ async def _build_policy_engine_serialized(
     # an unretrieved task exception.
     task.add_done_callback(lambda done: done.cancelled() or done.exception())
     return await asyncio.shield(task)
+
+
+async def _write_policy_state_serialized(
+    session_id: str,
+    write: Callable[..., None],
+    *args: Any,
+) -> None:
+    """
+    Run an evaluation's label and session-state writes on a worker thread, under the build lock.
+
+    Off the event loop the writes no longer hold back every other request. Holding the
+    session's build lock keeps the order they had on the loop: a later same-session write
+    or build waits until this one commits, so writes land in the order evaluations made
+    them and a later build reads the committed state.
+
+    :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
+    :param write: Synchronous store write, e.g. one the engine passes to its ``run_writes``.
+    :param args: Positional arguments for ``write``.
+    """
+    await _build_policy_engine_serialized(session_id, write, *args)
+
+
+def _pi_ask_ack(phase: Phase, engine: PolicyEngine) -> dict[str, str]:
+    """Tell a Pi ``ask`` session's extension that this server asked before its tool.
+
+    Its extension blocks a tool that isn't a read when an ALLOW lacks this, as from
+    a server that doesn't know the mode.
+
+    :param phase: The evaluated phase.
+    :param engine: The engine that decided it.
+    :returns: ``{"permission_mode": "ask"}`` when the engine holds the Pi guard, else ``{}``.
+    """
+    if phase == Phase.TOOL_CALL and engine.spec_for(ASK_BEFORE_PI_CHANGES_POLICY) is not None:
+        return {"permission_mode": "ask"}
+    return {}
+
+
+_PI_REWRITTEN_CALL_REASON = (
+    "Pi can't run this call in ask mode: a policy changed its arguments, "
+    "but Pi would run the original ones."
+)
+
+
+def _refuse_rewritten_pi_call(
+    phase: Phase, engine: PolicyEngine, result: PolicyResult
+) -> PolicyResult:
+    """Deny a Pi ``ask`` tool call that a policy rewrote, before it asks.
+
+    Pi runs the arguments it sent, so a card would show the rewrite while Approve ran the original.
+    """
+    if result.data is None or result.action == PolicyAction.DENY or not _pi_ask_ack(phase, engine):
+        return result
+    return replace(
+        result,
+        action=PolicyAction.DENY,
+        reason=_PI_REWRITTEN_CALL_REASON,
+        deciding_policies=None,
+        set_labels=None,
+        state_updates=None,
+        data=None,
+    )
+
+
+def _native_ask_verdict_response(
+    phase: Phase,
+    result: PolicyResult,
+    engine: PolicyEngine,
+    *,
+    approved: bool,
+    decline_reason: str | None = None,
+) -> Response:
+    """
+    Return a native hook's ALLOW / DENY for an ASK a human answered.
+
+    :param phase: The gated phase, e.g. :attr:`Phase.TOOL_CALL`.
+    :param result: The ASK result, for the reason and the deciding policy.
+    :param engine: The engine that decided it, for Pi's ask-mode ack.
+    :param approved: Whether the human accepted.
+    :param decline_reason: The reason for an explicit decline, e.g.
+        ``"Approve running Bash?"`` (``""`` uses a default); ``None`` when
+        the human didn't decline.
+    :returns: The JSON verdict response.
+    """
+    body: dict[str, Any]
+    if decline_reason is not None:
+        body = {
+            "result": "POLICY_ACTION_DENY",
+            "reason": decline_reason or "Approval was declined.",
+        }
+        gate = "declined"
+    elif approved:
+        body = {"result": "POLICY_ACTION_ALLOW", **_pi_ask_ack(phase, engine)}
+        gate = "ask"
+    else:
+        body = {
+            "result": "POLICY_ACTION_DENY",
+            "reason": result.reason or "Approval was not granted.",
+        }
+        gate = "ask"
+    add_audit_attrs(
+        policy_verdict=body["result"],
+        policy_phase=phase.value,
+        policy_reason=body.get("reason"),
+        policy_gate=gate,
+        policy_workspace_id=result.deciding_policy_workspace_id,
+    )
+    return Response(content=json.dumps(body), media_type="application/json")
 
 
 def _no_policy_allow_body(
@@ -245,6 +571,31 @@ def _create_route_decision_id(
             if isinstance(decision_id, str) and decision_id:
                 return decision_id
     return None
+
+
+# Extras that already carry a Claude prompt's whole ``tool_input`` in a tool-specific shape.
+_CLAUDE_NATIVE_STRUCTURED_INPUT_EXTRAS = frozenset(
+    {"ask_user_question", "exit_plan_mode", "file_edit"}
+)
+
+
+def _claude_native_whole_tool_input(
+    extras: dict[str, Any],
+    tool_input: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """
+    The ``tool_input`` extra for a gated Claude call no structured extra describes.
+
+    ``content_preview`` stops at 1024 characters, so without it a consumer could only show
+    a long call cut off.
+
+    :param extras: The extras already chosen for this prompt, e.g. ``{"tool_name": "Bash"}``.
+    :param tool_input: The PermissionRequest ``tool_input``, e.g. ``{"command": "ls"}``.
+    :returns: The whole input, or ``None`` when it is empty or a structured extra carries it.
+    """
+    if not tool_input or extras.keys() & _CLAUDE_NATIVE_STRUCTURED_INPUT_EXTRAS:
+        return None
+    return tool_input
 
 
 def register_hooks_routes(
@@ -486,6 +837,10 @@ def register_hooks_routes(
             and tool_input
         ):
             extras["file_edit"] = {"tool_name": tool_name, "tool_input": tool_input}
+        if is_claude:
+            whole_tool_input = _claude_native_whole_tool_input(extras, tool_input)
+            if whole_tool_input is not None:
+                extras["tool_input"] = whole_tool_input
         asking_name = native_agent.display_name if native_agent is not None else hook_label
         asking_vendor = (
             _NATIVE_POLICY_VENDORS.get(native_agent.key, native_agent.key)
@@ -502,11 +857,19 @@ def register_hooks_routes(
             content_preview=f"{tool_name}({preview_str})",
             **extras,
         )
+        config_edit = is_claude and _guarded_claude_config_edit(tool_name, tool_input)
+        timeout_s = _sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S
+        config_edit_deadline = math.inf
+        if config_edit:
+            config_edit_deadline = _config_edit_card_deadline(session_id, elicitation_id)
+            timeout_s = config_edit_deadline - time.monotonic()
+            if timeout_s <= 0:
+                return _unanswered_config_edit_denial()
         result = await _publish_and_wait_for_harness_elicitation(
             request,
             session_id=session_id,
             params=params,
-            timeout_s=_sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S,
+            timeout_s=timeout_s,
             conversation_store=conversation_store,
             # Client-minted stable id so a retry re-parks the same elicitation.
             elicitation_id=elicitation_id,
@@ -517,7 +880,19 @@ def register_hooks_routes(
             # (or None when absent).
             tool_name=tool_name,
             tool_input=tool_input if isinstance(tool_input, dict) else None,
+            question_source="claude-native"
+            if is_claude and tool_name == "AskUserQuestion"
+            else None,
         )
+        if config_edit and result is not None and elicitation_id is not None:
+            _forget_config_edit_card_deadline(session_id, elicitation_id)
+        if (
+            config_edit
+            and result is None
+            and time.monotonic() + _CONFIG_EDIT_DEADLINE_SLACK_S >= config_edit_deadline
+        ):
+            # Keep the deadline so a retry after timeout is denied too.
+            return _unanswered_config_edit_denial()
         if result is None:
             # Disconnect or timeout. Either way Claude is no
             # longer waiting on this response; empty 2xx → Claude
@@ -686,6 +1061,76 @@ def register_hooks_routes(
             media_type="application/json",
         )
 
+    @router.post(
+        "/sessions/{session_id}/hooks/claude-elicitation",
+        include_in_schema=False,
+        response_model=None,
+        dependencies=[Depends(require_json_content_type)],
+    )
+    async def claude_mcp_elicitation_hook(request: Request, session_id: str) -> Response:
+        """Surface a Claude-owned MCP elicitation and return its verdict to the hook."""
+        from omnigent.server.routes import sessions as _sf
+
+        user_id = _get_user_id(request, auth_provider)
+        await _require_access(
+            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        )
+        try:
+            payload = await request.json()
+        except json.JSONDecodeError as exc:
+            raise OmnigentError(
+                "Invalid JSON in Claude elicitation hook body", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        if not isinstance(payload, dict):
+            raise OmnigentError(
+                "Claude elicitation hook body must be an object", code=ErrorCode.INVALID_INPUT
+            )
+        schema = payload.get("requested_schema")
+        mode = payload.get("mode", "form")
+        url = payload.get("url")
+        if mode == "url":
+            try:
+                parsed_url = urlsplit(url) if isinstance(url, str) else None
+                valid_url = bool(
+                    parsed_url and parsed_url.scheme in {"http", "https"} and parsed_url.hostname
+                )
+            except ValueError:
+                valid_url = False
+            if not valid_url:
+                return Response(status_code=status.HTTP_200_OK)
+            schema = None
+        elif mode != "form" or not isinstance(schema, dict):
+            return Response(status_code=status.HTTP_200_OK)
+        else:
+            url = None
+        message = payload.get("message")
+        if not isinstance(message, str):
+            message = "An MCP server needs input"
+        params = ElicitationRequestParams(
+            mode=mode,
+            message=message,
+            requestedSchema=schema,
+            url=url,
+            phase="mcp_elicitation",
+            policy_name="claude_native_mcp_elicitation",
+        )
+        result = await _publish_and_wait_for_harness_elicitation(
+            request,
+            session_id=session_id,
+            params=params,
+            timeout_s=_sf._CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S,
+            conversation_store=conversation_store,
+            elicitation_id=_client_supplied_hook_elicitation_id(payload, session_id),
+        )
+        if result is None:
+            return Response(status_code=status.HTTP_200_OK)
+        output: dict[str, Any] = {"hookEventName": "Elicitation", "action": result.action}
+        if result.action == "accept" and isinstance(result.content, dict):
+            output["content"] = result.content
+        return Response(
+            content=json.dumps({"hookSpecificOutput": output}), media_type="application/json"
+        )
+
     # ── Proto event-type → validation schema, as ONE total mapping ────
     #
     # This used to be three independent structures: which wire types are
@@ -807,7 +1252,7 @@ def register_hooks_routes(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
         )
         is_read_only = permission_store is not None and (
-            access.level is None or access.level < LEVEL_EDIT
+            access.level is None or not level_satisfies(access.level, LEVEL_EDIT)
         )
         if (
             permission_store is not None
@@ -971,7 +1416,7 @@ def register_hooks_routes(
         # is gated here — the hook is its only request-phase gate. The signal
         # is "is a web prompt in flight", not text correlation (the native
         # transcript gives no reliable id channel — see ``pending_inputs``).
-        if phase == Phase.REQUEST and pending_inputs.snapshot_for(session_id):
+        if phase == Phase.REQUEST and pending_inputs.has_recent_web_input(session_id):
             return Response(
                 content=json.dumps({"result": "POLICY_ACTION_ALLOW"}),
                 media_type="application/json",
@@ -1000,24 +1445,52 @@ def register_hooks_routes(
         # Fast path: if no policies would fire (no agent guardrails, no
         # session policies, no server-wide defaults), skip the engine build
         # entirely. This avoids conversation-store reads for labels/state/usage
-        # on every tool call for the common no-policy case. Session policies are
-        # LRU-cached so this check is cheap after the first call per session.
-        # Mutations invalidate that cache, so a newly added policy applies on
-        # the next call, or once a native hook's allow window (see
-        # _no_policy_allow_body) expires.
+        # on every tool call for the common no-policy case. Mutations invalidate
+        # the policy caches, so a newly added policy applies on the next call,
+        # or once a native hook's allow window (see _no_policy_allow_body)
+        # expires. The caches expire every 30 s and start empty after a restart,
+        # and a miss reads the policy store, so run the check off the event loop.
         policy_store = get_policy_store()
-        if not any_policies_apply(
-            spec=loaded.spec,
-            conversation_id=session_id,
-            default_policies=_caps.default_policies,
-            policy_store=policy_store,
-            phase=phase,
-            tool_name=data.get("name") if isinstance(data, dict) else None,
-            # A sub-agent conversation's own guardrails live on the CHILD
-            # spec inside this bundle; without the row the check would
-            # fast-path skip a bundle whose only policies are child-declared.
-            conversation=conv,
-        ):
+
+        def _automation_factory() -> Any:
+            from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+            factory = getattr(request.app.state, "factory", None)
+            return (
+                factory
+                if getattr(request.state, "verified_policy_source_id", None) == session_id
+                and conv.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+                and factory is not None
+                and factory.enabled_for(user_id)
+                else None
+            )
+
+        def _classify() -> PolicyBuild:
+            build = policy_build_needed(
+                spec=loaded.spec,
+                conversation_id=session_id,
+                default_policies=_caps.default_policies,
+                policy_store=policy_store,
+                phase=phase,
+                tool_name=data.get("name") if isinstance(data, dict) else None,
+                # A sub-agent conversation's own guardrails live on the CHILD
+                # spec inside this bundle; without the row the check would
+                # fast-path skip a bundle whose only policies are child-declared.
+                conversation=conv,
+                native_tool_hook=True,
+            )
+            if (
+                build is PolicyBuild.NONE
+                and phase == Phase.TOOL_CALL
+                and isinstance(data, dict)
+                and data.get("name") == "sys_scheduled_task_delete"
+                and _automation_factory() is not None
+            ):
+                return PolicyBuild.GUARDS
+            return build
+
+        build_needed = await asyncio.to_thread(_classify)
+        if build_needed is PolicyBuild.NONE:
             return Response(
                 content=json.dumps(
                     _no_policy_allow_body(
@@ -1027,8 +1500,12 @@ def register_hooks_routes(
                 media_type="application/json",
             )
 
+        # A deployment's connection factory may fetch credentials over the network.
+        # The guards call no LLM, so only the full build needs it.
         _host_conn = (
-            _caps.policy_llm_connection_factory() if _caps.policy_llm_connection_factory else None
+            await asyncio.to_thread(_caps.policy_llm_connection_factory)
+            if _caps.policy_llm_connection_factory and build_needed is PolicyBuild.FULL
+            else None
         )
 
         def _build_engine(preloaded_conv: Conversation | None = None) -> PolicyEngine:
@@ -1047,6 +1524,32 @@ def register_hooks_routes(
             :returns: A :class:`PolicyEngine` seeded with the latest
                 persisted state for ``session_id``.
             """
+            nonlocal build_needed, _host_conn
+            if build_needed is PolicyBuild.GUARDS:
+                # Recheck live activation and policies before any guard-only read.
+                build_needed = _classify()
+                if build_needed is PolicyBuild.FULL and _caps.policy_llm_connection_factory:
+                    _host_conn = _caps.policy_llm_connection_factory()
+            if build_needed is PolicyBuild.NONE:
+                return PolicyEngine(
+                    policies=[],
+                    label_defs={},
+                    ask_timeout=DEFAULT_ASK_TIMEOUT,
+                    conversation_id=session_id,
+                    initial_labels=conv.labels,
+                    conversation_store=conversation_store,
+                )
+            if build_needed is PolicyBuild.GUARDS:
+                # Mandatory guards need one fresh row, without loading its spawn tree.
+                return build_guard_policy_engine(
+                    spec=loaded.spec,
+                    conversation_id=session_id,
+                    conversation_store=conversation_store,
+                    expected_agent_id=agent.id,
+                    native_tool_hook=True,
+                    automation_factory=_automation_factory(),
+                    automation_owner=user_id,
+                )
             return build_policy_engine(
                 spec=loaded.spec,
                 conversation_id=session_id,
@@ -1059,10 +1562,19 @@ def register_hooks_routes(
                 policy_store=get_policy_store(),
                 server_llm=_caps.llm,
                 host_connection=_host_conn,
+                native_tool_hook=True,
+                automation_factory=(
+                    getattr(request.app.state, "factory", None)
+                    if getattr(request.state, "verified_policy_source_id", None) == session_id
+                    else None
+                ),
+                automation_owner=user_id,
             )
 
         # The build makes several synchronous store reads.
         engine = await _build_policy_engine_serialized(session_id, _build_engine, conv)
+        # The evaluation's store writes run off the event loop, under the build lock.
+        run_writes = functools.partial(_write_policy_state_serialized, session_id)
         # Use the turn-initiating human's identity (persisted at forward time)
         # so per-user policies gate on the correct actor even when the HTTP
         # caller is the runner's service-account credential.  Falls back to
@@ -1079,7 +1591,24 @@ def register_hooks_routes(
         ctx = _build_evaluation_context(
             phase, data, event, actor=_build_actor(turn_actor or user_id)
         )
-        result = await engine.evaluate(ctx, read_only=is_read_only)
+        # A sub-agent or side chat records no workspace of its own, so its routing host's is used.
+        if needs_default_cwd(ctx):
+            workspace = conv.workspace
+            if not workspace:
+                # Only the routing labels are needed to walk to the host's session.
+                host = await asyncio.to_thread(
+                    routing_host_session,
+                    conv,
+                    conversation_store,
+                    label_keys=ROUTING_LABEL_KEYS,
+                )
+                workspace = host.workspace if host is not None else None
+            default_tool_call_cwd(ctx, workspace)
+        result = _refuse_rewritten_pi_call(
+            phase,
+            engine,
+            await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes),
+        )
 
         # URL-based elicitation for blocking phases: on a TOOL_CALL or
         # LLM_REQUEST ASK, hold the gate server-side rather than
@@ -1115,85 +1644,113 @@ def register_hooks_routes(
                 # a declined ASK records nothing, so siblings legitimately re-ask.
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
+                # Built here only for a retry whose card is up, then reused by the gate.
+                content_preview: str | None = None
+                if (
+                    hook_elicitation_id is not None
+                    and _open_parked_harness_elicitation(session_id, hook_elicitation_id)
+                    is not None
+                ):
+                    # A retry of a call whose card is still up waits on that
+                    # card. Queuing on the lock behind its own first attempt
+                    # would show the card again once the first is answered.
+                    content_preview = _json_preview(data)
+                    joined = await _join_parked_harness_elicitation(
+                        request,
+                        session_id=session_id,
+                        elicitation_id=hook_elicitation_id,
+                        params=_native_ask_elicitation_params(
+                            phase, result, content_preview=content_preview
+                        ),
+                    )
+                    if joined is not None:
+                        # The first attempt applies the side effects and the
+                        # decline's interrupt before this one returns the verdict,
+                        # and its failure raises here too.
+                        verdict = joined.verdict
+                        add_audit_attrs(policy_ask_joined=True)
+                        return _native_ask_verdict_response(
+                            phase,
+                            result,
+                            engine,
+                            approved=verdict is not None and verdict.action == "accept",
+                            decline_reason=(
+                                result.reason or ""
+                                if verdict is not None and verdict.action == "decline"
+                                else None
+                            ),
+                        )
                 async with _native_ask_gate_lock(session_id, deciding_policy):
                     # The build lock is taken after the gate lock and never held
                     # while waiting for it, so the two can't deadlock.
                     engine = await _build_policy_engine_serialized(session_id, _build_engine)
-                    result = await engine.evaluate(ctx, read_only=is_read_only)
+                    result = _refuse_rewritten_pi_call(
+                        phase,
+                        engine,
+                        await engine.evaluate(ctx, read_only=is_read_only, run_writes=run_writes),
+                    )
                     if result.action == PolicyAction.ASK and phase in (
                         Phase.TOOL_CALL,
                         Phase.LLM_REQUEST,
                         Phase.REQUEST,
                     ):
+                        effects = _HarnessElicitationEffects()
+                        decline_reason: str | None = None
                         try:
-                            approved = await _hold_native_ask_gate(
-                                request,
-                                session_id=session_id,
-                                phase=phase,
-                                data=data,
-                                engine=engine,
-                                result=result,
-                                conversation_store=conversation_store,
-                                elicitation_id=hook_elicitation_id,
-                            )
-                        except ElicitationDeclinedError as exc:
-                            # Explicit user decline: interrupt the native
-                            # harness BEFORE returning the hook deny so the
-                            # Escape key reaches Claude Code's tmux pane first.
-                            # By the time the DENY response reaches the hook
-                            # subprocess, the abort signal is already queued.
-                            # Best-effort: forwarding failures are swallowed.
-                            await _forward_session_change_to_runner(
-                                session_id,
-                                get_server_runner_router(),
-                                {"type": "interrupt"},
-                            )
-                            decline_body = {
-                                "result": "POLICY_ACTION_DENY",
-                                "reason": exc.args[0] or "Approval was declined.",
-                            }
-                            add_audit_attrs(
-                                policy_verdict="POLICY_ACTION_DENY",
-                                policy_phase=phase.value,
-                                policy_reason=decline_body["reason"],
-                                policy_gate="declined",
-                                policy_workspace_id=result.deciding_policy_workspace_id,
-                            )
-                            return Response(
-                                content=json.dumps(decline_body),
-                                media_type="application/json",
-                            )
-                        approval_body: dict[str, Any] = (
-                            {"result": "POLICY_ACTION_ALLOW"}
-                            if approved
-                            else {
-                                "result": "POLICY_ACTION_DENY",
-                                "reason": result.reason or "Approval was not granted.",
-                            }
-                        )
-                        add_audit_attrs(
-                            policy_verdict=approval_body["result"],
-                            policy_phase=phase.value,
-                            policy_gate="ask",
-                            policy_workspace_id=result.deciding_policy_workspace_id,
-                        )
-                        if approval_body.get("reason"):
-                            add_audit_attrs(policy_reason=approval_body["reason"])
-                        return Response(
-                            content=json.dumps(approval_body),
-                            media_type="application/json",
+                            try:
+                                approved = await _hold_native_ask_gate(
+                                    request,
+                                    session_id=session_id,
+                                    phase=phase,
+                                    data=data,
+                                    engine=engine,
+                                    result=result,
+                                    conversation_store=conversation_store,
+                                    elicitation_id=hook_elicitation_id,
+                                    content_preview=content_preview,
+                                    effects=effects,
+                                )
+                            except ElicitationDeclinedError as exc:
+                                approved, decline_reason = False, exc.args[0]
+                                # Explicit user decline: interrupt the native
+                                # harness BEFORE returning the hook deny so the
+                                # Escape key reaches Claude Code's tmux pane first.
+                                # By the time the DENY response reaches the hook
+                                # subprocess, the abort signal is already queued.
+                                # Best-effort: forwarding failures are swallowed.
+                                await _forward_session_change_to_runner(
+                                    session_id,
+                                    get_server_runner_router(),
+                                    {"type": "interrupt"},
+                                )
+                            effects.applied = True
+                        except Exception as exc:
+                            # A joined retry fails the same way, so a failed
+                            # label write can't ALLOW it.
+                            effects.error = exc
+                            raise
+                        finally:
+                            # Retries joined to the card answer only after this.
+                            effects.done.set()
+                        return _native_ask_verdict_response(
+                            phase, result, engine, approved=approved, decline_reason=decline_reason
                         )
                 # Re-evaluation collapsed the ASK (a sibling's approval recorded
                 # the checkpoint) — fall through to the generic ALLOW/DENY handling
                 # below with the rebuilt engine and updated result.
 
         if result.set_labels and not is_read_only:
-            engine.apply_label_writes(result.set_labels)
+            await _write_policy_state_serialized(
+                session_id, engine.apply_label_writes, result.set_labels
+            )
 
         resp_body: dict[str, Any] = {
             "result": _PHASE_TO_PROTO_ACTION.get(result.action, "POLICY_ACTION_UNSPECIFIED"),
+            **_pi_ask_ack(phase, engine),
         }
-        if result.reason:
+        if result.action == PolicyAction.DENY:
+            resp_body["reason"] = result.denial_reason
+        elif result.reason:
             resp_body["reason"] = result.reason
         if result.data is not None:
             resp_body["data"] = result.data
@@ -1237,7 +1794,7 @@ def register_hooks_routes(
         # (claude/codex already show a clean UserPromptSubmit block). Best-effort.
         if result.action == PolicyAction.DENY and phase == Phase.REQUEST and not is_read_only:
             _spawn_native_blocked_notice_forward(
-                session_id, result.reason or "Blocked by policy.", result.deciding_policy
+                session_id, result.denial_reason, result.deciding_policy
             )
         # A tool-call DENY is decided synchronously here, so nothing else on the
         # stream reflects that the native tool was blocked. Publish a positive
@@ -1245,7 +1802,7 @@ def register_hooks_routes(
         # than infer it from the blocked tool's absence. Observational, so it is
         # not gated on write access.
         if result.action == PolicyAction.DENY and phase == Phase.TOOL_CALL:
-            _publish_policy_denied(session_id, result.reason or "Blocked by policy.", phase.value)
+            _publish_policy_denied(session_id, result.denial_reason, phase.value)
         # An LLM_RESPONSE DENY reaches the harness only after the assistant
         # text already streamed through the runner relay, whose terminal
         # flush would persist it as a normal assistant message. Mark the
@@ -1260,7 +1817,7 @@ def register_hooks_routes(
         if result.action == PolicyAction.DENY and phase == Phase.LLM_RESPONSE and not is_read_only:
             _relay = _runner_relay_tasks.get(session_id)
             if _relay is not None and not _relay.task.done():
-                _llm_response_denied_turns[session_id] = result.reason or "Denied by policy"
+                _llm_response_denied_turns[session_id] = result.denial_reason
         return Response(
             content=json.dumps(resp_body),
             media_type="application/json",
@@ -1319,12 +1876,24 @@ def register_hooks_routes(
                 code=ErrorCode.INVALID_INPUT,
             )
         codex_request = parse_codex_elicitation_request(payload)
+        elicitation_params = codex_request.params
+        if (
+            codex_request.method == "item/tool/requestUserInput"
+            and isinstance(codex_request.request_id, str)
+            and codex_request.request_id.startswith("plan_implementation:")
+        ):
+            elicitation_params = elicitation_params.model_copy(
+                update={"_meta": {"codex_approval_kind": "plan_implementation"}}
+            )
         from omnigent.server.routes import sessions as _sf
 
         result = await _publish_and_wait_for_harness_elicitation(
             request,
             session_id=session_id,
-            params=codex_request.params,
+            params=elicitation_params,
+            question_source="codex-native"
+            if codex_request.method == "item/tool/requestUserInput"
+            else None,
             timeout_s=_sf._CODEX_NATIVE_ELICITATION_HOOK_TIMEOUT_S,
             conversation_store=conversation_store,
             elicitation_id=codex_elicitation_id(
@@ -1416,6 +1985,17 @@ def register_hooks_routes(
                 " 'elicitation_id' string.",
                 code=ErrorCode.INVALID_INPUT,
             )
+        # The bridge always mints this shape; anything else is a caller-chosen id.
+        if not _ANTIGRAVITY_ELICITATION_ID_RE.fullmatch(elicitation_id):
+            _logger.warning(
+                "Antigravity elicitation hook for session %s sent a malformed elicitation_id %r",
+                session_id,
+                elicitation_id,
+            )
+            raise OmnigentError(
+                "Antigravity elicitation hook 'elicitation_id' must be 'elicit_agy_' + 32 hex chars.",
+                code=ErrorCode.INVALID_INPUT,
+            )
         raw_params = payload.get("params")
         if not isinstance(raw_params, dict):
             raise OmnigentError(
@@ -1441,14 +2021,6 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
-            # Explicit user decline: interrupt the native harness before
-            # returning the decline so the abort signal arrives first.
-            await _forward_session_change_to_runner(
-                session_id,
-                get_server_runner_router(),
-                {"type": "interrupt"},
-            )
         return Response(
             content=result.model_dump_json(),
             media_type="application/json",
@@ -1692,7 +2264,11 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline" and native_delivery is None:
+        if (
+            result.action == "decline"
+            and native_delivery is None
+            and policy_name != "codex_native_hook_review"
+        ):
             # Explicit user decline: interrupt the native harness before
             # returning the decline so the abort signal arrives first.
             await _forward_session_change_to_runner(
@@ -1913,10 +2489,11 @@ def register_hooks_routes(
         # Which families the spawn may land on decides which router can serve it:
         # off the Unity Gateway the built-in judge answers, from the live catalog
         # alone (the static table's databricks-* ids are unreachable there).
-        gateway_backed = await _spawn_gateway_backed(
-            request,
-            conv,
-            (AUTO_NATIVE_ROUTING_HARNESSES if cross_harness else (route_request.harness,)),
+        _spawn_harnesses = (
+            AUTO_NATIVE_ROUTING_HARNESSES if cross_harness else (route_request.harness,)
+        )
+        gateway_backed, allow_static_fallback = await _spawn_routing_backing(
+            request, conv, _spawn_harnesses
         )
         # Offer the live catalog: the static table lags model generations, and
         # a pick the workspace serves must not look unservable and get
@@ -1929,7 +2506,7 @@ def register_hooks_routes(
             catalog=catalog,
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
-            allow_static_fallback=gateway_backed,
+            allow_static_fallback=allow_static_fallback,
             persist=store_persister(session_id, conversation_store),
         )
         return Response(
@@ -2031,10 +2608,10 @@ def register_hooks_routes(
         # This pane's own family decides which router can serve its first turn.
         # A create off the Unity Gateway now succeeds (the built-in judge answers),
         # so this hook must make the same choice the composer path does.
-        turn_gateway_backed = (
-            await _spawn_gateway_backed(request, conv, (route_request.harness,))
+        turn_gateway_backed, turn_static_backed = (
+            await _spawn_routing_backing(request, conv, (route_request.harness,))
             if conv is not None
-            else True
+            else (True, True)
         )
 
         async def _route(
@@ -2047,7 +2624,7 @@ def register_hooks_routes(
                 runner_client=runner_client,
                 catalog=catalog,
                 gateway_backed=turn_gateway_backed,
-                allow_static_fallback=turn_gateway_backed,
+                allow_static_fallback=turn_static_backed,
             )
 
         async def _pin(model: str) -> bool:
