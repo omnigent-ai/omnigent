@@ -12,12 +12,10 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
-from sqlalchemy.exc import SQLAlchemyError
-
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
-from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import MessageData
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.beta.connection_rules import RULE_CAP
 from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
     CLAIM_KIND,
@@ -35,14 +33,14 @@ from omnigent.factory.beta.slack_recovery import (
     recovery_residual,
     validated_checkpoint,
 )
-from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.managed_tasks import (
-    managed_run_problem,
-    management_documents,
-    watcher_target,
+    SLACK,
+    ConnectionProvider,
+    WatcherTarget,
+    document_provider,
+    is_connection_watcher,
 )
 from omnigent.factory.project_settings import factory_enabled
-from omnigent.factory.slack_manager_edits import WATCHER_SETTINGS_MESSAGE
 from omnigent.factory.slack_trigger import (
     ManagerPlacement,
     PreparedManagerSession,
@@ -52,10 +50,6 @@ from omnigent.server.routes.scheduled_task_permissions import (
     has_scheduled_task_grants,
     owns_scheduled_task,
     scheduled_task_owner_id,
-)
-from omnigent.stores.conversation_store import (
-    failed_managed_launch_reason,
-    failed_unbound_startup,
 )
 
 if TYPE_CHECKING:
@@ -68,45 +62,6 @@ _logger = logging.getLogger(__name__)
 
 SLACK_MANAGER_INTERVAL_MINUTES = 60
 MANAGER_BINDING_PAGE_SIZE = 100
-
-
-def manager_mutation_problem(
-    factory: FactoryRuntime,
-    task: ScheduledTask,
-    target: tuple[str, str],
-    action: str,
-) -> str | None:
-    """Apply the binding's ownership policy to a stored automation."""
-    if (
-        factory_target(task.prompt) != target
-        or not factory.may_be_enabled()
-        or not factory.enabled_for(task.user_id)
-    ):
-        return None
-    try:
-        if not factory.beta_ready():
-            return WATCHER_SETTINGS_MESSAGE
-        with factory.beta._session("resolve_managed_automation") as session:
-            documents = management_documents(session, [(task.id, task.prompt)])
-        marker = watcher_target(task.prompt)
-        if marker is None:
-            return None
-        if marker in documents and documents[marker] is None:
-            return WATCHER_SETTINGS_MESSAGE
-        payload = documents.get(marker)
-    except (BetaStoreError, SQLAlchemyError, EnvelopeCipherUnavailableError):
-        return WATCHER_SETTINGS_MESSAGE
-    if payload is None:
-        return WATCHER_SETTINGS_MESSAGE if action == "run" else None
-    if payload.get("v") != 1:
-        return WATCHER_SETTINGS_MESSAGE
-    current = payload.get("manager_task_id") == task.id
-    if action == "run":
-        return managed_run_problem({"kind": "slack_binding"}, payload, task.id, True)
-    # A displaced watcher stays managed until Repair or Unlink retires it.
-    pending = payload.get(PENDING_MANAGER_RETIREMENT)
-    retiring = isinstance(pending, dict) and pending.get("task_id") == task.id
-    return WATCHER_SETTINGS_MESSAGE if current or retiring else None
 
 
 def _trigger_fingerprint(config: dict[str, Any], body: str) -> str:
@@ -193,19 +148,6 @@ def manager_configuration(project_id: str, binding_id: str, channel_id: str) -> 
     }
 
 
-def matches(task: ScheduledTask, project_id: str, binding: dict[str, Any]) -> bool:
-    """A link's watcher must name its exact channel and keep a private continuation."""
-    canonical = manager_configuration(project_id, binding["id"], binding["channel_id"])
-    return (
-        task.prompt == canonical["prompt"]
-        and task.rrule == canonical["rrule"]
-        and task.kind == "automation"
-        and task.session_mode == "continue"
-        and task.project_id is None
-        and task.state not in ("deleted", "completed")
-    )
-
-
 def manager_lead_started(factory: FactoryRuntime, project: Project) -> bool:
     source = factory.live_router_session(project)
     return source is not None and source.host_id is not None
@@ -219,6 +161,9 @@ def manager_state(
     lead_started: bool | None = None,
 ) -> str:
     """Report the watcher's state; one that differs from its canonical form needs Repair."""
+    from omnigent.factory.beta.watcher_health import watcher_health
+    from omnigent.factory.beta.watcher_ownership import watcher_owned
+
     if binding.get("manager_state") == "needs_repair":
         return "needs_repair"
     tasks = factory.slack_manager_tasks()
@@ -227,69 +172,48 @@ def manager_state(
         if tasks and binding.get("manager_task_id")
         else None
     )
-    if task is None or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id)):
-        if lead_started is None:
-            lead_started = manager_lead_started(factory, project)
-        return "needs_repair" if lead_started else "lead_not_started"
-    saved = factory.beta.get_doc_after_gate(project.id, BINDING_KIND, binding["id"])
-    if saved is not None:
-        binding["desired_state"] = saved.payload.get(
+    payload: dict[str, Any] = binding
+    source = None
+    shared = usable = False
+    # The binding in hand names the owner, so another account's task costs no document read.
+    if task is not None and watcher_owned(SLACK, binding, task):
+        saved = factory.beta.get_doc_after_gate(project.id, BINDING_KIND, binding["id"])
+        if saved is None:
+            return "needs_repair"
+        payload = saved.payload
+        binding["desired_state"] = payload.get(
             "desired_state", "paused" if task.state == "paused" else "active"
         )
-    if saved is None or saved.payload.get("created_manager_task_id") != task.id:
-        return "needs_repair"
-    failure = _start_failure(saved.payload, task)
-    if task.state == "paused" and failure is not None:
-        binding["manager_reason"] = start_failed_reason(failure)
-        return "needs_repair"
-    if not matches(task, project.id, binding) or has_scheduled_task_grants(
-        factory.slack_manager_permissions, task.id
-    ):
-        return "needs_repair"
-    conversations = factory.conversation_store
-    source = (
-        conversations.get_conversation(task.session_id)
-        if conversations and task.session_id
-        else None
+        shared = has_scheduled_task_grants(factory.slack_manager_permissions, task.id)
+        conversations = factory.conversation_store
+        if conversations and task.session_id:
+            source = conversations.get_conversation(task.session_id)
+        usable = bool(source and _usable_manager_session(factory, task, source=source))
+    health = watcher_health(
+        SLACK,
+        payload,
+        task,
+        source,
+        target=WatcherTarget(project.id, binding["id"], "slack_binding"),
+        lead_started=lambda: (
+            manager_lead_started(factory, project) if lead_started is None else lead_started
+        ),
+        task_has_grants=shared,
+        session_usable=usable,
+        canonical=manager_configuration(project.id, binding["id"], binding["channel_id"]),
     )
-    if (
-        task.execution_target == "managed_sandbox"
-        and source is not None
-        and failed_unbound_startup(source)
-    ):
-        binding["manager_reason"] = start_failed_reason(
-            failed_managed_launch_reason(source) or "the sandbox did not start"
-        )
-        return "needs_repair"
-    if task.session_id is None or (
-        saved.payload.get(INITIALIZING_FIELD) == task.id
-        and source is not None
-        and source.host_id is None
-    ):
-        return _sessionless_state(task, saved.payload, binding)
-    if source is None or _usable_manager_session(factory, task, source=source) is None:
-        return "needs_repair"
-    if task.state != binding.get("desired_state", task.state):
-        return "needs_repair"
-    if task.state == "paused":
-        return "paused"
-    if lead_started is None:
-        lead_started = manager_lead_started(factory, project)
-    if not lead_started:
-        return "lead_not_started"
-    return "active"
+    if health.reason is not None:
+        binding["manager_reason"] = health.reason
+    return "active" if health.state == "healthy" else health.state
 
 
-STARTING_REASON = (
-    "Starting the Slack manager… If a start fails, it retries in a few minutes, up to 3 times."
-)
 START_FAILURE_FIELD = "manager_start_failure"
 
 
-def start_failed_reason(reason: str) -> str:
+def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
     from omnigent.factory.slack_manager_fire import START_RETRY_ADVICE
 
-    return f"The Slack manager's sandbox didn't start: {reason}. {START_RETRY_ADVICE}"
+    return f"The {provider.name} manager's sandbox didn't start: {reason}. {START_RETRY_ADVICE}"
 
 
 def _start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
@@ -299,27 +223,6 @@ def _start_failure(payload: dict[str, Any], task: ScheduledTask) -> str | None:
         reason = failure.get("reason")
         return reason if isinstance(reason, str) else None
     return None
-
-
-def _sessionless_state(
-    task: ScheduledTask, payload: dict[str, Any], binding: dict[str, Any]
-) -> str:
-    """A watcher with no session is starting while its marked first start can still run."""
-    failure = _start_failure(payload, task)
-    if failure is not None:
-        binding["manager_reason"] = start_failed_reason(failure)
-        return "needs_repair"
-    if payload.get(INITIALIZING_FIELD) != task.id:
-        return "needs_repair"
-    if task.state == "paused" and binding.get("desired_state") == "paused":
-        return "paused"
-    if task.state == "active":
-        if time.time() - task.created_at >= STARTING_TIMEOUT_SECONDS:
-            binding["manager_reason"] = "The watcher didn't finish starting."
-            return "needs_repair"
-        binding["manager_reason"] = STARTING_REASON
-        return "starting"
-    return "needs_repair"
 
 
 def _manager_sharing_problem(factory: FactoryRuntime, task: ScheduledTask) -> str | None:
@@ -335,10 +238,16 @@ def _binding_problem(
         return "This watcher is no longer current; polling is stopped."
     if payload.get("desired_state", "active") != "active":
         return "This Slack link is paused in Connections."
+    from omnigent.factory.beta.watcher_health import watcher_matches
+
     if (
         payload.get("created_manager_task_id") != task.id
         or not isinstance(payload.get("channel_id"), str)
-        or not matches(task, target[0], {**payload, "id": target[1]})
+        or not watcher_matches(
+            task,
+            WatcherTarget(*target, "slack_binding"),
+            canonical=manager_configuration(*target, payload["channel_id"]),
+        )
     ):
         return "Use Connections to repair this Slack watcher."
     problem = _manager_sharing_problem(factory, task)
@@ -384,7 +293,7 @@ def _first_start_refusal(factory: FactoryRuntime, task: ScheduledTask) -> str | 
     if len(failed) < MAX_FIRST_START_ATTEMPTS:
         return None
     reason = failed[0].error or "the sandbox did not start"
-    return start_failed_reason(reason)
+    return start_failed_reason(SLACK, reason)
 
 
 def _initializing_first_start(task: ScheduledTask, payload: dict[str, Any]) -> bool:
@@ -563,7 +472,7 @@ MANAGER_GRANT_PAGE_SIZE = 100
 
 
 def _require_snapshot(current: ScheduledTask, previous: ScheduledTask, state: str) -> None:
-    _require_owner(current, previous.user_id)
+    _require_owner(current, previous.user_id, SLACK)
     if current.state != state or any(
         getattr(current, name) != getattr(previous, name)
         for name in (
@@ -663,8 +572,9 @@ RetirementAction = Literal[
 def stop_manager(
     tasks: ScheduledTaskStore,
     project_id: str,
-    binding: dict[str, Any],
+    document: dict[str, Any],
     *,
+    provider: ConnectionProvider,
     actor: str | None,
     bounded: bool = False,
     wait_for_history: bool = True,
@@ -679,27 +589,30 @@ def stop_manager(
         page to the scheduler's deleted-task purge. Grant cleanup is unaffected.
     """
     del project_id
-    task_id = binding.get("manager_task_id")
+    task_id = document.get("manager_task_id")
     if not task_id:
         return "manager_removed"
     task = tasks.get(task_id)
     if task is not None:
-        _require_owner(task, actor)
-        if target is not None and factory_target(task.prompt) != target:
+        _require_owner(task, actor, provider)
+        if target is not None and not is_connection_watcher(task.prompt, *target, provider.kind):
             return "manager_reference_cleared"
         if target is not None and snapshot is None:
             raise _ManagerRetirementConflict(
-                "The Slack manager changed; retry", code=ErrorCode.CONFLICT
+                f"The {provider.name} manager changed; retry", code=ErrorCode.CONFLICT
             )
-    if binding.get("created_manager_task_id") != task_id:
-        # Only a link-created watcher may be deleted; any other automation is left as it is.
+    if document.get(provider.created_task_field) != task_id:
+        # Only a watcher its connection created may be deleted; any other automation stays.
         return "manager_reference_cleared"
 
     def require_unchanged_owner(current: ScheduledTask) -> None:
-        _require_owner(current, actor)
-        if target is not None and factory_target(current.prompt) != target:
+        _require_owner(current, actor, provider)
+        if target is not None and not is_connection_watcher(
+            current.prompt, *target, provider.kind
+        ):
             raise _ManagerTargetChanged(
-                "The automation now targets another Slack link", code=ErrorCode.CONFLICT
+                f"The automation now targets another {provider.name} {provider.noun}",
+                code=ErrorCode.CONFLICT,
             )
         if snapshot is not None:
             _require_retirement_snapshot(current, snapshot)
@@ -712,15 +625,16 @@ def stop_manager(
         return "manager_reference_cleared"
     grants_done = _cleanup_manager_grants(permissions, task_id, bounded=bounded)
     if bounded and (not grants_done or (wait_for_history and tasks.get(task_id) is not None)):
-        raise OmnigentError("Slack manager cleanup is pending", code=ErrorCode.CONFLICT)
+        raise OmnigentError(f"{provider.name} manager cleanup is pending", code=ErrorCode.CONFLICT)
     return "manager_removed" if grants_done else "manager_removed_grant_cleanup_failed"
 
 
 def retire_manager(
     tasks: ScheduledTaskStore,
     project_id: str,
-    binding: dict[str, Any],
+    document: dict[str, Any],
     *,
+    provider: ConnectionProvider,
     actor: str | None,
     defer_history: bool = False,
     history_to_scheduler: bool = False,
@@ -737,7 +651,8 @@ def retire_manager(
         return stop_manager(
             tasks,
             project_id,
-            binding,
+            document,
+            provider=provider,
             actor=actor,
             bounded=defer_history,
             wait_for_history=not defer_history,
@@ -750,8 +665,9 @@ def retire_manager(
         raise
     except Exception as error:  # noqa: BLE001 - Keep the original result.
         _logger.warning(
-            "Could not retire Slack manager %s (%s)",
-            binding.get("manager_task_id"),
+            "Could not retire %s manager %s (%s)",
+            provider.name,
+            document.get("manager_task_id"),
             type(error).__name__,
         )
         return "manager_removal_failed"
@@ -768,9 +684,10 @@ def pending_manager_retirement(task_id: str) -> dict[str, Any]:
 def cleanup_pending_manager(
     factory: FactoryRuntime,
     project_id: str,
-    binding_id: str,
+    connection_id: str,
     payload: dict[str, Any],
     *,
+    provider: ConnectionProvider,
     actor: str | None,
     strict: bool = True,
     bounded: bool = False,
@@ -787,29 +704,32 @@ def cleanup_pending_manager(
         or pending.get("v") != 1
         or not isinstance(pending.get("task_id"), str)
     ):
-        raise OmnigentError("Slack manager cleanup is unavailable; retry", code=ErrorCode.CONFLICT)
+        raise OmnigentError(
+            f"{provider.name} manager cleanup is unavailable; retry", code=ErrorCode.CONFLICT
+        )
     task_id = pending["task_id"]
     if task_id == payload.get("manager_task_id"):
-        raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+        raise OmnigentError(f"The {provider.name} manager changed; retry", code=ErrorCode.CONFLICT)
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
     snapshot = tasks.get(task_id)
     if expected_snapshot is not None:
         _require_retirement_snapshot(snapshot, expected_snapshot)
-    target = (project_id, binding_id)
+    target = (project_id, connection_id)
     if snapshot is not None:
-        _require_owner(snapshot, actor)
+        _require_owner(snapshot, actor, provider)
     if clear:
         _require_repair_operation(
-            factory, project_id, binding_id, payload.get("manager_operation")
+            factory, project_id, connection_id, payload.get("manager_operation")
         )
-    binding = {"manager_task_id": task_id, "created_manager_task_id": task_id}
+    displaced = {"manager_task_id": task_id, provider.created_task_field: task_id}
     if bounded:
         action = stop_manager(
             tasks,
             project_id,
-            binding,
+            displaced,
+            provider=provider,
             actor=actor,
             bounded=True,
             permissions=factory.slack_manager_permissions,
@@ -821,7 +741,8 @@ def cleanup_pending_manager(
         action = retire_manager(
             tasks,
             project_id,
-            binding,
+            displaced,
+            provider=provider,
             actor=actor,
             history_to_scheduler=factory.slack_manager_history_purged(),
             permissions=factory.slack_manager_permissions,
@@ -830,23 +751,24 @@ def cleanup_pending_manager(
         )
     if retired is not None:
         retired()
-    record(
-        factory.beta,
+    _audit(
+        factory,
+        provider,
         project_id,
         action,
         actor=actor,
-        binding_id=binding_id,
+        binding_id=connection_id,
         manager_task_id=task_id,
     )
     if action in ("manager_removed", "manager_reference_cleared"):
         if clear:
             _require_repair_operation(
-                factory, project_id, binding_id, payload.get("manager_operation")
+                factory, project_id, connection_id, payload.get("manager_operation")
             )
             if not factory.beta.cleanup_claim_metadata(
                 project_id,
                 BINDING_KIND,
-                binding_id,
+                connection_id,
                 {PENDING_MANAGER_RETIREMENT: None},
                 claim_kind=CLAIM_KIND,
                 expected_metadata={
@@ -859,7 +781,7 @@ def cleanup_pending_manager(
             payload[PENDING_MANAGER_RETIREMENT] = None
     elif strict:
         raise OmnigentError(
-            "Could not remove the Slack manager; retry cleanup", code=ErrorCode.CONFLICT
+            f"Could not remove the {provider.name} manager; retry cleanup", code=ErrorCode.CONFLICT
         )
     return action
 
@@ -922,7 +844,7 @@ def synchronize_manager_state(
         task = tasks.get(task_id) if tasks is not None and task_id else None
         if task is None or task.state == "deleted":
             return payload
-        _require_owner(task, owner)
+        _require_owner(task, owner, SLACK)
         if factory_target(task.prompt) != target:
             return payload
         state = "paused" if payload.get("desired_state", "active") != "active" else "active"
@@ -985,13 +907,15 @@ def ensure_manager(
         else manager_operation(factory.beta, project.id, binding_id)
     )
     with operation as payload:
-        cleanup_pending_manager(factory, project.id, binding_id, payload, actor=project.user_id)
+        cleanup_pending_manager(
+            factory, project.id, binding_id, payload, actor=project.user_id, provider=SLACK
+        )
         previous_id: str | None = payload.get("manager_task_id")
         previous = tasks.get(previous_id) if previous_id else None
         if placement.guard is not None:
             placement.guard(previous)
         if previous is not None:
-            _require_owner(previous, project.user_id)
+            _require_owner(previous, project.user_id, SLACK)
         if "desired_state" not in payload:
             desired = "paused" if previous is not None and previous.state == "paused" else "active"
             if factory.beta.cleanup_claim_metadata(
@@ -1149,6 +1073,7 @@ def ensure_manager(
                     binding_id,
                     active_payload,
                     actor=project.user_id,
+                    provider=SLACK,
                 )
             _require_repair_operation(
                 factory, project.id, binding_id, payload["manager_operation"]
@@ -1181,7 +1106,7 @@ def ensure_manager(
     # Resume may accept a new desired state after preparation's last snapshot.
     # Once the marker is released, either this handoff or Resume applies it.
     current = synchronize_manager_state(factory, project.id, binding_id, owner=project.user_id)
-    result = _link_json(binding_id, current)
+    result = _link_json(binding_id, current, factory)
     if checkpoint is not None:
         result["manager_residual"] = CHECKPOINT_RESIDUAL
     return result
@@ -1261,7 +1186,7 @@ def repair_sandbox_manager(
         target = (project.id, binding_id)
         with manager_operation(factory.beta, project.id, binding_id) as payload:
             cleanup_pending_manager(
-                factory, project.id, binding_id, payload, actor=project.user_id
+                factory, project.id, binding_id, payload, actor=project.user_id, provider=SLACK
             )
             operation = payload["manager_operation"]
             task_id: str | None = payload.get("manager_task_id")
@@ -1269,7 +1194,7 @@ def repair_sandbox_manager(
             if placement.guard is not None:
                 placement.guard(task)
             if task is not None:
-                _require_owner(task, project.user_id)
+                _require_owner(task, project.user_id, SLACK)
             live = (
                 task is not None
                 and task.state != "deleted"
@@ -1497,11 +1422,12 @@ def _delete_watcher(
     task_id = payload["manager_task_id"]
     linked = dict(payload)
     if task is not None:
-        teardown_link_sandbox(factory, task, linked, target)
+        teardown_watcher_sandbox(factory, task, linked, target, SLACK)
     action = retire_manager(
         tasks,
         project_id,
         linked,
+        provider=SLACK,
         actor=owner,
         defer_history=True,
         permissions=factory.slack_manager_permissions,
@@ -1541,37 +1467,55 @@ def _delete_watcher(
     payload.update(cleared)
     if task is not None:
         try:
-            teardown_link_sandbox(factory, task, linked, target)
+            teardown_watcher_sandbox(factory, task, linked, target, SLACK)
         except OmnigentError:
             _logger.warning("Could not stop Slack link %s's sandbox", binding_id, exc_info=True)
 
 
-def teardown_link_sandbox(
-    factory: FactoryRuntime, task: ScheduledTask, payload: dict[str, Any], target: tuple[str, str]
+def teardown_watcher_sandbox(
+    factory: FactoryRuntime,
+    task: ScheduledTask,
+    payload: dict[str, Any],
+    target: tuple[str, str],
+    provider: ConnectionProvider,
 ) -> None:
-    """Stop a sandbox watcher's own sandbox, only if this link created it for its target."""
+    """Stop a sandbox watcher's own sandbox, only if its connection created it for its target."""
     if task.execution_target != "managed_sandbox":
         return
-    if payload.get("created_manager_task_id") != task.id or factory_target(task.prompt) != target:
+    if payload.get(provider.created_task_field) != task.id or not is_connection_watcher(
+        task.prompt, *target, provider.kind
+    ):
         return
     teardown = factory.slack_manager_teardown
     if teardown is None:
-        raise OmnigentError("Slack manager cleanup is unavailable; retry", code=ErrorCode.CONFLICT)
+        raise OmnigentError(
+            f"{provider.name} manager cleanup is unavailable; retry", code=ErrorCode.CONFLICT
+        )
     try:
         teardown(task)
     except Exception as error:
         raise OmnigentError(
-            "Could not stop the Slack manager's sandbox; retry", code=ErrorCode.CONFLICT
+            f"Could not stop the {provider.name} manager's sandbox; retry", code=ErrorCode.CONFLICT
         ) from error
 
 
-def _require_owner(task: ScheduledTask, owner: str | None) -> None:
+def _audit(
+    factory: FactoryRuntime, provider: ConnectionProvider, *args: Any, **fields: Any
+) -> None:
+    """Record a watcher's lifecycle event in its provider's audit stream, if it has one."""
+    if provider.audit_stream is not None:
+        record(factory.beta, *args, stream=provider.audit_stream, **fields)
+
+
+def _require_owner(task: ScheduledTask, owner: str | None, provider: ConnectionProvider) -> None:
     if not owns_scheduled_task(task, scheduled_task_owner_id(owner), include_deleted=True):
-        raise OmnigentError("The Slack manager belongs to another owner", code=ErrorCode.CONFLICT)
+        raise OmnigentError(
+            f"The {provider.name} manager belongs to another owner", code=ErrorCode.CONFLICT
+        )
 
 
 def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> None:
-    """Stop a deleted project's managers before retention discards their binding records."""
+    """Stop a deleted project's watchers before retention discards their documents."""
     store = factory.beta
     lease = f"slack-manager-cleanup:{current_workspace_id()}:{project_id}"
     holder = uuid.uuid4().hex
@@ -1587,6 +1531,18 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
         page = factory.beta.list_docs_after_gate(
             project_id, BINDING_KIND, after=state.get("cursor"), limit=MANAGER_BINDING_PAGE_SIZE
         )
+        documents = [(BINDING_KIND, "Slack binding", doc) for doc in page.items]
+        if page.next_cursor is None:
+            # One page holds a project's rules: the page size is their kind's cap.
+            rules = factory.beta.list_docs_after_gate(
+                project_id, "connection_rule", limit=RULE_CAP
+            )
+            if rules.next_cursor is not None:
+                raise OmnigentError(
+                    "The project holds more connection rules than its cap",
+                    code=ErrorCode.CONFLICT,
+                )
+            documents += [("connection_rule", "connection rule", doc) for doc in rules.items]
         stuck = state.get("stuck") is True
         if page.unreadable:
             _logger.warning(
@@ -1594,27 +1550,32 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                 "orphaned managers stop before polling",
                 project_id,
             )
-        for doc in page.items:
-            if doc.payload.get("v") != 1:
+        for kind, label, doc in documents:
+            provider = document_provider(kind, doc.payload)
+            if doc.payload.get("v") != 1 or provider is None:
                 _logger.warning(
-                    "Deleting an unsupported Slack binding for project %s without interpreting it",
+                    "Deleting an unsupported %s for project %s without interpreting it",
+                    label,
                     project_id,
                 )
                 continue
+            owner = provider.owner(doc.payload)
             try:
                 cleanup_pending_manager(
                     factory,
                     project_id,
                     doc.key,
                     doc.payload,
-                    actor=doc.payload.get("linked_by"),
+                    provider=provider,
+                    actor=owner,
                     bounded=True,
                     clear=False,
                 )
             except _ManagerRetirementConflict:
                 # Keep the changed task while releasing the deleted project's data.
-                record(
-                    factory.beta,
+                _audit(
+                    factory,
+                    provider,
                     project_id,
                     "manager_repair_conflict",
                     binding_id=doc.key,
@@ -1628,26 +1589,33 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                 # A retried pass finds the watcher already retired, its teardown already run.
                 if snapshot is not None and snapshot.state != "deleted":
                     try:
-                        teardown_link_sandbox(
-                            factory, snapshot, doc.payload, (project_id, doc.key)
+                        teardown_watcher_sandbox(
+                            factory, snapshot, doc.payload, (project_id, doc.key), provider
                         )
                     except OmnigentError:
-                        # Kept for the next pass to stop again; the other links go on.
-                        _logger.warning("Could not stop Slack link %s's sandbox", doc.key)
+                        # Kept for the next pass to stop again; the other documents go on.
+                        _logger.warning(
+                            "Could not stop %s %s %s's sandbox",
+                            provider.name,
+                            provider.noun,
+                            doc.key,
+                        )
                         stuck = True
                         continue
                 action = stop_manager(
                     tasks,
                     project_id,
                     doc.payload,
-                    actor=doc.payload.get("linked_by"),
+                    provider=provider,
+                    actor=owner,
                     bounded=True,
                     permissions=factory.slack_manager_permissions,
                     snapshot=snapshot,
                     target=(project_id, doc.key),
                 )
-                record(
-                    factory.beta,
+                _audit(
+                    factory,
+                    provider,
                     project_id,
                     action,
                     binding_id=doc.key,

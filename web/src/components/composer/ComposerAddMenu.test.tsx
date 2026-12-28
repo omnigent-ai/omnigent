@@ -212,3 +212,92 @@ describe("ComposerAddMenu's placement", () => {
     expect(await placement(menu)).toBe("translate(32px, 394px)");
   });
 });
+
+describe("ComposerAddMenu's Files and images", () => {
+  afterEach(cleanup);
+
+  // A real tap's order: pointerleave lands after pointerup, before the click that selects.
+  const pickFiles = (pointerType: string) => {
+    const item = screen.getByRole("menuitem", { name: "Files and images" });
+    fireEvent.pointerDown(item, { pointerType, button: 0 });
+    fireEvent.pointerUp(item, { pointerType, button: 0 });
+    fireEvent.pointerLeave(item, { pointerType });
+    fireEvent.click(item);
+  };
+
+  it("keeps the menu up while a touch opens the picker, so iOS anchors it at the row", () => {
+    const { onAttach } = renderMenu();
+    pickFiles("touch");
+    expect(onAttach).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("composer-add-menu")).toBeInTheDocument();
+  });
+
+  it.each(["change", "cancel"])("closes the menu once the picker reports %s", async (type) => {
+    renderMenu();
+    pickFiles("touch");
+    const input = document.createElement("input");
+    input.type = "file";
+    document.body.append(input);
+    fireEvent(input, new Event(type, { bubbles: true }));
+    await waitFor(() => expect(screen.queryByTestId("composer-add-menu")).toBeNull());
+    input.remove();
+  });
+
+  it.each([
+    ["after the menu is dismissed and reopened", true],
+    ["in the same menu", false],
+  ])("closes at once for the keyboard after an aborted touch %s", async (_label, reopen) => {
+    renderMenu();
+    const item = screen.getByRole("menuitem", { name: "Files and images" });
+    fireEvent.pointerDown(item, { pointerType: "touch", button: 0 });
+    fireEvent.pointerCancel(item, { pointerType: "touch" });
+    if (reopen) {
+      fireEvent.keyDown(screen.getByTestId("composer-add-menu"), { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("composer-add-menu")).toBeNull());
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Add" }), { button: 0 });
+    }
+    fireEvent.keyDown(screen.getByRole("menuitem", { name: "Files and images" }), {
+      key: "Enter",
+    });
+    await waitFor(() => expect(screen.queryByTestId("composer-add-menu")).toBeNull());
+  });
+
+  it("leaves focus where the attach handler put it once a touch pick closes the menu", async () => {
+    render(<textarea aria-label="Message" />);
+    const message = screen.getByRole("textbox", { name: "Message" });
+    renderMenu();
+    pickFiles("touch");
+    const input = document.createElement("input");
+    input.type = "file";
+    input.addEventListener("change", () => message.focus());
+    document.body.append(input);
+    fireEvent.change(input);
+    await waitFor(() => expect(screen.queryByTestId("composer-add-menu")).toBeNull());
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
+    expect(document.activeElement).toBe(message);
+    input.remove();
+  });
+
+  it("returns focus to + after a touch pick when nothing else takes it", async () => {
+    renderMenu();
+    pickFiles("touch");
+    const input = document.createElement("input");
+    input.type = "file";
+    document.body.append(input);
+    fireEvent.change(input);
+    await waitFor(() => expect(screen.queryByTestId("composer-add-menu")).toBeNull());
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Add" })),
+    );
+    input.remove();
+  });
+
+  it("closes the menu at once for a mouse, as before", async () => {
+    const { onAttach } = renderMenu();
+    pickFiles("mouse");
+    expect(onAttach).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(screen.queryByTestId("composer-add-menu")).toBeNull());
+  });
+});
