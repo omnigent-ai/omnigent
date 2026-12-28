@@ -93,6 +93,7 @@ from omnigent.stores.conversation_store import (
     muted_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.policy_store import SessionPolicyNameConflict
@@ -621,6 +622,16 @@ class FakeHostStore:
     def get_host(self, host_id: str) -> _FakeHost | None:
         self.reads += 1
         return self.hosts.get(host_id)
+
+    def owner_may_have_online_host(self, owner_id: str, *, user_hosts_only: bool = False) -> bool:
+        self.reads += 1
+        return any(
+            (host.user_id or RESERVED_USER_LOCAL) == owner_id
+            and not (user_hosts_only and host.sandbox_provider is not None)
+            and host_is_live(host)
+            for host in self.hosts.values()
+            if host is not None
+        )
 
     def list_hosts(self, owner: str) -> list[_FakeHost]:
         # Mirrors the real store: most-recently-active first. Insertion order in

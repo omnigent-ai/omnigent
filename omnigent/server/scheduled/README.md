@@ -487,10 +487,14 @@ host being offline stops it:
   connection on this server, and the host's row, read again after the refusal, is not
   live. A host whose row is live is connected to another server, so its run fails. So
   does one with no row, and a managed sandbox.
-- `no_online_host`: an unpinned task finds no host of its owner connected. A connected
-  host the owner can't use (not found, not owned, or revoked) fails the run instead; an
-  existing sandbox, which is never used, counts as no host. So does a host that
-  connected while the candidates were checked.
+- `no_online_host`: an unpinned task finds no host of its owner connected, and none of
+  the owner's user hosts' rows, read again after the refusal, is live. A live row means
+  a host connected to another server, so the run fails. It also fails if the read fails
+  or the owner has more than 20 host rows. The read is one indexed query on
+  `uq_hosts_workspace_user_id_name`, made only for a run about to be skipped. A
+  connected host the owner can't use (not found, not owned, revoked, or its row
+  unreadable) fails the run too; an existing sandbox, which is never used, counts as no
+  host. A host that connected while the candidates were checked fails the run.
 
 The executor logs one INFO line, the card shows a neutral "Host offline" label from the
 latest run's `error_code` (`last_run_error_code` on the task), and the Inbox lists no
@@ -914,8 +918,8 @@ deployment:
   replicas, this relies on `owned_hosts` sending the run to the server that holds
   the host's connection. A run sent to the wrong server fails rather than being
   skipped, as long as the host's row is live (see [Offline hosts](#offline-hosts)).
-  `no_online_host` checks only this server's connections, so an unpinned run routed
-  to a server without the owner's host is still skipped.
+  An unpinned run on a server without the owner's host fails the same way when one of
+  the owner's host rows is live.
 - An interrupted occurrence is not retried. Recovery records `failed`, and the
   task waits for its next scheduled time.
 - Each poll reads one page of pending Run now requests, so on a server with many

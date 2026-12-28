@@ -4335,6 +4335,41 @@ async def test_a_host_missing_from_this_server_is_offline_only_if_its_row_says_s
     assert run.status == "failed"
 
 
+@pytest.mark.parametrize("owner_hosts", ["live_elsewhere", "read_error"])
+async def test_an_unpinned_run_is_offline_only_if_none_of_its_owners_host_rows_is_live(
+    store, owner_hosts
+) -> None:
+    """A host live on another server, or a failed host-row read, fails the unpinned run."""
+    claimed = _claim(store, host_id=None, workspace=None)
+    live = _FakeHost(_HOST_ID, None, status="online", updated_at=int(time.time()))
+    hosts = FakeHostStore({_HOST_ID: live})
+    if owner_hosts == "read_error":
+        hosts.owner_may_have_online_host = _raise_database_error
+    deps = _deps(store, host_store=hosts, host_registry=FakeHostRegistry())
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "no_online_host")
+
+
+def _raise_database_error(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("database unavailable")
+
+
+async def test_a_failed_host_read_while_choosing_an_unpinned_host_fails_the_run(store) -> None:
+    """A database error checking a connected candidate fails the run; it isn't skipped."""
+    claimed = _claim(store, host_id=None, workspace=None)
+    hosts = FakeHostStore()
+    hosts.get_host = _raise_database_error
+    deps = _deps(store, host_store=hosts, host_registry=FakeHostRegistry(online={_HOST_ID}))
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert run.status == "failed"
+
+
 @_OFFLINE_HOST_CASES
 async def test_a_one_time_automation_still_fails_while_its_host_is_offline(
     store, host_id, workspace, error_code

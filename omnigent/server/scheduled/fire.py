@@ -2675,6 +2675,13 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
             _logger.debug("scheduled fire: task %s skips host %s: %s", task.id, host_id, exc)
             refused_connected_host |= exc.error_code != "existing_sandbox_not_allowed"
             continue
+        except Exception:
+            # A host-row read that failed can't show the host is unusable; the run fails.
+            _logger.warning(
+                "scheduled fire: task %s could not check host %s", task.id, host_id, exc_info=True
+            )
+            refused_connected_host = True
+            continue
         if deps.host_registry.get(host_id) is not None:
             return host_id
     # Read the connections again after the checks above: a host that connected during
@@ -3806,6 +3813,37 @@ async def _host_is_offline(deps: FireDeps, host_id: str | None) -> bool:
         return False
 
 
+async def _owner_hosts_are_offline(deps: FireDeps, task: ScheduledTask) -> bool:
+    """Whether none of the owner's user hosts' rows, read now, is live on any server.
+
+    One read on ``uq_hosts_workspace_user_id_name`` (at most 21 rows) per refused
+    unpinned run. More rows, or a failed read, isn't offline: the run fails as before.
+    """
+    if deps.host_store is None:
+        return False
+    owner = task.user_id or RESERVED_USER_LOCAL
+    try:
+        return not await asyncio.to_thread(
+            deps.host_store.owner_may_have_online_host, owner, user_hosts_only=True
+        )
+    except Exception:
+        _logger.warning(
+            "scheduled fire: could not check whether task %s's hosts are offline",
+            task.id,
+            exc_info=True,
+        )
+        return False
+
+
+async def _offline_on_every_server(
+    deps: FireDeps, task: ScheduledTask, exc: _CannotLaunchScheduledFire
+) -> bool:
+    """Whether the host *exc* found offline here, or every owner host, is offline everywhere."""
+    if exc.error_code == "host_offline":
+        return await _host_is_offline(deps, exc.host_id)
+    return await _owner_hosts_are_offline(deps, task)
+
+
 _OFFLINE_HOST_SKIP_ERRORS = {
     "host_offline": "The host was offline, so this run was skipped.",
     "no_online_host": "No host was online, so this run was skipped.",
@@ -3846,8 +3884,8 @@ async def _finish_launch_refusal(
         exc.offline_host
         and exc.error_code in HOST_OFFLINE_ERROR_CODES
         and _skips_runs_while_host_offline(task, recorder)
-        # Missing from this replica's connections; its row says whether it's offline.
-        and (exc.error_code != "host_offline" or await _host_is_offline(deps, exc.host_id))
+        # Missing from this replica's connections; the host rows say whether it's offline.
+        and await _offline_on_every_server(deps, task, exc)
     ):
         await _record_offline_host_skip(task, recorder, error_code=exc.error_code, reason=str(exc))
         return
