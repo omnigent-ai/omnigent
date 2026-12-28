@@ -1678,6 +1678,7 @@ class _ChildTurnHarnessClient(_BlockingHarnessClient):
         "refused-message-before-drain",
         "message-retried-past-turn-end",
         "message-to-busy-sdk-child",
+        "message-to-waiting-sdk-child",
     ],
 )
 async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
@@ -1700,13 +1701,16 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     and a refused message leaves a result its dispatch's turn already finished with,
     whether or not it reached the inbox, so recovery after a restart still replays it.
     A message accepted after the turn it joined ended opens a dispatch for its own turn,
-    and one to a child running an SDK turn leaves that turn to settle it.
+    and one to a child running an SDK turn leaves that turn to settle it, as one to a
+    child whose SDK turn ended waiting on its own sub-agent leaves its next turn.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
     first_child_id = "1a9cf84a190d53d5e9b6ec4e9c534f31"
     second_child_id = "e3099fa95ced5bb8786b79a131429c78"
     other_id = "5c1d0e2f3a4b5c6d7e8f9a0b1c2d3e4f"
+    grandchild_id = "7b2e9c4d1f0a3b6c8d5e2f9a4c7b0d3e"
+    sdk_turn_cases = ("message-to-busy-sdk-child", "message-to-waiting-sdk-child")
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     server_client = _MessageAckingWakeRecordingServerClient(parent_id)
     gate = asyncio.Event()
@@ -1836,7 +1840,18 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         json={"type": "external_session_status", "data": {"status": "running"}},
                     )
                     assert running_resp.status_code == 204, running_resp.text
-                if followup == "message-to-busy-sdk-child":
+                if followup == "message-to-waiting-sdk-child":
+                    # The child's own sub-agent still runs when its turn ends, on a server
+                    # that takes ``waiting`` (an older one is sent ``running`` instead).
+                    monkeypatch.setattr(runner_app, "_server_version", "0.21.0")
+                    subagent_work.register_subagent_work(
+                        parent_session_id=first_child_id,
+                        child_session_id=grandchild_id,
+                        agent="codex",
+                        title="nested",
+                    )
+                    subagent_work.mark_subagent_work_started(grandchild_id)
+                if followup in sdk_turn_cases:
                     # Another sender's message started an SDK turn in the child.
                     sdk_resp = await client.post(
                         f"/v1/sessions/{first_child_id}/events",
@@ -1850,6 +1865,16 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         },
                     )
                     assert sdk_resp.status_code == 202, sdk_resp.text
+                if followup == "message-to-waiting-sdk-child":
+                    child_gate.set()
+                    child_events: list[dict[str, Any]] = []
+
+                    def child_turn_ended_waiting() -> bool:
+                        queue = runner_app._session_event_queues_ref.get(first_child_id)
+                        child_events.extend(_drain_session_event_queue(queue))
+                        return {"type": "session.status", "status": "waiting"} in child_events
+
+                    await poll_until_async(child_turn_ended_waiting, timeout_s=5.0)
                 refused = (
                     "message-beside-refused-message",
                     "refused-message-to-busy-child",
@@ -1907,7 +1932,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     assert replayed.get_nowait()["output"] == "SECOND_DONE"
                     subagent_work._session_inboxes_ref[parent_id] = session_inbox
                 assert subagent_work.get_subagent_work(other_id) is None
-                if followup in ("message-to-busy-child", "message-to-busy-sdk-child"):
+                if followup == "message-to-busy-child" or followup in sdk_turn_cases:
                     reaped = subagent_work.reap_stalled_subagent_launches(
                         now=time.time() + 181.0,
                         timeout_s=180.0,
@@ -1938,6 +1963,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
         refusal_release.set()
         subagent_work.unregister_subagent_work(first_child_id)
         subagent_work.unregister_subagent_work(second_child_id)
+        subagent_work.unregister_subagent_work(grandchild_id)
         subagent_work.unregister_child_session(first_child_id)
         subagent_work.note_subagent_child_turn_settled(first_child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
