@@ -8160,28 +8160,24 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
             assert session.reasoning_effort == "high"
 
 
-@pytest.mark.parametrize("form", ["inprocess", "http"])
-@pytest.mark.parametrize("offered", [True, False])
-async def test_only_a_sandbox_router_asks_for_the_router_profile_while_it_is_offered(
-    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, offered: bool, form: str
-) -> None:
-    """The router's create names the provider's router profile only while the owner is
-    offered it; other roles, and the router otherwise, leave the provider default."""
+def _offer_router_profile(app: Any, *, offered: bool = True) -> list[str | None]:
+    """Give *app* a provider whose router profile ``long`` is listed for Alice while
+    *offered*; returns the user each profile listing ran for."""
     from omnigent.onboarding.sandboxes.profiles import ProviderSandboxProfile
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
     from omnigent.server.sandbox_profiles import SandboxProfileCatalog
     from tests.server.helpers import FakeSandboxLauncher
 
+    listings: list[str | None] = []
+
     class ProfileLauncher(FakeSandboxLauncher):
         manages_profiles = True
 
         def list_profiles(self, context: Any) -> list[ProviderSandboxProfile]:
-            assert context.user_id == ALICE
+            listings.append(context.user_id)
             ids = ["standard", "long"] if offered else ["standard"]
             return [ProviderSandboxProfile(id=id_, name=id_.title(), revision="1") for id_ in ids]
 
-    client = client_for("factory")
-    app = client._transport.app
     deployment = ManagedSandboxDeployment.single(
         ManagedSandboxConfig(
             "https://sandbox.example.test",
@@ -8197,11 +8193,11 @@ async def test_only_a_sandbox_router_asks_for_the_router_profile_while_it_is_off
     app.state.sandbox_profiles = SandboxProfileCatalog(
         app.state.factory.conversation_store, deployment, app.state.host_store
     )
-    project_id, reviewer_id = await _project_with_identity(client, db_uri, factory_on=True)
-    SqlAlchemyProjectStore(db_uri).update(
-        project_id, config={"host_type": "managed", "agent_id": PROJECT_AGENT_ID}, user_id=ALICE
-    )
-    _use_role_form(client, form)
+    return listings
+
+
+def _stop_role_creates(app: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Record each role start's create body by stored identity id, then refuse it."""
     bodies: dict[str, Any] = {}
 
     async def stop_before_launch(context, user_id, body, *, role_session, **kwargs):
@@ -8209,6 +8205,25 @@ async def test_only_a_sandbox_router_asks_for_the_router_profile_while_it_is_off
         raise OmnigentError("Stopped before launch", code=ErrorCode.INVALID_INPUT)
 
     monkeypatch.setattr(app.state, "session_create", stop_before_launch)
+    return bodies
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize("offered", [True, False])
+async def test_only_a_sandbox_router_asks_for_the_router_profile_while_it_is_offered(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, offered: bool, form: str
+) -> None:
+    """The router's create names the provider's router profile only while the owner is
+    offered it; other roles, and the router otherwise, leave the provider default."""
+    client = client_for("factory")
+    app = client._transport.app
+    listings = _offer_router_profile(app, offered=offered)
+    project_id, reviewer_id = await _project_with_identity(client, db_uri, factory_on=True)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id, config={"host_type": "managed", "agent_id": PROJECT_AGENT_ID}, user_id=ALICE
+    )
+    _use_role_form(client, form)
+    bodies = _stop_role_creates(app, monkeypatch)
     for identity_id in ("orchestrator", reviewer_id):
         started = await _start(client, project_id, identity_id)
         assert not started.is_success, started.text
@@ -8216,6 +8231,90 @@ async def test_only_a_sandbox_router_asks_for_the_router_profile_while_it_is_off
     assert {body.host_type for body in bodies.values()} == {"managed"}
     assert bodies[LEAD_IDENTITY_UUID].sandbox_profile_id == ("long" if offered else None)
     assert bodies[reviewer_id].sandbox_profile_id is None
+    assert listings == [ALICE]
+
+
+@pytest.mark.parametrize("path", ["copy-claim", "router-starts-worker"])
+async def test_a_router_profile_reads_the_router_and_its_offer_once_per_start(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """The Lead's copy-claim round reuses its first router read and offer; a worker the
+    router starts reuses the router read that authorized it."""
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+    client = client_for("factory")
+    app = client._transport.app
+    listings = _offer_router_profile(app)
+    catalog = app.state.sandbox_profiles
+    bodies = _stop_role_creates(app, monkeypatch)
+    identities = app.state.factory.identities
+
+    async def identity_page_reads(profiles: Any) -> tuple[int, str]:
+        project_id, reviewer_id = await _project_with_identity(client, db_uri, factory_on=True)
+        # No project default, so the Lead claims a copy of the sandbox's native default.
+        config: dict[str, Any] = {"host_type": "managed"}
+        role, headers = LEAD_IDENTITY_UUID, HEADERS
+        if path == "router-starts-worker":
+            config["agent_id"] = PROJECT_AGENT_ID
+            role, headers = reviewer_id, _agent_in(db_uri, project_id)
+            lead_session = headers[ORCHESTRATION_SOURCE_HEADER]
+            app.state.factory.conversation_store.set_labels(
+                lead_session,
+                {
+                    PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+                    TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT),
+                },
+            )
+            assert identities.set_active_session(
+                project_id, LEAD_IDENTITY_UUID, lead_session, expected=None
+            )
+        # A new name frees "Board" for the next measured project.
+        name = "Without profile" if profiles is None else "With profile"
+        SqlAlchemyProjectStore(db_uri).update(project_id, name=name, config=config, user_id=ALICE)
+        app.state.sandbox_profiles = profiles
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            started = await _start(client, project_id, role, headers)
+        assert not started.is_success and role in bodies, started.text
+        if path == "copy-claim":
+            assert identities.get_identity(project_id, role).agent_id == _native_copy_id(
+                project_id, role, CLAUDE_NATIVE_AGENT_NAME
+            )
+        page_reads = sum(
+            "FROM project_identities" in statement
+            and "ORDER BY project_identities.created_at" in statement
+            for statement in statements
+        )
+        return page_reads, bodies.pop(role).sandbox_profile_id
+
+    without_profile = await identity_page_reads(None)
+    assert listings == []
+    with_profile = await identity_page_reads(catalog)
+    if path == "copy-claim":
+        assert with_profile == (without_profile[0] + 1, "long")
+        assert listings == [ALICE]
+    else:
+        assert with_profile == (without_profile[0], None)
+        assert listings == []
+    assert without_profile[1] is None
+
+
+@pytest.mark.parametrize("features", ["", "factory"])
+async def test_a_role_start_with_factory_off_reads_no_router_or_profiles(
+    client_for: Any, db_uri: str, features: str
+) -> None:
+    """Factory off for the deployment or the project stops a start before the router
+    profile's identity read and profile listing."""
+    client = client_for(features)
+    listings = _offer_router_profile(client._transport.app)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=False)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id, config={"host_type": "managed", "agent_id": PROJECT_AGENT_ID}, user_id=ALICE
+    )
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        started = await _start(client, project_id, "orchestrator")
+    assert started.status_code == 404, started.text
+    assert not any("FROM project_identities" in statement for statement in statements)
+    assert listings == []
 
 
 # Guards that a sandbox project's role launches its own sandbox; missed because role starts

@@ -8039,15 +8039,20 @@ def test_parse_contributed_provider_builds_registry_backed_factory(
     assert launcher.config.namespace == "sandboxes"
 
 
-@pytest.mark.parametrize("key", ["default_profile_id", "router_profile_id"])
+_UNMANAGED = "requires a provider that manages sandbox profiles"
+
+
 @pytest.mark.parametrize(
-    ("manages_profiles", "profile_id", "error"),
+    ("key", "manages_profiles", "profile_id", "error"),
     [
-        (True, "build", None),
-        (True, None, None),
-        (False, "build", "requires a provider that manages sandbox profiles"),
-        (True, "Build!", "must be a profile id"),
-        (True, 7, "must be a profile id"),
+        ("default_profile_id", True, "build", None),
+        ("default_profile_id", True, None, None),
+        ("default_profile_id", False, "build", _UNMANAGED),
+        ("default_profile_id", True, "Build!", "must be a profile id"),
+        ("default_profile_id", True, 7, "must be a profile id"),
+        # The router key goes through the same validator.
+        ("router_profile_id", True, "build", None),
+        ("router_profile_id", False, "build", _UNMANAGED),
     ],
 )
 def test_parse_profile_ids(
