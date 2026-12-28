@@ -2271,12 +2271,13 @@ def continued_session_placement_problem(
                 "continued_session_incompatible",
             )
     host: Host | None = None
-    if conv.host_id is not None and hosts_by_id is not None:
-        host = hosts_by_id.get(conv.host_id)
+    if hosts_by_id is not None:
+        host = hosts_by_id.get(conv.host_id) if conv.host_id is not None else None
         # The map leaves out ids it never fetched, so only a found row is an observation.
         if host is not None:
+            assert conv.host_id is not None
             record_host_observation(conv.host_id, host)
-    elif conv.host_id is not None and host_store is not None:
+    elif host_store is not None and conv.host_id is not None:
         host = host_store.get_host(conv.host_id)
         # A missing row is recorded too, so the offline check does not read it again.
         record_host_observation(conv.host_id, host)
