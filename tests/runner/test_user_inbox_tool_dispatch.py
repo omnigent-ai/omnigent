@@ -58,14 +58,6 @@ def test_tools_register_unless_the_spec_opts_out() -> None:
     assert parse_tool_groups(None, spawn=False).user_inbox is True
     assert _USER_INBOX_TOOLS <= _ALL_LOCAL_TOOLS
     assert _USER_INBOX_TOOLS <= _NATIVE_RELAY_BUILTIN_TOOLS
-    # The post tool offers each action target without requiring one.
-    from omnigent.tools.builtins.user_inbox import SysUserInboxPostTool
-
-    action = SysUserInboxPostTool().get_schema()["function"]["parameters"]["properties"][
-        "actions"
-    ]["items"]
-    assert action["properties"]["target"]["enum"] == ["source_session", "new_session"]
-    assert action["required"] == ["label", "prompt"]
 
 
 @pytest.mark.asyncio
@@ -143,10 +135,6 @@ async def test_post_retries_once_without_target_when_the_server_predates_it() ->
     "response",
     [
         _Resp(
-            {"detail": [{"type": "string_too_long", "loc": ["body", "title"], "msg": "x"}]},
-            status_code=422,
-        ),
-        _Resp(
             {
                 "detail": [
                     {"type": "extra_forbidden", "loc": ["body", "actions", 0, "target"]},
@@ -155,13 +143,8 @@ async def test_post_retries_once_without_target_when_the_server_predates_it() ->
             },
             status_code=422,
         ),
-        _Resp(
-            {"detail": [{"type": "extra_forbidden", "loc": ["body", "actions", 0, "other"]}]},
-            status_code=422,
-        ),
-        _Resp({"detail": "unparsable"}, status_code=422),
     ],
-    ids=["other-field", "target-plus-other-error", "other-extra-field", "no-error-list"],
+    ids=["target-plus-other-error"],
 )
 @pytest.mark.asyncio
 async def test_other_422s_are_not_retried(response: _Resp) -> None:

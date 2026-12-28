@@ -6616,12 +6616,7 @@ _USER_INBOX_TARGET_UNSUPPORTED_NOTE = (
 
 def _rejects_action_target_only(resp: httpx.Response) -> bool:
     """
-    Whether a 422 says only that ``target`` is an unknown field on actions.
-
-    A server from before action targets validates with ``extra="forbid"`` and
-    answers FastAPI's stock body, ``{"detail": [{"type": "extra_forbidden",
-    "loc": ["body", "actions", <index>, "target"], ...}]}``. Any other
-    validation error, even alongside that one, is not this case.
+    Return whether every 422 validation error rejects only an action's ``target`` field.
 
     :param resp: The server's response to the post.
     :returns: ``True`` when every validation error is the ``target`` extra field.

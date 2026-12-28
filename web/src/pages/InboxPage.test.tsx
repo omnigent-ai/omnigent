@@ -287,6 +287,8 @@ function proactiveInboxStub(overrides: Record<string, unknown> = {}) {
     fetchNextPage: vi.fn(),
     refetch: vi.fn(),
     update: vi.fn().mockResolvedValue(true),
+    replyStatus: vi.fn(),
+    setReplyStatus: vi.fn(),
     hasMarkAllContinuation: vi.fn().mockReturnValue(false),
     ...overrides,
   } as unknown as ReturnType<typeof proactiveInboxHook.useProactiveInbox>;
@@ -1343,6 +1345,28 @@ describe("interrupted runs", () => {
     expect(second![1]).toEqual(first![1]);
   });
 
+  it("keeps the card and shows the reason when the session rejects the resume", async () => {
+    const toasts: unknown[] = [];
+    const onToast = (e: Event) => toasts.push((e as CustomEvent).detail.content);
+    window.addEventListener("omnigent:toast", onToast);
+    onTestFinished(() => window.removeEventListener("omnigent:toast", onToast));
+    const row = interruptedConversation("sess_interrupted_rejected");
+    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+    vi.mocked(sessionsApi.postEvent).mockResolvedValueOnce({
+      queued: true,
+      rejected: true,
+      reason: "Harness failed to start",
+    });
+    renderPage();
+
+    const item = await screen.findByTestId("inbox-interrupted");
+    fireEvent.click(within(item).getByRole("button", { name: "Resume" }));
+
+    expect(await within(item).findByRole("alert")).toHaveTextContent("Harness failed to start");
+    expect(screen.getByTestId("inbox-interrupted")).toBeInTheDocument();
+    expect(toasts).not.toContain("Resumed Migrate tables");
+  });
+
   it("reports a policy-denied resume, and drops that failure once a new interruption arrives", async () => {
     const row = interruptedConversation("sess_interrupted_denied");
     vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
@@ -1697,7 +1721,12 @@ describe("agent suggestions", () => {
 
   it("takes an agent action and opens the composer with its prompt", () => {
     const update = vi.fn().mockResolvedValue(true);
-    stub({ items: [suggestion({ status: "read" })], update });
+    // A neighboring source-session action doesn't change where this one goes.
+    const actions = [
+      { label: "Ramp to 50%", prompt: "Ramp the flag to 50%", target: "source_session" as const },
+      { label: "Check metrics", prompt: "Check the flag's metrics" },
+    ];
+    stub({ items: [suggestion({ status: "read", actions })], update });
     renderPage();
 
     fireEvent.click(
@@ -1714,7 +1743,10 @@ describe("agent suggestions", () => {
     expect(peekNewSessionHandoff(token)).toEqual({ text: "Check the flag's metrics", files: [] });
   });
 
+  // Real item ids are 32 hex, which the reply derives its stable id from.
+  const REPLY_ITEM_ID = "0123456789abcdef0123456789abcdef";
   describe("reply actions", () => {
+    let view: ReturnType<typeof renderPage> | undefined;
     const replyActions = [
       {
         label: "Approve",
@@ -1725,9 +1757,15 @@ describe("agent suggestions", () => {
       { label: "Separate", prompt: "Look at the dashboards" },
     ];
     const replyItem = (overrides: Partial<Suggestion> = {}) =>
-      suggestion({ agentId: "agent_other", status: "read", actions: replyActions, ...overrides });
+      suggestion({
+        id: REPLY_ITEM_ID,
+        agentId: "agent_other",
+        status: "read",
+        actions: replyActions,
+        ...overrides,
+      });
     /** Run the real Inbox hook against a fake server holding *items*. */
-    const useReplyPage = (items: Suggestion[] = [replyItem()]) => {
+    const useReplyPage = (items: Suggestion[] = [replyItem()], queryClient?: QueryClient) => {
       useRealProactiveInbox();
       vi.mocked(conversationsHook.useConversations).mockReturnValue(
         conversationsStub([
@@ -1735,8 +1773,13 @@ describe("agent suggestions", () => {
         ]),
       );
       const fake = fakeSuggestionServer(items, identityModule.authenticatedFetch);
-      renderPage(undefined, false, {}, { inbox_items_available: true });
+      view = renderPage(queryClient, false, {}, { inbox_items_available: true });
       return fake;
+    };
+    /** Leave the Inbox and come back to it: same client and server, a fresh page. */
+    const remount = (queryClient: QueryClient) => {
+      view!.unmount();
+      view = renderPage(queryClient, false, {}, { inbox_items_available: true });
     };
     const openCard = async () => {
       await screen.findByTestId("inbox-suggestion");
@@ -1781,9 +1824,9 @@ describe("agent suggestions", () => {
 
       await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
       expect(fake.patches).toEqual([
-        { id: "sug_1", body: { resolution: "action_taken", resolution_action: 1 } },
+        { id: REPLY_ITEM_ID, body: { resolution: "action_taken", resolution_action: 1 } },
       ]);
-      expect(fake.state.get("sug_1")).toMatchObject({ status: "done" });
+      expect(fake.state.get(REPLY_ITEM_ID)).toMatchObject({ status: "done" });
       expect(sessionsApi.postEvent).toHaveBeenCalledOnce();
       expect(sessionsApi.postEvent).toHaveBeenCalledWith(
         "sess_src",
@@ -1828,14 +1871,19 @@ describe("agent suggestions", () => {
       accept({ queued: true });
       await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
       expect(fake.patches).toEqual([
-        { id: "sug_1", body: { resolution: "action_taken", resolution_action: 0 } },
+        { id: REPLY_ITEM_ID, body: { resolution: "action_taken", resolution_action: 0 } },
       ]);
     });
 
     it("keeps the card with the reason on failure, and a retry reuses the stable id", async () => {
-      vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
-        new sessionsApi.ApiError("Not accepted yet.", 503, sessionsApi.HOST_OFFLINE_CODE),
-      );
+      const toasts = toastsDuringTest();
+      vi.mocked(sessionsApi.postEvent)
+        .mockRejectedValueOnce(
+          new sessionsApi.ApiError("Not accepted yet.", 503, sessionsApi.HOST_OFFLINE_CODE),
+        )
+        .mockRejectedValueOnce(new sessionsApi.ApiError("Session not found", 404, "not_found"))
+        // Accepted by the server, but the session failed to start and won't run it.
+        .mockResolvedValueOnce({ queued: true, rejected: true, reason: "Harness failed to start" });
       const fake = useReplyPage();
       await openCard();
 
@@ -1847,9 +1895,24 @@ describe("agent suggestions", () => {
       expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
 
       fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() =>
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "That session was deleted or you can no longer reply to it.",
+        ),
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() =>
+        expect(screen.getByRole("alert")).toHaveTextContent("Harness failed to start"),
+      );
+      expect(fake.patches).toEqual([]);
+      expect(toasts).not.toContain("Sent to Flag rollout");
+      expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
       await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
-      const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
-      expect(second![1]).toEqual(first![1]);
+      const calls = vi.mocked(sessionsApi.postEvent).mock.calls;
+      expect(calls).toHaveLength(4);
+      expect(new Set(calls.map((call) => JSON.stringify(call[1]))).size).toBe(1);
       expect(fake.patches).toHaveLength(1);
     });
 
@@ -1877,7 +1940,7 @@ describe("agent suggestions", () => {
       expect(stableIdOf(b!)).not.toEqual(stableIdOf(a1!));
       expect(stableIdOf(a2!)).toEqual(stableIdOf(a1!));
       expect(fake.patches).toEqual([
-        { id: "sug_1", body: { resolution: "action_taken", resolution_action: 0 } },
+        { id: REPLY_ITEM_ID, body: { resolution: "action_taken", resolution_action: 0 } },
       ]);
     });
 
@@ -1899,26 +1962,107 @@ describe("agent suggestions", () => {
       fireEvent.click(screen.getByRole("button", { name: "Approve" }));
       await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
       expect(fake.patches).toEqual([
-        { id: "sug_1", body: { resolution: "action_taken", resolution_action: 0 } },
+        { id: REPLY_ITEM_ID, body: { resolution: "action_taken", resolution_action: 0 } },
       ]);
       expect(sessionsApi.postEvent).toHaveBeenCalledOnce();
       expect(toasts.filter((text) => text === "Sent to Flag rollout")).toHaveLength(1);
     });
 
-    it("explains a source session that is gone and keeps the card", async () => {
-      vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
-        new sessionsApi.ApiError("Session not found", 404, "not_found"),
-      );
-      const fake = useReplyPage();
+    it("stays close-only after leaving the Inbox and returning", async () => {
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const fake = useReplyPage(undefined, queryClient);
+      await openCard();
+      fake.failures.patch = 1;
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Your reply was sent, but");
+
+      remount(queryClient);
       await openCard();
 
+      expect(screen.getByRole("alert")).toHaveTextContent("Your reply was sent, but");
+      expect(screen.getByRole("button", { name: "Hold off" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(sessionsApi.postEvent).toHaveBeenCalledOnce();
+      expect(fake.patches).toEqual([
+        { id: REPLY_ITEM_ID, body: { resolution: "action_taken", resolution_action: 0 } },
+      ]);
+    });
+
+    it("finishes a send that is still running when the Inbox is left, without a second send", async () => {
+      let accept: (value: { queued: boolean }) => void = () => {};
+      vi.mocked(sessionsApi.postEvent).mockReturnValueOnce(
+        new Promise((resolve) => {
+          accept = resolve;
+        }),
+      );
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const fake = useReplyPage(undefined, queryClient);
+      await openCard();
       fireEvent.click(screen.getByRole("button", { name: "Approve" }));
 
-      expect(await screen.findByRole("alert")).toHaveTextContent(
-        "That session was deleted or you can no longer reply to it.",
+      remount(queryClient);
+      await openCard();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      expect(sessionsApi.postEvent).toHaveBeenCalledOnce();
+
+      accept({ queued: true });
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      expect(sessionsApi.postEvent).toHaveBeenCalledOnce();
+      expect(fake.patches).toEqual([
+        { id: REPLY_ITEM_ID, body: { resolution: "action_taken", resolution_action: 0 } },
+      ]);
+    });
+
+    it("sends a reply under the same stable id from a fresh page", async () => {
+      vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(new Error("response lost"));
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      useReplyPage(undefined, queryClient);
+      await openCard();
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await screen.findByRole("alert");
+
+      remount(queryClient);
+      await openCard();
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+      await waitFor(() => expect(screen.queryByTestId("inbox-suggestion")).toBeNull());
+      const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
+      expect(stableIdOf(second!)).toMatch(/^[0-9a-f]{32}$/);
+      expect(stableIdOf(second!)).toEqual(stableIdOf(first!));
+    });
+
+    it("labels a prompt the source session would run as a shell command", async () => {
+      useRealProactiveInbox();
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(
+        conversationsStub([
+          conversation({
+            id: "sess_src",
+            title: "Flag rollout",
+            status: "idle",
+            harness: "claude-native",
+            permission_level: 4,
+          }),
+        ]),
       );
-      expect(fake.patches).toEqual([]);
-      expect(screen.getByTestId("inbox-suggestion")).toBeInTheDocument();
+      fakeSuggestionServer(
+        [
+          replyItem({
+            actions: [
+              { label: "Run it", prompt: "!git status", target: "source_session" },
+              { label: "Ask", prompt: "Please check git status", target: "source_session" },
+            ],
+          }),
+        ],
+        identityModule.authenticatedFetch,
+      );
+      renderPage(undefined, false, {}, { inbox_items_available: true });
+      await openCard();
+
+      const replies = screen.getByTestId("inbox-suggestion-replies");
+      expect(within(replies).getAllByText(/Shell command/)).toHaveLength(1);
+      expect(replies.querySelectorAll("li")[0]).toHaveTextContent("Shell command");
     });
 
     it.each([
@@ -1938,7 +2082,7 @@ describe("agent suggestions", () => {
 
         await waitFor(() =>
           expect(fake.patches).toEqual([
-            { id: "sug_1", body: { resolution: "action_taken", resolution_action: 0 } },
+            { id: REPLY_ITEM_ID, body: { resolution: "action_taken", resolution_action: 0 } },
           ]),
         );
         expect(handoffText()).toBe("Yes, go ahead with the rollout");
@@ -1958,21 +2102,6 @@ describe("agent suggestions", () => {
       expect(sessionsApi.postEvent).toHaveBeenCalledOnce();
       expect(handoffText()).toBeUndefined();
       expect(fake.patches).toHaveLength(1);
-    });
-
-    it("keeps the composer handoff for a new-session action beside reply actions", async () => {
-      const fake = useReplyPage();
-      await openCard();
-
-      fireEvent.click(screen.getByRole("button", { name: "Separate" }));
-
-      await waitFor(() =>
-        expect(fake.patches).toEqual([
-          { id: "sug_1", body: { resolution: "action_taken", resolution_action: 2 } },
-        ]),
-      );
-      expect(handoffText()).toBe("Look at the dashboards");
-      expect(sessionsApi.postEvent).not.toHaveBeenCalled();
     });
   });
 

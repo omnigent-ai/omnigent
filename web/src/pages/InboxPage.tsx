@@ -46,7 +46,7 @@ import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
@@ -68,6 +68,10 @@ import {
   useApprovalVerdicts,
   usePendingApprovalItems,
 } from "@/components/approvals/pendingApprovals";
+import {
+  nativeShellHarness,
+  splitNativeShellCommand,
+} from "@/components/composer/composerHighlight";
 import { SuggestionMedia } from "@/components/inbox/SuggestionMedia";
 import {
   DropdownMenu,
@@ -161,13 +165,6 @@ const REPLY_SESSION_UNAVAILABLE_MESSAGE =
 type ResumeStatus =
   { state: "sending" } | { state: "failed"; message: string; retryStableId: string };
 
-/** Per-suggestion reply state; absent means idle. Stable ids live apart, per item and action. */
-type ReplyStatus =
-  | { state: "sending"; index: number }
-  | { state: "failed"; index: number; message: string }
-  // The message was delivered but closing the item failed: never send it again.
-  | { state: "delivered"; index: number; message: string };
-
 type SendOutcome = { ok: true } | { ok: false; message: string };
 
 /**
@@ -195,7 +192,12 @@ async function sendUserMessage(
       // An offline host would otherwise record a failed turn while the POST answers `queued`.
       { holdWhenHostOffline: true },
     );
-    return result.denied ? { ok: false, message: "A policy blocked this message." } : { ok: true };
+    if (result.denied) return { ok: false, message: "A policy blocked this message." };
+    // Accepted but never to be delivered, e.g. the session failed to start.
+    if (result.rejected) {
+      return { ok: false, message: result.reason || "The session could not take this message." };
+    }
+    return { ok: true };
   } catch (error: unknown) {
     const code = error instanceof ApiError ? error.code : null;
     return {
@@ -325,12 +327,6 @@ export function InboxPage() {
   // stable when new items shift positions.
   const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
   const [resumeStatuses, setResumeStatuses] = useState<Record<string, ResumeStatus>>({});
-  const [replyStatuses, setReplyStatuses] = useState<Record<string, ReplyStatus>>({});
-  // Items with a reply on the wire; state alone lags a second click in the same tick.
-  const replyInFlight = useRef(new Set<string>());
-  // A send's stable id per item and action, kept until the item is delivered and
-  // closed, so a retry of one action reuses its own id however many others failed since.
-  const replyStableIds = useRef(new Map<string, string>());
 
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = conversationsQuery;
   // One snapshot fetch per session that reports pending prompts (see `usePendingApprovalItems`);
@@ -646,39 +642,32 @@ export function InboxPage() {
     });
   };
   /**
-   * Send a reply action's prompt to the session that posted the item, in place.
-   * The item resolves only once the send is accepted; a failure keeps the card
-   * with the reason, and retrying the same action reuses its stable id so a send
-   * that did land is not delivered twice.
+   * Send a reply action's prompt to the session that posted the item, in place,
+   * then resolve the item. Progress lives in the Inbox scope so it outlives this
+   * page. The stable id derives from item and action, so a repeat of the same
+   * send, even after a reload, is deduplicated by the server.
    */
   const replyToSourceSession = (item: Suggestion, index: number, sessionTitle: string) => {
     const action = item.actions[index];
-    if (!action || replyInFlight.current.has(item.id)) return;
-    const previous = replyStatuses[item.id];
+    const previous = proactiveInbox.replyStatus(item.id);
+    if (!action || previous?.state === "sending") return;
     // Delivered but not closed: only the same action's close is retried; nothing is sent.
     if (previous?.state === "delivered") {
       if (previous.index === index) closeDeliveredReply(item, index);
       return;
     }
-    const idKey = `${item.id}:${index}`;
-    let stableId = replyStableIds.current.get(idKey);
-    if (stableId === undefined) {
-      stableId = randomUUID().replace(/-/g, "");
-      replyStableIds.current.set(idKey, stableId);
-    }
-    replyInFlight.current.add(item.id);
-    setReplyStatuses((prev) => ({ ...prev, [item.id]: { state: "sending", index } }));
-    void sendUserMessage(item.sourceSessionId, action.prompt, stableId, {
+    proactiveInbox.setReplyStatus(item.id, { state: "sending", index });
+    void sendUserMessage(item.sourceSessionId, action.prompt, replyStableId(item.id, index), {
       hostOffline: REPLY_HOST_OFFLINE_MESSAGE,
       sandboxStarting: REPLY_SANDBOX_STARTING_MESSAGE,
       unavailable: REPLY_SESSION_UNAVAILABLE_MESSAGE,
     }).then((outcome) => {
-      replyInFlight.current.delete(item.id);
       if (!outcome.ok) {
-        setReplyStatuses((prev) => ({
-          ...prev,
-          [item.id]: { state: "failed", index, message: outcome.message },
-        }));
+        proactiveInbox.setReplyStatus(item.id, {
+          state: "failed",
+          index,
+          message: outcome.message,
+        });
         return;
       }
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
@@ -688,8 +677,7 @@ export function InboxPage() {
   };
   /** Resolve an item whose reply was accepted; on failure, remember the delivery. */
   const closeDeliveredReply = (item: Suggestion, index: number) => {
-    replyInFlight.current.add(item.id);
-    setReplyStatuses((prev) => ({ ...prev, [item.id]: { state: "sending", index } }));
+    proactiveInbox.setReplyStatus(item.id, { state: "sending", index });
     void proactiveInbox
       .update(
         item.id,
@@ -698,21 +686,14 @@ export function InboxPage() {
         { onError: () => {} },
       )
       .then((closed) => {
-        replyInFlight.current.delete(item.id);
-        if (closed) {
-          for (const key of [...replyStableIds.current.keys()]) {
-            if (key.startsWith(`${item.id}:`)) replyStableIds.current.delete(key);
-          }
+        // A successful close already dropped the item's reply progress.
+        if (!closed) {
+          proactiveInbox.setReplyStatus(item.id, {
+            state: "delivered",
+            index,
+            message: REPLY_SENT_NOT_CLOSED_MESSAGE,
+          });
         }
-        setReplyStatuses((prev) => {
-          const { [item.id]: _status, ...rest } = prev;
-          return closed
-            ? rest
-            : {
-                ...rest,
-                [item.id]: { state: "delivered", index, message: REPLY_SENT_NOT_CLOSED_MESSAGE },
-              };
-        });
       });
   };
   const rowsById = new Map(allRows.map((row) => [row.id, row]));
@@ -734,7 +715,7 @@ export function InboxPage() {
       const fromAdvisor = isAdvisorItem(item);
       const sourceRow = rowsById.get(item.sourceSessionId);
       const sourceTitle = sourceRow ? conversationDisplayLabel(sourceRow) : "the source session";
-      const replyStatus = replyStatuses[item.id];
+      const replyStatus = proactiveInbox.replyStatus(item.id);
       const replying = replyStatus?.state === "sending";
       const takeAction = (index: number) => {
         const action = item.actions[index];
@@ -748,7 +729,9 @@ export function InboxPage() {
         navigate(newSessionLocation(action.prompt, []));
       };
       const replyActions = item.actions.flatMap((action, index) =>
-        repliesInPlace(item, action) ? [{ action, index }] : [],
+        repliesInPlace(item, action)
+          ? [{ action, index, shell: runsAsShellCommand(action.prompt, sourceRow) }]
+          : [],
       );
       return (
         <InboxCard
@@ -1413,14 +1396,26 @@ function SessionLine({ title, detail }: { title: string; detail?: string }) {
   );
 }
 
+/**
+ * The send's stable id, 32 lowercase hex as the server requires: an item's id
+ * (also 32 hex) with the action index in the last two digits. An item's actions
+ * never change, so the same action always sends under the same id.
+ */
+function replyStableId(itemId: string, index: number): string {
+  return /^[0-9a-f]{32}$/.test(itemId)
+    ? `${itemId.slice(0, 30)}${index.toString(16).padStart(2, "0")}`
+    : randomUUID().replace(/-/g, "");
+}
+
+/** Whether the source session would run *prompt* as a direct shell command, as its composer would. */
+function runsAsShellCommand(prompt: string, row: Conversation | undefined): boolean {
+  const harness = row ? nativeShellHarness(row.harness, row.permission_level) : null;
+  return harness !== null && splitNativeShellCommand(prompt, harness) !== null;
+}
+
 const replyPromptId = (itemId: string, index: number) => `inbox-reply-${itemId}-${index}`;
 
-/**
- * The messages a suggestion's reply buttons send, shown before any click: the
- * agent wrote each prompt, but it goes out as the viewer's own message, so a
- * button labelled "Approve" must not hide what it says. Plain text, so touch
- * and keyboard users see it without hovering.
- */
+/** Show each agent-authored reply before it is sent as the viewer's message. */
 function SuggestionReplies({
   itemId,
   sessionTitle,
@@ -1428,7 +1423,7 @@ function SuggestionReplies({
 }: {
   itemId: string;
   sessionTitle: string;
-  replies: { action: { label: string; prompt: string }; index: number }[];
+  replies: { action: { label: string; prompt: string }; index: number; shell: boolean }[];
 }) {
   const headingId = useId();
   return (
@@ -1445,9 +1440,12 @@ function SuggestionReplies({
         <span className="truncate">Sent as your message to {sessionTitle}</span>
       </h3>
       <ul className="flex flex-col gap-1">
-        {replies.map(({ action, index }) => (
+        {replies.map(({ action, index, shell }) => (
           <li key={index} className="flex flex-col rounded-md border border-border px-2 py-1">
-            <span className="text-xs font-medium">{action.label}</span>
+            <span className="text-xs font-medium">
+              {action.label}
+              {shell && <span className="ml-1.5 font-normal text-status-red">· Shell command</span>}
+            </span>
             <span
               id={replyPromptId(itemId, index)}
               className="max-h-32 overflow-auto whitespace-pre-wrap break-words text-muted-foreground"

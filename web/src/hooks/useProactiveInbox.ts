@@ -96,9 +96,22 @@ interface ScopeState {
    * until the PATCH settles and writes the server's count. Cards are unaffected.
    */
   started: Map<string, Map<string, number>>;
+  /**
+   * Each item's in-place reply progress, kept here so it survives the Inbox page
+   * unmounting: a send or close still running when the viewer leaves finishes, and
+   * a returning viewer sees a delivered reply as delivered. Dropped once the item closes.
+   */
+  replies: Map<string, SuggestionReplyStatus>;
   /** Instances to re-render when the overlay changes. */
   listeners: Set<() => void>;
 }
+
+/** Progress of an in-place reply action; `index` is the action sent. */
+export type SuggestionReplyStatus =
+  | { state: "sending"; index: number }
+  | { state: "failed"; index: number; message: string }
+  // The message was delivered but closing the item failed: never send it again.
+  | { state: "delivered"; index: number; message: string };
 
 const scopes = new WeakMap<QueryClient, Map<string, ScopeState>>();
 
@@ -137,6 +150,7 @@ function scopeState(queryClient: QueryClient, scopeKeyText: string): ScopeState 
       markAllPasses: new Map(),
       confirmed: new Map(),
       started: new Map(),
+      replies: new Map(),
       listeners: new Set(),
     };
     byKey.set(scopeKeyText, state);
@@ -304,6 +318,9 @@ export function useProactiveInbox(
             );
             scope.confirmed.set(id, reply.item.status);
             carryStartedVersions(scope, before, dataVersions(queryClient, key), id);
+          }
+          if (saved !== null && "resolution" in change && change.resolution !== "none") {
+            scope.replies.delete(id);
           }
           return saved !== null;
         })
@@ -530,6 +547,14 @@ export function useProactiveInbox(
     fetchNextPage: query.fetchNextPage,
     refetch: query.refetch,
     update,
+    /** The item's in-place reply progress, kept across the page unmounting. */
+    replyStatus: (id: string): SuggestionReplyStatus | undefined => state.replies.get(id),
+    /** Record (or with `null`, clear) the item's reply progress and re-render. */
+    setReplyStatus: (id: string, status: SuggestionReplyStatus | null) => {
+      if (status === null) state.replies.delete(id);
+      else state.replies.set(id, status);
+      state.listeners.forEach((listener) => listener());
+    },
     /** Whether {@link markAllRead} is available; older servers mark one item at a time. */
     canMarkAllRead: enabled && info.inbox_mark_all_read === true,
     /**

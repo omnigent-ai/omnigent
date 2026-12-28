@@ -6,7 +6,6 @@ import {
   reconcileMarkAllRead,
   reconcileSuggestion,
   statusAfterUpdate,
-  suggestionFromWire,
   suggestionLinkTarget,
   suggestionPreview,
   unreadCountText,
@@ -34,7 +33,14 @@ const wire = {
   title: "Ramp up",
   body_md: "Body",
   links: [{ type: "pr", ref: "https://github.com/acme/app/pull/7" }],
-  actions: [{ label: "Ramp up", prompt: "Ramp it" }, { label: 3 }],
+  actions: [
+    { label: "Ramp up", prompt: "Ramp it" },
+    { label: 3 },
+    { label: "Reply", prompt: "Go on", target: "source_session" },
+    { label: "Fresh", prompt: "Start", target: "new_session" },
+    { label: "Odd", prompt: "Odd", target: "somewhere_else" },
+    { label: "Num", prompt: "Num", target: 7 },
+  ],
   media: [{ type: "chart", chart: { version: 1 } }, { type: 3 }, "x"],
   source_session_id: "sess",
   status: "unread",
@@ -86,7 +92,14 @@ describe("API calls", () => {
       unreadCountCapped: true,
     });
     expect(result.data[0]).toMatchObject({ id: "sug_1", bodyMd: "Body", sourceSessionId: "sess" });
-    expect(result.data[0].actions).toEqual([{ label: "Ramp up", prompt: "Ramp it" }]);
+    // Only source_session is kept as a target; anything else reads as a new session.
+    expect(result.data[0].actions).toEqual([
+      { label: "Ramp up", prompt: "Ramp it" },
+      { label: "Reply", prompt: "Go on", target: "source_session" },
+      { label: "Fresh", prompt: "Start" },
+      { label: "Odd", prompt: "Odd" },
+      { label: "Num", prompt: "Num" },
+    ]);
     // Blocks without a string type are dropped; the rest pass through for their renderer.
     expect(result.data[0].media).toEqual([{ type: "chart", chart: { version: 1 } }]);
   });
@@ -249,34 +262,5 @@ describe("suggestionPreview", () => {
     expect(suggestionPreview("> quoted")).toBe("quoted");
     // A marker-only line (thematic break) still collapses and is skipped.
     expect(suggestionPreview("---\nActual content")).toBe("Actual content");
-  });
-});
-
-describe("action targets", () => {
-  const base = { id: "i", kind: "info", title: "t", body_md: "b", source_session_id: "s" };
-  const parse = (actions: unknown[]) =>
-    suggestionFromWire({
-      ...base,
-      actions,
-      status: "unread",
-      created_at: 1,
-    } as unknown as Parameters<typeof suggestionFromWire>[0]).actions;
-
-  it("keeps source_session, and reads anything else as a new session", () => {
-    expect(
-      parse([
-        { label: "A", prompt: "a", target: "source_session" },
-        { label: "B", prompt: "b", target: "new_session" },
-        { label: "C", prompt: "c" },
-        { label: "D", prompt: "d", target: "somewhere_else" },
-        { label: "E", prompt: "e", target: 7 },
-      ]),
-    ).toEqual([
-      { label: "A", prompt: "a", target: "source_session" },
-      { label: "B", prompt: "b" },
-      { label: "C", prompt: "c" },
-      { label: "D", prompt: "d" },
-      { label: "E", prompt: "e" },
-    ]);
   });
 });

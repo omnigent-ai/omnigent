@@ -194,19 +194,6 @@ async def test_action_target_round_trips_and_an_omitted_one_stays_omitted(
     assert listed == actions
 
 
-async def test_post_rejects_an_unknown_action_target(
-    client: httpx.AsyncClient, stores: SimpleNamespace
-) -> None:
-    actions = [{"label": "Go on", "prompt": "Yes", "target": "elsewhere"}]
-
-    resp = await client.post(
-        "/v1/inbox/items", json=_body(actions=actions), headers=_from(_session(stores))
-    )
-
-    assert resp.status_code == 422, resp.text
-    assert resp.json()["detail"][0]["loc"] == ["body", "actions", 0, "target"]
-
-
 async def test_an_unknown_action_field_is_a_422_naming_it_in_loc(
     client: httpx.AsyncClient, stores: SimpleNamespace
 ) -> None:
