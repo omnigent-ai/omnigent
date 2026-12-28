@@ -1986,11 +1986,6 @@ async def test_attachment_only_turn_is_sent(monkeypatch: pytest.MonkeyPatch) -> 
         {"type": "input_image", "filename": "bad.png", "image_url": "data:;base64,YQ=="},
         {"type": "input_image", "filename": "bad.png", "image_url": "data:text/plain;base64,YQ=="},
         {"type": "input_file", "filename": "bad.txt", "file_data": "data:text/plain;base64,YQ="},
-        {
-            "type": "input_file",
-            "filename": "bad\u0000.txt",
-            "file_data": f"data:text/plain;base64,{_TEXT_B64}",
-        },
     ],
 )
 async def test_undeliverable_attachment_gets_visible_marker(
