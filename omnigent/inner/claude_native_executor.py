@@ -469,7 +469,10 @@ class ClaudeNativeExecutor(Executor):
             announced_add_directory = False
             while True:
                 refusal: (
-                    ClaudeUserPromptPending | ClaudeTerminalDialog | ClaudeComposerNotCleared | None
+                    ClaudeUserPromptPending
+                    | ClaudeTerminalDialog
+                    | ClaudeComposerNotCleared
+                    | None
                 ) = None
                 # One span per delivery attempt; the hold between attempts yields to the chat.
                 with telemetry.span("claude_native.inject"):

@@ -834,9 +834,7 @@ class ClaudeAddDirectoryPrompt(ClaudeTerminalDialog):
         ``("No, start without it", "Yes, add it")``; empty when none were read.
     """
 
-    def __init__(
-        self, message: str, *, directory: str | None, options: tuple[str, ...]
-    ) -> None:
+    def __init__(self, message: str, *, directory: str | None, options: tuple[str, ...]) -> None:
         super().__init__(message, awaits_answer=True)
         self.directory = directory
         self.options = options
@@ -10861,9 +10859,7 @@ def _wait_for_claude_prompt_ready(
                         surface=surface,
                     )
                 # The reclaim hands back a dialog Escape would quit as an overlay.
-                added_directory = _added_directory_refusal(
-                    _capture_pane(socket_path, tmux_target)
-                )
+                added_directory = _added_directory_refusal(_capture_pane(socket_path, tmux_target))
                 if added_directory is not None:
                     raise added_directory
                 raise ClaudeTerminalDialog(

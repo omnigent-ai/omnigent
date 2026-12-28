@@ -571,8 +571,8 @@ async def test_an_unanswered_add_directory_question_names_the_manual_step(
     assert error.code == "claude_terminal_dialog_open"
     assert error.title == "Claude Code is asking whether to add /tmp"
     assert error.remediation == (
-        "Open Claude Code's terminal and choose \"No, start without it\" or "
-        "\"Yes, add it\", then resend your message."
+        'Open Claude Code\'s terminal and choose "No, start without it" or '
+        '"Yes, add it", then resend your message.'
     )
     assert error.undelivered is True
     assert pane.delivered == []
