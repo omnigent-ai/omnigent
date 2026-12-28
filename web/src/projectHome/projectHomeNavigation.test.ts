@@ -16,10 +16,6 @@ import {
 describe("project home navigation", () => {
   it.each(["", "/ml/omnigent-embed"])("round-trips a project name under mount %j", (mount) => {
     expect(projectHomePath("My Project")).toBe("/projects/My%20Project");
-    const connection = projectConnectionPath("a/b", "project id", "slack", "channel&1");
-    expect(connection).toBe(
-      "/projects/a%2Fb?projectId=project+id&connections=slack&connection=channel%261",
-    );
     expect(projectNameFromHomePath(`${mount}${projectHomePath("My Project")}`)).toBe("My Project");
     expect(projectNameFromHomePath(`${mount}${projectHomePath("a/b")}/`)).toBe("a/b");
     expect(projectNameFromHomePath(`${mount}/projects/%E0`)).toBeNull();
@@ -28,7 +24,11 @@ describe("project home navigation", () => {
     expect(projectNameFromHomePath(`${mount}/c/session`)).toBeNull();
   });
 
-  it("links the side panel to a session by an encoded query parameter", () => {
+  it("encodes connection and session navigation targets", () => {
+    const connection = projectConnectionPath("a/b", "project id", "slack", "channel&1");
+    expect(connection).toBe(
+      "/projects/a%2Fb?projectId=project+id&connections=slack&connection=channel%261",
+    );
     const search = projectSessionPanelSearch("a b/c&d");
     expect(search).toBe("?session=a+b%2Fc%26d");
     expect(new URLSearchParams(search).get(PROJECT_PANEL_SESSION_PARAM)).toBe("a b/c&d");

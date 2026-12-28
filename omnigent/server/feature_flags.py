@@ -1158,6 +1158,21 @@ def github_etag_reads_stamp() -> bool | None:
         return False
 
 
+def working_copy_snapshot_stamp() -> bool | None:
+    """
+    Whether ``working_copy_snapshot`` is on right now, stamped on the workspace calls that
+    read snapshots. ``None`` outside a server; a failing provider stamps off, the default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.WORKING_COPY_SNAPSHOT)
+    except Exception:  # off is the safe side: the host then keeps its own flag
+        _logger.warning("Couldn't read working_copy_snapshot; stamping off", exc_info=True)
+        return False
+
+
 def _serving_feature_enabled(feature: Feature) -> bool:
     """Read a live opt-in gate; off outside a server or when the provider fails."""
     current = _serving_feature_flags
