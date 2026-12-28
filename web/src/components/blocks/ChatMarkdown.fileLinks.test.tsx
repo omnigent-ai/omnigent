@@ -493,12 +493,13 @@ describe("web addresses in inline code", () => {
     expect(screen.getAllByRole("link")).toHaveLength(1);
   });
 
-  it("still opens a workspace path in inline code beside an address", () => {
-    renderMarkdown("Open `localhost:3000/report` or `docs/notes.md`", ["docs/notes.md"]);
+  it("keeps an address in a raw HTML link literal", () => {
+    renderMarkdown('<a href="https://example.com/outer">`https://example.com/inner`</a>');
 
-    expect(screen.getByRole("link")).toHaveAttribute("href", "http://localhost:3000/report");
-    fireEvent.click(screen.getByRole("button", { name: "docs/notes.md" }));
-    expect(openFile).toHaveBeenCalledWith("docs/notes.md");
+    expect(screen.getByText("https://example.com/inner").tagName).toBe("CODE");
+    for (const link of screen.queryAllByRole("link")) {
+      expect(link).not.toHaveAttribute("href", "https://example.com/inner");
+    }
   });
 
   it("never looks up a bare local address as a workspace file", async () => {

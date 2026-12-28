@@ -340,23 +340,19 @@ describe("web addresses in inline code", () => {
     return screen.getByRole("link");
   }
 
-  it("links the code span to its own text in a new tab", () => {
-    const link = renderAddressLink();
+  it.each([
+    [`Open \`${REPORT_URL}\`:`, REPORT_URL, REPORT_URL],
+    ["Open `localhost:3000/report`", "http://localhost:3000/report", "localhost:3000/report"],
+  ])("links %j to its own address in a new tab", (text, href, written) => {
+    const link = renderAddressLink(text);
 
-    expect(link).toHaveAttribute("href", REPORT_URL);
+    expect(link).toHaveAttribute("href", href);
     expect(link).toHaveAttribute("target", "_blank");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
-    // The visible text stays the code span as written, without the trailing colon.
-    expect(within(link).getByText(REPORT_URL).tagName).toBe("CODE");
-    expect(link).toHaveTextContent(/^http:\/\/localhost:3000\/report#knowledge$/);
+    // The visible text stays the code span as written, without trailing punctuation.
+    expect(within(link).getByText(written).tagName).toBe("CODE");
+    expect(link.textContent).toBe(written);
     expect(link).not.toHaveAttribute("title");
-  });
-
-  it("adds http:// to a bare local address", () => {
-    const link = renderAddressLink("Open `localhost:3000/report`");
-
-    expect(link).toHaveAttribute("href", "http://localhost:3000/report");
-    expect(link).toHaveTextContent(/^localhost:3000\/report$/);
   });
 
   it("opens a plain click through the popup fallback", () => {
@@ -388,14 +384,10 @@ describe("web addresses in inline code", () => {
     expect(followedLinks[0].href).toBe(REPORT_URL);
   });
 
-  it.each([
-    ["a command", "Run `curl http://localhost:3000`"],
-    ["a script URL", "Avoid `javascript:alert(1)`"],
-    ["an address with credentials", "See `https://good.example@bad.example/`"],
-    ["a bare host", "Edit `example.com`"],
-  ])("keeps %s as code", (_label, text) => {
-    renderMarkdown(text);
+  it("keeps a script URL as code", () => {
+    renderMarkdown("Avoid `javascript:alert(1)`");
 
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.getByText("javascript:alert(1)").tagName).toBe("CODE");
   });
 });

@@ -67,6 +67,7 @@ import {
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { inlineCodeUrlHref } from "@/lib/inlineCodeUrl";
+import { createOpaqueHtmlTracker } from "@/lib/markdownOpaqueTags";
 import { IN_APP_SPACE_OPEN, sameServerSpacePath } from "@/spaces/ui/spaceNavigation";
 import { isPlainSpaceClick } from "@/spaces/ui/useOpenSpaceInPlace";
 import { requestSandboxWake } from "@/hooks/useSandboxAutoWake";
@@ -610,7 +611,7 @@ export function WorkspaceFileLink({
     const blankHref =
       !download && props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     // An address the agent wrote as code opens on click and fetches nothing
-    // first: no video player, PR label or PR status lookup.
+    // first: no video player, PR label, PR status or hover card.
     const fromInlineCode = (props as Record<string, unknown>)[INLINE_CODE_URL_ATTRIBUTE] === "true";
     const pullRequest = fromInlineCode ? null : githubPullRequest(rebased);
     const video =
@@ -640,28 +641,25 @@ export function WorkspaceFileLink({
         {label}
       </a>
     );
-    if (fromInlineCode) {
-      return (
-        <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
-          {link}
-        </ChatLinkPin>
-      );
-    }
     if (!video) {
       return (
         <ChatLinkPin href={rebased} conversationId={conversationId} label={children}>
           <WithChatPullRequestMenu
             href={rebased}
-            reference={{
-              linkProps: { ...props, onClick },
-              plain: {
-                className: cn(STREAMDOWN_LINK_CLASS, className),
-                title: linkTitle,
-                attributes: STREAMDOWN_LINK_DATA,
-                children: label,
-              },
-              written: children === href ? undefined : children,
-            }}
+            reference={
+              fromInlineCode
+                ? undefined
+                : {
+                    linkProps: { ...props, onClick },
+                    plain: {
+                      className: cn(STREAMDOWN_LINK_CLASS, className),
+                      title: linkTitle,
+                      attributes: STREAMDOWN_LINK_DATA,
+                      children: label,
+                    },
+                    written: children === href ? undefined : children,
+                  }
+            }
           >
             {link}
           </WithChatPullRequestMenu>
@@ -1534,14 +1532,16 @@ function rehypePersonMentions(forms: readonly TicketMentionForm[], marker: strin
 }
 
 /**
- * Wrap inline code that is exactly one web address in a link to it, titled with
- * `marker` so {@link rehypeInlineCodeUrlLinks} can tell it from a written link.
- * Fenced code and code already inside a link stay literal.
+ * Wrap inline code that is exactly one web address in a link titled `marker`, so
+ * {@link rehypeInlineCodeUrlLinks} can tell it from a written link. Fenced code and
+ * code already inside a Markdown or raw HTML link stay literal.
  */
 function remarkInlineCodeUrls(marker: string) {
   const visit = (node: MarkdownTextNode) => {
     if (!node.children || ["link", "linkReference", "definition"].includes(node.type)) return;
+    const insideOpaqueHtml = createOpaqueHtmlTracker();
     node.children = node.children.map((child: MarkdownTextNode) => {
+      if (insideOpaqueHtml(child)) return child;
       if (child.type !== "inlineCode") {
         visit(child);
         return child;
