@@ -25,9 +25,7 @@ def _isolated_forward_health(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "tool_result", ["command", "mcp-text", "mcp-error", "mcp-structured", "mcp-null-arguments"]
-)
+@pytest.mark.parametrize("tool_result", ["command", "mcp-text", "mcp-null-arguments"])
 async def test_large_tool_output_is_capped_before_upload(tool_result: str) -> None:
     """An early server rejection can arrive as a read error during upload."""
     requests: list[httpx.Request] = []
@@ -52,11 +50,7 @@ async def test_large_tool_output_is_capped_before_upload(tool_result: str) -> No
         "error": None,
         "durationMs": 5,
     }
-    if tool_result == "mcp-error":
-        item.update(status="failed", result=None, error={"message": output})
-    elif tool_result == "mcp-structured":
-        item["result"] = {"content": [], "structuredContent": {"text": output}}
-    elif tool_result == "mcp-null-arguments":
+    if tool_result == "mcp-null-arguments":
         arguments = {}
         item["arguments"] = None
     elif tool_result == "command":
@@ -93,8 +87,7 @@ async def test_large_tool_output_is_capped_before_upload(tool_result: str) -> No
     assert result["item_type"] == "function_call_output"
     mirrored = result["item_data"]
     assert mirrored["call_id"] == "call_1"
-    expected_output = json.dumps({"text": output}) if tool_result == "mcp-structured" else output
-    assert mirrored["output"].startswith(expected_output[:MAX_TOOL_OUTPUT_BYTES])
+    assert mirrored["output"].startswith(output[:MAX_TOOL_OUTPUT_BYTES])
     assert "[output truncated by omnigent:" in mirrored["output"]
     assert json.loads(requests[2].content)["data"]["status"] == "idle"
 

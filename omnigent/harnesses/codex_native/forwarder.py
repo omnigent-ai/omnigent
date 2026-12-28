@@ -4034,6 +4034,28 @@ async def _post_resume_turn_status(
         and forwarder_state.running_reported_turn_id == edge.turn_id
     ):
         return
+    if edge is not None and edge.turn_id is not None and edge.status != "running":
+        recovered_turn = next(
+            (
+                turn
+                for turn in turns
+                if isinstance(turn, dict) and _turn_id_from_payload(turn) == edge.turn_id
+            ),
+            None,
+        )
+        await _finish_turn_reply(
+            client,
+            session_id,
+            {"threadId": thread_id},
+            turn_id=edge.turn_id,
+            succeeded=(
+                edge.status == "idle"
+                and recovered_turn is not None
+                and _omnigent_status_from_resume_turn(recovered_turn) == "idle"
+                and _raw_turn_status(recovered_turn) == "completed"
+            ),
+            forwarder_state=forwarder_state,
+        )
     published = await _post_turn_status_edge(client, session_id, edge)
     if edge is not None and edge.status == "failed" and forwarder_state is not None:
         # As for a live failed turn: a later goal failure must not replace its detail.
@@ -5886,21 +5908,19 @@ async def _handle_terminal_turn_boundary_inner(
                 params=params,
                 forwarder_state=forwarder_state,
             )
-            if (
-                terminal.edge is not None
-                and terminal.edge.turn_id is not None
-                and forwarder_state is not None
-            ):
-                turn_id = terminal.edge.turn_id
-                awaiting_reply = turn_id in forwarder_state.turns_awaiting_reply
-                forwarder_state.turns_awaiting_reply.discard(turn_id)
-                if (
-                    awaiting_reply
-                    and method == "turn/completed"
-                    and terminal.edge.status == "idle"
-                    and _turn_status_from_params(params) in (None, "completed")
-                ):
-                    await _post_missing_reply_marker(client, session_id, params, turn_id)
+            if terminal.edge is not None and terminal.edge.turn_id is not None:
+                await _finish_turn_reply(
+                    client,
+                    session_id,
+                    params,
+                    turn_id=terminal.edge.turn_id,
+                    succeeded=(
+                        method == "turn/completed"
+                        and terminal.edge.status == "idle"
+                        and _turn_status_from_params(params) in (None, "completed")
+                    ),
+                    forwarder_state=forwarder_state,
+                )
     except Exception as exc:  # noqa: BLE001 -- re-raised after publishing the native outcome.
         preparation_error = exc
     if preparation_error is not None and bridge_dir is not None:
@@ -7950,7 +7970,9 @@ async def _handle_completed_item_inner(
             forwarder_state.turns_awaiting_reply.discard(turn_id)
         return
     if item_type == "plan":
-        await _post_plan_item(client, session_id, params, item, source_id=source_id)
+        posted = await _post_plan_item(client, session_id, params, item, source_id=source_id)
+        if posted and forwarder_state is not None and turn_id:
+            forwarder_state.turns_awaiting_reply.discard(turn_id)
         return
     if _user_shell_command(item) is not None:
         await _post_user_shell_item(
@@ -9642,6 +9664,37 @@ async def _post_missing_reply_marker(
         response_id=_response_id(params),
         source_id=_source_id(params, {"id": "missing-reply"}),
     )
+
+
+async def _finish_turn_reply(
+    client: httpx.AsyncClient,
+    session_id: str,
+    params: _JsonObject,
+    *,
+    turn_id: str,
+    succeeded: bool,
+    forwarder_state: _CodexForwarderState | None,
+) -> None:
+    """
+    Settle a terminal turn's reply state before its status edge posts.
+
+    Live completion and recovery both call this, so a successful turn left
+    awaiting a reply after a tool call gets one notice, keyed by turn.
+
+    :param client: HTTP client for Omnigent event posts.
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param params: Params carrying the turn's ``threadId``, e.g.
+        ``{"threadId": "thread_123"}``.
+    :param turn_id: Terminal Codex turn id, e.g. ``"turn_123"``.
+    :param succeeded: Whether the turn completed without error or interruption.
+    :param forwarder_state: Mutable state holding turns awaiting a reply, or ``None``.
+    :returns: None.
+    """
+    if forwarder_state is None or turn_id not in forwarder_state.turns_awaiting_reply:
+        return
+    forwarder_state.turns_awaiting_reply.discard(turn_id)
+    if succeeded:
+        await _post_missing_reply_marker(client, session_id, params, turn_id)
 
 
 async def _post_review_mode_marker(
