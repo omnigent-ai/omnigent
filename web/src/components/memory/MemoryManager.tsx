@@ -154,6 +154,14 @@ function memoryLevel(
 }
 
 /**
+ * Whether an open folder shows its own entry: only when the level above, which would show it,
+ * lacks it. Listings come in key order, so that level may miss what the folder's listing returns.
+ */
+function showsOwnEntry(parentEntries: readonly MemoryEntry[], folder: string): boolean {
+  return !parentEntries.some((entry) => entry.path === folder);
+}
+
+/**
  * The entries whose rows show, in the tree's order: those in each open folder, then `folder`'s
  * own. `openFolderEntries` gives an open folder's loaded entries and `null` for a closed one.
  */
@@ -167,7 +175,14 @@ function shownEntries(
   return [
     ...level.folders.flatMap(({ path }) => {
       const loaded = openFolderEntries(path);
-      return loaded ? shownEntries(path, [...entries, ...loaded], false, openFolderEntries) : [];
+      return loaded
+        ? shownEntries(
+            path,
+            [...entries, ...loaded],
+            showsOwnEntry(entries, path),
+            openFolderEntries,
+          )
+        : [];
     }),
     ...level.entries.map(({ entry }) => entry),
   ];
@@ -275,7 +290,12 @@ function MemoryTreeFolder({
               </Button>
             </p>
           )}
-          <MemoryTreeLevel folder={path} entries={[...known, ...loaded]} tree={tree} />
+          <MemoryTreeLevel
+            folder={path}
+            entries={[...known, ...loaded]}
+            includeFolderEntry={showsOwnEntry(known, path)}
+            tree={tree}
+          />
           {listing.hasNextPage && (
             <Button
               variant="ghost"

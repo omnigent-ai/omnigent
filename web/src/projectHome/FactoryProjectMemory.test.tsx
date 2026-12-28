@@ -292,19 +292,29 @@ it("builds folders from paths, loads each opened folder once by prefix, and keep
   expect(screen.queryByRole("button", { name: "project" })).toBeNull();
 });
 
-it("selects all shown rows, including an open folder's loaded entries, but not a closed folder's", async () => {
-  const deleted: string[] = [];
+/** Lists each prefix, with a later page for those in `paged`, and records deleted paths. */
+function serveTree(
+  listings: Record<string, string[]>,
+  deleted: string[],
+  paged: readonly string[] = [],
+) {
   vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
     const url = new URL(String(input), "https://example.test");
     if (init?.method === "DELETE") {
       deleted.push(url.searchParams.get("path")!);
       return Response.json({ deleted: true });
     }
+    const prefix = url.searchParams.get("path_prefix")!;
     return Response.json({
-      entries: treeListings[url.searchParams.get("path_prefix")!].map((path) => ({ path })),
-      next_page_token: null,
+      entries: listings[prefix].map((path) => ({ path })),
+      next_page_token: paged.includes(prefix) ? "later" : null,
     });
   });
+}
+
+it("selects all shown rows, including an open folder's loaded entries, but not a closed folder's", async () => {
+  const deleted: string[] = [];
+  serveTree(treeListings, deleted);
   mount(true);
   fireEvent.click(await screen.findByRole("button", { name: "project" }));
   await screen.findByRole("button", { name: "plans" });
@@ -323,6 +333,48 @@ it("selects all shown rows, including an open folder's loaded entries, but not a
     expect(deleted).toEqual([sharedPath, "/project/plans/q1", "/project/plans/q2"]),
   );
 });
+
+const deepPath = `${sharedPath}/deep`;
+
+// The notes memory also names a folder. Listings come in key order, so the root and project
+// pages can hold its child while the notes memory itself waits on their later pages.
+it.each([
+  {
+    parentPage: "lacks",
+    listings: {
+      "/": [deepPath, rolePath],
+      "/project": [deepPath],
+      "/project/notes": [sharedPath, deepPath],
+    },
+    paged: ["/", "/project"],
+  },
+  {
+    parentPage: "holds",
+    listings: {
+      "/": [sharedPath, deepPath, rolePath],
+      "/project": [sharedPath, deepPath],
+      "/project/notes": [sharedPath, deepPath],
+    },
+    paged: [],
+  },
+])(
+  "shows and selects a folder's own memory once when the parent page $parentPage it",
+  async ({ listings, paged }) => {
+    const deleted: string[] = [];
+    serveTree(listings, deleted, paged);
+    mount(true);
+    fireEvent.click(await screen.findByRole("button", { name: "project" }));
+    fireEvent.click(await screen.findByRole("button", { name: "notes", expanded: false }));
+    await screen.findByRole("checkbox", { name: `Select ${deepPath}` });
+    expect(screen.getAllByRole("checkbox", { name: `Select ${sharedPath}` })).toHaveLength(1);
+    expect(screen.getAllByRole("checkbox", { name: `Select ${deepPath}` })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all shown" }));
+    expect(screen.getByText("2 selected across pages")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
+    fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
+    await waitFor(() => expect(deleted).toEqual([deepPath, sharedPath]));
+  },
+);
 
 it("shows the selected memory even when its list fails", async () => {
   vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
