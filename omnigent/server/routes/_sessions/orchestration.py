@@ -16029,6 +16029,24 @@ def _worker_factory_active(
     return _factory_project_active(factory, project_id)
 
 
+def _child_factory_active(
+    request: Request, project: Project | None, parent: Conversation | None
+) -> bool:
+    """Check the destination and the parent's project before inheriting a mode."""
+    if _worker_factory_active(request, project, parent):
+        return True
+    factory = getattr(request.app.state, "factory", None)
+    if parent is None or factory is None or not factory.may_be_enabled():
+        return False
+    if parent.project_id is not None or getattr(request.state, "child_project_id", None):
+        return _worker_factory_active(request, None, parent)
+    scope = getattr(request.app.state, "agent_session_scope", None)
+    if scope is None:
+        return True
+    resolved, project_id = scope.filed_project(parent.id, loaded=parent)
+    return not resolved or _factory_project_active(factory, project_id)
+
+
 def agent_home_factory_active(request: Request) -> bool:
     """Whether the request's agent is filed, directly or through its parents, in a project
     with Factory active; an origin that names no verified session counts as filed."""
@@ -16041,6 +16059,54 @@ def agent_home_factory_active(request: Request) -> bool:
         or not source.sessions
         or any(_factory_project_active(factory, project_id) for _, project_id in source.sessions)
     )
+
+
+def _owned_child_skipping_launch_options(
+    parent: Conversation | None,
+    *,
+    harness: str | None,
+    spec: AgentSpec | None,
+    inherited_runner_id: str | None,
+    host_id: str | None,
+    host_type: str,
+    user_id: str | None,
+    permission_store: PermissionStore | None,
+    factory_active: bool,
+    parent_agent: Agent | None = None,
+) -> tuple[list[str] | None, dict[str, str]] | None:
+    """Carry an owner's skipping mode only to a same-runner, same-harness child."""
+    from omnigent.factory.role_launch import role_requires_approval
+    from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.server.routes._sessions.helpers import _session_live_permission_mode
+    from omnigent.server.scheduled.harness_settings import permission_mode_launch_options
+
+    if (
+        parent is None
+        or not _spec_leaves_permission_mode_open(spec)
+        or _spec_harness(spec) != harness
+        or factory_active
+        or role_requires_approval(parent.labels)
+        or harness not in {"codex-native", "claude-native"}
+        or host_type != "external"
+        or parent.runner_id is None
+        or inherited_runner_id != parent.runner_id
+        or (host_id is not None and host_id != parent.host_id)
+    ):
+        return None
+    if permission_store is not None:
+        grant = permission_store.get(user_id, parent.root_conversation_id) if user_id else None
+        if grant is None or grant.level != LEVEL_OWNER:
+            return None
+    live = _session_live_permission_mode(parent, agent=parent_agent)
+    if live is None or live[0] != harness or live[1] not in APPROVAL_SKIPPING_PERMISSION_MODES:
+        return None
+    if harness == "claude-native" and (
+        parent.labels.get(_CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY) != live[1]
+        or _claude_native_owner_mode_from_args(parent.terminal_launch_args) != live[1]
+    ):
+        return None
+    return permission_mode_launch_options(harness, live[1])
 
 
 def _creator_permission_launch_options(
@@ -16974,6 +17040,51 @@ async def _create_session_from_existing_agent(
             == inherited_mode
         )
 
+    parent_permission_options = None
+    parent_permission_labels: dict[str, str] = {}
+    if (
+        inherits_modes
+        and _parent_for_routing is not None
+        and validated_launch_args is None
+        and body.permission_mode is None
+        and body.terminal_launch_args is None
+        and automation_launch_options is None
+    ):
+        parent_factory_active = await asyncio.to_thread(
+            _child_factory_active, request, launch_project, _parent_for_routing
+        )
+        parent_agent = agent if _parent_for_routing.agent_id == agent.id else None
+        if (
+            sub_spec is not None
+            and not parent_factory_active
+            and _spec_leaves_permission_mode_open(sub_spec)
+        ):
+            validated_launch_args = await asyncio.to_thread(
+                _inherited_parent_permission_launch_args,
+                _parent_for_routing,
+                selected_harness,
+                sub_spec,
+                parent_agent=parent_agent,
+            )
+        if validated_launch_args is None:
+            parent_permission_options = await asyncio.to_thread(
+                _owned_child_skipping_launch_options,
+                _parent_for_routing,
+                harness=selected_harness,
+                spec=sub_spec or own_spec,
+                inherited_runner_id=inherited_runner_id,
+                host_id=body.host_id,
+                host_type=body.host_type,
+                user_id=user_id,
+                permission_store=permission_store,
+                factory_active=parent_factory_active,
+                parent_agent=parent_agent,
+            )
+        if parent_permission_options is not None:
+            validated_launch_args, parent_permission_labels = parent_permission_options
+            inherited_mode = _claude_native_owner_mode_from_args(validated_launch_args)
+            inherited_launch_choice = inherited_mode is not None
+
     # Inherit the creator's mode only when the request, automation and readable spec
     # select none.
     creator_permission_labels: dict[str, str] = {}
@@ -16983,6 +17094,7 @@ async def _create_session_from_existing_agent(
         inherits_modes
         and needs_launch_args_from_spec
         and validated_launch_args is None
+        and parent_permission_options is None
         and created_by is not None
         and _spec_leaves_permission_mode_open(own_spec)
     ):
@@ -17101,6 +17213,7 @@ async def _create_session_from_existing_agent(
         and validated_launch_args is None
         and (needs_launch_args_from_spec or sub_spec is not None)
         and creator_launch_options is None
+        and parent_permission_options is None
         and _spec_leaves_permission_mode_open(sub_spec or own_spec or approval_spec)
     ):
         validated_launch_args = await asyncio.to_thread(
@@ -17109,7 +17222,9 @@ async def _create_session_from_existing_agent(
             worker_source,
             headless=sub_spec is not None,
             factory_active=lambda: (
-                factory_active
+                _child_factory_active(request, launch_project, _parent_for_routing)
+                if _parent_for_routing is not None
+                else factory_active
                 if factory_active is not None
                 else _worker_factory_active(request, launch_project, _parent_for_routing)
             ),
@@ -17130,6 +17245,7 @@ async def _create_session_from_existing_agent(
     if (
         sub_spec is not None
         and validated_launch_args is None
+        and parent_permission_options is None
         and _spec_harness(sub_spec) == selected_harness
     ):
         try:
@@ -17335,6 +17451,7 @@ async def _create_session_from_existing_agent(
     initial_labels.update(registry_labels)
     initial_labels.update(automation_permission_labels)
     initial_labels.update(creator_permission_labels)
+    initial_labels.update(parent_permission_labels)
     initial_labels.update(inherited_mcp_labels)
     if created_worktree_path is not None:
         from omnigent.server.routes._host_worktree import (
@@ -17944,7 +18061,7 @@ def _create_session_from_bundle(
             _spec_harness(spec),
             parent,
             headless=True,
-            factory_active=lambda: _worker_factory_active(request, project, parent),
+            factory_active=lambda: _child_factory_active(request, project, parent),
             source_agent=parent_agent,
             agent_cache=agent_cache,
         )
@@ -17956,17 +18073,46 @@ def _create_session_from_bundle(
         )
         metadata = metadata.model_copy(update={"terminal_launch_args": factory_args or role_args})
     elif metadata.parent_session_id is not None:
-        try:
-            terminal_launch_args = factory_args or _derive_terminal_launch_args_from_spec(spec)
-        except ValueError as exc:
-            raise OmnigentError(
-                f"invalid terminal_launch_args in bundled child spec: {exc}",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
-        if terminal_launch_args is None:
+        terminal_launch_args = factory_args
+        parent_options = None
+        if (
+            terminal_launch_args is None
+            and metadata.terminal_launch_args is None
+            and request is not None
+            and _spec_leaves_permission_mode_open(spec)
+            and not _child_factory_active(request, project, parent)
+        ):
             terminal_launch_args = _inherited_parent_permission_launch_args(
                 parent, _spec_harness(spec), spec, parent_agent=parent_agent
             )
+            if terminal_launch_args is None:
+                parent_options = _owned_child_skipping_launch_options(
+                    parent,
+                    harness=_spec_harness(spec),
+                    spec=spec,
+                    inherited_runner_id=runner_id,
+                    host_id=metadata.host_id,
+                    host_type=metadata.host_type,
+                    user_id=created_by,
+                    permission_store=getattr(request.app.state, "permission_store", None),
+                    factory_active=False,
+                    parent_agent=parent_agent,
+                )
+        if parent_options is not None:
+            terminal_launch_args, labels = parent_options
+            metadata = metadata.model_copy(update={"labels": {**metadata.labels, **labels}})
+        elif terminal_launch_args is None:
+            try:
+                terminal_launch_args = _derive_terminal_launch_args_from_spec(spec)
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"invalid terminal_launch_args in bundled child spec: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            if terminal_launch_args is None:
+                terminal_launch_args = _inherited_parent_permission_launch_args(
+                    parent, _spec_harness(spec), spec, parent_agent=parent_agent
+                )
         if _spec_harness(spec) == "genie":
             from omnigent.native.permission_modes import genie_agent_created_launch_args
 
