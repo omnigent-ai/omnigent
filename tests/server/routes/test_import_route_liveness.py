@@ -5,6 +5,7 @@ stalls ends the stream with its machine's name and the batch's progress.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 import unittest
 from typing import Any
@@ -191,15 +192,27 @@ class HostLivenessTest(ImportPatchTestCase):
             )
             imported_one = asyncio.Event()
             disconnected_at: list[float] = []
+            loads: list[str] = []
+            host_dropped = threading.Event()
+
+            def hold_after_first_load(session_id: str) -> None:
+                # Later reads wait for the drop, so the host can't send every session
+                # and its done frame before a slow first import reaches the disconnect.
+                loads.append(session_id)
+                if len(loads) > 1:
+                    host_dropped.wait(timeout=10)
 
             def on_append(_conversation_id: str, _items: list[Any]) -> None:
                 if not imported_one.is_set():
                     imported_one.set()
                     disconnected_at.append(time.monotonic())
                     pair.registry.deregister(HOST_ID, workspace_id=0, conn=pair.conn)
+                    host_dropped.set()
 
             store.on_append = on_append
-            with patch_local_sessions(sessions, load_delay_s=0.05):
+            with patch_local_sessions(
+                sessions, load_delay_s=0.05, before_load=hold_after_first_load
+            ):
                 async with pair:
                     events = await _stream(app)
             # Ends right away, not after the 60 s per-frame timeout.
