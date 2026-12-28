@@ -161,7 +161,11 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
-from omnigent.server.project_session_cleanup import project_fence_options
+from omnigent.server.project_session_cleanup import (
+    guarded_launch_read,
+    project_fence_options,
+    runner_binding_options,
+)
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -1502,6 +1506,7 @@ def register_core_routes(
         held_runner_id: str | None = None,
         before_start: Callable[[], Awaitable[bool | None]] | None = None,
         stopped_session_id: str | None = None,
+        launch_read: Conversation | None = None,
     ) -> None:
         """
         Provision a managed sandbox host for a session that has no host.
@@ -1548,6 +1553,8 @@ def register_core_routes(
             handling (startup label and tracker entry) and before it starts,
             e.g. a move detaching the old host. A role that lost its bind
             returns False to withdraw the launch.
+        :param launch_read: The session as this request read it, so the runner bind after
+            provisioning decides cleanup's guard from it.
         :raises OmnigentError: If managed hosts aren't configured or the
             provider isn't offered.
         """
@@ -1691,6 +1698,9 @@ def register_core_routes(
             role_session_ids=getattr(request.app.state, "factory_session_ids", None)
             if stopped_session_id
             else None,
+            original_launch=guarded_launch_read(
+                getattr(request.app.state, "factory", None), launch_read
+            ),
         )
         _start_managed_launch_task(
             session_id,
@@ -2089,14 +2099,20 @@ def register_core_routes(
                 sandbox_profiles=getattr(request.app.state, "sandbox_profiles", None),
             )
         conn = target.conn
+        binding_options = await runner_binding_options(
+            getattr(request.app.state, "factory", None),
+            target.conv,
+            project=getattr(request.state, "launch_project", None),
+        )
         await host_registry.admit_launch(conn, session_id)
         binding_token = secrets.token_urlsafe(32)
         runner_id = token_bound_runner_id(binding_token)
-        # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU.
+        # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU; cleanup's archive refuses it.
         bound = await asyncio.to_thread(
             conversation_store.set_runner_id,
             session_id,
             runner_id,
+            **binding_options,
         )
         if not bound:
             raise OmnigentError(
@@ -2896,6 +2912,7 @@ def register_core_routes(
                             role_session is not None and role_session.caller_slice_keyed
                         ),
                         before_start=functools.partial(bind_role, resp.id) if bind_role else None,
+                        launch_read=conv,
                         stopped_session_id=role_session.stopped_session_id
                         if role_session
                         else None,
@@ -3544,6 +3561,16 @@ def register_core_routes(
                     sandbox_provider=parsed_metadata.sandbox_provider,
                     workspaces=parsed_metadata.managed_repo_workspaces(),
                     requested_host_id=parsed_metadata.requested_host_id,
+                    # The row was just written in this project, unarchived: the only two
+                    # fields cleanup's guard reads. The other fields only fill the type.
+                    launch_read=Conversation(
+                        id=result.session_id,
+                        created_at=0,
+                        updated_at=0,
+                        root_conversation_id=result.session_id,
+                        project_id=parsed_metadata.project_id,
+                        archived=False,
+                    ),
                 )
             # Caller-supplied external host: bind + launch a runner on it,
             # exactly like the JSON create form (same authorization, atomic
@@ -7871,6 +7898,7 @@ def register_core_routes(
                     sandbox_provider=body.sandbox_provider,
                     workspaces=fork_workspaces,
                     requested_host_id=body.host_id,
+                    launch_read=new_conv,
                 )
         finally:
             # Push the forked session to this user's other open tabs — but NOT a
@@ -8253,6 +8281,7 @@ def register_core_routes(
                 requested_host_id=body.host_id,
                 held_runner_id=claim,
                 before_start=before_start,
+                launch_read=conv,
             )
         except BaseException as exc:
 
