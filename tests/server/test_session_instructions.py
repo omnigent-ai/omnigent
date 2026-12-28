@@ -100,6 +100,7 @@ async def test_without_a_provider_the_init_message_is_unchanged(register: _Regis
     # and the revision this caller did not pass.
     assert set(envelope) == set(RunnerSessionInitEnvelope.model_fields) - {
         "session_instructions",
+        "sdk_session_instructions",
         "session_skills",
         "execution_source",
         "agent_revision",

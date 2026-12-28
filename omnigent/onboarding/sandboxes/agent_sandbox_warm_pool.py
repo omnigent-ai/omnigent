@@ -816,6 +816,10 @@ class AgentSandboxWarmPoolLauncher(AgentSandboxLauncher):
         finally:
             self._close_clients()
 
+    def reports_status(self, sandbox_id: str) -> bool:
+        """Only allocation handles have a status lookup; direct handles use the default."""
+        return sandbox_id.startswith(_HANDLE_PREFIX)
+
     def is_running(self, sandbox_id: str) -> bool | None:
         if not sandbox_id.startswith(_HANDLE_PREFIX):
             return super().is_running(sandbox_id)

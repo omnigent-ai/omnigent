@@ -188,6 +188,119 @@ async def test_tool_names_fit_native_harnesses_and_leave_owner_actions_out() -> 
             assert "project-specific instructions" in text.lower(), tool.name
 
 
+@pytest.mark.parametrize("grant_count", [100, 101])
+async def test_gateway_owner_read_uses_one_bounded_select(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    grant_count: int,
+) -> None:
+    """A returned-row limit alone must not leave the owner's input scan unbounded."""
+    import sqlalchemy as sa
+    from fastapi import Request
+
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    agent = _agent_in(db_uri, project_id)
+    session_id, _ = _session_of(agent)
+    app = client._transport.app
+    for index in range(grant_count - 1):
+        app.state.permission_store.grant(f"reader-{index:03}@example.test", session_id, LEVEL_READ)
+    store = app.state.factory.conversation_store
+    source = store.get_conversation(session_id)
+    assert source is not None
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b'{"method":"tools/list"}'}
+
+    request = Request(
+        {
+            "type": "http",
+            "app": app,
+            "headers": [(key.lower(), value) for key, value in httpx.Headers(agent).raw],
+        },
+        receive=receive,
+    )
+    adapter = McpPolicyAdapter(
+        store,
+        app.state.agent_store,
+        None,
+        app.state.permission_store,
+    )
+    bounds: list[tuple[int, int]] = []
+
+    def record_bound(_connection, _cursor, statement, parameters, *_args):
+        if "FROM session_permissions" in statement and "deleted_at" in statement:
+            limit_index = statement[: statement.index("LIMIT ? OFFSET ?")].count("?")
+            bounds.append(tuple(parameters[limit_index : limit_index + 2]))
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_bound)
+    try:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            if grant_count > 100:
+                with pytest.raises(OmnigentError, match="within the grant limit") as refused:
+                    await adapter._authorize_factory(request, source, ALICE)
+                assert refused.value.code == ErrorCode.FORBIDDEN
+            else:
+                context = await adapter._authorize_factory(request, source, ALICE)
+                assert context.tool_error is None
+                assert request.state.factory_credential_owner == ALICE
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_bound)
+
+    selects = [sql for sql in statements if sql.lstrip().startswith("SELECT")]
+    owner_reads = [sql for sql in selects if "FROM session_permissions" in sql]
+    assert len(owner_reads) == 1, statements
+    assert "FROM (SELECT session_permissions.user_id AS user_id" in owner_reads[0]
+    assert "ORDER BY session_permissions.user_id" in owner_reads[0]
+    assert "LIMIT ? OFFSET ?" in owner_reads[0]
+    assert "CASE" not in owner_reads[0]
+    assert bounds == [(101, 0)]
+    if grant_count > 100:
+        assert len(selects) == 1, statements
+
+
+@pytest.mark.parametrize("endpoint", ["/v1/factory/mcp", f"/v1/mcp/{FACTORY_MCP_SERVICE}"])
+async def test_gateway_denies_a_child_when_its_root_exceeds_the_owner_grant_limit(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    endpoint: str,
+) -> None:
+    """Both MCP routes must refuse oversized root grants before a child can write."""
+    from tests._helpers.statements import is_write_statement
+
+    client = client_for("factory")
+    _with_tools(client, db_uri)
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    parent = _agent_in(db_uri, project_id)
+    root_id, _ = _session_of(parent)
+    child = _agent_in(db_uri, project_id, parent_session_id=root_id, sub_agent_name="worker")
+    permissions = client._transport.app.state.permission_store
+    for index in range(100):
+        permissions.grant(f"reader-{index:03}@example.test", root_id, LEVEL_READ)
+
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await _rpc(
+            client,
+            child,
+            "tools/call",
+            {"name": "ticket_create", "arguments": {"title": "Must be refused"}},
+            endpoint=endpoint,
+        )
+    assert response.status_code == 403, response.text
+    assert response.json() == {
+        "error": {
+            "code": "forbidden",
+            "message": "The session owner cannot be resolved within the grant limit",
+        },
+    }
+    assert not any(map(is_write_statement, statements)), statements
+
+
 @pytest.mark.parametrize(
     ("features", "factory_on"),
     [("", True), ("factory", False)],

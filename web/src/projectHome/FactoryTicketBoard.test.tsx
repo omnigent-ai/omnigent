@@ -4986,6 +4986,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
   });
@@ -5123,7 +5125,11 @@ describe("Set up my project", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
     expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
-    const pinned = { pinnedConversationId: "lead-1" };
+    const pinned = {
+      pinnedConversationId: "lead-1",
+      onError: expect.any(Function),
+      onDenied: expect.any(Function),
+    };
     if (sent === "skill") {
       await waitFor(() =>
         expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith(
@@ -5227,7 +5233,11 @@ describe("Set up my project", () => {
           "setup-project",
           BRIEF,
           "agent-lead",
-          { pinnedConversationId: "lead-1" },
+          {
+            pinnedConversationId: "lead-1",
+            onError: expect.any(Function),
+            onDenied: expect.any(Function),
+          },
         ),
       );
     },
@@ -5254,6 +5264,8 @@ describe("Set up my project", () => {
         "agent-lead",
         {
           pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
+          onDenied: expect.any(Function),
         },
       ),
     );
@@ -5326,7 +5338,11 @@ describe("Set up my project", () => {
           "setup-project",
           BRIEF,
           "agent-lead",
-          { pinnedConversationId: "lead-1" },
+          {
+            pinnedConversationId: "lead-1",
+            onError: expect.any(Function),
+            onDenied: expect.any(Function),
+          },
         );
         expect(error).not.toHaveBeenCalled();
       } else {
@@ -5501,6 +5517,8 @@ describe("Set up my project", () => {
         "agent-lead",
         {
           pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
+          onDenied: expect.any(Function),
         },
       ),
     );
@@ -5630,7 +5648,11 @@ describe("Set up my project", () => {
         "setup-project",
         BRIEF,
         "agent-lead",
-        { pinnedConversationId: "lead-1" },
+        {
+          pinnedConversationId: "lead-1",
+          onError: expect.any(Function),
+          onDenied: expect.any(Function),
+        },
       ),
     );
     expect(send).not.toHaveBeenCalled();
@@ -5669,6 +5691,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
     // The view the viewer chose stays; the Lead's chat doesn't replace it.
@@ -5711,6 +5735,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
     expect(starts).toBe(1);
@@ -5742,6 +5768,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
@@ -5749,10 +5777,155 @@ describe("Set up my project", () => {
     fireEvent.click(screen.getByRole("button", { name: "Lead chat" }));
     await waitFor(() => expect(screen.queryByTestId("project-session-panel")).toBeNull());
     expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
-    expect(await screen.findByRole("note", { name: "Project mandate" })).toHaveTextContent(
-      "No mandate yet. The team has no instructions.",
+    expect(await screen.findByRole("region", { name: "Project setup" })).toHaveTextContent(
+      "Setup in progress in the Lead’s chat.",
     );
+    expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
   });
+
+  it.each([
+    { state: "setup has gone out with no mandate", step: "send", button: null },
+    { state: "a proposal arrives during setup", step: "propose", button: "Review" },
+    { state: "the prompt goes without setup running", step: "add role", button: "Write a mandate" },
+    { state: "the Lead's session ends during setup", step: "end", button: "Write a mandate" },
+    { state: "another session replaces the Lead's", step: "replace", button: "Write a mandate" },
+  ] as const)("shows the right prompt above the board once $state", async ({ step, button }) => {
+    let proposals: Record<string, unknown>[] = [];
+    let roles: Record<string, unknown>[] = [];
+    // The Lead as the roster lists it once setup has gone out, for rows that change its session.
+    let lead: Record<string, unknown> | null = null;
+    const leadChat = serveLeadChat(["setup-project"]);
+    serve({
+      mandate: "",
+      owned: true,
+      level: LEVEL_EDIT,
+      betaAvailable: true,
+      override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/factory/mandate-proposals`)
+          return [200, { items: proposals, next_cursor: null }];
+        if (lead !== null && path === `/v1/projects/${PROJECT_ID}/identities`)
+          return [
+            200,
+            {
+              object: "list",
+              data: [rosterIdentity(lead)],
+              next_cursor: null,
+              router_identity_id: null,
+            },
+          ];
+        return serveRoster(...roles)(method, path) ?? leadChat(method, path);
+      },
+    });
+    const client = renderHome(true);
+
+    const setUp = await screen.findByRole("button", { name: "Set up my project" });
+    if (step === "add role") {
+      // The team grows outside setup, so the prompt goes with no run ever sent.
+      roles = [{ id: "builder", name: "Builder" }];
+      await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+    } else {
+      fireEvent.click(setUp);
+      await waitFor(() => expect(sendSlashCommand).toHaveBeenCalledOnce());
+      expect(await screen.findByRole("complementary", { name: "Lead chat" })).toBeVisible();
+      expect(await screen.findByRole("region", { name: "Project setup" })).toHaveTextContent(
+        "Setup in progress in the Lead’s chat.",
+      );
+      if (step === "propose") {
+        proposals = [{ id: "p1", text: "Ship daily.", source_session_id: "lead-1", updated_at: 1 }];
+        await act(() =>
+          client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) }),
+        );
+      }
+      if (step === "end" || step === "replace") {
+        // The run's session is no longer the Lead's live one.
+        lead = {
+          id: "orchestrator",
+          name: "Lead",
+          is_lead: true,
+          router: true,
+          ...(step === "end"
+            ? { active_session_id: "lead-1", active_session: null }
+            : { active_session_id: "lead-2" }),
+        };
+        await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+      }
+    }
+    if (button === null) {
+      expect(screen.queryByRole("note", { name: "Project mandate" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Write a mandate" })).toBeNull();
+      return;
+    }
+    const banner = await screen.findByRole("note", { name: "Project mandate" });
+    expect(within(banner).getByRole("button", { name: button })).toBeEnabled();
+    expect(screen.queryByRole("region", { name: "Project setup" })).toBeNull();
+    expect(screen.queryByRole("region", { name: "Set up this project" })).toBeNull();
+  });
+
+  it.each([
+    [
+      "policy denies the skill",
+      ["setup-project"],
+      200,
+      { queued: false, denied: true },
+      { type: "slash_command", data: { name: "setup-project", arguments: BRIEF } },
+    ],
+    [
+      "policy denies the text",
+      [],
+      200,
+      { queued: false, denied: true },
+      {
+        type: "message",
+        data: { content: [{ type: "input_text", text: `/setup-project ${BRIEF}` }] },
+      },
+    ],
+    [
+      // A coded 4xx comes before the server forwards the command, so the runner never got it.
+      "a coded 400 refuses the skill",
+      ["setup-project"],
+      400,
+      { error: { code: "skill_not_found", message: "Skill setup-project is not available" } },
+      { type: "slash_command", data: { name: "setup-project", arguments: BRIEF } },
+    ],
+  ] as const)(
+    "ends the run and offers setup again with its brief when %s",
+    async (_case, skills, status, answer, body) => {
+      const error = vi.spyOn(toast, "error");
+      const roster = serveRoster();
+      const leadChat = serveLeadChat([...skills]);
+      const eventsPath = "/v1/sessions/lead-1/events";
+      const recorded = serve({
+        mandate: "",
+        owned: true,
+        level: LEVEL_EDIT,
+        betaAvailable: true,
+        override: (method, path) =>
+          method === "POST" && path === eventsPath
+            ? [status, answer]
+            : (roster(method, path) ?? leadChat(method, path)),
+      });
+      // The real store sends, to a Lead chat whose stream is already live.
+      useChatStore.setState({ send: chat.send, sendSlashCommand: chat.sendSlashCommand });
+      conversationRegistry.acquire("lead-1").setState({ abortController: new AbortController() });
+      queueProjectSetup(PROJECT_ID, { leadSessionId: null, brief: BRIEF });
+      renderHome(true);
+
+      fireEvent.click(await screen.findByRole("button", { name: "Set up my project" }));
+      // The prompt comes back in the Lead's chat once that opens beside the board.
+      const panel = await screen.findByTestId("project-session-panel");
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith("Couldn’t send /setup-project to the Lead. Try again."),
+      );
+      const back = await within(panel).findByRole("region", { name: "Set up this project" });
+      expect(screen.queryByRole("region", { name: "Project setup" })).toBeNull();
+      // The retry sends the brief again.
+      fireEvent.click(within(back).getByRole("button", { name: "Set up my project" }));
+      const posts = () =>
+        recorded.filter(({ method, path }) => method === "POST" && path === eventsPath);
+      await waitFor(() => expect(posts()).toHaveLength(2));
+      for (const post of posts()) expect(post.body).toMatchObject(body);
+    },
+  );
 
   it.each([
     ["a project with a mandate", "Ship the board.", []],
@@ -6004,6 +6177,8 @@ describe("Set up my project", () => {
     await waitFor(() =>
       expect(sendSlashCommand).toHaveBeenCalledExactlyOnceWith("setup-project", "", "agent-lead", {
         pinnedConversationId: "lead-1",
+        onError: expect.any(Function),
+        onDenied: expect.any(Function),
       }),
     );
   });
@@ -8123,9 +8298,15 @@ describe("Factory project tools", () => {
     expect(await screen.findByRole("complementary", { name: "Designer chat" })).toHaveFocus();
   });
 
-  /** The roster with *initial* as the ordered reviewers (none for an older server), and writes. */
-  function serveReviewers(initial: string[] | undefined) {
-    const roster = serveRoster(rosterIdentity({ id: "reviewer", name: "Reviewer" }));
+  /**
+   * The roster (the Lead, then *roles*) with *initial* as the ordered reviewers (none for an
+   * older server), and writes.
+   */
+  function serveReviewers(
+    initial: string[] | undefined,
+    roles: Record<string, unknown>[] = [{ id: "reviewer", name: "Reviewer" }],
+  ) {
+    const roster = serveRoster(...roles);
     let ids = initial;
     return {
       written: () => ids,
@@ -8378,14 +8559,32 @@ describe("Factory project tools", () => {
       ids: undefined,
       marked: false,
     },
-  ])("marks Team for $viewer: $marked", async ({ owned, stage, ids, marked }) => {
+    {
+      viewer: "the owner of a new project, with no mandate and only the Lead",
+      owned: true,
+      stage: "open",
+      ids: [],
+      mandate: "",
+      roles: [],
+      marked: false,
+    },
+    {
+      viewer: "the owner, with a mandate and only the Lead",
+      owned: true,
+      stage: "open",
+      ids: [],
+      roles: [],
+      marked: true,
+    },
+  ])("marks Team for $viewer: $marked", async ({ owned, stage, ids, mandate, roles, marked }) => {
     const recorded = serve({
       owned,
       level: LEVEL_MANAGE,
+      mandate,
       extraSettings: () => ({
         ...(stage !== undefined && { review_stage: stage }),
       }),
-      override: serveReviewers(ids).override,
+      override: serveReviewers(ids, roles).override,
     });
     renderHome(true);
     const rail = await screen.findByRole("tablist", { name: "Project tools" });

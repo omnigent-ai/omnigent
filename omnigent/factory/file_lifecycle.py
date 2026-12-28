@@ -25,13 +25,13 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.file_store.sqlalchemy_store import _effective_blob_key, _to_entity
-from omnigent.stores.project_store import FACTORY_CONFIG_KEY
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY, PROJECT_FILES_DELETING
 from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
 
 _T = TypeVar("_T")
 
 FILES_NAMESPACE = uuid.UUID("5d0c7f3e-2b8a-4e61-9a47-0c2f6b1d8e93")
-FILES_DELETING = "files_deleting"
+FILES_DELETING = PROJECT_FILES_DELETING
 RECOVERY_BATCH = 10
 PENDING_TTL_SECONDS = 3600
 _logger = logging.getLogger(__name__)

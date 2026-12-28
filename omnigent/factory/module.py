@@ -291,7 +291,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         slack_more = False
         if factory.beta_ready():
             slack_page = await asyncio.to_thread(
-                list_links, factory.beta, caller.project.id, limit=CONNECTION_TASK_PAGE
+                list_links, factory, caller.project.id, limit=CONNECTION_TASK_PAGE
             )
             slack_count = len(slack_page.items)
             slack_more = slack_page.next_cursor is not None
