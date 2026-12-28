@@ -453,13 +453,8 @@ def test_connection_authority_reaches_only_the_delivery_receiver_while_beta_is_o
             for role in (LEAD_IDENTITY_UUID, triage.id, reviewer.id, None)
         }
 
-    receiver = triage.id if chosen else LEAD_IDENTITY_UUID
-    assert authorized() == {
-        LEAD_IDENTITY_UUID: receiver == LEAD_IDENTITY_UUID,
-        triage.id: receiver == triage.id,
-        reviewer.id: False,
-        None: False,
-    }
+    expected = {LEAD_IDENTITY_UUID: not chosen, triage.id: chosen, reviewer.id: False}
+    assert authorized() == {**expected, None: False}
     monkeypatch.setattr(runtime, "_beta_ready", lambda: False)
     assert not any(authorized().values())
 

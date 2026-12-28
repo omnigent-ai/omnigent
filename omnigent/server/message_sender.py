@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.harness_plugins import harness_capabilities
 from omnigent.inner.native_attachments import framework_text_notice_block
 from omnigent.runtime.prompt import names_sender, sender_context_enabled, sender_notice
 
@@ -63,15 +64,14 @@ def claude_native_content_with_sender(
 
 
 def _with_notice(
-    content: list[dict[str, Any]], notice: str | None, harness: str | None
+    content: list[dict[str, Any]], notice: str, harness: str | None
 ) -> list[dict[str, Any]]:
     """Add *notice* beside the message as a framework block, which clients can never author.
 
-    Only harnesses that read notices get it; every other harness, an unresolved one
-    and harness commands get the message exactly as typed.
+    Harness commands get the message exactly as typed.
     """
     harness = _notice_harness(harness)
-    if notice is None or harness not in _NOTICE_HARNESSES or _is_harness_command(content, harness):
+    if _is_harness_command(content, harness):
         return content
     return [*content, framework_text_notice_block(notice)]
 
@@ -80,22 +80,22 @@ def runner_message_content(
     content: list[dict[str, Any]], sender: str | None, harness: str | None
 ) -> list[dict[str, Any]]:
     """Name the sender beside the message for the harness that runs it."""
-    named = sender_notice(sender) if names_sender(content, sender) else None
-    return _with_notice(content, named, harness)
+    if _notice_harness(harness) not in _NOTICE_HARNESSES or not names_sender(content, sender):
+        return content
+    return _with_notice(content, sender_notice(sender), harness)
 
 
 def runner_delivery_content(
     content: list[dict[str, Any]], delivery: object, harness: str | None
 ) -> list[dict[str, Any]]:
-    """Add a validated connection delivery's notice beside its message.
-
-    *delivery* is the server-saved :class:`ConnectionDelivery`. Without one, the
-    message goes as sent and carries no authority.
-    """
+    """Add a saved delivery's notice beside its message; without one, the message goes as sent."""
     from omnigent.factory.connection_deliveries import ConnectionDelivery
 
     found = ConnectionDelivery.from_saved(delivery)
-    return _with_notice(content, found.notice() if found else None, harness)
+    capabilities = harness_capabilities().get(_notice_harness(harness) or "")
+    if found is None or capabilities is None or not capabilities.connection_delivery_notices:
+        return content
+    return _with_notice(content, found.notice(), harness)
 
 
 async def session_sender_context(app: Any, conversation: Any) -> bool:

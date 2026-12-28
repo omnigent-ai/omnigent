@@ -68,6 +68,7 @@ from omnigent.entities.conversation import (
 )
 from omnigent.entities.permission import SessionPermission
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.connection_deliveries import CAP_CONNECTION_DELIVERY_NOTICE
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_availability import (
     HARNESS_BINARY_MISSING,
@@ -10752,7 +10753,6 @@ async def _forward_event_to_runner(
     factory_live: bool | None = None,
     actor_factory_live: bool | None = None,
     runs_genie: bool = False,
-    connection_delivery: dict[str, str] | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11270,19 +11270,13 @@ async def _forward_event_to_runner(
             if factory_live and factory is not None and conv.labels.get(PROJECT_IDENTITY_LABEL_KEY)
             else None
         )
-        if sender_context or role_backlog is not None or connection_delivery is not None:
+        if sender_context or role_backlog is not None:
             context_harness = _effective_harness or await asyncio.to_thread(_resolve_harness, conv)
             if sender_context:
                 from omnigent.server.message_sender import runner_message_content
 
                 runner_body["content"] = runner_message_content(
                     runner_body["content"], created_by, context_harness
-                )
-            if connection_delivery is not None:
-                from omnigent.server.message_sender import runner_delivery_content
-
-                runner_body["content"] = runner_delivery_content(
-                    runner_body["content"], connection_delivery, context_harness
                 )
             if role_backlog is not None:
                 runner_body["content"] = await role_backlog.content(
@@ -11849,6 +11843,17 @@ async def _dispatch_session_event_to_runner_impl(
     """
     from omnigent.server.session_journal import require_current_workflow_run
 
+    # A delivery's notice needs a current runner, its own project and an open beta gate.
+    if connection_delivery is not None and not (
+        conv.runner_id is not None
+        and runner_router is not None
+        and runner_router.runner_has_capability(conv.runner_id, CAP_CONNECTION_DELIVERY_NOTICE)
+        and factory is not None
+        and conv.project_id is not None
+        and connection_delivery.get("project_id") == conv.project_id
+        and await asyncio.to_thread(factory.beta_open, conv.project_id)
+    ):
+        connection_delivery = None
     delegate_automation = False
     actor_factory_live = factory_live
     if (
@@ -12320,7 +12325,6 @@ async def _dispatch_session_event_to_runner_impl(
         factory=factory,
         factory_live=factory_live,
         actor_factory_live=actor_factory_live,
-        connection_delivery=connection_delivery,
     )
     return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
 
