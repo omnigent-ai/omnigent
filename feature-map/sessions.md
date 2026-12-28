@@ -1110,7 +1110,9 @@ browser.
   read the project gets **View mandate**, a read-only rendered view, so a shared
   Viewer's ⋯ menu holds only that item, plus **Files** and **Team** on phones.
   On the board, owners and Managers see **Write a mandate** for an empty mandate
-  once setup is known to be hidden.
+  once setup is known to be hidden and no setup run is underway. While setup
+  runs in the Lead's chat, the board shows "Setup in progress" instead; a
+  refused setup send ends the run and brings the setup prompt back.
   With beta available, agents' proposed
   replacements show above it under **Proposed changes**, each as a line diff
   against the current mandate with hidden characters spelled out as ⟨U+…⟩ and
