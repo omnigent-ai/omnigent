@@ -129,20 +129,6 @@ describe("ComposerConfigSections", () => {
     expect(within(models).queryByRole("separator")).toBeNull();
   });
 
-  it("keeps a lone Models or Effort section out of the column layout", () => {
-    const { container, unmount } = renderSections({ models: modelsSection("models") });
-    expect(container.ownerDocument.querySelector("[data-config-columns]")).toBeNull();
-    unmount();
-    renderSections({
-      efforts: {
-        testId: "efforts",
-        header: "Effort",
-        choices: [{ key: "high", label: "High", checked: true }],
-      },
-    });
-    expect(document.querySelector("[data-config-columns]")).toBeNull();
-  });
-
   it("omits the leading separator for a standalone effort submenu", () => {
     renderSections({
       efforts: {
@@ -153,6 +139,7 @@ describe("ComposerConfigSections", () => {
     });
     expect(screen.getByRole("menuitemcheckbox", { name: "High" })).toBeVisible();
     expect(screen.queryByRole("separator")).toBeNull();
+    expect(document.querySelector("[data-config-columns]")).toBeNull();
   });
 
   it("dispatches a choice's onSelect through the checkbox change handler", () => {
@@ -200,6 +187,8 @@ describe("ComposerConfigSections", () => {
     });
     expect(screen.queryByTestId("efforts")).not.toBeInTheDocument();
     expect(screen.getByText("Opus (current)")).toBeInTheDocument();
+    // Without Effort there is no column group, so the submenu keeps its narrow width.
+    expect(document.querySelector("[data-config-columns]")).toBeNull();
   });
 
   it("renders the same section framework for the genuinely-different chat and landing inputs (parity)", () => {

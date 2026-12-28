@@ -294,11 +294,10 @@ export function ComposerConfigSections({
     section: ComposerConfigSection,
     separated: boolean,
     className?: string,
+    separatorClassName?: string,
   ) => (
     <div key={section.testId} data-testid={section.testId} className={className}>
-      {separated && (
-        <DropdownMenuSeparator className={section === efforts ? COLUMN_SEPARATOR : undefined} />
-      )}
+      {separated && <DropdownMenuSeparator className={separatorClassName} />}
       <PickerSectionHeader>{section.header}</PickerSectionHeader>
       {section.leading}
       {section === models && browseModels ? (
@@ -325,6 +324,7 @@ export function ComposerConfigSections({
             efforts,
             true,
             "@min-[20rem]:sticky @min-[20rem]:-top-2 @min-[20rem]:self-start @min-[20rem]:border-l @min-[20rem]:border-border @min-[20rem]:pl-1",
+            COLUMN_SEPARATOR,
           )}
         </div>
       </div>
