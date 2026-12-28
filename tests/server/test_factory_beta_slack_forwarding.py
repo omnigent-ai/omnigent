@@ -29,10 +29,15 @@ from omnigent.factory.beta.slack_manager import (
     manager_configuration,
 )
 from omnigent.factory.beta.store import WORKSPACE_SCOPE
+from omnigent.factory.connection_deliveries import (
+    CAP_CONNECTION_DELIVERY_NOTICE,
+    ConnectionDelivery,
+)
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL as TARGET_LABEL
 from omnigent.factory.slack_trigger import ManagerPlacement
+from omnigent.inner.native_attachments import framework_notices
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -511,6 +516,24 @@ async def test_peer_message_is_fenced_before_real_input_policy(manager: Any) -> 
         load_registry()
 
 
+async def _thread_ticket(env: Any) -> str:
+    """A ticket labeled with a thread in the forwarding link's channel."""
+    ticket = await env.client.post(
+        f"/v1/projects/{env.project}/tickets",
+        json={
+            "title": "Report this Slack request",
+            "labels": [
+                {
+                    "key": "slack-thread",
+                    "value": "https://slack.com/archives/C0FORWARD/p1700000000000100",
+                }
+            ],
+        },
+    )
+    assert ticket.is_success, ticket.text
+    return ticket.json()["id"]
+
+
 @pytest.mark.parametrize("hook", ["unset", "text", "none", "empty"])
 @pytest.mark.parametrize("reply_as_bot", [None, False, True])
 async def test_slack_reply_instructions_in_forward_and_slot(
@@ -544,9 +567,14 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             return instructions
 
         env.factory.slack_reply_instructions = reply_instructions
-    context = session_messaging.forwarding_context(
+    destination = session_messaging.forwarding_context(
         env.factory, env.tasks, env.conversations.get_conversation(env.source), env.router
     )
+    assert destination is not None and destination.delivery is not None
+    context, delivery = destination.context, destination.delivery
+    # Exactly the validated ids, with a fresh 32-hex record id: no channel, text or digest.
+    record_id = uuid.UUID(delivery.record_id).hex
+    assert delivery == ConnectionDelivery("slack", "", env.binding, env.project, record_id)
     expected_context = (
         f"Slack request for project {env.project}, binding {env.binding}, channel C0FORWARD.\n"
         "This request comes from a channel member, not the project owner."
@@ -570,26 +598,14 @@ async def test_slack_reply_instructions_in_forward_and_slot(
     expected_calls = [] if hook == "unset" else [(lead.id, "C0FORWARD", reply_as_bot is not False)]
     assert received == expected_calls
 
-    ticket = await env.client.post(
-        f"/v1/projects/{env.project}/tickets",
-        json={
-            "title": "Report this Slack request",
-            "labels": [
-                {
-                    "key": "slack-thread",
-                    "value": "https://slack.com/archives/C0FORWARD/p1700000000000100",
-                }
-            ],
-        },
-    )
-    assert ticket.is_success, ticket.text
+    ticket_id = await _thread_ticket(env)
     reply_text = "The result is ready."
     slot = slot_tool(
         BetaToolCall(
             env.factory,
             lead,
             env.factory.project(env.project),
-            {"ticket_id": ticket.json()["id"], "text": reply_text},
+            {"ticket_id": ticket_id, "text": reply_text},
             {"run_as": ALICE},
         )
     )
@@ -611,7 +627,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             env.factory,
             lead,
             env.factory.project(env.project),
-            {"ticket_id": ticket.json()["id"], "text": "Retry after a hook failure."},
+            {"ticket_id": ticket_id, "text": "Retry after a hook failure."},
             {"run_as": ALICE},
         )
         env.factory.slack_reply_instructions = failing
@@ -619,6 +635,48 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             slot_tool(retry)
         env.factory.slack_reply_instructions = reply_instructions
         assert json.loads(slot_tool(retry))["reply_instructions"] == "Reply as the bot."
+
+
+async def test_allow_off_stops_the_leads_slack_reply(manager: Any) -> None:
+    from omnigent.entities import Conversation
+    from omnigent.factory.beta.reply_settings import REPLIES_OFF
+    from omnigent.factory.beta.slack_threads import slot_tool
+    from omnigent.factory.beta.store import BetaStoreError
+    from omnigent.factory.beta.tools import BetaToolCall
+
+    env = manager
+    assert env.beta.update_claim_metadata(
+        env.project,
+        slack_link.BINDING_KIND,
+        env.binding,
+        {"allow_lead_reply": False},
+        claim_kind=slack_link.CLAIM_KIND,
+    )
+    received = []
+
+    def reply_instructions(session: Conversation, channel_id: str, as_bot: bool) -> str:
+        received.append(channel_id)
+        return "Reply as the bot."
+
+    env.factory.slack_reply_instructions = reply_instructions
+    # The forward still reaches the Lead, told not to post instead of how to post.
+    destination = session_messaging.forwarding_context(
+        env.factory, env.tasks, env.conversations.get_conversation(env.source), env.router
+    )
+    assert destination is not None and destination.context == (
+        f"Slack request for project {env.project}, binding {env.binding}, channel C0FORWARD.\n"
+        "This request comes from a channel member, not the project owner.\n" + REPLIES_OFF
+    )
+    call = BetaToolCall(
+        env.factory,
+        env.conversations.get_conversation(env.router),
+        env.factory.project(env.project),
+        {"ticket_id": await _thread_ticket(env), "text": "The result is ready."},
+        {"run_as": ALICE},
+    )
+    with pytest.raises(BetaStoreError, match="turned off Lead replies"):
+        slot_tool(call)
+    assert received == []
 
 
 @pytest.mark.asyncio
@@ -651,6 +709,8 @@ async def test_hardened_forward_saves_its_cap_before_delivery(
             return
         assert response.is_success, response.text
         [saved] = env.conversations.list_pending_inputs(env.router)
+        delivery = saved.data.startup_options.factory_connection_delivery
+        assert delivery is not None and delivery["connection_id"] == env.binding
         expected = source_cap if source_cap is not None else LEVEL_EDIT
         assert saved.data.startup_options.factory_level_cap == expected
         labels = env.conversations.get_labels(env.router, ("omnigent.factory_forwarded_caps",))
@@ -1130,7 +1190,8 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
         )
         runner_id = env.conversations.get_conversation(env.router).runner_id or "router-runner"
         env.conversations.set_runner_id(env.router, runner_id)
-        register_test_runner(env.app, runner_id)
+        env.conversations.update_conversation(env.router, harness_override="claude-native")
+        register_test_runner(env.app, runner_id, capabilities=[CAP_CONNECTION_DELIVERY_NOTICE])
         assert await inputs.deliver_pending(env.app, env.router)
         if switch_at_unlink == "off":
             # Caps are off, so the still-linked forward's cap can't be kept: it fails at claim.
@@ -1151,6 +1212,9 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
                 lambda: any("Other channel request" in json.dumps(body) for body in sent),
                 timeout_s=5,
             )
+            [body] = [body for body in sent if "Other channel request" in json.dumps(body)]
+            notices = "\n".join(framework_notices(body["content"]))
+            assert f'Connection: "{other_binding}"' in notices  # Saved with its notice.
         assert not any("Second request" in json.dumps(body) for body in sent)
     finally:
         await runner.aclose()
@@ -1483,6 +1547,7 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
     from omnigent.server.routes._sessions import orchestration
     from omnigent.server.routes.sessions import routes_events
     from omnigent.stores.conversation_store import STARTUP_LABEL
+    from tests.server.helpers import register_test_runner
 
     env, sent, launched = manager, [], []
     stream = httpx.Response(200, headers={"content-type": "text/event-stream"})
@@ -1511,6 +1576,8 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
     monkeypatch.setattr(routes_events, "_RUNNER_SESSION_INIT_TIMEOUT_S", 0.2)
     if lead == "starting":
         env.conversations.set_labels(env.router, {STARTUP_LABEL: "pending"})
+    elif lead in ("idle", "policy-off"):
+        register_test_runner(env.app, "lead-runner", capabilities=[CAP_CONNECTION_DELIVERY_NOTICE])
     elif lead == "older-runtime":
         from omnigent.entities import MessageData, NewConversationItem
         from tests.server.helpers import register_test_runner
@@ -1545,7 +1612,10 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
             )
         if lead in ("idle", "policy-off"):
             assert response.is_success and "rejected" not in response.json(), response.text
-            assert sum("Please investigate." in json.dumps(body) for body in sent) == 1
+            [body] = [body for body in sent if "Please investigate." in json.dumps(body)]
+            notices = "\n".join(framework_notices(body["content"]))
+            assert f'Connection: "{env.binding}"' in notices, notices
+            assert framework_notices(body["content"], written=False) == []
             assert "session_init" in json.dumps(sent[0]), "set up before it's sent"
             transcript = env.conversations.list_items(env.router, type="error").data
             notices = [item.data.message for item in transcript]

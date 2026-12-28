@@ -2115,6 +2115,7 @@ async def _auto_create_opencode_terminal(
         clear_bridge_state,
         connect_env_provider_keys,
         prepare_bridge_dir,
+        restore_user_api_keys,
         seed_opencode_auth,
         seeded_provider_ids,
         write_bridge_state,
@@ -2123,6 +2124,7 @@ async def _auto_create_opencode_terminal(
     )
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+    from omnigent.onboarding.opencode_auth import user_opencode_credentials
 
     launch_config = await _opencode_native_launch_config(
         session_id=session_id,
@@ -2146,6 +2148,11 @@ async def _auto_create_opencode_terminal(
     await to_thread_joined(clear_bridge_state, bridge_dir)
 
     model_override = launch_config.model_override or _opencode_native_model_from_spec(agent_spec)
+    # executor.variant pins the bundle's own model, so a session/CLI override drops it.
+    spec_variant = (
+        None if launch_config.model_override else _opencode_native_variant_from_spec(agent_spec)
+    )
+    spec_model = model_override
     # opencode reads providers, MCP, plugins and permissions only from its config
     # file, so always write the per-session opencode.json before the server boots.
     from omnigent.harnesses.opencode_native.bridge import xdg_config_home_for_bridge_dir
@@ -2297,15 +2304,26 @@ async def _auto_create_opencode_terminal(
     # servers. The agent spec plus the Omnigent relay above are the complete
     # task-scoped tool allowlist for this bridge-owned session.
     config = maybe_merge_user_provider_config(config, include_user_mcp_servers=False)
+    # The variant pins the bundle's model, or the configured default when the bundle
+    # names none; a gateway or managed-connect model that replaced it drops the pin.
+    if spec_variant and model_override == spec_model:
+        base_model = model_override or config.get("model")
+        model_override = _pin_opencode_variant(
+            base_model if isinstance(base_model, str) else None,
+            spec_variant,
+            session_id=session_id,
+        )
+        if model_override and config.get("model") == base_model:
+            config["model"] = model_override
     write_opencode_provider_config(
         xdg_config_home,
         config,
         client_surface=resource_registry.client_surface(session_id),
     )
 
-    # The per-session DB imports $XDG_DATA_HOME/opencode/auth.json once when it is
-    # created; seed it with the user's auth.json and v2 SQLite credentials.
-    seed_opencode_auth(bridge_dir)
+    # Use one snapshot for OpenCode's auth.json import and the fresh DB restore.
+    credentials = await asyncio.to_thread(user_opencode_credentials)
+    await to_thread_joined(seed_opencode_auth, bridge_dir, auth=credentials.auth)
 
     # Start the Omnigent builtin-tool relay BEFORE opencode boots, so
     # ``tool_relay.json`` exists when opencode launches the ``serve-mcp`` MCP
@@ -2343,10 +2361,31 @@ async def _auto_create_opencode_terminal(
     try:
         client = server.client()
         try:
-            # Keys that live only in the runner's environment reach the
-            # per-session server through its integration API (best effort).
+            # A fresh per-session DB skips the seeded auth.json import, so restore the
+            # user's API keys (best effort). Keep it before the env keys: connect/key
+            # 404s on a fresh server until the restore's GET /api/integration ran.
+            session_credentials: frozenset[str] | None = None
             try:
-                await connect_env_provider_keys(client, stored=seeded_provider_ids(bridge_dir))
+                session_credentials = await restore_user_api_keys(
+                    client, api_keys=credentials.api_keys
+                )
+            except Exception:
+                _logger.warning(
+                    "opencode launch: API key restore failed for %s",
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+            # Keys that live only in the runner's environment reach the per-session
+            # server through its integration API (best effort). They skip integrations
+            # the session holds, so an OAuth-only provider (not copied) can use one.
+            stored_ids = (
+                await asyncio.to_thread(seeded_provider_ids, bridge_dir)
+                if session_credentials is None
+                else session_credentials
+            )
+            try:
+                await connect_env_provider_keys(client, stored=stored_ids)
             except Exception:
                 _logger.warning(
                     "opencode launch: env provider key hand-off failed for %s",
@@ -2649,6 +2688,57 @@ def _opencode_native_model_from_spec(
         return _resolve_spec_model(spec)
     except Exception:  # noqa: BLE001 - model resolution is best effort.
         return None
+
+
+def _opencode_native_variant_from_spec(
+    agent_spec: AgentSpec | ResolvedSpec | None,
+) -> str | None:
+    """
+    Resolve the OpenCode variant pin from a resolved agent spec.
+
+    :param agent_spec: Optional resolved agent spec.
+    :returns: The spec's ``executor.variant``, e.g. ``"max"``, or ``None``.
+    """
+    if agent_spec is None:
+        return None
+    spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+    return spec.executor.variant
+
+
+def _pin_opencode_variant(model: str | None, variant: str, *, session_id: str) -> str | None:
+    """
+    Pin *variant* on *model* as its ``#variant`` suffix.
+
+    OpenCode applies a variant only together with a model (``POST
+    /api/session/{id}/model``), so the pin rides the ``provider/model#variant``
+    id. An explicit variant replaces a different suffix on *model* (logged).
+
+    :param model: Qualified model id, e.g. ``"openai/gpt-5"``, or ``None``.
+    :param variant: The ``executor.variant`` pin, e.g. ``"max"``.
+    :param session_id: Conversation id, used only for log lines.
+    :returns: e.g. ``"openai/gpt-5#max"``, or ``None`` (logged) when there is
+        no model to pin the variant on.
+    """
+    if not model:
+        _logger.warning(
+            "opencode launch for session %s: executor.variant %r is not applied because "
+            "no default model is configured.",
+            session_id,
+            variant,
+        )
+        return None
+    base, sep, suffix = model.rpartition("#")
+    if not sep:
+        base = model
+    elif suffix and suffix != variant:
+        _logger.warning(
+            "opencode launch for session %s: executor.variant %r overrides the "
+            "model-id suffix variant %r.",
+            session_id,
+            variant,
+            suffix,
+        )
+    return f"{base}#{variant}"
 
 
 def _opencode_model_ref(model: str | None) -> dict[str, str] | None:
@@ -5951,6 +6041,22 @@ async def _link_codex_framework_skills(
         )
 
 
+def _one_model_listing_per_launch(
+    launch: Callable[..., Awaitable[SessionResourceView]],
+) -> Callable[..., Awaitable[SessionResourceView]]:
+    """Run a Codex launch so it asks each workspace for its model list at most once."""
+
+    @functools.wraps(launch)
+    async def scoped(*args: Any, **kwargs: Any) -> SessionResourceView:
+        from omnigent.harnesses.codex_native.app_server import codex_launch_listing_scope
+
+        with codex_launch_listing_scope():
+            return await launch(*args, **kwargs)
+
+    return scoped
+
+
+@_one_model_listing_per_launch
 async def _auto_create_codex_terminal(
     session_id: str,
     resource_registry: SessionResourceRegistry,
@@ -6945,6 +7051,7 @@ async def _auto_create_codex_terminal(
             session_id=session_id,
             server_client=server_client,
             terminal_instance=terminal_instance,
+            retrust=app_server.retrust_plugin_hooks,
         ),
         name=f"codex-forwarder-{session_id}",
     )
@@ -7217,6 +7324,7 @@ async def _run_codex_forwarder_with_hook_review(
     session_id: str,
     server_client: httpx.AsyncClient | None,
     terminal_instance: TerminalInstance | None,
+    retrust: Callable[[int | None], Awaitable[list[str] | None]] | None = None,
 ) -> None:
     """Keep startup hook approval mirrored for as long as the Codex forwarder runs."""
     review_task: asyncio.Task[None] | None = None
@@ -7228,6 +7336,7 @@ async def _run_codex_forwarder_with_hook_review(
                 client=server_client,
                 session_id=session_id,
                 terminal=terminal_instance,
+                retrust=retrust,
             ),
             name=f"codex-hook-review-{session_id}",
         )
@@ -12562,7 +12671,10 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
     replaced runner's launch racing this one) is retried once: the retry's
     same-session cleanup reaps that app-server before resuming again.
     """
-    from omnigent.harnesses.codex_native.app_server import is_active_writer_error
+    from omnigent.harnesses.codex_native.app_server import (
+        codex_launch_listing_scope,
+        is_active_writer_error,
+    )
 
     async def launch() -> SessionResourceView:
         return await _auto_create_codex_terminal(
@@ -12579,16 +12691,18 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             auto_compact_disabled=ctx.auto_compact_disabled,
         )
 
-    try:
-        return await launch()
-    except Exception as exc:
-        if not is_active_writer_error(exc):
-            raise
-        _logger.warning(
-            "Codex thread for session=%s still has another writer; reaping it and retrying",
-            ctx.session_id,
-        )
-        return await launch()
+    # One launch, retry included, asks each workspace for its model list at most once.
+    with codex_launch_listing_scope():
+        try:
+            return await launch()
+        except Exception as exc:
+            if not is_active_writer_error(exc):
+                raise
+            _logger.warning(
+                "Codex thread for session=%s still has another writer; reaping it and retrying",
+                ctx.session_id,
+            )
+            return await launch()
 
 
 async def _launch_antigravity(ctx: NativeLaunchContext) -> SessionResourceView:

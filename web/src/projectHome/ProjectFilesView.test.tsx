@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { useState } from "react";
 import { useLocation, useNavigationType } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { onlineManager } from "@tanstack/react-query";
+import { onlineManager, QueryClient } from "@tanstack/react-query";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import userEvent from "@testing-library/user-event";
@@ -101,6 +101,70 @@ describe("Factory files", () => {
       ["/?folder=design%2Fresearch"],
     );
     expect(await screen.findByText("This folder is empty.")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Saved project files: uploads and ticket attachments. Files that the Lead and roles write in their working folders are in their sessions.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  const readableLead = {
+    active_session_id: "session-lead",
+    active_session: {
+      id: "session-lead",
+      title: "Lead",
+      state: "idle",
+      pending_elicitations_count: 0,
+      blocked_on: null,
+      updated_at: 0,
+    },
+  };
+  it.each([
+    { roster: "a readable session", session: readableLead, canEdit: true, linked: true },
+    { roster: "a readable session", session: readableLead, canEdit: false, linked: true },
+    {
+      roster: "no session",
+      session: { active_session_id: null, active_session: null },
+      canEdit: true,
+      linked: false,
+    },
+    // Only the server's readable summary links; a bare id may name an unreadable session.
+    {
+      roster: "an id without its readable session",
+      session: { active_session_id: "session-lead" },
+      canEdit: true,
+      linked: false,
+    },
+  ])(
+    "offers the cached Lead session for $roster with edit access $canEdit",
+    async ({ session, canEdit, linked }) => {
+      const state = await serve();
+      const client = new QueryClient();
+      client.setQueryData(
+        factoryKeys.identities("project"),
+        page([{ id: "lead", name: "Lead", is_lead: true, ...session }]),
+      );
+      mount(
+        <ProjectFilesView projectId="project" projectName="Example" canEdit={canEdit} level={2} />,
+        client,
+      );
+      await screen.findByRole("button", { name: /Design notes/ });
+      const link = screen.queryByRole("link", { name: "Open the Lead's session" });
+      if (linked) expect(link).toHaveAttribute("href", "/c/session-lead");
+      else expect(link).not.toBeInTheDocument();
+      expect(state.requests.some(({ url }) => url.pathname.endsWith("/identities"))).toBe(false);
+    },
+  );
+
+  it("keeps the unsupported-server state unchanged", async () => {
+    const state = await serve();
+    state.onRequest = ({ url }) =>
+      url.pathname.endsWith("/files")
+        ? json({ error: { code: "not_found", message: "Not found" } }, 404)
+        : undefined;
+    mount(<ProjectFilesView projectId="project" projectName="Example" canEdit level={2} />);
+    await screen.findByText("Files are not available on this server.");
+    expect(screen.queryByText(/Saved project files:/)).not.toBeInTheDocument();
   });
 
   it.each(["files", "folders"])(

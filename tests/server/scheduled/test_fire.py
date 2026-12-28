@@ -4999,6 +4999,65 @@ async def test_continue_dispatch_failure_records_a_failed_run(
     assert (records[0].exc_info is not None) == logged_exception
 
 
+class _UnreadableHostStore(FakeHostStore):
+    """A host store whose row reads fail, as an unavailable database does."""
+
+    def get_host(self, host_id: str) -> None:
+        raise RuntimeError("database unavailable")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["local_connection", "lookup_fails"])
+async def test_offline_check_is_false_for_a_host_connected_here_or_not_readable(
+    case: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A host connected here is not offline; a failed host-row read counts as not offline."""
+    connected = case == "local_connection"
+    hosts = (
+        FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)})
+        if connected
+        else _UnreadableHostStore()
+    )
+    registry = FakeHostRegistry(online={"host_1"} if connected else set())
+    deps = _deps(FakeScheduledTaskStore(rows={}), host_store=hosts, host_registry=registry)
+    unreachable = fire_mod._SessionUnreachableError("no runner can be reached or woken")
+    with caplog.at_level(logging.WARNING, logger=fire_mod._logger.name):
+        assert await fire_mod._is_offline_user_host(deps, "host_1", unreachable) is False
+    warnings = [r for r in caplog.records if r.name == fire_mod._logger.name]
+    assert [(r.levelno, r.exc_info is not None) for r in warnings] == (
+        [] if connected else [(logging.WARNING, True)]
+    )
+
+
+@pytest.mark.asyncio
+async def test_offline_host_check_keeps_the_loop_running_while_the_registry_is_busy() -> None:
+    """The offline check waits for a busy host registry off the event loop."""
+    from omnigent.server.host_registry import HostRegistry
+
+    registry = HostRegistry()
+    hosts = FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)})
+    deps = _deps(FakeScheduledTaskStore(rows={}), host_store=hosts, host_registry=registry)
+    held, release = threading.Event(), threading.Event()
+
+    def _hold_registry_lock() -> None:
+        with registry._lock:
+            held.set()
+            release.wait(timeout=2)
+
+    holder = threading.Thread(target=_hold_registry_lock)
+    holder.start()
+    try:
+        assert held.wait(timeout=2)
+        unreachable = fire_mod._SessionUnreachableError("no runner can be reached or woken")
+        check = asyncio.create_task(fire_mod._is_offline_user_host(deps, "host_1", unreachable))
+        await asyncio.sleep(0.05)
+        assert not check.done()
+    finally:
+        release.set()
+        holder.join(timeout=2)
+    assert await check is True
+
+
 # Whether a runner that never connected makes its startup ``rate_limited``, by the
 # deployment's features, the scheduler, and what its host reports about the runner.
 _NEVER_CONNECTED_CASES = pytest.mark.parametrize(

@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar, cast
@@ -54,6 +55,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
     schema_options,
+    shared_read_scope,
 )
 from omnigent.entities import (
     Account,
@@ -1332,22 +1334,48 @@ class SqlAlchemyPermissionStore(PermissionStore):
         user_id: str | None,
         conversation_id: str,
         required_level: int,
+        *,
+        project_id: str | None = None,
     ) -> bool:
-        """Check grant-level access. See base class for contract."""
+        """Check grant-level access, filtering a filed root's grants through the store seam."""
         if user_id is None:
             return False
 
-        grant = self.get(user_id, conversation_id)
-        if grant is not None and level_satisfies(grant.level, required_level):
-            return True
+        def allows(access: ResolvedAccess) -> bool:
+            return any(
+                level_satisfies(level, required_level)
+                for level in (
+                    access.user_grant_level,
+                    effective_public_level(access.public_grant_level),
+                )
+            )
 
-        public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
-        if level_satisfies(
-            effective_public_level(public_grant.level if public_grant else None), required_level
-        ):
-            return True
+        def filtered_allows(access: ResolvedAccess) -> bool:
+            if project_id is None:
+                return allows(access)
+            return allows(
+                self.filter_session_access(user_id, conversation_id, access, project_id=project_id)
+            )
 
-        return False
+        def last_read() -> AbstractContextManager[None]:
+            # While Factory may be on, the filter's project read reuses the checkout of the
+            # grant read before it, so each grant read keeps main's own checkout.
+            from omnigent.server.session_sharing import factory_session_policy_enabled
+
+            if project_id is not None and factory_session_policy_enabled():
+                return shared_read_scope()
+            return nullcontext()
+
+        with last_read():
+            grant = self.get(user_id, conversation_id)
+            user_level = grant.level if grant is not None else None
+            if level_satisfies(user_level, required_level):
+                return filtered_allows(ResolvedAccess(False, user_level, None))
+        with last_read():
+            public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
+            public_level = public_grant.level if public_grant is not None else None
+            access = ResolvedAccess(False, user_level, public_level)
+            return allows(access) and filtered_allows(access)
 
     def get_permission_level(
         self,

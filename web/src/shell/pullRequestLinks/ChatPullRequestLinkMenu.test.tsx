@@ -173,14 +173,14 @@ const VIEWERS: Record<
 };
 
 /** The shell hosts links; each chat sits in its own session's context, as AppShell and grid panes do. */
-function renderChat(conversationId = "conv_1", otherPane?: string) {
+function renderChat(conversationId = "conv_1", otherPane?: string, message = MESSAGE) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const tree = (session: string) => (
     <QueryClientProvider client={client}>
       <FileViewerContext.Provider value={SHELL_VIEWER}>
         <PullRequestLinkHost />
         <FileViewerContext.Provider value={VIEWERS[session]}>
-          <FilePathAwareMessageResponse>{MESSAGE}</FilePathAwareMessageResponse>
+          <FilePathAwareMessageResponse>{message}</FilePathAwareMessageResponse>
         </FileViewerContext.Provider>
         {otherPane && (
           <FileViewerContext.Provider value={VIEWERS[otherPane]}>
@@ -743,6 +743,20 @@ describe("a chat PR link's menu", () => {
       ]);
     },
   );
+
+  it("opens a PR address written as code where the user chose, with the chat's menu", async () => {
+    pullRequestOpenIntentPreference.write("omnigent");
+    renderChat("conv_tabs", undefined, `Review \`${GITHUB_PR}\``);
+    const link = screen.getByRole("link", { name: GITHUB_PR });
+
+    fireEvent.click(link);
+    expect(tabsShowPullRequests).toHaveBeenCalledWith(
+      { kind: "pull", url: GITHUB_PR },
+      expect.anything(),
+    );
+    await openMenu(link);
+    expect(screen.getAllByRole("menuitem")[0]).toHaveTextContent("Open on GitHub");
+  });
 
   it("follows a change to where clicks open while the menu is open", async () => {
     pullRequestOpenIntentPreference.write("github");

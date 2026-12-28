@@ -68,7 +68,11 @@ import {
   automationOwnerAction,
   type AutomationDetailActionId,
 } from "./automationDetailActions";
-import { FactoryWatcherAction } from "./FactoryWatcherAction";
+import {
+  FactoryWatcherAction,
+  FactoryWatcherLink,
+  MANAGE_IN_CONNECTIONS,
+} from "./FactoryWatcherAction";
 
 export function ScheduledTaskRow(props: ComponentProps<typeof ScheduledTaskRowContent>) {
   return (
@@ -377,6 +381,7 @@ function TaskMenuItems({
   onClone?: (task: ScheduledTask) => void;
 }) {
   const { trackClick } = useOmnigentAnalytics();
+  const navigate = useNavigate();
   const facts = automationTaskFacts(task, { busy, canShare: !!onShare, shareDisabledReason });
   const paused = facts.paused;
   const actions = automationDetailActions(facts);
@@ -417,6 +422,9 @@ function TaskMenuItems({
   return (
     <>
       {facts.watcherLock && <Item onSelect={onOpenWatcher}>Open watcher</Item>}
+      <FactoryWatcherLink
+        render={(path) => <Item onSelect={() => navigate(path)}>{MANAGE_IN_CONNECTIONS}</Item>}
+      />
       {isCommandListed(automationAction(actions, "run-now").availability) &&
         action(
           "run-now",
