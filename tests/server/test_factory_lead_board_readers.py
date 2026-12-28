@@ -4,13 +4,13 @@ from typing import Any
 
 import pytest
 
-from omnigent.factory import tools as factory_tools
 from omnigent.factory.board_readers import board_readers_revision
 from omnigent.factory.project_settings import factory_settings
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.auth import LEVEL_COMMENT
+from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT
 from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.home_space import one_shot_fault, share_project
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
     HEADERS,
@@ -18,7 +18,11 @@ from tests.server.routes.test_factory_identity_sessions import (
     client_for,  # noqa: F401
 )
 from tests.server.routes.test_factory_routes import _project
-from tests.server.test_factory_lead_home_space_set import _call, _with_turn
+from tests.server.test_factory_lead_home_space_set import (
+    _call,
+    _emitted_audit_rows,
+    _with_turn,
+)
 from tests.server.test_factory_lead_reviewer_set import _team
 from tests.server.test_factory_tools import _session_of
 
@@ -36,7 +40,6 @@ def _stored(client: Any, project: str) -> object:
 async def test_the_owner_has_the_lead_replace_board_readers_against_its_revision(
     client_for: Any,  # noqa: F811
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client, project, _, lead = await _team(client_for, db_uri)
     lead = await _with_turn(db_uri, lead)
@@ -47,61 +50,83 @@ async def test_the_owner_has_the_lead_replace_board_readers_against_its_revision
         project_id: client._transport.app.state.factory.project(project_id).name
         for project_id in (planning, support)
     }
-    audited: list[dict[str, object]] = []
-    monkeypatch.setattr(factory_tools, "add_audit_attrs", lambda **attrs: audited.append(attrs))
+    with _emitted_audit_rows() as rows:
+        failed, read = await _call(client, lead, GET)
+        assert not failed, read
+        assert read["readers"] == [] and read["max_readers"] == 20
+        assert read["revision"] == board_readers_revision([])
 
-    failed, read = await _call(client, lead, GET)
-    assert not failed, read
-    assert read["readers"] == [] and read["max_readers"] == 20
-    assert read["revision"] == board_readers_revision([])
-
-    failed, saved = await _call(
-        client, lead, SET, readers=[planning, support], base_revision=read["revision"]
-    )
-    assert not failed, saved
-    assert saved["readers"] == [
-        {"project_id": reader, "name": names[reader], "factory_project": True}
-        for reader in (planning, support)
-    ]
-    assert saved["added"] == [planning, support] and saved["removed"] == []
-    assert saved["revision"] == board_readers_revision([planning, support])
-    # Config's Ownership & access reads the owner's settings view, which now lists both.
-    settings = await client.get(f"/v1/projects/{project}/factory", headers=HEADERS)
-    assert settings.status_code == 200, settings.text
-    assert settings.json()["board_readers"] == [planning, support]
-
-    # A write from the earlier read is refused, and nothing changes.
-    failed, message = await _call(
-        client, lead, SET, parse_json=False, readers=[support], base_revision=read["revision"]
-    )
-    assert failed and "changed since you read them" in message, message
-    assert _stored(client, project) == [planning, support]
-
-    # The Settings route's checks apply: the project itself, and the owner's plain projects.
-    for readers, refusal in (
-        ([project], "can't list itself"),
-        ([plain], "isn't a Factory project"),
-        ([planning, planning], "lists a project twice"),
-    ):
-        failed, message = await _call(
-            client, lead, SET, parse_json=False, readers=readers, base_revision=saved["revision"]
+        failed, saved = await _call(
+            client, lead, SET, readers=[planning, support], base_revision=read["revision"]
         )
-        assert failed and refusal in message, (readers, message)
-    assert _stored(client, project) == [planning, support]
+        assert not failed, saved
+        assert saved["readers"] == [
+            {"project_id": reader, "name": names[reader], "factory_project": True}
+            for reader in (planning, support)
+        ]
+        assert saved["added"] == [planning, support] and saved["removed"] == []
+        assert saved["revision"] == board_readers_revision([planning, support])
+        # Config's Ownership & access reads the owner's settings view, which now lists both.
+        settings = await client.get(f"/v1/projects/{project}/factory", headers=HEADERS)
+        assert settings.status_code == 200, settings.text
+        assert settings.json()["board_readers"] == [planning, support]
 
-    # A project the owner can't read is kept by id alone, revealing nothing about it.
-    unknown = "f" * 32
-    failed, narrowed = await _call(
-        client, lead, SET, readers=[support, unknown], base_revision=saved["revision"]
-    )
-    assert not failed, narrowed
-    assert narrowed["readers"][1] == {"project_id": unknown, "name": None, "factory_project": None}
-    assert narrowed["added"] == [unknown] and narrowed["removed"] == [planning]
-    failed, cleared = await _call(
-        client, lead, SET, readers=[], base_revision=narrowed["revision"]
-    )
-    assert not failed, cleared
-    assert cleared["removed"] == [support, unknown] and _stored(client, project) == []
+        # A write from the earlier read is refused, and nothing changes.
+        failed, message = await _call(
+            client, lead, SET, parse_json=False, readers=[support], base_revision=read["revision"]
+        )
+        assert failed and "changed since you read them" in message, message
+        assert _stored(client, project) == [planning, support]
+
+        # The Settings route's checks apply: the project itself, and the owner's plain projects.
+        for readers, refusal in (
+            ([project], "can't list itself"),
+            ([plain], "isn't a Factory project"),
+            ([planning, planning], "lists a project twice"),
+        ):
+            failed, message = await _call(
+                client,
+                lead,
+                SET,
+                parse_json=False,
+                readers=readers,
+                base_revision=saved["revision"],
+            )
+            assert failed and refusal in message, (readers, message)
+        assert _stored(client, project) == [planning, support]
+
+        # A project the owner can't read is kept by id alone, revealing nothing about it.
+        unknown = "f" * 32
+        failed, narrowed = await _call(
+            client, lead, SET, readers=[support, unknown], base_revision=saved["revision"]
+        )
+        assert not failed, narrowed
+        assert narrowed["readers"][1] == {
+            "project_id": unknown,
+            "name": None,
+            "factory_project": None,
+        }
+        assert narrowed["added"] == [unknown] and narrowed["removed"] == [planning]
+        # A failed name lookup after the write commits still reports the write and audits it.
+        with one_shot_fault(db_uri, "projects", after=r"^\s*UPDATE\s+projects\b") as fault:
+            failed, unnamed = await _call(
+                client, lead, SET, readers=[planning], base_revision=narrowed["revision"]
+            )
+        assert not fault["armed"]
+        assert not failed, unnamed
+        assert unnamed["readers"] == [
+            {"project_id": planning, "name": None, "factory_project": None}
+        ]
+        assert unnamed["removed"] == [support, unknown] and _stored(client, project) == [planning]
+        failed, cleared = await _call(
+            client, lead, SET, readers=[], base_revision=unnamed["revision"]
+        )
+        assert not failed, cleared
+        assert cleared["removed"] == [planning] and _stored(client, project) == []
+
+    audited = [
+        dict(row["attributes"]) for row in rows if row["attributes"].get("factory_tool") == SET
+    ]
 
     source = lead[ORCHESTRATION_SOURCE_HEADER]
     assert [
@@ -110,7 +135,8 @@ async def test_the_owner_has_the_lead_replace_board_readers_against_its_revision
     ] == [
         (f"{planning},{support}", ""),
         (unknown, planning),
-        ("", f"{support},{unknown}"),
+        (planning, f"{support},{unknown}"),
+        ("", planning),
     ]
     assert {entry["factory_tool"] for entry in audited} == {SET}
     assert {entry["source_session_id"] for entry in audited} == {source}
@@ -156,6 +182,12 @@ async def test_calls_outside_the_owners_turn_in_the_leads_own_session_are_refuse
     permissions.grant("commenter@example.test", source, LEVEL_COMMENT)
     await refused(owned, "the owner's alone")
     permissions.revoke("commenter@example.test", source)
+    # A project Editor can add input to the Lead's session through the project's shares.
+    permissions.ensure_user("editor@example.test")
+    share_project(db_uri, project, "editor@example.test", LEVEL_EDIT)
+    assert factory.shares_input(ALICE, factory.conversation_store.get_conversation(source))
+    await refused(owned, "the owner's alone")
+    factory.revoke_project(factory.project(project), "editor@example.test", actor=ALICE)
     failed, saved = await _call(client, owned, SET, readers=[reader], base_revision=revision)
     assert not failed, saved
     assert _stored(client, project) == [reader]

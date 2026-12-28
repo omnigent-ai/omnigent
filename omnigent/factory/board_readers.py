@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy.orm import Session
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
 
 BOARD_READERS_SETTING = "board_readers"
+
+_logger = logging.getLogger(__name__)
 
 
 def stored_board_readers(project: Project) -> list[str]:
@@ -56,12 +59,22 @@ def _require_owner(caller: FactoryCaller, project: Project) -> str:
 
 def _described(factory: FactoryRuntime, owner: str, readers: list[str]) -> list[dict[str, Any]]:
     """Each reader with its name and whether it's a Factory project, when the owner can read
-    it; a project they can't read shows only its id, so nothing about it leaks."""
-    found = factory.projects(readers) if readers else {}
+    it; a project they can't read shows only its id, so nothing about it leaks. Best effort:
+    a failed lookup shows ids alone rather than failing a write that already committed."""
+    try:
+        found = factory.projects(readers) if readers else {}
+        visible_ids = {
+            reader_id
+            for reader_id, reader in found.items()
+            if (factory.project_level(reader, owner) or 0) >= LEVEL_READ
+        }
+    except Exception:
+        _logger.warning("Board reader names couldn't be read", exc_info=True)
+        found, visible_ids = {}, set()
     described = []
     for reader_id in readers:
         reader = found.get(reader_id)
-        visible = reader is not None and (factory.project_level(reader, owner) or 0) >= LEVEL_READ
+        visible = reader is not None and reader_id in visible_ids
         described.append(
             {
                 "project_id": reader_id,
