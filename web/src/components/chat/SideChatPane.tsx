@@ -1,3 +1,4 @@
+import { FactoryTicketLinksProvider } from "@/components/blocks/FactoryTicketLink";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { SelectionPopup } from "./SelectionPopup";
@@ -63,6 +64,7 @@ import {
   type ComposerKeyIntent,
 } from "@/components/composer/ChatComposer";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerFileInput } from "@/components/composer/ComposerFileInput";
 import { ComposerContextRing, contextUsedPercent } from "@/components/composer/ComposerContextRing";
 import {
   COMPOSER_TAIL_INPUT_ID,
@@ -830,19 +832,21 @@ export function SideChatPane({
               <EditSentMessageContext.Provider
                 value={readOnly || starting ? null : editSentMessage}
               >
-                <FactoryCardPinsProvider pins={factoryPins}>
-                  {bubbles.map((bubble, index) => (
-                    <BubbleView
-                      key={bubbleKey(bubble)}
-                      bubble={bubble}
-                      isLastAssistant={index === lastAssistantIndex}
-                      showsWorking={showsWorking}
-                      recoveryDisabled={readOnly}
-                    />
-                  ))}
-                  {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
-                  <PinnedFactoryCards pins={factoryPins} />
-                </FactoryCardPinsProvider>
+                <FactoryTicketLinksProvider sessionId={childId}>
+                  <FactoryCardPinsProvider pins={factoryPins}>
+                    {bubbles.map((bubble, index) => (
+                      <BubbleView
+                        key={bubbleKey(bubble)}
+                        bubble={bubble}
+                        isLastAssistant={index === lastAssistantIndex}
+                        showsWorking={showsWorking}
+                        recoveryDisabled={readOnly}
+                      />
+                    ))}
+                    {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
+                    <PinnedFactoryCards pins={factoryPins} />
+                  </FactoryCardPinsProvider>
+                </FactoryTicketLinksProvider>
               </EditSentMessageContext.Provider>
               <WorkingIndicatorRow key={childId} show={showsWorkingRow} />
               {!showsWorkingRow && launch !== null && (
@@ -1778,21 +1782,6 @@ function SideChatComposer({
 
   return (
     <>
-      {!pending && !textOnly && (
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          accept={attachmentAccept(attachmentPolicy)}
-          className="hidden"
-          onChange={(event) => {
-            if (event.target.files) {
-              addFiles(Array.from(event.target.files));
-              event.target.value = "";
-            }
-          }}
-        />
-      )}
       {commandNotice !== null && (
         <ComposerFeedbackRow data-testid="side-chat-command-notice" data-escape-owner="">
           {commandNotice}
@@ -1959,14 +1948,27 @@ function SideChatComposer({
           leading: pending ? null : (
             <>
               {!textOnly && (
-                <ComposerAddMenu
-                  disabled={agentId === null}
-                  onAttach={() => fileInputRef.current?.click()}
-                  showGoal={false}
-                  showPlan={false}
-                  planActive={false}
-                  testIdPrefix="side-chat"
-                />
+                <div className="relative flex shrink-0 items-center">
+                  <ComposerAddMenu
+                    disabled={agentId === null}
+                    onAttach={() => fileInputRef.current?.click()}
+                    showGoal={false}
+                    showPlan={false}
+                    planActive={false}
+                    testIdPrefix="side-chat"
+                  />
+                  <ComposerFileInput
+                    ref={fileInputRef}
+                    multiple
+                    accept={attachmentAccept(attachmentPolicy)}
+                    onChange={(event) => {
+                      if (event.target.files) {
+                        addFiles(Array.from(event.target.files));
+                        event.target.value = "";
+                      }
+                    }}
+                  />
+                </div>
               )}
               {gridComposer?.leading}
             </>

@@ -54,8 +54,11 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.slack_manager_edits import manager_mutation_guard
-from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.factory.managed_tasks import (
+    manager_mutation_guard,
+    manager_ownership_policy,
+    request_managed_tasks,
+)
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime import pending_elicitations
@@ -73,6 +76,9 @@ from omnigent.server.proactive_agent import (
     PROACTIVE_AGENT_IDS,
     is_proactive_task,
     reject_proactive_agent_id,
+)
+from omnigent.server.project_session_cleanup import (
+    project_fence_options,
 )
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
@@ -670,6 +676,7 @@ def _to_response(
     next_run_at: str | None = None,
     viewer_role: ScheduledTaskViewerRole = "owner",
     owner_display_name: str | None = None,
+    managed_by: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Serialize a :class:`ScheduledTask` to a JSON-safe dict.
 
@@ -692,6 +699,7 @@ def _to_response(
     """
     workflow_id, workflow_details = _task_workflow(task)
     return {
+        "managed_by": managed_by,
         "id": task.id,
         "name": task.name,
         "prompt": task.prompt,
@@ -1684,12 +1692,15 @@ def create_scheduled_tasks_router(
         host = await asyncio.to_thread(host_store.get_host, conv.host_id)
         if host is None or host.sandbox_provider is None:
             return None
-        from omnigent.server.managed_hosts import host_slice_key_enabled
+        from omnigent.server.managed_hosts import sandbox_route_host_id
         from omnigent.server.routes._host_launch import _deployment_is_sharded
 
-        if _deployment_is_sharded() and not host_slice_key_enabled(conv.labels, conv.host_id):
+        route = sandbox_route_host_id(
+            conv.labels, conv.host_id, host, sharded=_deployment_is_sharded()
+        )
+        if route is None:
             raise OmnigentError(_UNKEYED_SANDBOX_REMINDER_MSG, code=ErrorCode.INVALID_INPUT)
-        return conv.host_id
+        return route
 
     def _require_mcp_services_fit_session(
         request: Request, session: Conversation, services: tuple[str, ...]
@@ -1823,6 +1834,7 @@ def create_scheduled_tasks_router(
         owner: str,
         project_id: str | None,
         browser_labels: dict[str, str],
+        request: Request | None = None,
     ) -> Conversation:
         """Copy *source*, through its last finished reply, for the task's runs to start from."""
         # Its threads can commit after the request is cancelled; the copy is deleted once they do.
@@ -1835,6 +1847,7 @@ def create_scheduled_tasks_router(
                 owner=owner,
                 project_id=project_id,
                 browser_labels=browser_labels,
+                request=request,
             )
         )
         try:
@@ -1861,6 +1874,7 @@ def create_scheduled_tasks_router(
         owner: str,
         project_id: str | None,
         browser_labels: dict[str, str],
+        request: Request | None = None,
     ) -> Conversation:
         """Copy *source* and grant its owner the copy, deleting the copy if either fails."""
         from omnigent.server.scheduled.source_session import (
@@ -1900,6 +1914,10 @@ def create_scheduled_tasks_router(
                 agent_id=source.agent_id,
                 created_by=owner,
                 project_id=project_id,
+                **project_fence_options(
+                    getattr(request.app.state, "factory", None) if request is not None else None,
+                    owner,
+                ),
                 carry_history_into_native=carry,
                 # The copy, and so every run copied from it, takes its browser
                 # tools from the creating request, not from the source.
@@ -2194,7 +2212,7 @@ def create_scheduled_tasks_router(
         )
         if task.kind != "automation":
             raise OmnigentError("Only an automation can be cloned", code=ErrorCode.INVALID_INPUT)
-        manager_marker_policy(task.prompt, "clone")
+        await asyncio.to_thread(manager_ownership_policy, request, task, "clone")
         if body is not None and body.host_id is not None and body.host_id != task.host_id:
             raise OmnigentError(
                 "host_id must be the automation's own host", code=ErrorCode.INVALID_INPUT
@@ -2475,6 +2493,7 @@ def create_scheduled_tasks_router(
                                     else {}
                                 ),
                             },
+                            request=request,
                         )
                     task, cancellation = await _save_allocated_task(
                         scheduled_task_id=task_id,
@@ -2668,11 +2687,13 @@ def create_scheduled_tasks_router(
         await asyncio.to_thread(force_fail_stale_runs, store, running)
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, task_ids)
         hide_trigger_rrule = _hides_trigger_rrule(request)
+        ownership = await asyncio.to_thread(request_managed_tasks, request, tasks)
         return await _encoded_task_list(
             lambda: {
                 "scheduled_tasks": [
                     _to_response(
                         t,
+                        managed_by=ownership.get(t.id),
                         shareable=scheduled_task_shareable(permission_store, t.id),
                         hide_trigger_rrule=hide_trigger_rrule,
                         last_run_status=latest_status.get(t.id),
@@ -2814,11 +2835,13 @@ def create_scheduled_tasks_router(
         latest_status = await asyncio.to_thread(store.list_latest_run_status_for_tasks, ids)
         names = await _owner_display_names(tasks)
         hide_trigger_rrule = _hides_trigger_rrule(request)
+        ownership = await asyncio.to_thread(request_managed_tasks, request, tasks)
         return await _encoded_task_list(
             lambda: {
                 "scheduled_tasks": [
                     _to_response(
                         task,
+                        managed_by=ownership.get(task.id),
                         shareable=scheduled_task_shareable(permission_store, task.id),
                         hide_trigger_rrule=hide_trigger_rrule,
                         last_run_status=latest_status.get(task.id),
@@ -2857,6 +2880,9 @@ def create_scheduled_tasks_router(
             next_run_at=_next_run_at(task, request),
             viewer_role=role,
             owner_display_name=owner_name,
+            managed_by=(await asyncio.to_thread(request_managed_tasks, request, [task])).get(
+                task.id
+            ),
         )
 
     @router.get("/scheduled-tasks/{scheduled_task_id}/runs")
@@ -4250,6 +4276,13 @@ def create_scheduled_tasks_router(
                 {"durable": False, "reason": "a timer set in a collaborator's turn isn't saved"}
             )
         agent_id = conv.agent_id
+        from omnigent.server.scheduled.fire import timer_route_host_id
+
+        # The replica that claims the timer: the session's host, or the workspace's default
+        # route for a sandbox that doesn't route by its own id.
+        route_host_id = await asyncio.to_thread(
+            timer_route_host_id, getattr(request.app.state, "host_store", None), conv
+        )
         interval = max(1, math.ceil(seconds))
         fire_at = math.ceil(time.time() + seconds)
 
@@ -4272,8 +4305,8 @@ def create_scheduled_tasks_router(
                     timezone="UTC",
                     session_mode="continue",
                     session_id=conv.id,
-                    # Runs route to the replica holding the session's host.
-                    host_id=conv.host_id,
+                    # Runs route to the replica that claims the session's route.
+                    host_id=route_host_id,
                     first_run_at=fire_at,
                     kind="timer",
                     # Firings fall at the anchor plus whole intervals, the first at fire_at.

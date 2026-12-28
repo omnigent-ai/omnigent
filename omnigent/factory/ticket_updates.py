@@ -33,7 +33,7 @@ from fastapi import APIRouter, WebSocketException, status
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.debug_logging import current_user_id_scope, set_current_user_id
+from omnigent.debug_logging import current_user_id_scope, debug_event, set_current_user_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
     FactoryAccess,
@@ -754,7 +754,9 @@ def _read_project(
                 )
             except Exception:
                 _logger.warning(
-                    "Ticket activity sweep read failed; retrying next pass", exc_info=True
+                    "Ticket activity sweep read failed; retrying next pass",
+                    exc_info=True,
+                    extra=debug_event("factory_activity_sweep_read_failed", project_id=project_id),
                 )
                 continue
             read.update(batch)
@@ -854,7 +856,11 @@ class TicketSweep:
             try:
                 await self.sweep()
             except Exception:
-                _logger.warning("Factory updates sweep failed; retrying next pass", exc_info=True)
+                _logger.warning(
+                    "Factory updates sweep failed; retrying next pass",
+                    exc_info=True,
+                    extra=debug_event("factory_updates_sweep_failed"),
+                )
 
     def _take(self) -> list[tuple[tuple[int, str], list[_SweepEntry]]]:
         """This pass's work, within its budgets; takes projects and sockets in turn."""

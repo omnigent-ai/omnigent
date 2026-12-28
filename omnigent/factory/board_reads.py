@@ -15,6 +15,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import not_found
 from omnigent.factory.identities import router_identity
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.instructions import inert_json
 from omnigent.factory.project_settings import factory_enabled, factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.stages import project_stages
@@ -183,9 +184,7 @@ def _summary(ticket: Ticket) -> dict[str, Any]:
 
 
 def _framed(data: dict[str, Any]) -> str:
-    # JSON escapes newlines; escape markup too, so data cannot close the fixed fence.
-    encoded = json.dumps(data, ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e")
-    return f"{BOARD_READ_NOTICE}\n<foreign_board_data>\n{encoded}\n</foreign_board_data>"
+    return f"{BOARD_READ_NOTICE}\n<foreign_board_data>\n{inert_json(data)}\n</foreign_board_data>"
 
 
 def _stage_page(project: Project, arguments: BoardRead) -> dict[str, Any]:

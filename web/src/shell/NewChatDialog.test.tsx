@@ -681,6 +681,19 @@ describe("resolveThisMachineHostId", () => {
     expect(resolveThisMachineHostId(null, true, ["host_online"])).toBe("host_online");
     expect(resolveThisMachineHostId(null, true, ["host_a", "host_b"])).toBeNull();
     expect(resolveThisMachineHostId(null, false, ["host_online"])).toBeNull();
+
+    vi.mocked(isElectronShell).mockReturnValue(true);
+    onTestFinished(() => {
+      vi.mocked(isElectronShell).mockReturnValue(false);
+    });
+    expect(resolveThisMachineHostId(null, true, ["host_online"])).toBeNull();
+    vi.mocked(isElectronShell).mockReturnValue(false);
+    vi.stubEnv("VITE_OMNIGENT_REMOTE_DEV_PROXY", "true");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    expect(resolveThisMachineHostId(null, true, ["host_online"])).toBeNull();
+    expect(resolveThisMachineHostId("host_shell", true, ["host_online"])).toBe("host_shell");
   });
 });
 
@@ -1630,6 +1643,7 @@ function landingInfo(infoOverrides: Partial<ServerInfo>): ServerInfo {
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     // Default stub: the external AI-Gateway router alone, which is the world the
@@ -3765,6 +3779,23 @@ describe("Run on this machine (desktop host enrollment)", () => {
 
     expect(screen.queryByTestId("new-chat-landing-run-on-this-machine")).toBeNull();
     expect(screen.queryByTestId("new-chat-landing-use-this-machine")).toBeNull();
+  });
+
+  it("lists the only online host by its own name when the shell has no host for this Mac", async () => {
+    const userAgent = vi
+      .spyOn(navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
+    onTestFinished(() => userAgent.mockRestore());
+    vi.mocked(getHostIdentity).mockResolvedValue({ cliInstalled: true, hostId: null });
+    mockHosts([host("online", 2)]);
+    renderLanding();
+    await act(async () => {});
+    await openHostMenu();
+
+    expect(await screen.findByTestId("new-chat-landing-host-host_2")).toHaveTextContent(
+      /^machine-2/,
+    );
+    expect(screen.getByTestId("new-chat-landing-host-menu")).not.toHaveTextContent("This Mac");
   });
 
   it("shows Use this machine on a known local host after it disconnects", async () => {
@@ -15871,8 +15902,8 @@ describe("starter card project mode", () => {
       "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
     );
     // Another card keeps the swap, and its explanation.
-    fireEvent.click(screen.getByRole("button", { name: /^Ticket-to-PR delivery line/ }));
-    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Ticket-to-PR delivery line");
+    fireEvent.click(screen.getByRole("button", { name: /^Feature development/ }));
+    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Feature development");
     expect(screen.getByTestId("home-project-note")).toHaveTextContent(
       "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
     );
@@ -16397,12 +16428,11 @@ describe("starter card project mode", () => {
       await screen.findByRole("button", { name: "Sandbox profile: Large workspace" });
       fireEvent.click(await screen.findByRole("button", { name: CARD }));
 
-      // The project's sandboxes use the default, which the picker shows and can't change.
-      const picker = await screen.findByRole("button", { name: "Sandbox profile: Standard" });
-      expect(picker).toBeDisabled();
-      expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+      // The project's sandboxes use the default, which the user can't change, so no picker shows.
+      expect(await screen.findByTestId("home-project-note")).toHaveTextContent(
         "Projects use the sandbox provider’s default profile.",
       );
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
       fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
       await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
       expect(factoryProject.create).toHaveBeenCalledWith(
@@ -16411,6 +16441,27 @@ describe("starter card project mode", () => {
         }),
         expect.anything(),
       );
+    });
+
+    it("brings back the composer's profile pick after ✕", async () => {
+      vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+        profiles: [STANDARD, LARGE],
+        managed_providers: ["agent_sandbox"],
+        default_profile_ids: { agent_sandbox: "standard" },
+        next_cursor: null,
+      });
+      chooseSandbox();
+      fireEvent.click(await screen.findByRole("button", { name: "Sandbox profile: Standard" }));
+      fireEvent.click(screen.getByText("Large workspace"));
+      await screen.findByRole("button", { name: "Sandbox profile: Large workspace" });
+      fireEvent.click(await screen.findByRole("button", { name: CARD }));
+      await screen.findByTestId("home-project-note");
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
+
+      fireEvent.click(screen.getByTestId("home-project-close"));
+      expect(
+        await screen.findByRole("button", { name: "Sandbox profile: Large workspace" }),
+      ).toBeEnabled();
     });
 
     // A default the provider no longer lists, which its by-id lookup doesn't find, counts as none.
@@ -16431,9 +16482,7 @@ describe("starter card project mode", () => {
       expect(await screen.findByTestId("home-project-lead-issue")).toHaveTextContent(
         "A project’s sandboxes use the provider’s default profile, and this provider has none. Choose another sandbox provider or a host.",
       );
-      expect(
-        screen.getByRole("button", { name: "Sandbox profile: No default profile" }),
-      ).toBeDisabled();
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
       expect(screen.queryByTestId("home-project-note")).toBeNull();
       fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
       await act(async () => {});
