@@ -9654,7 +9654,7 @@ async def test_grouped_settlements_keep_notice_snapshots_separate(board: _Board)
 async def test_recovery_notice_publication_sql_budget(
     board: _Board, flag: bool, case: str, candidates: int, expected: tuple[int, int, int]
 ) -> None:
-    """Only committed recovery may spend one SELECT/UPDATE/INSERT per bounded notice."""
+    """Only committed recovery with saved notices reads the flag and spends SQL per notice."""
     project = board.project()
     ticket = board.ticket(project)
     store = board.factory.tickets
@@ -9670,12 +9670,13 @@ async def test_recovery_notice_publication_sql_budget(
         notification_state=NOTIFICATION_HANDOFF_PENDING,
     )
     assert event is not None
+    flag_reads: list[None] = []
     worker = FactoryNotifications(
         board.factory,
         board.sent,
         clock=lambda: event.created_at,
         batch_writes_enabled=lambda: True,
-        undelivered_notices_enabled=lambda: flag,
+        undelivered_notices_enabled=lambda: flag_reads.append(None) or flag,
     )
     engine = get_or_create_engine(board.db_uri)
 
@@ -9704,6 +9705,7 @@ async def test_recovery_notice_publication_sql_budget(
     )
     assert board.states(project, ticket) == [expected_state]
     assert len(board.states(project, ticket, "execution")) == expected[2]
+    assert len(flag_reads) == (1 if case == "changed" and candidates else 0)
 
 
 @pytest.mark.asyncio
@@ -10377,11 +10379,13 @@ async def test_digest_outcomes_count_attempts_once_and_ignore_deferral(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["rollback", "replay", "replay-changed-choice"])
+@pytest.mark.parametrize("notices", [False, True])
 async def test_recovered_skip_counts_only_the_committed_callback_choice(
     board: _Board,
     notification_outcomes: Callable[..., dict[str, int]],
     monkeypatch: pytest.MonkeyPatch,
     fault: str,
+    notices: bool,
 ) -> None:
     """Commit faults must discard both skip counts and notices from an abandoned choice."""
     project = board.project()
@@ -10391,7 +10395,10 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
         project.id,
         ticket,
         kind="comment",
-        payload={**_notice_payload(["QA"]), HANDOFF_PAYLOAD_KEY: {"pending": [worker_session]}},
+        payload={
+            **(_notice_payload(["QA"]) if notices else {}),
+            HANDOFF_PAYLOAD_KEY: {"pending": [worker_session]},
+        },
         actor=EventActor(user_id=OWNER),
         notification_state=NOTIFICATION_HANDOFF_PENDING,
     )
@@ -10406,7 +10413,7 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
         board.sent,
         clock=lambda: expired_at,
         batch_writes_enabled=lambda: True,
-        undelivered_notices_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: notices,
     )
     engine = board.factory.tickets._engine
     commits = 0
@@ -10466,7 +10473,9 @@ async def test_recovered_skip_counts_only_the_committed_callback_choice(
         for e in board.factory.tickets.list_events(project.id, ticket).items
         if e.kind == "execution"
     ] == (
-        [] if fault == "replay-changed-choice" else ["Not delivered to QA: no available session"]
+        ["Not delivered to QA: no available session"]
+        if notices and fault != "replay-changed-choice"
+        else []
     )
 
 

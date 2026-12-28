@@ -400,6 +400,12 @@ class _Plan:
 _NO_TAKER: list[_Delivery] = []
 
 
+def _saved_notice_entries(event: TicketEvent | PendingNotification) -> Sequence[object]:
+    if not isinstance(event, TicketEvent):
+        return ()
+    return event.payload.get(BATCH_PAYLOAD_KEY, {}).get(NOTICE_KEY, ())
+
+
 def _commenters(comments: Sequence[TicketEvent]) -> list[str]:
     """The agent sessions that wrote *comments*, in their order."""
     return [comment.actor.session_id for comment in comments if comment.actor.session_id]
@@ -1367,30 +1373,34 @@ class FactoryNotifications:
     ) -> None:
         """Restore one event's saved misses and append only after its settlement commits."""
         try:
-            if not self._undelivered_notices_enabled() or event.actor.agent_id == SYSTEM_ACTOR:
+            if event.actor.agent_id == SYSTEM_ACTOR:
                 return
             decision = decision or Decision()
-            if isinstance(event, TicketEvent):
-                entries = event.payload.get(BATCH_PAYLOAD_KEY, {}).get(NOTICE_KEY, ())
-                if entries:
-                    decision = replace(
-                        decision,
-                        missed=list(decision.missed),
-                        notices=dict(decision.notices),
-                        mention_order=(
-                            list(decision.mention_order)
-                            if decision.mention_order is not None
-                            else None
-                        ),
-                        role_names=dict(decision.role_names),
-                    )
-                    for entry in entries:
-                        match entry:
-                            case [str() as role, str() as reason, str() as name] if (
-                                role and reason in _NOTICE_REASONS
-                            ):
-                                decision.notices.setdefault(role, reason)
-                                decision.role_names.setdefault(role, name)
+            entries = _saved_notice_entries(event)
+            # Most settles have nothing to post; skip the flag read for them.
+            if not entries and not decision.notices:
+                return
+            if not self._undelivered_notices_enabled():
+                return
+            if entries:
+                decision = replace(
+                    decision,
+                    missed=list(decision.missed),
+                    notices=dict(decision.notices),
+                    mention_order=(
+                        list(decision.mention_order)
+                        if decision.mention_order is not None
+                        else None
+                    ),
+                    role_names=dict(decision.role_names),
+                )
+                for entry in entries:
+                    match entry:
+                        case [str() as role, str() as reason, str() as name] if (
+                            role and reason in _NOTICE_REASONS
+                        ):
+                            decision.notices.setdefault(role, reason)
+                            decision.role_names.setdefault(role, name)
             if (
                 decision.notices
                 and (self._batch_writes_enabled() if writes_enabled is None else writes_enabled)
@@ -2486,7 +2496,7 @@ class FactoryNotifications:
                     NOTIFICATION_SKIPPED,
                     NOTIFICATION_QUEUED,
                     NOTIFICATION_AWAITING_WORKER,
-                ):
+                ) and _saved_notice_entries(recovered.event):
                     await to_thread_joined(
                         self._publish_notices,
                         project,

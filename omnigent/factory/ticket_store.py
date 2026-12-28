@@ -3238,13 +3238,18 @@ class SqlAlchemyProjectTicketStore:
         """Return the committed snapshot and destination, or None if nothing changed."""
         if event.notification_state != NOTIFICATION_HANDOFF_PENDING:
             return None
-        return self._set_notification_handoff(
+        snapshot: list[TicketEvent] = []
+        state = self._set_notification_handoff(
             event,
             NOTIFICATION_HANDOFF_PENDING,
             worker_session_ids=None,
             recover_state=recover_state,
             record_retry_reason=record_retry_reason,
+            snapshot=snapshot,
         )
+        if state is None:
+            return None
+        return NotificationHandoffRecovery(snapshot[-1], state)
 
     def _set_notification_handoff(
         self,
@@ -3254,11 +3259,12 @@ class SqlAlchemyProjectTicketStore:
         worker_session_ids: Sequence[str] | None,
         recover_state: Callable[[TicketEvent], int] | None = None,
         record_retry_reason: bool = True,
-    ) -> NotificationHandoffRecovery | None:
+        snapshot: list[TicketEvent] | None = None,
+    ) -> int | None:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification handoff requires its workspace scope")
 
-        def write(session: Session) -> NotificationHandoffRecovery | None:
+        def write(session: Session) -> int | None:
             row = get_envelope_row(
                 session,
                 SqlProjectTicketEvent,
@@ -3299,15 +3305,15 @@ class SqlAlchemyProjectTicketStore:
             ):
                 next_state = NOTIFICATION_QUEUED
             if next_state == row.notification_state and payload == row.payload:
-                if recover_state is not None:
-                    return None
-                return NotificationHandoffRecovery(_event(row, self._session_ids), next_state)
+                return None if recover_state is not None else next_state
             payloads = [payload] if payload != row.payload else None
             if not _update_notifications(session, [(row, next_state)], payloads):
                 return None
-            set_committed_value(row, "payload", payload)
-            set_committed_value(row, "notification_state", next_state)
-            return NotificationHandoffRecovery(_event(row, self._session_ids), next_state)
+            if snapshot is not None:
+                set_committed_value(row, "payload", payload)
+                set_committed_value(row, "notification_state", next_state)
+                snapshot.append(_event(row, self._session_ids))
+            return next_state
 
         return run_write_transaction(
             self._session_immediate, "update_ticket_notification_handoff", write
