@@ -13,6 +13,7 @@ import {
   type TicketGroup,
 } from "@/lib/factoryApi";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
+import { serveFactoryHttp } from "@/test/factoryHttp";
 
 const PROJECT = "0123456789abcdef0123456789abcdef";
 const VIEWER = "viewer@example.test";
@@ -81,8 +82,7 @@ it.each(["supported", "unmarked", "wrong-group", "wrong-value", "lanes422", "cou
         kind: () => "bug",
       },
     ];
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-      const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
+    serveFactoryHttp(async (url) => {
       const group = url.searchParams.get("group");
       if (url.pathname.endsWith("/factory"))
         return Response.json({ ...settings, ticket_filter_groups: ["owner"] });

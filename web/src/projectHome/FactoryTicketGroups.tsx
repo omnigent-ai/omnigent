@@ -33,7 +33,6 @@ import {
   sumTicketCounts,
   getTicketCounts,
   listCellTickets,
-  listTicketLanes,
   TICKET_COUNTS_MAX_LANES,
   type TicketActions,
   type FactoryStage,
@@ -54,6 +53,7 @@ import {
   LANE_DIVIDER_CLASS,
 } from "./factoryBoardStyles";
 import { StageBadge } from "./FactoryStageAppearance";
+import { ticketLaneLabel as laneLabel, ticketLaneQuery, ticketLanes } from "./factoryTicketLanes";
 
 /** Past this many lanes, the rest start collapsed and load their counts when opened. */
 export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
@@ -61,11 +61,6 @@ export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
 const GROUP_LABELS: Record<TicketGroup, string> = {
   owner: "Owner",
   kind: "Kind",
-};
-
-const NO_VALUE_LABELS: Record<TicketGroup, string> = {
-  owner: "No owner",
-  kind: "No kind",
 };
 
 // Dropped once unobserved, with any read still out cancelled through its abort signal, so
@@ -101,33 +96,6 @@ function useReportRefusal(error: Error | null, onRefused: () => void, group: Tic
     )
       onRefused();
   }, [error, onRefused, group]);
-}
-
-function laneLabel(group: TicketGroup, lane: TicketGroupLane): string {
-  return lane.no_value
-    ? NO_VALUE_LABELS[group]
-    : group === "kind"
-      ? (lane.label ?? lane.value)
-      : lane.value;
-}
-
-/** A page's lanes by heading, the lane without a value last; pages keep the server's order. */
-function sortLanes(group: TicketGroup, lanes: TicketGroupLane[]): TicketGroupLane[] {
-  return lanes.toSorted(
-    (left, right) =>
-      Number(Boolean(left.no_value)) - Number(Boolean(right.no_value)) ||
-      laneLabel(group, left).localeCompare(laneLabel(group, right)),
-  );
-}
-
-/** Each lane once, where it first appears: a refetch can shift a value onto a second page. */
-function uniqueLanes(lanes: TicketGroupLane[]): TicketGroupLane[] {
-  const seen = new Set<string>();
-  return lanes.filter((lane) => {
-    if (seen.has(lane.value)) return false;
-    seen.add(lane.value);
-    return true;
-  });
 }
 
 /** A lane's counts from a counts response, joined on its exact value. */
@@ -212,16 +180,8 @@ export function FactoryTicketGroups({
   renderCards: RenderTicketCards;
   overlayClearance?: string;
 }) {
-  const lanePages = useInfiniteQuery({
-    queryKey: [...groupKey(projectId, group, viewerId, actions), "lanes"],
-    queryFn: ({ pageParam, signal }) => listTicketLanes(projectId, group, pageParam, signal),
-    initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.next_cursor,
-    ...GROUP_QUERY,
-  });
-  const lanes = uniqueLanes(
-    (lanePages.data?.pages ?? []).flatMap((page) => sortLanes(group, page.lanes)),
-  );
+  const lanePages = useInfiniteQuery(ticketLaneQuery(projectId, group, viewerId, actions));
+  const lanes = ticketLanes(group, lanePages.data?.pages ?? []);
   // Keyed by exact lane value; Maps, since any text can be a value.
   const [openedByHand, setOpenedByHand] = useState<ReadonlyMap<string, boolean>>(new Map());
   // Whether a lane starts open is fixed when it first appears, so a refresh that adds a lane
