@@ -32,6 +32,7 @@ from fastapi import FastAPI
 from omnigent.automations_availability import AUTOMATIONS_HEADER
 from omnigent.db.utils import builtin_agent_id
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
+from omnigent.factory.managed_tasks import manager_mutation_guard
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -80,8 +81,11 @@ from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
+from tests.server import test_factory_connection_rule_ownership as connection_rule_ownership
 from tests.server.conftest import ControllableMockClient
 from tests.server.helpers import FakeSandboxLauncher
+
+factory_connections = connection_rule_ownership.connections
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("frozen_recurrence_clock")]
 
@@ -351,7 +355,9 @@ async def test_schedule_validation_keeps_requests_responsive(
     assert "time limit" in result.text
 
 
-async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str) -> None:
+async def test_create_lists_and_gets(
+    auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str, factory_connections: Any
+) -> None:
     _make_user(db_uri)
     headers = {
         **_headers(),
@@ -393,6 +399,60 @@ async def test_create_lists_and_gets(auth_client: httpx.AsyncClient, db_uri: str
     assert got.status_code == 200
     assert got.json()["id"] == task_id
     assert got.json()["max_cost_usd"] == 2.5
+    assert got.json()["managed_by"] is None
+    factory_request, _, _, _, _ = factory_connections
+    watcher, expected = connection_rule_ownership._owned(
+        factory_connections, "jira", "current", owner="alice@example.com"
+    )
+    previous_factory = auth_app.state.factory
+    auth_app.state.factory = factory_request.app.state.factory
+    try:
+        listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+        assert listed.status_code == 200, listed.text
+        by_id = {task["id"]: task for task in listed.json()["scheduled_tasks"]}
+        assert set(by_id) == {task_id, watcher.id}
+        assert by_id[task_id]["managed_by"] is None
+        assert by_id[watcher.id]["managed_by"] == expected
+        detail = await auth_client.get(f"/v1/scheduled-tasks/{watcher.id}", headers=_headers())
+        assert detail.status_code == 200, detail.text
+        assert detail.json()["managed_by"] == expected
+        # A present rule that can't be parsed leaves ownership unverified; a copy is personal.
+        _, _, beta, tasks, _ = factory_connections
+        malformed, broken = connection_rule_ownership._owned(
+            factory_connections, "github", "current", owner="alice@example.com"
+        )
+        stored = beta.get_doc_after_gate(
+            broken["project_id"], "connection_rule", broken["connection_id"]
+        )
+        assert beta.put_doc(
+            broken["project_id"],
+            "connection_rule",
+            broken["connection_id"],
+            {**stored.payload, "events": None},
+        )
+        personal = connection_rule_ownership._task(
+            tasks, watcher.prompt, owner="alice@example.com"
+        )
+        listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+        assert listed.status_code == 200, listed.text
+        by_id = {task["id"]: task for task in listed.json()["scheduled_tasks"]}
+        for task, managed_by in ((malformed, {"kind": "unverified"}), (personal, None)):
+            assert by_id[task.id]["managed_by"] == managed_by
+            detail = await auth_client.get(f"/v1/scheduled-tasks/{task.id}", headers=_headers())
+            assert detail.status_code == 200, detail.text
+            assert detail.json()["managed_by"] == managed_by
+        refused = await auth_client.patch(
+            f"/v1/scheduled-tasks/{malformed.id}", json={"name": "renamed"}, headers=_headers()
+        )
+        assert refused.status_code == 409, refused.text
+        assert tasks.get(malformed.id) == malformed
+        renamed = await auth_client.patch(
+            f"/v1/scheduled-tasks/{personal.id}", json={"name": "renamed"}, headers=_headers()
+        )
+        assert renamed.status_code == 200, renamed.text
+        assert renamed.json()["managed_by"] is None
+    finally:
+        auth_app.state.factory = previous_factory
 
 
 @pytest.mark.parametrize(
@@ -6120,26 +6180,50 @@ async def test_run_now_conflict_when_already_in_flight(
     assert resp.status_code == 409, resp.text
 
 
+@pytest.mark.parametrize("managed", [False, True], ids=["personal", "managed"])
 async def test_run_now_404_for_nonowned_task(
-    auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str
+    auth_client: httpx.AsyncClient,
+    auth_app: FastAPI,
+    db_uri: str,
+    factory_connections: Any,
+    managed: bool,
 ) -> None:
-    """Running another user's task 404s (not enumerable across users)."""
-    _make_user(db_uri, "alice@example.com")
-    _make_user(db_uri, "bob@example.com")
-    created = (
-        await auth_client.post(
-            "/v1/scheduled-tasks", json=_create_body(), headers=_headers("alice@example.com")
+    """Running another user's task 404s and never creates a run, including managed watchers."""
+    owner, other = "alice@example.com", "bob@example.com"
+    _make_user(db_uri, owner)
+    _make_user(db_uri, other)
+    previous_factory = auth_app.state.factory
+    if managed:
+        factory_request, _, _, store, _ = factory_connections
+        task, _ = connection_rule_ownership._owned(
+            factory_connections, "jira", "current", owner=owner
         )
-    ).json()
+        guard = manager_mutation_guard(factory_request, task, "run")
+        assert guard is not None
+        guard(task)
+        task_id = task.id
+        auth_app.state.factory = factory_request.app.state.factory
+    else:
+        created = (
+            await auth_client.post(
+                "/v1/scheduled-tasks", json=_create_body(), headers=_headers(owner)
+            )
+        ).json()
+        task_id = created["id"]
+        store = auth_app.state.scheduled_task_store
 
     async def _fake_run_now(workspace_id: int, scheduled_task_id: str) -> bool:
         raise AssertionError("run_now must not be reached for a non-owned task")
 
     auth_app.state.scheduled_task_run_now = _fake_run_now
-    resp = await auth_client.post(
-        f"/v1/scheduled-tasks/{created['id']}/run", headers=_headers("bob@example.com")
-    )
-    assert resp.status_code == 404, resp.text
+    try:
+        resp = await auth_client.post(
+            f"/v1/scheduled-tasks/{task_id}/run", headers=_headers(other)
+        )
+        assert resp.status_code == 404, resp.text
+        assert store.list_runs(task_id)[0] == []
+    finally:
+        auth_app.state.factory = previous_factory
 
 
 async def test_run_now_503_when_scheduler_not_running(
@@ -9750,14 +9834,192 @@ async def test_role_automation_authority_grid(
     assert deleted.status_code == (403 if read_only else 200), deleted.text
     assert tasks.get(task_id) == (before_delete if read_only else None)
     if factory_on and mode_case == "safe" and caller == "role" and target in {"own", "clone"}:
-        # Updates and deletes refresh project activation under the lock.
+        # Copies pre-check admission, then lock it; updates/deletes refresh activation.
         for reads, project_count, identity_count in (
-            (create_reads, 1, 2 if target == "clone" else 1),
+            (create_reads, 3 if target == "clone" else 1, 2 if target == "clone" else 1),
             (update_reads, 2, 2),
             (delete_reads, 2, 2),
         ):
             assert sum("FROM projects" in sql for sql in reads) == project_count
             assert sum("FROM project_identities" in sql for sql in reads) == identity_count
+
+
+@pytest.mark.parametrize(
+    "caller,lookup_failure",
+    [
+        pytest.param("lead", None, id="lead"),
+        pytest.param("role", None, id="role"),
+        # A failed project lookup parks no approval, so the recovered call goes through.
+        pytest.param("lead", "first_read", id="lead-lookup-fails-once"),
+        pytest.param("lead", "whole_request", id="lead-lookup-fails-whole-request"),
+    ],
+)
+async def test_role_new_session_automation_defaults_to_its_project_through_mcp_dispatch(
+    auth_app, auth_client, db_uri, caller, lookup_failure
+):
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.runner import create_runner_app
+    from omnigent.runtime import get_runner_client, set_runner_client
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    project = await _make_project(auth_client, "Factory project")
+    _turn_factory_on(db_uri, project)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    source, headers = _factory_project_agent(auth_app, db_uri, project)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    factory = auth_app.state.factory
+    role = (
+        LEAD_IDENTITY_UUID
+        if caller == "lead"
+        else factory.identities.create_identity(
+            project,
+            actor_user_id="alice@example.com",
+            name="Worker",
+            agent_id=conversations.get_conversation(source).agent_id,
+        ).id
+    )
+    assert factory.identities.set_active_session(project, role, source)
+    conversations.set_labels(source, {PROJECT_IDENTITY_LABEL_KEY: role})
+    conversations.append(source, [_message("assistant", "finished", "Ready")])
+
+    async def resolve_spec(agent_id, _session_id):
+        agent = factory.agent_store.get(agent_id)
+        return factory.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+
+    arguments = {
+        "name": "Poll CI",
+        "prompt": "Poll CI and merge when green",
+        "rrule": "FREQ=HOURLY",
+        "timezone": "UTC",
+        "agent_id": conversations.get_conversation(source).agent_id,
+        "session_mode": "new",
+        "permission_mode": "default",
+    }
+    activation_reads = []
+    if caller == "lead":
+        # A native CLI's PreToolUse hook reviews the same arguments before its MCP call.
+        with recorded_statements(db_uri, own_work_only=True) as reads:
+            verdict = await asyncio.wait_for(
+                auth_client.post(
+                    f"/v1/sessions/{source}/policies/evaluate",
+                    headers=headers,
+                    json={
+                        "event": {
+                            "type": "PHASE_TOOL_CALL",
+                            "data": {"name": "sys_scheduled_task_create", "arguments": arguments},
+                        }
+                    },
+                ),
+                timeout=5,
+            )
+        assert verdict.json()["result"] == "POLICY_ACTION_ALLOW", verdict.text
+        activation_reads.append(
+            (
+                sum("FROM projects" in sql for sql in reads),
+                sum("FROM project_identities" in sql for sql in reads),
+            )
+        )
+    tasks = auth_app.state.scheduled_task_store
+    if lookup_failure is not None:
+        from sqlalchemy import event
+
+        from omnigent.db.utils import get_or_create_engine
+
+        database = get_or_create_engine(db_uri)
+        failures = []
+
+        def fail_project_read(_connection, _cursor, statement, *_args):
+            fails = lookup_failure == "whole_request" or not failures
+            if "FROM projects" in statement and fails:
+                failures.append(statement)
+                raise OSError("Authority unavailable")
+
+        event.listen(database, "before_cursor_execute", fail_project_read)
+        try:
+            failed = await auth_client.post(
+                f"/v1/sessions/{source}/mcp",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 0,
+                    "method": "tools/call",
+                    "params": {"name": "sys_scheduled_task_create", "arguments": arguments},
+                },
+            )
+        finally:
+            event.remove(database, "before_cursor_execute", fail_project_read)
+        assert failed.json()["error"]["message"] == (
+            "Could not resolve this role's Factory project; try again"
+        ), failed.text
+        assert failures
+        assert tasks.list() == []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345)),
+        base_url="http://test",
+        headers={**_headers(), RUNNER_TUNNEL_TOKEN_HEADER: headers[RUNNER_TUNNEL_TOKEN_HEADER]},
+    ) as server_client:
+        runner = create_runner_app(server_client=server_client, spec_resolver=resolve_spec)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=runner), base_url="http://runner"
+        ) as runner_client:
+            previous = get_runner_client()
+            set_runner_client(runner_client)
+            params = {"name": "sys_scheduled_task_create", "arguments": arguments}
+            asked = False
+            try:
+                for rpc_id in (1, 2):
+                    with recorded_statements(db_uri, own_work_only=True) as reads:
+                        response = await auth_client.post(
+                            f"/v1/sessions/{source}/mcp",
+                            headers=headers,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "method": "tools/call",
+                                "params": params,
+                            },
+                        )
+                    activation_reads.append(
+                        (
+                            sum("FROM projects" in sql for sql in reads),
+                            sum("FROM project_identities" in sql for sql in reads),
+                        )
+                    )
+                    assert response.status_code == 200, response.text
+                    assert "result" in response.json(), response.text
+                    result = response.json()["result"]
+                    if result.get("resultType") != "input_required":
+                        break
+                    # Approve, so the create reaches the route's own scope check.
+                    asked = True
+                    params = {
+                        **params,
+                        "requestState": result["requestState"],
+                        "inputResponses": {
+                            elicitation: {"action": "accept"}
+                            for elicitation in result["inputRequests"]
+                        },
+                    }
+            finally:
+                set_runner_client(previous)
+    output = json.loads(result["content"][0]["text"])
+    if caller == "lead":
+        assert "error" not in output, output
+        task = tasks.get(output["id"])
+        assert task.project_id == project
+        assert task.session_mode == "new"
+        assert task.session_id is None
+        assert not asked
+    else:
+        assert "continue a session" in output["details"], output
+        assert asked
+        assert all(task.project_id != project for task in tasks.list())
+    # One activation read per reviewed request; the Lead's dispatched create adds its own.
+    assert activation_reads == [(1, 1), (2, 2)]
 
 
 @pytest.mark.parametrize("auth_app", ["one_time"], indirect=True)
@@ -9838,7 +10100,11 @@ async def test_role_automation_update_reuses_project_before_locked_refresh(
     if update_kind == "clone_prompt":
         target = created.json()["source_session_id"]
         assert conversations.get_conversation(target).labels[PROJECT_IDENTITY_LABEL_KEY] == role
-    assert sum("FROM projects" in sql for sql in create_reads) == (project_case != "unowned")
+    # A fenced copy pre-checks admission, then locks the project before insertion.
+    expected_create_reads = int(project_case != "unowned") + 2 * int(
+        factory_on and update_kind == "clone_prompt"
+    )
+    assert sum("FROM projects" in sql for sql in create_reads) == expected_create_reads
     project_reads = []
     target_reads = []
     target_label_keys = []
@@ -12621,6 +12887,63 @@ async def test_a_clones_routing_host_must_be_the_originals(
 
 
 # ── Agent timers ─────────────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize(
+    ("host_kind", "sharded", "keyed", "saved_host"),
+    [
+        ("sandbox", True, False, None),
+        ("sandbox", True, True, _SANDBOX_HOST),
+        ("sandbox", False, False, _SANDBOX_HOST),
+        ("connected", True, False, _HOST_ID),
+    ],
+    ids=[
+        "unkeyed_sandbox_on_shards",
+        "keyed_sandbox_on_shards",
+        "unkeyed_sandbox_unsharded",
+        "connected_host_on_shards",
+    ],
+)
+async def test_a_timer_is_saved_under_the_route_that_claims_its_session(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    host_kind: str,
+    sharded: bool,
+    keyed: bool,
+    saved_host: str | None,
+) -> None:
+    """An unkeyed sandbox on a sharded deployment is claimed by the workspace's default route."""
+    from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+    from omnigent.server.routes import _host_launch
+    from omnigent.stores.host_store import HostStore
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", sharded)
+    if host_kind == "sandbox":
+        HostStore(db_uri).reserve_sandbox_host(
+            host_id=_SANDBOX_HOST, name="sandbox", user_id="alice@example.com", provider="company"
+        )
+        host_id = _SANDBOX_HOST
+    else:
+        auth_app.state.host_store.upsert_on_connect(
+            host_id=_HOST_ID, name="laptop", user_id="alice@example.com"
+        )
+        host_id = _HOST_ID
+    labels = {REQUESTED_HOST_ID_LABEL_KEY: host_id} if keyed else {}
+    session_id = _owned_session(db_uri, host_id=host_id, labels=labels)
+
+    created = await auth_client.post(
+        f"/v1/sessions/{session_id}/timers",
+        json={"seconds": 120, "repeat": False, "note": "poll workers"},
+        headers=_headers(),
+    )
+
+    assert created.status_code == 201, created.text
+    task = SqlAlchemyScheduledTaskStore(db_uri).get(created.json()["timer_id"])
+    assert task is not None
+    assert task.host_id == saved_host
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)

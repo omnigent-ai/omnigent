@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from pathlib import Path
 
 import pytest
@@ -82,3 +84,51 @@ def test_extra_cli_rows_match_harness_install_table() -> None:
 
     # goose's default pin mirrors the runtime's minimum supported goose.
     assert f"${{1:-{hi._GOOSE_MIN_VERSION}}}" in script
+
+
+_AGY_RELEASES = "https://github.com/google-antigravity/antigravity-cli/releases"
+
+
+def _parse_dockerfile_agy_pins(text: str) -> tuple[str, str, str]:
+    version = re.search(r"^ARG AGY_VERSION=(\S+)$", text, re.MULTILINE)
+    amd64 = re.search(r"^ARG AGY_SHA256_AMD64=([0-9a-f]{64})$", text, re.MULTILINE)
+    arm64 = re.search(r"^ARG AGY_SHA256_ARM64=([0-9a-f]{64})$", text, re.MULTILINE)
+    assert version and amd64 and arm64
+    return version.group(1), amd64.group(1), arm64.group(1)
+
+
+@pytest.mark.parametrize("name", ["Dockerfile", "Dockerfile.ubi"])
+def test_host_images_pin_agy_and_fail_on_extra_cli_errors(name: str) -> None:
+    """Both images pin the same agy build and fail when an extra CLI install fails."""
+    primary_pins = _parse_dockerfile_agy_pins((_ROOT / "deploy/docker/Dockerfile").read_text())
+    text = (_ROOT / "deploy/docker" / name).read_text()
+
+    assert _parse_dockerfile_agy_pins(text) == primary_pins
+    # install-harness-cli.sh reads the pin from the environment.
+    assert "ENV AGY_VERSION=${AGY_VERSION} \\\n" in text
+    assert "AGY_SHA256_AMD64=${AGY_SHA256_AMD64} \\\n" in text
+    assert "AGY_SHA256_ARM64=${AGY_SHA256_ARM64}\n" in text
+    assert 'RUN set -eu; \\\n    if [ -n "${EXTRA_HARNESS_CLIS}" ]; then' in text
+
+
+@pytest.mark.parametrize("name", ["Dockerfile", "install-harness-cli.sh"])
+def test_agy_installs_verify_pinned_release_sha256(name: str) -> None:
+    """The baked and opt-in agy installs fetch the pinned asset and check its sha256."""
+    text = (_ROOT / "deploy/docker" / name).read_text()
+
+    assert f"{_AGY_RELEASES}/download/${{AGY_VERSION}}/${{asset}}" in text
+    assert f"{_AGY_RELEASES}/latest" not in text
+    assert re.search(r'echo "\$\{sha\} +/tmp/agy\.tar\.gz" \| sha256sum -c -', text)
+
+
+def test_ci_agy_matches_host_image_pin() -> None:
+    """CI runs the harness tests against the agy release the host images ship."""
+    version, _, _ = _parse_dockerfile_agy_pins((_ROOT / "deploy/docker/Dockerfile").read_text())
+    manifest = json.loads((_ROOT / ".github/actions/setup-harness-cli/manifest.json").read_text())
+    agy = manifest["agy"]
+
+    assert agy["version"] == version
+    assert (
+        agy["platforms"]["Linux-X64"]["url"]
+        == f"{_AGY_RELEASES}/download/{version}/agy_cli_linux_x64.tar.gz"
+    )

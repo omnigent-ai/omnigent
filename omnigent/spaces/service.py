@@ -1155,7 +1155,11 @@ class SpaceService:
     def _settings(self, space: Space) -> dict:
         """The space's settings, ``{"mode", "name", "owner_id", "owner_registration"}``; a
         space from before they were kept reads as space mode with its metadata's name."""
-        current = self._state(space).get("settings", "current")
+        return self._settings_from(space, self._state(space).get("settings", "current"))
+
+    @staticmethod
+    def _settings_from(space: Space, current: Document | None) -> dict:
+        """:meth:`_settings` from the settings head *current*, already read."""
         value = current.value if current is not None and isinstance(current.value, dict) else {}
         return {
             "mode": value.get("mode") if value.get("mode") in SHARE_MODES else "space",
@@ -1167,8 +1171,9 @@ class SpaceService:
     def _reconciled_settings(self, space: Space) -> dict:
         """The settings, first bringing their name in line with the metadata's (the one a
         rename writes first) when a rename stopped between the two. Best effort."""
-        settings = self._settings(space)
+        # One read of the head serves both the settings and the name check.
         stored = self._state(space).get("settings", "current")
+        settings = self._settings_from(space, stored)
         if stored is not None and stored.value.get("name") != space.name:
             if fences_another_space(space.id):
                 # Read under a fence admitted for another space: the repair is a write to this
@@ -1232,6 +1237,7 @@ class SpaceService:
 
     def _app(self, space: Space, permissions: SpacePermissions) -> dict:
         publication = self._publication(space)
+        settings = self._reconciled_settings(space)
         return {
             "id": space.id,
             "name": space.name,
@@ -1243,10 +1249,12 @@ class SpaceService:
             "published_revision": publication["value"]["revision_id"] if publication else None,
             "version": publication["version"] if publication else None,
             "permissions": permissions.to_dict(),
-            "share_mode": self._reconciled_settings(space)["mode"],
+            "share_mode": settings["mode"],
             "template_id": self.store.template_id(space.id),
             "draft": self._draft(space, publication),
-            "pending_revision_id": self._pending_revision(space, permissions, publication),
+            "pending_revision_id": self._pending_revision(
+                space, permissions, publication, settings["mode"]
+            ),
         }
 
     def _note_pending(self, space: Space, revision_id: str) -> None:
@@ -1298,13 +1306,13 @@ class SpaceService:
         _log.warning("could not update a template's pending draft", exc_info=True)
 
     def _pending_revision(
-        self, space: Space, permissions: SpacePermissions, publication: dict | None
+        self, space: Space, permissions: SpacePermissions, publication: dict | None, mode: str
     ) -> str | None:
         """The viewer's newest draft of a template they may publish, while it is unpublished;
         ``None`` otherwise, so a space's response reads the same for everyone else. Publishing
         clears it (:meth:`_clear_pending`), so an older revision republished later doesn't bring
         it back."""
-        if not permissions.publish or self._settings(space)["mode"] != "template":
+        if not permissions.publish or mode != "template":
             return None
         current = ImmutableDocumentStore(
             self._own(space), USER_SESSION_ROOT, limits=_STATE_STORE_LIMITS
@@ -2281,7 +2289,7 @@ class SpaceService:
                 raise CapacityExceeded(f"A session can show at most {MAX_SESSION_SPACES} spaces")
             hidden = [value for value in hidden if value != app_id]
             # Shown beside a session whose agent can't do the viewer's space work (someone
-            # else's, or shared with edit access), it only shows the space there.
+            # else's, or shared with edit or comment access), it only shows the space there.
             if (
                 permissions.publish
                 and handles_actions
@@ -2957,8 +2965,8 @@ class SpaceService:
                 home_checked=home_checked,
             )
         ):
-            # A deleted or archived session, or one since shared with edit access, no longer
-            # takes the space's work; the next one started from the space replaces it.
+            # A deleted or archived session, or one since shared with edit or comment access,
+            # no longer takes the space's work; the next one started from the space replaces it.
             return {"session_id": None, "version": record.version}
         return {"session_id": session_id, "version": record.version}
 
@@ -3032,7 +3040,7 @@ class SpaceService:
             raise SpaceError(
                 "PERMISSION_DENIED",
                 "That session can't do this space's actions: use one of your own sessions "
-                "that isn't shared with edit access",
+                "that isn't shared with edit access or comment access",
                 403,
             )
         return self._register_space_session(space, session_id)

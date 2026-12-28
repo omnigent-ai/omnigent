@@ -21,3 +21,17 @@ export function scrollToStartWithin(element: Element, scroller: HTMLElement): vo
   const offset = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
   scroller.scrollTop += offset - scroller.clientTop - margin;
 }
+
+/**
+ * Like `scrollIntoView({ block: "nearest" })`, but moves only `scroller`'s scrollTop:
+ * scrollIntoView also scrolls every ancestor, even `overflow: hidden` ones of an embedding page.
+ */
+export function scrollToNearestWithin(element: Element, scroller: HTMLElement): void {
+  const elementBox = element.getBoundingClientRect();
+  const top = scroller.getBoundingClientRect().top + scroller.clientTop;
+  const above = elementBox.top - top;
+  const below = elementBox.bottom - (top + scroller.clientHeight);
+  if (above < 0) scroller.scrollTop += above;
+  // An element taller than the scroller keeps its top in view.
+  else if (below > 0) scroller.scrollTop += Math.min(below, above);
+}
