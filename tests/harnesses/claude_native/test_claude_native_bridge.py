@@ -9578,6 +9578,7 @@ def test_serve_mcp_answers_while_relay_call_is_blocked(
         bridge_dir: Path,
         name: str,
         arguments: dict[str, Any],
+        **_kwargs: object,
     ) -> dict[str, Any]:
         del bridge_dir, arguments
         if name == "sys_slow":
@@ -12906,6 +12907,55 @@ def test_compute_transcript_cumulative_cost_dedupes_inference_records(
     )
     cost = claude_native_bridge.compute_transcript_cumulative_cost(path, include_sidechains=True)
     assert cost == pytest.approx(110.0)
+
+
+def test_tally_transcript_cost_resumes_to_the_full_read_total(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pricing a transcript in two reads, split anywhere, matches one full read; a model
+    that becomes priceable, a shorter file or a provider change re-prices from the start."""
+    from omnigent.llms.context_window import ModelPricing
+
+    pricing = ModelPricing(input_per_token=10.0, output_per_token=20.0)
+    priced_models = {"m"}
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda model: pricing if model in priced_models else None,
+    )
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", dict)
+    claude_native_bridge._TRANSCRIPT_PRICING_CACHE.clear()
+    entries = [
+        _assistant_entry(model="m", input_tokens=2, output_tokens=1, request_id="req_A"),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=1),
+        _assistant_entry(model="later", input_tokens=1, output_tokens=0),
+        _assistant_entry(
+            model="m", input_tokens=2, output_tokens=3, message_id="msg_A", request_id="req_A"
+        ),
+        _assistant_entry(model="m", input_tokens=1, output_tokens=2),
+    ]
+    content = "".join(json.dumps(entry) + "\n" for entry in entries).encode("utf-8")
+    path = tmp_path / "transcript.jsonl"
+    for split in range(1, len(content)):
+        path.write_bytes(content[:split])
+        tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True)
+        path.write_bytes(content)
+        tally = claude_native_bridge.tally_transcript_cost(
+            path, include_sidechains=True, tally=tally
+        )
+        assert tally.cost_usd == pytest.approx(160.0), f"split at byte {split}"
+
+    priced_models.add("later")
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(170.0)
+
+    _write_transcript_jsonl(path, entries[:2])
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(70.0)
+
+    pricing = ModelPricing(input_per_token=20.0, output_per_token=40.0)
+    monkeypatch.setattr("omnigent.onboarding.provider_config.load_config", lambda: {"revision": 2})
+    tally = claude_native_bridge.tally_transcript_cost(path, include_sidechains=True, tally=tally)
+    assert tally.cost_usd == pytest.approx(140.0)
 
 
 @pytest.mark.parametrize(
@@ -17416,6 +17466,45 @@ async def test_tool_relay_runs_only_advertised_tools(
     assert "isError" not in updated.json()
     assert withdrawn.json()["isError"] is True
     assert dispatched == ["list_comments", "sys_os_shell"]
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_call_passes_codex_thread_to_relay_executor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Codex call's ``_meta.threadId`` reaches the executor; other calls carry none."""
+    from omnigent.harnesses.codex_native import bridge as codex_native_bridge
+
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-native")
+    bridge_dir = codex_native_bridge.prepare_bridge_dir("conv_relay_thread")
+    seen: list[str | None] = []
+
+    async def _executor(name: str, arguments: dict[str, object]) -> str:
+        del name, arguments
+        seen.append(claude_native_bridge.relay_caller_thread_id())
+        return "ok"
+
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": "sys_session_message", "parameters": {"type": "object"}}],
+        tool_executor=_executor,
+        loop=asyncio.get_running_loop(),
+    )
+    call = {"name": "sys_session_message", "arguments": {}}
+    try:
+        results = [
+            await asyncio.to_thread(claude_native_bridge._call_mcp_tool, params, bridge_dir)
+            for params in (
+                {**call, "_meta": {"threadId": "thread_side"}},
+                call,
+                {**call, "_meta": {"threadId": ""}},
+            )
+        ]
+    finally:
+        relay.close()
+
+    assert all("isError" not in result for result in results)
+    assert seen == ["thread_side", None, None]
 
 
 @pytest.mark.asyncio

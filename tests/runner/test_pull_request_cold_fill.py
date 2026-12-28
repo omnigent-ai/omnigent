@@ -62,6 +62,7 @@ def node(**fields: Any) -> dict[str, Any]:
             "totalCount": 1,
             "nodes": [{"state": "APPROVED", "author": {"login": "approver-user"}}],
         },
+        "reviewDecision": "REVIEW_REQUIRED",
         "labels": {"totalCount": 1, "nodes": [{"name": "bug", "color": "d73a4a"}]},
     } | fields
 
@@ -212,9 +213,42 @@ def test_every_field_is_read_within_the_caps(tmp_path: Path, gh: FakeGitHub) -> 
     assert fields["reviewers_truncated"] is False
     assert fields["reviews"] == [{"login": "approver-user", "state": "APPROVED"}]
     assert fields["reviews_truncated"] is False
+    # One approval where the rules need more: GitHub's decision travels with the reviews.
+    assert fields["review_decision"] == "REVIEW_REQUIRED"
     assert fields["labels"] == [{"name": "bug", "color": "d73a4a"}]
     assert fields["labels_truncated"] is False
     assert "required_checks" not in fields
+
+
+def test_the_review_decision_is_read_only_with_the_reviews(tmp_path: Path, gh: FakeGitHub) -> None:
+    ask(tmp_path, fields=[pb.PULL_REQUEST_LIST_FIELD_REVIEWERS])
+    no_reviews = row(ask(tmp_path, fields=[pb.PULL_REQUEST_LIST_FIELD_TITLE]))["fields"]
+
+    assert "reviewDecision" in gh.queries[0][0]
+    assert "reviewDecision" not in gh.queries[1][0]
+    assert "reviewDecision" not in github_lookup.STATS_FIELDS
+    assert "review_decision" not in no_reviews
+
+
+@pytest.mark.parametrize(
+    ("answered", "recorded"),
+    [
+        ("APPROVED", "APPROVED"),
+        ("CHANGES_REQUESTED", "CHANGES_REQUESTED"),
+        # No review rule applies.
+        (None, None),
+        ("SOMETHING_NEW", None),
+        (7, None),
+    ],
+)
+def test_the_review_decision_is_one_github_names_or_null(
+    tmp_path: Path, gh: FakeGitHub, answered: object, recorded: str | None
+) -> None:
+    gh.pulls[PR] = node(reviewDecision=answered)
+
+    fields = row(ask(tmp_path, fields=[pb.PULL_REQUEST_LIST_FIELD_REVIEWERS]))["fields"]
+
+    assert fields["review_decision"] == recorded
 
 
 def test_long_values_and_lists_are_capped_and_bad_names_dropped(
