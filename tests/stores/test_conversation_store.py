@@ -69,6 +69,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import is_write_statement, recorded_statements
 
@@ -9151,21 +9152,164 @@ def test_fork_of_sub_agent_is_top_level(
     assert fork.id not in child_ids, "Promoted fork must not appear in the parent's children"
 
 
+@pytest.mark.parametrize("store_fixture", ["conversation_store", "split_db_conversation_store"])
 def test_fork_conversation_files_into_project(
-    conversation_store: SqlAlchemyConversationStore,
+    request: pytest.FixtureRequest,
+    store_fixture: str,
 ) -> None:
     """``project_id=`` files the fork; the default leaves it unfiled even
     when the source itself is filed (the route resolves ownership)."""
-    project_id = "b" * 32
-    source = conversation_store.create_conversation(title="src")
-    conversation_store.set_conversation_project(source.id, project_id)
+    from sqlalchemy import func, select
 
-    filed_fork = conversation_store.fork_conversation(source.id, project_id=project_id)
+    from omnigent.db import current_query_name
+    from omnigent.db.db_models import SqlConversationItem, SqlSessionJournalHead
+    from omnigent.db.utils import _supports_fts5
+    from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+
+    conversation_store = request.getfixturevalue(store_fixture)
+    project_id = "b" * 32
+    projects = SqlAlchemyProjectStore(conversation_store.storage_location)
+    lifecycle = FactoryFileLifecycle(
+        SqlAlchemyFileStore(conversation_store.storage_location),
+        conversation_store.storage_location,
+    )
+    projects.create(project_id, "Board", None)
+    source = conversation_store.create_conversation(title="source")
+    conversation_store.set_conversation_project(source.id, project_id)
+    history = conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"saved-response-{index}",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "Saved source history"}]
+                ),
+            )
+            for index in range(101)
+        ],
+    )
+    project_reads: list[tuple[str, str]] = []
+
+    def record_project_read(execution):
+        if execution.is_select:
+            sql = str(execution.statement.compile(dialect=mysql.dialect()))
+            if "FROM projects" in sql:
+                project_reads.append((current_query_name() or "", sql))
+
+    event.listen(Session, "do_orm_execute", record_project_read)
+    try:
+        filed_fork = conversation_store.fork_conversation(
+            source.id, project_id=project_id, fence_project=True
+        )
+    finally:
+        event.remove(Session, "do_orm_execute", record_project_read)
+    assert [
+        (operation.rsplit(".", 1)[-1], sql.endswith("FOR UPDATE"))
+        for operation, sql in project_reads
+    ] == [("fork_conversation", False), ("insert_fork_metadata", True)]
     assert filed_fork.project_id == project_id
     assert conversation_store.get_conversation(filed_fork.id).project_id == project_id
+    unrelated = conversation_store.fork_conversation(source.id)
+    assert unrelated.project_id is None
+    unrelated_history = conversation_store.list_items(unrelated.id, limit=len(history)).data
 
-    unfiled_fork = conversation_store.fork_conversation(source.id)
-    assert unfiled_fork.project_id is None
+    lifecycle.mark_project_deleting(project_id)
+    for missing in (False, True):
+        if missing:
+            assert projects.delete(project_id, user_id=None)
+        rejected_id = uuid.uuid4().hex
+        with (
+            recorded_statements(
+                engines=[conversation_store._engine, conversation_store._conv_engine]
+            ) as statements,
+            pytest.raises(
+                OmnigentError, match="Project not found" if missing else "deletion is in progress"
+            ),
+        ):
+            conversation_store.fork_conversation(
+                source.id, conversation_id=rejected_id, project_id=project_id, fence_project=True
+            )
+        assert not any(sql.startswith("INSERT") for sql in statements), statements
+        assert conversation_store.get_conversation(rejected_id) is None
+        with conversation_store._engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    select(func.count())
+                    .select_from(SqlSessionJournalHead)
+                    .where(SqlSessionJournalHead.conversation_id == rejected_id)
+                )
+                == 0
+            )
+        with conversation_store._conv_engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    select(func.count())
+                    .select_from(SqlConversationItem)
+                    .where(SqlConversationItem.conversation_id == rejected_id)
+                )
+                == 0
+            )
+        assert conversation_store.list_items(source.id, limit=len(history)).data == history
+
+    for continue_source in (False, True):
+        projects.create(project_id, "Board", None)
+        raced = False
+
+        def start_deletion(_connection, _cursor, _sql, *_args):
+            nonlocal raced
+            if not raced and (current_query_name() or "").endswith("insert_fork_metadata"):
+                raced = True
+                lifecycle.mark_project_deleting(project_id)
+
+        event.listen(conversation_store._engine, "before_cursor_execute", start_deletion)
+        try:
+            fork = conversation_store.fork_conversation(
+                source.id,
+                project_id=project_id,
+                continue_source=continue_source,
+                fence_project=True,
+            )
+        finally:
+            event.remove(conversation_store._engine, "before_cursor_execute", start_deletion)
+        assert raced
+        assert fork.project_id is None
+        assert conversation_store.get_conversation(fork.id).project_id is None
+        copied = conversation_store.list_items(fork.id, limit=len(history)).data
+        assert [item.data for item in copied] == [item.data for item in history]
+        assert conversation_store.list_items(source.id, limit=len(history)).data == history
+        assert (
+            conversation_store.list_items(unrelated.id, limit=len(history)).data
+            == unrelated_history
+        )
+        with conversation_store._engine.connect() as connection:
+            assert (
+                connection.scalar(
+                    select(func.count())
+                    .select_from(SqlSessionJournalHead)
+                    .where(SqlSessionJournalHead.conversation_id == fork.id)
+                )
+                == 1
+            )
+        with conversation_store._conv_engine.connect() as connection:
+            for session_id, items in (
+                (source.id, history),
+                (unrelated.id, unrelated_history),
+                (fork.id, copied),
+            ):
+                if not _supports_fts5(connection.dialect.name):
+                    continue
+                rows = connection.execute(
+                    text(
+                        "SELECT item_id, search_text FROM conversation_items_fts "
+                        "WHERE conversation_id = :id"
+                    ),
+                    {"id": session_id},
+                ).all()
+                assert len(rows) == len(items)
+                assert set(rows) == {(item.id, "Saved source history") for item in items}
+        assert projects.delete(project_id, user_id=None)
 
 
 def test_fork_copies_terminal_launch_args_by_default(
@@ -14266,6 +14410,9 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
     from omnigent.stores.conversation_store import family_pinned_label_key, pinned_label_key
 
     store = request.getfixturevalue(store_name)
+    projects = SqlAlchemyProjectStore(store.storage_location)
+    projects.create("a" * 32, "Board", None)
+    projects.create("d" * 32, "Other board", None)
     clock = [100]
     monkeypatch.setattr(
         "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch", lambda: clock[0]
@@ -14307,17 +14454,33 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
         store.set_session_nest(child.id, head.id, user_id="owner")
     assert store.get_conversation(child.id).family_id is None
 
+    assert projects.delete("d" * 32, user_id=None)
+    assert store.get_conversation(head.id).project_id == "d" * 32
+    store.set_session_nest(moved.id, head.id, user_id="owner", fence_project=True)
+    nested = store.get_conversation(moved.id)
+    assert nested.family_id == head.id and nested.project_id == "d" * 32
+    with pytest.raises(OmnigentError, match="Project not found"):
+        store.set_conversation_project(head.id, "d" * 32, fence_project=True)
+
     # Another creation can commit after this caller reads the standalone source.
     later = store.create_conversation()
+    from dataclasses import replace
+
     get_conversation = store.get_conversation
+    current_head = get_conversation(head.id)
+    assert current_head is not None
+    stale_head = replace(current_head, family_id=None)
     with monkeypatch.context() as patch:
         patch.setattr(
             store,
             "get_conversation",
-            lambda session_id: head if session_id == head.id else get_conversation(session_id),
+            lambda session_id: (
+                stale_head if session_id == head.id else get_conversation(session_id)
+            ),
         )
-        store.add_new_sibling(head.id, later.id, user_id="owner")
+        store.add_new_sibling(head.id, later.id, user_id="owner", fence_project=True)
     assert store.get_conversation(later.id).family_id == head.id
+    assert store.get_conversation(later.id).project_id == "d" * 32
 
 
 @pytest.mark.parametrize("split_database", [False, True])

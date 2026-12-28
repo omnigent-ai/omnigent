@@ -10246,7 +10246,7 @@ async def test_backlog_notice_is_transient_turn_context(tmp_path, monkeypatch) -
     "failed_delivery", [False, True, "exception", "cancelled", "resolved_before_ack"]
 )
 async def test_parent_answer_reaches_sdk_question_hook(
-    db_uri: str, failed_delivery: bool | str
+    db_uri: str, failed_delivery: bool | str, record_property
 ) -> None:
     from omnigent.harness_plugins import harness_capabilities
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
@@ -10328,6 +10328,7 @@ async def test_parent_answer_reaches_sdk_question_hook(
                         resolution = await asyncio.wait_for(queue.get(), 3)
                         assert isinstance(resolution, ElicitationResolvedEvent)
                         session_stream.publish(family.child_id, resolution.model_dump())
+                        started = asyncio.get_running_loop().time()
                         competing = await asyncio.wait_for(
                             family.client.post(
                                 f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
@@ -10335,7 +10336,13 @@ async def test_parent_answer_reaches_sdk_question_hook(
                             ),
                             3,
                         )
+                        record_property(
+                            "before_ack_seconds", asyncio.get_running_loop().time() - started
+                        )
                         assert competing.status_code == 409, competing.text
+                        assert competing.json()["error"]["code"] == "parent_answer_in_flight"
+                        assert not answering.done()
+                        assert len(family.answer_deliveries) == deliveries_before
                         answer_ack_gate.set()
                     assert await answering == (
                         {"error": "delivery_failed"} if delivery_failed else {"status": "answered"}
@@ -10370,6 +10377,20 @@ async def test_parent_answer_reaches_sdk_question_hook(
                     f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}"
                 )
                 assert response.json()["status"] == "resolved"
+                if failed_delivery == "resolved_before_ack":
+                    started = asyncio.get_running_loop().time()
+                    after_ack = await asyncio.wait_for(
+                        family.client.post(
+                            f"/v1/sessions/{family.child_id}/elicitations/{event.elicitation_id}/resolve",
+                            json={"action": "accept", "content": {"Color?": "Green"}},
+                        ),
+                        3,
+                    )
+                    record_property(
+                        "after_ack_seconds", asyncio.get_running_loop().time() - started
+                    )
+                    assert after_ack.status_code == 202, after_ack.text
+                    assert after_ack.json() == {"queued": False}
             result = await asyncio.wait_for(request, 3)
             assert result["hookSpecificOutput"]["updatedInput"]["answers"] == {
                 "Color?": "Green" if delivery_failed else "Blue"
