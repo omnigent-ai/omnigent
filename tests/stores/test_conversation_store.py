@@ -14560,8 +14560,8 @@ def test_move_one_session_between_nests(request, store_name, monkeypatch):
         patch.setattr(
             store,
             "get_conversation",
-            lambda session_id: (
-                stale_head if session_id == head.id else get_conversation(session_id)
+            lambda session_id, **options: (
+                stale_head if session_id == head.id else get_conversation(session_id, **options)
             ),
         )
         store.add_new_sibling(head.id, later.id, user_id="owner", fence_project=True)

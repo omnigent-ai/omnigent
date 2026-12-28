@@ -27,7 +27,9 @@ the header menu), and each place is a separate entry point.
   policy and offers only the clicked member's ephemeral host among existing
   managed hosts, preselected. Siblings have one
   indentation level with curved connectors and are absent from the Agents panel.
-  Archive/delete promotes the oldest active member; compute survives while any
+  The family's head is an active member, preferring a person's sessions and Factory
+  role sessions over sessions another session created, then the founding session,
+  then the oldest; archive/delete promotes the next in that order. Compute survives while any
   session remains bound. The representative pins/moves the entire family; nested members have no pin
   action, and legacy individual pins keep their place inside the nest.
   Opening Add nested agent shows a draft row in the family until creation
