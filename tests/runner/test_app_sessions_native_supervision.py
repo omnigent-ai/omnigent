@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -1596,7 +1597,9 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("followup", ["second-child", "message-to-own-child"])
+@pytest.mark.parametrize(
+    "followup", ["second-child", "message-to-own-child", "message-to-busy-child"]
+)
 async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     followup: str,
 ) -> None:
@@ -1610,7 +1613,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     leaving the result stranded until a human sends another message. The second
     completion is another child's, or the same child's next turn after the parent
     continued it with ``sys_session_message``; a message to a session that is not
-    the parent's child opens no dispatch.
+    the parent's child opens no dispatch. A message while another sender's turn runs
+    in the child lets that turn settle the dispatch, which the launch reaper leaves.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1687,6 +1691,13 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     title="followup",
                 )
             else:
+                if followup == "message-to-busy-child":
+                    # Another sender's message already started the child's next turn.
+                    running_resp = await client.post(
+                        f"/v1/sessions/{first_child_id}/events",
+                        json={"type": "external_session_status", "data": {"status": "running"}},
+                    )
+                    assert running_resp.status_code == 204, running_resp.text
                 for target in (other_id, first_child_id):
                     sent = await tool_dispatch.execute_tool(
                         tool_name="sys_session_message",
@@ -1697,6 +1708,13 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     assert json.loads(sent) == {"queued": True}
                 assert subagent_work.get_subagent_work(other_id) is None
                 assert not any(other_id in url for url in server_client.patched)
+                if followup == "message-to-busy-child":
+                    reaped = subagent_work.reap_stalled_subagent_launches(
+                        now=time.time() + 181.0,
+                        timeout_s=180.0,
+                        mark_terminal=app.state.mark_subagent_terminal_and_wake,
+                    )
+                    assert reaped == []
             second_resp = await client.post(
                 f"/v1/sessions/{finished_child_id}/events",
                 json={
@@ -1712,6 +1730,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
         subagent_work.unregister_subagent_work(first_child_id)
         subagent_work.unregister_subagent_work(second_child_id)
         subagent_work.unregister_child_session(first_child_id)
+        subagent_work.note_subagent_child_turn_settled(first_child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 
     assert session_inbox.qsize() == 2, (

@@ -3636,12 +3636,15 @@ async def _open_child_dispatch(
     wrapper_label: str | None,
     created_by: str | None,
     publish_event: Callable[[str, _JsonObject], None] | None,
+    running: bool = False,
 ) -> _SubagentWorkEntry | str:
     """
-    Stamp and register a fresh dispatch on an idle direct child, before its message posts.
+    Stamp and register a fresh dispatch on a direct child, before its message posts.
 
     The child's next turn completion then reaches the parent's inbox and wakes it.
 
+    :param running: The child is mid-turn, so that turn settles the dispatch: it opens
+        ``running``, as a steer into an untracked turn does, never ``launching``.
     :returns: The registered work entry, or the stamp error when nothing was registered.
     """
     from omnigent.runner import subagent_work as _subagent_work
@@ -3668,6 +3671,11 @@ async def _open_child_dispatch(
         created_by=created_by,
         work_id=work_id,
     )
+    if running:
+        # Its start already came, so the launch reaper must not wait for one.
+        entry.status = "running"
+        _subagent_work.apply_child_start_evidence(entry)
+        return entry
     _publish_child_launching_update(
         parent_session_id=parent_session_id,
         child_session_id=child_session_id,
@@ -3726,6 +3734,8 @@ async def _execute_session_message(
                 server_client=server_client, conversation_id=conversation_id
             ),
             publish_event=publish_event,
+            # A reported, unsettled start: the child is mid-turn with no live dispatch.
+            running=child_id in _subagent_work._children_reporting_start,
         )
     output = await execute_message_tool(args, server_client, conversation_id)
     if child_id is None or server_client is None or opened is None or isinstance(opened, str):
