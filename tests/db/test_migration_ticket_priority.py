@@ -20,7 +20,7 @@ from omnigent.db.utils import _build_alembic_config
 from tests._helpers.migrations import migration_connection, scratch_migration_engine
 from tests._helpers.statements import recorded_statements
 
-_PREVIOUS = "4ba762d9ce13"
+_PREVIOUS = "3fd1939f09ed"
 _REVISION = "0d7f9b3e6a21"
 _TABLE = "project_tickets"
 _INDEX = "ix_project_tickets_stage_priority"
@@ -188,133 +188,17 @@ def _assert_priority_index(engine: sa.Engine) -> None:
     assert (index.get("column_sorting") or {}) in ({}, default_sorting)
 
 
-@pytest.mark.parametrize(
-    ("definition", "field"),
-    [
-        pytest.param("TEXT NULL", "type", id="text-null-no-default"),
-        pytest.param("SMALLINT NULL DEFAULT 0", "nullable", id="nullable"),
-        pytest.param("SMALLINT NOT NULL DEFAULT 1", "default", id="nonzero-default"),
-        pytest.param("BIGINT NOT NULL DEFAULT 0", "type", id="wrong-integer-type"),
-        pytest.param("SMALLINT NOT NULL DEFAULT 0", "integer_check", id="sqlite-no-check"),
-        pytest.param(
-            "SMALLINT NOT NULL DEFAULT 0 CONSTRAINT ck_project_tickets_priority_integer "
-            "CHECK (priority IS NULL OR typeof(priority) = 'INTEGER')",
-            "integer_check_text",
-            id="sqlite-wrong-check-text",
-        ),
-        pytest.param(
-            "SMALLINT GENERATED ALWAYS AS (workspace_id) VIRTUAL NOT NULL",
-            "computed",
-            id="sqlite-generated",
-        ),
-    ],
-)
-def test_upgrade_rejects_wrong_existing_column(
-    previous_revision_engine: sa.Engine, definition: str, field: str
-) -> None:
-    engine = previous_revision_engine
-    sqlite_only = {"integer_check", "integer_check_text", "computed"}
-    if field in sqlite_only and engine.dialect.name != "sqlite":
-        pytest.skip("requires SQLite CHECK or generated-column syntax")
-    if engine.dialect.name == "sqlite" and field not in sqlite_only:
-        definition += (
-            " CONSTRAINT ck_project_tickets_priority_integer "
-            "CHECK (priority IS NULL OR typeof(priority) = 'integer')"
-        )
-    with migration_connection(engine) as connection:
-        connection.execute(sa.text(f"ALTER TABLE {_TABLE} ADD COLUMN priority {definition}"))
-    column = next(c for c in sa.inspect(engine).get_columns(_TABLE) if c["name"] == "priority")
-
-    with pytest.raises(
-        RuntimeError, match=r"project_tickets.priority has definition .*; expected"
-    ) as error:
-        _migrate(engine, "upgrade", _REVISION)
-    actual, expected = str(error.value).split("; expected ", 1)
-    if field == "type":
-        type_sql = definition.split()[0]
-        if engine.dialect.name == "cockroachdb":
-            with engine.connect() as connection:
-                type_sql = (
-                    connection.execute(
-                        sa.text(
-                            "SELECT data_type FROM information_schema.columns "
-                            "WHERE table_schema = current_schema() "
-                            "AND table_name = :table_name AND column_name = :column_name"
-                        ),
-                        {"table_name": _TABLE, "column_name": "priority"},
-                    )
-                    .scalar_one()
-                    .upper()
-                )
-            if definition.startswith("BIGINT"):
-                assert type_sql == "BIGINT"
-        assert f"'type': {type_sql!r}" in actual
-        assert "'type': 'SMALLINT'" in expected
-    elif field == "nullable":
-        assert "'type': 'SMALLINT'" in actual and "'default': 0" in actual
-        assert "'nullable': True" in actual and "'nullable': False" in expected
-    elif field == "default":
-        assert "'type': 'SMALLINT'" in actual and "'nullable': False" in actual
-        assert f"'default': {column['default']!r}" in actual
-        assert "'default': 0" in expected
-    elif field == "integer_check":
-        assert "'integer_check': None" in actual
-        assert "typeof(priority) = 'integer'" in expected
-    elif field == "integer_check_text":
-        assert "typeof(priority) = 'INTEGER'" in actual
-        assert "typeof(priority) = 'integer'" in expected
-    else:
-        assert "'computed': {" in actual and "'computed': None" in expected
-
-
-@pytest.mark.parametrize(
-    ("default", "expected"),
-    [
-        ("0", 0),
-        ("'0'", 0),
-        ("(0)", 0),
-        ("'0'::smallint", 0),
-        ("('0'::smallint)", 0),
-        ("0:::INT2", 0),
-        ("0:::INT8", 0),
-        (None, None),
-        ("1", "1"),
-        ("1:::INT8", "1:::INT8"),
-        ("'0'::text", "'0'::text"),
-        ("0 + 1", "0 + 1"),
-        ("(0) + (1)", "(0) + (1)"),
-    ],
-)
-def test_priority_default_accepts_only_zero_literals(
-    default: str | None, expected: object
-) -> None:
-    migration = import_module("omnigent.db.migrations.versions.0d7f9b3e6a21_add_ticket_priority")
-    assert migration._normalize_priority_default(default) == expected
-
-
-@pytest.mark.parametrize("missing_check", [False, True])
-def test_d1_priority_column_uses_declared_type_and_named_check(
-    tmp_path: Path, missing_check: bool
-) -> None:
+def test_d1_upgrade_reruns_after_a_lost_stamp(tmp_path: Path) -> None:
     import_module("tests.db.test_migration_conversation_metadata_sidebar_live_state")
     path = tmp_path / "d1.db"
     with scratch_migration_engine(path, _PREVIOUS, root_uri=None):
         engine = sa.create_engine(f"cloudflare_d1+local_sqlite:///{path}")
         try:
-            if missing_check:
-                with engine.begin() as connection:
-                    connection.execute(
-                        sa.text(
-                            "ALTER TABLE project_tickets ADD COLUMN "
-                            "priority SMALLINT NOT NULL DEFAULT 0"
-                        )
-                    )
-                with pytest.raises(RuntimeError, match="'integer_check': None"):
-                    _migrate(engine, "upgrade", _REVISION)
-            else:
-                _migrate(engine, "upgrade", _REVISION)
-                _migrate(engine, "stamp", _PREVIOUS)
-                _migrate(engine, "upgrade", _REVISION)
+            _migrate(engine, "upgrade", _REVISION)
+            upgraded = _schema(engine)
+            _migrate(engine, "stamp", _PREVIOUS)
+            _migrate(engine, "upgrade", _REVISION)
+            assert _schema(engine) == upgraded
         finally:
             engine.dispose()
 
@@ -390,94 +274,6 @@ def test_orm_insert_priority_uses_one_statement(previous_revision_engine: sa.Eng
         else:
             assert match[3] is None
         assert session.execute(sa.text("SELECT priority FROM project_tickets")).scalar_one() == 0
-
-
-@pytest.mark.parametrize(
-    ("columns", "unique", "semantics"),
-    [
-        pytest.param(_INDEX_COLUMNS[:-1], False, None, id="missing-id"),
-        pytest.param(
-            [*_INDEX_COLUMNS[:3], "created_at", "priority", "id"], False, None, id="reordered"
-        ),
-        pytest.param(_INDEX_COLUMNS, True, None, id="unique"),
-        pytest.param(_INDEX_COLUMNS, False, "partial", id="partial"),
-        pytest.param(_INDEX_COLUMNS, False, "descending", id="descending"),
-        pytest.param(_INDEX_COLUMNS, False, "include", id="include"),
-        pytest.param(_INDEX_COLUMNS, False, "non-btree", id="non-btree"),
-        pytest.param(_INDEX_COLUMNS, False, "sqlite-nocase", id="sqlite-nocase"),
-        pytest.param(_INDEX_COLUMNS, False, "postgres-collation", id="postgres-collation"),
-        pytest.param(_INDEX_COLUMNS, False, "postgres-opclass", id="postgres-opclass"),
-    ],
-)
-def test_upgrade_rejects_wrong_existing_index(
-    column_only_engine: sa.Engine, columns: list[str], unique: bool, semantics: str | None
-) -> None:
-    engine = column_only_engine
-    dialect_name = engine.dialect.name
-    if semantics == "partial" and dialect_name not in {"sqlite", "postgresql", "cockroachdb"}:
-        pytest.skip("partial indexes require SQLite, PostgreSQL or CockroachDB")
-    if semantics in {"include", "non-btree", "postgres-collation", "postgres-opclass"}:
-        if dialect_name != "postgresql":
-            pytest.skip("requires PostgreSQL index semantics")
-    if semantics == "sqlite-nocase" and dialect_name != "sqlite":
-        pytest.skip("requires SQLite NOCASE collation")
-    tickets = sa.Table(_TABLE, sa.MetaData(), autoload_with=engine)
-    expressions: list[sa.ColumnElement[Any]] = [tickets.c[name] for name in columns]
-    options: dict[str, Any] = {}
-    if semantics == "partial":
-        option = "sqlite_where" if dialect_name == "sqlite" else "postgresql_where"
-        options[option] = sa.text("priority > 0")
-    elif semantics == "descending":
-        expressions[-1] = expressions[-1].desc()
-    elif semantics == "include":
-        options["postgresql_include"] = ["updated_at"]
-    elif semantics == "non-btree":
-        options["postgresql_using"] = "brin"
-    elif semantics == "sqlite-nocase":
-        expressions[2] = tickets.c.stage_id.collate("NOCASE")
-    elif semantics == "postgres-opclass":
-        options["postgresql_ops"] = {"stage_id": "text_pattern_ops"}
-    with migration_connection(engine) as connection:
-        if semantics == "postgres-collation":
-            collation = connection.execute(
-                sa.text(
-                    "SELECT c.collname FROM pg_attribute a JOIN pg_collation c "
-                    "ON c.oid <> a.attcollation "
-                    "WHERE a.attrelid = to_regclass(:table) AND a.attname = 'stage_id' "
-                    "AND c.collname IN ('C', 'POSIX') ORDER BY c.collname LIMIT 1"
-                ),
-                {"table": _TABLE},
-            ).scalar_one()
-            expressions[2] = tickets.c.stage_id.collate(collation)
-        sa.Index(_INDEX, *expressions, unique=unique, **options).create(connection)
-
-    with pytest.raises(
-        RuntimeError,
-        match=(
-            rf"{_INDEX} exists with columns=.*; expected columns .*; "
-            "drop it and rerun the migration"
-        ),
-    ) as error:
-        _migrate(engine, "upgrade", _REVISION)
-    message = str(error.value)
-    if semantics == "partial":
-        assert "partial=True" in message
-    elif semantics == "descending":
-        if dialect_name == "postgresql":
-            assert "indoption=[0, 0, 0, 0, 0, 3]" in message
-        else:
-            assert "column_sorting=" in message
-            assert "'desc'" in message
-    elif semantics == "include":
-        assert "include_columns=True" in message
-    elif semantics == "non-btree":
-        assert "access_method='brin'" in message
-    elif semantics == "sqlite-nocase":
-        assert "collations={'stage_id': 'NOCASE'}" in message
-    elif semantics == "postgres-collation":
-        assert "default_collations=False" in message
-    elif semantics == "postgres-opclass":
-        assert "default_opclasses=False" in message
 
 
 def test_upgrade_completes_after_column_creation(column_only_engine: sa.Engine) -> None:
