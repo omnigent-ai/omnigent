@@ -264,6 +264,8 @@ async def test_current_authority_before_disclosure(
 LINKS: dict[str, dict[str, Any]] = {
     "link_other_item": {"item_id": "other"},
     "link_other_instance": {"provider_instance": "other"},
+    # Another source can have an item with the same id, as GitHub repositories do.
+    "link_other_source": {"scope_key": "other"},
     "link_other_project": {"ticket_project_id": "other-project"},
     "link_ticket_gone": {"ticket_project_id": None},
     "link_other_ticket": {"ticket_id": "other-ticket"},
@@ -325,7 +327,13 @@ async def test_source_reply_rechecks_every_attempt(
     ticket_id = None if "no_ticket" in parts else TICKET
     link = None
     if parts.isdisjoint({"unlinked", "no_ticket"}):
-        link = TicketLink(record.provider_instance, record.item_id, TICKET, world.rule.project_id)
+        link = TicketLink(
+            record.provider_instance,
+            world.rule.scope_key,
+            record.item_id,
+            TICKET,
+            world.rule.project_id,
+        )
         link = replace(link, **LINKS.get(change, {}))
     projects, backlog = world.projects_by_id(), world.backlog()
     source = Source(item, permission)
@@ -371,7 +379,9 @@ async def test_source_change_ends_authority_through_digest(
             record, current_rule=current, projects=projects, fetch_item=source.fetch_item
         )
     else:
-        link = TicketLink(record.provider_instance, record.item_id, TICKET, stored.project_id)
+        link = TicketLink(
+            record.provider_instance, stored.scope_key, record.item_id, TICKET, stored.project_id
+        )
         decision = await decide_source_reply(
             record,
             allow_reply=True,

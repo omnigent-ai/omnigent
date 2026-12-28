@@ -48,10 +48,13 @@ class DisclosureDecision:
 class TicketLink:
     """A Factory-confirmed link from a source item to a ticket, in the ticket's current project.
 
+    :param scope_key: The ``scope_key`` of the item's source; a GitHub item number is unique
+        only within its repository.
     :param ticket_project_id: The project the ticket is in now, or ``None`` once it's gone.
     """
 
     provider_instance: str
+    scope_key: str
     item_id: str
     ticket_id: str
     ticket_project_id: str | None
@@ -143,8 +146,8 @@ async def decide_source_reply(
     :param allow_reply: The connection's current Allow setting, read by the caller for each
         attempt and passed in.
     :param ticket_id: The ticket the reply links to, or ``None`` for an answer without one.
-        A linked ticket must be linked to this item in the record's project, which is its
-        connection's project.
+        A linked ticket must be linked to this item in its rule's source, and in the record's
+        project, which is its connection's project.
     """
     if not allow_reply:
         return SourceReplyDecision("cancel", "replies_off")
@@ -163,11 +166,18 @@ async def decide_source_reply(
             return SourceReplyDecision("cancel", "ticket_not_linked")
         linked = (
             ticket_link.provider_instance,
+            ticket_link.scope_key,
             ticket_link.item_id,
             ticket_link.ticket_project_id,
             ticket_link.ticket_id,
         )
-        if linked != (record.provider_instance, record.item_id, authority.project_id, ticket_id):
+        if linked != (
+            record.provider_instance,
+            authority.scope_key,
+            record.item_id,
+            authority.project_id,
+            ticket_id,
+        ):
             return SourceReplyDecision("cancel", "link_mismatch")
     ask = _source_ask(authority)
     item = await fetch_item(item_id=record.item_id, **ask)
