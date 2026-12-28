@@ -1,12 +1,13 @@
 /**
- * Local-server discovery (A3): read ~/.omnigent/local_server.pid, parse it,
+ * Local-server discovery (A3): read the CLI's local_server.pid, parse it,
  * confirm liveness, and (optionally) probe /health. The pure logic lives in
  * pidfile.ts / health.ts; this module wires the filesystem + network IO behind
  * an injectable interface so it can be exercised without touching the real
  * home directory or network.
  */
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
+import { statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { parsePidfile, PidfileResult } from "./pidfile";
 import { isPidAlive } from "./liveness";
@@ -16,7 +17,27 @@ export * from "./pidfile";
 export * from "./health";
 export { isPidAlive } from "./liveness";
 
-export const PIDFILE_PATH = join(homedir(), ".omnigent", "local_server.pid");
+/** Omnigent's directory below one XDG base directory; relative values are ignored. */
+function xdgDir(variable: string, ...fallback: string[]): string {
+  const value = process.env[variable] ?? "";
+  return join(isAbsolute(value) ? value : join(homedir(), ...fallback), "omnigent");
+}
+
+/** Where the CLI writes its pidfile. Same rules as omnigent/state_layout.py. */
+export function pidfilePath(): string {
+  const stat = (path: string) => statSync(path, { throwIfNoEntry: false });
+  const legacy = join(homedir(), ".omnigent");
+  const data = xdgDir("XDG_DATA_HOME", ".local", "share");
+  const config = join(xdgDir("XDG_CONFIG_HOME", ".config"), "config.yaml");
+  const usesXdg = stat(data)?.isDirectory() || stat(config)?.isFile();
+  const usesLegacy =
+    process.platform === "win32" ||
+    (!usesXdg &&
+      [".omnigent", ".omnigents", ".omniagents"].some((name) =>
+        stat(join(homedir(), name))?.isDirectory(),
+      ));
+  return join(usesLegacy ? legacy : data, "local_server.pid");
+}
 
 /** Injectable IO surface so discovery is testable without real fs/net/os. */
 export interface DiscoveryIO {
@@ -29,7 +50,7 @@ export interface DiscoveryIO {
 export const defaultDiscoveryIO: DiscoveryIO = {
   async readPidfile() {
     try {
-      return await readFile(PIDFILE_PATH, "utf8");
+      return await readFile(pidfilePath(), "utf8");
     } catch {
       return null;
     }

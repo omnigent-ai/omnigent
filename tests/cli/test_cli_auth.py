@@ -1204,15 +1204,17 @@ def test_token_file_path_honors_data_dir_without_tui_sdk(tmp_path, monkeypatch) 
     )
 
 
-def test_token_file_path_defaults_to_home_state_dir(tmp_path, monkeypatch) -> None:
-    """Without ``OMNIGENT_DATA_DIR`` the token file lives under ``~/.omnigent``."""
+@pytest.mark.parametrize("tree", [".omnigent", ".local/share/omnigent"])
+def test_token_file_path_defaults_to_the_installed_layout(tmp_path, monkeypatch, tree) -> None:
+    """Without ``OMNIGENT_DATA_DIR`` the token file lives in the data dir already in use."""
     from omnigent.cli_auth import _token_file_path
 
     monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / tree).mkdir(parents=True)
     _purge_tui_sdk_modules()
 
-    assert _token_file_path() == tmp_path / ".omnigent" / "auth_tokens.json"
+    assert _token_file_path() == tmp_path / tree / "auth_tokens.json"
     assert "omnigent_ui_sdk.terminal" not in sys.modules, (
         "computing the auth token path imported the TUI SDK"
     )

@@ -159,12 +159,25 @@ def test_database_path_defaults_under_data_dir(
     assert _load().database_path == tmp_path / "omnigent_slack.sqlite3"
 
 
+@pytest.mark.parametrize(
+    ("existing", "expected"),
+    [
+        (None, ".local/share/omnigent"),
+        (".omnigent", ".omnigent"),
+        (".local/share/omnigent", ".local/share/omnigent"),
+    ],
+)
 def test_database_path_defaults_under_home_when_no_data_dir(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, existing: str | None, expected: str
 ) -> None:
-    # Without OMNIGENT_DATA_DIR, it falls back to ~/.omnigent — never the cwd.
+    # Without OMNIGENT_DATA_DIR, it follows the CLI's layout — never the cwd.
     _set_env(monkeypatch)
-    assert _load().database_path == Path.home() / ".omnigent" / "omnigent_slack.sqlite3"
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if existing is not None:
+        (tmp_path / existing).mkdir(parents=True)
+    assert _load().database_path == tmp_path / expected / "omnigent_slack.sqlite3"
 
 
 def test_database_path_env_override_wins(monkeypatch: pytest.MonkeyPatch) -> None:

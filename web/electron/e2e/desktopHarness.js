@@ -443,6 +443,15 @@ async function launchDesktop(opts) {
     if (displayCapture) await displayCapture.stop();
   };
 
+  const inheritedEnv = { ...process.env };
+  // A scratch HOME isolates nothing while these still point into the real one.
+  if (opts.env?.HOME) {
+    delete inheritedEnv.XDG_CONFIG_HOME;
+    delete inheritedEnv.XDG_DATA_HOME;
+    delete inheritedEnv.XDG_STATE_HOME;
+    delete inheritedEnv.XDG_CACHE_HOME;
+  }
+
   let electronApp;
   try {
     electronApp = await electron.launch({
@@ -450,7 +459,7 @@ async function launchDesktop(opts) {
       recordVideo: { dir: opts.recordDir },
       // Dev builds read dev-app-update.yml and would try to reach the update
       // endpoint; a version override keeps the app off the update path.
-      env: { ...process.env, OMNIGENT_DESKTOP_VERSION_OVERRIDE: "999.0.0", ...opts.env },
+      env: { ...inheritedEnv, OMNIGENT_DESKTOP_VERSION_OVERRIDE: "999.0.0", ...opts.env },
     });
   } catch (err) {
     await stopDisplayCapture();

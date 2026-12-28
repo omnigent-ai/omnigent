@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import subprocess
 import threading
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import click
 import httpx
 import pytest
+import yaml
 
 from omnigent.onboarding.sandboxes import bootstrap as bootstrap_mod
 from omnigent.onboarding.sandboxes.base import (
@@ -780,6 +782,34 @@ def test_connect_sets_host_name_before_connecting() -> None:
     name_entry = next(entry for entry in launcher.log if entry.startswith("run:python3"))
     foreground_entry = next(entry for entry in launcher.log if entry.startswith("foreground:"))
     assert launcher.log.index(name_entry) < launcher.log.index(foreground_entry)
+
+
+@pytest.mark.parametrize(
+    ("existing", "expected"),
+    [
+        (None, ".omnigent/config.yaml"),
+        (".omnigent", ".omnigent/config.yaml"),
+        (".local/share/omnigent", ".config/omnigent/config.yaml"),
+    ],
+)
+def test_host_name_is_written_where_the_sandbox_reads_it(
+    tmp_path: Path, existing: str | None, expected: str
+) -> None:
+    if existing is not None:
+        (tmp_path / existing).mkdir(parents=True)
+    launcher = _FakeLauncher()
+    connect_sandbox_host(
+        launcher, "sb-1", server_url="https://app.example.com", host_name="sandbox-1"
+    )
+
+    subprocess.run(
+        ["sh", "-c", launcher.run_commands[0]],
+        env={"HOME": str(tmp_path), "PATH": os.environ["PATH"]},
+        check=True,
+    )
+
+    written = yaml.safe_load((tmp_path / expected).read_text())
+    assert written["host"]["name"] == "sandbox-1"
 
 
 def test_connect_raises_on_nonzero_exit() -> None:

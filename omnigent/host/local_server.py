@@ -43,6 +43,7 @@ from omnigent.process_logging import (
     open_process_log_file,
 )
 from omnigent.server_listener import spawn_server_process
+from omnigent.state_layout import data_dir, default_data_dir
 from omnigent.telemetry.request_headers import client_identity_headers
 
 _logger = logging.getLogger(__name__)
@@ -102,10 +103,7 @@ def _local_data_dir() -> Path:
 
     :returns: The data directory path (callers create it lazily).
     """
-    value = os.environ.get("OMNIGENT_DATA_DIR")
-    if value:
-        return Path(value).expanduser()
-    return Path.home() / ".omnigent"
+    return data_dir()
 
 
 # Pidfile carrying the background local server's PID + port (two lines).
@@ -1322,7 +1320,7 @@ def _spawn_local_server(
             listener = bind_loopback_listener(0)
         port = int(listener.getsockname()[1])
 
-    log_path, log_fh = open_process_log_file("server", root=data_dir / "logs")
+    log_path, log_fh = open_process_log_file("server")
 
     # Pass the full parent env: this server IS the local runtime —
     # loopback-only, same single user, and it needs the LLM creds to
@@ -1530,7 +1528,7 @@ def _process_uses_local_data_dir(pid: int) -> bool:
         if not data_dir:
             if not home:
                 return False
-            data_dir = str(Path(home) / ".omnigent")
+            data_dir = str(default_data_dir(environment, Path(home)))
         runtime_path = Path(data_dir)
         if runtime_path.parts[:1] == ("~",):
             if not home:

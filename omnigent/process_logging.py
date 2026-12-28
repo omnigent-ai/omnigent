@@ -19,8 +19,10 @@ from pathlib import Path
 from typing import BinaryIO, TextIO, TypedDict, cast
 
 from omnigent._platform import IS_POSIX
+from omnigent.state_layout import DATA_DIR_ENV_VAR as DATA_DIR_ENV_VAR
+from omnigent.state_layout import data_dir as data_dir
+from omnigent.state_layout import state_dir
 
-DATA_DIR_ENV_VAR = "OMNIGENT_DATA_DIR"
 LOG_LEVEL_ENV_VAR = "OMNIGENT_LOG_LEVEL"
 LOG_TO_STDERR_ENV_VAR = "OMNIGENT_LOG_TO_STDERR"
 LOG_FORCE_COLOR_ENV_VAR = "OMNIGENT_LOG_FORCE_COLOR"
@@ -364,15 +366,9 @@ class RedactingLogFormatter(TerminalLogFormatter):
         return redact_log_text(super().format(record))
 
 
-def data_dir() -> Path:
-    """Return the runtime data directory used for DBs, artifacts, and logs."""
-    value = os.environ.get(DATA_DIR_ENV_VAR)
-    return Path(value).expanduser() if value else Path.home() / ".omnigent"
-
-
 def logs_root() -> Path:
-    """Return ``<data-dir>/logs``."""
-    return data_dir() / "logs"
+    """Return ``<state-dir>/logs``."""
+    return state_dir() / "logs"
 
 
 def process_log_dir(destination: str, *, root: str | Path | None = None) -> Path:

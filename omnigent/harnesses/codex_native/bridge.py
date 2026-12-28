@@ -23,10 +23,10 @@ from typing import TYPE_CHECKING, Literal
 from omnigent.harnesses.codex_egress import CertificateFailure
 from omnigent.native import bridge_labels, native_bridge_common, policy_allow_cache
 from omnigent.process_logging import (
-    DATA_DIR_ENV_VAR,
     HARNESS_STDERR_ENABLED_ENV_VAR,
     harness_stderr_capture_enabled,
 )
+from omnigent.state_layout import layout_env
 
 if TYPE_CHECKING:
     from omnigent.inner.terminal import TerminalInstance
@@ -456,7 +456,7 @@ def codex_mcp_config_overrides(
         f'mcp_servers.omnigent.command="{python}"',
         f"mcp_servers.omnigent.args={args_toml}",
         f"mcp_servers.omnigent.tool_timeout_sec={OMNIGENT_MCP_TOOL_TIMEOUT_S}",
-        f"mcp_servers.omnigent.env.{DATA_DIR_ENV_VAR}={json.dumps(str(native_bridge_common.native_bridge_data_dir()))}",
+        *(f"mcp_servers.omnigent.env.{k}={json.dumps(v)}" for k, v in layout_env().items()),
         f'mcp_servers.omnigent.env.{HARNESS_STDERR_ENABLED_ENV_VAR}="{int(harness_stderr_capture_enabled())}"',
     ]
 

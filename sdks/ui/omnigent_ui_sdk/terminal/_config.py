@@ -2,8 +2,7 @@
 
 The UI SDK keeps this intentionally small: TUI preferences are persisted
 under the ``tui:`` table of the shared Omnigent YAML config file
-(``$OMNIGENT_CONFIG_HOME/config.yaml`` when configured, otherwise
-``$HOME/.omnigent/config.yaml``). Today that means the persisted light/dark
+(see :func:`user_config_path`). Today that means the persisted light/dark
 theme selection.
 
 The same file is also written by the ``omnigent`` CLI (top-level keys
@@ -50,19 +49,58 @@ class UserConfig:
 DEFAULT_USER_CONFIG = UserConfig()
 
 
+def _xdg_dir(variable: str, *default: str) -> pathlib.Path:
+    """Return Omnigent's directory below one XDG base directory."""
+    value = os.environ.get(variable, "")
+    base = pathlib.Path(value) if os.path.isabs(value) else pathlib.Path.home().joinpath(*default)
+    return base / "omnigent"
+
+
+def _uses_legacy_layout() -> bool:
+    """Return whether files live in ``~/.omnigent``.
+
+    Same rule as ``omnigent/state_layout.py``; this package does not import omnigent.
+    """
+    if os.name != "posix":
+        return True
+    data = _xdg_dir("XDG_DATA_HOME", ".local", "share")
+    override = os.environ.get(_DATA_DIR_ENV_VAR)
+    override_dir = pathlib.Path(override).expanduser() if override else None
+    if (data.is_dir() and override_dir != data) or (
+        _xdg_dir("XDG_CONFIG_HOME", ".config") / _CONFIG_FILENAME
+    ).is_file():
+        return False
+    if override_dir == pathlib.Path.home() / _STATE_DIRNAME:
+        return True
+    names = (_STATE_DIRNAME, ".omnigents", ".omniagents")
+    return any((pathlib.Path.home() / name).is_dir() for name in names)
+
+
+def default_history_path() -> pathlib.Path:
+    """Return the default input history file, ``~/.omnigent_history`` if it is in use."""
+    legacy = pathlib.Path.home() / ".omnigent_history"
+    if _uses_legacy_layout() or legacy.exists():
+        return legacy
+    return _xdg_dir("XDG_STATE_HOME", ".local", "state") / "history"
+
+
 def state_dir() -> pathlib.Path:
-    """Return the shared Omnigent per-user state directory.
+    """Return the shared Omnigent per-user data directory.
 
     Honors ``OMNIGENT_DATA_DIR`` so worktrees and dev pods can isolate runtime
     state without replacing ``HOME``. Callers that only compute a path cause
     no filesystem side effects; writers create the directory when saving.
 
-    :returns: ``$OMNIGENT_DATA_DIR`` when set, else
-        ``Path.home() / ".omnigent"``.
+    :returns: ``$OMNIGENT_DATA_DIR`` when set, else ``~/.omnigent`` for installs
+        that already have it, else ``$XDG_DATA_HOME/omnigent``.
     """
 
     value = os.environ.get(_DATA_DIR_ENV_VAR)
-    return pathlib.Path(value).expanduser() if value else pathlib.Path.home() / _STATE_DIRNAME
+    if value:
+        return pathlib.Path(value).expanduser()
+    if _uses_legacy_layout():
+        return pathlib.Path.home() / _STATE_DIRNAME
+    return _xdg_dir("XDG_DATA_HOME", ".local", "share")
 
 
 def user_config_path(root: str | pathlib.Path | None = None) -> pathlib.Path:
@@ -72,16 +110,19 @@ def user_config_path(root: str | pathlib.Path | None = None) -> pathlib.Path:
     state. An explicit *root* takes precedence over the environment.
 
     :param root: Optional explicit config directory.
-    :returns: ``$OMNIGENT_CONFIG_HOME/config.yaml`` when set, else
-        ``Path.home() / ".omnigent" / "config.yaml"``.
+    :returns: ``$OMNIGENT_CONFIG_HOME/config.yaml`` when set, else the file in
+        ``~/.omnigent`` for installs that already have it, else in
+        ``$XDG_CONFIG_HOME/omnigent``.
     """
 
     if root is not None:
         base = pathlib.Path(root).expanduser()
     elif value := os.environ.get(_CONFIG_HOME_ENV_VAR):
         base = pathlib.Path(value).expanduser()
-    else:
+    elif _uses_legacy_layout():
         base = pathlib.Path.home() / _STATE_DIRNAME
+    else:
+        base = _xdg_dir("XDG_CONFIG_HOME", ".config")
     return base / _CONFIG_FILENAME
 
 

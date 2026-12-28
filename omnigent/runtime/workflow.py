@@ -108,6 +108,7 @@ from omnigent.spec.types import (
     ProviderAuth,
     RetryPolicy,
 )
+from omnigent.state_layout import default_config_dir
 from omnigent.stores import ConversationStore
 from omnigent.util.env_credentials import expand_envvars_with_omnigent_prefix
 
@@ -727,7 +728,7 @@ def configure_agent_harness_with_provider(
                     f"provider {entry.name!r} (kind 'cli-config') pins a provider in "
                     f"~/.codex/config.toml and can only drive the 'codex' harness, "
                     f"not {harness_type!r}. Configure a key/gateway provider for this "
-                    "harness in ~/.omnigent/config.yaml."
+                    "harness in Omnigent's config.yaml."
                 ),
             )
         # entry.model_provider is required by the cli-config parse branch.
@@ -761,14 +762,14 @@ def configure_agent_harness_with_provider(
     if family is None:
         raise HarnessConfigurationError(
             "This harness requires an 'anthropic' provider family. Add that family to "
-            "the provider in ~/.omnigent/config.yaml and retry."
+            "the provider in Omnigent's config.yaml and retry."
             if family_name == ANTHROPIC_FAMILY
             else "This harness requires an 'openai' provider family. Add that family to "
-            "the provider in ~/.omnigent/config.yaml and retry.",
+            "the provider in Omnigent's config.yaml and retry.",
             diagnostic=(
                 f"provider {entry.name!r} has no {family_name!r} family, required by the "
                 f"{harness_type!r} harness. Add a '{family_name}:' block to that provider in "
-                f"~/.omnigent/config.yaml."
+                f"Omnigent's config.yaml."
             ),
         )
     if harness_type == "openai-agents-sdk":
@@ -1064,13 +1065,13 @@ def _apply_cli_config_databricks_to_pi(env: dict[str, str], entry: ProviderEntry
         raise HarnessConfigurationError(
             "Pi cannot resolve this CLI-config provider as a Databricks Unity Gateway. "
             "Check the [model_providers] base_url and auth in ~/.codex/config.toml, "
-            "or configure a key/gateway provider for Pi in ~/.omnigent/config.yaml.",
+            "or configure a key/gateway provider for Pi in Omnigent's config.yaml.",
             diagnostic=(
                 f"provider {entry.name!r} (kind 'cli-config') was selected for the 'pi' "
                 "harness but its codex [model_providers] table could not be resolved as a "
                 "Databricks Unity Gateway. Check the [model_providers] base_url + auth in "
                 "~/.codex/config.toml, or configure a key/gateway provider for pi in "
-                "~/.omnigent/config.yaml."
+                "Omnigent's config.yaml."
             ),
         )
     # Pi speaks the gateway's Anthropic Messages surface — register it under
@@ -1241,11 +1242,11 @@ def _resolve_provider_for_build(
         if entry is None:
             raise HarnessConfigurationError(
                 "The provider named by executor.auth is not configured. "
-                "Configure it under 'providers:' in ~/.omnigent/config.yaml "
+                "Configure it under 'providers:' in Omnigent's config.yaml "
                 "or update executor.auth.name, then retry.",
                 diagnostic=(
                     f"executor.auth references provider {auth.name!r}, but no such provider is "
-                    "configured under 'providers:' in ~/.omnigent/config.yaml. "
+                    "configured under 'providers:' in Omnigent's config.yaml. "
                     f"Run `{cli_invocation()} setup` to configure one."
                 ),
             )
@@ -2334,9 +2335,7 @@ def _load_global_auth() -> ApiKeyAuth | DatabricksAuth | None:
     """
     config_home = os.environ.get("OMNIGENT_CONFIG_HOME")
     path = (
-        Path(config_home) / "config.yaml"
-        if config_home
-        else Path.home() / ".omnigent" / "config.yaml"
+        Path(config_home) / "config.yaml" if config_home else default_config_dir() / "config.yaml"
     )
     if not path.exists():
         return None
@@ -2868,10 +2867,10 @@ def _copilot_provider(spec: AgentSpec) -> ProviderEntry | None:
         if entry is None:
             raise HarnessConfigurationError(
                 "The provider named by executor.auth is not configured. "
-                "Configure it under 'providers:' in ~/.omnigent/config.yaml "
+                "Configure it under 'providers:' in Omnigent's config.yaml "
                 "or update executor.auth.name, then retry.",
                 diagnostic=f"executor.auth references provider {auth.name!r}, which is not "
-                "configured under 'providers:' in ~/.omnigent/config.yaml.",
+                "configured under 'providers:' in Omnigent's config.yaml.",
             )
         if entry.kind != DATABRICKS_KIND and entry.kind not in COPILOT_COMPATIBLE_PROVIDER_KINDS:
             raise HarnessConfigurationError(
@@ -3004,7 +3003,7 @@ def _configure_copilot_compatible_provider(env: dict[str, str], provider: Provid
     if family_name is None or family is None:
         raise HarnessConfigurationError(
             "The Copilot harness needs a provider with an anthropic or openai endpoint. "
-            "Add one to the provider in ~/.omnigent/config.yaml and retry.",
+            "Add one to the provider in Omnigent's config.yaml and retry.",
             diagnostic=f"provider {provider.name!r} has no anthropic or openai family.",
         )
     model = model or family.default_model

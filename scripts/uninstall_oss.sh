@@ -131,9 +131,26 @@ if [ "$DESTRUCTIVE_FLAG" != true ]; then
   DRY_RUN=true
 fi
 
+# Omnigent's directory below an XDG base directory: $1 is the variable's value,
+# $2 the default below $HOME. Relative values are ignored, as in the spec.
+xdg_dir() {
+  case "$1" in
+    /*) printf '%s/omnigent\n' "$1" ;;
+    *) printf '%s/%s/omnigent\n' "$HOME" "$2" ;;
+  esac
+}
+
+# Same rule as omnigent/state_layout.py.
+uses_xdg_layout() {
+  [ -d "$(xdg_dir "${XDG_DATA_HOME:-}" .local/share)" ] ||
+    [ -f "$(xdg_dir "${XDG_CONFIG_HOME:-}" .config)/config.yaml" ]
+}
+
 state_home() {
   if [ -n "${OMNIGENT_DATA_DIR:-}" ]; then
     printf '%s\n' "$OMNIGENT_DATA_DIR"
+  elif uses_xdg_layout; then
+    xdg_dir "${XDG_DATA_HOME:-}" .local/share
   else
     printf '%s/.omnigent\n' "$HOME"
   fi
@@ -513,6 +530,8 @@ archive_path_for() {
   target="$1"
   if [ -n "${XDG_STATE_HOME:-}" ]; then
     backup_root="$XDG_STATE_HOME/omnigent-backups"
+  elif [ "${xdg_layout:-false}" = true ]; then
+    backup_root="$HOME/.local/state/omnigent-backups"
   else
     backup_root="$HOME/.omnigent-backups"
   fi
@@ -598,7 +617,16 @@ desktop_paths() {
 }
 
 purge_state() {
+  xdg_layout=false
+  if [ -z "${OMNIGENT_DATA_DIR:-}" ] && uses_xdg_layout; then
+    xdg_layout=true
+  fi
   remove_tree state "$(state_home)" ""
+  if [ "$xdg_layout" = true ]; then
+    remove_tree state "$(xdg_dir "${XDG_CONFIG_HOME:-}" .config)" ""
+    remove_tree state "$(xdg_dir "${XDG_STATE_HOME:-}" .local/state)" ""
+    remove_tree state "$(xdg_dir "${XDG_CACHE_HOME:-}" .cache)" ""
+  fi
   workspace="$HOME/omnigent"
   if [ -e "$workspace" ]; then
     if [ "$PURGE_WORKSPACE" = true ]; then

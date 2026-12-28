@@ -28,6 +28,8 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
+from omnigent.state_layout import cache_dir
+
 _logger = logging.getLogger(__name__)
 
 
@@ -80,17 +82,9 @@ def binary_identity(command: str | None) -> tuple[str, int, int] | None:
 CATALOG_STALE_AFTER_S = 3600.0
 
 
-def _data_dir() -> Path:
-    """Return the omnigent data dir (must stay in lock-step with
-    ``omnigent.host.local_server._local_data_dir`` /
-    ``omnigent.chat._omnigent_persistent_dir``).
-
-    :returns: ``$OMNIGENT_DATA_DIR`` when set, else ``~/.omnigent``.
-    """
-    value = os.environ.get("OMNIGENT_DATA_DIR")
-    if value:
-        return Path(value).expanduser()
-    return Path.home() / ".omnigent"
+def _cache_dir() -> Path:
+    """Return the directory the catalogs live under."""
+    return cache_dir()
 
 
 def catalog_path(harness: str, fingerprint: str) -> Path:
@@ -98,9 +92,9 @@ def catalog_path(harness: str, fingerprint: str) -> Path:
 
     :param harness: Canonical harness name, e.g. ``"claude-native"``.
     :param fingerprint: The launch-config fingerprint (:func:`fingerprint_of`).
-    :returns: ``<data-dir>/cache/model-catalogs/<harness>-<fingerprint>.json``.
+    :returns: ``<cache-dir>/model-catalogs/<harness>-<fingerprint>.json``.
     """
-    return _data_dir() / "cache" / "model-catalogs" / f"{harness}-{fingerprint}.json"
+    return _cache_dir() / "model-catalogs" / f"{harness}-{fingerprint}.json"
 
 
 def read_catalog(harness: str, fingerprint: str) -> list[dict[str, Any]] | None:

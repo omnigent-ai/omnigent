@@ -40,6 +40,7 @@ import keyring
 import keyring.errors
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.state_layout import default_config_dir
 
 # The subset of keyring exceptions that mean "this backend can't serve the
 # request" (locked / headless / no backend) — we fall back to the file
@@ -115,7 +116,7 @@ def _config_home() -> str:
     config_home = os.environ.get("OMNIGENT_CONFIG_HOME")
     if config_home:
         return config_home
-    return os.path.join(os.path.expanduser("~"), ".omnigent")
+    return str(default_config_dir())
 
 
 def _secrets_path() -> str:

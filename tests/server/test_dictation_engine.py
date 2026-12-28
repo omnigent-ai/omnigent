@@ -7,11 +7,17 @@ itself unless the extra and a model are installed (developer machines).
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
+from omnigent import state_layout
 from omnigent.server import dictation
+
+_FETCH_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "fetch-dictation-models.sh"
 
 
 @pytest.fixture(autouse=True)
@@ -58,6 +64,68 @@ def test_availability_with_models(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     monkeypatch.setattr(dictation.importlib.util, "find_spec", lambda name: object())
     _touch_asr_files(tmp_path)
     monkeypatch.setenv(dictation.MODEL_DIR_ENV, str(tmp_path))
+    assert dictation.engine_availability() == (True, None)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the fetch script needs bash")
+@pytest.mark.parametrize(
+    ("data_dir", "existing", "system", "expected"),
+    [
+        ("{home}/state", None, "Linux", "state"),
+        ("~/state", None, "Linux", "state"),
+        ("~", None, "Linux", "."),
+        (None, None, "Linux", ".local/share/omnigent"),
+        (None, ".omnigent", "Linux", ".omnigent"),
+        (None, ".omnigents", "Linux", ".omnigent"),
+        (None, None, "MINGW64_NT-10.0-26100", ".omnigent"),
+    ],
+)
+def test_fetch_script_and_server_use_the_same_data_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    data_dir: str | None,
+    existing: str | None,
+    system: str,
+    expected: str,
+) -> None:
+    """Models the script finds in place are the ones the server loads, without a download."""
+    monkeypatch.setattr(dictation.importlib.util, "find_spec", lambda name: object())
+    home = tmp_path / "home"
+    home.mkdir()
+    if existing is not None:
+        (home / existing).mkdir()
+    downloaders = tmp_path / "bin"
+    downloaders.mkdir()
+    for name in ("wget", "curl"):
+        (downloaders / name).write_text("#!/bin/sh\nexit 1\n")
+        (downloaders / name).chmod(0o755)
+    (downloaders / "uname").write_text(f"#!/bin/sh\necho {system}\n")
+    (downloaders / "uname").chmod(0o755)
+    monkeypatch.setattr(state_layout, "IS_POSIX", system == "Linux")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", f"{downloaders}{os.pathsep}{os.environ['PATH']}")
+    if data_dir is None:
+        monkeypatch.delenv("OMNIGENT_DATA_DIR", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_DATA_DIR", data_dir.format(home=home))
+    monkeypatch.delenv("OMNIGENT_DICTATION_MODEL_ROOT", raising=False)
+
+    # Read the server's choice first: the script creates the directory it picks.
+    asr, punct = dictation._asr_dir(), dictation._punct_dir()
+    assert asr == home / expected / "models" / "dictation" / "asr"
+
+    # The first run stops at the stubbed download, after creating its target directory.
+    script = ["bash", str(_FETCH_SCRIPT)]
+    subprocess.run(script, cwd=tmp_path, capture_output=True, check=False)
+    assert asr.parent.is_dir()
+
+    # With models in place it downloads nothing, and the server finds them.
+    asr.mkdir()
+    _touch_asr_files(asr)
+    punct.mkdir()
+    (punct / "model.onnx").touch()
+    result = subprocess.run(script, cwd=tmp_path, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
     assert dictation.engine_availability() == (True, None)
 
 

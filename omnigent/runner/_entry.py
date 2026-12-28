@@ -43,6 +43,7 @@ from omnigent.runner.transports.ws_tunnel.serve import (
     RunnerTunnelAuthRejectedError,
     _reset_recoverable_decline,
 )
+from omnigent.state_layout import default_config_dir
 from omnigent.util.event_loop_watchdog import monitor_event_loop
 from omnigent.util.threaded_auth import ThreadedAuth
 from omnigent.version import VERSION
@@ -352,7 +353,7 @@ def _runner_config_path() -> Path:
     config_home = os.environ.get(_RUNNER_CONFIG_HOME_ENV_VAR)
     if config_home:
         return Path(config_home).expanduser() / "config.yaml"
-    return Path.home() / ".omnigent" / "config.yaml"
+    return default_config_dir() / "config.yaml"
 
 
 def _runner_config_section() -> dict[str, object]:

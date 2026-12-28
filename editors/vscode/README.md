@@ -14,7 +14,7 @@ scope for now.
 ## How it works
 
 - On activation the extension discovers a locally running server via
-  `~/.omnigent/local_server.pid` and a `/health` probe (or uses `omnigent.serverUrl`
+  the CLI's `local_server.pid` and a `/health` probe (or uses `omnigent.serverUrl`
   when set to a localhost URL).
 - The Omnigent activity-bar view offers an **Open Omnigent** button. The
   **Omnigent: Open** command (`omnigent.open`) — also on the editor title bar and in the

@@ -167,12 +167,17 @@ def test_resolve_data_dir_uses_credentials_parent(monkeypatch: pytest.MonkeyPatc
     assert resolve_admin_list_path() == Path("/data/admins")
 
 
-def test_resolve_data_dir_defaults_to_home(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With no env, the data dir is ``~/.omnigent``."""
+@pytest.mark.parametrize("tree", [".omnigent", ".local/share/omnigent"])
+def test_resolve_data_dir_defaults_to_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tree: str
+) -> None:
+    """With no env, the data dir is the one the install already uses."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    (tmp_path / tree).mkdir(parents=True)
     monkeypatch.delenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", raising=False)
     monkeypatch.delenv("OMNIGENT_ADMIN_LIST_PATH", raising=False)
-    assert resolve_data_dir() == Path.home() / ".omnigent"
-    assert resolve_admin_list_path() == Path.home() / ".omnigent" / "admins"
+    assert resolve_data_dir() == tmp_path / tree
+    assert resolve_admin_list_path() == tmp_path / tree / "admins"
 
 
 def test_load_admin_list_binds_resolved_path(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -78,8 +78,8 @@ services:
       # in the same volume. Account rows and password hashes live in
       # PostgreSQL (the postgres-data volume), not here. The server
       # resolves its data dir from this path's parent (/data);
-      # empty/unset would fall back to /root/.omnigent/ inside the
-      # ephemeral container.
+      # empty/unset would fall back to /root/.local/share/omnigent
+      # inside the ephemeral container.
       OMNIGENT_ADMIN_CREDENTIALS_PATH: /data/admin-credentials
 
       # ── Auth ─────────────────────────────────────────

@@ -6,6 +6,7 @@ import io
 import sys
 
 import pytest
+from omnigent_ui_sdk.terminal import user_config_path
 from omnigent_ui_sdk.terminal._theme import DARK_THEME, LIGHT_THEME
 
 from omnigent.repl._theme_picker import (
@@ -192,6 +193,7 @@ def test_startup_picker_non_tty_defaults_to_light(
 ) -> None:
     """When stdin is not a tty, the picker skips interactive mode and uses light."""
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("OMNIGENT_CONFIG_HOME", raising=False)
     # Ensure stdin.isatty() returns False.
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     # Mock OSC 11 detection to return None (non-tty can't detect).
@@ -204,7 +206,7 @@ def test_startup_picker_non_tty_defaults_to_light(
     result = startup_theme_picker(out=out)
     assert result is LIGHT_THEME
     # Should have persisted the choice.
-    config = (tmp_path / ".omnigent" / "config.yaml").read_text(encoding="utf-8")
+    config = user_config_path().read_text(encoding="utf-8")
     assert "theme: light" in config
 
 
@@ -214,6 +216,7 @@ def test_startup_picker_non_tty_respects_dark_detection(
 ) -> None:
     """When OSC 11 detects dark on a non-tty, the picker selects dark."""
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("OMNIGENT_CONFIG_HOME", raising=False)
     monkeypatch.setattr("sys.stdin.isatty", lambda: False)
     monkeypatch.setattr(
         "omnigent.repl._theme_picker._detect_terminal_background",
@@ -223,7 +226,7 @@ def test_startup_picker_non_tty_respects_dark_detection(
     out = io.StringIO()
     result = startup_theme_picker(out=out)
     assert result is DARK_THEME
-    config = (tmp_path / ".omnigent" / "config.yaml").read_text(encoding="utf-8")
+    config = user_config_path().read_text(encoding="utf-8")
     assert "theme: dark" in config
 
 
@@ -233,6 +236,7 @@ def test_startup_picker_falls_back_without_unix_terminal_modules(
 ) -> None:
     """A Windows-style TTY without termios falls back instead of crashing."""
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.delenv("OMNIGENT_CONFIG_HOME", raising=False)
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("sys.stdout.isatty", lambda: True)
     monkeypatch.setitem(sys.modules, "termios", None)
@@ -243,5 +247,5 @@ def test_startup_picker_falls_back_without_unix_terminal_modules(
     # Both termios import sites were traversed safely. If either guard is
     # removed, this call raises ModuleNotFoundError before returning a theme.
     assert result is LIGHT_THEME
-    config = (tmp_path / ".omnigent" / "config.yaml").read_text(encoding="utf-8")
+    config = user_config_path().read_text(encoding="utf-8")
     assert "theme: light" in config

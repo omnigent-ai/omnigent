@@ -26,6 +26,10 @@ except ImportError:
 # deliberately replaces ambient state; subprocesses inherit the safe override.
 _TEST_OMNIGENT_DATA_DIR = Path(tempfile.mkdtemp(prefix="omnigent-pytest-")).resolve()
 os.environ["OMNIGENT_DATA_DIR"] = str(_TEST_OMNIGENT_DATA_DIR)
+# Tests that only fake HOME would otherwise follow the developer's own XDG
+# directories into the real home.
+for _test_env_name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+    os.environ.pop(_test_env_name, None)
 # Servers and runners booted by tests otherwise sweep the developer's live
 # harness root. Prefer /tmp for the AF_UNIX path-length limit; some sandboxes
 # only allow the default temp dir.

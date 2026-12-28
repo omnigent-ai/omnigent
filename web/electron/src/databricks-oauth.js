@@ -82,7 +82,7 @@ function isTrustedDatabricksOrigin(url) {
   }
 }
 
-// ── Token store (~/.omnigent, encrypted at rest via safeStorage) ─────────────
+// ── Token store (data directory, encrypted at rest via safeStorage) ──────────
 
 const tokenStore = createTokenStore({
   fileName: "databricks_oauth_tokens.json",

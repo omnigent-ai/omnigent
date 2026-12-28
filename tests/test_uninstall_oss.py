@@ -594,6 +594,37 @@ def test_uninstall_script_purge_namespaces_xdg_state_backups(tmp_path: Path) -> 
     assert Path(payload["backups"][0]).parent == state_home / "omnigent-backups"
 
 
+def test_uninstall_script_purge_removes_every_xdg_directory(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    trees = [
+        home / ".config" / "omnigent",
+        home / ".local" / "share" / "omnigent",
+        home / ".local" / "state" / "omnigent",
+        home / ".cache" / "omnigent",
+    ]
+    for tree in trees:
+        tree.mkdir(parents=True)
+        (tree / "file").write_text("x\n")
+        (tree.parent / "other-app").mkdir()
+    (trees[1] / "installation_id").write_text("install-123\n")
+
+    result = _run_uninstall(
+        home,
+        "state",
+        "--purge",
+        "--yes",
+        "--json",
+        path="/bin:/usr/bin",
+        env_updates={"OMNIGENT_DATA_DIR": "", "XDG_STATE_HOME": ""},
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert [tree for tree in trees if tree.exists()] == []
+    assert all((tree.parent / "other-app").is_dir() for tree in trees)
+    assert len(json.loads(result.stdout)["backups"]) == len(trees)
+    assert sorted(path.name for path in home.iterdir()) == [".cache", ".config", ".local"]
+
+
 def test_uninstall_script_keeps_state_when_zstd_backup_tar_fails(tmp_path: Path) -> None:
     home = tmp_path / "home"
     state = home / ".omnigent"

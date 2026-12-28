@@ -176,7 +176,7 @@ def _resolve_provider_config() -> CopilotProviderConfig | None:
     if provider_type not in ("anthropic", "openai") or auth_command is None:
         raise RuntimeError(
             "Copilot is configured for a model provider, but its type or credential is "
-            "missing; check the provider in ~/.omnigent/config.yaml and retry"
+            "missing; check the provider in Omnigent's config.yaml and retry"
         )
     return CopilotProviderConfig(
         type=provider_type,

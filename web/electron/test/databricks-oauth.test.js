@@ -40,6 +40,8 @@ const { isTransientRenewalError, IP_ACL_BLOCKED } = require("../src/databricks-a
 let tmpHome;
 beforeEach(() => {
   tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "omni-oauth-"));
+  for (const name of ["XDG_CONFIG_HOME", "XDG_DATA_HOME"])
+    Reflect.deleteProperty(process.env, name);
   mock.method(os, "homedir", () => tmpHome);
 });
 afterEach(() => {

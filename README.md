@@ -271,7 +271,7 @@ history, credentials, and projects:
 omnigent uninstall --yes
 ```
 
-To also remove Omnigent state under `~/.omnigent`, pass `--purge`; Omnigent
+To also remove Omnigent's [state directories](docs/DATA_DIR_LAYOUT.md), pass `--purge`; Omnigent
 backs it up outside the target before deletion. Your `~/omnigent` workspace is
 kept unless you explicitly add `--purge-workspace`.
 
@@ -519,7 +519,7 @@ characters. The setting applies after the local Omnigent server restarts, both
 to new sessions and to later agent-initiated renames through `sys_session_rename`.
 Agent proposals are formatted using the same title requirements; if formatting
 fails, the existing title is preserved. Manual renames remain unchanged.
-For longer instructions, edit `~/.omnigent/config.yaml` directly and use a YAML
+For longer instructions, edit `~/.config/omnigent/config.yaml` (`~/.omnigent/config.yaml` on older installs) directly and use a YAML
 block scalar:
 
 ```yaml
@@ -555,7 +555,7 @@ runs the session.
 
 By default, Claude Code and Codex sessions that Omnigent launches load the same
 MCP servers as the CLI on its own. To restrict inherited file-configured servers to Omnigent's tools plus
-servers you name (within the limits below), add this to `~/.omnigent/config.yaml`:
+servers you name (within the limits below), add this to `~/.config/omnigent/config.yaml` (`~/.omnigent/config.yaml` on older installs):
 
 ```yaml
 mcp:

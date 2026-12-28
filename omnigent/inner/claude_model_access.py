@@ -28,6 +28,7 @@ from omnigent.databricks_ai_gateway import (
     is_ug_route,
     with_gateway_attribution_pairs,
 )
+from omnigent.state_layout import default_config_dir
 from omnigent.telemetry.surface import harness_client_surface
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 
@@ -931,8 +932,8 @@ def resolve_claude_model_access(
         Path.home() / ".cache/omnigent-egress",
         Path.home() / ".omnigent/config.yaml",
         Path.home() / ".omnigent/secrets.json",
-        Path(env.get("OMNIGENT_CONFIG_HOME") or (Path.home() / ".omnigent")) / "config.yaml",
-        Path(env.get("OMNIGENT_CONFIG_HOME") or (Path.home() / ".omnigent")) / "secrets.json",
+        Path(env.get("OMNIGENT_CONFIG_HOME") or default_config_dir()) / "config.yaml",
+        Path(env.get("OMNIGENT_CONFIG_HOME") or default_config_dir()) / "secrets.json",
         *source_paths,
     )
     if credential is not None:

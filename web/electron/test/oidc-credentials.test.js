@@ -31,6 +31,10 @@ const SERVER = "https://omni.example";
 let tmpHome;
 beforeEach(() => {
   tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "omni-oidc-"));
+  // An existing ~/.omnigent selects that directory unless an XDG install exists.
+  fs.mkdirSync(path.join(tmpHome, ".omnigent"));
+  for (const name of ["XDG_CONFIG_HOME", "XDG_DATA_HOME"])
+    Reflect.deleteProperty(process.env, name);
   mock.method(os, "homedir", () => tmpHome);
   mock.method(console, "log", () => {});
   mock.method(console, "warn", () => {});

@@ -527,7 +527,7 @@ def _real_runner_log(work: Path) -> str:
     """Text of the runner's real process-log file.
 
     The runner reconfigures logging to its own timestamped file under
-    ``$HOME/.omnigent/logs/runner/`` (not its captured stdout/stderr), so the
+    ``$OMNIGENT_DATA_DIR/logs/runner/`` (not its captured stdout/stderr), so the
     subprocess ``runner.log`` handle stays empty. Read the newest such file so
     the launch-failure signature and any hang are actually observable.
     """

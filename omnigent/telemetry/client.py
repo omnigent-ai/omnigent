@@ -78,6 +78,7 @@ from typing import TYPE_CHECKING, TypedDict, cast
 if TYPE_CHECKING:
     from _typeshed import DataclassInstance
 
+from omnigent.state_layout import default_config_dir
 from omnigent.telemetry.environment import is_disabled_by_env
 from omnigent.version import VERSION
 
@@ -229,7 +230,7 @@ def _config_telemetry_disabled() -> bool:
         if config_home:
             config_path = Path(config_home) / "config.yaml"
         else:
-            config_path = Path.home() / ".omnigent" / "config.yaml"
+            config_path = default_config_dir() / "config.yaml"
         if not config_path.exists():
             return False
         # Read raw text and match `telemetry: false` directly to avoid

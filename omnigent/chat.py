@@ -97,6 +97,7 @@ from omnigent.spec import load as load_spec
 from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
 from omnigent.spec.parser import discover_host_skills
 from omnigent.spec.types import AgentSpec, SkillSpec
+from omnigent.state_layout import data_dir
 from omnigent.util.server_url import display_server_url
 
 if TYPE_CHECKING:
@@ -4030,8 +4031,7 @@ def _omnigent_persistent_dir() -> Path:
         guaranteed to exist along with the ``artifacts/``
         subdir.
     """
-    override = os.environ.get("OMNIGENT_DATA_DIR")
-    ap_dir = Path(override).expanduser() if override else Path.home() / ".omnigent"
+    ap_dir = data_dir()
     ap_dir.mkdir(parents=True, exist_ok=True)
     (ap_dir / "artifacts").mkdir(exist_ok=True)
     return ap_dir

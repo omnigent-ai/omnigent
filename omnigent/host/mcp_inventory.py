@@ -29,14 +29,15 @@ from omnigent.spec.skill_sources import (
     _plugin_install_paths,
     _read_json,
 )
+from omnigent.state_layout import default_data_dir
 
 _logger = logging.getLogger(__name__)
 
 MCP_INVENTORY_CACHE_TTL_SECONDS = 60.0
 # Omnigent injects its own relay under this name; it is not user config.
 OMNIGENT_RELAY_SERVER = "omnigent"
-#: Where a host-side sign-in manager reports per-server account state (under ``$HOME``).
-MCP_AUTH_STATUS_RELPATH = Path(".omnigent") / "mcp-auth-status.json"
+#: File in the data directory where a host-side sign-in manager reports per-server account state.
+MCP_AUTH_STATUS_FILENAME = "mcp-auth-status.json"
 #: Absolute path to use instead, for a deployment whose ``$HOME`` is read-only or
 #: sandboxed and whose sign-in manager must write somewhere else.
 MCP_AUTH_STATUS_ENV = "OMNIGENT_MCP_AUTH_STATUS_FILE"
@@ -292,7 +293,11 @@ def auth_status_path(home: Path) -> Path:
     process's working directory; deployments should set an absolute one.
     """
     override = os.environ.get(MCP_AUTH_STATUS_ENV)
-    return Path(override).expanduser() if override else home / MCP_AUTH_STATUS_RELPATH
+    if override:
+        return Path(override).expanduser()
+    # External tools write this file and only know ~/.omnigent, so an existing report there wins.
+    legacy = home / ".omnigent" / MCP_AUTH_STATUS_FILENAME
+    return legacy if legacy.is_file() else default_data_dir(home=home) / MCP_AUTH_STATUS_FILENAME
 
 
 def _read_auth_status(path: Path) -> Mapping[str, object] | None:

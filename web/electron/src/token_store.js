@@ -1,4 +1,4 @@
-// Per-origin credential files under ~/.omnigent, encrypted at rest via
+// Per-origin credential files in the default data dir, encrypted at rest via
 // safeStorage. Each sign-in kind gets its own file, NOT the CLI's
 // auth_tokens.json: the shapes differ and mixing them would confuse its readers.
 
@@ -6,8 +6,9 @@
 
 const fs = require("node:fs");
 const path = require("node:path");
-const os = require("node:os");
 const { safeStorage } = require("electron");
+
+const { defaultDataDir } = require("./state_layout");
 
 function storeKey(origin) {
   return String(origin).replace(/\/+$/, "");
@@ -15,11 +16,11 @@ function storeKey(origin) {
 
 /**
  * @param {{ fileName: string, label: string }} options `fileName` under
- *   `~/.omnigent`; `label` names the credentials in the plaintext warning.
+ *   the data dir; `label` names the credentials in the plaintext warning.
  */
 function createTokenStore({ fileName, label }) {
   // Resolved per call so tests (and a changed HOME) see the current home dir.
-  const storePath = () => path.join(os.homedir(), ".omnigent", fileName);
+  const storePath = () => path.join(defaultDataDir(), fileName);
 
   function readStore() {
     try {

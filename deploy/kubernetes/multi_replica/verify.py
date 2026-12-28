@@ -523,7 +523,7 @@ async def verify(args) -> None:
                 await command(
                     "docker",
                     "cp",
-                    f"{container}:/root/.omnigent/logs",
+                    f"{container}:/root/.local/state/omnigent/logs",
                     str(args.output / "client-logs"),
                 )
             try:
