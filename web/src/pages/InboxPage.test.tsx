@@ -1876,15 +1876,14 @@ describe("agent suggestions", () => {
 
       await waitFor(() => expect(sessionsApi.postEvent).toHaveBeenCalledTimes(2));
       const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
-      const stableId = (call: typeof first) =>
-        (call![1] as { data: { stable_id: string } }).data.stable_id;
+      const stableId = (call: typeof first) => (call![1].data as Record<string, unknown>).stable_id;
       expect(stableId(second)).not.toEqual(stableId(first));
     });
 
     it("explains a source session that is gone and keeps the card", async () => {
       const update = vi.fn().mockResolvedValue(true);
       vi.mocked(sessionsApi.postEvent).mockRejectedValueOnce(
-        new sessionsApi.ApiError("Session not found", 404),
+        new sessionsApi.ApiError("Session not found", 404, null),
       );
       stub({ items: [replyItem()], update });
       renderPage();
