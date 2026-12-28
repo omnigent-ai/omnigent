@@ -109,8 +109,8 @@ def managed_wake(
 
     async def fake_launch(*_args: object, **kwargs: object) -> object:
         events.append("launch")
-        if "original_project_id" in kwargs:
-            events.append(f"original_project_id={kwargs['original_project_id']}")
+        if "original_launch" in kwargs:
+            events.append("original_launch")
         return sessions_module._HostLaunchAttempt(runner_id="runner_woken")
 
     async def fake_wait(*_args: object, **_kwargs: object) -> object:
@@ -238,7 +238,7 @@ async def test_matching_key_wakes_and_launches_runner_before_ready(
     assert "slice_key_enabled=True" in events, events
     # With Factory off, the wake neither reads the session's project nor passes it on.
     assert not any("FROM projects" in statement for statement in statements)
-    assert not any(event.startswith("original_project_id=") for event in events), events
+    assert "original_launch" not in events, events
 
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)

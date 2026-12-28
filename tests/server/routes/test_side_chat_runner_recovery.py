@@ -132,10 +132,11 @@ async def test_side_chat_binding_unchanged_when_source_runner_unavailable(
     assert saved is not None and saved.runner_id == "runner-exited"
 
 
+@pytest.mark.parametrize("exited_runner", [False, True], ids=["unbound", "exited-runner"])
 async def test_side_chat_rejoin_after_cleanup_archive_stays_unbound(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, exited_runner: bool
 ) -> None:
-    """Cleanup archiving an unbound side chat refuses its rejoin onto the source's runner."""
+    """Cleanup archiving a side chat refuses its rejoin onto the source's runner."""
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.share_provider import SqlProjectShareProvider
     from omnigent.server.project_session_cleanup import runner_binding_project
@@ -159,7 +160,8 @@ async def test_side_chat_rejoin_after_cleanup_archive_stays_unbound(
         factory, conversation, refuse_missing=True, read_project=read_project
     )
     source, side = _source_and_side_chat(store, db_uri)
-    store.clear_runner_id(side.id)
+    if not exited_runner:
+        store.clear_runner_id(side.id)
     assert store.set_conversation_project(side.id, project_id)
     rejoining = store.get_conversation(side.id)
     assert rejoining is not None and runner_binding_project(factory, rejoining) == project_id
@@ -178,7 +180,9 @@ async def test_side_chat_rejoin_after_cleanup_archive_stays_unbound(
 
     assert client is None
     saved = store.get_conversation(side.id)
-    assert saved is not None and saved.archived and saved.runner_id is None
+    assert saved is not None and saved.archived
+    # A side chat still on its exited runner keeps it; the swap is refused.
+    assert saved.runner_id == ("runner-exited" if exited_runner else None)
 
 
 @pytest.mark.parametrize(

@@ -1099,6 +1099,57 @@ async def test_pinned_recreation_refusal_after_binding_preserves_the_winner(
             _session_sandbox_status_cache.pop(env.conv.id, None)
 
 
+async def test_recreation_binds_no_runner_to_a_session_cleanup_unfiled(
+    sqlite_db_uri: str,
+) -> None:
+    """A wake's sandbox recreation binds only under the filing the wake started from."""
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.factory.share_provider import SqlProjectShareProvider
+    from omnigent.server.project_session_cleanup import runner_binding_project
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    async with wake_environment(
+        sqlite_db_uri, resumable=True, provider_factory=_ProvisionBarrierProvider
+    ) as env:
+        env.stop_host()
+        provider = env.provider
+        assert isinstance(provider, _ProvisionBarrierProvider)
+        projects = SqlAlchemyProjectStore(sqlite_db_uri)
+        factory = FactoryRuntime(
+            sqlite_db_uri,
+            enabled_for=lambda _owner: True,
+            may_be_enabled=lambda: True,
+            access_provider=SqlProjectShareProvider(sqlite_db_uri),
+            conversation_store=env.store,
+            project_store=projects,
+        )
+        project_id = uuid4().hex
+        projects.create(project_id, "Board", None)
+        factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
+        # Wired as the app wires it.
+        env.store.runner_binding_project = lambda member, read_project: runner_binding_project(
+            factory, member, refuse_missing=True, read_project=read_project
+        )
+        env.state.factory = factory
+        assert env.store.set_conversation_project(env.conv.id, project_id)
+        env.conv = env.session()
+        provider.block_provision = True
+        task = asyncio.create_task(_start(env, "background"))
+        try:
+            # The sandbox is gone; cleanup unfiles the session while its recreation provisions.
+            assert await asyncio.to_thread(provider.entered.wait, 5)
+            assert env.store.set_conversation_project(env.conv.id, None)
+            provider.release.set()
+            await asyncio.wait_for(task, 10)
+        finally:
+            provider.release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            factory.close()
+        assert len(provider.allocations) == 2
+        assert env.session().runner_id is None
+        assert all(not peer.started for peer in env.peers)
+
+
 @pytest.mark.parametrize("profiled", [False, True], ids=["unprofiled", "profiled"])
 @pytest.mark.parametrize("resumable", [False, True], ids=["recreate", "resume-gone"])
 @pytest.mark.parametrize("mutation", ["move", "delete", "unchanged"])

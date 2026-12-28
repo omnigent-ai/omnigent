@@ -6035,6 +6035,7 @@ async def test_recovery_binding_is_durable_before_host_receives_launch(
         "relaunch-cleanup",
         "relaunch-unfiled",
         "relaunch-original",
+        "relaunch-refreshed",
     ],
 )
 async def test_runner_bind_sites_refuse_sessions_cleanup_fenced(
@@ -6106,10 +6107,16 @@ async def test_runner_bind_sites_refuse_sessions_cleanup_fenced(
                 store.update_conversation(session_id, archived=True)
                 certificate = project_cleanup_certificate(project_id, "fingerprint")
                 store.set_labels(session_id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: certificate})
+            filed = store.get_conversation(session_id) if session_id else None
             if change == "original":
                 # The wake re-read the session after cleanup unfiled it.
                 assert store.set_conversation_project(session_id, None)
             launched = store.get_conversation(session_id) if session_id else None
+            if change == "refreshed":
+                # Cleanup archives it after the relaunch read it, before the relaunch's refresh.
+                assert store.archive_conversation_if_project(
+                    session_id, expected_project_id=project_id
+                )
             changed = False
             bind_project_reads: list[str] = []
 
@@ -6151,7 +6158,7 @@ async def test_runner_bind_sites_refuse_sessions_cleanup_fenced(
                 if launch == "relaunch":
                     registry = app.state.host_registry
                     assert launched is not None
-                    options = {"original_project_id": project_id} if change == "original" else {}
+                    options = {"original_launch": filed} if change == "original" else {}
                     attempt = await _launch_runner_on_host(
                         launched, store, registry, registry.get(_HOST_ID), **options
                     )
@@ -6159,6 +6166,8 @@ async def test_runner_bind_sites_refuse_sessions_cleanup_fenced(
                     assert len(bind_project_reads) == 1
                     current = store.get_conversation(session_id)
                     assert current is not None and current.runner_id == "old-generation"
+                    # No launch frame reached the host.
+                    assert not responder.done()
                     return
                 body: dict[str, Any] = {"workspace": _WORKSPACE}
                 if launch == "inline":
