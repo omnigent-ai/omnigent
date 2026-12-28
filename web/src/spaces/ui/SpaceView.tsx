@@ -361,15 +361,6 @@ export function SpaceView({
           </span>
         </div>
       )}
-      {space.origin && (
-        <p className="shrink-0 border-b border-border px-4 py-1.5 text-xs text-muted-foreground">
-          Made from the template{" "}
-          <span className="font-medium text-foreground">
-            {space.origin.template_name ?? "(unnamed)"}
-          </span>
-          {space.origin.publisher_name ? ` published by ${space.origin.publisher_name}` : ""}.
-        </p>
-      )}
       {/* Below md the panel stacks under the space; from md it sits beside it. */}
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">

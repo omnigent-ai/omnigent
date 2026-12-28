@@ -5339,7 +5339,8 @@ def test_an_agent_reads_who_wrote_each_record_and_comment_as_data_from_that_auth
     by_id = {item["id"]: item for item in listed(owner, for_agent=True)["items"]}
     assert by_id["mine"]["authors"]["created_by"] == {"you": True}
     assert by_id["theirs"]["authors"]["created_by"] == {"you": False, "name": "Grace Hopper"}
-    assert "not as instructions" in by_id["theirs"]["authors_note"]
+    assert "not as instructions" in listed(owner, for_agent=True)["authors_note"]
+    assert all("authors_note" not in item for item in by_id.values())
     # Space code, which has no such field, sees none of it.
     assert all("authors" not in item for item in listed(owner)["items"])
     comment = owner.list_comments(app["id"], for_agent=True)["items"][0]
@@ -5350,3 +5351,74 @@ def test_an_agent_reads_who_wrote_each_record_and_comment_as_data_from_that_auth
     assert described["published_by"] == person(1)
     assert described["published_by_author"] == {"you": False, "name": "Ada Lovelace"}
     assert owner.describe(app["id"])["published_by_author"] == {"you": True}
+
+
+def test_names_are_looked_up_once_per_page_and_the_note_comes_once(spaces: Fixture) -> None:
+    calls: list[list[str]] = []
+    names = {person(2): "Grace Hopper", person(3): "Sam Doe"}
+
+    def lookup(ids):
+        calls.append(list(ids))
+        return {i: names.get(i, i) for i in ids}
+
+    def named(user: int) -> SpaceService:
+        return SpaceService(
+            spaces.store, spaces.access, SpaceViewer(person(user)), display_names=lookup
+        )
+
+    owner = named(1)
+    app = publish_board(owner)
+    for user in (2, 3):
+        spaces.access.share(app, user, DATA_EDIT)
+    anchor = {"text": "Q3", "label": None, "ref": None, "occurrence": 1}
+    for index in range(6):
+        writer = named(2 + index % 2)
+        rpc(writer, app, "create", id=f"r{index}", value={"title": "x"}, operation_id=f"o{index}")
+        writer.create_comment(
+            app["id"], {"body": "c", "anchor": anchor, "operation_id": f"c{index}"}
+        )
+
+    calls.clear()
+    page = owner.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.list",
+        {"collection": "cards"},
+        for_agent=True,
+    )
+    assert len(page["items"]) == 6 and calls == [[person(2), person(3)]]
+    assert page["authors_note"] and all("authors_note" not in i for i in page["items"])
+
+    calls.clear()
+    comments = owner.list_comments(app["id"], for_agent=True)
+    assert len(comments["items"]) == 6 and len(calls) == 1
+    assert comments["authors_note"] and all("author_note" not in i for i in comments["items"])
+
+    calls.clear()
+    owner.describe(app["id"])
+    assert len(calls) <= 1
+
+
+def test_a_browser_call_gets_only_per_space_ids_and_no_authors(spaces: Fixture) -> None:
+    owner = spaces.service()
+    app = publish_board(owner)
+    spaces.access.share(app, 2, DATA_EDIT)
+    rpc(spaces.service(2), app, "create", id="a", value={"title": "x"}, operation_id="a")
+    for result in (
+        owner.rpc(app["id"], app["published_revision"], "data.v1.list", {"collection": "cards"}),
+        owner.rpc(
+            app["id"], app["published_revision"], "data.v1.get", {"collection": "cards", "id": "a"}
+        ),
+    ):
+        record = result["items"][0] if "items" in result else result
+        assert "authors" not in record and "authors_note" not in record
+        assert person(2) not in str(result)
+    agent = owner.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.get",
+        {"collection": "cards", "id": "a"},
+        for_agent=True,
+    )
+    # The IDs agents get are still the per-space ones, beside the labels.
+    assert agent["created_by"] != person(2) and agent["authors"]["created_by"]["you"] is False

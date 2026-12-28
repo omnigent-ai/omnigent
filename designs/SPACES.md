@@ -500,7 +500,7 @@ outside `code/` is read for a template.
 A space made from a template records its origin when it is created: the template's ID and
 revision, its name, and who published it. The publisher is the actor the store recorded for the
 template's publication, never a field of the revision, which its author writes. A copy of such
-a space keeps the origin. The space's page shows it, and `sys_space_describe` returns it as
+a space keeps the origin. The space's details dialog shows it, and `sys_space_describe` returns it as
 `origin`. A space made before the name and publisher were recorded has only the IDs, and those
 fields read as null.
 

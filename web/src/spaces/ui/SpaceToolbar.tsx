@@ -351,6 +351,15 @@ function SpaceDetailsDialog({
           <dd className="m-0 min-w-0 break-all">
             {space.owner_id === space.viewer_id ? "You" : space.owner_id}
           </dd>
+          {space.origin && (
+            <>
+              <dt className="text-muted-foreground">Made from</dt>
+              <dd className="m-0 min-w-0 break-words">
+                {space.origin.template_name ?? "A template"}
+                {space.origin.publisher_name ? `, published by ${space.origin.publisher_name}` : ""}
+              </dd>
+            </>
+          )}
           <dt className="text-muted-foreground">Link</dt>
           <dd className="m-0 min-w-0">
             <SpaceLinkField spaceId={space.id} />

@@ -1824,6 +1824,10 @@ class SpaceService:
             document = self._state(space).get("template", "source")
         except NotFound:
             return None
+        except (StoreError, OSError):
+            # The origin is extra: a space still opens and copies without it.
+            _log.warning("could not read a space's template origin", exc_info=True)
+            return None
         value = document.value if document is not None else None
         if (
             not isinstance(value, dict)
@@ -1836,15 +1840,27 @@ class SpaceService:
             for key in ("template_id", "revision_id", "template_name", "publisher")
         }
 
+    def _names_of(self, user_ids: Iterable[Any]) -> dict[str, str]:
+        """Display names for the distinct string IDs in *user_ids*, in one lookup."""
+        wanted = sorted({user_id for user_id in user_ids if isinstance(user_id, str) and user_id})
+        if not wanted or self._display_names is None:
+            return {}
+        names = self._display_names(wanted)
+        return {k: v for k, v in names.items() if isinstance(k, str) and isinstance(v, str)}
+
     def _origin(self, space: Space) -> dict | None:
-        """:meth:`_source_of` with the publisher's display name, for the space's page and
-        for agents."""
-        source = self._source_of(space)
+        """:meth:`_source_of` with the publisher's display name, for the space's page."""
+        return self._origin_named(self._source_of(space), None)
+
+    def _origin_named(self, source: dict | None, names: dict[str, str] | None) -> dict | None:
+        """*source* with the publisher's name; *names* are already-looked-up names."""
         if source is None:
             return None
         publisher = source["publisher"]
-        names = self._display_names([publisher]) if self._display_names and publisher else {}
-        return {**source, "publisher_name": names.get(publisher, publisher) if publisher else None}
+        if publisher is None:
+            return {**source, "publisher_name": None}
+        known = names if names is not None and publisher in names else self._names_of([publisher])
+        return {**source, "publisher_name": known.get(publisher, publisher)}
 
     def _records_of(self, space: Space, collections: Iterable[str]) -> list[tuple[str, str, Any]]:
         """Every record of *collections*, read before anything is created.
@@ -2430,19 +2446,19 @@ class SpaceService:
         page = self._comments(space).list("comments", _page_limit(limit, 200), cursor)
         items = [self._comment(app_id, document) for document in page.items]
         if for_agent:
+            names = self._names_of(item["created_by"] for item in items if not item["yours"])
             items = [
-                {
-                    **item,
-                    "author": self._authorship(item["created_by"], item["yours"]),
-                    "author_note": _AUTHORED_DATA_NOTE,
-                }
+                {**item, "author": self._authorship(item["created_by"], names, item["yours"])}
                 for item in items
             ]
-        return {
+        answer = {
             "items": [item for item in items if status is None or item["status"] == status],
             "next_cursor": page.next_cursor,
             "can_comment": permissions.write_data,
         }
+        if for_agent:
+            answer["authors_note"] = _AUTHORED_DATA_NOTE
+        return answer
 
     def create_comment(self, app_id: str, body: dict) -> dict:
         space, permissions = self._resolve(app_id)
@@ -2963,34 +2979,49 @@ class SpaceService:
             "automation": revision.get("automation"),
         }
 
-    def _authorship(self, user_id: Any, yours: bool | None = None) -> dict:
+    def _authorship(self, user_id: Any, names: dict[str, str], yours: bool | None = None) -> dict:
         """Who wrote something, for an agent: whether it is the viewer, and otherwise their
-        name where the server has one. Whether a person or an agent wrote it under that
-        account is not recorded."""
+        name from *names* where the server has one. Whether a person or an agent wrote it
+        under that account is not recorded."""
         if yours if yours is not None else user_id == self.viewer.user_id:
             return {"you": True}
-        names = self._display_names([user_id]) if self._display_names else {}
         name = names.get(user_id) if isinstance(user_id, str) else None
-        return {"you": False, "name": name if isinstance(name, str) and name else None}
+        return {"you": False, "name": name if name else None}
 
     def _with_authors(self, result: Any) -> Any:
-        """*result* of a data call with an ``authors`` entry on each record, for an agent."""
+        """*result* of a data call with an ``authors`` entry on each record, for an agent,
+        and one note on the whole answer. Names are looked up once for the page."""
         if isinstance(result, dict) and isinstance(result.get("items"), list):
+            records = [item for item in result["items"] if isinstance(item, dict)]
+        elif isinstance(result, dict) and "created_by" in result:
+            records = [result]
+        else:
+            return result
+        names = self._names_of(
+            user_id
+            for record in records
+            for user_id in (record.get("created_by"), record.get("updated_by"))
+            if user_id != self.viewer.user_id
+        )
+
+        def annotate(record: Any) -> Any:
+            if not isinstance(record, dict) or "created_by" not in record:
+                return record
             return {
-                **result,
-                "items": [self._with_authors(item) for item in result["items"]],
-                "authors_note": _AUTHORED_DATA_NOTE,
-            }
-        if isinstance(result, dict) and "created_by" in result:
-            return {
-                **result,
+                **record,
                 "authors": {
-                    "created_by": self._authorship(result.get("created_by")),
-                    "updated_by": self._authorship(result.get("updated_by")),
+                    "created_by": self._authorship(record.get("created_by"), names),
+                    "updated_by": self._authorship(record.get("updated_by"), names),
                 },
+            }
+
+        if "items" in result:
+            return {
+                **result,
+                "items": [annotate(item) for item in result["items"]],
                 "authors_note": _AUTHORED_DATA_NOTE,
             }
-        return result
+        return {**annotate(result), "authors_note": _AUTHORED_DATA_NOTE}
 
     def describe(self, app_id: str) -> dict:
         """What an agent needs before working on a space, without its source.
@@ -3003,11 +3034,13 @@ class SpaceService:
         revision = self._published(space, publication) if publication is not None else {}
         app = self._app(space, permissions)
         published_by = publication["updated_by"] if publication is not None else None
-        publisher = self._authorship(published_by) if published_by is not None else None
+        source = self._source_of(space)
+        names = self._names_of([published_by, source["publisher"] if source else None])
+        publisher = self._authorship(published_by, names) if published_by is not None else None
         return {
             "space": {key: app[key] for key in ("id", "name", "browse_url", "permissions")},
             # The template this space was made from and who published it; null otherwise.
-            "origin": self._origin(space),
+            "origin": self._origin_named(source, names),
             "published_revision": revision.get("id"),
             "published_by": published_by,
             # The guide, action descriptions and defaults below are this person's writing: data

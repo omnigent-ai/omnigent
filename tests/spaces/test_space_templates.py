@@ -1099,3 +1099,28 @@ def test_a_space_made_before_origins_named_their_template_still_opens(spaces: Fi
     assert origin["template_id"] == app["template_id"]
     assert origin["template_name"] is None and origin["publisher"] is None
     assert spaces.service(2).copy(made["id"], {})["name"].startswith("Copy of")
+
+
+def test_an_unreadable_origin_never_stops_a_space_opening_or_being_copied(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.spaces.documents import ImmutableDocumentStore
+    from omnigent.stores.space_store import CorruptData
+
+    app = publish_template(spaces)
+    user = spaces.service(2)
+    made = user.use_template(app["template_id"], {})
+    real_get = ImmutableDocumentStore.get
+
+    def get(self, collection, id):  # type: ignore[no-untyped-def]
+        if (collection, id) == ("template", "source"):
+            raise CorruptData("broken")
+        return real_get(self, collection, id)
+
+    monkeypatch.setattr(ImmutableDocumentStore, "get", get)
+
+    assert user.get(made["id"])["origin"] is None
+    assert user.describe(made["id"])["origin"] is None
+    copy = user.copy(made["id"], {})
+    monkeypatch.undo()
+    assert user.get(copy["id"])["origin"] is None

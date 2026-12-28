@@ -91,30 +91,6 @@ afterEach(() => {
   resetSpaceRailRequests();
 });
 
-describe("where a space came from", () => {
-  it("names the template and its publisher above the space", () => {
-    renderView({
-      ...BOARD,
-      origin: { template_id: "t1", template_name: "Course planner", publisher_name: "Ada" },
-    });
-    expect(screen.getByText(/Made from the template/)).toHaveTextContent(
-      "Made from the template Course planner published by Ada.",
-    );
-  });
-
-  it("says nothing for a space that was not made from one, or an older record", () => {
-    renderView({ ...BOARD, origin: null });
-    expect(screen.queryByText(/Made from the template/)).toBeNull();
-    renderView({
-      ...BOARD,
-      origin: { template_id: "t1", template_name: null, publisher_name: null },
-    });
-    expect(screen.getByText(/Made from the template/)).toHaveTextContent(
-      "Made from the template (unnamed).",
-    );
-  });
-});
-
 describe("a space whose frame is kept when the viewer leaves", () => {
   let uninstall: () => void;
   beforeEach(() => {

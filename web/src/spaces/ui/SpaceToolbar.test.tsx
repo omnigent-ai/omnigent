@@ -135,6 +135,20 @@ describe("Share and the ⋯ menu", () => {
     });
   }
 
+  it("names the template in the details of a space made from one", async () => {
+    const made = spaceFixture({
+      id: "made",
+      name: "My course",
+      origin: { template_id: "t1", template_name: "Course planner", publisher_name: "Ada" },
+    });
+    renderWithSpaces(<SpaceActions space={made} onDeleted={vi.fn()} shareInMenu={false} />);
+    openMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Space details" }));
+    const details = await screen.findByRole("dialog", { name: "Space details" });
+    expect(within(details).getByText("Made from")).toBeInTheDocument();
+    expect(within(details).getByText("Course planner, published by Ada")).toBeInTheDocument();
+  });
+
   it("offers Share, details and Delete to managers", async () => {
     renderWithSpaces(<SpaceActions space={BOARD} onDeleted={vi.fn()} shareInMenu={false} />);
 
