@@ -693,6 +693,9 @@ def test_a_cold_offer_check_reads_the_project_and_its_lead_once(
     "harness,configured,running,configuration_source,split_database",
     [
         pytest.param("claude-native", "auto", "plan", "role", False, id="shared-races"),
+        pytest.param(
+            "codex-native", "approve-for-me", "read-only", "role", False, id="codex-races"
+        ),
         pytest.param("claude-native", "auto", "plan", "role", True, id="split-races"),
         pytest.param("claude-native", "default", "auto", "absent", False, id="no-record"),
         pytest.param(
@@ -826,7 +829,9 @@ async def test_role_init_reapplies_saved_mode(
         assert not any(is_write_statement(sql) for sql in statements)
 
         changed = (
-            "ask-for-approval"
+            "read-only"
+            if harness == "codex-native" and configured == "approve-for-me"
+            else "ask-for-approval"
             if harness == "codex-native"
             else "auto"
             if configured == "default"
@@ -852,36 +857,49 @@ async def test_role_init_reapplies_saved_mode(
         )
         assert {key: saved.labels.get(key) for key in live_labels} == live_labels
 
-        if configured != "auto":
+        if configured not in {"auto", "approve-for-me"}:
             return
+        middle = "default" if harness == "claude-native" else "ask-for-approval"
+        conflict_key = launch_key if harness == "claude-native" else ROLE_PERMISSION_MODE_LABEL_KEY
 
-        for phase in ("earlier-manual-init", "concurrent-init", "args-only-picker", "split-heals"):
+        for phase in (
+            "earlier-manual-init",
+            "later-auto-init",
+            "concurrent-init",
+            "args-only-picker",
+            "split-heals",
+        ):
             identities.update_identity(
                 project_id,
                 role.id,
                 actor_user_id=None,
-                session_overrides={"permission_mode": "auto"},
+                session_overrides={
+                    "permission_mode": changed if phase == "later-auto-init" else configured
+                },
             )
-            store.update_conversation(
-                session.id,
-                terminal_launch_args=role_permission_args(
-                    harness, "default" if phase == "earlier-manual-init" else "plan"
-                ),
+            snapshot_args = role_permission_args(
+                harness,
+                configured
+                if phase == "later-auto-init"
+                else middle
+                if phase == "earlier-manual-init"
+                else changed,
             )
+            store.update_conversation(session.id, terminal_launch_args=snapshot_args)
             store.set_labels(
                 session.id,
                 {
                     **role_permission_config_labels(
-                        harness, "plan", role_permission_args(harness, None), applied_mode="plan"
+                        harness, changed, role_permission_args(harness, None), applied_mode=changed
                     ),
-                    launch_key: "plan",
+                    conflict_key: changed,
                 },
             )
             reconcile = store.set_labels_if_match
             interleaved = False
             winner = None
             loop = asyncio.get_running_loop()
-            other_args = role_permission_args(harness, "default")
+            other_args = role_permission_args(harness, middle)
 
             def interleave(
                 session_id: str,
@@ -896,14 +914,18 @@ async def test_role_init_reapplies_saved_mode(
             ) -> bool:
                 nonlocal interleaved, winner
                 if not interleaved:
-                    if phase == "earlier-manual-init":
-                        # Init B records Manual before A commits its stale Auto flags.
+                    if phase in {"earlier-manual-init", "later-auto-init"}:
+                        # Init B records the newer setting before A's first args write.
                         interleaved = True
                         identities.update_identity(
                             project_id,
                             role.id,
                             actor_user_id=None,
-                            session_overrides={"permission_mode": "default"},
+                            session_overrides={
+                                "permission_mode": configured
+                                if phase == "later-auto-init"
+                                else middle
+                            },
                         )
                         asyncio.run_coroutine_threadsafe(initialize(), loop).result(timeout=10)
                         return reconcile(session_id, expected, updates, **kwargs)
@@ -920,7 +942,7 @@ async def test_role_init_reapplies_saved_mode(
                         if phase == "args-only-picker":
                             store.update_conversation(session_id, terminal_launch_args=other_args)
                         else:
-                            store.set_labels(session_id, {launch_key: "default"})
+                            store.set_labels(session_id, {conflict_key: middle})
                 return reconcile(session_id, expected, updates, **kwargs)
 
             with monkeypatch.context() as local_patch:
@@ -932,54 +954,78 @@ async def test_role_init_reapplies_saved_mode(
                         await initialize()
             assert interleaved, phase
             saved = store.get_conversation(session.id)
-            if phase == "earlier-manual-init":
-                assert saved.terminal_launch_args == role_permission_args(harness, "auto")
+            if phase in {"earlier-manual-init", "later-auto-init"}:
+                winner_mode = configured if phase == "later-auto-init" else middle
+                # Keep the state safe for an older server's configured-only match.
+                assert (
+                    saved.terminal_launch_args
+                    == snapshot_args
+                    == role_permission_args(harness, winner_mode)
+                )
                 record = json.loads(saved.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])
-                assert record["configured_mode"] == record["applied_mode"] == "default"
-                assert not role_permission_record_matches(
-                    saved.labels, harness, "default", saved.terminal_launch_args
-                )
-                await initialize()
-                healed = store.get_conversation(session.id)
-                assert healed.terminal_launch_args == role_permission_args(harness, "default")
+                assert record["configured_mode"] == record["applied_mode"] == winner_mode
                 assert role_permission_record_matches(
-                    healed.labels, harness, "default", healed.terminal_launch_args
+                    saved.labels, harness, winner_mode, saved.terminal_launch_args
                 )
+                with recorded_statements(engines=store_engines) as statements:
+                    await initialize()
+                assert not any(is_write_statement(sql) for sql in statements)
+                healed = store.get_conversation(session.id)
+                assert healed.terminal_launch_args == role_permission_args(harness, winner_mode)
+                assert role_permission_record_matches(
+                    healed.labels, harness, winner_mode, healed.terminal_launch_args
+                )
+                if phase == "later-auto-init":
+                    keys = (
+                        (ROLE_PERMISSION_MODE_LABEL_KEY, launch_key)
+                        if harness == "claude-native"
+                        else (ROLE_PERMISSION_MODE_LABEL_KEY,)
+                    )
+                    for key in keys:
+                        assert healed.labels.get(key) == saved.labels.get(key)
             elif phase == "concurrent-init":
                 assert winner is not None
                 assert (
                     saved.terminal_launch_args
                     == winner.terminal_launch_args
-                    == role_permission_args(harness, "auto")
+                    == role_permission_args(harness, configured)
                 )
                 assert saved.labels == winner.labels
                 assert role_permission_record_matches(
-                    saved.labels, harness, "auto", saved.terminal_launch_args
+                    saved.labels, harness, configured, saved.terminal_launch_args
                 )
-                assert saved.labels[launch_key] == "auto"
+                if harness == "claude-native":
+                    assert saved.labels[launch_key] == configured
             elif phase == "args-only-picker":
                 assert saved.terminal_launch_args == other_args
+                record = json.loads(saved.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])
+                record["applied_mode"] = middle
+                store.set_labels(
+                    session.id, {ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(record)}
+                )
+                saved = store.get_conversation(session.id)
                 assert role_permission_record_matches(
-                    saved.labels, harness, "auto", saved.terminal_launch_args
+                    saved.labels, harness, configured, saved.terminal_launch_args
                 )
                 with recorded_statements(engines=store_engines) as statements:
                     await initialize()
                 assert store.get_conversation(session.id).terminal_launch_args == other_args
                 assert not any(is_write_statement(sql) for sql in statements)
             else:
-                assert saved.terminal_launch_args == role_permission_args(harness, "auto")
+                assert saved.terminal_launch_args == snapshot_args
                 assert not role_permission_record_matches(
-                    saved.labels, harness, "auto", saved.terminal_launch_args
+                    saved.labels, harness, configured, saved.terminal_launch_args
                 )
                 await initialize()
                 healed = store.get_conversation(session.id)
-                assert healed.terminal_launch_args == saved.terminal_launch_args
+                assert healed.terminal_launch_args == role_permission_args(harness, configured)
                 assert role_permission_record_matches(
-                    healed.labels, harness, "auto", healed.terminal_launch_args
+                    healed.labels, harness, configured, healed.terminal_launch_args
                 )
-                assert healed.labels[launch_key] == "auto"
+                if harness == "claude-native":
+                    assert healed.labels[launch_key] == configured
 
-        if split_database:
+        if split_database or harness != "claude-native":
             return
 
         # A cold definition is loaded once; a warm one needs no bundle load.

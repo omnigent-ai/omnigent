@@ -19,6 +19,7 @@ from omnigent.factory.role_launch import (
     role_permission_args,
     role_permission_config_labels,
     role_permission_launch_labels,
+    role_permission_record_applies,
     role_permission_record_matches,
     role_relaunch_args,
     role_saved_permission_mode,
@@ -547,10 +548,13 @@ def test_forged_permission_provenance_never_selects_mode_or_breaks_init(
             flags = role_permission_args(harness, mode)
             matching = role_permission_config_labels(harness, configured, flags, applied_mode=mode)
             assert role_permission_record_matches(matching, harness, configured, flags)
+            assert role_permission_record_applies(matching, harness, flags)
         matching = role_permission_config_labels(
             harness, configured, args, applied_mode=configured
         )
-        assert role_permission_record_matches(matching, harness, configured, args)
+        assert not role_permission_record_matches(matching, harness, configured, args)
+        assert not role_permission_record_applies(matching, harness, args)
+        assert not role_permission_record_applies(session.labels, harness, args)
         for applied in (None, "unknown", [], stored):
             value = json.loads(matching[ROLE_PERMISSION_CONFIG_LABEL_KEY])
             if applied is None:
@@ -560,6 +564,9 @@ def test_forged_permission_provenance_never_selects_mode_or_breaks_init(
             labels = {ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(value)}
             assert not role_permission_record_matches(
                 labels, harness, configured, role_permission_args(harness, configured)
+            )
+            assert not role_permission_record_applies(
+                labels, harness, role_permission_args(harness, configured)
             )
         for invalid_args in (None, [], ["--custom"], [*args, "--custom"]):
             assert not role_permission_record_matches(matching, harness, configured, invalid_args)

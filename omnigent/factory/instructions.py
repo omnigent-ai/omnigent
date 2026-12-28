@@ -369,6 +369,7 @@ class FactoryInstructionsProvider:
                 role_permission_args,
                 role_permission_harness,
                 role_permission_launch_labels,
+                role_permission_record_applies,
                 role_permission_record_matches,
                 role_saved_permission_mode,
                 role_session_permission_args,
@@ -466,8 +467,8 @@ class FactoryInstructionsProvider:
                     )
                     if store is None:
                         raise conflict
-                    # Flags first, record last; stored flags wider than the record's applied_mode
-                    # never match, so a split or racing start re-resolves.
+                    # Flags first, record last; a losing start puts its flags back unless the
+                    # winning record applied them, and other leftover flags never match.
                     snapshot_args = conversation.terminal_launch_args
                     args_changed = args != snapshot_args
                     if args_changed and not store.set_labels_if_match(
@@ -489,6 +490,21 @@ class FactoryInstructionsProvider:
                     if not store.set_labels_if_match(
                         conversation.id, expected, updates, **args_check
                     ):
+                        if args_changed:
+                            fresh = store.get_conversation(conversation.id)
+                            if (
+                                fresh is not None
+                                and fresh.terminal_launch_args == args
+                                and harness is not None
+                                and not role_permission_record_applies(fresh.labels, harness, args)
+                            ):
+                                store.set_labels_if_match(
+                                    conversation.id,
+                                    {},
+                                    {},
+                                    terminal_launch_args=snapshot_args,
+                                    expected_terminal_launch_args=args,
+                                )
                         raise conflict
                     launch.permission_labels = updates
                 if harness in ROLE_PERMISSION_MODE_LABELS:

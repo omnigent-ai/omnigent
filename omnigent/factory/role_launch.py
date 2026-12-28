@@ -236,7 +236,7 @@ def _role_permission_record(labels: Mapping[str, str]) -> dict[str, Any] | None:
 def role_permission_record_matches(
     labels: Mapping[str, str], harness: str, configured_mode: str | None, args: list[str] | None
 ) -> bool:
-    """Match the saved setting only with canonical args no wider than the applied mode."""
+    """Match the saved setting only when the stored args are exactly the applied mode's."""
     record = _role_permission_record(labels)
     ordered_modes = _ROLE_PERMISSION_MODE_ORDER.get(harness, ())
     if (
@@ -248,12 +248,18 @@ def role_permission_record_matches(
         or applied_mode not in ordered_modes
     ):
         return False
-    stored_mode = next(
-        (mode for mode in ordered_modes if PERMISSION_LAUNCH_ARGS[harness][mode] == args),
-        None,
-    )
-    return stored_mode is not None and ordered_modes.index(stored_mode) <= ordered_modes.index(
-        applied_mode
+    return args == PERMISSION_LAUNCH_ARGS[harness][applied_mode]
+
+
+def role_permission_record_applies(
+    labels: Mapping[str, str], harness: str, args: list[str] | None
+) -> bool:
+    """Whether the stored record itself applied exactly these args."""
+    record = _role_permission_record(labels)
+    return (
+        role_permission_record_matches(labels, harness, record.get("configured_mode"), args)
+        if record is not None and "configured_mode" in record
+        else False
     )
 
 
