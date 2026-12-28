@@ -40,8 +40,8 @@ Notices stop when 100 ordinary activity positions remain, leaving room for
 comments and other ticket activity. Stage moves have a separate reserve.
 
 A pending retry or an uncertain delivery alone produces no notice. Enable
-notices only after all replicas can restore a saved claim. An older replica
-can settle the event without posting its notices.
+`factory_undelivered_notices` only after every follower and leader runs this
+code; an older replica can settle an event without posting its notices.
 
 Misses are saved when the notifier reserves a route or claims an optional
 delivery. Expiry posts only those saved misses. No expiry posts an
@@ -50,12 +50,21 @@ runs before planning and `decision.role_id` is unset. A mentioned role with
 no session and no router never reaches a reserve, so its miss isn't saved
 and the event expires silently.
 
-Expired worker-handoff recovery, unopened expiry, legacy digest imports,
-digest expiry and digest access loss can bypass notices. If the primary
-stays pending, the notifier loses misses discovered after the optional
-claim, including a session without a host (`no_host`), a relay limit or
+Changed handoff recovery posts its saved misses after commit. Unopened
+expiry and legacy digest imports can bypass notices. The three digest
+settlements (expiry, author access loss and the router's own digest) post
+nothing: saved metadata cannot distinguish an unattempted notice from a
+failed append, so publishing would retry failures or replay across UTC hours.
+If the primary stays pending, the notifier loses misses discovered after
+the optional claim, including a session without a host (`no_host`), a relay limit or
 expiry. Later passes skip the claimed delivery.
 
-If the notice append fails after settlement, the notifier logs the failure
-and does not retry it. Silence does not guarantee receipt. Two misses across
+After an outage, one pass can append up to 8 pages × 32 events × 3 lines =
+768 lines, considering each recovered event once (`PAGES_PER_PASS` and
+`AGENT_MENTION_LIMIT` in `omnigent/factory/notifications.py`, `OUTBOX_PAGE_MAX`
+in `omnigent/factory/ticket_store.py`).
+
+If the notice append fails after settlement, the notifier logs each failed
+line once and does not retry it. A crash between commit and append loses
+that line. Silence does not guarantee receipt. Two misses across
 a UTC hour boundary can produce two lines just seconds apart.
