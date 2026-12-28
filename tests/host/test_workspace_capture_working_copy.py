@@ -25,6 +25,7 @@ from omnigent.host.frames import HostWorkspaceCallFrame, HostWorkspaceCancelFram
 from omnigent.host.workspace_git import (
     snapshot_capture,
     snapshot_subscriptions,
+    snapshots,
     working_copy_capture,
 )
 from omnigent.host.workspace_service import (
@@ -54,9 +55,13 @@ def _edited(tmp_path: Path) -> Path:
     return root
 
 
-async def _over_tunnel(root: Path, method: str, request: Any) -> list[Any]:
+async def _over_tunnel(
+    root: Path, method: str, request: Any, *, stamp: bool | None = None
+) -> list[Any]:
     """The responses a tunnel call answers with, as the server decodes them."""
-    frame = HostWorkspaceCallFrame("req_1", str(root), method, request.SerializeToString())
+    frame = HostWorkspaceCallFrame(
+        "req_1", str(root), method, request.SerializeToString(), working_copy_snapshot=stamp
+    )
     replies = [
         reply async for reply in serve_tunnel_call(lambda ws: WorkspaceReader(Path(ws)), frame)
     ]
@@ -116,6 +121,21 @@ async def test_the_host_lists_capture_only_with_snapshots_on_and_answers_unavail
     assert [(each.phase, each.problem) for each in responses] == [
         (_FAILED, CaptureProblem.CAPTURE_PROBLEM_UNAVAILABLE)
     ]
+
+
+@pytest.mark.parametrize(("stamp", "on"), [(True, True), (False, False), (None, False)])
+async def test_the_servers_stamp_turns_snapshots_on_for_its_call_where_the_host_flag_is_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamp: bool | None, on: bool
+) -> None:
+    root = _edited(tmp_path)
+    monkeypatch.setattr(snapshots, "enabled", lambda: False)
+    monkeypatch.setattr(snapshots, "_host", snapshots._Host())
+
+    (listed,) = await _over_tunnel(root, "GetCapabilities", GetCapabilitiesRequest(), stamp=stamp)
+
+    assert ("CaptureWorkingCopy" in listed.capabilities) is on
+    # The stamp lasts only for its call.
+    assert not snapshots.available()
 
 
 @pytest.mark.usefixtures("snapshots_on")
