@@ -3076,7 +3076,7 @@ export function useMoveToNest() {
   });
 }
 
-/** A family's nested sessions in `order` place their positions; the rest lose theirs. */
+/** Whether `row` is a nested member of family `familyId`, not its parent. */
 function isNestedIn(row: Conversation, familyId: string): boolean {
   return row.family?.id === familyId && row.family.representative_id !== row.id;
 }
@@ -3093,13 +3093,48 @@ function withFamilyOrder(
     : { ...row, family: { ...row.family, position } };
 }
 
+/** The reorders of one nest not yet settled, sent one at a time. */
+interface PendingNestOrder {
+  latest: symbol;
+  count: number;
+  /** The last places the server is known to hold. */
+  baseline: Map<string, number | null>;
+  /** The last reorder sent or waiting to be sent. */
+  sending: Promise<unknown>;
+}
+
 /**
- * Save the order of a family's nested sessions and show it at once. A failure
- * restores the shown order unless a newer reorder of the same nest followed.
+ * Save the order of a family's nested sessions and show it at once. Reorders
+ * of one nest are sent in turn, so the newest one is saved last. A failure
+ * puts back the nest's saved places unless a newer reorder of it followed.
  */
 export function useReorderSessionFamily() {
   const queryClient = useQueryClient();
-  const latestReorder = useRef(new Map<string, symbol>());
+  const pending = useRef(new Map<string, PendingNestOrder>());
+
+  const showFamilyOrder = (familyId: string, places: ReadonlyMap<string, number | null>) => {
+    for (const queryKey of [["conversations"], ["project-sessions"]]) {
+      for (const [key, data] of queryClient.getQueriesData<ConversationsInfiniteData>({
+        queryKey,
+      })) {
+        if (!data) continue;
+        queryClient.setQueryData<ConversationsInfiniteData>(key, {
+          ...data,
+          pages: data.pages.map((page) => ({
+            ...page,
+            data: page.data.map((row) => withFamilyOrder(row, familyId, places)),
+          })),
+        });
+      }
+    }
+    const pins = queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
+    if (pins)
+      queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, {
+        ...pins,
+        conversations: pins.conversations.map((row) => withFamilyOrder(row, familyId, places)),
+      });
+  };
+
   return useMutation({
     mutationFn: async ({
       familyId,
@@ -3110,64 +3145,76 @@ export function useReorderSessionFamily() {
       parentId: string;
       order: string[];
     }) => {
-      const response = await authenticatedFetch(
-        `/v1/sessions/${encodeURIComponent(parentId)}/family/order`,
-        {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ session_ids: order }),
-          retryRateLimited: true,
-          replaces: `session-family:${familyId}:order`,
-        },
-      );
-      if (!response.ok) throw await apiErrorFromResponse(response);
-      return (await response.json()) as { session_ids: string[] };
+      const nest = pending.current.get(familyId);
+      const save = async () => {
+        await nest?.sending.catch(() => undefined);
+        const response = await authenticatedFetch(
+          `/v1/sessions/${encodeURIComponent(parentId)}/family/order`,
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ session_ids: order }),
+            retryRateLimited: true,
+            replaces: `session-family:${familyId}:order`,
+          },
+        );
+        if (!response.ok) throw await apiErrorFromResponse(response);
+        return (await response.json()) as { session_ids: string[] };
+      };
+      const saving = save();
+      if (nest) nest.sending = saving;
+      return saving;
     },
     onMutate: async ({ familyId, order }) => {
-      const reorder = Symbol(familyId);
-      latestReorder.current.set(familyId, reorder);
       await Promise.all(
         [["conversations"], ["project-sessions"], PINNED_CONVERSATIONS_KEY].map((queryKey) =>
           queryClient.cancelQueries({ queryKey }),
         ),
       );
-      const queries = ["conversations", "project-sessions"].flatMap((key) =>
-        queryClient.getQueriesData<ConversationsInfiniteData>({ queryKey: [key] }),
-      );
-      const pins = queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY);
       const known = new Map<string, number | null>();
       const rows = [
-        ...queries.flatMap(([, data]) => data?.pages.flatMap((page) => page.data) ?? []),
-        ...(pins?.conversations ?? []),
+        ...["conversations", "project-sessions"].flatMap((key) =>
+          queryClient
+            .getQueriesData<ConversationsInfiniteData>({ queryKey: [key] })
+            .flatMap(([, data]) => data?.pages.flatMap((page) => page.data) ?? []),
+        ),
+        ...(queryClient.getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)
+          ?.conversations ?? []),
       ];
       for (const row of rows) if (isNestedIn(row, familyId)) known.set(row.id, savedNestPlace(row));
+      const reorder = Symbol(familyId);
+      const nest = pending.current.get(familyId) ?? {
+        latest: reorder,
+        count: 0,
+        baseline: known,
+        sending: Promise.resolve(),
+      };
+      nest.latest = reorder;
+      nest.count += 1;
+      pending.current.set(familyId, nest);
       const places = mergeNestOrder(known, order);
-      for (const [key, data] of queries) {
-        if (!data) continue;
-        queryClient.setQueryData<ConversationsInfiniteData>(key, {
-          ...data,
-          pages: data.pages.map((page) => ({
-            ...page,
-            data: page.data.map((row) => withFamilyOrder(row, familyId, places)),
-          })),
-        });
-      }
-      if (pins)
-        queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, {
-          ...pins,
-          conversations: pins.conversations.map((row) => withFamilyOrder(row, familyId, places)),
-        });
-      return { queries, pins, reorder };
+      showFamilyOrder(familyId, places);
+      return { reorder, places };
+    },
+    onSuccess: (_data, { familyId }, saved) => {
+      const nest = pending.current.get(familyId);
+      if (nest && saved) nest.baseline = saved.places;
     },
     onError: (error, { familyId }, previous) => {
-      // A newer reorder of this nest replaced this one and owns the shown order.
+      // Another sidebar's newer reorder of this nest replaced this one and owns the shown order.
       if (isSupersededWrite(error)) return;
       showToast(error.message);
-      if (!previous || latestReorder.current.get(familyId) !== previous.reorder) return;
-      for (const [key, data] of previous.queries) if (data) queryClient.setQueryData(key, data);
-      if (previous.pins) queryClient.setQueryData(PINNED_CONVERSATIONS_KEY, previous.pins);
+      const nest = pending.current.get(familyId);
+      if (previous && nest?.latest === previous.reorder) showFamilyOrder(familyId, nest.baseline);
     },
-    onSettled: () => invalidateFamilyLists(queryClient),
+    onSettled: (_data, _error, { familyId }) => {
+      const nest = pending.current.get(familyId);
+      if (nest) nest.count -= 1;
+      // A refetch while a newer reorder is unsaved would show the older order.
+      if (nest && nest.count > 0) return;
+      pending.current.delete(familyId);
+      invalidateFamilyLists(queryClient);
+    },
   });
 }
 

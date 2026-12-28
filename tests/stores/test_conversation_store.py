@@ -13914,6 +13914,8 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     from omnigent.errors import OmnigentError
     from omnigent.stores.conversation_store import (
         FAMILY_PIN_LABEL_PREFIX,
+        FAMILY_POSITION_LABEL_KEY,
+        SESSION_FAMILY_LABEL_PREFIXES,
         family_pinned_label_key,
         pinned_label_key,
     )
@@ -14002,6 +14004,12 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
     assert fork.family_id is None
     assert [member.id for member in store.get_session_family(fork.id)] == [fork.id]
     assert not any(key.startswith(FAMILY_PIN_LABEL_PREFIX) for key in fork.labels)
+    # Nor does a fork of a placed member take its place in the nest.
+    store.set_family_order(source.id, [first.id])
+    assert FAMILY_POSITION_LABEL_KEY in store.get_conversation(first.id).labels
+    member_fork = store.fork_conversation(first.id)
+    assert not any(key.startswith(SESSION_FAMILY_LABEL_PREFIXES) for key in member_fork.labels)
+    store.set_family_order(source.id, [])
     for parent in (source, fork):
         with pytest.raises(OmnigentError, match="no longer available"):
             store.add_new_sibling(parent.id, first.id, user_id=user_id)

@@ -4261,6 +4261,19 @@ class SqlAlchemyConversationStore(ConversationStore):
             return [source]
         return self.get_session_families([family_id])[family_id]
 
+    def get_session_family_ids(self, session_id: str) -> list[str]:
+        source = self.get_conversation(session_id, label_keys=())
+        if source is None:
+            return []
+        family_id = source.family_id
+        if family_id is None:
+            return [source.id]
+        with self._session("read_session_family_ids") as session:
+            return [
+                self._public_conversation_id(member)
+                for member in self._family_member_ids(session, family_id)
+            ]
+
     def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
         families: dict[str, list[Conversation]] = {family_id: [] for family_id in family_ids}
         if not families:

@@ -2563,6 +2563,10 @@ class ConversationStore(ABC):
         """Batch-load bounded families in stable creation order, including archived members."""
         raise NotImplementedError
 
+    def get_session_family_ids(self, session_id: str) -> list[str]:
+        """Return the ids of a session's family members, reading none of their labels."""
+        return [member.id for member in self.get_session_family(session_id)]
+
     def set_family_pin(self, session_id: str, value: str, *, user_id: str | None) -> None:
         """Pin a representative's family without changing individual session pins."""
         raise NotImplementedError

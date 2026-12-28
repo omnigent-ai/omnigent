@@ -162,8 +162,7 @@ def order_session_family(
     """
     if permissions is not None and user_id is None:
         raise OmnigentError("Sign in to order nested sessions", code=ErrorCode.FORBIDDEN)
-    members = [member.id for member in conversations.get_session_family(session_id)]
-    owned = _owned_ids(permissions, user_id, members)
+    owned = _owned_ids(permissions, user_id, conversations.get_session_family_ids(session_id))
     outside = [member_id for member_id in ordered_ids if member_id not in owned]
     if outside:
         raise OmnigentError(

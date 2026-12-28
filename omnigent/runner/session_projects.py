@@ -401,14 +401,20 @@ async def _patch_session(
     return "updated", None
 
 
-async def _server_checks_source(client: httpx.AsyncClient, *flags: str) -> bool:
-    """Whether ``/v1/info`` sets every flag, e.g. that it checks the calling session."""
+async def _server_info(client: httpx.AsyncClient) -> dict[str, Any]:
+    """The server's ``/v1/info`` flags, or ``{}`` when it can't be read."""
     try:
         info = await client.get("/v1/info", timeout=30.0)
         body = info.json() if info.status_code == 200 else None
     except (httpx.HTTPError, ValueError):
-        return False
-    return isinstance(body, dict) and all(body.get(flag) is True for flag in flags)
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+async def _server_checks_source(client: httpx.AsyncClient, *flags: str) -> bool:
+    """Whether ``/v1/info`` sets every flag, e.g. that it checks the calling session."""
+    info = await _server_info(client)
+    return all(info.get(flag) is True for flag in flags)
 
 
 def _unchecked_server_error(tool_name: str, where: str) -> str:
@@ -506,8 +512,17 @@ async def _order_nested_sessions(
         return json.dumps({"session_id": session_id, "error": invalid})
     if client is None or source_id is None:
         return json.dumps({"error": "sys_session_update requires an authenticated runner"})
-    if not await _server_checks_source(client, _ORGANIZE_SOURCE_CHECKS, _FAMILY_ORDER):
+    info = await _server_info(client)
+    if info.get(_ORGANIZE_SOURCE_CHECKS) is not True:
         return _unchecked_server_error("sys_session_update", "a nested session order")
+    if info.get(_FAMILY_ORDER) is not True:
+        return json.dumps(
+            {
+                "session_id": session_id,
+                "error": "this Omnigent server cannot save a nested session order; "
+                "upgrade the server or use the sidebar",
+            }
+        )
     try:
         server = client
         response = await wait_out_rate_limits(

@@ -19,6 +19,7 @@ from dataclasses import dataclass
 import httpx
 import pytest
 from playwright.sync_api import Locator, Page, expect
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from tests._helpers.live_server import terminate_process
 from tests.e2e_ui.conftest import (
@@ -108,8 +109,8 @@ def _shown_order(page: Page, journey: Nest) -> list[str]:
 def _expect_order(page: Page, journey: Nest, *ids: str) -> None:
     try:
         _wait_for_order(page, ids)
-    except Exception:
-        raise AssertionError(f"sidebar shows {_shown_order(page, journey)}") from None
+    except PlaywrightTimeoutError as timeout:
+        raise AssertionError(f"sidebar shows {_shown_order(page, journey)}") from timeout
 
 
 def _wait_for_order(page: Page, ids: tuple[str, ...]) -> None:
