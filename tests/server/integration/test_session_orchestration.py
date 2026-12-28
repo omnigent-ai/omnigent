@@ -3374,6 +3374,115 @@ async def test_a_planted_reported_mode_does_not_skip_approval_for_nested_agents(
     assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in worker.labels
 
 
+def test_fold_label_key_matches_the_spellings_a_mysql_key_column_treats_as_equal():
+    """Case, accents and trailing spaces fold away; any other difference keeps keys apart."""
+    from omnigent.server.routes.sessions.routes_core import _fold_label_key
+
+    canonical = "omnigent.codex_native.bypass_sandbox"
+    assert _fold_label_key("OMNIGENT.CODEX_NATIVE.BYPASS_SANDBOX") == canonical
+    assert _fold_label_key("omnigent.codex_native.bypass_sandbóx") == canonical
+    assert _fold_label_key("omnigent.codex_native.bypass_sandbox   ") == canonical
+    assert _fold_label_key("omnigent.codex_native.bypass_sandbox_extra") != canonical
+    assert _fold_label_key("omnigent.codex_native.bypass") != canonical
+
+
+_OWNER_ONLY_SPELLINGS = [
+    ("omnigent.codex_native.bypass_sandbox", "0", "1", "OMNIGENT.CODEX_NATIVE.BYPASS_SANDBOX"),
+    ("omnigent.codex_native.bypass_sandbox", "0", "1", "omnigent.codex_native.bypass_sandbóx"),
+    (
+        "omnigent.codex_native.approval_mode",
+        "approve-for-me",
+        "full-access",
+        "OMNIGENT.CODEX_NATIVE.APPROVAL_MODE",
+    ),
+    (
+        "omnigent.codex_native.approval_mode",
+        "approve-for-me",
+        "full-access",
+        "omnigent.códex_native.approval_mode",
+    ),
+    (
+        "omnigent.claude_native.permission_mode",
+        "default",
+        "auto",
+        "OMNIGENT.CLAUDE_NATIVE.PERMISSION_MODE",
+    ),
+    (
+        "omnigent.claude_native.permission_mode",
+        "default",
+        "auto",
+        "omnigent.claudé_native.permission_mode",
+    ),
+]
+
+
+@pytest.mark.parametrize("stored", [False, True], ids=["no-stored-row", "stored-row"])
+@pytest.mark.parametrize(
+    ("canonical", "stored_value", "editor_value", "alias"),
+    _OWNER_ONLY_SPELLINGS,
+    ids=[
+        "bypass-capitals",
+        "bypass-accent",
+        "approval-capitals",
+        "approval-accent",
+        "claude-capitals",
+        "claude-accent",
+    ],
+)
+async def test_an_editor_cannot_write_an_owner_only_label_under_another_spelling(
+    creator_client,
+    auth_app,
+    db_uri,
+    monkeypatch,
+    canonical,
+    stored_value,
+    editor_value,
+    alias,
+    stored,
+):
+    """An editor's PATCH of a case, accent or padding alias of an owner-only label gets 403 and
+    leaves the canonical row and any alias row unwritten."""
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
+    session_id = creator["session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    SqlAlchemyPermissionStore(db_uri).grant("bob", session_id, LEVEL_EDIT)
+    if stored:
+        store.set_labels(session_id, {canonical: stored_value})
+    else:
+        # The creator's approval mode is written at creation; the no-row case clears it.
+        store.delete_label(session_id, canonical)
+    before = store.get_labels(session_id, (canonical,))
+    assert before == ({canonical: stored_value} if stored else {}), before
+    by_editor = await creator_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {alias: editor_value}},
+        headers={"X-Forwarded-Email": "bob"},
+    )
+    assert by_editor.status_code == 403, by_editor.text
+    assert store.get_labels(session_id, (canonical,)) == before
+
+
+async def test_an_owner_cannot_rewrite_a_stored_owner_only_label_under_an_alias(
+    creator_client, auth_app, db_uri, monkeypatch
+):
+    """A stored owner-only label keeps its spelling: on a case- and accent-insensitive column the
+    owner's alias write is refused, and elsewhere it is a separate key that leaves the label be."""
+    label = "omnigent.codex_native.approval_mode"
+    creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
+    session_id = creator["session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(session_id, {label: "approve-for-me"})
+    by_owner = await creator_client.patch(
+        f"/v1/sessions/{session_id}",
+        json={"labels": {"omnigent.códex_native.approval_mode": "full-access"}},
+    )
+    assert store.get_labels(session_id, (label,)) == {label: "approve-for-me"}
+    if db_uri.startswith(("mysql", "mariadb")):
+        assert by_owner.status_code == 400, by_owner.text
+    else:
+        assert by_owner.status_code == 200, by_owner.text
+
+
 @pytest.mark.parametrize(
     ("config", "leaves_open"),
     [

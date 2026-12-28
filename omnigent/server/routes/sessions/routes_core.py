@@ -13,6 +13,7 @@ import numbers
 import re
 import secrets
 import time
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
@@ -454,6 +455,26 @@ _SESSION_GRANT_BATCH_SIZE = 500
 _CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
+
+
+def _fold_label_key(key: str) -> str:
+    """Fold a label key the way the MySQL key column compares: case, accents, trailing spaces."""
+    unaccented = "".join(
+        char for char in unicodedata.normalize("NFKD", key) if not unicodedata.combining(char)
+    )
+    return unaccented.casefold().rstrip(" ")
+
+
+# Labels only the session's owner may write, as folded keys: each sets how the
+# session's host runs it.
+_OWNER_ONLY_PERMISSION_LABEL_KEYS: frozenset[str] = frozenset(
+    _fold_label_key(key)
+    for key in (
+        _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+    )
+)
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
@@ -5505,9 +5526,10 @@ def register_core_routes(
             body.terminal_launch_args is not None
             or body.permission_mode is not None
             or body.approval_mode is not None
-            or _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY in (body.labels or {})
-            or _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in (body.labels or {})
-            or _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY in (body.labels or {})
+            or any(
+                _fold_label_key(key) in _OWNER_ONLY_PERMISSION_LABEL_KEYS
+                for key in (body.labels or {})
+            )
         )
         set_share_workspace = "share_workspace_files" in body.model_fields_set
         # Mute is a per-viewer preference like a pin, so it needs only READ too.
@@ -5606,6 +5628,35 @@ def register_core_routes(
                 conversation_store.get_labels, session_id, tuple(body.labels)
             )
             _reject_server_reserved_label_seed(stored_labels)
+            # Backstop for stored spellings the fold misses; stored keys are column spellings.
+            if (
+                permission_store is not None
+                and required_level < LEVEL_OWNER
+                and any(
+                    _fold_label_key(key) in _OWNER_ONLY_PERMISSION_LABEL_KEYS
+                    for key in stored_labels
+                )
+            ):
+                raise OmnigentError(
+                    f"{user_id!r} needs owner permission on session {session_id!r}",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            # A write under another spelling would change the stored row, so only its exact key
+            # may be written.
+            stored_owner_only = [
+                key
+                for key in stored_labels
+                if _fold_label_key(key) in _OWNER_ONLY_PERMISSION_LABEL_KEYS
+            ]
+            if stored_owner_only and any(
+                key not in stored_labels
+                for key in body.labels
+                if _fold_label_key(key) in _OWNER_ONLY_PERMISSION_LABEL_KEYS
+            ):
+                raise OmnigentError(
+                    f"label {stored_owner_only[0]!r} must be written in its exact spelling",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
