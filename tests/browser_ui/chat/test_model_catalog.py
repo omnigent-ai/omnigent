@@ -221,10 +221,23 @@ def test_long_catalog_groups_by_creator_and_searches_by_keyboard(
 
 
 _LONG_CATALOG = [
-    *[(f"anthropic/claude-{name.lower().replace(' ', '-')}", f"Claude {name}") for name in (
-        "Opus 5", "Opus 4.8", "Opus 4.7", "Sonnet 5", "Sonnet 4.8", "Sonnet 4.7",
-        "Haiku 5", "Haiku 4.8", "Haiku 4.5", "Fable 5.1", "Fable 5", "Fable 4.9",
-    )],
+    *[
+        (f"anthropic/claude-{name.lower().replace(' ', '-')}", f"Claude {name}")
+        for name in (
+            "Opus 5",
+            "Opus 4.8",
+            "Opus 4.7",
+            "Sonnet 5",
+            "Sonnet 4.8",
+            "Sonnet 4.7",
+            "Haiku 5",
+            "Haiku 4.8",
+            "Haiku 4.5",
+            "Fable 5.1",
+            "Fable 5",
+            "Fable 4.9",
+        )
+    ],
     ("openai/gpt-5.5", "GPT-5.5"),
     ("openrouter/google/gemini-3-pro", "Gemini 3 Pro"),
     ("omnigent/databricks-kimi-k2-7-code", "Kimi K2.7 Code"),

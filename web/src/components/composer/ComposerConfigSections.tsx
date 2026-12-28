@@ -290,7 +290,11 @@ export function ComposerConfigSections({
     ...(efforts ? [efforts] : []),
     ...(extra ?? []),
   ];
-  const renderSection = (section: ComposerConfigSection, separated: boolean, className?: string) => (
+  const renderSection = (
+    section: ComposerConfigSection,
+    separated: boolean,
+    className?: string,
+  ) => (
     <div key={section.testId} data-testid={section.testId} className={className}>
       {separated && (
         <DropdownMenuSeparator className={section === efforts ? COLUMN_SEPARATOR : undefined} />
