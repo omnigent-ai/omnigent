@@ -999,6 +999,10 @@ class RunnerBindingOptions(TypedDict, total=False):
     launch_binding: Conversation
 
 
+class RunnerRollbackOptions(TypedDict, total=False):
+    withdraw_receipt: bool
+
+
 class ConversationStore(ABC):
     """
     Abstract base for conversation persistence.
@@ -3005,6 +3009,7 @@ class ConversationStore(ABC):
         *,
         expected_binding: Conversation | None = None,
         expected_runner: Conversation | None = None,
+        withdraw_receipt: bool = False,
     ) -> Conversation:
         """
         Null out ``conversations.runner_id``.
@@ -3022,6 +3027,8 @@ class ConversationStore(ABC):
         :param expected_runner: Require its runner (``None`` included) to still be
             the current one, whatever the host is now. A mismatch raises
             ValueError before any write.
+        :param withdraw_receipt: Withdraw the cleared-runner receipt instead of recording
+            one, for a rollback whose dropped runner may still be live.
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             with ``conversation_id`` exists.

@@ -834,7 +834,7 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
 
 async def _receipt_project(
     db_uri: str, tmp_path: Path, state: str, store: SqlAlchemyConversationStore
-) -> tuple[str, str]:
+) -> tuple[str, str, FastAPI]:
     """Alice's opted-in project and a host; *state* turns the gate or her flag on."""
     from omnigent.stores.host_store import HostStore
 
@@ -855,7 +855,7 @@ async def _receipt_project(
     _set_opt_in(db_uri, project_id, enabled=True)
     host_id = "a" * 32
     HostStore(db_uri).upsert_on_connect(host_id, "example", ALICE)
-    return project_id, host_id
+    return project_id, host_id, app
 
 
 @pytest.mark.asyncio
@@ -871,7 +871,7 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
     )
 
     store = SqlAlchemyConversationStore(db_uri)
-    project_id, host_id = await _receipt_project(db_uri, tmp_path, state, store)
+    project_id, host_id, _ = await _receipt_project(db_uri, tmp_path, state, store)
     installed = store.cleared_runner_receipts_enabled
     assert installed is not None
     sites = ("create", "set_host_id", "reassign", "clear_runner_id")
@@ -1047,7 +1047,7 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
 
 @pytest.mark.asyncio
 async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_live(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
     from omnigent.stores.conversation_store import (
@@ -1060,7 +1060,7 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
 
     identity = {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
     _, hosts, store, archived = await _archived_session_on_a_sandbox(db_uri, labels=identity)
-    project_id, host_id = await _receipt_project(db_uri, tmp_path, "owner-on", store)
+    project_id, host_id, app = await _receipt_project(db_uri, tmp_path, "owner-on", store)
 
     def cleared(session_id: str) -> None:
         """Bind a runner a server then clears, which records the session's receipt."""
@@ -1123,3 +1123,30 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
     assert store.handoff_archived_host(previous_session, successor, sandbox, reuse=True)
     store.set_host_id(archived.id, sandbox.host_id, archived.workspace)
     assert not has_cleared_runner_receipt(store.get_conversation(archived.id))
+    # A runner that refuses the saved inference configuration already got its init, so the
+    # route's rollback to no runner withdraws the receipt rather than recording one.
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.routes import sessions as sessions_routes
+    from tests.server.helpers import create_test_agent, register_test_runner
+    from tests.server.integration._session_continuation import save_inference_snapshot
+
+    register_test_runner(app, "f" * 32, owner=ALICE)
+    rejecting = SimpleNamespace(post=AsyncMock(return_value=httpx.Response(409)))
+    monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=rejecting))
+    async with _client(app) as client:
+        refused_id = (await create_test_agent(client, user=ALICE))["_session_id"]
+        store.set_conversation_project(refused_id, project_id)
+        store.set_host_id(refused_id, host_id, "/w/f")
+        save_inference_snapshot(db_uri, refused_id, {"runtime_config": {}})
+        assert has_cleared_runner_receipt(store.get_conversation(refused_id))
+        response = await client.patch(
+            f"/v1/sessions/{refused_id}", json={"runner_id": "f" * 32}, headers=AS_ALICE
+        )
+    assert response.status_code == 503, response.text
+    assert "saved inference configuration" in response.text
+    rejecting.post.assert_awaited_once()
+    refused = store.get_conversation(refused_id)
+    assert refused.runner_id is None and refused.host_id == host_id
+    assert refused.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == ""

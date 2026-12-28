@@ -6,7 +6,11 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from omnigent.entities import Conversation, Project
-from omnigent.stores.conversation_store import ProjectFenceOptions, RunnerBindingOptions
+from omnigent.stores.conversation_store import (
+    ProjectFenceOptions,
+    RunnerBindingOptions,
+    RunnerRollbackOptions,
+)
 from omnigent.stores.project_store import (
     FACTORY_CONFIG_KEY,
     PROJECT_SESSION_CLEANUP_STARTED,
@@ -70,6 +74,13 @@ def guarded_launch_read(
     if factory is None or not factory.may_be_enabled() or read is None or read.project_id is None:
         return None
     return read
+
+
+def runner_rollback_options(factory: FactoryRuntime | None) -> RunnerRollbackOptions:
+    """Options for a rollback clear: its runner may be live, so no receipt may claim it."""
+    if factory is None or not factory.may_be_enabled():
+        return {}
+    return {"withdraw_receipt": True}
 
 
 async def runner_binding_options(

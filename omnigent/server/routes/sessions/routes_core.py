@@ -165,6 +165,7 @@ from omnigent.server.project_session_cleanup import (
     guarded_launch_read,
     project_fence_options,
     runner_binding_options,
+    runner_rollback_options,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
@@ -2007,8 +2008,13 @@ def register_core_routes(
         try:
             current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if current is not None and current.runner_id == claim:
+                # The move replaced the old runner without stopping it, and the session is
+                # back on that host, so the old runner may still be live there.
                 await asyncio.to_thread(
-                    conversation_store.clear_runner_id, session_id, expected_binding=current
+                    conversation_store.clear_runner_id,
+                    session_id,
+                    expected_binding=current,
+                    **runner_rollback_options(getattr(request.app.state, "factory", None)),
                 )
         except Exception:  # Must not replace the refusal being raised.
             _logger.warning(
@@ -6193,7 +6199,14 @@ def register_core_routes(
                             )
                     elif profile_catalog is None:
                         if previous_runner_id is None:
-                            await asyncio.to_thread(conversation_store.clear_runner_id, session_id)
+                            # The refusing runner got its init, so it may still be live.
+                            await asyncio.to_thread(
+                                conversation_store.clear_runner_id,
+                                session_id,
+                                **runner_rollback_options(
+                                    getattr(request.app.state, "factory", None)
+                                ),
+                            )
                         else:
                             await asyncio.to_thread(
                                 conversation_store.replace_runner_id,
@@ -6210,6 +6223,9 @@ def register_core_routes(
                                     conversation_store.clear_runner_id,
                                     session_id,
                                     expected_binding=rollback_binding,
+                                    **runner_rollback_options(
+                                        getattr(request.app.state, "factory", None)
+                                    ),
                                 )
                             else:
                                 await asyncio.to_thread(

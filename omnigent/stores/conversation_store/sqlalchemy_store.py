@@ -9426,6 +9426,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         expected_binding: Conversation | None = None,
         expected_runner: Conversation | None = None,
+        withdraw_receipt: bool = False,
     ) -> Conversation:
         """
         Null out ``conversations.runner_id``. Atomic last-write-wins.
@@ -9458,7 +9459,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")
             _bind_runner(meta, None)
-            self._record_cleared_runner_receipt(session, meta, explicit_clear=True)
+            if withdraw_receipt:
+                self._withdraw_cleared_runner_receipt(session, conversation_id)
+            else:
+                self._record_cleared_runner_receipt(session, meta, explicit_clear=True)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_runner_id", write)
