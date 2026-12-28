@@ -65,13 +65,15 @@ function cacheAncestorScrollTops(el: HTMLElement): () => void {
  * to `height: auto` is skipped completely because the content height can only
  * grow or stay equal. Skipping the collapse eliminates Gecko scroll-anchoring
  * jitter entirely during normal typing.
+ *
+ * Returns the key of the box it sized, or null when the element has no layout yet.
  */
 function measureTextarea(
   ta: HTMLTextAreaElement,
   maxRows: number,
   onGrowth?: (px: number) => void,
   testForHeightReduction = true,
-): void {
+): string | null {
   const wrapper = ta.parentElement;
   const wrapperHeight = wrapper?.getBoundingClientRect().height ?? 0;
   const restoreHeight = wrapper?.style.height ?? "";
@@ -88,6 +90,7 @@ function measureTextarea(
   const restoreScrollTop = ta.scrollTop;
   let restoreAncestorScrollTops: (() => void) | undefined;
   let growth = 0;
+  let sizedBox: string | null = null;
   try {
     if (testForHeightReduction) {
       restoreAncestorScrollTops = cacheAncestorScrollTops(ta);
@@ -105,6 +108,8 @@ function measureTextarea(
       // the same way the browser would — the height can land below the old
       // offset (a large deletion, or re-measuring a draft that just capped).
       ta.scrollTop = Math.min(restoreScrollTop, Math.max(0, ta.scrollHeight - ta.clientHeight));
+      // Layout is clean here, so reading the box costs nothing.
+      sizedBox = boxKey(getComputedStyle(ta));
       if (restoreAncestorScrollTops) {
         restoreAncestorScrollTops();
       }
@@ -129,6 +134,25 @@ function measureTextarea(
   // post-release geometry — while the wrapper is still pinned, the sibling
   // hasn't shrunk yet and a pin written then is a silent no-op.
   onGrowth?.(growth);
+  return sizedBox;
+}
+
+/** The box a measure sized: what decides its result besides the draft and the row cap. */
+function boxKey(cs: CSSStyleDeclaration): string {
+  // Computed sizes ignore ancestor transforms (a dialog's scale-in), unlike the client rect, and
+  // read back identically in the observer. Longhands: an engine may serialize shorthands as "".
+  return [
+    cs.width,
+    cs.height,
+    cs.paddingTop,
+    cs.paddingRight,
+    cs.paddingBottom,
+    cs.paddingLeft,
+    cs.borderTopWidth,
+    cs.borderRightWidth,
+    cs.borderBottomWidth,
+    cs.borderLeftWidth,
+  ].join(" ");
 }
 
 /**
@@ -164,6 +188,8 @@ export function useAutoGrowTextarea(
   const prevValueRef = useRef(value);
   // The textarea last measured, so a newly mounted one is measured exactly once.
   const measuredRef = useRef<HTMLTextAreaElement | null>(null);
+  // The box the last measure sized; null when it found no layout.
+  const sizedBoxRef = useRef<string | null>(null);
 
   // Re-measure on content / maxRows change.
   useLayoutEffect(() => {
@@ -181,7 +207,12 @@ export function useAutoGrowTextarea(
     // A newly mounted textarea tests for reduction, so it drops the default rows height.
     const isNewTextarea = ta !== measuredRef.current;
     measuredRef.current = ta;
-    measureTextarea(ta, maxRows, onGrowthRef.current, testForHeightReduction || isNewTextarea);
+    sizedBoxRef.current = measureTextarea(
+      ta,
+      maxRows,
+      onGrowthRef.current,
+      testForHeightReduction || isNewTextarea,
+    );
   }, [ref, value, maxRows]);
 
   // One observer per element, so a 0-height mount recovers once layout settles. Newly
@@ -203,12 +234,16 @@ export function useAutoGrowTextarea(
     if (!ta) return;
     if (ta !== measuredRef.current) {
       measuredRef.current = ta;
-      measureTextarea(ta, maxRowsRef.current, onGrowthRef.current, true);
+      sizedBoxRef.current = measureTextarea(ta, maxRowsRef.current, onGrowthRef.current, true);
     }
     if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() =>
-      measureTextarea(ta, maxRowsRef.current, onGrowthRef.current, true),
-    );
+    const ro = new ResizeObserver(() => {
+      // A report of the box the last measure sized (the first one after observe(), or
+      // the measure's own height write) would measure the same: skip its layouts.
+      // Observers run after layout, so reading the box here normally costs nothing.
+      if (boxKey(getComputedStyle(ta)) === sizedBoxRef.current) return;
+      sizedBoxRef.current = measureTextarea(ta, maxRowsRef.current, onGrowthRef.current, true);
+    });
     ro.observe(ta);
     observerRef.current = ro;
   });

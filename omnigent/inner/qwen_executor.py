@@ -84,6 +84,61 @@ _ToolExecutor: TypeAlias = Callable[[str, _AcpJsonObject], Awaitable[_AcpJsonObj
 # raise an ENOENT the model understands. Any other error code surfaces raw.
 _ACP_RESOURCE_NOT_FOUND_CODE = -32002
 
+# The ~/.qwen entries a private QWEN_HOME is seeded with: provider settings, API-key
+# auth and a saved Qwen OAuth login.
+_QWEN_PRIVATE_STATE = (
+    "settings.json",
+    ".env",
+    "oauth_creds.json",
+    "subscription_credentials.json",
+    # MCP servers and their logins and approvals, folder trust, and user agents, skills and
+    # commands.
+    "extensions",
+    "extension-store",
+    "extension-secrets-v1.json",
+    "mcp-oauth-tokens.json",
+    "mcp-oauth-tokens-v2.json",
+    "mcpApprovals.json",
+    "trustedFolders.json",
+    "agents",
+    "skills",
+    "commands",
+    # User memory and instructions.
+    "QWEN.md",
+    "memory.md",
+    "rules",
+    "workflows",
+)
+# The entries above that are directories, so a symlinked one may be followed.
+_QWEN_PRIVATE_STATE_DIRS = (
+    "extensions",
+    "extension-store",
+    "agents",
+    "skills",
+    "commands",
+    "rules",
+    "workflows",
+)
+# Logins qwen refreshes during a session, synced with the owner's ~/.qwen while the CLI
+# runs and on exit: the MCP token list merges per server, the encrypted v2 token file per
+# server after decryption, and the rest per top-level key.
+_QWEN_ROTATED_FILES: dict[str, str | None] = {
+    "mcp-oauth-tokens.json": "serverName",
+    "mcp-oauth-tokens-v2.json": None,
+    "oauth_creds.json": None,
+    "subscription_credentials.json": None,
+}
+# Entries of the private home that carry credentials: when a readable one in ~/.qwen fails to
+# copy, the CLI does not start rather than starting without its login. A dangling or unreadable
+# one is skipped with a warning.
+_QWEN_REQUIRED_STATE = (
+    ".env",
+    "oauth_creds.json",
+    "subscription_credentials.json",
+    "mcp-oauth-tokens.json",
+    "mcp-oauth-tokens-v2.json",
+)
+
 
 class _AcpRequestError(Exception):
     """A handler failure to return as a JSON-RPC error on a server request.
@@ -252,6 +307,13 @@ class QwenExecutor(Executor):
         # Live OSEnvironment backing fs delegation, created lazily on the first
         # delegated op and torn down in :meth:`close`. ``None`` until then.
         self._os_environment: OSEnvironment | None = None
+        # Private QWEN_HOME used instead of ~/.qwen when enabled.
+        self._private_home: Path | None = None
+        self._private_home_env: dict[str, str] = {}
+        self._seeded_logins: dict[str, bytes] = {}
+        self._v2_codec: Any = None
+        # Keeps the logins in sync with the owner's copies while the qwen process runs.
+        self._login_sync_task: asyncio.Task[None] | None = None
         self._model = model
         self._qwen_path = qwen_path or "qwen"
         self._gateway_base_url = gateway_base_url
@@ -346,6 +408,8 @@ class QwenExecutor(Executor):
         # Resolve the path to spawn: the bare qwen binary, or a sandbox launcher
         # that confines the whole process tree when os_env requests it.
         launch_path = self._sandbox_launch_path(tuple(env.keys()))
+        env.update(self._private_home_env)
+        self._start_login_sync()
         # 16 MiB per-line limit for the stdout StreamReader.
         _STREAM_LIMIT = 16 * 1024 * 1024
         self._proc = await asyncio.create_subprocess_exec(
@@ -393,8 +457,14 @@ class QwenExecutor(Executor):
             if sandbox_spec.type == "none":
                 return self._qwen_path
             from .sandbox import (
+                PrivateHarnessSeedError,
+                cleanup_private_tmpdir,
                 create_exec_launcher,
+                create_private_harness_home,
+                private_harness_home_enabled,
                 resolve_sandbox,
+                seed_private_harness_state,
+                snapshot_private_files,
                 with_additional_read_roots,
                 with_additional_write_roots,
                 with_spawn_env_allowlist,
@@ -408,7 +478,32 @@ class QwenExecutor(Executor):
             # inside the jail.
             qwen_dir = Path(self._qwen_path).resolve().parent.parent
             sandbox = with_additional_read_roots(sandbox, [qwen_dir])
-            sandbox = with_additional_write_roots(sandbox, [Path.home() / ".qwen"])
+            if private_harness_home_enabled():
+                # A private copy of the auth and settings files, so the jail
+                # cannot rewrite the owner's ~/.qwen.
+                if self._private_home is None:
+                    self._private_home = create_private_harness_home(self)
+                    try:
+                        seed_private_harness_state(
+                            Path.home() / ".qwen",
+                            self._private_home,
+                            _QWEN_PRIVATE_STATE,
+                            _QWEN_PRIVATE_STATE_DIRS,
+                            required=_QWEN_REQUIRED_STATE,
+                        )
+                    except PrivateHarnessSeedError:
+                        # Seed again on the next start rather than run on a partial copy.
+                        cleanup_private_tmpdir(self._private_home)
+                        self._private_home = None
+                        raise
+                    self._seeded_logins = snapshot_private_files(
+                        self._private_home, list(_QWEN_ROTATED_FILES)
+                    )
+                self._private_home_env = {"QWEN_HOME": str(self._private_home)}
+                sandbox = with_additional_write_roots(sandbox, [self._private_home])
+                spawn_env_names = (*spawn_env_names, *self._private_home_env)
+            else:
+                sandbox = with_additional_write_roots(sandbox, [Path.home() / ".qwen"])
             sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
             return create_exec_launcher(self._qwen_path, sandbox, cwd=str(cwd))
 
@@ -1318,6 +1413,25 @@ class QwenExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
+        """Run one turn (:meth:`_run_turn_body`), then keep the logins qwen refreshed."""
+        # the logins are synced while the qwen
+        # process runs (see _start_login_sync), so a token another session rotated is
+        # picked up before this turn's refresh can spend it. Written back after every
+        # turn too, so a killed or timed-out process loses at most the current turn.
+        self._refresh_logins()
+        try:
+            async for event in self._run_turn_body(messages, tools, system_prompt, config):
+                yield event
+        finally:
+            self._write_back_rotated_tokens()
+
+    async def _run_turn_body(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None = None,
+    ) -> AsyncIterator[ExecutorEvent]:
         """Run one turn of the Qwen agent loop via ACP.
 
         Sends a ``session/prompt`` request and yields events until the
@@ -1337,6 +1451,7 @@ class QwenExecutor(Executor):
             # raises here (FileNotFoundError / OSError) — surface it as a clean
             # ExecutorError instead of letting it escape the generator.
             if self._proc is None or self._proc.returncode is not None:
+                self._write_back_rotated_tokens()
                 await self._start_process()
             await self._ensure_initialized()
             session_id = await self._ensure_session()
@@ -1575,6 +1690,59 @@ class QwenExecutor(Executor):
             # human-approval block above so a slow approval doesn't time out.
             deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
 
+    def _login_codecs(self) -> dict[str, Any]:
+        """The encrypted token file's codec, built once and only when that file was seeded."""
+        if "mcp-oauth-tokens-v2.json" not in self._seeded_logins:
+            return {}
+        if self._v2_codec is None:
+            from .sandbox import QwenEncryptedTokens  # noqa: FlagLocalImports
+
+            self._v2_codec = QwenEncryptedTokens()
+        return {"mcp-oauth-tokens-v2.json": self._v2_codec}
+
+    def _refresh_logins(self) -> None:
+        """Take logins other sessions or the host qwen (re-)authenticated since the seed."""
+        if self._private_home is None:
+            return
+        from .sandbox import refresh_private_files  # noqa: FlagLocalImports
+
+        refresh_private_files(
+            self._private_home,
+            Path.home() / ".qwen",
+            self._seeded_logins,
+            _QWEN_ROTATED_FILES,
+            self._login_codecs(),
+            adopt=tuple(_QWEN_ROTATED_FILES),
+        )
+
+    def _start_login_sync(self) -> None:
+        """Sync logins with the owner's copies until :meth:`close`, from process start."""
+        if self._private_home is None or (
+            self._login_sync_task and not self._login_sync_task.done()
+        ):
+            return
+        from .sandbox import sync_logins_periodically  # noqa: FlagLocalImports
+
+        self._login_sync_task = asyncio.create_task(
+            sync_logins_periodically(self._write_back_rotated_tokens)
+        )
+
+    def _write_back_rotated_tokens(self) -> None:
+        """Sync refreshed logins between qwen's private home and the owner's."""
+        if self._private_home is None:
+            return
+        from .sandbox import write_back_rotated_files  # noqa: FlagLocalImports
+
+        write_back_rotated_files(
+            self._private_home,
+            Path.home() / ".qwen",
+            self._seeded_logins,
+            _QWEN_ROTATED_FILES,
+            self._login_codecs(),
+        )
+        # Then take what other sessions or the host qwen refreshed meanwhile.
+        self._refresh_logins()
+
     async def close_session(self, session_key: str) -> None:
         """Close a named session (no-op; sessions are per-process)."""
 
@@ -1582,6 +1750,11 @@ class QwenExecutor(Executor):
         """Terminate the qwen subprocess and clean up."""
         with contextlib.suppress(Exception):
             self._mcp.close()
+        if self._login_sync_task:
+            self._login_sync_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._login_sync_task
+            self._login_sync_task = None
         if self._reader_task:
             self._reader_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1614,3 +1787,4 @@ class QwenExecutor(Executor):
                     _proc.kill_tree(self._proc)
             finally:
                 self._proc = None
+        self._write_back_rotated_tokens()

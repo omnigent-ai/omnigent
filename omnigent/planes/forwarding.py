@@ -12,7 +12,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import BaseRoute, Match
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from omnigent.planes.api import PLANE_TOKEN_HEADER
+from omnigent.planes.api import PLANE_TOKEN_HEADER, TICKET_WRITE_PATH
 from omnigent.planes.handlers import PlaneAuth
 
 PLANE_PEER_HEADER = "X-Omnigent-Plane-Peer"
@@ -56,9 +56,16 @@ class ProjectRoutesOnly:
     """Authenticate private project requests and reject unserved paths and methods."""
 
     def __init__(
-        self, app: ASGIApp, *, routes: tuple[BaseRoute, ...], auth: PlaneAuth, base_path: str = ""
+        self,
+        app: ASGIApp,
+        *,
+        routes: tuple[BaseRoute, ...],
+        auth: PlaneAuth,
+        base_path: str = "",
+        internal_app: ASGIApp | None = None,
     ) -> None:
         self.app, self.routes, self.auth, self.base_path = app, routes, auth, base_path
+        self.internal_app = internal_app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "websocket":
@@ -68,7 +75,13 @@ class ProjectRoutesOnly:
             return
         if scope["type"] == "http":
             if not _matches(scope, self.routes, self.base_path):
-                await Response(status_code=404)(scope, receive, send)
+                if self.internal_app is not None and (
+                    scope["path"] == TICKET_WRITE_PATH
+                    or scope["path"].startswith(TICKET_WRITE_PATH + "/")
+                ):
+                    await self.internal_app(scope, receive, send)
+                else:
+                    await Response(status_code=404)(scope, receive, send)
                 return
             headers = Headers(scope=scope)
             if not self.auth.authenticate(headers):

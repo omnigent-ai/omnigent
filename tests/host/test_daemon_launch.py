@@ -11,6 +11,8 @@ refused status poll killed ``omnigent run`` with a bare
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import click
 import httpx
 import pytest
@@ -217,14 +219,20 @@ class _AlwaysHtml:
 
 @pytest.fixture
 def fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Shrink the poll intervals so the wait loops iterate in milliseconds.
+    """Advance polling time explicitly so a stalled loop cannot exhaust the deadline."""
+    now = 0.0
 
-    Patches the module's own constants (read at call time by
-    ``daemon_poll_intervals``), keeping each test well under 100ms
-    instead of multiples of the real cadence. Both the opening interval
-    and the steady-state cap are shrunk — leaving the opening one at its
-    real value would dominate these short loops.
-    """
+    async def sleep(delay: float) -> None:
+        nonlocal now
+        now += delay
+
+    # Keep the real event loop's clock and sleep intact for HTTPX and other tasks.
+    loop = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(
+        daemon_launch,
+        "asyncio",
+        SimpleNamespace(get_event_loop=lambda: loop, sleep=sleep),
+    )
     monkeypatch.setattr(daemon_launch, "DAEMON_POLL_INITIAL_INTERVAL_S", 0.01)
     monkeypatch.setattr(daemon_launch, "DAEMON_POLL_INTERVAL_S", 0.01)
 

@@ -487,7 +487,7 @@ def test_ollama_detected_when_reachable(clean_env, monkeypatch: pytest.MonkeyPat
             name="ollama",
             kind="local",
             family="openai",
-            source="http://localhost:11434",
+            source="http://127.0.0.1:11434",
         )
     ]
 

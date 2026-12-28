@@ -244,11 +244,22 @@ def runner_hosts_session(
     auth_provider: AuthProvider | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    conversation_cache: dict[str, Conversation | None] | None = None,
+    owner_private: bool = False,
+    grant_page_limit: int | None = None,
+    label_keys: tuple[str, ...] = (),
 ) -> bool:
     """Verify a token-only runner's ownership and binding of one target.
 
     This removes a scope restriction on ordinary runner work; it grants no access
     beyond the route's normal permissions. Named agent calls never qualify.
+
+    :param conversation_cache: Rows this request already read, keyed by id, with at
+        least the closed and side-chat labels the ownership check reads.
+    :param owner_private: Also require that no one but the owner can add input, in the
+        same ownership walk (see :func:`require_owned_session`).
+    :param grant_page_limit: With *owner_private*, bound each session's grant read.
+    :param label_keys: Extra labels the walk reads into *conversation_cache*.
     """
     if ORCHESTRATION_SOURCE_HEADER in connection.headers:
         return False
@@ -276,7 +287,11 @@ def runner_hosts_session(
             conversation_store,
             permission_store,
             allow_inactive=True,
-            label_keys=(),
+            label_keys=label_keys,
+            conversation_cache=conversation_cache,
+            private=owner_private,
+            owner_private=owner_private,
+            grant_page_limit=grant_page_limit,
         )
     except OmnigentError:
         return False

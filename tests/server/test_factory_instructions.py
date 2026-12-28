@@ -25,6 +25,7 @@ from omnigent.db.db_models import DEFAULT_WORKSPACE_ID
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, set_envelope_cipher
 from omnigent.entities import Conversation
 from omnigent.factory.background import set_background_scope
+from omnigent.factory.beta.memory import memory_index
 from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
@@ -234,11 +235,14 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
             assert not app.state.factory_enabled_for(None)
     assert not session_instructions.has_session_instructions_providers()
     unregistered = await _init_body(conversation, monkeypatch)
+    enabled = server in {"factory", "allowlisted-owner", "factory-empty-lead"}
 
     async with app.router.lifespan_context(app):
         registered = list(session_instructions._providers)
         with recorded_statements(db_uri) as statements:
             body = await _init_body(conversation, monkeypatch)
+        # Role sessions also get the shared memory index, with no entries here.
+        index = memory_index([]) if enabled else ""
         if empty_lead:
             ordinary_body = await _init_body(ordinary, monkeypatch)
             ordinary_text = json.loads(ordinary_body)[SESSION_INIT_PAYLOAD_KEY][
@@ -248,6 +252,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
                 (
                     UNTRUSTED_INPUT_NOTICE,
                     identity_block("Reviewer", "Review every PR."),
+                    index,
                     TICKET_WORK_INSTRUCTIONS,
                     DEFAULT_HELPERS,
                 )
@@ -281,16 +286,22 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
             UNTRUSTED_INPUT_NOTICE,
             mandate_block("Ship weekly."),
             identity_block("Reviewer", "Review every PR."),
+            index,
             TICKET_WORK_INSTRUCTIONS,
             DEFAULT_HELPERS,
         )
     )
     if empty_lead:
         expected = "\n\n".join(
-            (UNTRUSTED_INPUT_NOTICE, identity_block("Lead", ""), LEAD_SKILL, DEFAULT_HELPERS)
+            (
+                UNTRUSTED_INPUT_NOTICE,
+                identity_block("Lead", ""),
+                index,
+                LEAD_SKILL,
+                DEFAULT_HELPERS,
+            )
         )
         assert dispatch in " ".join(text.split())
-    enabled = server in {"factory", "allowlisted-owner", "factory-empty-lead"}
     assert text == (expected if enabled else "")
     if server == "flag-off":
         # No Factory or project table is read, and no Factory store is even opened.

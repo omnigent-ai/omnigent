@@ -23,12 +23,12 @@
   },
   "agy": {
     "kind": "archive",
-    "version": "1.5.2",
+    "version": "1.6.2",
     "binary": "agy",
     "platforms": {
       "Linux-X64": {
-        "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.2/agy_cli_linux_x64.tar.gz",
-        "sha512": "aa876c0813572efaf85ed47983cc937414705d40490cbdb54f6e255656a4f8744ae38e457823e924fa8270b348124e0521d3cda3fec6824bb2d14b98a7a05baa",
+        "url": "https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.2/agy_cli_linux_x64.tar.gz",
+        "sha512": "97ce6d696c04f8cc871a92097c043e0f9d092298963a7ec2af8d9b5f72d83dc2b62ebb067fbf2ab8d4d06bbabb91408504dbfd24f93f557fd39d40088cdae971",
         "member": "antigravity"
       }
     }

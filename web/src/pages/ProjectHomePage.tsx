@@ -1,3 +1,4 @@
+import { joinTitle, useDocumentTitle } from "@/lib/documentTitle";
 import { useQuery } from "@tanstack/react-query";
 import { getProject, projectByIdKey } from "@/lib/projectsApi";
 import { ProjectFileViewerHost } from "@/projectHome/ProjectFileViewer";
@@ -160,6 +161,7 @@ function ProjectSessionsHome({
   composer: ReactNode;
   overlayClearance?: string;
 }) {
+  useDocumentTitle(joinTitle(projectName, "Board"));
   // Phones have no room beside the board; their cards open the full session.
   const [searchParams] = useSearchParams();
   const panelSessionId = isMobile ? null : searchParams.get(PROJECT_PANEL_SESSION_PARAM);

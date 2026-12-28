@@ -15,18 +15,27 @@ import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from urllib.parse import quote
-
-import h2.config
-import h2.connection
-import h2.errors
-import h2.events
-import h2.exceptions
-import h2.settings
 
 from omnigent.inner.egress.rules import EgressRule, check_request, is_dns_safe_host
 
+if TYPE_CHECKING:
+    import h2.connection
+
 logger = logging.getLogger(__name__)
+
+HostPolicyCheck = Callable[[str, int], bool]
+
+
+def host_policy_allows(check: HostPolicyCheck, host: str, port: int) -> bool:
+    """Apply a trusted synchronous restriction, denying on failure or invalid results."""
+    try:
+        return check(host, port) is True
+    except Exception:  # noqa: BLE001 — policy failures must deny without exposing details
+        logger.warning("Host policy check failed for %s:%d", host, port)
+        return False
+
 
 _BUF_SIZE = 65536
 _STREAM_RECV_WINDOW = 65535
@@ -549,8 +558,16 @@ async def forward_http2_tunnel(
     open_upstream: UpstreamOpener,
     open_http1_upstream: UpstreamOpener | None = None,
     rewrite_auth: AuthHeaderRewriter,
+    host_policy_check: HostPolicyCheck | None = None,
 ) -> None:
     """Terminate inbound HTTP/2, enforce L7 rules per stream, and relay upstream."""
+    import h2.config
+    import h2.connection
+    import h2.errors
+    import h2.events
+    import h2.exceptions
+    import h2.settings
+
     client_h2 = h2.connection.H2Connection(
         config=h2.config.H2Configuration(client_side=False, header_encoding=None)
     )
@@ -1608,6 +1625,9 @@ async def forward_http2_tunnel(
 
                 if not check_request(
                     rules, req.method, host, req.path, port=port, is_grpc=req.is_grpc
+                ) or (
+                    host_policy_check is not None
+                    and not host_policy_allows(host_policy_check, host, port)
                 ):
                     logger.warning(
                         "BLOCKED-H2 %s https://%s:%d%s", req.method, host, port, req.path

@@ -132,6 +132,14 @@ export async function logout(): Promise<void> {
  * navigate with a full page load so client caches reset.
  */
 export async function signOutOfBrowserSession(accountsEnabled: boolean): Promise<void> {
+  // Before navigating: this device keeps nothing of the viewer's pull request catalog. Loaded
+  // here, not with this module, so the catalog's code loads only for a sign-out.
+  try {
+    const { revokePullRequestMetadata } = await import("@/lib/pullRequestMetadata/lifecycle");
+    await revokePullRequestMetadata();
+  } catch {
+    // Revoking is best effort: sign-out goes ahead, and the next load cleans up.
+  }
   if (accountsEnabled) {
     await logout();
     window.location.href = withBasePath("/login");

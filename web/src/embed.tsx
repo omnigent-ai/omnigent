@@ -46,8 +46,10 @@ import {
   setOmnigentHostConfig,
 } from "./lib/host";
 import { prefetchSessionHostChain } from "./hooks/useSession";
+import { routeQueryBackgroundWorkThroughHost } from "./lib/queryBackgroundTasks";
 import { resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { keepsDesktopLayout } from "./lib/desktopAppLayout";
+import { markMissingHighlightInheritance } from "./lib/highlightInheritance";
 import { isMacElectronShell, isNativeShell } from "./lib/nativeBridge";
 import {
   applyStoredUiFontSize,
@@ -83,6 +85,7 @@ export { setOmnigentHostConfig } from "./lib/host";
 // host). One client at module scope, shared across the whole embed — mirrors
 // `main.tsx`'s standalone client (chat-tuned: 30s stale, no window-focus
 // refetch, which is noisy for chat).
+routeQueryBackgroundWorkThroughHost();
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: APP_QUERY_DEFAULTS,
@@ -200,6 +203,7 @@ function OmnigentProviders({
     setEmbedScopeRoot(el);
     if (el) {
       applyMobileAppTargetAttribute();
+      markMissingHighlightInheritance(el);
       applyStoredUiFontSize();
       applyUiFontFamily(readUiFontFamily());
       applyThemePalette(readThemePalette());

@@ -119,6 +119,7 @@ class Harness:
         mcp_manager: _FakeMcpManager | None = None,
         process_manager: _FakeProcessManager | None = None,
         spec_resolver: object | None = None,
+        server_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.app = FastAPI()
         self.mcp_manager = mcp_manager
@@ -179,7 +180,7 @@ class Harness:
             process_manager=process_manager,  # type: ignore[arg-type]
             resource_registry=SessionResourceRegistry(),
             runner_workspace=Path("/tmp/runner-workspace"),
-            server_client=httpx.AsyncClient(base_url="http://server"),
+            server_client=server_client or httpx.AsyncClient(base_url="http://server"),
             spec_resolver=spec_resolver,  # type: ignore[arg-type]
             terminal_registry=None,
             wake_on_async_result=None,
@@ -444,6 +445,36 @@ async def test_compaction_policy_reply_keeps_its_origin_after_a_new_turn(stale: 
         assert replayed_status == 200
         assert json.loads(replayed["result"]["output"]) == {"queued": True}
         assert h.compaction_requests == [SESSION]
+
+
+@pytest.mark.parametrize("guarded", [True, False])
+async def test_partial_scheduled_update_requires_the_guarded_envelope(guarded: bool) -> None:
+    # Record outbound writes without requiring a second server.
+    writes = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        writes.append((request.method, request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"saved": True})
+
+    task_id = "0123456789abcdef0123456789abcdef"
+    args = {"scheduled_task_id": task_id, "reasoning_effort": "medium"}
+    params = {"guardedTaskChange": args} if guarded else {"arguments": args}
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as server:
+        runner = Harness(server_client=server)
+        runner.spec_cache[SESSION] = _spec()
+        status, body = await runner.execute(_call("sys_scheduled_task_update", **params))
+    assert status == 200
+    output = json.loads(body["result"]["output"])
+    if guarded:
+        assert output == {"saved": True}
+        assert writes == [
+            ("PATCH", f"/v1/scheduled-tasks/{task_id}/guarded", {"reasoning_effort": "medium"})
+        ]
+    else:
+        assert "Missing review fields" in output["error"]
+        assert writes == []
 
 
 async def test_builtin_tool_dispatch_passes_session_context(
