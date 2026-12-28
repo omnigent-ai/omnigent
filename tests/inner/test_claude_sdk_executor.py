@@ -7307,6 +7307,67 @@ async def test_result_message_other_failure_stays_unclassified() -> None:
     assert error.remediation is None
 
 
+@pytest.mark.parametrize(
+    ("profile", "login_command"),
+    [
+        (None, "databricks auth login --host https://gw.example.com"),
+        ("oss", "databricks auth login --profile oss"),
+    ],
+)
+def test_supplied_databricks_helper_gets_the_exact_relogin_command(
+    profile: str | None, login_command: str
+) -> None:
+    """A gateway host with the generated Databricks CLI helper names the re-login command.
+
+    If this regresses, a session whose saved Databricks login expired is told
+    only to check its "base URL and auth command", with no way to recover.
+    """
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+
+    executor = ClaudeSDKExecutor(
+        gateway=True,
+        gateway_host="https://gw.example.com/",
+        base_url_override="https://gw.example.com/ai-gateway/anthropic",
+        gateway_auth_command=databricks_bearer_token_command("https://gw.example.com/", profile),
+        model="databricks-claude-sonnet-5-5",
+    )
+
+    hint = executor._provider_auth_hint()
+    assert f"`{login_command}`" in hint
+    assert "in a shell on the host" in hint
+
+
+def test_custom_helper_gets_no_databricks_relogin_command() -> None:
+    """A helper that does not mint through the Databricks CLI keeps the generic advice."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    executor = ClaudeSDKExecutor(
+        gateway=True,
+        base_url_override="https://llm.example.com",
+        gateway_auth_command="printf %s sk-test",
+    )
+
+    hint = executor._provider_auth_hint()
+    assert "databricks auth login" not in hint
+    assert "base URL and auth command" in hint
+
+
+def test_auth_failure_stderr_tail_is_redacted_and_bounded() -> None:
+    """The logged CLI stderr never carries a bearer token and stays short."""
+    from omnigent.inner.claude_sdk_executor import _auth_failure_stderr_tail
+
+    # Assembled at runtime so no token-shaped literal sits in the repository.
+    jwt = ".".join(["eyJ" + "a" * 20, "b" * 20, "c" * 20])
+    tail = _auth_failure_stderr_tail(
+        ["x" * 5000, f"Authorization: Bearer {jwt}", "Error: cache: token not found"]
+    )
+
+    assert jwt not in tail
+    assert "token not found" in tail
+    assert len(tail) <= 2000
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("profile", "login_command"),

@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import sys
@@ -81,6 +82,7 @@ from omnigent.models.claude_model_vocabulary import (
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
 from omnigent.native.permission_modes import CLAUDE_PREAPPROVED_MODES
+from omnigent.process_logging import redact_log_text
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
@@ -246,6 +248,35 @@ def _claude_auth_remediation(*, databricks_profile: bool, gateway: bool) -> str:
         "Sign in to Claude Code on the host that runs this agent (`claude auth login`), "
         f"or run `{cli_invocation()} setup` there to give the agent a Claude API key or gateway."
     )
+
+
+# The selector of a ``databricks auth token`` helper: bare, or double-quoted as
+# :func:`~omnigent.inner.databricks_executor.databricks_bearer_token_command` writes it.
+_DATABRICKS_HELPER_SELECTOR = re.compile(
+    r'databricks auth token --(profile|host) ("(?:[^"\\]|\\.)*"|\S+)'
+)
+_AUTH_FAILURE_STDERR_LIMIT = 2000
+
+
+def _databricks_helper_login_command(helper: str) -> str | None:
+    """The ``databricks auth login`` command that renews a Databricks CLI token helper.
+
+    :param helper: The gateway ``apiKeyHelper`` command.
+    :returns: e.g. ``"databricks auth login --host https://gateway.example.com"``,
+        or ``None`` when *helper* does not mint through the Databricks CLI.
+    """
+    match = _DATABRICKS_HELPER_SELECTOR.search(helper)
+    if match is None:
+        return None
+    value = match.group(2)
+    if value.startswith('"'):
+        value = re.sub(r"\\(.)", r"\1", value[1:-1])
+    return f"databricks auth login --{match.group(1)} {shlex.quote(value)}"
+
+
+def _auth_failure_stderr_tail(stderr_lines: list[str]) -> str:
+    """The end of the Claude CLI's stderr, with secrets redacted, for an auth-failure log."""
+    return redact_log_text("\n".join(stderr_lines[-20:]))[-_AUTH_FAILURE_STDERR_LIMIT:]
 
 
 # ---------------------------------------------------------------------------
@@ -3597,6 +3628,14 @@ class ClaudeSDKExecutor(Executor):
                 base_url = urlsplit(self._extra_env.get("ANTHROPIC_BASE_URL", ""))
                 login = f"databricks auth login --host {base_url.scheme}://{base_url.netloc}"
             return f"Check your selected ~/.databrickscfg profile; re-authenticate with `{login}`."
+        helper_login = _databricks_helper_login_command(
+            self._extra_env.get(_CLAUDE_API_KEY_HELPER_ENV_KEY, "")
+        )
+        if helper_login is not None:
+            return (
+                "Your Databricks login is missing or expired; run "
+                f"`{helper_login}` in a shell on the host that runs this agent."
+            )
         return _claude_auth_remediation(databricks_profile=False, gateway=bool(self._gateway))
 
     def _evict_client_on_cancel(
@@ -5450,6 +5489,13 @@ class ClaudeSDKExecutor(Executor):
                             terminal_auth_failure = not signing_rejected and (
                                 rejected or is_claude_auth_failure_text(failure_text)
                             )
+                            if terminal_auth_failure and stderr_lines:
+                                # The helper's own error, when the CLI relays it; stdout
+                                # (the token) is never captured here.
+                                logger.warning(
+                                    "claude-sdk auth failure; CLI stderr tail:\n%s",
+                                    _auth_failure_stderr_tail(stderr_lines),
+                                )
                             # Keep the next step in the message too: the REPL and
                             # SDK stream render only code/message.
                             failure_line = failure_text.rstrip(_TRAILING_PUNCTUATION)
