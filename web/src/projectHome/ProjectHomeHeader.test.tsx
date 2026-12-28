@@ -7,6 +7,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect } from "react";
@@ -263,6 +264,16 @@ function serveProject({
         });
       if (url.pathname === "/v1/projects/project-1/read-state")
         return Response.json({ data: [], next_cursor: null });
+      if (url.pathname === "/v1/projects/project-1/factory/connections")
+        return Response.json({
+          object: "project.connections",
+          configured_count: 0,
+          configured_count_more: false,
+          source_scan_complete: true,
+          sources: [],
+          slack_count: 0,
+          slack_count_more: false,
+        });
       if (url.pathname === "/v1/projects/project-1/factory")
         return factoryProject
           ? Response.json({
@@ -1351,7 +1362,11 @@ describe("ProjectHomeTitle", () => {
     fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
     fireEvent.click(await screen.findByRole("menuitem", { name: "Connections" }));
     expect(await screen.findByRole("dialog", { name: "Connections" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Manage channel links" })).toBeInTheDocument();
+    expect(
+      await within(await screen.findByRole("region", { name: "Slack" })).findByRole("button", {
+        name: "Open",
+      }),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("menu")).toBeNull();
     fireEvent.keyDown(screen.getByRole("dialog", { name: "Connections" }), { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

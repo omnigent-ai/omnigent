@@ -22,6 +22,7 @@ import httpx
 import pytest
 
 from omnigent.entities import Conversation, ErrorData
+from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
 from omnigent.factory.helper_limit import DEFAULT_MAX_CONCURRENT_HELPERS
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.instructions import (
@@ -168,6 +169,7 @@ def test_each_session_gets_the_mandate_then_only_its_own_identity(
     assert (
         text(LEAD_IDENTITY_UUID)
         == f"{mandate}\n\n{identity_block('Lead', 'Run the board.')}\n\n{LEAD_SKILL}"
+        f"\n\n{CONNECTION_DELIVERY_AUTHORITY}"
         f"\n\n{DEFAULT_HELPERS}"
     )
     # Unknown roles and ordinary sessions get the mandate and ticket guidance, with no helper
@@ -380,6 +382,8 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     sent = await session_instructions.with_session_instructions(sent, session)
     envelope = sent[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
+    # The claude-sdk part from the flag-on read doesn't outlive it.
+    assert "sdk_session_instructions" not in envelope
 
 
 @pytest.mark.parametrize(
