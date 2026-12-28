@@ -224,6 +224,16 @@ describe("resolveServerInfo sandbox_providers", () => {
     },
   );
 
+  it.each([
+    [true, true],
+    [false, false],
+    [undefined, undefined],
+    ["false", undefined],
+    [null, undefined],
+  ])("keeps only a boolean ticket-cleanup answer (%j)", async (value, expected) => {
+    expect((await probe({ factory_ticket_cleanup: value })).factory_ticket_cleanup).toBe(expected);
+  });
+
   it.each([undefined, false, "true", true])(
     "requires an explicit durable-input capability (%s)",
     async (value) => {
