@@ -246,16 +246,12 @@ def _isolated_env(
     return env
 
 
-def test_isolated_env_opts_out_of_conversation_auto_open(
-    mock_credentials_env: dict[str, str],
-    tmp_path: Path,
-) -> None:
+def test_isolated_env_opts_out_of_conversation_auto_open(tmp_path: Path) -> None:
     """Interactive resumption runs in a fresh config home never open conversation tabs.
 
-    :param mock_credentials_env: Shared mock-LLM subprocess environment.
     :param tmp_path: Per-test directory holding the fake ``$HOME``.
     """
-    env = _isolated_env(mock_credentials_env, tmp_path / "home")
+    env = _isolated_env({}, tmp_path / "home")
     config_path = Path(env["OMNIGENT_CONFIG_HOME"]) / "config.yaml"
 
     assert _resolve_auto_open_conversation_setting(load_global_config(config_path)) is False
