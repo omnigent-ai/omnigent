@@ -3737,16 +3737,22 @@ async def _is_offline_user_host(deps: FireDeps, host_id: str | None, exc: Except
 
     if not isinstance(exc, _SessionUnreachableError) or host_id is None or deps.host_store is None:
         return False
-    if deps.host_registry is not None and deps.host_registry.get(host_id) is not None:
-        return False
+    host_registry, host_store = deps.host_registry, deps.host_store
+
+    def _host_is_offline() -> bool:
+        # The registry's lock is shared with worker threads, so both reads run off the loop.
+        if host_registry is not None and host_registry.get(host_id) is not None:
+            return False
+        host = host_store.get_host(host_id)
+        return host is not None and host.sandbox_provider is None and not host_is_live(host)
+
     try:
-        host = await asyncio.to_thread(deps.host_store.get_host, host_id)
+        return await asyncio.to_thread(_host_is_offline)
     except Exception:
         _logger.warning(
             "scheduled fire: could not check whether host %s is offline", host_id, exc_info=True
         )
         return False
-    return host is not None and host.sandbox_provider is None and not host_is_live(host)
 
 
 async def _skip_offline_timer_firing(
