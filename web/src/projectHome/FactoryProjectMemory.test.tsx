@@ -13,6 +13,14 @@ const base = "/v1/projects/example-project/memory";
 const sharedPath = "/project/notes";
 const rolePath = "/identities/reviewer/checkpoint";
 const entryUrl = (path: string) => `${base}/entry?${new URLSearchParams({ path })}`;
+// The root page stops before the plans folder, which only its prefix lists; q2 shows only once
+// the plans folder loads.
+const treeListings: Record<string, string[]> = {
+  "/": [sharedPath, rolePath],
+  "/project": [sharedPath, "/project/plans/q1"],
+  "/project/plans": ["/project/plans/q1", "/project/plans/q2"],
+  "/identities": [rolePath, "/identities/lead/plan"],
+};
 
 afterEach(() => {
   cleanup();
@@ -185,8 +193,9 @@ it("lists, filters, pages text search, edits and saves, then retries a partial s
     },
   ]);
   fireEvent.change(search, { target: { value: "" } });
-  await screen.findByRole("button", { name: "identities" });
-  fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
+  fireEvent.click(await screen.findByRole("button", { name: "identities" }));
+  fireEvent.click(await screen.findByRole("button", { name: "reviewer" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select all shown" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
   const confirmation = within(screen.getByRole("dialog", { name: "Delete selected memories?" }));
   fireEvent.click(confirmation.getByRole("button", { name: "Delete memories" }));
@@ -254,15 +263,8 @@ it("builds folders from paths, loads each opened folder once by prefix, and keep
       failRoles = false;
       return Response.json({}, { status: 503 });
     }
-    // The first root page stops before the plans folder, which only its prefix lists.
-    const listed: Record<string, string[]> = {
-      "/": [sharedPath, rolePath],
-      "/project": [sharedPath, "/project/plans/q1"],
-      "/project/plans": ["/project/plans/q1"],
-      "/identities": [rolePath, "/identities/lead/plan"],
-    };
     return Response.json({
-      entries: listed[prefix].map((path) => ({ path, snippet: null })),
+      entries: treeListings[prefix].map((path) => ({ path, snippet: null })),
       next_page_token: prefix === "/" ? "root-next" : null,
     });
   });
@@ -288,6 +290,38 @@ it("builds folders from paths, loads each opened folder once by prefix, and keep
   });
   expect(await screen.findByRole("button", { name: "/project/plans/q1" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "project" })).toBeNull();
+});
+
+it("selects all shown rows, including an open folder's loaded entries, but not a closed folder's", async () => {
+  const deleted: string[] = [];
+  vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+    const url = new URL(String(input), "https://example.test");
+    if (init?.method === "DELETE") {
+      deleted.push(url.searchParams.get("path")!);
+      return Response.json({ deleted: true });
+    }
+    return Response.json({
+      entries: treeListings[url.searchParams.get("path_prefix")!].map((path) => ({ path })),
+      next_page_token: null,
+    });
+  });
+  mount(true);
+  fireEvent.click(await screen.findByRole("button", { name: "project" }));
+  await screen.findByRole("button", { name: "plans" });
+  const selectShown = screen.getByRole("checkbox", { name: "Select all shown" });
+  fireEvent.click(selectShown);
+  expect(selectShown).toBeChecked();
+  expect(screen.getByText("1 selected across pages")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "plans" }));
+  await screen.findByRole("button", { name: "q2" });
+  expect(selectShown).not.toBeChecked();
+  fireEvent.click(selectShown);
+  expect(screen.getByText("3 selected across pages")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
+  fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
+  await waitFor(() =>
+    expect(deleted).toEqual([sharedPath, "/project/plans/q1", "/project/plans/q2"]),
+  );
 });
 
 it("shows the selected memory even when its list fails", async () => {

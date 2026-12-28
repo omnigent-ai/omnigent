@@ -2,9 +2,11 @@ import { Fragment, useEffect, useRef, useState, type AriaAttributes, type ReactN
 import { ChevronRightIcon, FileTextIcon, FolderIcon } from "lucide-react";
 import {
   useInfiniteQuery,
+  useIsFetching,
   useMutation,
   useQuery,
   useQueryClient,
+  type InfiniteData,
   type QueryKey,
 } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
@@ -104,7 +106,7 @@ const CONTROL_NAMES: Record<MemoryControl, string> = {
   search: "Search memories",
   filter: "Filter",
   retryList: "Retry loading memories",
-  selectPage: "Select all on this page",
+  selectPage: "Select all shown",
   delete: "Delete selected memories",
   retryDetail: "Retry loading memory",
   previous: "Previous page",
@@ -149,6 +151,26 @@ function memoryLevel(
     folders: [...folders].map(([path, name]) => ({ path, name })).sort(byName),
     entries: [...leaves.values()].sort(byName),
   };
+}
+
+/**
+ * The entries whose rows show, in the tree's order: those in each open folder, then `folder`'s
+ * own. `openFolderEntries` gives an open folder's loaded entries and `null` for a closed one.
+ */
+function shownEntries(
+  folder: string,
+  entries: readonly MemoryEntry[],
+  includeFolderEntry: boolean,
+  openFolderEntries: (path: string) => readonly MemoryEntry[] | null,
+): MemoryEntry[] {
+  const level = memoryLevel(entries, folder, includeFolderEntry);
+  return [
+    ...level.folders.flatMap(({ path }) => {
+      const loaded = openFolderEntries(path);
+      return loaded ? shownEntries(path, [...entries, ...loaded], false, openFolderEntries) : [];
+    }),
+    ...level.entries.map(({ entry }) => entry),
+  ];
 }
 
 interface MemoryTree {
@@ -308,6 +330,9 @@ export function MemoryManager({
   const [message, setMessage] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [mount] = useState(() => ++memoryManagerMounts);
+  const folderKey: QueryKey = [...baseKey, "page", "folder", mount];
+  // Re-render when a folder listing lands, so the rows counted as shown stay current.
+  useIsFetching({ queryKey: folderKey });
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
@@ -366,7 +391,17 @@ export function MemoryManager({
     ? [...(page.data?.entries ?? [])].sort(comparePaths)
     : (page.data?.entries ?? []);
   const isSelected = (entry: MemoryEntry) => selected.get(entry.path) === (entry.entry_id ?? null);
-  const allOnPage = entries.length > 0 && entries.every(isSelected);
+  const rootFolder = prefix.replace(/\/+$/, "");
+  const shown = searching
+    ? entries
+    : shownEntries(rootFolder, entries, true, (path) =>
+        expanded.has(path)
+          ? (client
+              .getQueryData<InfiniteData<MemoryPage>>([...folderKey, path])
+              ?.pages.flatMap((loaded) => loaded.entries) ?? [])
+          : null,
+      );
+  const allShown = shown.length > 0 && shown.every(isSelected);
 
   function viewPath(path: string) {
     setViewed(path);
@@ -413,11 +448,11 @@ export function MemoryManager({
       setEditing(null);
     },
   });
-  function selectPage() {
+  function selectShown() {
     setSelected((previous) => {
       const next = new Map(previous);
-      for (const entry of entries) {
-        if (allOnPage) next.delete(entry.path);
+      for (const entry of shown) {
+        if (allShown) next.delete(entry.path);
         else next.set(entry.path, entry.entry_id ?? null);
       }
       return next;
@@ -457,7 +492,7 @@ export function MemoryManager({
     setBusy(false);
   }
   const tree: MemoryTree = {
-    queryKey: [...baseKey, "page", "folder", mount],
+    queryKey: folderKey,
     list: operations.list,
     expanded,
     toggle: (path) =>
@@ -578,11 +613,11 @@ export function MemoryManager({
                       <input
                         type="checkbox"
                         {...control("selectPage")}
-                        checked={allOnPage}
-                        disabled={!entries.length || busy}
-                        onChange={selectPage}
+                        checked={allShown}
+                        disabled={!shown.length || busy}
+                        onChange={selectShown}
                       />
-                      Select all on this page
+                      Select all shown
                     </label>
                     <span className="text-sm text-muted-foreground">
                       {selected.size} selected across pages
@@ -610,7 +645,7 @@ export function MemoryManager({
                     </ul>
                   ) : (
                     <MemoryTreeLevel
-                      folder={prefix.replace(/\/+$/, "")}
+                      folder={rootFolder}
                       entries={entries}
                       includeFolderEntry
                       tree={tree}

@@ -100,7 +100,7 @@ it("limits concurrent deletions and stops scheduling them after unmount", async 
   });
   const view = mount(true);
   await screen.findByText("item-0");
-  fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select all shown" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
   await waitFor(() => expect(started).toBe(4));
@@ -339,7 +339,7 @@ it("retains the selected IDs across a missing batch route and a path replacement
   });
   mount(true);
   await screen.findByRole("button", { name: "a" });
-  fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select all shown" }));
   const remove = () => {
     fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
@@ -411,7 +411,7 @@ it("browses pages, loads content on demand, and retries partial deletion", async
   expect(screen.queryByText("Full content")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "a" }));
   expect(await screen.findByText("Full content")).toBeTruthy();
-  fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
+  fireEvent.click(screen.getByRole("checkbox", { name: "Select all shown" }));
   fireEvent.click(screen.getByRole("button", { name: "Next page" }));
   expect(await screen.findByText("Second")).toBeTruthy();
   fireEvent.click(screen.getByRole("checkbox", { name: "Select b" }));
@@ -497,7 +497,7 @@ it("splits selections across pages into batches of at most 100", async () => {
   for (const offset of [0, 25, 50, 75, 100]) {
     // oxlint-disable-next-line no-await-in-loop -- each page must render before selection.
     await screen.findByRole("button", { name: `memory-${offset}` });
-    fireEvent.click(screen.getByRole("checkbox", { name: "Select all on this page" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all shown" }));
     if (offset < 100) fireEvent.click(screen.getByRole("button", { name: "Next page" }));
   }
   expect(screen.getByText("101 selected across pages")).toBeVisible();

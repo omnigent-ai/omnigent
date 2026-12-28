@@ -237,7 +237,7 @@ export const MANAGED_MEMORY_ENTRY = settingsEntry({
     pathPrefix: "Path prefix",
     filter: "Filter",
     search: "Search memories",
-    selectPage: "Select all on this page",
+    selectPage: "Select all shown",
     previous: "Previous page",
     next: "Next page",
     delete: "Delete selected memories",
