@@ -16,7 +16,7 @@ from omnigent.db.utils import _build_alembic_config, _get_current_db_revision, g
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
-_PREVIOUS = "3fd1939f09ed"
+_PREVIOUS = "ca0c0455121a"
 _REVISION = "9c27d4e8b6a1"
 _TABLE = "omnigent_conversation_metadata"
 _COLUMN = "pending_elicitation_since"

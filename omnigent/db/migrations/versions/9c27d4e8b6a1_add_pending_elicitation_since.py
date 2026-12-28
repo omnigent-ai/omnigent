@@ -1,7 +1,7 @@
 """Add the start of a session's pending-prompt period.
 
 Revision ID: 9c27d4e8b6a1
-Revises: 3fd1939f09ed
+Revises: ca0c0455121a
 
 Ship before the application writer. Existing rows remain NULL until observed.
 Older writers can ignore the column, but an older binary may refuse startup
@@ -21,7 +21,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "9c27d4e8b6a1"
-down_revision: str | None = "3fd1939f09ed"
+down_revision: str | None = "ca0c0455121a"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
