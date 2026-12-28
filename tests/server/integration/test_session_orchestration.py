@@ -3346,19 +3346,20 @@ async def test_a_persons_own_session_can_start_in_a_mode_that_skips_approval(
 async def test_a_planted_reported_mode_does_not_skip_approval_for_nested_agents(
     creator_client, auth_app, db_uri, monkeypatch
 ):
-    """An editor can write a session's reported-mode label but not its launch mode."""
+    """Only the owner writes a session's reported-mode label, and it never skips approval."""
     creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
     session_id = creator["session_id"]
     SqlAlchemyPermissionStore(db_uri).grant("bob", session_id, LEVEL_EDIT)
-    planted = await creator_client.patch(
-        f"/v1/sessions/{session_id}",
-        json={"labels": {"omnigent.codex_native.approval_mode": "full-access"}},
-        headers={"X-Forwarded-Email": "bob"},
+    planted_label = {"labels": {"omnigent.codex_native.approval_mode": "full-access"}}
+    by_editor = await creator_client.patch(
+        f"/v1/sessions/{session_id}", json=planted_label, headers={"X-Forwarded-Email": "bob"}
     )
-    assert planted.status_code == 200, planted.text
+    assert by_editor.status_code == 403, by_editor.text
     # A shared source can't start sessions, so the owner removes the editor first.
     revoked = await creator_client.delete(f"/v1/sessions/{session_id}/permissions/bob")
     assert revoked.status_code == 204, revoked.text
+    by_owner = await creator_client.patch(f"/v1/sessions/{session_id}", json=planted_label)
+    assert by_owner.status_code == 200, by_owner.text
     result = json.loads(
         await execute_tool(
             tool_name="sys_session_create",

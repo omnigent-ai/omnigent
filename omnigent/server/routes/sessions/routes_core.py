@@ -5507,6 +5507,7 @@ def register_core_routes(
             or body.approval_mode is not None
             or _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY in (body.labels or {})
             or _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in (body.labels or {})
+            or _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY in (body.labels or {})
         )
         set_share_workspace = "share_workspace_files" in body.model_fields_set
         # Mute is a per-viewer preference like a pin, so it needs only READ too.
