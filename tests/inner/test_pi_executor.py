@@ -4678,8 +4678,29 @@ def test_gateway_catalog_keeps_live_models_when_mlflow_enrichment_fails(failure_
         lookup.assert_called_once_with("system.ai.gpt-live")
 
 
-def test_dedicated_gateway_fetches_wire_catalog_from_workspace_host() -> None:
+@pytest.mark.parametrize(
+    ("recorded_workspace_id", "expected_fetches"),
+    [
+        pytest.param("123", [("https://workspace.example.test", "gateway-token")], id="match"),
+        pytest.param("999", [], id="profile-records-another-workspace"),
+    ],
+)
+def test_dedicated_gateway_fetches_wire_catalog_from_workspace_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recorded_workspace_id: str,
+    expected_fetches: list[tuple[str, str]],
+) -> None:
     """Dedicated gateway hosts resolve their workspace before UC discovery."""
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    config_file = tmp_path / "databrickscfg"
+    config_file.write_text(
+        "[DEFAULT]\nhost = https://workspace.example.test\n"
+        f"workspace_id = {recorded_workspace_id}\n"
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config_file))
     with (
         patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"),
         patch(
@@ -4688,7 +4709,7 @@ def test_dedicated_gateway_fetches_wire_catalog_from_workspace_host() -> None:
         ),
         patch(
             "omnigent.harnesses.pi_native.credentials.resolve_databricks_workspace",
-            return_value=SimpleNamespace(host="https://workspace.cloud.databricks.com"),
+            return_value=SimpleNamespace(host="https://workspace.example.test"),
         ),
         patch(
             "omnigent.models.model_catalog.fetch_databricks_model_service_entries",
@@ -4698,16 +4719,13 @@ def test_dedicated_gateway_fetches_wire_catalog_from_workspace_host() -> None:
     ):
         executor = PiExecutor(
             gateway=True,
-            gateway_host="https://123.ai-gateway.cloud.databricks.com",
-            base_urls_override={"claude": "https://123.ai-gateway.cloud.databricks.com/anthropic"},
+            gateway_host="https://123.ai-gateway.example.test",
+            base_urls_override={"claude": "https://123.ai-gateway.example.test/anthropic"},
             gateway_auth_command="printf token",
         )
         _run(executor._load_gateway_model_wire_apis())
 
-    fetch.assert_called_once_with(
-        "https://workspace.cloud.databricks.com",
-        "gateway-token",
-    )
+    assert [call.args for call in fetch.call_args_list] == expected_fetches
 
 
 def test_generic_anthropic_gateway_skips_databricks_wire_catalog() -> None:
