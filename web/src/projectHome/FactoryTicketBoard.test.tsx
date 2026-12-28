@@ -6891,6 +6891,58 @@ describe("Factory team session panel", () => {
         await waitFor(() => expect(location()).toBe("/projects/Payments?session=lead-1"));
         expect(localStorage.getItem(viewStorageKey)).toBeNull();
       });
+
+      it.each([
+        { before: "nothing", picked: null, search: `tab=home&ticket=${TICKET_ID}` },
+        { before: "Config", picked: "Config", search: "tab=rules" },
+      ])(
+        "settles on $search when identity resolves after picking $before",
+        async ({ picked, search }) => {
+          identity.owner = null;
+          localStorage.setItem(viewStorageKey, "home");
+          localStorage.setItem(ticketStorageKey, `ticket=${TICKET_ID}`);
+          serveViews();
+          renderHome(true, undefined, withViews);
+          await screen.findByRole("link", { name: /Fix the login redirect/ });
+          if (picked) {
+            const views = within(screen.getByRole("navigation", { name: "Project views" }));
+            fireEvent.click(views.getByRole("link", { name: picked }));
+            await screen.findByTestId("factory-rules-content");
+          }
+          await act(async () => {});
+
+          act(() => {
+            identity.owner = "viewer@example.test";
+            for (const listener of identity.listeners) listener();
+          });
+
+          await waitFor(() => expect(location()).toBe(`/projects/Payments?${search}`));
+          expect(currentView()).toBe(picked ?? "Home");
+          await waitFor(() =>
+            expect(localStorage.getItem(viewStorageKey)).toBe(picked ? "rules" : "home"),
+          );
+        },
+      );
+
+      it.each([
+        { view: "home", unavailable: "no linked Home space", betaAvailable: true },
+        { view: "rules", unavailable: "no Config beta", betaAvailable: false },
+      ])("stays on the Board when the remembered $view has $unavailable", async (scenario) => {
+        localStorage.setItem(viewStorageKey, scenario.view);
+        serve({
+          owned: true,
+          level: LEVEL_EDIT,
+          betaAvailable: scenario.betaAvailable,
+          override: serveRoster(),
+        });
+        renderHome(true, undefined, withViews);
+
+        await screen.findByRole("link", { name: /Fix the login redirect/ });
+        await act(async () => {});
+        const content = scenario.view === "home" ? "factory-home-space" : "factory-rules-content";
+        expect(screen.queryByTestId(content)).toBeNull();
+        expect(location()).toBe("/projects/Payments");
+      });
     });
 
     it("isolates a different viewer's and project's remembered session", async () => {
