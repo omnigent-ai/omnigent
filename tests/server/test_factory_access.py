@@ -776,13 +776,18 @@ async def test_a_child_shows_the_level_its_live_root_gives_everywhere(
 
     With every flag off it shows its own Read grant everywhere, as on main.
     """
+
+    class OwnCheck(SqlAlchemyPermissionStore):
+        def check_access(self, user_id, conversation_id, required_level, **options):
+            return super().check_access(user_id, conversation_id, required_level, **options)
+
     app, provider = _app(db_uri, tmp_path, _factory_for({ALICE, BOB} if caller_on else {ALICE}))
-    permissions = SqlAlchemyPermissionStore(db_uri)
-    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = OwnCheck(db_uri)
+    sessions = SqlAlchemyConversationStore(db_uri)
     async with _client(app) as client:
         _, project_id = await _seed(db_uri, client, opted_in=True, level=None)
-        root = conversations.create_conversation(agent_id=AGENT_ID, project_id=project_id)
-        child = conversations.create_conversation(
+        root = sessions.create_conversation(agent_id=AGENT_ID, project_id=project_id)
+        child = sessions.create_conversation(
             agent_id=AGENT_ID, parent_conversation_id=root.id, kind="sub_agent"
         )
         # With only the project's Read, a cold GET with the caller's flag on reads the root's
@@ -802,8 +807,10 @@ async def test_a_child_shows_the_level_its_live_root_gives_everywhere(
         permissions.grant(BOB, child.id, LEVEL_READ)
         app.state.feature_flags.factory_reads.clear()
         assert await _level(client, child.id) == LEVEL_OWNER
-        # The check reads the root's live project once and keeps its levels for the one shown.
-        assert app.state.feature_flags.factory_reads.count(ALICE) == 1
+        with project_session_access_scope(app.state.factory):
+            got = require_access_and_level_sync(BOB, child.id, LEVEL_READ, permissions, sessions)
+        # The SQL store and one overriding check_access each read the root's live project once.
+        assert (got.level, app.state.feature_flags.factory_reads.count(ALICE)) == (LEVEL_OWNER, 2)
         assert await _child_levels(app, client, child.id) == [LEVEL_OWNER] * 4
         app.state.feature_flags = _factory_for(set())
         assert await _child_levels(app, client, child.id) == [LEVEL_READ] * 4

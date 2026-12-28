@@ -473,17 +473,18 @@ class PermissionStore(ABC):
 
     def check_access_with_snapshot(
         self, user_id: str | None, root_id: str, required_level: int, *, project_id: str | None
-    ) -> tuple[bool, ResolvedAccess]:
-        """:meth:`check_access` on a root, and the filtered grants its live project shows."""
-        # Called as stores that predate its keywords take it; the grants are then read again.
+    ) -> tuple[bool, Callable[[], ResolvedAccess]]:
+        """:meth:`check_access` on a root, and a getter of the grants its live project leaves."""
+        # Called as stores that predate its keywords take it; the getter reads the grants again.
         options = {"project_id": project_id} if project_id else {}
-        allowed = self.check_access(user_id, root_id, required_level, **options)
-        if not (allowed and project_id and self.factory_projects([project_id])):
-            return allowed, ResolvedAccess(False, None, None)
-        access = self.resolve_access(user_id, root_id)
-        return allowed, self.filter_session_access(
-            user_id, root_id, access, project_id=project_id, factory_project=True
-        )
+
+        def snapshot() -> ResolvedAccess:
+            access = self.resolve_access(user_id, root_id)
+            return self.filter_session_access(
+                user_id, root_id, access, project_id=project_id, factory_project=True
+            )
+
+        return self.check_access(user_id, root_id, required_level, **options), snapshot
 
     def factory_projects(self, project_ids: list[str]) -> dict[str, Project]:
         """The projects among *project_ids* the live Factory policy governs; none read when off."""

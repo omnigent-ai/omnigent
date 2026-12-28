@@ -1342,13 +1342,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
 
     def check_access_with_snapshot(
         self, user_id: str | None, root_id: str, required_level: int, *, project_id: str | None
-    ) -> tuple[bool, ResolvedAccess]:
+    ) -> tuple[bool, Callable[[], ResolvedAccess]]:
         """See base class; one read decides and gives it, unless a subclass overrides the check."""
         if type(self).check_access is not SqlAlchemyPermissionStore.check_access:
             return super().check_access_with_snapshot(
                 user_id, root_id, required_level, project_id=project_id
             )
-        return self._check_access(user_id, root_id, required_level, project_id)
+        allowed, decided = self._check_access(user_id, root_id, required_level, project_id)
+        return allowed, lambda: decided
 
     def _check_access(
         self,

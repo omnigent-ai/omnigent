@@ -302,18 +302,17 @@ def _check_session_access(
                 access = permission_store.filter_session_access(
                     user_id, conv.id, access, project_id=conv.project_id
                 )
-            allowed = resolved_allows(access, required_level)
+            allowed, snapshot = resolved_allows(access, required_level), lambda: access
         else:
             # Without the caller's own flag, main's uncached check decides.
-            allowed, access = permission_store.check_access_with_snapshot(
+            allowed, snapshot = permission_store.check_access_with_snapshot(
                 user_id, conv.id, required_level, project_id=conv.project_id
             )
-        via_project = None if allowed else project_level(user_id, conv, resolved_level(access))
+        via_project = None if allowed else project_level(user_id, conv, None)
         allowed = allowed or level_satisfies(via_project, required_level)
         if allowed and conv.project_id and permission_store.factory_projects([conv.project_id]):
-            if via_project is None:
-                via_project = project_level(user_id, conv, resolved_level(access))
-            root_levels[conv.id] = (resolved_level(access), via_project)
+            own = None if via_project else resolved_level(snapshot())
+            root_levels[conv.id] = (own, via_project or project_level(user_id, conv, own))
         return allowed
     # A filed root's grants pass the store's Factory filter; stores without it get the old call.
     if permission_store.check_access(

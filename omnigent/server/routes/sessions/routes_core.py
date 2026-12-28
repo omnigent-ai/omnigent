@@ -575,29 +575,21 @@ def _project_acl_levels(
     if user_is_admin or user_id is None or not follow_project_acl:
         return set(), _project_levels(user_id, conversations, perms_by_conv, user_is_admin)
     roots = session_access_roots(conversation_store, conversations, reads.loaded)
+
+    def may_be_governed(conv: Conversation) -> bool:
+        if conv.parent_conversation_id is not None:
+            return True
+        grants = perms_by_conv.get(conv.id, [])
+        level = _permission_level_from_grants(user_id, grants, False)
+        return level is not None and (
+            not level_satisfies(level, LEVEL_OWNER)
+            or any(grant.user_id not in (user_id, RESERVED_USER_PUBLIC) for grant in grants)
+        )
+
     candidates = [
         root
         for conv in conversations
-        if (root := roots.get(conv.id)) is not None
-        and root.project_id
-        and (
-            conv.parent_conversation_id is not None
-            or (
-                (
-                    level := _permission_level_from_grants(
-                        user_id, perms_by_conv.get(conv.id, []), False
-                    )
-                )
-                is not None
-                and (
-                    not level_satisfies(level, LEVEL_OWNER)
-                    or any(
-                        grant.user_id not in (user_id, RESERVED_USER_PUBLIC)
-                        for grant in perms_by_conv.get(conv.id, [])
-                    )
-                )
-            )
-        )
+        if (root := roots.get(conv.id)) is not None and root.project_id and may_be_governed(conv)
     ]
     enabled_projects = permission_store.factory_projects(
         [root.project_id for root in candidates if root.project_id]
