@@ -25,7 +25,7 @@ from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.orm import Session, undefer
 
 from omnigent.db import utils as db_utils
-from omnigent.db.db_models import SqlAgent, workspace_scope
+from omnigent.db.db_models import SqlAgent, SqlConversationMetadata, workspace_scope
 from omnigent.db.enum_codecs import encode_agent_kind
 from omnigent.db.utils import (
     _engine_cache,
@@ -77,12 +77,31 @@ def no_column_db_uri(tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
                 engine = get_or_create_engine(uri)
             columns = {column["name"] for column in sa.inspect(engine).get_columns("agents")}
             assert "project_id" not in columns
+            _add_later_metadata_columns(engine)
             yield uri
         finally:
             with _engine_lock:
                 cached = _engine_cache.pop(normalize_database_url(uri), None)
             if cached is not None:
                 cached.dispose()
+
+
+def _add_later_metadata_columns(engine: sa.Engine) -> None:
+    """Add session metadata columns from later revisions, which session creates write.
+
+    Only ``agents`` is held at the earlier revision; the rest of the schema follows
+    the deploy order, where nullable columns land before the code that writes them.
+    """
+    table = SqlConversationMetadata.__table__
+    present = {column["name"] for column in sa.inspect(engine).get_columns(table.name)}
+    with engine.begin() as conn:
+        for column in table.columns:
+            if column.name not in present:
+                assert column.nullable, column.name
+                column_type = column.type.compile(dialect=engine.dialect)
+                conn.execute(
+                    sa.text(f"ALTER TABLE {table.name} ADD COLUMN {column.name} {column_type}")
+                )
 
 
 @pytest.fixture
