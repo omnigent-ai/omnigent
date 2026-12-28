@@ -957,8 +957,16 @@ def resolve_claude_model_access(
                 source_env_names=source_env_names,
                 static_credential_value=token,
             )
-        if databricks_profile:
-            authority = f"https://{urlsplit(base_url).hostname}"
+        from .databricks_executor import databricks_bearer_token_command
+
+        authority = f"https://{urlsplit(base_url).hostname}"
+        # Mint the profile's token only for the profile's own command: any host or
+        # auth-command override names a different identity, so fail closed below.
+        # The helper embeds the profile host as written (case, explicit :443), so
+        # rebuild it from the base URL's origin as written, not the parsed hostname.
+        if databricks_profile and helper == databricks_bearer_token_command(
+            base_url[: len(base_url) - len(endpoint.path)], databricks_profile
+        ):
             executable = _pin_auth_python_runtime(_resolve_auth_executable())
             config_source = (
                 Path(env.get("DATABRICKS_CONFIG_FILE") or (Path.home() / ".databrickscfg"))

@@ -31,6 +31,7 @@ from omnigent.inner.claude_model_access import (
     _ClaudeRelay,
     resolve_claude_model_access,
 )
+from omnigent.inner.databricks_executor import databricks_bearer_token_command
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.egress.ca import ensure_ca, ensure_ca_bundle
 from omnigent.inner.egress.certs import HostCertCache
@@ -47,6 +48,8 @@ from omnigent.inner.sandbox import (
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.spec.types import AgentSpec, ExecutorSpec
 from omnigent.terminals.registry import TerminalRegistry
+
+_PROFILE_HELPER = databricks_bearer_token_command("https://model.test", "selected-profile")
 
 
 def _request(access: ClaudeModelAccess, **overrides):
@@ -1679,7 +1682,7 @@ def test_databricks_auth_pins_the_trusted_executable_before_worker_start(
     mint = AsyncMock(return_value="parent-bearer")
     monkeypatch.setattr(module, "mint_profile_token", mint)
     access = resolve_claude_model_access(
-        {HELPER_ENV: "trusted-generated-auth", "ANTHROPIC_BASE_URL": "https://model.test/gateway"},
+        {HELPER_ENV: _PROFILE_HELPER, "ANTHROPIC_BASE_URL": "https://model.test/gateway"},
         databricks_profile="selected-profile",
     )
     env = {"MODEL_ALIAS": "Bearer parent-bearer"}
@@ -1730,7 +1733,7 @@ def test_databricks_auth_requires_trusted_python_helper_before_worker_start(
     with pytest.raises(FileNotFoundError, match="trusted profile helper is unavailable"):
         resolve_claude_model_access(
             {
-                HELPER_ENV: "profile-token helper",
+                HELPER_ENV: _PROFILE_HELPER,
                 "ANTHROPIC_BASE_URL": "https://model.test/gateway",
             },
             databricks_profile="selected-profile",
@@ -1797,7 +1800,7 @@ def auth_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path,
 def _profile_auth_access(env: dict[str, str] | None = None) -> ClaudeModelAccess:
     return resolve_claude_model_access(
         {
-            HELPER_ENV: "trusted-generated-auth",
+            HELPER_ENV: _PROFILE_HELPER,
             "ANTHROPIC_BASE_URL": "https://model.test/gateway",
             **(env or {}),
         },
@@ -1924,7 +1927,7 @@ def test_profile_auth_snapshots_and_protects_selected_databricks_config(
         "print(config['selected-profile']['token'])\n"
     )
     env = {
-        HELPER_ENV: "trusted-generated-auth",
+        HELPER_ENV: _PROFILE_HELPER,
         "ANTHROPIC_BASE_URL": "https://model.test/gateway",
         "DATABRICKS_CONFIG_FILE": str(selected),
     }
@@ -1938,3 +1941,52 @@ def test_profile_auth_snapshots_and_protects_selected_databricks_config(
     policy.read_roots = [selected]
     with pytest.raises(ValueError, match="outside sandbox"):
         access.protect_sources(policy, workspace)
+
+
+@pytest.mark.parametrize(
+    "gateway_url,helper",
+    [
+        ("https://model.test/gateway", "factory-token-command"),
+        ("https://factory-host.test/ai-gateway/anthropic", _PROFILE_HELPER),
+        ("https://factory-host.test/ai-gateway/anthropic", "factory-token-command"),
+    ],
+    ids=["command-override", "host-override", "command-and-host-override"],
+)
+def test_gateway_override_never_mints_the_profile_owner_token(
+    gateway_url: str, helper: str
+) -> None:
+    with pytest.raises(ClaudeCredentialConfigurationError):
+        resolve_claude_model_access(
+            {HELPER_ENV: helper, "ANTHROPIC_BASE_URL": gateway_url},
+            databricks_profile="selected-profile",
+        )
+
+
+@pytest.mark.parametrize("host", ["https://MODEL.test", "https://model.test:443"])
+@pytest.mark.parametrize("profile", ["selected-profile", "omnigent"])
+def test_profile_helper_matches_the_profile_host_as_written(
+    host: str,
+    profile: str,
+    auth_runtime: tuple[Path, Path, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = tmp_path / ".databrickscfg"
+    # The connect profile's helper also carries the broker fallback for this host.
+    (tmp_path / ".omnigent-databricks-broker.json").write_text(
+        json.dumps(
+            {"server": "https://s.test", "host_id": "h", "host_token": "t", "workspace_host": host}
+        )
+    )
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(config))
+    helper = databricks_bearer_token_command(host, profile)
+    assert ("databricks_credential token" in helper) == (profile == "omnigent")
+    access = resolve_claude_model_access(
+        {
+            HELPER_ENV: helper,
+            "ANTHROPIC_BASE_URL": f"{host}/ai-gateway/anthropic",
+            "DATABRICKS_CONFIG_FILE": str(config),
+        },
+        databricks_profile=profile,
+    )
+    assert access.auth_executable is not None
