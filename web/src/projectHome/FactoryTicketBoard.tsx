@@ -118,21 +118,24 @@ import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { usePendingMandateProposalsState } from "./usePendingMandateProposals";
+import { FactoryHomeSpaceNotice, suggestableHomeSpace } from "./FactoryHomeSpaceNotice";
 import { FactoryHomeSpaceDialog } from "./FactoryHomeSpaceDialog";
 import { FactoryRemoveHomeSpaceDialog } from "./FactoryRemoveHomeSpaceDialog";
 import { FactoryProjectHomeSpace } from "./FactoryProjectHomeSpace";
 import { FactoryProjectRules, agentTeamsSearch } from "./FactoryProjectRules";
 import { FactoryProjectMemory } from "./FactoryProjectMemory";
-import { useSpacesEnabled } from "@/spaces/ui/spaceQueries";
+import { isSpaceUnavailable, useSpace, useSpacesEnabled } from "@/spaces/ui/spaceQueries";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import {
   FactorySetupProject,
   FactorySetupProjectSender,
+  FactorySetupUnderway,
   LEAD_STARTING_STATUS,
   useLeadTranscriptEmpty,
   useSetupCommandPending,
-  useSetupPromptVisible,
+  useSetupKnownComplete,
+  useSetupPrompt,
 } from "./FactorySetupProject";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel, useTeamAttention } from "./FactoryTeamPanel";
@@ -957,7 +960,12 @@ function FactoryProjectHome({
     sessionPanelId,
     closeSessionPanel,
   ]);
-  const reviewerSetupNeeded = useReviewerSetupNeeded(projectId, owner, settings.data?.review_stage);
+  const reviewerSetupNeeded = useReviewerSetupNeeded(
+    projectId,
+    owner,
+    settings.data?.review_stage,
+    settings.data?.mandate,
+  );
   const canManageMandate =
     settings.data !== undefined && teamAccess(owner, settings.data.permission_level).canManage;
   const mandateProposals = usePendingMandateProposalsState(
@@ -967,14 +975,41 @@ function FactoryProjectHome({
   );
   // Team setup needs beta; writing a mandate does not.
   const setupEligible = settings.data?.beta_available === true && canManageMandate;
-  const setupVisible = useSetupPromptVisible(projectId, settings.data?.mandate, setupEligible);
+  const { visible: setupVisible, underway: setupUnderway } = useSetupPrompt(
+    projectId,
+    settings.data?.mandate,
+    setupEligible,
+  );
+  const setupComplete = useSetupKnownComplete(projectId, settings.data?.mandate, setupEligible);
   const mandateEmpty =
     typeof settings.data?.mandate === "string" && settings.data.mandate.trim() === "";
   const proposalWaiting = mandateProposals.known && mandateProposals.count > 0;
+  // A setup run still underway may yet bring a mandate, so the missing-mandate notice waits.
   const mandateNotice =
     canManageMandate &&
     mandateProposals.known &&
-    (proposalWaiting || (setupVisible === false && mandateEmpty));
+    (proposalWaiting || (setupVisible === false && !setupUnderway && mandateEmpty));
+  // Offer the Space the Lead recorded for Home once setup and mandate proposals are known, so one
+  // prompt shows at a time. Older servers send no suggestion, so they show none.
+  const homeSpaceSuggestionId =
+    setupVisible === false &&
+    setupComplete &&
+    mandateProposals.known &&
+    !mandateNotice &&
+    owner &&
+    spacesEnabled &&
+    settings.data?.beta_available === true &&
+    "home_space_id" in settings.data &&
+    !settings.data.home_space_id &&
+    settings.data.home_space_suggestion_dismissed !== true
+      ? (settings.data.home_space_suggestion_id ?? null)
+      : null;
+  const suggestedSpace = useSpace(homeSpaceSuggestionId);
+  // A refetch that finds the Space gone keeps its old data, so the error decides.
+  const suggestedHomeSpace =
+    suggestedSpace.isError && isSpaceUnavailable(suggestedSpace.error)
+      ? null
+      : suggestableHomeSpace(suggestedSpace.data);
   // In the Lead's chat, only while its transcript is empty, so it never sits above a setup underway.
   const leadTranscriptEmpty = useLeadTranscriptEmpty(
     sessionPanelIdentity?.is_lead ? sessionPanelId : null,
@@ -1109,7 +1144,7 @@ function FactoryProjectHome({
               projectId={projectId}
               projectName={projectName}
               kinds={settings.data.work_rules?.kinds}
-              // With the Lead's chat open, the prompt moves into it, so one shows at a time.
+              // With the Lead's chat open, the setup prompt moves into it, so one shows at a time.
               setupPrompt={
                 mandateNotice ? (
                   <div className="mx-4 mb-3">
@@ -1131,8 +1166,17 @@ function FactoryProjectHome({
                       </Button>
                     </Alert>
                   </div>
+                ) : setupUnderway ? (
+                  <FactorySetupUnderway />
                 ) : setupVisible && !sessionPanelIdentity?.is_lead ? (
                   <FactorySetupProject projectId={projectId} placement="board" />
+                ) : homeSpaceSuggestionId && suggestedHomeSpace ? (
+                  <FactoryHomeSpaceNotice
+                    key={`${projectId}:${suggestedHomeSpace.id}`}
+                    projectId={projectId}
+                    space={suggestedHomeSpace}
+                    onChoose={() => setHomeSpaceDialogOpen(true)}
+                  />
                 ) : null
               }
               viewerId={viewerId}

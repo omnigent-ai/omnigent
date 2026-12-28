@@ -5,11 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
-
-from sqlalchemy.orm import Session
 
 from omnigent.factory.ticket_store import parse_id
 
@@ -37,21 +35,61 @@ class ConnectionProvider:
     noun: str
     #: The Connections action that removes it: "unlink" or "disconnect".
     remove: str
+    #: The document field naming a watcher the connection created, which it may delete.
+    created_task_field: str
+    #: Where its document names whose account it runs as; cleanup acts as them.
+    owner_path: tuple[str, ...]
+    #: The audit stream for its watcher's lifecycle, if it has one.
+    audit_stream: str | None
+    #: Has a Repair route in Connections.
+    repairable: bool = False
+    #: Whether its replies can post as the Omnigent bot instead of the Lead's account.
+    bot_sender: bool = False
+
+    def owner(self, payload: Mapping[str, Any]) -> str | None:
+        """The account a document's watcher runs as, or None when it isn't a string."""
+        value: Any = payload
+        for name in self.owner_path:
+            value = value.get(name) if isinstance(value, Mapping) else None
+        return value if isinstance(value, str) else None
+
+
+def _rule(source: str, name: str) -> ConnectionProvider:
+    return ConnectionProvider(
+        source,
+        name,
+        "connection_rule",
+        "connection",
+        "disconnect",
+        "manager_task_id",
+        ("account_ref", "principal_user_id"),
+        None,
+    )
 
 
 #: Every provider, keyed by source. Rule providers stay in the order responses list them.
 PROVIDERS = {
     provider.source: provider
     for provider in (
-        ConnectionProvider("slack", "Slack", "slack_binding", "link", "unlink"),
-        ConnectionProvider("jira", "Jira", "connection_rule", "connection", "disconnect"),
-        ConnectionProvider("linear", "Linear", "connection_rule", "connection", "disconnect"),
-        ConnectionProvider("github", "GitHub", "connection_rule", "connection", "disconnect"),
         ConnectionProvider(
-            "pagerduty", "PagerDuty", "connection_rule", "connection", "disconnect"
+            "slack",
+            "Slack",
+            "slack_binding",
+            "link",
+            "unlink",
+            "created_manager_task_id",
+            ("linked_by",),
+            "slack_audit",
+            repairable=True,
+            bot_sender=True,
         ),
+        _rule("jira", "Jira"),
+        _rule("linear", "Linear"),
+        _rule("github", "GitHub"),
+        _rule("pagerduty", "PagerDuty"),
     )
 }
+SLACK = PROVIDERS["slack"]
 #: A tuple, so membership tests accept stored values that may be unhashable.
 RULE_PROVIDERS = tuple(
     source for source, provider in PROVIDERS.items() if provider.kind == "connection_rule"
@@ -95,9 +133,6 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
             return None
         connection, kind = binding, "slack_binding"
     else:
-        generation = target.get("generation")
-        if type(generation) is not int or generation < 1:
-            return None
         connection, kind = rule, "connection_rule"
     if not isinstance(project, str) or not isinstance(connection, str):
         return None
@@ -109,25 +144,35 @@ def watcher_target(prompt: str) -> WatcherTarget | None:
     return WatcherTarget(project, connection, kind, provider)
 
 
-def management_documents(
-    session: Session, tasks: Iterable[tuple[str, str]]
-) -> dict[WatcherTarget, dict[str, Any] | None]:
-    """Read watcher documents only when a caller has passed the Factory gate."""
-    from omnigent.factory.beta.watcher_ownership import management_documents as read_documents
-
-    return read_documents(session, tasks)
+def is_connection_watcher(
+    prompt: str, project_id: str, connection_id: str, kind: WatcherKind
+) -> bool:
+    """Whether *prompt*'s header names the watcher of this connection."""
+    return watcher_target(prompt) == WatcherTarget(project_id, connection_id, kind)
 
 
-def managed_tasks(
-    session: Session,
-    tasks: Iterable[tuple[str, str]],
-    *,
-    documents: dict[WatcherTarget, dict[str, Any] | None] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Resolve document-backed ownership after the caller's Factory gate."""
-    from omnigent.factory.beta.watcher_ownership import managed_tasks as read_ownership
+def document_provider(kind: str, payload: Mapping[str, Any]) -> ConnectionProvider | None:
+    """A *kind* document's provider: the kind's only one, or the one its payload names."""
+    candidates = [provider for provider in PROVIDERS.values() if provider.kind == kind]
+    if len(candidates) == 1:
+        return candidates[0]
+    return next((p for p in candidates if p.source == payload.get("provider")), None)
 
-    return read_ownership(session, tasks, documents=documents)
+
+def manager_mutation_guard(request: Any, task: Any, action: str) -> Callable[[Any], None] | None:
+    """Lock a watcher's Automations changes to its connection; None when nothing is locked."""
+    target = watcher_target(task.prompt)
+    factory = getattr(request.app.state, "factory", None)
+    if (
+        target is None
+        or factory is None
+        or not factory.may_be_enabled()
+        or not factory.enabled_for(task.user_id)
+    ):
+        return None
+    from omnigent.factory.beta.watcher_ownership import watcher_lock
+
+    return watcher_lock(factory, task, target, action)
 
 
 def managed_task_run_allowed(

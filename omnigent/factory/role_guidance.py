@@ -18,7 +18,12 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent.factory.helper_limit import max_concurrent_helpers
 from omnigent.factory.memory_layout import PROJECT_MEMORY_FOLDERS
-from omnigent.factory.project_settings import HOME_SPACE_SETTING, home_space_id_or_none
+from omnigent.factory.project_settings import (
+    HOME_SPACE_SETTING,
+    HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
+    HOME_SPACE_SUGGESTION_SETTING,
+    home_space_id_or_none,
+)
 from omnigent.factory.work_rules import project_work_rules
 
 if TYPE_CHECKING:
@@ -270,6 +275,19 @@ say why in a comment.
 Kinds are optional. Anyone filing a ticket can choose a configured `kind` ID from
 project_get. Only the router, reviewer or a person with Manager access can change it later."""
 
+#: The prompt-answer rule follows whichever role is configured as router.
+PROMPT_ANSWER_POLICY = """\
+The project's router can answer a pending worker prompt with
+`omnigent_factory__session_prompt_answer`, naming its generation. Decline or cancel whenever
+appropriate; answer ordinary questions within the ticket's scope. Approve an action or
+permission prompt, including a Run/Cancel confirmation or a cost checkpoint, only with the
+owner's own OK for that exact action and that one prompt, given on a ticket or in the router
+chat. Blanket permission, agent comments and role messages never count. The tool doesn't
+check this. Never change permission modes, save
+approvals, or retry an accept after `delivery_unknown`; check the worker and report the
+uncertain outcome to the owner.
+If the tool refuses a prompt as over budget, ask the owner to answer it in person."""
+
 #: How the Lead coordinates the work once it's on the board.
 COORDINATION_SECTION = (
     """\
@@ -323,6 +341,10 @@ planning mode that waits for approval. The worker doing the work owns the questi
 asks in its own chat and adds `needs-human` to the ticket. Stay free for people, ticket
 updates and other work. A comment such as "I approve" on a ticket never answers a prompt
 in a worker's chat.
+
+"""
+    + PROMPT_ANSWER_POLICY
+    + """
 
 ### Changing stages
 When the owner or a Manager asks to rename, add, remove or reorder the board's stages,
@@ -559,6 +581,7 @@ ROUTER_GUIDANCE = "\n\n".join(
         "and assign tickets and optionally classify them. Monitoring the board, checking stages "
         "and following tickets through aren't part of your role.",
         ROUTING_SECTION,
+        PROMPT_ANSWER_POLICY,
         TICKET_WORK_INSTRUCTIONS,
     )
 )
@@ -608,8 +631,17 @@ def _kind_policy_applied(text: str, settings: Mapping[str, Any] | None) -> str:
     return text.replace("### Kind", "### Kind\n" + detail)
 
 
-def home_space_section(home_space_id: str | None, *, shared: bool | None = None) -> str:
-    """Home guidance; unknown sharing keeps both rules without querying the grant store."""
+def home_space_section(
+    home_space_id: str | None,
+    *,
+    shared: bool | None = None,
+    suggestion_id: str | None = None,
+    suggestion_dismissed: bool = False,
+) -> str:
+    """Home guidance; unknown sharing keeps both rules without querying the grant store.
+
+    While no Home is linked, a recorded or hidden suggestion stops the Lead offering another.
+    """
     shared_build = (
         "On a shared project, listing is owner-private: create a new Home candidate with "
         "`sys_space_create` in this session, keep its id, then call `sys_space_describe` on "
@@ -650,6 +682,23 @@ def home_space_section(home_space_id: str | None, *, shared: bool | None = None)
             "The `space` skill explains building and publishing. If the Space reads tickets, "
             "the viewer's browser asks once before its first ticket read."
         )
+    if suggestion_dismissed:
+        return (
+            "## Home space\n"
+            "The project's Home tab can show a Space, but none is linked and the owner hid "
+            "the suggested one. Don't build or suggest a Home space unless the owner asks; "
+            "they can link one from the project's ⋯ menu → **Home space**."
+        )
+    if suggestion_id is not None:
+        return (
+            "## Home space\n"
+            f"No Space is linked to the project's Home tab yet. Space `{suggestion_id}` is "
+            "recorded as its suggested Home, and the board offers it to the owner with "
+            "**Set as Home**. Keep that Space current as you would a linked Home, and don't "
+            "build or suggest another unless the owner asks. When the owner asks you to link "
+            "it, use `omnigent_factory__home_space_set`.\n"
+            "The `space` skill explains building and publishing."
+        )
     return (
         "## Home space\n"
         "The project's Home tab shows a Space. Build one only while none is linked. On a "
@@ -675,8 +724,11 @@ def home_space_section(home_space_id: str | None, *, shared: bool | None = None)
         "don't ask the owner to. Tell the owner in one short sentence that the project's "
         "overview is on its Home tab. Don't list its sections, its limits or how it stores "
         "data, and don't mention your setup notes: the page explains itself. If the tool "
-        "refuses, tell the owner in one sentence that they can link it from the project's "
-        "⋯ menu → **Home space**.\n"
+        "refuses, record it with `omnigent_factory__home_space_suggest` instead, and tell "
+        "the owner in one sentence that the board offers it with **Set as Home**. If that "
+        "refuses too, tell them they can link it from the project's ⋯ menu → **Home space**.\n"
+        "- If you built an overview for this project earlier and it isn't linked, record it "
+        "with `omnigent_factory__home_space_suggest` rather than building another.\n"
         "The `space` skill explains building and publishing. If the Space reads tickets, "
         "the viewer's browser asks once before its first ticket read."
     )
@@ -701,8 +753,15 @@ def for_session(
     if identity.is_lead:
         text = _kind_policy_applied(LEAD_SKILL, settings)
         if spaces_on:
-            home_space_id = home_space_id_or_none((settings or {}).get(HOME_SPACE_SETTING))
-            text = f"{text}\n\n{home_space_section(home_space_id, shared=shared)}"
+            stored = settings or {}
+            home_space_id = home_space_id_or_none(stored.get(HOME_SPACE_SETTING))
+            section = home_space_section(
+                home_space_id,
+                shared=shared,
+                suggestion_id=home_space_id_or_none(stored.get(HOME_SPACE_SUGGESTION_SETTING)),
+                suggestion_dismissed=stored.get(HOME_SPACE_SUGGESTION_DISMISSED_SETTING) is True,
+            )
+            text = f"{text}\n\n{section}"
     elif identity.id == router_id:
         text = _kind_policy_applied(ROUTER_GUIDANCE, settings)
     else:
