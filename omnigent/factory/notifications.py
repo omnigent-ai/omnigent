@@ -2426,14 +2426,25 @@ class FactoryNotifications:
             self._held_deliveries.popitem(last=False)
 
     async def _send_notice(self, event: TicketEvent, notice: _Delivery) -> None:
-        """Try *notice* about a pending *event* once, as an optional mention is tried."""
+        """Send *notice* about a pending *event* until it's delivered or refused.
+
+        A deferred or failed send waits out the retry backoff, then is tried on a later pass.
+        """
         stable_id = notice_delivery_id(event, notice.session.id)
         if stable_id in self._held_deliveries:
+            return
+        # Its own key: the notice id hashes a different prefix than event and digest ids.
+        retry_key = (event.workspace_id, event.project_id, stable_id)
+        if self._clock() < self._retry_at.get(retry_key, (0, 0.0))[1]:
             return
         # A missed router advisory must not generate its own ticket notice.
         taken = await self._send_mention(event, notice, stable_id, Decision())
         if taken == "cancelled":
             return
+        if taken is None:
+            self._defer_batch(retry_key)
+            return
+        self._forget_batch(retry_key)
         self._remember_held(stable_id)
         if taken:
             # Charged like a relay, so a ticket's notices share its relay budget.
