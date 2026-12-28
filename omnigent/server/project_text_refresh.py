@@ -114,9 +114,13 @@ async def _run_project_refresh(
     on entry, so a disabled project stops at its next pass. Nothing runs between the last
     dirty check and the removal below, so no edit slips in unseen."""
     try:
+        from omnigent.factory.instructions import one_read_per_pass
+
         scope = identity_id
         while _enabled(app, owner_id):
-            await _refresh_project_sessions(app, project_id, owner_id, scope)
+            # The pass's sessions share project-wide reads, such as the memory index.
+            with one_read_per_pass():
+                await _refresh_project_sessions(app, project_id, owner_id, scope)
             if not refresh.dirty:
                 return
             # One dirty scope covers the next pass; several cover the whole project.

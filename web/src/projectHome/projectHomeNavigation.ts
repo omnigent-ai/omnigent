@@ -198,3 +198,20 @@ export function projectNameFromHomePath(pathname: string): string | null {
     return null;
   }
 }
+
+export const CONNECTIONS_PAGE_PARAM = "connections";
+export const CONNECTION_ID_PARAM = "connection";
+
+/** Open the verified managing connection without resolving its project name over HTTP. */
+export function projectConnectionPath(
+  name: string,
+  projectId: string,
+  provider: string,
+  id: string,
+) {
+  const [path, query] = projectHomePath(name, projectId).split("?");
+  const search = new URLSearchParams(query);
+  search.set(CONNECTIONS_PAGE_PARAM, provider);
+  search.set(CONNECTION_ID_PARAM, id);
+  return `${path}?${search}`;
+}
