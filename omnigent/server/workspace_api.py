@@ -56,7 +56,11 @@ from omnigent.host.workspace_pull_request_input import (
     PullRequestRefused,
     refuse_unserved_request,
 )
-from omnigent.server.feature_flags import github_etag_reads_stamp, github_read_budget_stamp
+from omnigent.server.feature_flags import (
+    github_etag_reads_stamp,
+    github_read_budget_stamp,
+    working_copy_snapshot_stamp,
+)
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.pull_request_viewers import (
     PullRequestViewer,
@@ -89,6 +93,18 @@ _IMAGE_REPLY_TIMEOUT_S = 75.0
 # The pull request methods that answer with its overview, which lists the session's PRs.
 _OVERVIEW_METHODS = frozenset({"GetPullRequest", "SetPullRequestAccount"})
 _COMMENT_WRITES = frozenset({"CreateComment", "CreateReviewThread", "ReplyToReviewThread"})
+# The calls whose answers depend on working-copy snapshots. Only these carry the server's
+# working_copy_snapshot stamp, so hot reads like ReadFile read no flag.
+_WORKING_COPY_SNAPSHOT_METHODS = frozenset(
+    {
+        "GetCapabilities",
+        "ListWorkingCopyChanges",
+        "ReadBaseFile",
+        "ReadComparisonPatch",
+        "CaptureWorkingCopy",
+        "ListBranchCommits",
+    }
+)
 # The codes that, once a change's frame is sent, don't say whether the change was made.
 _UNCONFIRMED_AFTER_SEND = frozenset({Code.UNAVAILABLE, Code.INTERNAL})
 _REVIEW_WRITES = frozenset(
@@ -385,6 +401,11 @@ class HostWorkspaceService(WorkspaceServiceMethods):
                 account_rights=account_rights,
                 github_read_budget=github_read_budget_stamp() if session_id else None,
                 github_etag_reads=github_etag_reads_stamp() if session_id else None,
+                working_copy_snapshot=(
+                    working_copy_snapshot_stamp()
+                    if method in _WORKING_COPY_SNAPSHOT_METHODS
+                    else None
+                ),
             )
             frame = encode_host_frame(call)
             # A message over the tunnel's cap would close the host's whole connection. The
