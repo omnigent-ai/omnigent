@@ -1,6 +1,7 @@
 """Committed project intents against the real local provider and socket fixtures."""
 
 import asyncio
+import math
 import threading
 from contextlib import AsyncExitStack
 from dataclasses import replace
@@ -108,7 +109,12 @@ async def real_launch(
             owned.grants.inspect(destination.host, destination.port).generation,
             provider_limit,
         )
-        correlation = LaunchClock(reading[0], 0, 160.0)
+        correlation = LaunchClock(
+            reading[0],
+            0.125 if provider_limit < 30 else 0,
+            160.0,
+            project_clock_bound_us=125_000 if provider_limit < 30 else 0,
+        )
         adapter = LaunchGrantAdapter(local, provider, correlation, lambda: reading[0])
         context = replace(
             current,
@@ -225,7 +231,7 @@ async def test_duplicate_delivery_to_one_live_owner_never_mutates_twice(real_lau
     state.advance(5)
     observed = state.adapter.apply_sandbox_network_change(state.intent, state.binding)
     assert observed.grant.version == 1 and observed.grant.expires_at == deadline
-    assert deadline - state.reading[0].monotonic < 15
+    assert deadline - state.reading[0].monotonic <= 15
     assert len(inspections) == 1
     with pytest.raises(GrantBindingError, match="conflicting_command"):
         state.adapter.bind(
@@ -309,7 +315,10 @@ async def test_misdirection_isolation_and_replacement_use_real_generations(
         60,
     )
     other_adapter = LaunchGrantAdapter(
-        local, other_provider, LaunchClock(state.reading[0], 0.25, 160), lambda: state.reading[0]
+        local,
+        other_provider,
+        LaunchClock(state.reading[0], 0.25, 160, project_clock_bound_us=0),
+        lambda: state.reading[0],
     )
     inspections = _count_inspections(monkeypatch, other_provider)
     try:
@@ -338,10 +347,10 @@ async def test_misdirection_isolation_and_replacement_use_real_generations(
         other_provider.close()
 
 
-@pytest.mark.parametrize("provider_limit", [5])
+@pytest.mark.parametrize("provider_limit", [29.75])
 async def test_shorter_provider_limit_is_enforced_but_not_acknowledged(real_launch):
     state = real_launch
-    assert state.binding.change.expires_at <= 105
+    assert state.binding.change.expires_at <= 129.75
     with pytest.raises(GrantOperationError, match="unverified_binding"):
         state.apply()
     destination = state.target.destination
@@ -349,7 +358,7 @@ async def test_shorter_provider_limit_is_enforced_but_not_acknowledged(real_laun
     assert state.adapter.apply_sandbox_network_change(state.intent, state.binding) is None
     assert state.store.record.pending_operation == state.intent.operation_id
     assert await state.allowed()
-    state.advance(5)
+    state.advance(30)
     assert not await state.allowed()
     with pytest.raises(GrantBindingError, match="expired_grant"):
         state.adapter.apply_sandbox_network_change(state.intent, state.binding)
@@ -478,7 +487,7 @@ def _recovery_command(state, observation, operation_id="recovery"):
     return correction, proof
 
 
-@pytest.mark.parametrize("provider_limit", [5, 60], ids=["capped", "lost-reply"])
+@pytest.mark.parametrize("provider_limit", [29.75, 60], ids=["capped", "lost-reply"])
 async def test_actual_adapter_recovers_conflicted_withdrawal(real_launch, monkeypatch):
     state = real_launch
     # The withdrawal is decided before a delayed approval reaches the host.
@@ -559,7 +568,7 @@ async def test_actual_adapter_recovers_conflicted_withdrawal(real_launch, monkey
     assert "ack" not in state.store.receipts
 
 
-@pytest.mark.parametrize("provider_limit", [5, 60], ids=["capped", "original"])
+@pytest.mark.parametrize("provider_limit", [29.75, 60], ids=["capped", "original"])
 async def test_expired_recovery_proof_leaves_closure_unconfirmed(real_launch):
     state = real_launch
     stale = _commit_withdrawal(state, "stale-withdrawal")
@@ -567,7 +576,7 @@ async def test_expired_recovery_proof_leaves_closure_unconfirmed(real_launch):
     assert _deliver_withdrawal(state, stale) is None
     observed = state.adapter.inspect_sandbox_network_change(state.intent, state.binding)
     correction, proof = _recovery_command(state, observed)
-    state.advance(6 if state.binding.bound_expires_at < state.intent.expires_at else 31)
+    state.advance(math.ceil(state.binding.change.expires_at - state.reading[0].monotonic) + 1)
     current = state.adapter.inspect_sandbox_network_change(state.intent, state.binding)
     assert current.grant.version == 2 and current.effective_expires_at is None
     assert current.remaining_access in ("none", "independent")
@@ -587,11 +596,11 @@ async def test_expired_recovery_proof_leaves_closure_unconfirmed(real_launch):
     assert _deliver_withdrawal(state, stale, retry=True) is None
 
 
-@pytest.mark.parametrize("provider_limit", [5])
+@pytest.mark.parametrize("provider_limit", [29.75])
 async def test_fresh_withdrawal_after_capped_permission_expires(real_launch):
     state = real_launch
     assert state.adapter.apply_sandbox_network_change(state.intent, state.binding) is None
-    state.advance(6)
+    state.advance(31)
     observed = state.adapter.inspect_sandbox_network_change(state.intent, state.binding)
     assert observed.grant.version == 2 and observed.effective_expires_at is None
     withdrawal = _commit_withdrawal(state, "fresh-withdrawal")
@@ -603,3 +612,43 @@ async def test_fresh_withdrawal_after_capped_permission_expires(real_launch):
         ).version
         == 3
     )
+
+
+async def test_lost_utc_trust_withdraws_once_but_never_acknowledges(real_launch, monkeypatch):
+    state = real_launch
+    assert state.apply().status == "approved"
+    deadline = state.binding.change.expires_at
+    changes = []
+    original_change = state.provider.change
+
+    def once(change):
+        changes.append(change)
+        return original_change(change)
+
+    monkeypatch.setattr(state.provider, "change", once)
+    state.reading[0] = replace(state.reading[0], wall=state.reading[0].wall + timedelta(seconds=1))
+    renewal = replace(state.intent, operation_id="renew", request_id="renew", expected_version=1)
+    with pytest.raises(GrantBindingError, match="host_clock_guarantee_unavailable"):
+        state.adapter.bind(renewal)
+    assert not changes
+    withdrawal = _commit_withdrawal(state, "withdraw-without-utc")
+    assert withdrawal.expected_version == 1
+    assert _deliver_withdrawal(state, withdrawal) is None
+    assert len(changes) == 1 and changes[0].expires_at is None
+    destination = state.target.destination
+    assert state.owned.grants.inspect(destination.host, destination.port).version == 2
+    assert not state.owned.grants.allows(destination.host, destination.port)
+    assert state.binding.change.expires_at == deadline
+    closed = state.provider.inspect(state.target.host_launch, destination)
+    monkeypatch.setattr(state.provider, "inspect", lambda *_: closed)
+    binding = state.adapter.bind(withdrawal)
+    for retry in (False, True):
+        assert _deliver_withdrawal(state, withdrawal, retry=retry) is None
+        status = state.operations.inspect(authenticated(state.reviewer), state.intent.key)
+        assert status.confirmation == "pending"
+        assert status.pending_operation == withdrawal.operation_id
+        assert not status.effective and not status.revocation_complete
+    assert len(changes) == 1
+    assert withdrawal.operation_id + "-ack" not in state.store.receipts
+    with pytest.raises(GrantBindingError, match="host_clock_guarantee_unavailable"):
+        state.adapter.export_observation_interval(withdrawal, binding, closed)
