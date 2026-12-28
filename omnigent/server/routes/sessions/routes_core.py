@@ -6672,6 +6672,12 @@ def register_core_routes(
                     _mode_result,
                 )
             else:
+                if not pin_for_restart:
+                    raise OmnigentError(
+                        "No runner is available to apply this permission mode now; "
+                        "retry when the session is running",
+                        code=ErrorCode.RUNNER_UNAVAILABLE,
+                    )
                 # No runner bound yet (sandbox still starting): no pane is
                 # running, and the spawn reads the mode pinned into launch args below.
                 _confirmed_permission_mode = requested_permission_mode
@@ -6764,6 +6770,7 @@ def register_core_routes(
                             "codex-native", requested_codex_approval_mode
                         ),
                     )
+        permission_record_update: tuple[str | None, str] | None = None
         if (
             pin_for_restart
             and live_forward
@@ -6781,22 +6788,24 @@ def register_core_routes(
             permission_harness = (
                 "claude-native" if requested_permission_mode is not None else "codex-native"
             )
+            expected_permission_record = updated.labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY)
             try:
-                permission_record = json.loads(
-                    updated.labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY, "null")
-                )
+                permission_record = json.loads(expected_permission_record or "null")
             except (TypeError, ValueError, RecursionError):
                 permission_record = None
             if (
                 isinstance(permission_record, dict)
                 and permission_record.get("harness") == permission_harness
             ):
-                labels_to_set[ROLE_PERMISSION_CONFIG_LABEL_KEY] = json.dumps(
-                    {
-                        **permission_record,
-                        "applied_mode": labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY],
-                    },
-                    sort_keys=True,
+                permission_record_update = (
+                    expected_permission_record,
+                    json.dumps(
+                        {
+                            **permission_record,
+                            "applied_mode": labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY],
+                        },
+                        sort_keys=True,
+                    ),
                 )
         if family_pin_value is not None:
             await asyncio.to_thread(
@@ -6832,6 +6841,17 @@ def register_core_routes(
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+        if permission_record_update is not None:
+            from omnigent.factory.role_launch import ROLE_PERMISSION_CONFIG_LABEL_KEY
+
+            # A newer record leaves the pick live-only; the next start applies the saved setting.
+            expected_record, picked_record = permission_record_update
+            await asyncio.to_thread(
+                conversation_store.set_labels_if_match,
+                session_id,
+                {ROLE_PERMISSION_CONFIG_LABEL_KEY: expected_record},
+                {ROLE_PERMISSION_CONFIG_LABEL_KEY: picked_record},
+            )
         # Only when the switch was forwarded: a silent PATCH writes no label,
         # and an unconfirmed mode must not reach the picker.
         if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_set:

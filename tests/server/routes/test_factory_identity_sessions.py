@@ -6937,6 +6937,8 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     selected: str,
     picker: str,
 ) -> None:
+    from unittest.mock import AsyncMock
+
     from omnigent.factory.role_launch import (
         ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
@@ -6978,7 +6980,16 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.grant(ALICE, session.id, LEVEL_OWNER)
     _share(db_uri, project_id, LEVEL_EDIT)
-    runner = install_recording_runner(monkeypatch)
+    record_on_forward: dict[str, str] | None = None
+
+    async def answer(_request: httpx.Request) -> httpx.Response:
+        nonlocal record_on_forward
+        if record_on_forward is not None:
+            store.set_labels(session.id, record_on_forward)
+            record_on_forward = None
+        return httpx.Response(202, json={"queued": True})
+
+    runner = install_recording_runner(monkeypatch, answer)
     try:
         url = f"/v1/sessions/{session.id}"
         readable = await client.get(url, headers=AS_BOB)
@@ -6991,6 +7002,23 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         assert unchanged.terminal_launch_args == session.terminal_launch_args
         assert unchanged.labels == session.labels
         permissions.ensure_user("admin@example.com", is_admin=True)
+        if harness == "claude-native":
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    "omnigent.server.routes.sessions._get_runner_client",
+                    AsyncMock(return_value=None),
+                )
+                patch.setattr("omnigent.runtime.get_runner_client", lambda: None)
+                unavailable = await client.patch(
+                    url,
+                    json={picker: selected},
+                    headers={"X-Forwarded-Email": "admin@example.com"},
+                )
+            assert unavailable.status_code == 503, unavailable.text
+            after_unavailable = store.get_conversation(session.id)
+            assert after_unavailable is not None
+            assert after_unavailable.labels == unchanged.labels
+            assert after_unavailable.terminal_launch_args == unchanged.terminal_launch_args
         admin_response = await client.patch(
             url, json={picker: selected}, headers={"X-Forwarded-Email": "admin@example.com"}
         )
@@ -7080,6 +7108,24 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
                 )
         finally:
             unregister()
+        third_mode = "acceptEdits" if harness == "claude-native" else "ask-for-approval"
+        newer_record = role_permission_config_labels(
+            harness, third_mode, role_permission_args(harness, third_mode), applied_mode=third_mode
+        )
+        record_on_forward = newer_record
+        assert (
+            newer_record[ROLE_PERMISSION_CONFIG_LABEL_KEY]
+            != store.get_conversation(session.id).labels[ROLE_PERMISSION_CONFIG_LABEL_KEY]
+        )
+        picked = await client.patch(url, json={picker: selected}, headers=HEADERS)
+        assert picked.status_code == 200, picked.text
+        assert record_on_forward is None
+        after_race = store.get_conversation(session.id)
+        assert (
+            after_race.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY]
+            == newer_record[ROLE_PERMISSION_CONFIG_LABEL_KEY]
+        )
+        assert after_race.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == selected
     finally:
         await runner.client.aclose()
 
