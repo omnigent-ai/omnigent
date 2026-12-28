@@ -44,6 +44,8 @@ def _inputs(
         capabilities=SandboxCapabilities(
             streaming_exec=True, managed_launch=True, programmatic_terminate=True
         ),
+        working_directory="/workspace/private",
+        home_directory="/home/worker",
     )
     evidence = HelperPlacementEvidence(
         binding=request.binding,
@@ -83,6 +85,32 @@ def test_placement_and_revalidation(workload, placement, host) -> None:
         plan.host_id = "host-other"
     with pytest.raises(FrozenInstanceError):
         plan.binding.scope_id = "scope-other"
+
+
+@pytest.mark.parametrize(
+    ("grant", "root"),
+    [(".", "working_directory"), ("data", "working_directory"), ("~/x", "home_directory")],
+)
+@pytest.mark.parametrize("comparison", ["matching", "stale-evidence", "prior-plan"])
+def test_grant_root_binding(grant: str, root: str, comparison: str) -> None:
+    request, evidence = _inputs()
+    request = replace(request, sandbox=replace(request.sandbox, write_paths=[grant]))
+    evidence = replace(evidence, sandbox_fingerprint=request.sandbox_fingerprint)
+    plan = plan_helper_placement(request, evidence, now=105)
+    if comparison == "matching":
+        assert plan_helper_placement(request, evidence, now=106, previous_plan=plan) == plan
+        return
+    changed_root = "/workspace/other" if root == "working_directory" else "/home/other"
+    request = replace(request, **{root: changed_root})
+    if comparison == "prior-plan":
+        evidence = replace(evidence, sandbox_fingerprint=request.sandbox_fingerprint)
+    with pytest.raises(HarnessSandboxValidationError) as refusal:
+        plan_helper_placement(
+            request, evidence, now=106, previous_plan=plan if comparison == "prior-plan" else None
+        )
+    assert refusal.value.reason == (
+        "placement_plan" if comparison == "prior-plan" else "placement_evidence"
+    )
 
 
 @pytest.mark.parametrize("refresh_evidence", [False, True], ids=["stale-evidence", "prior-plan"])
@@ -145,6 +173,20 @@ def test_write_grant_provenance(refresh_evidence: bool) -> None:
         "missing-host",
         "missing-parent-host",
         "missing-capabilities",
+        "root-working-directory",
+        "root-home-directory",
+        "root-relative",
+        "root-noncanonical",
+        "root-parent",
+        "root-invalid",
+        "root-nul",
+        "root-double-slash",
+        "ambiguous-read_paths",
+        "ambiguous-write_paths",
+        "ambiguous-write_files",
+        "ambiguous-mask_paths",
+        "ambiguous-host_write_paths",
+        "parent-grant",
         "wrong-parent",
         "lightweight-fresh-conflict",
         "unsupported-parent",
@@ -236,6 +278,24 @@ def test_placement_refusals(case: str) -> None:
     elif case == "missing-capabilities":
         request = replace(request, capabilities=None)
         reason = "placement_capabilities"
+    elif case.startswith("root-"):
+        field, value = {
+            "root-working-directory": ("working_directory", None),
+            "root-home-directory": ("home_directory", None),
+            "root-relative": ("working_directory", "workspace/private"),
+            "root-noncanonical": ("home_directory", "/home/./worker"),
+            "root-parent": ("home_directory", "/home/../worker"),
+            "root-invalid": ("home_directory", 123),
+            "root-nul": ("working_directory", "/workspace/\0private"),
+            "root-double-slash": ("working_directory", "//workspace/private"),
+        }[case]
+        request = replace(request, **{field: value})
+        reason = "cwd_unavailable" if field == "working_directory" else "decode"
+    elif case.startswith("ambiguous-") or case == "parent-grant":
+        field = case.removeprefix("ambiguous-") if case != "parent-grant" else "write_paths"
+        grant = "~other/x" if case != "parent-grant" else "data/../x"
+        request = replace(request, sandbox=replace(request.sandbox, **{field: [grant]}))
+        reason = "decode"
     elif case in {"wrong-parent", "build-reuses-parent"}:
         evidence = replace(
             evidence, parent_host_id="host-other" if case == "wrong-parent" else evidence.host_id
@@ -292,3 +352,5 @@ def test_placement_refusals(case: str) -> None:
     with pytest.raises(HarnessSandboxValidationError) as refusal:
         plan_helper_placement(request, evidence, now=now, previous_plan=previous)
     assert refusal.value.reason == reason
+    if case.startswith(("root-", "ambiguous-")) or case == "parent-grant":
+        assert refusal.value.client_message != "The requested sandbox policy cannot be enforced."

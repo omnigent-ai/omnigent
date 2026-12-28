@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Literal
 
 from omnigent.inner.datamodel import HostWritePathSpec
@@ -19,6 +20,39 @@ from omnigent.inner.sandbox import HarnessSandboxValidationError
 if TYPE_CHECKING:
     from omnigent.inner.datamodel import OSEnvSandboxSpec
     from omnigent.onboarding.sandboxes.types import SandboxCapabilities
+
+
+def _trusted_root(value: str | None, name: str) -> PurePosixPath:
+    """Check spelling only; the caller resolves symlinks and supplies launch roots."""
+    if isinstance(value, str) and "\0" not in value:
+        path = PurePosixPath(value)
+        if path.anchor == "/" and str(path) == value and ".." not in path.parts:
+            return path
+    raise HarnessSandboxValidationError(
+        f"Supply a trusted, already resolved absolute {name} "
+        "without traversal or redundant separators",
+        reason="cwd_unavailable" if name == "working_directory" else "decode",
+    )
+
+
+def _grant_path(value: str, working_root: PurePosixPath, home_root: PurePosixPath) -> str:
+    """Anchor grants lexically; named-user expansion and traversal need external state."""
+    if isinstance(value, str) and value and "\0" not in value:
+        if value == "~" or value.startswith("~/"):
+            path = home_root / value[2:].lstrip("/")
+        elif not value.startswith("~"):
+            path = PurePosixPath(value)
+            if not path.is_absolute():
+                path = working_root / path
+        else:
+            path = None
+        if path is not None and path.anchor == "/" and ".." not in path.parts:
+            return str(path)
+    raise HarnessSandboxValidationError(
+        "Use literal absolute or relative grants, or ~/; supply resolved paths instead of "
+        "named-user expansion, parent traversal or ambiguous roots",
+        reason="decode",
+    )
 
 
 @dataclass(frozen=True)
@@ -40,21 +74,36 @@ class HelperPlacementBinding:
 
 @dataclass(frozen=True)
 class HelperPlacementRequest:
-    """Caller-built request; capture its fingerprint when validating its mutable spec."""
+    """Caller-resolved roots must match the launch; fingerprint at spec validation."""
 
     binding: HelperPlacementBinding
     sandbox: OSEnvSandboxSpec
     capabilities: SandboxCapabilities | None
+    working_directory: str | None = None
+    home_directory: str | None = None
 
     @property
     def sandbox_fingerprint(self) -> str:
         """Bind all requested sandbox fields without retaining a spec in the plan."""
-        # Transport encoding omits the host marker used by runtime grant filtering.
+        working_root = _trusted_root(self.working_directory, "working_directory")
+        home_root = _trusted_root(self.home_directory, "home_directory")
+        # host_write_paths survives transport; direct HostWritePathSpec markers do not.
         policy = {
+            "working_directory": str(working_root),
+            "home_directory": str(home_root),
             "sandbox": encode_sandbox_spec(self.sandbox),
+            "grant_roots": {
+                name: [_grant_path(path, working_root, home_root) for path in paths or []]
+                for name, paths in (
+                    ("read_paths", self.sandbox.read_paths),
+                    ("write_files", self.sandbox.write_files),
+                    ("mask_paths", self.sandbox.mask_paths),
+                    ("host_write_paths", self.sandbox.host_write_paths),
+                )
+            },
             "write_grants": [
                 {
-                    "path": grant.path,
+                    "path": _grant_path(grant.path, working_root, home_root),
                     "copy_on_write": grant.copy_on_write,
                     "host_added": isinstance(grant, HostWritePathSpec),
                 }
