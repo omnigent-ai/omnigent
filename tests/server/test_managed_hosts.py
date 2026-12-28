@@ -7325,7 +7325,7 @@ async def test_kick_managed_wake_defers_the_classifier_to_the_wake_task(
             return super().get(agent_id)
 
     store = _RecordingStore({builtin.id: builtin})
-    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id)
+    conv = SimpleNamespace(labels={}, host_id="host_1", agent_id=builtin.id, project_id=None)
     before = set(orchestration._managed_launch_tasks)
     orchestration._kick_managed_wake_impl(
         session_id="conv_1",
@@ -7382,7 +7382,7 @@ async def test_relaunch_and_wake_seed_the_launch_status_with_the_host_provider(
     )
     orchestration._kick_managed_wake_impl(
         session_id="conv_wake",
-        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None),
+        conv=SimpleNamespace(labels={}, host_id="host_2", agent_id=None, project_id=None),
         tracker=ManagedLaunchTracker(),
         provider="arclet",
         **shared,

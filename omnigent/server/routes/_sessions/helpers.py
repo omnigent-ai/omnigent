@@ -7753,6 +7753,7 @@ async def _launch_runner_on_host_impl(
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> _HostLaunchAttempt:
     """
     Ask a host to spawn a runner for a session and capture the result.
@@ -7780,6 +7781,8 @@ async def _launch_runner_on_host_impl(
     :param host_conn: The live ``HostConnection`` for the host.
     :param replace_move_claim: Whether this launch may replace a move's claim
         on the runner; only the move's own sandbox launch may.
+    :param original_launch: The session as its launch first read it. Its filing and
+        archive state decide cleanup's guard through refreshes.
     :returns: The :class:`_HostLaunchAttempt` — the new runner id plus any
         structured refusal from the host.
     """
@@ -7846,6 +7849,7 @@ async def _launch_runner_on_host_impl(
             recovery=recovery,
             recovery_allowed=recovery_allowed,
             **({"expected_host_id": expected_host_id} if expected_host_id is not None else {}),
+            original_launch=original_launch if original_launch is not None else conv,
         )
         # Re-insert so the plain dict's insertion order is newest-last, then
         # evict from the front once past the cap.
@@ -7914,6 +7918,7 @@ async def _launch_runner_on_host_locked(
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
     expected_host_id: str | None = None,
+    original_launch: Conversation | None = None,
 ) -> _HostLaunchAttempt:
     """The launch round-trip proper; runs under the conversation's lock."""
     from dataclasses import replace
@@ -7955,11 +7960,19 @@ async def _launch_runner_on_host_locked(
         recovery = launching
     try:
         # Do not overwrite a newer runner claim. A host constraint also survives
-        # admission; unconstrained launches may outlive host revocation.
+        # admission; unconstrained launches may outlive host revocation. Cleanup's guard
+        # decides from the launch's own read: a refresh may see cleanup's archive or unfiling.
+        launch = original_launch if original_launch is not None else conv
+        project_id = launch.project_id or conv.project_id
+        expected = (
+            replace(conv, project_id=project_id, archived=launch.archived)
+            if project_id is not None
+            else conv
+        )
         binding_options: dict[str, Any] = (
-            {"expected_binding": conv}
+            {"expected_binding": expected}
             if expected_host_id is not None
-            else {"expected_runner": conv}
+            else {"expected_runner": expected}
         )
         bound_conv = await asyncio.to_thread(
             conversation_store.replace_runner_id,
