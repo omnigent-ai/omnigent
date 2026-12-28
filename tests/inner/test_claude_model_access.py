@@ -1967,21 +1967,9 @@ def test_recorded_workspace_command_mints_only_the_profile_it_names(
 ) -> None:
     from omnigent.inner import claude_model_access as module
     from omnigent.onboarding import databricks_config
-    from omnigent.runtime import workflow
 
-    # The workspace setup reader is the workflow import whose module holds the state path.
-    reader = next(
-        value.__globals__
-        for value in vars(workflow).values()
-        if "_STATE_PATH" in getattr(value, "__globals__", {})
-    )
-    home = tmp_path / "home"
-    state_path = home / reader["_STATE_PATH"].relative_to(Path.home())
-    state_path.parent.mkdir(parents=True)
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setitem(reader, "_STATE_PATH", state_path)
     # Two profiles on one workspace host share a single recorded setup.
-    config_path = home / ".databrickscfg"
+    config_path = tmp_path / ".databrickscfg"
     config_path.write_text(
         "[selected-profile]\nhost = https://model.test\n"
         "[other-profile]\nhost = https://model.test\n"
@@ -1991,12 +1979,12 @@ def test_recorded_workspace_command_mints_only_the_profile_it_names(
     command = (
         "/opt/tools/token-cli auth-token --host https://model.test --profile selected-profile"
     )
+    recorded: dict[str, str] = {}
+    monkeypatch.setattr(module, "_profile_launch_env", lambda profile: dict(recorded))
 
     def record(auth_command: str, url: str = base_url) -> None:
-        agent = {"base_urls": {"claude": url}, "auth_command": auth_command}
-        state_path.write_text(
-            json.dumps({"workspaces": {"https://model.test": {"agents": {"claude": agent}}}})
-        )
+        recorded["HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"] = auth_command
+        recorded["HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"] = url
 
     def resolve(
         profile: str = "selected-profile", helper: str = command, url: str = base_url
@@ -2028,9 +2016,8 @@ def test_recorded_workspace_command_mints_only_the_profile_it_names(
     ambiguous = f"{command} --profile=other-profile"
     record(ambiguous)
     assert_fails_closed(helper=ambiguous)
-    state_path.write_bytes(b"\xff")
-    assert_fails_closed()
-    state_path.unlink()
+    # A profile with no workspace setup records nothing to accept.
+    recorded.clear()
     assert_fails_closed()
     mint.assert_called_once()
 
