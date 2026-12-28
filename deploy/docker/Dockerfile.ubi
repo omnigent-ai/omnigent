@@ -234,15 +234,11 @@ RUN mkdir -p /data/artifacts \
  && chown -R 1001:0 /data \
  && chmod -R g=u /data
 
-ENV PORT=8000 \
-    HOST=0.0.0.0 \
-    ARTIFACT_DIR=/data/artifacts
-
 EXPOSE 8000
 
 USER 1001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD curl -fsS "http://127.0.0.1:${PORT}/health" || exit 1
+    CMD curl -fsS "http://127.0.0.1:${PORT:-8000}/health" || exit 1
 
 CMD ["python", "/app/entrypoint.py"]

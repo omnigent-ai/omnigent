@@ -31,7 +31,7 @@ allowed_domains:
   - example.com
 
 # Artifact store location (defaults to /data/artifacts in the Docker
-# stack). database_uri may also live here, but for Docker the compose
+# stack; the ARTIFACT_DIR env var wins over it). database_uri may also live here, but for Docker the compose
 # provides DATABASE_URL via env (it carries the password) — leave it
 # unset here unless you self-manage the connection string.
 # artifact_location: /data/artifacts

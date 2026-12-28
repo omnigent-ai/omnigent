@@ -7,7 +7,6 @@ metadata:
 data:
   HOST: "0.0.0.0"
   PORT: "8000"
-  ARTIFACT_DIR: "/data/artifacts"
   # Feature overrides: name enables, -name disables; empty uses defaults.
   OMNIGENT_FEATURES: ""
   OMNIGENT_ADMIN_CREDENTIALS_PATH: "/data/admin-credentials"
