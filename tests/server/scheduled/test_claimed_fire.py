@@ -4357,17 +4357,23 @@ def _raise_database_error(*args: Any, **kwargs: Any) -> Any:
     raise RuntimeError("database unavailable")
 
 
-async def test_a_failed_host_read_while_choosing_an_unpinned_host_fails_the_run(store) -> None:
-    """A database error checking a connected candidate fails the run as a store failure."""
+async def test_a_failed_host_read_while_choosing_an_unpinned_host_is_left_for_recovery(
+    store,
+) -> None:
+    """A database error checking a connected candidate is neither offline nor a refusal.
+
+    The run stays starting, as on main, so lease recovery retries it.
+    """
     claimed = _claim(store, host_id=None, workspace=None)
     hosts = FakeHostStore()
     hosts.get_host = _raise_database_error
     deps = _deps(store, host_store=hosts, host_registry=FakeHostRegistry(online={_HOST_ID}))
 
-    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+    with pytest.raises(RuntimeError, match="database unavailable"):
+        await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
 
     [run] = _runs(store, claimed.task)
-    assert (run.status, run.error_code) == ("failed", "host_store_failed")
+    assert (run.status, run.error_code) == ("starting", None)
 
 
 @_OFFLINE_HOST_CASES

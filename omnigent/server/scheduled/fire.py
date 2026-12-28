@@ -2674,11 +2674,6 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
             _logger.debug("scheduled fire: task %s skips host %s: %s", task.id, host_id, exc)
             refused_connected_host |= exc.error_code != "existing_sandbox_not_allowed"
             continue
-        except Exception as exc:
-            # A failed row read is a store failure, not a host that can't be used.
-            raise _CannotLaunchScheduledFire(
-                "could not read the owner's host registration", error_code="host_store_failed"
-            ) from exc
         if deps.host_registry.get(host_id) is not None:
             return host_id
     raise _CannotLaunchScheduledFire(
