@@ -355,6 +355,93 @@ def test_osc_owns_status_while_the_file_reports_background_shells(tmp_path: Path
     assert background == [True, False, False]
 
 
+def test_working_report_reads_idle_once_only_background_shells_outlive_the_turn(
+    tmp_path: Path,
+) -> None:
+    """Claude keeps reporting working for a shell that outlives its turn; its file says so."""
+    path = tmp_path / "program-status.json"
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    status_file = sessions / "4242.json"
+    turn = {"active": True, "epoch": 1}
+    agent_after_turn = [False]
+    published: list[str] = []
+
+    def on_status(status: str, _reason: str | None) -> None:
+        published.append(status)
+
+    def write_file(status: str) -> None:
+        previous = status_file.stat().st_mtime if status_file.exists() else None
+        status_file.write_text(
+            json.dumps({"pid": 4242, "sessionId": "s", "kind": "interactive", "status": status})
+        )
+        if previous is not None:
+            mtime = max(status_file.stat().st_mtime, previous + 1)
+            os.utime(status_file, (mtime, mtime))
+
+    def start_turn() -> None:
+        turn["active"] = True
+        turn["epoch"] += 1
+
+    poller = ClaudeProgramStatusPoller(
+        ProgramStatusReader(path),
+        SessionStatusPoller(
+            on_status=on_status,
+            pane_pid_getter=lambda: 4242,
+            session_id_getter=lambda: "s",
+            config_dir=tmp_path,
+        ),
+        on_status,
+        turn_is_active=lambda: turn["active"],
+        turn_activity_epoch=lambda: turn["epoch"],
+        background_agents_after_turn=lambda: agent_after_turn[0],
+    )
+    _write_report(path, {"state": "working", "app": "claude-code"})
+    write_file("busy")
+    poller.tick()
+    assert published == ["running"]
+
+    # The file can end the turn before the runner hears its Stop hook.
+    write_file("shell")
+    poller.tick()
+    assert published == ["running", "idle"]
+    assert poller.reports_idle is True
+    turn["active"] = False
+    poller.resync()
+    poller.tick()
+    assert published == ["running", "idle", "idle"]
+
+    # A prompt dispatched before Claude rewrites the file runs at once.
+    start_turn()
+    poller.tick()
+    assert published[-1] == "running"
+    assert poller.reports_idle is False
+    write_file("busy")
+    poller.tick()
+    write_file("shell")
+    poller.tick()
+    assert published[-2:] == ["running", "idle"]
+
+    # A background agent's hold reads waiting; once it clears, the shells alone read idle.
+    agent_after_turn[0] = True
+    poller.tick()
+    agent_after_turn[0] = False
+    poller.tick()
+    assert published[-3:] == ["idle", "waiting", "idle"]
+
+    # Releases that report done for the shells still run the next prompt's turn.
+    start_turn()
+    write_file("busy")
+    poller.tick()
+    _write_report(path, {"state": "done", "app": "claude-code"})
+    write_file("shell")
+    poller.tick()
+    start_turn()
+    _write_report(path, {"state": "working", "app": "claude-code"})
+    poller.tick()
+    assert published[-3:] == ["running", "idle", "running"]
+
+
 def test_forwarded_hook_edge_cancels_the_grace_period(tmp_path: Path) -> None:
     """Once the hook's terminal edge clears the turn, the standing error report fails nothing."""
     path = tmp_path / "program-status.json"

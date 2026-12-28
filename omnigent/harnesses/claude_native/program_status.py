@@ -62,6 +62,10 @@ class ClaudeProgramStatusPoller:
         # Claude reports working for a background agent that outlives its turn.
         self._background_agents_after_turn = background_agents_after_turn
         self._holding_background_agents = False
+        # Claude also reports working while a background shell outlives its turn.
+        self._idle_with_shells = False
+        # Turn activity epoch when the file last began reporting ``shell``.
+        self._shell_epoch: int | None = None
         self._omnigent_session_id = omnigent_session_id
         self._terminal_instance_id = terminal_instance_id
         self._terminal_launch_id = terminal_launch_id
@@ -121,7 +125,9 @@ class ClaudeProgramStatusPoller:
         report = self._reader.status
         if report is None:
             return self._fallback.reports_idle
-        return report.state not in _RUNNING_STATES
+        return report.state not in _RUNNING_STATES or (
+            report.state == "working" and self._idle_with_shells
+        )
 
     def tick(self) -> None:
         """Publish changed reports; never interpret silence as completion."""
@@ -150,28 +156,34 @@ class ClaudeProgramStatusPoller:
         self._error_observed = is_error
         if report is not None:
             self._using_osc = True
+            # Only the file says ``shell`` once a turn ends with a background shell running.
+            self._fallback.observe()
             holding = (
                 report.state == "working"
                 and self._background_agents_after_turn is not None
                 and self._background_agents_after_turn()
             )
-            changed = report != self._last or holding != self._holding_background_agents
+            ended_with_shells = self._turn_ended_with_shells()
+            idle_with_shells = report.state == "working" and not holding and ended_with_shells
+            changed = (
+                report != self._last
+                or holding != self._holding_background_agents
+                or idle_with_shells != self._idle_with_shells
+            )
             if changed:
                 self._observation_version += 1
             if changed or requested:
                 self._last = report
                 self._holding_background_agents = holding
+                self._idle_with_shells = idle_with_shells
                 # The StopFailure hook owns the failed edge and carries the API
                 # error text; an error report here would fail the turn first, bare.
                 if not is_error:
-                    working = report.state in _RUNNING_STATES
+                    working = report.state in _RUNNING_STATES and not idle_with_shells
                     status = "waiting" if holding else "running" if working else "idle"
                     publish = self._on_status if changed else self._on_replay
                     publish(status, blocked_reason(report))
             self._fail_if_hook_overdue(report)
-            # OSC reports ``done`` while a background shell still runs; only the
-            # file says ``shell``, so keep reading it for that one signal.
-            self._fallback.observe()
         else:
             if self._last is not None:
                 self._observation_version += 1
@@ -179,9 +191,29 @@ class ClaudeProgramStatusPoller:
                 self._fallback.resync()
             self._using_osc = False
             self._holding_background_agents = False
+            self._idle_with_shells = False
+            self._shell_epoch = None
             self._last = None
             self._fail_if_hook_overdue(None)
             self._fallback.tick()
+
+    def _turn_ended_with_shells(self) -> bool:
+        """Whether the file's ``shell`` read ended every turn the runner counts in flight.
+
+        A turn that started after that read is still running, even though the
+        file may not have reported it yet.
+        """
+        if not self._fallback.reports_background_shells:
+            self._shell_epoch = None
+            return False
+        epoch = self._turn_activity_epoch() if self._turn_activity_epoch is not None else 0
+        if self._shell_epoch is None:
+            self._shell_epoch = epoch
+        return (
+            self._turn_is_active is None
+            or not self._turn_is_active()
+            or epoch == self._shell_epoch
+        )
 
     def _fail_if_hook_overdue(self, report: ProgramStatus | None) -> None:
         """Fail an error turn whose StopFailure hook is overdue, once.
