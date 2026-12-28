@@ -3541,25 +3541,25 @@ def test_label_key_needs_owner_is_decided_from_ascii_alone(key, needs_owner):
 
 
 @pytest.mark.parametrize(
-    ("key_length", "status"),
-    [(128, 200), (129, 400)],
-    ids=["at-column-width", "one-over-column-width"],
+    ("key_length", "key_count", "status"),
+    [(128, 1, 200), (129, 1, 400), (16, 1001, 400)],
+    ids=["at-column-width", "one-over-column-width", "one-over-key-count"],
 )
-async def test_an_owner_label_key_is_bounded_by_the_key_column_width(
-    creator_client, auth_app, db_uri, monkeypatch, key_length, status
+async def test_an_owner_label_update_is_bounded_by_key_width_and_count(
+    creator_client, auth_app, db_uri, monkeypatch, key_length, key_count, status
 ):
-    """A label key longer than the key column is refused with 400 before any key check runs;
-    a key that fits the column is written as usual."""
+    """A label update with a key longer than the key column, or with more keys than one update
+    may set, is refused with 400 before any key check runs; one within both is written."""
     creator = await _codex_creator(creator_client, auth_app, db_uri, monkeypatch, "approve-for-me")
     session_id = creator["session_id"]
-    key = "team." + "k" * (key_length - len("team."))
+    keys = [f"team.{index}.".ljust(key_length, "k") for index in range(key_count)]
     by_owner = await creator_client.patch(
-        f"/v1/sessions/{session_id}", json={"labels": {key: "ready"}}
+        f"/v1/sessions/{session_id}", json={"labels": dict.fromkeys(keys, "ready")}
     )
     assert by_owner.status_code == status, by_owner.text
     store = SqlAlchemyConversationStore(db_uri)
-    expected = {key: "ready"} if status == 200 else {}
-    assert store.get_labels(session_id, (key,)) == expected
+    expected = dict.fromkeys(keys, "ready") if status == 200 else {}
+    assert store.get_labels(session_id, tuple(keys)) == expected
 
 
 @pytest.mark.parametrize(

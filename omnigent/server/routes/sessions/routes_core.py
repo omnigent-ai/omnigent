@@ -460,10 +460,16 @@ _MAX_LABEL_KEYS = 16
 
 def _fold_label_key(key: str) -> str:
     """Fold a label key the way the MySQL key column compares: case, accents, trailing spaces."""
+    if key.isascii():
+        return key.lower().rstrip(" ")
     unaccented = "".join(
         char for char in unicodedata.normalize("NFKD", key) if not unicodedata.combining(char)
     )
     return unaccented.casefold().rstrip(" ")
+
+
+# Labels one session update may set, well above real use, so per-key checks stay bounded.
+_MAX_UPDATE_LABEL_KEYS = 1000
 
 
 # Labels only the session's owner may write, as lowercase keys: each sets how the
@@ -478,10 +484,15 @@ _OWNER_ONLY_PERMISSION_LABEL_KEYS: frozenset[str] = frozenset(
 )
 
 
+def _is_printable_ascii(key: str) -> bool:
+    """Whether every character of a label key is printable ASCII, checked in C."""
+    return key.isascii() and key.isprintable()
+
+
 def _label_key_needs_owner(key: str) -> bool:
     """Whether a request's label key needs owner access, checked before any Unicode work.
     A non-ASCII key may fold onto an owner-only key in the database, so it always needs owner."""
-    if not all(" " <= char <= "~" for char in key):
+    if not _is_printable_ascii(key):
         return True
     return key.lower().rstrip(" ") in _OWNER_ONLY_PERMISSION_LABEL_KEYS
 
@@ -493,7 +504,7 @@ def _owner_only_label_values(labels: Mapping[str, str], canonical_key: str) -> l
     return [
         value
         for key, value in labels.items()
-        if _fold_label_key(key) == canonical or not all(" " <= char <= "~" for char in key)
+        if not _is_printable_ascii(key) or _fold_label_key(key) == canonical
     ]
 
 
@@ -5548,7 +5559,12 @@ def register_core_routes(
             raise OmnigentError(
                 "Move a session separately from other updates", code=ErrorCode.INVALID_INPUT
             )
-        # Refuse a key longer than the key column before any per-key check runs.
+        # Bound the label input before any per-key check runs: a key count, then the key column.
+        if body.labels and len(body.labels) > _MAX_UPDATE_LABEL_KEYS:
+            raise OmnigentError(
+                f"one update sets at most {_MAX_UPDATE_LABEL_KEYS} labels",
+                code=ErrorCode.INVALID_INPUT,
+            )
         if body.labels and any(len(key) > LABEL_KEY_MAX_LEN for key in body.labels):
             raise OmnigentError(
                 f"label keys are at most {LABEL_KEY_MAX_LEN} characters",
