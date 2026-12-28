@@ -1950,6 +1950,137 @@ async def test_handle_event_stale_doomed_retry_cannot_fail_a_newer_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("http_status", [401, 403])
+async def test_handle_event_leaves_uncounted_gateway_401_or_403_retry_to_codex(
+    tmp_path: Path, http_status: int
+) -> None:
+    """A 401 or 403 retry whose banner has no N/M count is left to Codex."""
+    client = _RecordingClient()
+    codex_client = _InterruptRecordingCodexClient()
+    _seed_active_turn(tmp_path, "turn_123")
+    params = _connection_retry_params(http_status=http_status, banner="Reconnecting...")
+    params["error"]["additionalDetails"] = "PERMISSION_DENIED: no access to endpoint"
+
+    await fwd._handle_event(
+        client,  # type: ignore[arg-type]
+        session_id="conv_x",
+        bridge_dir=tmp_path,
+        event={"method": "error", "params": params},
+        usage_coalescer=fwd._SessionUsageCoalescer(client, "conv_x"),  # type: ignore[arg-type]
+        elicitation_tracker=fwd._CodexElicitationTaskTracker(),
+        expected_thread_id="thread_123",
+        codex_client=codex_client,  # type: ignore[arg-type]
+        forwarder_state=fwd._CodexForwarderState(
+            parent_session_id="conv_x",
+            codex_client=codex_client,  # type: ignore[arg-type]
+            model="gpt-5",
+        ),
+    )
+
+    assert codex_client.requests == []
+    assert client.posts == []
+    state = read_bridge_state(tmp_path)
+    assert state is not None and state.active_turn_id == "turn_123"
+
+
+_GATEWAY_403 = "unexpected status 403 Forbidden: PERMISSION_DENIED: no access to endpoint"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": _GATEWAY_403},
+        {
+            "message": "PERMISSION_DENIED: no access to endpoint",
+            "codexErrorInfo": {"responseStreamDisconnected": {"httpStatusCode": 403}},
+        },
+        {"message": "Unauthorized: invalid token", "codexErrorInfo": {"httpStatusCode": 401}},
+    ],
+)
+def test_terminal_gateway_401_or_403_adds_access_hint(error: dict) -> None:
+    """Codex's terminal error for a non-budget gateway 401 or 403 carries the access hint."""
+    expected = f"{error['message']}\n\n{fwd._CODEX_GATEWAY_ACCESS_HINT}"
+
+    for terminal in (
+        fwd._terminal_error_from_turn({"turn": {"error": error}}),
+        fwd._terminal_error_from_notification({"error": error}),
+    ):
+        assert terminal is not None
+        assert terminal.message == expected
+        assert terminal.is_auth
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": "Your access token could not be refreshed. Please log in again."},
+        {"message": "ChatGPT login expired", "codexErrorInfo": "unauthorized"},
+        # A budget refusal without a 403 is not the gateway's budget error.
+        {"message": "Endpoint gpt-5 has reached its limit"},
+    ],
+)
+def test_terminal_error_without_gateway_status_gets_no_gateway_hint(error: dict) -> None:
+    """Codex's own login errors, and text with no gateway 401/403, are surfaced unchanged."""
+    terminal = fwd._terminal_error_from_turn({"turn": {"error": error}})
+
+    assert terminal is not None
+    assert terminal.message == error["message"]
+
+
+@pytest.mark.asyncio
+async def test_handle_event_final_retry_then_terminal_error_fails_turn_once(
+    tmp_path: Path,
+) -> None:
+    """The final 403 retry and Codex's terminal error after it surface one failure.
+
+    The terminal error alone, on another turn, posts the access hint.
+    """
+    client = _RecordingClient()
+    codex_client = _InterruptRecordingCodexClient()
+    _seed_active_turn(tmp_path, "turn_123")
+    forwarder_state = fwd._CodexForwarderState(
+        parent_session_id="conv_x",
+        codex_client=codex_client,  # type: ignore[arg-type]
+        model="gpt-5",
+    )
+    retry = _connection_retry_params(http_status=403, banner=_FINAL_RETRY)
+    retry["error"]["additionalDetails"] = "PERMISSION_DENIED: no access to endpoint"
+
+    async def handle(params: dict) -> None:
+        await fwd._handle_event(
+            client,  # type: ignore[arg-type]
+            session_id="conv_x",
+            bridge_dir=tmp_path,
+            event={"method": "error", "params": params},
+            usage_coalescer=fwd._SessionUsageCoalescer(client, "conv_x"),  # type: ignore[arg-type]
+            elicitation_tracker=fwd._CodexElicitationTaskTracker(),
+            expected_thread_id="thread_123",
+            codex_client=codex_client,  # type: ignore[arg-type]
+            forwarder_state=forwarder_state,
+        )
+
+    def terminal(turn_id: str) -> dict:
+        return {"threadId": "thread_123", "turnId": turn_id, "error": {"message": _GATEWAY_403}}
+
+    await handle(retry)
+    await handle(terminal("turn_123"))
+
+    [(_url, body)] = client.posts
+    assert body["data"]["status"] == "failed"
+    assert body["data"]["output"].startswith("PERMISSION_DENIED: no access to endpoint")
+
+    _seed_active_turn(tmp_path, "turn_456")
+    await handle(terminal("turn_456"))
+
+    [_first, (_url, body)] = client.posts
+    assert body["data"]["status"] == "failed"
+    assert body["data"]["reauth_required"] is True
+    assert body["data"]["output"] == (
+        f"{_GATEWAY_403}\n\n{fwd._CODEX_GATEWAY_ACCESS_HINT}\n\n{fwd._CODEX_REAUTH_HINT}"
+    )
+
+
+@pytest.mark.asyncio
 async def test_handle_event_leaves_gateway_429_retry_to_codex(tmp_path: Path) -> None:
     """A 429 can clear on its own, so even the final retry is left to Codex."""
     client = _RecordingClient()

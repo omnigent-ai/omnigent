@@ -29,6 +29,7 @@ from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.harnesses.claude_native.bridge import url_component
 from omnigent.harnesses.codex_egress import (
     CERTIFICATE_REMEDIATION,
+    RETRY_BANNER_RE,
     certificate_failure_message,
     http_status_from_error_info,
     is_connection_retry,
@@ -405,8 +406,8 @@ _CODEX_GATEWAY_ACCESS_HINT = (
     "The model gateway rejected this request. Sign in again, or ask a workspace admin "
     "whether you have access to this model."
 )
-# Codex's retry banner, e.g. ``Reconnecting... 5/5``; same shape codex_executor reads.
-_CODEX_RETRY_BANNER_RE = re.compile(r"Reconnecting\.{0,3}\s*(?P<n>\d+)\s*/\s*(?P<total>\d+)")
+# Codex words a rejected model request as ``unexpected status 403 Forbidden: ...``.
+_CODEX_UNEXPECTED_STATUS_RE = re.compile(r"unexpected status (\d{3})\b")
 
 
 @dataclass
@@ -1806,17 +1807,36 @@ def _terminal_error_from_turn(params: _JsonObject) -> _CodexTerminalError | None
         payload = _error_item_from_turn(turn)
     if payload is None:
         return None
-    message = _error_payload_message(payload)
-    return _CodexTerminalError(
-        message=_with_budget_hint(message), kind=_classify_codex_error(payload, message)
-    )
+    return _gateway_aware_error(payload, _error_payload_message(payload))
 
 
-def _with_budget_hint(message: str) -> str:
-    """Append the budget recovery hint when *message* is a gateway budget refusal."""
-    if any(fragment in message.lower() for fragment in _CODEX_BUDGET_EXHAUSTED_FRAGMENTS):
-        return f"{message}\n\n{_CODEX_BUDGET_EXHAUSTED_HINT}"
-    return message
+def _gateway_aware_error(payload: _JsonObject, message: str) -> _CodexTerminalError:
+    """
+    Classify *message* and append the recovery hint for a model gateway 401 or 403.
+
+    A budget 403 gets the budget hint; any other gateway 401/403 classified as
+    auth gets the access hint. Errors without a gateway HTTP status, such as
+    Codex's own expired login, are returned as classified, with no hint.
+
+    :param payload: The Codex error object, read for ``codexErrorInfo``.
+    :param message: The text to surface, e.g. ``"unexpected status 403 Forbidden: ..."``.
+    :returns: The classified error.
+    """
+    status = http_status_from_error_info(payload.get("codexErrorInfo"))
+    if status not in _CODEX_AUTH_HTTP_STATUS:
+        match = _CODEX_UNEXPECTED_STATUS_RE.search(message)
+        status = int(match[1]) if match else None
+    if status not in _CODEX_AUTH_HTTP_STATUS:
+        return _CodexTerminalError(message=message, kind=_classify_codex_error(payload, message))
+    # Classify from the status found above: the classifier reads only a top-level one.
+    kind = _classify_codex_error({"codexErrorInfo": {"httpStatusCode": status}}, message)
+    if kind == _CODEX_ERROR_KIND_AUTH:
+        message = f"{message}\n\n{_CODEX_GATEWAY_ACCESS_HINT}"
+    elif status == 403 and any(
+        fragment in message.lower() for fragment in _CODEX_BUDGET_EXHAUSTED_FRAGMENTS
+    ):
+        message = f"{message}\n\n{_CODEX_BUDGET_EXHAUSTED_HINT}"
+    return _CodexTerminalError(message=message, kind=kind)
 
 
 def _gateway_rejection_from_retry(params: _JsonObject) -> _CodexTerminalError | None:
@@ -1833,29 +1853,20 @@ def _gateway_rejection_from_retry(params: _JsonObject) -> _CodexTerminalError | 
     payload = params.get("error")
     if not isinstance(payload, dict):
         return None
-    banner = _CODEX_RETRY_BANNER_RE.search(_error_payload_message(payload))
+    banner = RETRY_BANNER_RE.search(_error_payload_message(payload))
     if banner is None or int(banner["n"]) < int(banner["total"]):
         return None
-    status = http_status_from_error_info(payload.get("codexErrorInfo"))
-    if status not in _CODEX_AUTH_HTTP_STATUS:
+    if http_status_from_error_info(payload.get("codexErrorInfo")) not in _CODEX_AUTH_HTTP_STATUS:
         return None
     # On a retry ``message`` is Codex's "Reconnecting..." banner; the gateway's
     # own explanation is in ``additionalDetails``.
     details = payload.get("additionalDetails")
-    message = (
+    return _gateway_aware_error(
+        payload,
         details.strip()
         if isinstance(details, str) and details.strip()
-        else _error_payload_message(payload)
+        else _error_payload_message(payload),
     )
-    if any(fragment in message.lower() for fragment in _CODEX_BUDGET_EXHAUSTED_FRAGMENTS):
-        return _CodexTerminalError(
-            message=_with_budget_hint(message), kind=_CODEX_ERROR_KIND_GENERIC
-        )
-    # Classify from the status found above: the classifier reads only a top-level one.
-    kind = _classify_codex_error({"codexErrorInfo": {"httpStatusCode": status}}, message)
-    if kind == _CODEX_ERROR_KIND_AUTH:
-        message = f"{message}\n\n{_CODEX_GATEWAY_ACCESS_HINT}"
-    return _CodexTerminalError(message=message, kind=kind)
 
 
 def _terminal_error_from_notification(params: _JsonObject) -> _CodexTerminalError | None:
@@ -1863,10 +1874,7 @@ def _terminal_error_from_notification(params: _JsonObject) -> _CodexTerminalErro
     payload = params.get("error")
     if not isinstance(payload, dict):
         return None
-    message = _error_payload_message(payload)
-    return _CodexTerminalError(
-        message=_with_budget_hint(message), kind=_classify_codex_error(payload, message)
-    )
+    return _gateway_aware_error(payload, _error_payload_message(payload))
 
 
 @dataclass(frozen=True)

@@ -55,6 +55,7 @@ from omnigent.harnesses.codex_egress import (
     CERTIFICATE_FAILURE_CODE,
     CERTIFICATE_FAILURE_TITLE,
     CERTIFICATE_REMEDIATION,
+    RETRY_BANNER_RE,
     CertificateFailure,
     certificate_failure_message,
     connection_retry_detail,
@@ -278,9 +279,7 @@ _CODEX_STDERR_STATUS_RE = re.compile(
     r"unexpected status (?P<code>\d{3})(?:\s+(?P<reason>[A-Za-z][A-Za-z ]*?))?\s*[:,]"
 )
 _CODEX_STDERR_URL_RE = re.compile(r"url:\s*(?P<url>\S+)")
-_CODEX_STDERR_RETRY_EXHAUSTED_RE = re.compile(
-    r"Reconnecting\.{0,3}\s*(?P<n>\d+)\s*/\s*(?P<total>\d+)"
-)
+_CODEX_STDERR_RETRY_EXHAUSTED_RE = RETRY_BANNER_RE
 # HTTP statuses that are not transient — a retry can never fix them, so the
 # head fails the turn fast instead of riding the full idle watchdog.
 _CODEX_STDERR_FATAL_STATUSES: frozenset[int] = frozenset({401, 403})

@@ -55,6 +55,8 @@ _TRACING_TARGET = re.compile(
     r"^\s*(?:\S+\s+)?(?:TRACE|DEBUG|INFO|WARN|ERROR)\s+(?:\w+\{[^}]*\}:)*\s*(?P<target>\w+(?:::\w+)*):\s"
 )
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+# Codex's numbered retry banner, e.g. ``Reconnecting... 5/5``; ``n == total`` is the last retry.
+RETRY_BANNER_RE = re.compile(r"Reconnecting\.{0,3}\s*(?P<n>\d+)\s*/\s*(?P<total>\d+)")
 # MCP-client targets: their TLS failures concern an MCP server, not the model endpoint.
 _NON_MODEL_TARGET_PREFIXES = ("codex_mcp", "codex_rmcp_client", "rmcp")
 
