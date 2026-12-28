@@ -539,6 +539,7 @@ async def test_single_dispatch_and_safe_fallback(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["absent", "local", "remote", "missing"])
 async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
+    """Guard local, remote and fallback writes preserving content, priority and receipts."""
     factory = plane.board.factory
     assert factory.ticket_writes_enabled is False
     factory.grant_project(plane.project, MEMBER, LEVEL_EDIT, actor=OWNER)
@@ -607,7 +608,10 @@ async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
 
             ticket = await tool("ticket_create", title="調査 <b>text</b>")
             for name, arguments in [
-                ("ticket_update", {"ticket_id": ticket["id"], "description": "Δ" * 3000}),
+                (
+                    "ticket_update",
+                    {"ticket_id": ticket["id"], "description": "Δ" * 3000, "priority": 1},
+                ),
                 ("ticket_comment", {"ticket_id": ticket["id"], "text": "Δ <em>findings</em>"}),
                 ("project_ticket_file", {"project_id": target.id, "title": "Follow up"}),
             ]:
@@ -656,6 +660,8 @@ async def test_live_gate_preserves_local_actions(plane: Any, mode: str) -> None:
             events = factory.tickets.list_events(plane.project.id, ticket["id"]).items
             stored = factory.tickets.get_ticket(plane.project.id, ticket["id"])
             assert stored.description == "Δ" * 3000 and stored.title == "調査 <b>text</b>"
+            assert stored.priority == 1
+            assert events[1].payload["changes"]["priority"] == {"before": 0, "after": 1}
             assert [event.kind for event in events] == ["created", "updated", "comment"]
             assert all(
                 event.actor == EventActor(user_id=OWNER, session_id=plane.source.id)

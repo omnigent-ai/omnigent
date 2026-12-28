@@ -425,6 +425,7 @@ class TicketCreateRequest(TicketWriteRequest):
     title: str
     description: str = ""
     stage_id: str | None = None
+    priority: int = Field(default=0, ge=0, le=4)
     labels: list[dict[str, JsonValue]] = Field(default_factory=list)
     related_ids: list[str] = Field(default_factory=list)
     source_ticket_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None
@@ -439,6 +440,7 @@ class TicketUpdateRequest(TicketWriteRequest):
     title: str | None = None
     description: str | None = None
     stage_id: str | None = None
+    priority: int | None = Field(default=None, ge=0, le=4)
     add_labels: list[dict[str, JsonValue]] = Field(default_factory=list)
     remove_labels: list[str] = Field(default_factory=list)
     related_ids: list[str] | None = None

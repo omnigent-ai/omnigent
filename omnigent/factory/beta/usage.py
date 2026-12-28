@@ -43,7 +43,7 @@ EVENT_PROPERTIES: dict[str, frozenset[str]] = {
     "turn.ended": frozenset({"status"}),
 }
 ROLE_FIELDS = frozenset({"name", "instructions", "agent_id", "model", "effort", "scope"})
-TICKET_CHANGES = frozenset({"stage", "labels", "title", "description", "related"})
+TICKET_CHANGES = frozenset({"stage", "labels", "title", "description", "related", "priority"})
 PROPERTY_VALUES = {
     "audience": frozenset({"human", "agents"}),
     "reason": frozenset({"question", "product-ok", "risk-ok", "owner-ok", "approved"}),
