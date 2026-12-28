@@ -468,11 +468,19 @@ def _advertise(bridge_dir: Path, url: str, session_id: str | None) -> None:
     }
     if session_id is not None:
         info["session_id"] = session_id
-    (bridge_dir / "tool_relay.json").write_text(json.dumps(info))
+    _replace_json(bridge_dir / "tool_relay.json", info)
 
 
 def _set_active(bridge_dir: Path, session_id: str) -> None:
-    (bridge_dir / "bridge.json").write_text(json.dumps({"active_session_id": session_id}))
+    _replace_json(bridge_dir / "bridge.json", {"active_session_id": session_id})
+
+
+def _replace_json(path: Path, payload: dict[str, Any]) -> None:
+    # Replace the file in one step, as the bridge's own writer does, so a reader
+    # polling from another thread never sees it empty.
+    staged = path.with_name(f".{path.name}.tmp")
+    staged.write_text(json.dumps(payload))
+    staged.replace(path)
 
 
 def test_helper_waits_for_the_relay_serving_the_bridge_session(tmp_path: Path) -> None:

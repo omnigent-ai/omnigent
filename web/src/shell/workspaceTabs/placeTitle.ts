@@ -2,6 +2,7 @@
 // live facts every time either changes, never stored, so the label always says
 // what the tab shows, including after in-tab navigation such as cycling files.
 
+import { CHROME_BROWSER_LABEL } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
 import { browserPageLabel } from "@/lib/browserPageLabel";
 import { SUBAGENT_TAB_FALLBACK_LABEL } from "@/shell/SubagentTab";
 
@@ -22,6 +23,7 @@ export type PlaceIcon =
   | "chat"
   | "search"
   | "web"
+  | "chrome"
   | "space";
 
 export interface PlaceTitle {
@@ -247,6 +249,8 @@ export function placeTitle(place: WorkspacePlace, facts: PlaceTitleFacts = {}): 
         tooltip: url,
       });
     }
+    case "chrome":
+      return title(CHROME_BROWSER_LABEL, "chrome");
     case "space":
       if (place.id === undefined) return title("New space", "space");
       return title(facts.spaceName?.trim() || "Space", "space");

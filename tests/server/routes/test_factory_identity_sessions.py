@@ -103,6 +103,7 @@ from tests._helpers.session import bundle_files
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
+from tests.server.helpers import observe_activity
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
 from tests.server.test_runner_session_init import _Agents, _Client, _conversation, _Registry
 
@@ -167,7 +168,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
     clients: list[httpx.AsyncClient] = []
 
     def make(
-        features: str,
+        features: str | FeatureFlags,
         *,
         conversations: SqlAlchemyConversationStore | None = None,
         permissions: SqlAlchemyPermissionStore | None = None,
@@ -209,7 +210,11 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             if authenticated
             else None,
             account_store=account_store,
-            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+            feature_flags=(
+                features
+                if isinstance(features, FeatureFlags)
+                else resolve_feature_flags({"OMNIGENT_FEATURES": features})
+            ),
             plane=plane,
             mount_factory_gateway=mount_factory_gateway,
             space_store=space_store,
@@ -236,7 +241,7 @@ async def _project_with_identity(
     response = await client.post(
         "/v1/projects",
         json={"name": "Board", "config": {"agent_id": PROJECT_AGENT_ID, "workspace": "/work/p"}},
-        headers=HEADERS,
+        headers=HEADERS if owner is None else {"X-Forwarded-Email": owner},
     )
     assert response.status_code == 200, response.text
     project_id = response.json()["id"]
@@ -4868,6 +4873,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         monkeypatch.setattr(FactoryRuntime, "wait_identity_session_ready", observe_redirect)
         sa.event.listen(sa.orm.Session, "after_commit", hold_snapshot)
         sa.event.listen(sa.orm.Session, "after_transaction_create", hold_grant)
+        observer = observe_activity()
         role = asyncio.create_task(_start(second, project_id, identity_id))
         public = watching = None
         try:
@@ -4894,6 +4900,13 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             assert [response.status_code for response in responses] == expected, [
                 r.text for r in responses
             ]
+            # The role start logs the session it stored, with no error, though it lost the
+            # race: it archived that session and then returned the winner or failed.
+            [started] = [r for r in observer.named("session.created") if r.request is None]
+            assert started.error is None and "joined" not in started.attributes
+            stored = SqlAlchemyConversationStore(db_uri).get_conversation(started.session_id)
+            assert stored is not None and stored.archived
+            assert stored.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
             if race_kind == "identity-success":
                 winner = responses[0].json()["id"]
                 assert responses[1].json()["session_id"] == winner
@@ -4904,6 +4917,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
                     .data
                 )
                 [loser] = [row for row in rows if row.id != winner]
+                assert loser.id == started.session_id
                 assert loser.archived and loser.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
                 assert not next(row for row in rows if row.id == winner).archived
         finally:
@@ -5137,6 +5151,7 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
             "workspace": None,
             "initial_input": _message("From the second"),
         }
+    observer = observe_activity()
     losing = second.post("/v1/sessions", json=losing_body, headers=HEADERS)
     responses = await asyncio.gather(
         first.post(
@@ -5154,6 +5169,11 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         assert [response.status_code for response in responses] == [409, 409], [
             r.text for r in responses
         ]
+        # Neither start joined: the one that lost waited for a winner that never became ready.
+        failures = observer.named("session.created")
+        assert [(r.session_id, r.http_status, "joined" in r.attributes) for r in failures] == [
+            (None, 409, False)
+        ] * 2
         conversations = SqlAlchemyConversationStore(db_uri)
         assert all(conversations.get_conversation(session_id) is None for session_id in made)
         monkeypatch.setattr(FactoryRuntime, "identity_session_fields", read)
@@ -5161,6 +5181,8 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         monkeypatch.setattr(SqlAlchemyPermissionStore, "grant", grant)
         retried = await second.post("/v1/sessions", json=losing_body, headers=HEADERS)
         assert retried.status_code == 201, retried.text
+        retry = observer.named("session.created")[2:]
+        assert [(r.session_id, r.http_status) for r in retry] == [(retried.json()["id"], 201)]
         texts = [
             block["text"]
             for item in conversations.list_items(retried.json()["id"]).data
@@ -5178,6 +5200,10 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
     winner = identity.active_session_id
     assert responses[0].json()["id"] == winner
     assert responses[1].json()["id"] == winner
+    # Each start logs the session it returned; the one that lost logs that it joined.
+    logs = observer.named("session.created")
+    assert [(r.session_id, r.http_status) for r in logs] == [(winner, 201)] * 2
+    assert sorted(r.attributes.get("joined", False) for r in logs) == [False, True]
     conversations = SqlAlchemyConversationStore(db_uri)
     [loser] = [session_id for session_id in made if session_id != winner]
     retired = conversations.get_conversation(loser)
@@ -6636,7 +6662,6 @@ async def test_factory_worker_checks_owner_before_loading_a_different_parent_age
 async def test_uploaded_child_uses_the_project_owners_factory_flag(
     client_for: Any,
     db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
     scenario: str,
     expected: str | None,
 ) -> None:
@@ -6645,7 +6670,17 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     from tests.server.integration.test_session_orchestration import _upload_native_worker
 
     globally_off = scenario == "direct-grant-globally-off"
-    client = client_for("" if globally_off else "factory")
+    enabled_users = {ALICE}
+    if scenario == "direct-grant-collaborator-only":
+        enabled_users = {BOB}
+    elif globally_off or scenario.endswith("owner-off"):
+        enabled_users = set()
+
+    class OwnerFlags(FeatureFlags):
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id in enabled_users if feature is Feature.FACTORY else False
+
+    client = client_for("" if globally_off else OwnerFlags())
     project_id, identity_id = await _project_with_identity(
         client, db_uri, factory_on=scenario != "project-off"
     )
@@ -6654,14 +6689,6 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
     if scenario == "collaborator":
         _share(db_uri, project_id, LEVEL_EDIT)
     client.headers.update(AS_BOB if collaborator else HEADERS)
-    enabled_users = {ALICE}
-    if scenario == "direct-grant-collaborator-only":
-        enabled_users = {BOB}
-    elif globally_off or scenario.endswith("owner-off"):
-        enabled_users = set()
-    monkeypatch.setattr(
-        client._transport.app.state.factory, "_enabled_for", enabled_users.__contains__
-    )
     agent_id = NATIVE_AGENT_ID
     parent_args = (
         None if collaborator or scenario == "claude-bundle" else ["--permission-mode", "plan"]
@@ -6708,6 +6735,9 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         uploaded = await post_session_bundle(
             client.post, "/v1/sessions", bundle, metadata=metadata
         )
+    if scenario == "direct-grant":
+        assert uploaded.status_code == 404, uploaded.text
+        return
     assert uploaded.status_code == 201, uploaded.text
     child = store.get_conversation(uploaded.json()["session_id"])
     assert child is not None
@@ -6728,7 +6758,9 @@ async def test_uploaded_child_uses_the_project_owners_factory_flag(
         )
         assert not any("FROM agents" in sql for sql in statements)
     if direct_grant:
-        assert sum("FROM projects" in sql for sql in statements) == int(not globally_off)
+        # With Factory on for the deployment, the stale grant's check reads the project once to
+        # learn its owner's flag, apart from the runtime's own read.
+        assert sum("FROM projects" in sql for sql in statements) == (0 if globally_off else 2)
         assert sum("FROM project_identities" in sql for sql in statements) == int(
             scenario == "direct-grant"
         )
@@ -6872,20 +6904,25 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     )
     permissions = SqlAlchemyPermissionStore(db_uri)
     permissions.grant(ALICE, session.id, LEVEL_OWNER)
-    permissions.grant(BOB, session.id, LEVEL_EDIT)
+    _share(db_uri, project_id, LEVEL_EDIT)
     runner = install_recording_runner(monkeypatch)
     try:
         url = f"/v1/sessions/{session.id}"
+        readable = await client.get(url, headers=AS_BOB)
+        assert readable.status_code == 200, readable.text
+        assert readable.json()["permission_level"] == LEVEL_EDIT
         refused = await client.patch(url, json={picker: selected}, headers=AS_BOB)
         assert refused.status_code == 403, refused.text
-        assert (
-            store.get_conversation(session.id).terminal_launch_args == session.terminal_launch_args
-        )
+        unchanged = store.get_conversation(session.id)
+        assert unchanged is not None
+        assert unchanged.terminal_launch_args == session.terminal_launch_args
+        assert unchanged.labels == session.labels
         response = await client.patch(url, json={picker: selected}, headers=HEADERS)
         assert response.status_code == 200, response.text
         resumed = store.get_conversation(session.id)
         assert resumed is not None
         assert resumed.terminal_launch_args == role_permission_args(harness, selected)
+        assert resumed.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == selected
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
