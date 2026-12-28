@@ -1,5 +1,6 @@
-"""Security grid for the source-grant contract; later changes to the shared classifier or client
-won't show this module in their diff. Providers are faked only at their HTTP boundary.
+"""Security grid for the source-grant contract, and that a page's receipts read back their items;
+later changes to the shared classifier or client won't show this module in their diff. Providers
+are faked only at their HTTP boundary.
 """
 
 from __future__ import annotations
@@ -17,13 +18,17 @@ import pytest
 from omnigent.connections import sources
 from omnigent.connections.github import GithubConnectionStore
 from omnigent.factory.beta import source_access
+from omnigent.factory.beta.acceptance import PendingDelivery
+from omnigent.factory.beta.connection_rules import ConnectionRuleStore
 from omnigent.factory.beta.source_access import Granted, NotVisible, Revoked, Unknown
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.connectors.types import Item, PageResult
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.server import provider_reads
 from omnigent.server.github_app import GitHubTokenSet
+from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.factory._beta_helpers import opt_in_runtime
+from tests.server.test_factory_connection_rule_ownership import _rule, _task
 from tests.server.test_github_store import SecretBox
 
 OWNER = "owner@example.com"
@@ -399,32 +404,41 @@ async def test_the_gate_credential_and_reads_share_one_deadline(
     assert cancelled.is_set()
 
 
-def _github_item(item_id: int, *, pull: bool = False) -> dict[str, Any]:
+def _github_item(number: int, *, pull: bool = False) -> dict[str, Any]:
     item = {
-        "id": item_id,
-        "number": item_id,
+        # GitHub's global id; only the repository-local number reads the item back.
+        "id": 1_000_000 + number,
+        "number": number,
         "title": TITLE,
-        "html_url": f"https://github.com/example/widgets/issues/{item_id}",
+        "html_url": f"https://github.com/example/widgets/issues/{number}",
+        "repository_url": REPO_API,
         "created_at": "2026-12-27T10:00:00Z",
         "user": {"id": 1},
         "labels": [],
     }
     if pull:
-        item["pull_request"] = {"url": f"{REPO_API}/pulls/{item_id}"}
+        item["pull_request"] = {"url": f"{REPO_API}/pulls/{number}"}
     return item
 
 
 def _github_listing(
-    listing: dict[str, list[dict[str, Any]]], seen: list[httpx.Request]
+    listing: dict[str, list[dict[str, Any]]],
+    seen: list[httpx.Request],
+    repository: str = "1296269",
 ) -> httpx.MockTransport:
-    """Serves each stream's items in pages of the requested size, with a Link rel="last"."""
+    """Serves each stream's items in pages of the requested size, with a Link rel="last",
+    and each item by its number, for one repository only."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.method == "GET"
         assert request.headers["Authorization"] == f"Bearer {TOKEN}"
         seen.append(request)
-        if request.url.path == "/repositories/1296269":
-            return httpx.Response(200, json=SOURCES["github"].scope_body("1296269"))
+        if request.url.path == f"/repositories/{repository}":
+            return httpx.Response(200, json=SOURCES["github"].scope_body(repository))
+        if request.url.path.startswith(f"/repositories/{repository}/issues/"):
+            by_number = {str(item["number"]): item for items in listing.values() for item in items}
+            found = by_number.get(request.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(200, json=found) if found else httpx.Response(404, json={})
         query = request.url.params
         assert (query["state"], query["sort"], query["direction"]) == ("all", "created", "asc")
         items = listing[request.url.path.rsplit("/", 1)[-1]]
@@ -466,7 +480,7 @@ def _delivered(result: Any) -> set[tuple[str, str]]:
 
 
 async def test_first_pass_starts_at_last_pages_and_the_cursor_resumes_them(
-    runtime: FactoryRuntime, db_uri: str, project: str
+    runtime: FactoryRuntime, db_uri: str, project: str, store: SqlAlchemyBetaFactoryStore
 ) -> None:
     listing = {
         # Item 4 is a pull in the issues feed, so the issues stream must skip it.
@@ -496,6 +510,35 @@ async def test_first_pass_starts_at_last_pages_and_the_cursor_resumes_them(
     assert first.next_cursor == "3:1:2"
     assert (first.coverage_gap, first.retry_reason) == (None, None)
     assert _delivered(first) == {("issue_opened", "3"), ("pr_opened", "5")}
+
+    # Each receipt keeps its item's number, which reads that same item back. Issue 3 in another
+    # repository is another item, so a rule in the same project keeps its receipt too.
+    other_ask = {
+        **ask,
+        "transport": _github_listing({"issues": [_github_item(3)], "pulls": []}, seen, "4242"),
+        "source_scope": {"repository_id": 4242, "repository": "example/other"},
+        "scope_key": "github:4242",
+    }
+    other = await source_access.fetch_source_page(cursor=None, per_page=2, **other_ask)
+    asks = {}
+    for page, page_ask, count in ((first, ask, 2), (other, other_ask, 1)):
+        rule = _rule(project, _task(SqlAlchemyScheduledTaskStore(db_uri)), "github", "current")
+        assert ConnectionRuleStore(store).put(rule, expected_revision=None)
+        assert store.accept_page(rule, rule.manager_task_id, page).accepted == count
+        asks[rule.id] = page_ask
+    seen.clear()
+    for doc in store.list_docs(project, "pending_delivery", limit=10).items:
+        receipt = PendingDelivery.from_payload(doc.payload)
+        url = f"https://github.com/example/widgets/issues/{receipt.item_id}"
+        ask_for_rule = asks[receipt.connection_id]
+        read = await source_access.fetch_source_item(**ask_for_rule, item_id=receipt.item_id)
+        assert read == Item(TITLE, url, {"author_id": ("1",), "label": ()})
+    # Each fake serves only its own repository, so every read went to its rule's repository.
+    assert sorted(r.url.path for r in seen if "/issues/" in r.url.path) == [
+        "/repositories/1296269/issues/3",
+        "/repositories/1296269/issues/5",
+        "/repositories/4242/issues/3",
+    ]
 
     # Items 6 and 7 are created after the first pass; 7 fills the pulls page.
     listing["issues"].append(_github_item(6))

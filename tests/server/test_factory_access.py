@@ -559,3 +559,113 @@ async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
         assert runtime.shared_projects(caller) == []
         assert runtime.shared_projects(caller, [project_id]) == []
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["gate-off", "owner-off", "owner-on"])
+async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
+    runtime_init: None, db_uri: str, tmp_path: Path, state: str
+) -> None:
+    from omnigent.server.project_session_cleanup import (
+        project_fence_options,
+        runner_binding_project,
+    )
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+        CleanupArchivedLaunchError,
+        project_cleanup_certificate,
+        project_cleanup_launch_withdrawn,
+    )
+
+    class OwnerFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return self.enabled_for(feature, current_user_id())
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == (
+                ALICE if state == "owner-on" else BOB
+            )
+
+    app, _ = _app(db_uri, tmp_path, "" if state == "gate-off" else OwnerFlags())
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        other = await client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
+    other_id = other.json()["id"]
+    _set_opt_in(db_uri, other_id, enabled=True)
+    factory = app.state.factory
+    store = SqlAlchemyConversationStore(db_uri)
+    observed: dict[bool, list[str]] = {}
+    for wired in (False, True):
+        # Unwired is main's store; wired is the resolver the app installs for bind sites.
+        store.runner_binding_project = (
+            (lambda member: runner_binding_project(factory, member)) if wired else None
+        )
+        member = store.get_conversation(session_id)
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            assert store.set_runner_id(session_id, str(int(wired)) * 32, launch_binding=member)
+            bound = store.get_conversation(session_id)
+            store.replace_runner_id(session_id, "f" * 32, expected_runner=bound)
+        observed[wired] = statements
+        store.clear_runner_id(session_id)
+    project_reads = [sql for sql in observed[True] if "FROM projects" in sql]
+    if state == "gate-off":
+        assert observed[True] == observed[False]
+        return
+    # One projects primary-key read per bind of a project-filed session.
+    assert len(project_reads) == 2, observed[True]
+    if state == "owner-off":
+        # Besides those reads, only SQLite's per-connection setup differs from main.
+        def queries(statements: list[str]) -> list[str]:
+            return [sql for sql in statements if not sql.startswith("PRAGMA")]
+
+        assert [sql for sql in queries(observed[True]) if "FROM projects" not in sql] == queries(
+            observed[False]
+        )
+        return
+
+    # Cleanup's certificate refuses a resume only while the session stays in its project.
+    store.update_conversation(session_id, archived=True)
+    certificate = project_cleanup_certificate(project_id, "fingerprint")
+    store.set_labels(session_id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: certificate})
+    with pytest.raises(CleanupArchivedLaunchError):
+        store.set_runner_id(
+            session_id, "c" * 32, launch_binding=store.get_conversation(session_id)
+        )
+    assert store.set_conversation_project(
+        session_id, other_id, **project_fence_options(factory, ALICE)
+    )
+    moved = store.get_conversation(session_id)
+    assert moved.archived and moved.labels[PROJECT_CLEANUP_COMPLETED_LABEL_KEY] == certificate
+    assert store.set_runner_id(session_id, "c" * 32, launch_binding=moved)
+
+    def filed() -> Any:
+        return store.get_conversation(store.create_conversation(project_id=project_id).id)
+
+    # Cleanup's archive writes its own withdrawal, even over a copied role "1".
+    cleaned, copied = filed(), filed()
+    store.set_labels(copied.id, {ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: "1"})
+    copied = store.get_conversation(copied.id)
+    for launched in (cleaned, copied):
+        assert store.archive_conversation_if_project(launched.id, expected_project_id=project_id)
+        archived = store.get_conversation(launched.id)
+        assert archived.labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == (
+            project_cleanup_launch_withdrawn(launched.id)
+        )
+        with pytest.raises(CleanupArchivedLaunchError):
+            store.set_runner_id(launched.id, "d" * 32, launch_binding=launched)
+    # A role's "1" and a fork's copy of another session's withdrawal bind as on main.
+    role = filed()
+    assert store.archive_conversation_if_runner(
+        role.id, expected_runner=role, withdraw_startup=True
+    )
+    fork = store.fork_conversation(
+        cleaned.id,
+        project_id=project_id,
+        extra_labels={
+            ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: project_cleanup_launch_withdrawn(cleaned.id)
+        },
+    )
+    store.update_conversation(fork.id, archived=True)
+    for launched in (role, fork):
+        assert store.set_runner_id(launched.id, "e" * 32, launch_binding=launched)

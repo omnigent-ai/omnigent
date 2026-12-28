@@ -578,6 +578,7 @@ PUT /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem
 PUT /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path:path} [omnigent.server.routes.sessions.routes_resources:register_resources_routes.write_environment_file] | omnigent.stores.conversation_store.sqlalchemy_store:SqlAlchemyConversationStore.update_conversation_with_changes.update_metadata | omnigent_conversation_metadata[project_id]
 PUT /v1/sessions/{session_id}/resources/environments/{environment_id}/filesystem/{relative_path:path} [omnigent.server.routes.sessions.routes_resources:register_resources_routes.write_environment_file] | omnigent.stores.scheduled_task_store.sqlalchemy_store:_purge_finished_deleted_task | scheduled_tasks
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.acquire_lease.write | beta_factory_queue
+worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_event.write | project_tickets
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_ticket_events
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_tickets
 worker/hook [omnigent.factory.notifications:FactoryNotifications.start] | omnigent.factory.ticket_store:_append | project_ticket_events
@@ -623,6 +624,7 @@ worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.s
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.sweep_claims.write | beta_factory_docs
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.beta.store:SqlAlchemyBetaFactoryStore.update_doc.write | beta_factory_docs
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.identity_store:SqlAlchemyProjectIdentityStore.release_active_session.write | project_identities
+worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_event.write | project_tickets
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_ticket_events
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.ticket_store:SqlAlchemyProjectTicketStore.append_scan_reminder.write | project_tickets
 worker/hook [omnigent.server.app:create_app._lifespan] | omnigent.factory.ticket_store:_append | project_ticket_events

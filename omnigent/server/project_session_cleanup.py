@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
-from omnigent.stores.conversation_store import ProjectFenceOptions
+from omnigent.entities import Conversation, Project
+from omnigent.stores.conversation_store import ProjectFenceOptions, RunnerBindingOptions
+from omnigent.stores.project_store import (
+    FACTORY_CONFIG_KEY,
+    PROJECT_SESSION_CLEANUP_STARTED,
+    factory_config_enabled,
+)
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
@@ -17,3 +24,63 @@ def project_fence_options(
     if factory is not None and factory.may_be_enabled() and factory.enabled_for(caller_id):
         return {"fence_project": factory.enabled_for}
     return {}
+
+
+def runner_binding_project(
+    factory: FactoryRuntime | None, member: Conversation, *, refuse_missing: bool = False
+) -> str | None:
+    """Read only an opted-in launch's project, retaining its placement through admission."""
+    if member.project_id is None or factory is None or not factory.may_be_enabled():
+        return None
+    project = factory.project(member.project_id, refresh_gate=False)
+    if project is None:
+        return member.project_id if refuse_missing else None
+    return member.project_id if project_requires_session_cleanup(project, factory) else None
+
+
+async def runner_binding_options(
+    factory: FactoryRuntime | None, member: Conversation
+) -> RunnerBindingOptions:
+    if factory is None or member.project_id is None:
+        return {}
+    return {"launch_binding": member}
+
+
+def factory_project_resolver(
+    factory: FactoryRuntime | None, *, include_cleanup: bool = False
+) -> Callable[[Project], bool]:
+    """Resolve Factory lazily, caching deployment and owner flags for one request."""
+    may_be_enabled: bool | None = None
+    tables_ready: bool | None = None
+    enabled_owners: dict[str | None, bool] = {}
+
+    def uses_factory(project: Project) -> bool:
+        nonlocal may_be_enabled, tables_ready
+        settings = project.config.get(FACTORY_CONFIG_KEY)
+        if factory is None or not isinstance(settings, dict):
+            return False
+        if not include_cleanup and not factory_config_enabled(project.config):
+            return False
+        if may_be_enabled is None:
+            may_be_enabled = factory.may_be_enabled()
+        if not may_be_enabled:
+            return False
+        if project.user_id not in enabled_owners:
+            enabled_owners[project.user_id] = factory.enabled_for(project.user_id)
+        if not enabled_owners[project.user_id]:
+            return False
+        if include_cleanup and not (
+            factory_config_enabled(project.config)
+            or settings.get(PROJECT_SESSION_CLEANUP_STARTED) is True
+        ):
+            return False
+        if include_cleanup and tables_ready is None:
+            tables_ready = factory.tables_ready()
+        return not include_cleanup or bool(tables_ready)
+
+    return uses_factory
+
+
+def project_requires_session_cleanup(project: Project, factory: FactoryRuntime | None) -> bool:
+    """Preserve strict deletion after the ticket step disables Factory work."""
+    return factory_project_resolver(factory, include_cleanup=True)(project)

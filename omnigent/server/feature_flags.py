@@ -106,6 +106,7 @@ class Feature(StrEnum):
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_AGENT_ROLE_MENTIONS = "factory_agent_role_mentions"
+    FACTORY_UNDELIVERED_NOTICES = "factory_undelivered_notices"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
@@ -803,6 +804,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.30.0",
         frontend_visible=False,
         follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_UNDELIVERED_NOTICES,
+        description="Show confirmed missed role notifications on tickets and in router digests",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_OUTBOX_ELECTION,

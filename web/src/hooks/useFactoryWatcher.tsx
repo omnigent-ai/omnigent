@@ -66,6 +66,7 @@ export function factoryWatcherValue(task?: ScheduledTask | null) {
   }
   return {
     ...value,
+    managedBy,
     lock: value.restricted
       ? {
           message: value.message,

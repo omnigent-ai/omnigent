@@ -99,24 +99,32 @@ function RepairNotice({ recovery }: { recovery: SlackManagerRecovery }) {
 export function FactorySlackLinksSettings({
   projectId,
   canManage,
+  selectedId,
 }: {
   projectId: string;
   canManage: boolean;
+  selectedId?: string;
 }) {
   const info = useServerInfo();
   const sharedFactoryOn = useFactoryFeature();
   const featureOn = canManage ? isFeatureEnabled(info, "factory") : sharedFactoryOn;
   return featureOn ? (
-    <ProjectSlackLinksSettings projectId={projectId} canManage={canManage} />
+    <ProjectSlackLinksSettings
+      projectId={projectId}
+      canManage={canManage}
+      selectedId={selectedId}
+    />
   ) : null;
 }
 
 function ProjectSlackLinksSettings({
   projectId,
   canManage,
+  selectedId,
 }: {
   projectId: string;
   canManage: boolean;
+  selectedId?: string;
 }) {
   const settings = useQuery({
     queryKey: factoryKeys.optIn(projectId),
@@ -139,15 +147,23 @@ function ProjectSlackLinksSettings({
       </p>
     );
   }
-  return <EnabledSlackLinksSettings projectId={projectId} canManage={canManage} />;
+  return (
+    <EnabledSlackLinksSettings
+      projectId={projectId}
+      canManage={canManage}
+      selectedId={selectedId}
+    />
+  );
 }
 
 function EnabledSlackLinksSettings({
   projectId,
   canManage,
+  selectedId,
 }: {
   projectId: string;
   canManage: boolean;
+  selectedId?: string;
 }) {
   const queryClient = useQueryClient();
   const linksKey = factoryKeys.slackLinks(projectId);
@@ -257,6 +273,7 @@ function EnabledSlackLinksSettings({
         </p>
       )}
       <ConnectionList
+        selectedId={selectedId}
         query={links}
         label="Slack connections"
         rows={currentLinks.map((current) => {
