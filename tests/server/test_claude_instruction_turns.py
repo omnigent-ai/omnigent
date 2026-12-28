@@ -143,6 +143,8 @@ def test_removal_delivery_stays_retryable_until_completed(
         "clear",
         "retired-before-claim",
         "registry-relaunch",
+        "registry-relaunch-transfer",
+        "registry-relaunch-other-role",
         "relaunch",
         "revert",
         "revert-after-consumed",
@@ -222,11 +224,10 @@ async def test_hidden_update_lifecycle(
 
             instructions.remember_session_instructions(session_id, old_text)
             instructions.remember_given_instructions(session_id, old_text)
-            if mode == "registry-relaunch":
+            if mode.startswith("registry-relaunch"):
                 instructions.transfer_session_instructions(session_id, "conv_replacement")
                 instance = make_test_terminal_instance("claude", "main", tmp_path)
                 launch = AsyncMock(return_value=instance)
-                monkeypatch.setattr(registry.terminal_registry, "launch", launch)
                 monkeypatch.setattr(instance, "start_idle_watcher_thread", lambda **_kwargs: None)
                 launch_terminal = partial(
                     registry.launch_required_terminal,
@@ -234,15 +235,42 @@ async def test_hidden_update_lifecycle(
                     terminal_name="claude",
                     session_key="main",
                     spec=TerminalEnvSpec(command="claude"),
-                    resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+                    resource_role=(
+                        None
+                        if mode == "registry-relaunch-other-role"
+                        else CLAUDE_NATIVE_TERMINAL_ROLE
+                    ),
                 )
-                for error in (RuntimeError("Launch failed."), asyncio.CancelledError()):
-                    launch.side_effect = error
-                    with pytest.raises(type(error)):
-                        await launch_terminal()
-                    assert instructions.claim_instructions_publication(session_id) == 0
-                launch.side_effect = None
+                with monkeypatch.context() as failed_launch:
+                    failed_launch.setattr(registry.terminal_registry, "launch", launch)
+                    for error in (RuntimeError("Launch failed."), asyncio.CancelledError()):
+                        launch.side_effect = error
+                        with pytest.raises(type(error)):
+                            await launch_terminal()
+                        assert instructions.claim_instructions_publication(session_id) == 0
+                registry.terminal_registry._by_conversation[session_id] = {
+                    ("claude", "main"): instance
+                }
+                if mode == "registry-relaunch-transfer":
+                    registry.set_session_background_publisher(lambda *_args: None)
+                    registry._terminal_roles[(session_id, "terminal_claude_main")] = (
+                        CLAUDE_NATIVE_TERMINAL_ROLE
+                    )
+                    is_alive = instance.is_alive
+
+                    async def transfer_during_liveness() -> bool:
+                        monkeypatch.setattr(instance, "is_alive", is_alive)
+                        moved = await registry.transfer_terminal(
+                            session_id, "conv_replacement", "terminal_claude_main"
+                        )
+                        assert moved is not None
+                        return True
+
+                    monkeypatch.setattr(instance, "is_alive", transfer_during_liveness)
                 await launch_terminal()
+                if mode != "registry-relaunch":
+                    assert instructions.claim_instructions_publication(session_id) == 0
+                    return
             if mode == "retired-before-claim":
                 from omnigent.runtime.host_restart import HostRestartNotices
 

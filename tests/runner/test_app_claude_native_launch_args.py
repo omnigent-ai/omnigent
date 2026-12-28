@@ -1955,7 +1955,9 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
         nonlocal delayed
         if publication_stage == "during-launch":
             delayed = instructions.claim_instructions_publication()
-        return make_test_terminal_instance("claude", "main", bridge_dir)
+        instance = make_test_terminal_instance("claude", "main", bridge_dir)
+        terminals._by_conversation[session_id] = {("claude", "main"): instance}
+        return instance
 
     monkeypatch.setattr(terminals, "launch", AsyncMock(side_effect=launch))
     # Stop right after the launch row: the steps past it need a live pane.

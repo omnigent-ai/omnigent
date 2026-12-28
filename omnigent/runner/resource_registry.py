@@ -1687,7 +1687,14 @@ class SessionResourceRegistry:
         if resource_role == CLAUDE_NATIVE_TERMINAL_ROLE:
             from omnigent.runner.session_instructions import restore_publication_authority
 
-            restore_publication_authority(session_id)
+            # A reused pane can transfer while its liveness probe is awaited.
+            with self._lock:
+                if (
+                    self._terminal_registry is not None
+                    and self._terminal_registry.get(session_id, terminal_name, session_key)
+                    is not None
+                ):
+                    restore_publication_authority(session_id)
         return terminal_view
 
     async def launch_auxiliary_terminal(
