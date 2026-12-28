@@ -380,6 +380,8 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
     sent = await session_instructions.with_session_instructions(sent, session)
     envelope = sent[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict) and envelope["session_instructions"] == ""
+    # The claude-sdk part from the flag-on read doesn't outlive it.
+    assert "sdk_session_instructions" not in envelope
 
 
 @pytest.mark.parametrize(
@@ -949,7 +951,8 @@ def test_the_lead_is_offered_a_home_space_on_an_unshared_project_with_spaces_on(
     # The Lead links it itself, replies briefly, and falls back to the menu only on refusal.
     assert "link it yourself with `omnigent_factory__home_space_set`" in on
     assert "one short sentence" in on and "ask the owner to link it" not in on
-    assert "If the tool refuses, tell the owner in one sentence" in on
+    assert "If the tool refuses, record it with `omnigent_factory__home_space_suggest`" in on
+    assert "If that refuses too, tell them they can link it" in on
 
     runtime.settings.update(
         project_id, actor_user_id=owner_id, changes={"home_space_id": "project-overview"}
