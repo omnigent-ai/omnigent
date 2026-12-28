@@ -360,7 +360,15 @@ class NetworkChangeLaunchOwner(Protocol):
 
     target: RunnerNetworkTarget
 
-    async def receive(self, request: NetworkChangeRequest) -> NetworkChangeReply: ...
+    async def receive(self, request: NetworkChangeRequest) -> NetworkChangeReply:
+        """Apply once; called only for an explicit apply request."""
+        ...
+
+    async def inspect_sandbox_network_change(
+        self, request: NetworkChangeRequest
+    ) -> NetworkChangeReply:
+        """Inspect once without binding anew, applying, rebasing or extending expiry."""
+        ...
 
 
 class LaunchNetworkChangeReceiver:
@@ -386,7 +394,12 @@ class LaunchNetworkChangeReceiver:
             return _reply(request, "rejected")
         not_before = self._clock()
         try:
-            reply = await self._owner.receive(request)
+            if request.action == "inspect":
+                if not callable(getattr(self._owner, "inspect_sandbox_network_change", None)):
+                    return _reply(request, "unsupported")
+                reply = await self._owner.inspect_sandbox_network_change(request)
+            else:
+                reply = await self._owner.receive(request)
         except NotImplementedError:
             return _reply(request, "unsupported")
         except (TimeoutError, ConnectionError):

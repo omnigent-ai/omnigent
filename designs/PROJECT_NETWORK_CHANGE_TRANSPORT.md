@@ -22,7 +22,7 @@ tunnels return `no_tunnel` with no forwarding. Missing capability returns
 `unsupported`; generic TCP support does not imply network-change support.
 
 Version 1 carries the existing `NetworkIntent`, a bounded attempt ID and `apply`
-or `inspect`. Each explicit attempt should use a new attempt ID while preserving
+or `inspect`. Each explicit attempt must use a new attempt ID while preserving
 the intent. The wire limit is 128 KiB; identifiers, rules and route fields also
 have fixed bounds. HTTP/JSON between planes becomes framed HTTP on the existing
 runner tunnel. Neither endpoint is registered by this module. An all-in-one
@@ -55,6 +55,9 @@ host calls. The lookup and launch-owner implementations here are fixtures; no
 database or project persistence is introduced. The local owner may inspect before
 a conditional change and validate its result. After ambiguous delivery, callers
 may explicitly inspect the same command once, without resending or polling.
+The launch receiver dispatches `inspect` only to
+`inspect_sandbox_network_change`; an older injected owner without that method
+returns `unsupported`. It never falls back to the owner's apply callback.
 
 There are no automatic retries, redirects, rerouting, local-host fallbacks or
 saved callers. Cancellation propagates without an acknowledgement; tunnel
@@ -82,3 +85,43 @@ project acknowledgement bridge. Existing grant operations accept local bindings
 and observations, not these portable receipts; that contract remains unchanged.
 Schema, flags, admission, production callers and launcher registration are
 separate work. No production permission or expiry behavior changes in this slice.
+
+## Recovery compatibility and proposed binding mapping
+
+The immutable `NetworkIntent` and wire version remain unchanged. An initial
+explicit delivery maps to `apply`; `apply_pending(..., retry=True)` must map to
+`inspect` with the unchanged intent and a new attempt ID. The latter reaches
+the launch owner's inspection method once and cannot invoke its apply callback.
+Both an absent saved command and an older owner remain unconfirmed after that
+read. A new delivery is never inferred from failed or inconclusive inspection.
+
+At the real launch owner, resolve and retain the original local
+`TrustedHostBinding`; delegate to the local apply or inspection method there.
+Export `accepted.expires_at` only from the actual deadline attestation in
+`TrustedHostBinding.bound_expires_at`, with matching fresh local observations.
+Missing attestation cannot confirm a grant. For clipped expiry, retain the
+original intent in `reply.request` and report the actual deadline in `accepted`
+and `effective_expires_at`. This is observed narrower enforcement, never proof
+of the longer requested permission. Never copy the requested expiry into an
+attestation to make it match, or recreate a deadline on retry.
+
+For conflicted withdrawal recovery, the project captures the current revision,
+pending operation and original approval before one explicit proof inspection.
+Only a fresh, trusted original-approval observation can supply
+`TrustedRevokeEvidence(revision, pending_operation, approval, observation)`.
+An independently authorized `recover_revoke` command supplies the expected
+revision, `expected_pending_operation` and exact `expected_provider_version`.
+It creates a new conditional revoke intent; it never retargets an old retry.
+The existing project CAS must reject superseded pending operations and late
+proof. Read `GrantInspection.confirmation` and `pending_operation`; transport
+`observed` is not project confirmation, effective permission or completed revoke.
+
+The real remote bridge remains a separate project-plane proposal. Its current
+local API requires `TrustedHostBinding` and `NetworkGrantObservation`, including
+opaque object identity and host-local clock values. A portable reply cannot be
+decoded into those trusted values. Review an authenticated portable-proof
+verifier bound to the captured project fences and original approval before
+connecting acknowledgement or recovery. No such verifier, authority decision,
+project write, route or additional lookup is implemented here. The launch owner
+must separately validate deadline attestation and inspection-only behavior;
+these fixtures do not validate a production binding adapter.

@@ -72,6 +72,7 @@ class FixtureLaunchOwner:
         self.applied = asyncio.Event()
 
     async def receive(self, request):
+        assert request.action == "apply"
         intent = request.intent
         async with self.lock:
             if not self.supported:
@@ -79,9 +80,7 @@ class FixtureLaunchOwner:
             saved = self.commands.get(intent.operation_id)
             if saved is not None and saved != intent:
                 return NetworkChangeReply(request=request, outcome="rejected")
-            if request.action == "inspect":
-                self.inspections += 1
-            elif saved is None:
+            if saved is None:
                 approvals = sum(item.expires_at is not None for item in self.commands.values())
                 if (
                     intent.expected_version != self.version
@@ -99,21 +98,35 @@ class FixtureLaunchOwner:
                 self.version += 1
                 self.applications += 1
                 self.applied.set()
-            if self.accepted is None or self.accepted.operation_id != intent.operation_id:
-                return NetworkChangeReply(request=request, outcome="unconfirmed")
-            deadline = self.accepted.expires_at
-            return NetworkChangeReply(
-                request=request,
-                outcome="observed",
-                evidence=NetworkChangeEvidence(
-                    accepted=self.accepted,
-                    resulting_version=self.version,
-                    observed_at=self.clock.now,
-                    remaining_access=self.remaining if deadline else "none",
-                    effective_expires_at=deadline,
-                    affected_traffic_stopped=self.stopped,
-                ),
-            )
+            return self._observe(request)
+
+    async def inspect_sandbox_network_change(self, request):
+        assert request.action == "inspect"
+        async with self.lock:
+            if not self.supported:
+                return NetworkChangeReply(request=request, outcome="unsupported")
+            saved = self.commands.get(request.intent.operation_id)
+            if saved is not None and saved != request.intent:
+                return NetworkChangeReply(request=request, outcome="rejected")
+            self.inspections += 1
+            return self._observe(request)
+
+    def _observe(self, request):
+        if self.accepted is None or self.accepted.operation_id != request.intent.operation_id:
+            return NetworkChangeReply(request=request, outcome="unconfirmed")
+        deadline = self.accepted.expires_at
+        return NetworkChangeReply(
+            request=request,
+            outcome="observed",
+            evidence=NetworkChangeEvidence(
+                accepted=self.accepted,
+                resulting_version=self.version,
+                observed_at=self.clock.now,
+                remaining_access=self.remaining if deadline else "none",
+                effective_expires_at=deadline,
+                affected_traffic_stopped=self.stopped,
+            ),
+        )
 
 
 class FixtureSocket:
@@ -425,6 +438,48 @@ async def test_lost_reply_allows_one_explicit_inspection_without_resend(scenario
     assert reply.evidence.accepted.expires_at == scenario.request.intent.expires_at
 
 
+@pytest.mark.parametrize("delivered", [False, True], ids=["not-applied", "applied"])
+async def test_inspection_retry_never_enters_apply(scenario, monkeypatch, delivered):
+    if delivered:
+        await scenario.launch.receive(scenario.target, scenario.request)
+    before = (scenario.owner.applications, dict(scenario.owner.commands), scenario.owner.accepted)
+
+    async def forbidden_apply(request):
+        pytest.fail("Inspection entered the mutating callback")
+
+    monkeypatch.setattr(scenario.owner, "receive", forbidden_apply)
+    inspection = scenario.request.model_copy(update={"action": "inspect", "attempt_id": "retry"})
+    reply = await FixturePod(scenario).deliver(inspection)
+    assert reply.outcome == ("observed" if delivered else "unconfirmed")
+    assert scenario.owner.inspections == 1
+    assert (
+        scenario.owner.applications,
+        scenario.owner.commands,
+        scenario.owner.accepted,
+    ) == before
+
+
+@pytest.mark.parametrize("support", ["absent", "unimplemented"])
+async def test_older_owner_inspection_never_falls_back_to_apply(scenario, support):
+    async def forbidden_apply(request):
+        pytest.fail("Old owner inspection fell back to apply")
+
+    owner = SimpleNamespace(target=scenario.target, receive=forbidden_apply)
+    if support == "unimplemented":
+
+        async def unsupported_inspection(request):
+            raise NotImplementedError
+
+        owner.inspect_sandbox_network_change = unsupported_inspection
+    scenario.launch = LaunchNetworkChangeReceiver(owner, clock=lambda: scenario.clock.now)
+    inspection = scenario.request.model_copy(update={"action": "inspect", "attempt_id": "retry"})
+    pod = FixturePod(scenario)
+    reply = await pod.deliver(inspection)
+    assert reply.outcome == "unsupported" and not confirmed(scenario, reply, inspection)
+    assert len(pod.service_calls) == len(pod.lookups) == 1
+    assert scenario.owner.applications == 0
+
+
 async def test_cancellation_after_application_never_acknowledges_or_retries(scenario):
     pod = FixturePod(scenario)
     delivery = asyncio.create_task(pod.deliver(scenario.request, fault="held"))
@@ -475,6 +530,7 @@ async def test_old_or_ambiguous_service_is_single_attempt(scenario, fault):
     if fault in (401, 403, 422):
         expected = "rejected"
     assert reply.outcome == expected
+    assert not confirmed(scenario, reply)
     assert len(calls) == 1 and scenario.owner.applications == 0
 
 
@@ -488,9 +544,14 @@ async def test_provider_support_conflicts_and_shortened_deadline(scenario):
     narrowed = await pod.deliver(scenario.request)
     assert narrowed.outcome == "observed" and not confirmed(scenario, narrowed)
     accepted_deadline = narrowed.evidence.accepted.expires_at
+    assert (
+        accepted_deadline
+        < narrowed.request.intent.expires_at
+        == scenario.request.intent.expires_at
+    )
     scenario.clock.now += timedelta(seconds=1)
     scenario.owner.provider_limit += timedelta(seconds=30)
-    duplicate = await pod.deliver(scenario.request)
+    duplicate = await pod.deliver(scenario.request.model_copy(update={"attempt_id": "duplicate"}))
     assert duplicate.evidence.accepted.expires_at == accepted_deadline
     conflicting = NetworkChangeRequest(
         attempt_id="conflict",
@@ -520,7 +581,19 @@ async def test_passed_and_late_deadlines_never_confirm(scenario):
     assert len(pod.service_calls) == before
 
 
-@pytest.mark.parametrize("fault", ["stale", "future", "unknown", "version", "echo", "target"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "stale",
+        "future",
+        "unknown",
+        "version",
+        "echo",
+        "target",
+        "missing_deadline",
+        "unattested_clip",
+    ],
+)
 async def test_stale_or_mismatched_evidence_cannot_confirm(scenario, fault):
     reply = await scenario.launch.receive(scenario.target, scenario.request)
     evidence = reply.evidence
@@ -547,6 +620,18 @@ async def test_stale_or_mismatched_evidence_cannot_confirm(scenario, fault):
                 )
             }
         )
+    elif fault == "missing_deadline":
+        evidence = evidence.model_copy(
+            update={
+                "accepted": replace(evidence.accepted, expires_at=None),
+            }
+        )
+    elif fault == "unattested_clip":
+        evidence = evidence.model_copy(
+            update={
+                "effective_expires_at": evidence.accepted.expires_at - timedelta(seconds=1),
+            }
+        )
     reply = reply.model_copy(update={"evidence": evidence})
     if fault == "echo":
         reply = reply.model_copy(
@@ -562,6 +647,31 @@ async def test_stale_or_mismatched_evidence_cannot_confirm(scenario, fault):
         clock=lambda: scenario.clock.now,
     ) as client:
         assert (await client.send(scenario.request)).outcome == "unconfirmed"
+
+
+@pytest.mark.parametrize("newer", ["attempt", "pending_operation"])
+async def test_late_proof_cannot_confirm_newer_attempt_or_intent(scenario, newer):
+    old = await FixturePod(scenario).deliver(scenario.request)
+    assert confirmed(scenario, old)
+    intent = scenario.request.intent
+    if newer == "pending_operation":
+        intent = replace(intent, operation_id="recovery", expected_version=1, expires_at=None)
+    current = NetworkChangeRequest(attempt_id="new-attempt", action="apply", intent=intent)
+    assert not confirms_network_change(
+        intent, current, old, not_before=scenario.clock.now, now=scenario.clock.now
+    )
+
+    calls = []
+
+    def late_response(request):
+        calls.append(request)
+        return httpx.Response(200, content=old.model_dump_json())
+
+    async with HttpNetworkChanges(
+        token=TOKEN, transport=httpx.MockTransport(late_response), clock=lambda: scenario.clock.now
+    ) as client:
+        assert (await client.send(current)).outcome == "unconfirmed"
+    assert len(calls) == scenario.owner.applications == 1
 
 
 async def test_only_trusted_dispatch_launch_can_select_owner(scenario):
