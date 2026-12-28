@@ -327,18 +327,16 @@ async def test_host_keyed_request_to_a_host_live_on_the_default_route_is_sent_ba
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
 @pytest.mark.parametrize("labelled", [True, False], ids=["create", "joined"])
-@pytest.mark.parametrize("sharded", [True, False], ids=["sharded", "unsharded"])
 async def test_host_keyed_request_wakes_a_paused_host_whose_row_still_reads_live(
     two_replica_stack: Any,
     managed_wake: Any,
     db_uri: str,
     labelled: bool,
-    sharded: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A replica died with the host's tunnel: no replica holds it, but the row is still fresh."""
     arrange, events = managed_wake
-    session_id = await arrange(keyed=labelled, sharded=sharded)
+    session_id = await arrange(keyed=labelled)
     HostStore(db_uri).upsert_on_connect(HOST_ID, "managed-wake-host", OWNER)
     monkeypatch.setattr(orchestration, "host_sandbox_is_running", lambda _host, _config: False)
 
@@ -348,8 +346,39 @@ async def test_host_keyed_request_wakes_a_paused_host_whose_row_still_reads_live
 
     assert not _wrong_replica(response), response.text
     assert events.index("resume") < events.index("launch") < events.index("ready"), events
-    # Unsharded, only a host's label keys its wake; the request's key does not.
-    assert f"slice_key_enabled={sharded or labelled}" in events, events
+    assert "slice_key_enabled=True" in events, events
+
+
+@pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
+@pytest.mark.parametrize("sharded", [True, False], ids=["sharded", "unsharded"])
+async def test_waking_a_paused_host_whose_row_still_reads_live_asks_the_provider_once(
+    two_replica_stack: Any,
+    managed_wake: Any,
+    db_uri: str,
+    sharded: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The guard's stopped answer also decides the wake, so a message asks the provider once."""
+    arrange, events = managed_wake
+    session_id = await arrange(keyed=True, sharded=sharded)
+    HostStore(db_uri).upsert_on_connect(HOST_ID, "managed-wake-host", OWNER)
+    asked: list[object] = []
+
+    def stopped(host: object, _config: object) -> bool:
+        asked.append(host)
+        return False
+
+    monkeypatch.setattr(orchestration, "host_sandbox_is_running", stopped)
+
+    response = await two_replica_stack.tunnel_client.post(
+        f"/v1/sessions/{session_id}/events",
+        headers=_headers(HOST_ID if sharded else None),
+        json=MESSAGE,
+    )
+
+    assert not _wrong_replica(response), response.text
+    assert events.index("resume") < events.index("launch") < events.index("ready"), events
+    assert len(asked) == 1, asked
 
 
 @pytest.mark.parametrize("two_replica_stack", ["managed"], indirect=True)
