@@ -339,8 +339,8 @@ export interface TicketCardStatus {
 }
 
 export interface Ticket {
-  /** Omitted by servers without priority support; zero means no priority. */
-  priority?: 0 | 1 | 2 | 3 | 4;
+  /** Older servers omit it: 0 none, 1 Urgent, 2 High, 3 Medium, 4 Low. */
+  priority?: number;
   id: string;
   /** Optional display number; older servers omit it. */
   number?: number | null;
@@ -1219,7 +1219,7 @@ export function listTickets(
   return ticketPage(
     projectPath(
       projectId,
-      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind, sort })}`,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind, order: sort })}`,
     ),
     signal,
     actions,
@@ -1245,7 +1245,7 @@ export function listProjectTickets(
 const CELL_PAGE = 10;
 
 /**
- * One page of a board cell, newest first by default. Its cursor
+ * One page of a board cell, a stage's tickets in one lane, newest first. Its cursor
  * continues only this cell, and a page can be short while more remain.
  */
 export async function listCellTickets(
@@ -1255,7 +1255,6 @@ export async function listCellTickets(
   after: string | null,
   signal?: AbortSignal,
   actions: TicketActions = {},
-  sort?: TicketSort,
 ): Promise<Page<Ticket>> {
   const owners = typeof actions.owner === "string" ? [actions.owner] : actions.owner;
   if (filter.group === "owner" && owners?.length && !owners.includes(filter.value)) {
@@ -1267,7 +1266,6 @@ export async function listCellTickets(
     [filter.group]: filter.value,
     after,
     limit: CELL_PAGE,
-    sort,
   };
   const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal, {
     ...actions,
@@ -1459,7 +1457,12 @@ export function getTicketPullRequestStatuses(
 /** File a ticket in the project's first stage. */
 export function createTicket(
   projectId: string,
-  ticket: { title: string; description: string; labels?: TicketLabel[] },
+  ticket: {
+    title: string;
+    description: string;
+    labels?: TicketLabel[];
+    priority?: 0 | 1 | 2 | 3 | 4;
+  },
 ): Promise<Ticket> {
   // A new ticket only adds, so one the rate limiter refused waits out the limit and is sent again.
   return send(projectPath(projectId, "/tickets"), "POST", ticket, false, {

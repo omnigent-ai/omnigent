@@ -48,7 +48,6 @@ import {
   type TicketGroup,
   type TicketGroupCounts,
   type TicketGroupLane,
-  type TicketSort,
 } from "@/lib/factoryApi";
 import { finishedSummary } from "@/lib/factoryStages";
 import { isRetryableRequestError } from "@/lib/queryRetry";
@@ -165,7 +164,6 @@ export function TicketGroupMenu({
 
 /** The stage columns split into the server's lanes for *group*. */
 export function FactoryTicketGroups({
-  sort,
   reportTicketPages,
   actions,
   viewerId,
@@ -180,7 +178,6 @@ export function FactoryTicketGroups({
   renderCards,
   overlayClearance,
 }: {
-  sort?: TicketSort;
   reportTicketPages?: ReportTicketPages;
   actions: TicketActions;
   viewerId: string | null;
@@ -345,7 +342,6 @@ export function FactoryTicketGroups({
         )}
         {lanes.map((lane, index) => (
           <GroupLane
-            sort={sort}
             reportTicketPages={reportTicketPages}
             actions={actions}
             viewerId={viewerId}
@@ -383,7 +379,6 @@ export function FactoryTicketGroups({
 }
 
 function GroupLane({
-  sort,
   reportTicketPages,
   actions,
   viewerId,
@@ -399,7 +394,6 @@ function GroupLane({
   onRefused,
   renderCards,
 }: {
-  sort?: TicketSort;
   reportTicketPages?: ReportTicketPages;
   actions: TicketActions;
   viewerId: string | null;
@@ -474,7 +468,6 @@ function GroupLane({
         <div className="grid gap-4 px-2 pb-2" style={columns}>
           {stages.map((stage) => (
             <GroupCell
-              sort={sort}
               reportTicketPages={reportTicketPages}
               actions={actions}
               viewerId={viewerId}
@@ -523,7 +516,6 @@ function FinishedCell({
 
 /** One lane's tickets in one stage, with its own cursor. */
 function GroupCell({
-  sort,
   reportTicketPages,
   actions,
   viewerId,
@@ -536,7 +528,6 @@ function GroupCell({
   onRefused,
   renderCards,
 }: {
-  sort?: TicketSort;
   reportTicketPages?: ReportTicketPages;
   actions: TicketActions;
   viewerId: string | null;
@@ -552,15 +543,9 @@ function GroupCell({
 }) {
   const empty = count !== undefined && count.count === 0 && !count.more;
   const cell = useInfiniteQuery({
-    queryKey: [
-      ...groupKey(projectId, group, viewerId, actions),
-      "cell",
-      value,
-      stage.id,
-      sort ?? null,
-    ],
+    queryKey: [...groupKey(projectId, group, viewerId, actions), "cell", value, stage.id],
     queryFn: ({ pageParam, signal }) =>
-      listCellTickets(projectId, stage.id, { group, value }, pageParam, signal, actions, sort),
+      listCellTickets(projectId, stage.id, { group, value }, pageParam, signal, actions),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
     enabled: !countsPending && !empty,

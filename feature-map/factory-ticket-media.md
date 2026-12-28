@@ -38,7 +38,7 @@ The ticket's activity shows it as an external link; each create still files a ne
   Other chats, user messages, code, authored links and URL text stay unchanged.
 
 - `priority`: Ticket properties show and edit priority; board cards show its icon and
-  the board’s Sort menu orders stage lanes by priority, including grouped lanes.
+  the board’s Sort menu orders ungrouped stage lanes by priority.
 
 ## How to get to it (user POV)
 
@@ -76,8 +76,9 @@ priority field show no chip or picker.
 
 Cards show a priority icon except for No priority. In the board controls beside
 Filter and Group, choose Sort → Priority: Urgent, High, Medium, Low, then none,
-newest first within each level. This also sorts each stage cell when grouped by
-Owner or Kind. Default restores the existing order. Sort appears once a loaded
+newest first within each level. Clear Owner and Needs filters and grouping to
+use Priority; the menu explains when it is unavailable. Default restores the existing order.
+Sort appears once a loaded
 ticket has priority support; search keeps its existing ordering. Changing sorts
 shows the usual lane loading state and starts a fresh first page.
 
@@ -164,7 +165,8 @@ For `priority`, run `FactorySmokeJourneys.test.tsx`, `FactoryTicketCardStatus.te
 and `FactoryTicketGroups.test.tsx`. With `just dev ui --server <url>`, open a ticket
 on a priority-capable server, choose each level and clear it with 0. Verify the
 current level with a screen reader, then switch Sort between Priority and Default
-on the plain board and with Owner or Kind grouping. Readers cannot edit; old
+on the plain board. Verify that Owner and Needs filters and Owner or Kind grouping
+disable Priority with a reason, and that clearing them restores it. Readers cannot edit; old
 servers show neither the ticket priority chip nor Priority sorting.
 
 For `completed-result`, use a disposable ticket in a project with an active stage

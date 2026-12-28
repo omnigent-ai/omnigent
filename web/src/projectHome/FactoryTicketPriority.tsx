@@ -10,7 +10,7 @@ import {
   CommandShortcut,
 } from "@/components/ui/command";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { writeErrorMessage, type Ticket } from "@/lib/factoryApi";
+import { writeErrorMessage, type TicketEdit, type Ticket } from "@/lib/factoryApi";
 import {
   isEscapeOwnerOpen,
   isFocusInDialogOrMenu,
@@ -22,13 +22,13 @@ import { cn } from "@/lib/utils";
 import type { TicketEditWrite } from "./FactoryTicketLabelControls";
 
 export const TICKET_PRIORITY_NAMES = ["No priority", "Urgent", "High", "Medium", "Low"] as const;
-type Priority = NonNullable<Ticket["priority"]>;
+type Priority = NonNullable<TicketEdit["priority"]>;
 
 export function TicketPriorityIcon({
   priority,
   className,
 }: {
-  priority: Priority;
+  priority: number;
   className?: string;
 }) {
   const filledBars = priority >= 2 ? 5 - priority : 0;

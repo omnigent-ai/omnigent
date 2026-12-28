@@ -5,6 +5,7 @@ import {
   DropdownMenuLabel,
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import type { TicketSort } from "@/lib/factoryApi";
@@ -17,9 +18,11 @@ import {
 
 export function TicketSortMenu({
   sort,
+  priorityDisabledReason,
   onChange,
 }: {
   sort: TicketSort | undefined;
+  priorityDisabledReason?: string;
   onChange: (sort: TicketSort | undefined) => void;
 }) {
   return (
@@ -42,8 +45,18 @@ export function TicketSortMenu({
           onValueChange={(value) => onChange(value === "priority" ? "priority" : undefined)}
         >
           <DropdownMenuRadioItem value="default">Default</DropdownMenuRadioItem>
-          <DropdownMenuRadioItem value="priority">Priority</DropdownMenuRadioItem>
+          <DropdownMenuRadioItem value="priority" disabled={!!priorityDisabledReason}>
+            Priority
+          </DropdownMenuRadioItem>
         </DropdownMenuRadioGroup>
+        {priorityDisabledReason && (
+          <>
+            <DropdownMenuSeparator />
+            <DropdownMenuLabel className="max-w-64 whitespace-normal text-xs font-normal text-muted-foreground">
+              {priorityDisabledReason}
+            </DropdownMenuLabel>
+          </>
+        )}
       </DropdownMenuContent>
     </DropdownMenu>
   );

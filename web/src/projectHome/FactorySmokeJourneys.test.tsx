@@ -277,6 +277,7 @@ function serve({
       replay: string | null;
     }[],
     ticketQueries: [] as URLSearchParams[],
+    readQueries: [] as URLSearchParams[],
   };
   const settings = () => ({
     enabled: state.enabled,
@@ -444,6 +445,18 @@ function serve({
     // Turning Factory on starts the Lead; the fake answers with a new session.
     if (path === `${PROJECT}/identities/orchestrator/session` && method === "POST")
       return json({ identity_id: "orchestrator", session_id: "conv_lead", created: true });
+    if (path === `${PROJECT}/tickets/lanes`)
+      return json({
+        group: requestUrl.searchParams.get("group"),
+        lanes: [{ value: "" }],
+        has_more: false,
+        next_cursor: null,
+      });
+    if (path === `${PROJECT}/tickets/counts`)
+      return json({
+        group: requestUrl.searchParams.get("group"),
+        lanes: [{ value: "", stages: [{ id: "open", count: 1, more: false }] }],
+      });
     if (path === `${PROJECT}/tickets/summary`)
       return json({
         stages: state.stages.map((stage) => ({
@@ -454,9 +467,18 @@ function serve({
       });
     if (path === `${PROJECT}/tickets`) {
       state.ticketQueries.push(new URLSearchParams(requestUrl.search));
+      if (requestUrl.searchParams.has("sort")) return json({ detail: "Use order, not sort" }, 422);
+      if (
+        requestUrl.searchParams.get("order") === "priority" &&
+        (!requestUrl.searchParams.has("stage_id") ||
+          ["owner", "kind", "needs", "completed_since"].some((name) =>
+            requestUrl.searchParams.has(name),
+          ))
+      )
+        return json({ detail: "Priority order requires an unfiltered stage" }, 400);
       if (state.ticketPageGate) await state.ticketPageGate;
       if (state.ticketRows !== null) {
-        const sort = requestUrl.searchParams.get("sort") ?? "default";
+        const sort = requestUrl.searchParams.get("order") ?? "newest";
         const cursor = requestUrl.searchParams.get("after");
         if (cursor && !cursor.startsWith(`${sort}:`))
           return json({ detail: "Cursor sort mismatch" }, 400);
@@ -472,17 +494,23 @@ function serve({
         return json(
           page(
             ordered.slice(offset, offset + 2),
-            offset + 2 < ordered.length ? `${sort}:${offset + 2}` : null,
+            offset + 2 < ordered.length
+              ? `${sort}:${offset + 2}${sort === "priority" ? `:${ordered[offset + 1].priority || 5}` : ""}`
+              : null,
           ),
         );
       }
-      return json(
-        page(
+      return json({
+        ...page(
           requestUrl.searchParams.get("stage_id") === state.ticket.stage_id ? [state.ticket] : [],
         ),
-      );
+        ...(requestUrl.searchParams.has("kind")
+          ? { group: "kind", value: requestUrl.searchParams.get("kind") }
+          : {}),
+      });
     }
-    if (path === `${PROJECT}/read-state`)
+    if (path === `${PROJECT}/read-state`) {
+      state.readQueries.push(new URLSearchParams(requestUrl.search));
       return json(
         page([
           {
@@ -493,6 +521,7 @@ function serve({
           },
         ]),
       );
+    }
     if (path === `${PROJECT}/tickets/search`)
       return json(
         page([
@@ -1781,7 +1810,7 @@ it.each([
   },
 );
 
-function PriorityBoard() {
+function PriorityBoard({ filters = false }: { filters?: boolean }) {
   return (
     <FactoryTicketBoard
       projectId={PROJECT_ID}
@@ -1789,7 +1818,9 @@ function PriorityBoard() {
       stages={STAGES}
       initialStageId="open"
       canEdit
-      groupings={[]}
+      groupings={filters ? ["owner", "kind"] : []}
+      actionFiltersSupported={filters}
+      viewerId={filters ? OWNER : null}
       groupingsReported
       betaViews={null}
       viewNavigation={null}
@@ -1822,10 +1853,12 @@ describe("Board priority sorting", () => {
       { ...newTicket(), id: "urgent-old", title: "Urgent older", priority: 1, updated_at: 40 },
       { ...newTicket(), id: "none-old", title: "None older", priority: 0, updated_at: 30 },
     ];
-    mount(<PriorityBoard />);
+    const view = mount(<PriorityBoard />);
     await screen.findByRole("link", { name: "None newest" });
     expect(screen.queryByRole("link", { name: "Urgent newest" })).toBeNull();
     await screen.findByRole("button", { name: "Sort tickets" });
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    const beforePriority = server.calls.length;
     await chooseTicketSort("Priority");
     await screen.findByRole("link", { name: "Urgent newest" });
     const lane = screen.getByRole("region", { name: "Open" });
@@ -1850,22 +1883,142 @@ describe("Board priority sorting", () => {
     ]);
     const requests = server.ticketQueries.filter((query) => query.get("stage_id") === "open");
     expect(
-      requests.map((query) => [query.get("sort"), query.get("after"), query.get("limit")]),
+      requests.map((query) => [query.get("order"), query.get("after"), query.get("limit")]),
     ).toEqual([
       [null, null, "50"],
       ["priority", null, "50"],
-      ["priority", "priority:2", "50"],
-      ["priority", "priority:4", "50"],
-      ["priority", "priority:6", "50"],
+      ["priority", "priority:2:1", "50"],
+      ["priority", "priority:4:3", "50"],
+      ["priority", "priority:6:5", "50"],
     ]);
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    expect(
+      server.calls.slice(beforePriority).filter((call) => call.path === `${PROJECT}/read-state`),
+    ).toHaveLength(0);
+    expect(within(lane).queryByText("Unread")).toBeNull();
+    const beforeDefaultReads = server.readQueries.length;
     await chooseTicketSort("Default");
     await waitFor(() => expect(within(lane).getAllByTestId("factory-ticket-card")).toHaveLength(2));
+    for (const title of ["High", "Urgent older", "None older"]) {
+      fireEvent.click(within(lane).getByRole("button", { name: "Show more tickets" }));
+      // Each next page needs the cursor returned by the previous page.
+      // oxlint-disable-next-line no-await-in-loop
+      await screen.findByRole("link", { name: title });
+    }
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
     expect(
-      server.ticketQueries
-        .filter((query) => query.get("stage_id") === "open")
-        .at(-1)
-        ?.get("after"),
-    ).toBeNull();
+      server.readQueries
+        .slice(beforeDefaultReads)
+        .filter((query) => query.get("stage_id") === "open"),
+    ).toHaveLength(4);
+    const laneRequests = server.ticketQueries.filter((query) => query.get("stage_id") === "open");
+    expect(laneRequests.filter((query) => query.get("order") === "priority")).toHaveLength(4);
+    expect(laneRequests.slice(5).map((query) => [query.get("order"), query.get("after")])).toEqual([
+      [null, null],
+      [null, "newest:2"],
+      [null, "newest:4"],
+      [null, "newest:6"],
+    ]);
+    expect(
+      server.calls.filter(
+        (call) =>
+          call.path.startsWith(`${PROJECT}/tickets/`) && call.path !== `${PROJECT}/tickets/summary`,
+      ),
+    ).toEqual([]);
+  });
+
+  it.each(["Yours", "No owner", "Needs you", "Needs input", "both"] as const)(
+    "suspends Priority for %s and resumes with fresh cursors when filters clear",
+    async (filter) => {
+      const server = serve();
+      server.ticket.priority = 2;
+      const view = mount(<PriorityBoard filters />, "/projects/Payments");
+      await screen.findByRole("button", { name: "Sort tickets" });
+      await chooseTicketSort("Priority");
+      await screen.findByRole("button", { name: "Sort: Priority" });
+      fireEvent.keyDown(screen.getByRole("button", { name: "Filter tickets" }), {
+        key: "ArrowDown",
+      });
+      if (filter === "Yours" || filter === "No owner" || filter === "both") {
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Owner" }));
+        fireEvent.click(
+          await screen.findByRole("menuitemcheckbox", {
+            name: filter === "No owner" ? filter : "Yours",
+          }),
+        );
+      }
+      if (filter.startsWith("Needs") || filter === "both") {
+        fireEvent.click(await screen.findByRole("menuitem", { name: /Ticket action/ }));
+        fireEvent.click(
+          await screen.findByRole("menuitemcheckbox", {
+            name: filter === "both" ? "Needs input" : filter,
+          }),
+        );
+      }
+      fireEvent.keyDown(screen.getAllByRole("menu")[0], { key: "Escape" });
+      await waitFor(() => expect(view.client.isFetching()).toBe(0));
+      expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toBeVisible();
+      fireEvent.pointerDown(screen.getByRole("button", { name: "Sort tickets" }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      expect(await screen.findByRole("menuitemradio", { name: "Priority" })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      expect(
+        screen.getByText("Clear the Owner and Needs filters to sort by priority"),
+      ).toBeVisible();
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      const filtered = server.ticketQueries.filter(
+        (query) => query.has("owner") || query.has("needs"),
+      );
+      expect(filtered.length).toBeGreaterThan(0);
+      expect(filtered.every((query) => !query.has("order"))).toBe(true);
+      await userEvent.click(screen.getByRole("button", { name: /Filter tickets/ }));
+      await userEvent.click(await screen.findByRole("menuitem", { name: "Clear filters" }));
+      await screen.findByRole("button", { name: "Sort: Priority" });
+      await waitFor(() => expect(view.client.isFetching()).toBe(0));
+      for (const stage of STAGES) {
+        const last = server.ticketQueries
+          .filter((query) => query.get("stage_id") === stage.id)
+          .at(-1)!;
+        expect([
+          last.get("order"),
+          last.get("after"),
+          last.has("owner"),
+          last.has("needs"),
+        ]).toEqual(["priority", null, false, false]);
+      }
+    },
+  );
+
+  it.each(["Owner", "Kind"] as const)("keeps grouped %s cells on default order", async (group) => {
+    const server = serve();
+    server.ticket.priority = 1;
+    const view = mount(<PriorityBoard filters />, "/projects/Payments");
+    await screen.findByRole("button", { name: "Sort tickets" });
+    await chooseTicketSort("Priority");
+    await waitFor(() => expect(view.client.isFetching()).toBe(0));
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Group tickets into lanes" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: group }));
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    fireEvent.pointerDown(await screen.findByRole("button", { name: "Sort tickets" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    expect(await screen.findByRole("menuitemradio", { name: "Priority" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    expect(screen.getByText("Clear grouping to sort by priority")).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+    const grouped = server.ticketQueries.filter((query) => query.has(group.toLowerCase()));
+    expect(grouped.length).toBeGreaterThan(0);
+    expect(grouped.every((query) => !query.has("order"))).toBe(true);
   });
 
   it("starts each lane without a cursor and shows loading when switching Priority then Default", async () => {
@@ -1897,9 +2050,9 @@ describe("Board priority sorting", () => {
     });
     await chooseTicketSort("Priority");
     await waitFor(() =>
-      expect(server.ticketQueries.filter((query) => query.get("sort") === "priority")).toHaveLength(
-        2,
-      ),
+      expect(
+        server.ticketQueries.filter((query) => query.get("order") === "priority"),
+      ).toHaveLength(2),
     );
     for (const stage of STAGES) {
       expect(screen.getByLabelText(`Loading ${stage.name}`)).toBeVisible();
@@ -1927,18 +2080,18 @@ describe("Board priority sorting", () => {
     await waitFor(() => expect(view.client.isFetching()).toBe(0));
     for (const stage of STAGES) {
       const queries = server.ticketQueries.filter((query) => query.get("stage_id") === stage.id);
-      expect(queries.map((query) => [query.get("sort"), query.get("after")])).toEqual([
+      expect(queries.map((query) => [query.get("order"), query.get("after")])).toEqual([
         [null, null],
-        [null, "default:2"],
+        [null, "newest:2"],
         ["priority", null],
-        ["priority", "priority:2"],
+        ["priority", "priority:2:1"],
         [null, null],
       ]);
     }
     expect(
       server.ticketQueries.every((query) => {
         const after = query.get("after");
-        return after === null || after.startsWith(`${query.get("sort") ?? "default"}:`);
+        return after === null || after.startsWith(`${query.get("order") ?? "newest"}:`);
       }),
     ).toBe(true);
   });
@@ -1972,7 +2125,7 @@ describe("Board priority sorting", () => {
         server.ticketQueries
           .filter((query) => query.get("stage_id") === "open")
           .at(-1)
-          ?.get("sort"),
+          ?.get("order"),
       ).toBe("priority"),
     );
     server.ticket.priority = undefined;
@@ -1983,7 +2136,7 @@ describe("Board priority sorting", () => {
         server.ticketQueries
           .filter((query) => query.get("stage_id") === "open")
           .at(-1)
-          ?.has("sort"),
+          ?.has("order"),
       ).toBe(false),
     );
     server.ticket.priority = 0;
@@ -1994,7 +2147,7 @@ describe("Board priority sorting", () => {
         server.ticketQueries
           .filter((query) => query.get("stage_id") === "open")
           .at(-1)
-          ?.get("sort"),
+          ?.get("order"),
       ).toBe("priority"),
     );
   });

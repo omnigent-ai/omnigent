@@ -1883,7 +1883,6 @@ export function FactoryTicketBoard({
   const [chosenSort, setChosenSort] = useState<{ scope: string; value?: TicketSort }>({
     scope: sortScope,
   });
-  const sort = prioritySupported && chosenSort.scope === sortScope ? chosenSort.value : undefined;
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
   // A grouping the server says it no longer offers is dropped, so it doesn't come back by
   // itself; settings without the list (an older replica, say) only hide it meanwhile.
@@ -1905,6 +1904,16 @@ export function FactoryTicketBoard({
     retry: (failures, error) => failures < 3 && isRetryableRequestError(error),
   });
   useReportRefusal(kindCounts.error, onKindRefused, "kind");
+  const priorityDisabledReason =
+    actions.needs || actions.owner !== undefined
+      ? "Clear the Owner and Needs filters to sort by priority"
+      : group !== null
+        ? "Clear grouping to sort by priority"
+        : undefined;
+  const sort =
+    prioritySupported && !priorityDisabledReason && chosenSort.scope === sortScope
+      ? chosenSort.value
+      : undefined;
   const summary = useQuery({
     queryKey: [...viewKey, "summary", actionFiltersSupported ? searchTerm : ""],
     enabled: actions.kind === undefined,
@@ -2049,6 +2058,7 @@ export function FactoryTicketBoard({
           {searchTerm === "" && prioritySupported && (
             <TicketSortMenu
               sort={sort}
+              priorityDisabledReason={priorityDisabledReason}
               onChange={(value) => setChosenSort({ scope: sortScope, value })}
             />
           )}
@@ -2093,7 +2103,6 @@ export function FactoryTicketBoard({
       return (
         <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
           <FactoryTicketGroups
-            sort={sort}
             reportTicketPages={loadedPages.report}
             key={group}
             actions={actions}
@@ -2420,7 +2429,7 @@ function TicketLane({
     ...factoryKeys.boardView(projectId, viewerId, actions),
     "lane",
     stage.id,
-    sort ?? null,
+    ...(sort ? [sort] : []),
   ]);
   const laneKey = useMemo<unknown[]>(() => JSON.parse(laneKeyText), [laneKeyText]);
   // Pages whose markers were not read during a rate-limit window: [lane view, cursor], as text.
