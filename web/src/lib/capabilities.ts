@@ -1141,6 +1141,10 @@ export function isSingleUserMode(info: ServerInfo | "loading"): boolean {
 
 const FACTORY_CONNECTION_PROVIDERS = ["slack", "jira", "linear", "github", "pagerduty"] as const;
 
+export function isFactoryConnectionProvider(provider: string): boolean {
+  return FACTORY_CONNECTION_PROVIDERS.some((knownProvider) => knownProvider === provider);
+}
+
 /** Older servers offer every known provider; an explicit empty list offers none. */
 export function factoryConnectionProviders(info: ServerInfo | "loading") {
   const offered = info === "loading" ? undefined : info.factory_connection_providers;

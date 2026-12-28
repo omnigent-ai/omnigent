@@ -4760,6 +4760,7 @@ it.each<{ mode: string; providers?: string[] }>([
   { mode: "old server" },
   { mode: "nothing saved", providers: ["linear"] },
   { mode: "saved", providers: ["linear", "<b>jira</b>"] },
+  { mode: "saved edit", providers: ["linear"] },
   { mode: "deep link", providers: [] },
 ])("gates Connections setup on advertised providers: $mode", async ({ mode, providers }) => {
   const server = serve();
@@ -4773,15 +4774,60 @@ it.each<{ mode: string; providers?: string[] }>([
     server.ruleRows = [connectionRule("jira")];
     server.links = [{ ...slackLink("saved", "C0SAVED", "saved"), manager_state: "needs_repair" }];
   }
+  if (mode === "saved edit")
+    server.taskRows = [
+      {
+        ...sourceAutomation(),
+        id: "saved-jira",
+        name: "Saved Jira intake",
+        rrule: null,
+        timezone: "UTC",
+      },
+    ];
   // A fresh capability module parses this case's answer, whatever an earlier case cached.
   vi.resetModules();
   const { resolveServerInfo: readServerInfo } = await import("@/lib/capabilities");
+  const { CapabilitiesProvider: IntakeCapabilities } = await import("@/lib/CapabilitiesContext");
+  const { SidebarDataProvider: IntakeSidebar } = await import("@/hooks/useSidebarData");
+  const { FactoryConnectionsMenu: IntakeConnections } = await import("./FactoryConnectionsMenu");
+  const { TasksPage: IntakeTasks } = await import("@/pages/TasksPage");
+  const info = await readServerInfo();
   const deepLink = mode === "deep link";
+  await resolveIdentity();
   const view = mount(
-    <ConnectionsView />,
-    deepLink ? "/projects/Payments?connections=jira" : undefined,
-    await readServerInfo(),
+    <IntakeCapabilities info={info}>
+      <IntakeSidebar identityReady={false}>
+        {mode === "saved edit" ? (
+          <IntakeTasks />
+        ) : (
+          <IntakeConnections
+            projectId={PROJECT_ID}
+            projectName="Payments"
+            initialStage={STAGES[0]}
+            owner
+            slackAvailable
+          />
+        )}
+      </IntakeSidebar>
+    </IntakeCapabilities>,
+    mode === "saved edit" ? "/tasks" : deepLink ? "/projects/Payments?connections=jira" : undefined,
+    info,
   );
+  if (mode === "saved edit") {
+    fireEvent.pointerDown(await screen.findByTestId("task-row-menu"), { button: 0 });
+    fireEvent.click(screen.getByTestId("task-edit"));
+    const title = await screen.findByLabelText("Automation title");
+    await waitFor(() => expect(title).toHaveValue("Saved Jira intake"));
+    fireEvent.click(screen.getByTestId("task-trigger-type"));
+    fireEvent.click(await screen.findByTestId("task-trigger-type-jira"));
+    fireEvent.change(title, { target: { value: "Renamed Jira intake" } });
+    const save = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() => expect(server.taskEdits).toHaveLength(1));
+    expect(server.taskEdits[0].name).toBe("Renamed Jira intake");
+    return;
+  }
   const offered = providers ?? ["slack", "jira", "linear", "github", "pagerduty"];
   if (!deepLink) {
     fireEvent.click(screen.getByRole("button", { name: "Connections" }));
@@ -4813,4 +4859,30 @@ it.each<{ mode: string; providers?: string[] }>([
   );
   if (!offered.includes("slack"))
     expect(within(slack).queryByRole("textbox", { name: "Channel link or ID" })).toBeNull();
+  if (mode !== "nothing saved" && mode !== "old server") return;
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  fireEvent.click(
+    within(await screen.findByRole("region", { name: "Linear" })).getByRole("button", {
+      name: "Open",
+    }),
+  );
+  fireEvent.click(
+    within(await screen.findByRole("dialog", { name: "Connections · Linear" })).getByRole(
+      "button",
+      { name: "Set up automation" },
+    ),
+  );
+  await screen.findByRole("dialog", { name: "New automation" });
+  fireEvent.click(screen.getByTestId("task-trigger-type"));
+  expect(!!screen.queryByTestId("task-trigger-type-jira")).toBe(mode === "old server");
+  expect(screen.getByTestId("task-trigger-type-google_calendar")).toBeVisible();
+  fireEvent.click(screen.getByTestId("task-trigger-type-linear"));
+  fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "PAY" } });
+  const save = screen.getByTestId("create-scheduled-task-submit");
+  await waitFor(() => expect(save).toBeEnabled());
+  fireEvent.click(save);
+  await waitFor(() => expect(server.taskCreates).toHaveLength(1));
+  expect(decodeTriggerPrompt(String(server.taskCreates[0].prompt))?.source).toBe("linear");
 });

@@ -153,7 +153,13 @@ import { McpRegistryPicker } from "@/components/McpRegistry";
 import { useMcpRegistryCatalog, useRegistrySignIn } from "@/hooks/useMcpRegistry";
 import { withBasePath } from "@/lib/basePath";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
-import { isFeatureEnabled, pickerCuration, sandboxOptionLabel } from "@/lib/capabilities";
+import {
+  factoryConnectionProviders,
+  isFactoryConnectionProvider,
+  isFeatureEnabled,
+  pickerCuration,
+  sandboxOptionLabel,
+} from "@/lib/capabilities";
 import { FactoryWatcherProvider, useFactoryWatcher } from "@/hooks/useFactoryWatcher";
 import { useCreateScheduledTask, useUpdateScheduledTask } from "@/hooks/useScheduledTasks";
 import { partitionPickerEntries, selectableSessionAgents } from "@/lib/agentGrouping";
@@ -430,6 +436,13 @@ function ScheduledTaskDialogContent({
   const [savedTask, setSavedTask] = useState<ScheduledTask | null>(null);
   const editingTask = savedTask ?? editingTaskProp;
   const isEdit = editingTask !== null;
+  const factoryCreationProviders =
+    factoryIntakePreset &&
+    !isEdit &&
+    info !== "loading" &&
+    info.factory_connection_providers !== undefined
+      ? factoryConnectionProviders(info)
+      : null;
   // Runs start from a copy of a session: the one being copied on create, or the
   // saved session copy on edit. They use a schedule and start each run in a new
   // session.
@@ -2388,20 +2401,27 @@ function ScheduledTaskDialogContent({
                               : AUTOMATION_TRIGGER_TYPES.filter(
                                   (type) => type !== "omnigent_events" || eventTriggersSupported,
                                 )
-                            ).map((type) => (
-                              <SelectItem
-                                key={type}
-                                value={type}
-                                disabled={
-                                  editedTriggerSource === null &&
-                                  isTemplateTriggerType(type) &&
-                                  !triggersSupported
-                                }
-                                data-testid={`task-trigger-type-${type}`}
-                              >
-                                <TriggerTypeOption type={type} />
-                              </SelectItem>
-                            ))}
+                            )
+                              .filter(
+                                (type) =>
+                                  factoryCreationProviders === null ||
+                                  !isFactoryConnectionProvider(type) ||
+                                  factoryCreationProviders.some((provider) => provider === type),
+                              )
+                              .map((type) => (
+                                <SelectItem
+                                  key={type}
+                                  value={type}
+                                  disabled={
+                                    editedTriggerSource === null &&
+                                    isTemplateTriggerType(type) &&
+                                    !triggersSupported
+                                  }
+                                  data-testid={`task-trigger-type-${type}`}
+                                >
+                                  <TriggerTypeOption type={type} />
+                                </SelectItem>
+                              ))}
                           </SelectContent>
                         </Select>
                         {!scheduleHidden && (
