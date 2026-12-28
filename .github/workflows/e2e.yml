@@ -171,17 +171,8 @@ jobs:
           python-version-file: ".python-version"
       - name: Install uv
         uses: ./.github/actions/setup-uv
-        with:
-          enable-cache: true
-      # Same key and extras as e2e-run and harness-e2e, so a warm venv is reused
-      # and this job cannot save a venv that is missing those extras.
-      - name: Cache virtualenv
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .venv
-          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
       - name: Install project and test dependencies
-        run: uv sync --locked --extra all --extra openshell --extra kubernetes --group test
+        run: uv sync --locked --extra all --group test
       - name: Exercise the existing end-to-end fixture with two planes
         run: uv run pytest tests/e2e/test_agents_sdk_basic.py --two-process-server --reruns 0 --timeout=180 -q
 
@@ -231,13 +222,7 @@ jobs:
 
       - name: Install tmux
         run: |
-          # ubuntu-24.04 images already ship tmux; skip apt when it is present.
-          if command -v tmux >/dev/null 2>&1; then
-            tmux -V
-          else
-            sudo apt-get update
-            sudo apt-get install -y tmux
-          fi
+          command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
 
       - name: Install OpenCode CLI
         if: matrix.harness == 'opencode'

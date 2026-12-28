@@ -36,7 +36,8 @@ def test_ktlint_download_preserves_integrity_and_bounds_retries(
     workflow = yaml.safe_load(WORKFLOW.read_text())
     [step] = [
         step
-        for step in workflow["jobs"]["pre-commit"].get("steps", [])
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", [])
         if step.get("name") == "Install ktlint"
     ]
     payload = b"synthetic ktlint release\n"
@@ -62,13 +63,12 @@ def test_ktlint_download_preserves_integrity_and_bounds_retries(
     release_url = "https://github.com/ktlint/ktlint/releases/download/${KTLINT_VERSION}/ktlint"
     script = step["run"].replace(release_url, f"http://127.0.0.1:{server.server_port}/ktlint")
     assert script != step["run"]
-    script = script.replace("/tmp/ktlint-cache", str(tmp_path / "ktlint-cache"))
     script = script.replace("/tmp/ktlint", str(download))
     script = script.replace("/usr/local/bin/ktlint", str(destination))
     environment = {
         "PATH": os.environ["PATH"],
         "HOME": str(tmp_path),
-        "KTLINT_VERSION": workflow["env"]["KTLINT_VERSION"],
+        "KTLINT_VERSION": step["env"]["KTLINT_VERSION"],
         "KTLINT_SHA256": hashlib.sha256(payload).hexdigest() if valid_checksum else "0" * 64,
     }
     try:
