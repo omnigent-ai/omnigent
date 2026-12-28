@@ -2634,6 +2634,31 @@ async def test_no_host_registry_records_failed_without_session() -> None:
 
 
 @pytest.mark.asyncio
+async def test_unset_host_is_not_called_offline_when_a_host_connects_during_the_search() -> None:
+    """A host that connects while the candidates are checked fails the run, not skips it."""
+    store = FakeScheduledTaskStore(
+        rows={"task_1": _task(user_id=None, host_id=None, workspace=None)}
+    )
+    registry = FakeHostRegistry(online={"host_refused"})
+
+    class _ConnectingHostStore(FakeHostStore):
+        def get_host(self, host_id: str) -> _FakeHost | None:
+            # Another host connects while this one's row is read.
+            registry.online.add("host_new")
+            return super().get_host(host_id)
+
+    hosts = _ConnectingHostStore(
+        # An existing sandbox is never reused, so the only candidate is refused.
+        {"host_refused": _FakeHost("host_refused", None, sandbox_provider="modal")}
+    )
+    await _fire_legacy(_deps(store, host_store=hosts, host_registry=registry), run_now=False)
+
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [
+        ("failed", "no_online_host")
+    ]
+
+
+@pytest.mark.asyncio
 @_OFFLINE_HOST_OUTCOMES
 # Without a workspace, resolving the host's home finds it offline; with one, the preflight.
 @pytest.mark.parametrize("workspace", ["/repo", None], ids=["workspace", "home_workspace"])

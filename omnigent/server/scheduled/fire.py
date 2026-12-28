@@ -2662,7 +2662,8 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
             "connected host registry/store is not configured",
             error_code="host_registry_unavailable",
         )
-    for host_id in _online_owner_hosts(deps, task):
+    candidates = _online_owner_hosts(deps, task)
+    for host_id in candidates:
         try:
             await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
         except _CannotLaunchScheduledFire as exc:
@@ -2670,10 +2671,15 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
             continue
         if deps.host_registry.get(host_id) is not None:
             return host_id
+    # Read the connections again after the checks above: a host that connected during
+    # them means the owner isn't offline, so the run fails rather than being skipped.
+    connected_since = bool(candidates) and not set(_online_owner_hosts(deps, task)) <= set(
+        candidates
+    )
     raise _CannotLaunchScheduledFire(
         "no online host is available for the scheduled task owner",
         error_code="no_online_host",
-        offline_host=True,
+        offline_host=not connected_since,
     )
 
 
