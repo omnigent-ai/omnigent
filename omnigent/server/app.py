@@ -177,7 +177,7 @@ from omnigent.server.performance_metrics import (
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
-from omnigent.server.project_session_cleanup import runner_binding_project
+from omnigent.server.project_session_cleanup import cleanup_project_id, runner_binding_project
 from omnigent.server.routes._host_launch import configure_host_liveness_ttl, routed_slice_key
 from omnigent.server.routes._sessions.helpers import runner_tunnel_is_up
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
@@ -3071,6 +3071,15 @@ def create_app(
             refuse_missing=True,
             read_project=read_project,
         )
+    )
+    conversation_store.cleared_runner_receipts_enabled = lambda project_id, read_project: (
+        cleanup_project_id(
+            getattr(app.state, "factory", None), project_id, read_project=read_project
+        )
+        is not None
+    )
+    conversation_store.cleared_runner_receipts_possible = lambda: (
+        (factory := getattr(app.state, "factory", None)) is not None and factory.may_be_enabled()
     )
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS

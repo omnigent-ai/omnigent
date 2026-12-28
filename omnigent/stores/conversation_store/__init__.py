@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import math
 import time
@@ -166,6 +167,35 @@ def project_cleanup_certificate(project_id: str, fingerprint: str) -> str:
     later move to another project needs no write to retire it.
     """
     return f"{project_id}:{fingerprint}"
+
+
+PROJECT_CLEANUP_CLEARED_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.cleared.v1"
+_VOIDED_RECEIPT_PREFIX = "voided:"
+
+
+def cleared_runner_receipt_value(
+    session_id: str, host_id: str | None, workspace: str | None, git_branch: str | None
+) -> str:
+    """The receipt a server writes when it leaves a host-bound session with no runner."""
+    binding = [session_id, host_id, workspace, git_branch]
+    return hashlib.sha256(json.dumps(binding, separators=(",", ":")).encode()).hexdigest()
+
+
+def is_live_cleared_runner_receipt(value: str | None) -> bool:
+    """Whether a stored receipt still claims its binding: not absent, empty or voided."""
+    return bool(value) and not (value or "").startswith(_VOIDED_RECEIPT_PREFIX)
+
+
+def has_cleared_runner_receipt(conversation: Conversation) -> bool:
+    """Whether a server cleared this exact host binding's runner and none bound since."""
+    return (
+        conversation.runner_id is None
+        and conversation.host_id is not None
+        and conversation.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+        == cleared_runner_receipt_value(
+            conversation.id, conversation.host_id, conversation.workspace, conversation.git_branch
+        )
+    )
 
 
 def project_cleanup_certificate_project(value: str | None) -> str | None:
@@ -614,6 +644,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+    # A receipt names its own session's binding, not the fork's.
+    PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     # A fork is a new session; its owner binds it to a device separately.
     CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
@@ -1174,6 +1206,12 @@ class ConversationStore(ABC):
         self.runner_binding_project: (
             Callable[[Conversation, Callable[[str], Project | None]], str | None] | None
         ) = None
+        # Whether a project's cleanup needs cleared-runner receipts, read the same way.
+        self.cleared_runner_receipts_enabled: (
+            Callable[[str, Callable[[str], Project | None]], bool] | None
+        ) = None
+        # Query-free: whether any project may need them, so an unbinding rollback withdraws one.
+        self.cleared_runner_receipts_possible: Callable[[], bool] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:

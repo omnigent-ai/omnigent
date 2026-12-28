@@ -51,6 +51,7 @@ from tests.server.test_project_access_provider import (
     _build_app,
     _seed_session,
 )
+from tests.stores.test_conversation_store import _ACCEPTED_PROFILE
 
 AS_ALICE = {"X-Forwarded-Email": ALICE}
 AS_BOB = {"X-Forwarded-Email": BOB}
@@ -829,3 +830,296 @@ async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
     store.update_conversation(fork.id, archived=True)
     for launched in (role, fork):
         assert store.set_runner_id(launched.id, "e" * 32, launch_binding=launched)
+
+
+async def _receipt_project(
+    db_uri: str, tmp_path: Path, state: str, store: SqlAlchemyConversationStore
+) -> tuple[str, str]:
+    """Alice's opted-in project and a host; *state* turns the gate or her flag on."""
+    from omnigent.stores.host_store import HostStore
+
+    class OwnerFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return self.enabled_for(feature, current_user_id())
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == (
+                ALICE if state == "owner-on" else BOB
+            )
+
+    flags = "" if state == "gate-off" else OwnerFlags()
+    app, _ = _app(db_uri, tmp_path, flags, conversation_store=store)
+    async with _client(app) as client:
+        created = await client.post("/v1/projects", json={"name": "Board"}, headers=AS_ALICE)
+    project_id = created.json()["id"]
+    _set_opt_in(db_uri, project_id, enabled=True)
+    host_id = "a" * 32
+    HostStore(db_uri).upsert_on_connect(host_id, "example", ALICE)
+    return project_id, host_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["gate-off", "owner-off", "owner-on"])
+async def test_cleared_runner_receipts_record_in_each_sites_transaction(
+    runtime_init: None, db_uri: str, tmp_path: Path, state: str
+) -> None:
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+        STARTUP_LABEL,
+        has_cleared_runner_receipt,
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    project_id, host_id = await _receipt_project(db_uri, tmp_path, state, store)
+    installed = store.cleared_runner_receipts_enabled
+    assert installed is not None
+    sites = ("create", "set_host_id", "reassign", "clear_runner_id")
+
+    def run_sites(prefix: str) -> tuple[str, dict[str, list[str]]]:
+        captured: dict[str, list[str]] = {}
+
+        def site(name: str, call: Callable[[], Any]) -> Any:
+            with recorded_statements(db_uri, own_work_only=True) as statements:
+                result = call()
+            captured[name] = statements
+            return result
+
+        created = site(
+            "create",
+            lambda: store.create_conversation(
+                project_id=project_id, host_id=host_id, workspace="/work/a"
+            ),
+        )
+        site("set_host_id", lambda: store.set_host_id(created.id, host_id, "/work/b"))
+        # A second session shares the runner, so the rotation may detach it from this one.
+        sharer = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w")
+        for session in (created.id, sharer.id):
+            store.replace_runner_id(session, prefix + "1" * 31)
+        site(
+            "reassign",
+            lambda: store.reassign_runner_with_host(
+                created.id, host_id, None, expected_runner_id=prefix + "1" * 31
+            ),
+        )
+        store.replace_runner_id(created.id, prefix + "2" * 31)
+        site("bound", lambda: store.set_host_id(created.id, host_id, "/work/c"))
+        site("clear_runner_id", lambda: store.clear_runner_id(created.id))
+        # Every runner bind, and each rollback that leaves the session without a runner.
+        runner = [prefix + digit * 31 for digit in "0123456"]
+        site("set_runner_id", lambda: store.set_runner_id(created.id, runner[3]))
+        site("replace_runner_id", lambda: store.replace_runner_id(created.id, runner[4]))
+        unbound = store.clear_runner_id(created.id)
+        site(
+            "reassign_bind",
+            lambda: store.reassign_runner_with_host(
+                created.id, host_id, runner[1], expected_runner_id=None
+            ),
+        )
+        site(
+            "rollback_runner_reassignment",
+            lambda: store.rollback_runner_reassignment(
+                unbound, expected_runner_id=runner[1], expected_host_id=host_id
+            ),
+        )
+        bound = store.get_profile_host_binding(created.id)
+        previous = site(
+            "bind_profiled_host",
+            lambda: store.bind_profiled_host(
+                *(created.id, host_id, "/work/c", _ACCEPTED_PROFILE),
+                runner_id=runner[5],
+                expected_binding=bound,
+            ),
+        )
+        site(
+            "rollback_profiled_host",
+            lambda: store.rollback_profiled_host(
+                previous, expected_host_id=host_id, expected_runner_id=runner[5]
+            ),
+        )
+        store.clear_runner_id(created.id)
+        dropped = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w")
+        store.replace_runner_id(dropped.id, runner[6])
+        site("clear_host_binding", lambda: store.clear_host_binding(dropped.id))
+        unfiled = store.create_conversation(host_id=host_id, workspace="/w")
+        site("unfiled", lambda: store.set_host_id(unfiled.id, host_id, "/work/d"))
+        return created.id, captured
+
+    # Main's store has no receipt hooks; the app installs them.
+    possible = store.cleared_runner_receipts_possible
+    store.cleared_runner_receipts_enabled = store.cleared_runner_receipts_possible = None
+    main_session, main = run_sites("m")
+    store.cleared_runner_receipts_enabled = installed
+    store.cleared_runner_receipts_possible = possible
+    session_id, ours = run_sites("o")
+    # A bound runner or an unfiled session needs no receipt, so nothing is read.
+    for name in ("bound", "unfiled"):
+        assert ours[name] == main[name], name
+    for name in sites:
+        if state == "gate-off":
+            assert ours[name] == main[name], name
+            continue
+        writes = [sql for sql in ours[name] if sql.startswith("INSERT INTO conversation_labels")]
+        # With the owner's flag on, each site writes its receipt in its own transaction.
+        assert len(writes) == (1 if state == "owner-on" else 0), name
+        # Each site may add one projects primary-key read on its own connection.
+        (project_read,) = [sql for sql in ours[name] if "FROM projects" in sql]
+        assert project_read.endswith("WHERE projects.workspace_id = ? AND projects.id = ?")
+        if state == "owner-off":
+            assert [sql for sql in ours[name] if sql != project_read] == main[name], name
+    withdrawing = {"rollback_runner_reassignment", "rollback_profiled_host", "clear_host_binding"}
+    for name in ours.keys() - {*sites, "bound", "unfiled"}:
+        # A bind writes as on main. While Factory may be on, a rollback or host clear that
+        # drops the session's runner also marks the receipt withdrawn in its own transaction.
+        if state == "gate-off" or name not in withdrawing:
+            assert ours[name] == main[name], name
+            continue
+        (withdrawn,) = [s for s in ours[name] if s.startswith("INSERT INTO conversation_labels")]
+        assert [sql for sql in ours[name] if sql != withdrawn] == main[name], name
+    receipted = store.get_conversation(session_id)
+    assert has_cleared_runner_receipt(receipted) is (state == "owner-on")
+    assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in store.get_conversation(main_session).labels
+    if state != "owner-on":
+        # None is recorded, but with the gate on an unbinding rollback marks one withdrawn.
+        withdrawn = None if state == "gate-off" else ""
+        assert receipted.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY) == withdrawn
+        return
+
+    # A never-launched session carries its receipt from creation.
+    created = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/c")
+    assert has_cleared_runner_receipt(created)
+    assert has_cleared_runner_receipt(store.get_conversation(created.id))
+    # A move rewrites it for the new binding; a writer that skips it leaves none.
+    store.set_host_id(created.id, host_id, "/w/d")
+    assert has_cleared_runner_receipt(store.get_conversation(created.id))
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == created.id)
+            .values(workspace="/w/e")
+        )
+    assert not has_cleared_runner_receipt(store.get_conversation(created.id))
+    # Placement writes keep a withdrawn receipt and a pending start; a runner clear records.
+    for withheld in (
+        {PROJECT_CLEANUP_CLEARED_LABEL_KEY: "voided:token:"},
+        {STARTUP_LABEL: "pending"},
+    ):
+        store.delete_label(created.id, PROJECT_CLEANUP_CLEARED_LABEL_KEY)
+        store.set_labels(created.id, withheld)
+        store.set_host_id(created.id, host_id, "/w/f")
+        assert not has_cleared_runner_receipt(store.get_conversation(created.id))
+        store.replace_runner_id(created.id, "r" * 32)
+        store.clear_runner_id(created.id)
+        assert has_cleared_runner_receipt(store.get_conversation(created.id))
+        store.delete_label(created.id, STARTUP_LABEL)
+    # A fork's binding is its own, so the source's receipt stays behind.
+    assert has_cleared_runner_receipt(store.get_conversation(created.id))
+    fork = store.fork_conversation(created.id)
+    assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in store.get_conversation(fork.id).labels
+    # With labels in their own database the withdraw commits before the unbind, so a
+    # failure between the two leaves the runner bound, not a receipt that matches.
+    split = SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path / 'split-history.db'}")
+    for hook in ("cleared_runner_receipts_enabled", "cleared_runner_receipts_possible"):
+        setattr(split, hook, getattr(store, hook))
+    held = split.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/s")
+    previous = split.bind_profiled_host(
+        *(held.id, host_id, "/w/s", _ACCEPTED_PROFILE), runner_id="s" * 32
+    )
+
+    def fail_withdraw(_connection: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.startswith("INSERT INTO conversation_labels"):
+            raise RuntimeError("Label storage unavailable")
+
+    sa.event.listen(split._conv_engine, "before_cursor_execute", fail_withdraw)
+    try:
+        with pytest.raises(RuntimeError, match="Label storage unavailable"):
+            split.rollback_profiled_host(
+                previous, expected_host_id=host_id, expected_runner_id="s" * 32
+            )
+        with pytest.raises(RuntimeError, match="Label storage unavailable"):
+            split.clear_host_binding(held.id, clear_profile=True)
+    finally:
+        sa.event.remove(split._conv_engine, "before_cursor_execute", fail_withdraw)
+    current = split.get_conversation(held.id)
+    assert has_cleared_runner_receipt(held) and current.runner_id == "s" * 32
+    assert current.host_id == host_id and not has_cleared_runner_receipt(current)
+
+
+@pytest.mark.asyncio
+async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_live(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        PROJECT_CLEANUP_CLEARED_LABEL_KEY,
+        PROJECT_IDENTITY_LABEL_KEY,
+        has_cleared_runner_receipt,
+    )
+    from tests.server.test_managed_sandbox_stop_on_archive import _archived_session_on_a_sandbox
+
+    identity = {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+    _, hosts, store, archived = await _archived_session_on_a_sandbox(db_uri, labels=identity)
+    project_id, host_id = await _receipt_project(db_uri, tmp_path, "owner-on", store)
+
+    def cleared(session_id: str) -> None:
+        """Bind a runner a server then clears, which records the session's receipt."""
+        store.set_runner_id(session_id, "r" * 32)
+        assert has_cleared_runner_receipt(store.clear_runner_id(session_id))
+
+    # A rollback to the unbound binding empties the receipt, so none matches it again.
+    rotated = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/r")
+    source = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/r")
+    store.replace_runner_id(source.id, "q" * 32)
+    store.reassign_runner_with_host(rotated.id, host_id, "q" * 32, expected_runner_id=None)
+    assert store.rollback_runner_reassignment(
+        rotated, expected_runner_id="q" * 32, expected_host_id=host_id
+    )
+    profiled = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/p")
+    previous = store.bind_profiled_host(
+        *(profiled.id, host_id, "/w/p", _ACCEPTED_PROFILE), runner_id="y" * 32
+    )
+    assert store.rollback_profiled_host(
+        previous, expected_host_id=host_id, expected_runner_id="y" * 32
+    )
+    for unbound in (rotated, profiled):
+        current = store.get_conversation(unbound.id)
+        assert has_cleared_runner_receipt(unbound) and current.runner_id is None
+        assert (current.host_id, current.workspace) == (host_id, unbound.workspace)
+        assert not has_cleared_runner_receipt(current)
+    # One that never held a receipt is marked too, so a later placement records none.
+    unplaced = store.create_conversation(project_id=project_id)
+    previous = store.bind_profiled_host(
+        *(unplaced.id, host_id, "/w/u", _ACCEPTED_PROFILE), runner_id="u" * 32
+    )
+    assert store.rollback_profiled_host(
+        previous, expected_host_id=host_id, expected_runner_id="u" * 32
+    )
+    store.set_host_id(unplaced.id, host_id, "/w/u")
+    assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in unplaced.labels
+    assert not has_cleared_runner_receipt(store.get_conversation(unplaced.id))
+    # A host clear drops its runner unstopped, so placing the session back records none;
+    # one without a runner keeps recording.
+    moved = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/m")
+    idle = store.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/i")
+    cleared(moved.id)
+    store.set_runner_id(moved.id, "x" * 32)
+    for session in (moved, idle):
+        store.clear_host_binding(session.id)
+        store.set_host_id(session.id, host_id, session.workspace)
+    assert not has_cleared_runner_receipt(store.get_conversation(moved.id))
+    assert has_cleared_runner_receipt(store.get_conversation(idle.id))
+    # So does an archived session's sandbox handoff, whose stale runner may still be live.
+    store.set_conversation_project(archived.id, project_id)
+    cleared(archived.id)
+    store.set_runner_id(archived.id, "x" * 32)
+    store.set_labels(archived.id, {ARCHIVED_AT_LABEL_KEY: "1"})
+    successor = store.create_conversation(project_id=project_id, labels=identity)
+    assert SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
+        project_id, LEAD_IDENTITY_UUID, successor.id
+    )
+    previous_session = store.get_conversation(archived.id)
+    sandbox = hosts.get_host(archived.host_id)
+    assert store.handoff_archived_host(previous_session, successor, sandbox, reuse=True)
+    store.set_host_id(archived.id, sandbox.host_id, archived.workspace)
+    assert not has_cleared_runner_receipt(store.get_conversation(archived.id))
