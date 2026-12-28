@@ -21,10 +21,12 @@ FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
 # Retired features; leftover names or ``-name`` kill switches are ignored with a warning.
 # ``gadgets`` was renamed to ``spaces``; the old name never enables anything. Panes always have
-# sharp corners, so ``floating_panes`` no longer does anything.
+# sharp corners, so ``floating_panes`` no longer does anything. Daytona v2 images never go
+# inactive, so ``daytona_snapshot_reactivation`` has nothing left to reactivate.
 _RETIRED_FEATURES = frozenset(
     {
         "custom_agents_settings_ui",
+        "daytona_snapshot_reactivation",
         "floating_panes",
         "gadgets",
         "sidebar_saved_views",
@@ -36,7 +38,6 @@ class Feature(StrEnum):
     """Canonical release-feature keys accepted by ``OMNIGENT_FEATURES``."""
 
     SANDBOX_PROFILES = "sandbox_profiles"
-    DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
     SESSION_ORCHESTRATION = "session_orchestration"
     CHILD_QUESTIONS_TO_PARENT = "child_questions_to_parent"
     SCRIPTED_SESSIONS = "scripted_sessions"
@@ -98,6 +99,7 @@ class Feature(StrEnum):
     SPACES = "spaces"
     SPACE_SHARING = "space_sharing"
     SPACE_OWNER_CACHE = "space_owner_cache"
+    SPACE_OPERATION_HISTORY = "space_operation_history"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     REDUCED_UI_POLLING = "reduced_ui_polling"
     PULL_REQUESTS_V2 = "pull_requests_v2"
@@ -105,6 +107,8 @@ class Feature(StrEnum):
     PULL_REQUEST_METADATA_SDK = "pull_request_metadata_sdk"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_AGENT_ROLE_MENTIONS = "factory_agent_role_mentions"
+    FACTORY_UNDELIVERED_NOTICES = "factory_undelivered_notices"
     FACTORY_OUTBOX_ELECTION = "factory_outbox_election"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_TICKET_ACTIVITY_FORWARD = "factory_ticket_activity_forward"
@@ -127,7 +131,9 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
+    COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
+    MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
 
 
 class FeatureIntent(StrEnum):
@@ -175,14 +181,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.KMS_ENVELOPE_WRITES,
         description="Store credentials over 4096 serialized bytes with a KMS data key",
-        owner="server",
-        review_by_release="0.32.0",
-        frontend_visible=False,
-        default_enabled=False,
-    ),
-    FeatureDefinition(
-        feature=Feature.DAYTONA_SNAPSHOT_REACTIVATION,
-        description="Check and reactivate registered Daytona snapshots before sandbox creation",
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
@@ -694,6 +692,18 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         frontend_visible=False,
     ),
     FeatureDefinition(
+        feature=Feature.SPACE_OPERATION_HISTORY,
+        description=(
+            "Each new Space document revision lists the operations of the revisions before it, "
+            "so a write checks for a retry from the newest revision alone. Turn on only once "
+            "every server reads that list"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.SPACE_SHARING,
         description=(
             "Sharing spaces and their templates with people and groups. Off refuses new grants "
@@ -793,6 +803,21 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.30.0",
         frontend_visible=False,
         follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_AGENT_ROLE_MENTIONS,
+        description="Relay ticket comments from agents to the project roles they mention",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+        follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_UNDELIVERED_NOTICES,
+        description="Show confirmed missed role notifications on tickets and in router digests",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY_OUTBOX_ELECTION,
@@ -961,11 +986,36 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=False,
     ),
     FeatureDefinition(
+        feature=Feature.COMMENT_SHARING,
+        description="Comment-only session sharing level",
+        owner="sharing",
+        review_by_release="0.28.0",
+        # Surfaced as /v1/info comment_sharing_enabled instead, which also
+        # reflects a per-request override passed to create_app.
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.TERMINAL_REWIND_CONTINUATION,
         description=(
             "Let Claude Code's own /rewind in a native terminal move the session to a fork "
             "that continues it: the fork copies the source's grants (at most 100) and at "
             "most 10000 history items; the runner asks /v1/info before it forks"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MANAGED_RESUME_SINGLE_FLIGHT,
+        description=(
+            "Resume a dormant managed host once across server replicas: each resume claims "
+            "a shared lease and compatible same-session wakes share a task. Automatic "
+            "wakes with provider status for that sandbox leave running sandboxes alone and defer "
+            "when status is unknown or lookup fails; only confirmed stopped status "
+            "permits restart. Sandboxes without a status hook resume as before. Automatic "
+            "wakes do not repair a dead host process in a running sandbox; explicit "
+            "repair and host-preserving resumes keep their existing behavior"
         ),
         owner="server",
         review_by_release="0.34.0",
@@ -1115,6 +1165,21 @@ def github_etag_reads_stamp() -> bool | None:
         return False
 
 
+def working_copy_snapshot_stamp() -> bool | None:
+    """
+    Whether ``working_copy_snapshot`` is on right now, stamped on the workspace calls that
+    read snapshots. ``None`` outside a server; a failing provider stamps off, the default.
+    """
+    current = _serving_feature_flags
+    if current is None:
+        return None
+    try:
+        return current().enabled(Feature.WORKING_COPY_SNAPSHOT)
+    except Exception:  # off is the safe side: the host then keeps its own flag
+        _logger.warning("Couldn't read working_copy_snapshot; stamping off", exc_info=True)
+        return False
+
+
 def _serving_feature_enabled(feature: Feature) -> bool:
     """Read a live opt-in gate; off outside a server or when the provider fails."""
     current = _serving_feature_flags
@@ -1175,6 +1240,25 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def space_operation_history_enabled() -> bool:
+    """
+    Whether a new Space document revision lists the operations of the revisions before it.
+
+    Read on each revision write; off, revisions are written exactly as before.
+    """
+    return _serving_feature_enabled(Feature.SPACE_OPERATION_HISTORY)
+
+
+def managed_resume_single_flight_enabled() -> bool:
+    """
+    Whether a managed-host resume coordinates with other replicas, right now.
+
+    Read at each resume before any provider status call or lease write, so off adds
+    neither and resumes exactly as before.
+    """
+    return _serving_feature_enabled(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:

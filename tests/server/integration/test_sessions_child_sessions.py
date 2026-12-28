@@ -46,7 +46,12 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
-from tests.server.helpers import build_agent_bundle, create_test_agent, register_test_runner
+from tests.server.helpers import (
+    build_agent_bundle,
+    create_test_agent,
+    observe_activity,
+    register_test_runner,
+)
 from tests.server.integration.test_session_worktree_create import (
     _HOST_ID,
     _SOURCE_REPO,
@@ -2098,6 +2103,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "content": [{"type": "input_text", "text": "build the patch"}],
                 "model": expected_model,
                 "harness": harness,
+                "factory_role_automation": False,
                 "agent_id": parent["agent_id"],
                 "agent_revision": parent_agent.bundle_location,
                 # The server's live host-Chrome and chrome_browser answers (off here).
@@ -2387,6 +2393,7 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
 
     monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", no_terminal_change)
     saved_effort = None if effort == "default" else effort
+    observer = observe_activity()
     response = await client.patch(
         f"/v1/sessions/{child['id']}",
         json={
@@ -2396,6 +2403,9 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
     )
     assert response.status_code == 200, response.text
     assert response.json()["model_override"] == "gpt-6-sol"
+    # A side thread's settings are saved for its next turn, and logged as such.
+    (changed,) = observer.named("session.updated")
+    assert (changed.session_id, changed.attributes["deferred"]) == (child_id, True)
     assert response.json()["reasoning_effort"] == saved_effort
     assert response.json()["side_chat_settings_supported"] is True
     refused_reset = await client.patch(

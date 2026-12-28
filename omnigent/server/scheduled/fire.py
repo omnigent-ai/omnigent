@@ -88,9 +88,9 @@ from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.factory.managed_tasks import START_RETRY_ADVICE
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
-    START_RETRY_ADVICE,
     clear_manager_checkpoint_after_send,
     initializing_first_start_retry,
     manager_factory,
@@ -118,14 +118,20 @@ from omnigent.server.bundles import agent_for_user
 from omnigent.server.feature_flags import Feature, deployment_gate_enabled
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.managed_hosts import (
+    MANAGED_REPO_LABEL_KEYS,
     is_repo_workspace,
     managed_repo_labels,
     parse_repo_workspace,
     read_managed_repo_workspaces,
     read_provider_recovery_hint,
+    sandbox_route_host_id,
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.proactive_agent import fire_skip_reason, is_proactive_task
+from omnigent.server.project_session_cleanup import (
+    guarded_launch_read,
+    project_fence_options,
+)
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -1779,6 +1785,10 @@ async def _continue_session(
         await _settle_run_label(deps, session_id, recorder.run_id, stamp, sent=progress.started)
         if not isinstance(exc, Exception):
             raise
+        if await _skip_offline_timer_firing(
+            deps, task, recorder, exc, host_id=conv.host_id, conversation_id=session_id
+        ):
+            return
         if _is_unreachable_session(exc):
             _logger.warning(
                 "scheduled fire: continued session %s is unreachable for task %s: %s",
@@ -2108,6 +2118,31 @@ async def continued_session_problem(
     )
 
 
+def continued_session_label_keys() -> tuple[str, ...]:
+    """The labels :func:`check_continued_session` reads, for a bounded session read.
+
+    Keep this in step with that function and its placement check.
+    """
+    from omnigent.server.routes._host_worktree import WORKTREE_ROOT_LABEL_KEY
+    from omnigent.server.routes._sessions.common import (
+        _LAST_TASK_ERROR_CODE_LABEL_KEY,
+        _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    )
+
+    return (
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
+        CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
+        WORKTREE_ROOT_LABEL_KEY,
+        *MANAGED_REPO_LABEL_KEYS,
+        # Only the code and message decide whether the session's context is full.
+        _LAST_TASK_ERROR_CODE_LABEL_KEY,
+        _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+    )
+
+
 def check_continued_session(
     task: ScheduledTask,
     conv: Conversation | None,
@@ -2116,8 +2151,12 @@ def check_continued_session(
     permission_store: Any | None,
     agents_by_id: Mapping[str, Agent] | None = None,
     liveness_lookup: Callable[[list[str]], dict[str, Any]] | None = None,
+    hosts_by_id: Mapping[str, Host] | None = None,
 ) -> tuple[str, str] | None:
-    """Check a stored continuation from a worker, shared by firing and manager health."""
+    """Check a stored continuation from a worker, shared by firing and manager health.
+
+    :param hosts_by_id: Prefetched hosts to read instead of *host_store*.
+    """
     if conv is None:
         return "the session no longer exists", "continued_session_missing"
     # Ownership first: nothing else about a session the owner cannot see is told.
@@ -2150,7 +2189,9 @@ def check_continued_session(
             "to a mode that asks for approval, or clear the automation's mode",
             UNATTENDED_PERMISSION_ERROR_CODE,
         )
-    problem = continued_session_placement_problem(task, conv, host_store=host_store)
+    problem = continued_session_placement_problem(
+        task, conv, host_store=host_store, hosts_by_id=hosts_by_id
+    )
     if problem is not None:
         return problem
     from omnigent.server.routes._sessions.helpers import _last_task_error_from_labels
@@ -2168,7 +2209,11 @@ def check_continued_session(
 
 
 def continued_session_placement_problem(
-    task: ScheduledTask, conv: Conversation, *, host_store: Any | None
+    task: ScheduledTask,
+    conv: Conversation,
+    *,
+    host_store: Any | None,
+    hosts_by_id: Mapping[str, Host] | None = None,
 ) -> tuple[str, str] | None:
     """Share continuation placement checks, including the task's own worktree exception."""
     # A pin the task changed since would otherwise be ignored silently: the
@@ -2222,11 +2267,14 @@ def continued_session_placement_problem(
                 "the session runs in a sandbox this automation did not start",
                 "continued_session_incompatible",
             )
-    host = (
-        host_store.get_host(conv.host_id)
-        if host_store is not None and conv.host_id is not None
-        else None
-    )
+    if hosts_by_id is not None:
+        host = hosts_by_id.get(conv.host_id) if conv.host_id is not None else None
+    else:
+        host = (
+            host_store.get_host(conv.host_id)
+            if host_store is not None and conv.host_id is not None
+            else None
+        )
     if host is not None:
         if task.execution_target == "managed_sandbox" and not _task_owns_host(task, host):
             return (
@@ -3080,6 +3128,7 @@ async def _create_session_resources(
                 terminal_launch_args=launch_args,
                 labels=labels,
                 project_id=project.id if project else None,
+                **project_fence_options(factory, task.user_id),
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
@@ -3195,7 +3244,16 @@ async def _copy_source_session_for_run(
             raise _CannotLaunchScheduledFire(
                 exc.message, error_code="source_session_incompatible"
             ) from exc
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
     agent_changed = source is not None and source.agent_id != task.agent_id
+    if (
+        source is not None
+        and not agent_changed
+        and source.project_id == project_id
+        and PROJECT_IDENTITY_LABEL_KEY in source.labels
+    ):
+        labels = {**labels, PROJECT_IDENTITY_LABEL_KEY: source.labels[PROJECT_IDENTITY_LABEL_KEY]}
     dropped = run_copy_dropped_label_keys(
         source.labels if source is not None else {}, agent_changed=agent_changed
     )
@@ -3214,6 +3272,7 @@ async def _copy_source_session_for_run(
             agent_id=task.agent_id,
             created_by=task.user_id or RESERVED_USER_LOCAL,
             project_id=project_id,
+            **project_fence_options(getattr(deps.app_state, "factory", None), task.user_id),
             carry_history_into_native=carry,
             labels=labels,
             dropped_label_keys=dropped,
@@ -3673,6 +3732,65 @@ def _is_unreachable_session(exc: Exception) -> bool:
     )
 
 
+async def _is_offline_user_host(deps: FireDeps, host_id: str | None, exc: Exception) -> bool:
+    """Whether a wake failed only because the session's own host is offline.
+
+    Counts only "no runner can be reached or woken", on a host with no tunnel on this
+    replica whose row is not live. A managed sandbox never counts: it wakes or fails as before.
+    """
+    from omnigent.stores.host_store import host_is_live
+
+    if not isinstance(exc, _SessionUnreachableError) or host_id is None or deps.host_store is None:
+        return False
+    host_registry, host_store = deps.host_registry, deps.host_store
+
+    def _host_is_offline() -> bool:
+        # The registry's lock is shared with worker threads, so the check runs off the loop.
+        if host_registry is not None and host_registry.get(host_id) is not None:
+            return False
+        # Read after the failed wake, not reused from before it, so a reconnect during it is seen.
+        host = host_store.get_host(host_id)
+        return host is not None and host.sandbox_provider is None and not host_is_live(host)
+
+    try:
+        return await asyncio.to_thread(_host_is_offline)
+    except Exception:
+        _logger.warning(
+            "scheduled fire: could not check whether host %s is offline", host_id, exc_info=True
+        )
+        return False
+
+
+async def _skip_offline_timer_firing(
+    deps: FireDeps,
+    task: ScheduledTask,
+    recorder: _FireRecorder,
+    exc: Exception,
+    *,
+    host_id: str | None,
+    conversation_id: str,
+) -> bool:
+    """Record a repeating timer's firing skipped, not failed, because its host is offline.
+
+    The timer keeps its schedule, so the first slot after the host returns fires normally.
+    A one-time timer has no later slot, so its firing is still recorded as failed.
+
+    :returns: ``True`` when the firing was recorded as skipped.
+    """
+    if task.kind != "timer" or is_one_time_rule(task.rrule):
+        return False
+    if not await _is_offline_user_host(deps, host_id, exc):
+        return False
+    _logger.info("scheduled fire: timer %s skipped: its host %s is offline", task.id, host_id)
+    await recorder.finish(
+        "skipped",
+        conversation_id=conversation_id,
+        error="The timer's host was offline, so this firing was skipped.",
+        error_code="host_offline",
+    )
+    return True
+
+
 def _launch_failure(exc: Exception) -> dict[str, str]:
     """The error and code a failed launch or dispatch records; a rate-limited start is deferred."""
     if isinstance(exc, _CannotLaunchScheduledFire):
@@ -4091,6 +4209,9 @@ def _make_managed_sandbox_start(deps: FireDeps) -> ManagedLaunchStart:
                     else None,
                     sandbox_profiles=getattr(deps.app_state, "sandbox_profiles", None),
                     adopt_default_profile=True,
+                    original_launch=guarded_launch_read(
+                        getattr(deps.app_state, "factory", None), conv
+                    ),
                 )
             except Exception as exc:
                 reason = f"managed sandbox failed to launch: {exc}"
@@ -4307,6 +4428,7 @@ class _ClaimedRunRecorder:
         self._task = task
         self._lease = lease
         self._registration_timeout_s = registration_timeout_s
+        self.follows_hand_back = lease.run.follows_hand_back
 
     @property
     def run_id(self) -> str:
@@ -4333,9 +4455,11 @@ class _ClaimedRunRecorder:
             # A timer's wake is never retried, so its ticks skip this write.
             await self._lease.begin_dispatch()
 
-    async def hand_back_timer_firing(self, host_id: str) -> None:
+    async def hand_back_timer_firing(
+        self, host_id: str | None, *, due_at: int | None = None
+    ) -> None:
         """Return a timer's firing unsent, for the replica that owns *host_id* to claim."""
-        await self._lease.hand_back_timer_firing(host_id)
+        await self._lease.hand_back_timer_firing(host_id, due_at=due_at)
 
     async def defer_timer_firing(
         self, retry_at: int, *, deadline: int, error: str, error_code: str
@@ -4657,6 +4781,63 @@ def _timer_identity_deadline(task: ScheduledTask) -> int:
     return task.created_at + timer_interval(task.rrule) + DEFERRED_START_DEADLINE_S
 
 
+# How long a firing handed back to the workspace's default route waits before it is claimed.
+# A replica without this route hands it back to the session's host, so the wait bounds that.
+WORKSPACE_ROUTE_HAND_BACK_DELAY_S = 30
+
+
+def timer_route_host_id(host_store: Any | None, conv: Conversation) -> str | None:
+    """The host a timer for *conv* is saved and claimed under; see ``sandbox_route_host_id``.
+
+    The session's host row is read only on a host-sharded deployment, where it can decide
+    the route. A session without a host has no route to choose.
+
+    :param host_store: The host store, or ``None`` when the deployment has none.
+    :param conv: The timer's session.
+    :returns: The host id, or ``None`` for the workspace's default route.
+    """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+
+    if conv.host_id is None or host_store is None or not _deployment_is_sharded():
+        return conv.host_id
+    return sandbox_route_host_id(
+        conv.labels, conv.host_id, host_store.get_host(conv.host_id), sharded=True
+    )
+
+
+def timer_fire_route_host_id(
+    host_store: Any | None, host_registry: Any | None, conv: Conversation, claimed: str | None
+) -> str | None:
+    """The route a firing of *conv*'s timer, claimed under *claimed*, runs from.
+
+    An unkeyed sandbox's tunnel usually connects to the workspace's default route, but a
+    wake routed by the host's id moves it to the host's own route. So while the host is
+    live, the firing follows its tunnel: it stays on a replica that holds it and otherwise
+    goes to the sandbox's other route. An offline sandbox wakes from the default route.
+
+    :param host_store: The host store, or ``None`` when the deployment has none.
+    :param host_registry: This replica's connected hosts, or ``None`` when not wired.
+    :param conv: The timer's session.
+    :param claimed: The route the firing was claimed under.
+    :returns: The host id, or ``None`` for the workspace's default route.
+    """
+    from omnigent.server.routes._host_launch import _deployment_is_sharded
+    from omnigent.stores.host_store import host_is_live
+
+    if conv.host_id is None or host_store is None or not _deployment_is_sharded():
+        return conv.host_id
+    # One read of the host row serves both the route and the liveness check.
+    host = host_store.get_host(conv.host_id)
+    route = sandbox_route_host_id(conv.labels, conv.host_id, host, sharded=True)
+    if route is not None or claimed not in (None, conv.host_id):
+        return route
+    if host_registry is not None and host_registry.get(conv.host_id) is not None:
+        return claimed
+    if host is not None and host_is_live(host):
+        return conv.host_id if claimed is None else None
+    return None
+
+
 # A timer's wake reached a replica that doesn't hold its session's host connection.
 _HOST_ON_ANOTHER_REPLICA = "host_on_another_replica"
 
@@ -4813,12 +4994,14 @@ async def _fire_timer(
     longer send to, stops the timer instead: it is never woken or recreated. So does a
     ``/loop`` timer the session no longer names as its running loop, or whose
     session another has superseded: nothing else can reach it, so it retires. A session
-    that moved to another host gets the firing back unsent, for the replica that owns
-    that host to claim at its next poll. A wake refused because the session's host is
-    connected to another replica goes back unsent too, due again after a backoff, unless
-    it may have reached the runner. The session's input policies check the wake as
+    whose timer route moved gets the firing back unsent, for the replica that owns the
+    new route to claim at its next poll; one handed back already waits for its next
+    occurrence instead. A wake refused because the session's host is connected to
+    another replica on the same route goes back unsent too, due again after a backoff,
+    unless it may have reached the runner. The session's input policies check the wake as
     they would a message. A cancel stops later firings; one already on its way may still
-    arrive.
+    arrive. A wake that finds its host's tunnel on another replica's route, before its
+    prompt is sent, gets the firing back the same way.
     """
     session_id = task.session_id
     assert session_id is not None  # a timer always names its session
@@ -4843,12 +5026,38 @@ async def _fire_timer(
         )
         await asyncio.to_thread(deps.scheduled_task_store.delete, task.id)
         return
-    # Firings are claimed by the replica that owns the timer's saved host, which may no
+    # Firings are claimed by the replica that owns the timer's saved route, which may no
     # longer serve the session; a session without a host keeps the saved one.
-    if conv.host_id is not None and conv.host_id != task.host_id:
-        _logger.info("scheduled fire: timer %s follows its session to %s", task.id, conv.host_id)
-        await recorder.hand_back_timer_firing(conv.host_id)
-        return
+    if conv.host_id is not None:
+        route = await asyncio.to_thread(
+            timer_fire_route_host_id, deps.host_store, deps.host_registry, conv, task.host_id
+        )
+        if route != task.host_id and recorder.follows_hand_back:
+            # Its tunnel is on neither route's replica, so wait for the next occurrence
+            # rather than pass the firing back and forth.
+            _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
+            await recorder.finish(
+                "skipped",
+                conversation_id=conv.id,
+                error="the timer's session is on neither of its routes",
+                error_code="timer_route_bounced",
+            )
+            return
+        if route != task.host_id:
+            _logger.info(
+                "scheduled fire: timer %s follows its session to %s",
+                task.id,
+                route or "the workspace's default route",
+            )
+            # The workspace route waits a while: an older replica hands a firing back to the
+            # session's host at once, and the wait bounds that bounce.
+            due_at = (
+                None
+                if route is not None
+                else math.ceil(time.time()) + WORKSPACE_ROUTE_HAND_BACK_DELAY_S
+            )
+            await recorder.hand_back_timer_firing(route, due_at=due_at)
+            return
     try:
         await dispatch(conv, task)
     except TimerWakeRefused as refused:
@@ -4860,10 +5069,36 @@ async def _fire_timer(
             error_code="timer_policy_denied",
         )
         return
-    except WrongReplicaError as refused:
-        await _settle_timer_wake_on_another_replica(deps, task, recorder, conv, refused, now())
-        return
-    except Exception:
+    except Exception as exc:
+        progress = _PROMPT_SEND_PROGRESS.get()
+        if (
+            isinstance(exc, WrongReplicaError)
+            and exc.host_id != task.host_id
+            and progress is not None
+            and not progress.started
+        ):
+            # Unsent, so the replica that holds the host's tunnel claims it; a firing
+            # already on that route fails instead of handing back to itself.
+            if recorder.follows_hand_back:
+                _logger.info("scheduled fire: timer %s was handed back already; skipped", task.id)
+                await recorder.finish(
+                    "skipped",
+                    conversation_id=conv.id,
+                    error="the timer's session is on neither of its routes",
+                    error_code="timer_route_bounced",
+                )
+                return
+            _logger.info("scheduled fire: timer %s handed back to host %s", task.id, exc.host_id)
+            await recorder.hand_back_timer_firing(exc.host_id, due_at=None)
+            return
+        if isinstance(exc, WrongReplicaError):
+            # The host is on this firing's own route but connected to another replica.
+            await _settle_timer_wake_on_another_replica(deps, task, recorder, conv, exc, now())
+            return
+        if await _skip_offline_timer_firing(
+            deps, task, recorder, exc, host_id=conv.host_id, conversation_id=conv.id
+        ):
+            return
         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
         await recorder.finish(
             "failed",
@@ -4937,7 +5172,10 @@ class ClaimedRunExecutor:
                         retry_at,
                         deadline=_timer_identity_deadline(task),
                         error="Could not act as the timer's owner; the firing tries again.",
-                        error_code="owner_identity_unavailable",
+                        # Its own code keeps a hand-back's mark for the retry's claim.
+                        error_code="owner_identity_unavailable_after_move"
+                        if recorder.follows_hand_back
+                        else "owner_identity_unavailable",
                     ):
                         return
                 await recorder.finish(

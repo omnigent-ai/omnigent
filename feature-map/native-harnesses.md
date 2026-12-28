@@ -188,6 +188,14 @@ implements them separately, so a fix for one harness does not reach the others.
   Claude native and Codex native children send `child_question` for a direct
   parent's `sys_session_answer_question` answer within 60 seconds. Claude SDK
   shares this flow; pass-up, expiry or failed delivery preserves the human card.
+  Parent answers claim the shared delivery boundary before forwarding. A parent
+  that already claimed its handoff wins against a competing UI holder after a
+  release wait capped at one second; an unsent timeout restores the handoff.
+  A router holding the claim prevents an SDK parent from sending a second verdict.
+  Human answers wait asynchronously for up to five seconds, then recheck; a still-held
+  claim returns retryable 409, and the REPL restores the prompt.
+  The router's `session_prompt_answer` tool does not check consent; projects state
+  any owner-approval rule in their router's instructions.
 - `devin-questions`: Devin's native question picker appears in Chat and Inbox;
   selected options and custom answers return to the running tool.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare
@@ -467,7 +475,9 @@ without opening its session. Antigravity's Chat and Inbox cards both offer
 the advertised session and saved-rule choices. A closed sub-agent's or a
 Claude Code sub-agent's pending approval stays visible without answer
 controls in its own chat, on Cmd/Ctrl+Enter, and, with
-`OMNIGENT_FEATURES=inbox_subagent_read_only`, in Inbox.
+`OMNIGENT_FEATURES=inbox_subagent_read_only`, in Inbox. In those sessions a
+failed turn's error shows no **Retry** or **Resume session**, and a code block
+offers no **Run in a new shell**.
 
 **Devin questions:** start Devin from the CLI or the new-session picker and ask
 it to use `ask_user_question` with selectable options. Answer in Chat or open Inbox

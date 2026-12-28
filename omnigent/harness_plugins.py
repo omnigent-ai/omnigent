@@ -375,8 +375,10 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         automatic_task_changes=True,
         # Trust set pre-launch: ensure_claude_workspace_trusted (claude_native/bridge.py).
         workspace_trust_preanswered=True,
+        # Role automation create and update delegate to server review.
         factory_role_mode="default",
         factory_backlog_notes=True,
+        connection_delivery_notices=True,
         parent_answerable_questions=True,
     ),
     "codex-native": _C(
@@ -464,12 +466,14 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.NOT_DELIVERED,
         workspace_file_mentions=True,
     ),
+    # agy's catalog is the signed-in account's (Gemini plus Claude/GPT), so the
+    # model family is multi; the effort vocabulary is still Gemini's.
     "antigravity-native": _C(
         _IM.NATIVE_TUI,
         _EL.NONE,
         _RS.WARM_REATTACH,
         _EF.GEMINI,
-        _MF.GEMINI,
+        _MF.MULTI,
         _AU.OWN_AUTH,
         subagents=False,
         interrupt=True,
@@ -636,9 +640,12 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         instruction_delivery=_ID.COMPOSED_SESSION_SNAPSHOT,
         workspace_file_mentions=True,
         automatic_task_changes=True,
+        # Role automation create and update share native server review.
         # Runs roles without a launch mode; claude-native carries the native default.
         factory_role_mode=None,
         factory_backlog_notes=True,
+        # The SDK can merge buffered messages into one prompt that a delivery's notice would cover.
+        connection_delivery_notices=False,
         parent_answerable_questions=True,
     ),
     "codex": _C(

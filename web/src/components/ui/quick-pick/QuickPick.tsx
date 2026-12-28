@@ -26,6 +26,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { pickListInputProps, readlineListStep } from "@/lib/listNavigationKeys";
 import { hasCommandModifier, isMacPlatform } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
+import { scrollToNearestWithin } from "@/lib/scrollParent";
 import { type Chord, chordAriaShortcut, chordKeys, chordMatches } from "@/lib/shortcuts/chord";
 import { cn } from "@/lib/utils";
 
@@ -647,8 +648,8 @@ export function QuickPick<Value>({
     if (activeItemId === revealedIdRef.current) return;
     revealedIdRef.current = activeItemId;
     if (activeItemId === null || pickedByPointer) return;
-    if (activeRow)
-      document.getElementById(optionId(activeRow))?.scrollIntoView?.({ block: "nearest" });
+    const option = activeRow && document.getElementById(optionId(activeRow));
+    if (option && scrollRef.current) scrollToNearestWithin(option, scrollRef.current);
   });
 
   // Once the leaving row is gone, its neighbour becomes the pick, which a caller holding the

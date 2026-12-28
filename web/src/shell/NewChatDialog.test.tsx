@@ -681,6 +681,19 @@ describe("resolveThisMachineHostId", () => {
     expect(resolveThisMachineHostId(null, true, ["host_online"])).toBe("host_online");
     expect(resolveThisMachineHostId(null, true, ["host_a", "host_b"])).toBeNull();
     expect(resolveThisMachineHostId(null, false, ["host_online"])).toBeNull();
+
+    vi.mocked(isElectronShell).mockReturnValue(true);
+    onTestFinished(() => {
+      vi.mocked(isElectronShell).mockReturnValue(false);
+    });
+    expect(resolveThisMachineHostId(null, true, ["host_online"])).toBeNull();
+    vi.mocked(isElectronShell).mockReturnValue(false);
+    vi.stubEnv("VITE_OMNIGENT_REMOTE_DEV_PROXY", "true");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    expect(resolveThisMachineHostId(null, true, ["host_online"])).toBeNull();
+    expect(resolveThisMachineHostId("host_shell", true, ["host_online"])).toBe("host_shell");
   });
 });
 
@@ -1630,6 +1643,7 @@ function landingInfo(infoOverrides: Partial<ServerInfo>): ServerInfo {
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     // Default stub: the external AI-Gateway router alone, which is the world the
@@ -3765,6 +3779,23 @@ describe("Run on this machine (desktop host enrollment)", () => {
 
     expect(screen.queryByTestId("new-chat-landing-run-on-this-machine")).toBeNull();
     expect(screen.queryByTestId("new-chat-landing-use-this-machine")).toBeNull();
+  });
+
+  it("lists the only online host by its own name when the shell has no host for this Mac", async () => {
+    const userAgent = vi
+      .spyOn(navigator, "userAgent", "get")
+      .mockReturnValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)");
+    onTestFinished(() => userAgent.mockRestore());
+    vi.mocked(getHostIdentity).mockResolvedValue({ cliInstalled: true, hostId: null });
+    mockHosts([host("online", 2)]);
+    renderLanding();
+    await act(async () => {});
+    await openHostMenu();
+
+    expect(await screen.findByTestId("new-chat-landing-host-host_2")).toHaveTextContent(
+      /^machine-2/,
+    );
+    expect(screen.getByTestId("new-chat-landing-host-menu")).not.toHaveTextContent("This Mac");
   });
 
   it("shows Use this machine on a known local host after it disconnects", async () => {
@@ -10506,18 +10537,27 @@ describe("NewChatLandingScreen skills menu", () => {
   });
 
   it.each(["click", "Tab"])(
-    "completes an inline skill via %s and keeps surrounding text",
+    "completes an inline skill via %s and keeps the first line of a long draft in view",
     async (method) => {
       mockAgents([skilledAgent()]);
       renderLanding();
-      typeMessage("please /rev this change");
+      const rest = "this change\n".repeat(20);
+      typeMessage(`please /rev ${rest}`);
       const input = screen.getByTestId("new-chat-landing-input") as HTMLTextAreaElement;
       await userEvent.click(input);
       fireEvent.select(input, { target: { selectionStart: 11, selectionEnd: 11 } });
+      // jsdom has no layout. Give the draft a scrollable nine-row viewport.
+      input.style.lineHeight = "20px";
+      input.style.padding = "0px";
+      Object.defineProperties(input, {
+        scrollHeight: { value: 420 },
+        clientHeight: { value: 180 },
+      });
       if (method === "click") fireEvent.click(screen.getByTestId("slash-menu-item-review-pr"));
       else fireEvent.keyDown(input, { key: method });
-      expect(input).toHaveValue("please /review-pr this change");
+      expect(input).toHaveValue(`please /review-pr ${rest}`);
       await waitFor(() => expect(input.selectionStart).toBe(18));
+      expect(input.scrollTop).toBe(0);
     },
   );
 
@@ -11976,6 +12016,171 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     );
     fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
     expect(screen.queryByTestId("new-chat-landing-agent-pending")).toBeNull();
+  });
+
+  it("gates an Agent SDK override and submit on the profile's declared harnesses", async () => {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: "build",
+          name: "Build image",
+          description: "",
+          provider: "agent_sandbox",
+          revision: "rev-1",
+          harnesses: ["claude-native", "codex-native", "claude-sdk"],
+        },
+      ],
+      managed_providers: ["agent_sandbox"],
+      default_profile_ids: { agent_sandbox: "build" },
+      next_cursor: null,
+    });
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a3", "polly", { display_name: "Polly", harness: "claude-sdk" }),
+    ]);
+    authenticatedFetchMock.mockResolvedValue(new Response(JSON.stringify({ id: "conv_gated" })));
+    renderLanding({
+      features: { sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+    });
+    // Choose the Pi override on the host, then move to a sandbox whose profile ships the agent's
+    // own claude-sdk harness but not Pi, so only the override can block it.
+    selectAgent("a3");
+    openAgentConfig("a3");
+    pickSelectOption("new-chat-landing-config-harness", "Pi");
+    saveConfig();
+    await selectSandbox();
+    expect(
+      await screen.findByRole("button", { name: "Sandbox profile: Build image" }),
+    ).toBeVisible();
+
+    openAgentConfig("a3");
+    const pi = screen.getByTestId("new-chat-landing-harness-pi");
+    expect(pi).toHaveAttribute("data-disabled");
+    expect(pi).toHaveTextContent("Not installed");
+    expect(pi).toHaveAttribute(
+      "title",
+      "Pi isn't installed on the Build image sandbox profile. Choose another harness or profile.",
+    );
+    closeMenu();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "build it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled());
+    expect(
+      screen.getByText(
+        "Pi isn't installed on the Build image sandbox profile. Choose another harness or profile.",
+      ),
+    ).toBeVisible();
+    expect(authenticatedFetchMock).not.toHaveBeenCalled();
+  });
+
+  it("blocks submit for an authored agent whose harness the profile doesn't ship", async () => {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: "build",
+          name: "Build image",
+          description: "",
+          provider: "agent_sandbox",
+          revision: "rev-1",
+          harnesses: ["claude-native", "codex-native"],
+        },
+      ],
+      managed_providers: ["agent_sandbox"],
+      default_profile_ids: { agent_sandbox: "build" },
+      next_cursor: null,
+    });
+    // openai-agents has no Agent SDK menu label, so the check can't rely on that catalog.
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a4", "researcher", {
+        display_name: "Researcher",
+        harness: "openai-agents",
+        builtin: false,
+        mine: true,
+      }),
+    ]);
+    authenticatedFetchMock.mockResolvedValue(new Response(JSON.stringify({ id: "conv_gated" })));
+    renderLanding({
+      features: { sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+    });
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    fireEvent.click(await screen.findByTestId("new-chat-landing-agent-a4"));
+    closeMenu();
+    await selectSandbox();
+    expect(
+      await screen.findByRole("button", { name: "Sandbox profile: Build image" }),
+    ).toBeVisible();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "research it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeDisabled());
+    expect(
+      screen.getByText(
+        "Researcher isn't installed on the Build image sandbox profile. Choose another harness or profile.",
+      ),
+    ).toBeVisible();
+    expect(authenticatedFetchMock).not.toHaveBeenCalled();
+  });
+
+  // Agents whose bundle names its harness only through executor.type report that spelling.
+  it.each([
+    ["claude_sdk", "claude-sdk"],
+    ["agents_sdk", "openai-agents"],
+  ])("lets an agent reporting %s through on a profile that ships %s", async (reported, shipped) => {
+    vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+      profiles: [
+        {
+          id: "build",
+          name: "Build image",
+          description: "",
+          provider: "agent_sandbox",
+          revision: "rev-1",
+          harnesses: [shipped],
+        },
+      ],
+      managed_providers: ["agent_sandbox"],
+      default_profile_ids: { agent_sandbox: "build" },
+      next_cursor: null,
+    });
+    mockAgents([
+      ...DEFAULT_LANDING_AGENTS,
+      testAgent("a4", "researcher", {
+        display_name: "Researcher",
+        harness: reported,
+        builtin: false,
+        mine: true,
+      }),
+    ]);
+    renderLanding({
+      features: { sandbox_profiles: true },
+      managed_sandboxes_enabled: true,
+      sandbox_provider: "agent_sandbox",
+      sandbox_providers: ["agent_sandbox"],
+    });
+    fireEvent.pointerDown(screen.getByTestId("new-chat-landing-agent-select"), { button: 0 });
+    fireEvent.click(screen.getByTestId("new-chat-landing-custom-agents"));
+    fireEvent.click(await screen.findByTestId("new-chat-landing-agent-a4"));
+    closeMenu();
+    await selectSandbox();
+    expect(
+      await screen.findByRole("button", { name: "Sandbox profile: Build image" }),
+    ).toBeVisible();
+
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "research it" },
+    });
+    await waitFor(() => expect(screen.getByTestId("new-chat-landing-submit")).toBeEnabled());
+    expect(screen.queryByText(/isn't installed on the Build image sandbox profile/)).toBeNull();
   });
 });
 
@@ -15706,8 +15911,8 @@ describe("starter card project mode", () => {
       "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
     );
     // Another card keeps the swap, and its explanation.
-    fireEvent.click(screen.getByRole("button", { name: /^Ticket-to-PR delivery line/ }));
-    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Ticket-to-PR delivery line");
+    fireEvent.click(screen.getByRole("button", { name: /^Feature development/ }));
+    expect(screen.getByTestId("home-project-name")).toHaveTextContent("Feature development");
     expect(screen.getByTestId("home-project-note")).toHaveTextContent(
       "Projects don’t skip approvals, so it uses Auto instead of Bypass permissions.",
     );
@@ -16232,12 +16437,11 @@ describe("starter card project mode", () => {
       await screen.findByRole("button", { name: "Sandbox profile: Large workspace" });
       fireEvent.click(await screen.findByRole("button", { name: CARD }));
 
-      // The project's sandboxes use the default, which the picker shows and can't change.
-      const picker = await screen.findByRole("button", { name: "Sandbox profile: Standard" });
-      expect(picker).toBeDisabled();
-      expect(screen.getByTestId("home-project-note")).toHaveTextContent(
+      // The project's sandboxes use the default, which the user can't change, so no picker shows.
+      expect(await screen.findByTestId("home-project-note")).toHaveTextContent(
         "Projects use the sandbox provider’s default profile.",
       );
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
       fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
       await waitFor(() => expect(factoryProject.queueSetup).toHaveBeenCalledTimes(1));
       expect(factoryProject.create).toHaveBeenCalledWith(
@@ -16246,6 +16450,27 @@ describe("starter card project mode", () => {
         }),
         expect.anything(),
       );
+    });
+
+    it("brings back the composer's profile pick after ✕", async () => {
+      vi.mocked(fetchSandboxProfiles).mockResolvedValue({
+        profiles: [STANDARD, LARGE],
+        managed_providers: ["agent_sandbox"],
+        default_profile_ids: { agent_sandbox: "standard" },
+        next_cursor: null,
+      });
+      chooseSandbox();
+      fireEvent.click(await screen.findByRole("button", { name: "Sandbox profile: Standard" }));
+      fireEvent.click(screen.getByText("Large workspace"));
+      await screen.findByRole("button", { name: "Sandbox profile: Large workspace" });
+      fireEvent.click(await screen.findByRole("button", { name: CARD }));
+      await screen.findByTestId("home-project-note");
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
+
+      fireEvent.click(screen.getByTestId("home-project-close"));
+      expect(
+        await screen.findByRole("button", { name: "Sandbox profile: Large workspace" }),
+      ).toBeEnabled();
     });
 
     // A default the provider no longer lists, which its by-id lookup doesn't find, counts as none.
@@ -16266,9 +16491,7 @@ describe("starter card project mode", () => {
       expect(await screen.findByTestId("home-project-lead-issue")).toHaveTextContent(
         "A project’s sandboxes use the provider’s default profile, and this provider has none. Choose another sandbox provider or a host.",
       );
-      expect(
-        screen.getByRole("button", { name: "Sandbox profile: No default profile" }),
-      ).toBeDisabled();
+      expect(screen.queryByRole("button", { name: /Sandbox profile:/ })).toBeNull();
       expect(screen.queryByTestId("home-project-note")).toBeNull();
       fireEvent.click(screen.getByTestId("new-chat-landing-submit"));
       await act(async () => {});

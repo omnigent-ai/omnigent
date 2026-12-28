@@ -536,10 +536,10 @@ export function pageStatus(
         attention,
       };
     }
-    if (row.review === "review_requested") {
+    if (row.review === "review_requested" || row.review === "review_required") {
       return {
         kind: "lifecycle",
-        label: "Review Requested",
+        label: row.review === "review_requested" ? "Review Requested" : "Review Required",
         meaning: "review-requested",
         tone: "warning",
         attention,

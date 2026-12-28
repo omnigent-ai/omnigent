@@ -1,4 +1,4 @@
-"""Oldest-first document index rollout, retry and bounded query plans."""
+"""Ordered and host index rollout, retry and bounded query plans."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
-from omnigent.db.db_models import SqlProjectTicketSession
+from omnigent.db.db_models import SqlConversationItem, SqlProjectTicketSession, SqlScheduledTask
 from omnigent.db.utils import _get_current_db_revision
 from tests.db.test_migration_beta_events_purge_index import _migrate
 from tests.db.test_migration_beta_events_purge_index import engine as engine
@@ -23,8 +23,67 @@ _REVISION = "c4e8a136d702"
 _INDEX = "ix_beta_factory_docs_oldest"
 
 
-@pytest.fixture(params=["documents", "ticket-sessions"])
+@pytest.fixture(params=["documents", "ticket-sessions", "scheduled-tasks", "pending-inputs"])
 def ordered_index(request):
+    if request.param == "pending-inputs":
+        items = SqlConversationItem.__table__
+        item = dict.fromkeys(items.columns.keys()) | {
+            "workspace_id": 7,
+            "conversation_id": "a" * 32,
+            "id": "b" * 32,
+            "response_id": "c" * 32,
+            "created_at": 42,
+            "status": 4,
+            "position": 3,
+            "type": 1,
+            "data": '{"role": "user", "content": []}',
+            "search_text": "",
+        }
+        return (
+            items,
+            item,
+            "c41f7a92d5b6",
+            "4ba762d9ce13",
+            "ix_conversation_items_pending_status_position",
+            [
+                "workspace_id",
+                "conversation_id",
+                "response_id",
+                "status",
+                "position",
+                "id",
+                "created_at",
+            ],
+        )
+    if request.param == "scheduled-tasks":
+        tasks = SqlScheduledTask.__table__
+        # Every column is explicit so the read-back compares the whole stored row.
+        task = dict.fromkeys(tasks.columns.keys()) | {
+            "workspace_id": 7,
+            "id": "a" * 32,
+            "name": "nightly",
+            "prompt": "triage",
+            "rrule": "FREQ=DAILY",
+            "agent_id": "b" * 32,
+            "host_id": "c" * 32,
+            "execution_target": 1,
+            "timezone": "UTC",
+            "state": 1,
+            "session_mode": 1,
+            "kind": 1,
+            "notifications": True,
+            "max_retries": 0,
+            "overlap_mode": 1,
+            "created_at": 42,
+        }
+        return (
+            tasks,
+            task,
+            "3fd1939f09ed",
+            "28eafbe861ff",
+            "ix_scheduled_tasks_host_id",
+            ["workspace_id", "host_id", "id"],
+        )
     if request.param == "ticket-sessions":
         return (
             SqlProjectTicketSession.__table__,
@@ -94,7 +153,7 @@ def test_postgres_rebuilds_an_invalid_oldest_index(
 def test_oldest_index_retries_unstamped_ddl_without_losing_documents(
     db_uri: str, engine: Engine, monkeypatch: pytest.MonkeyPatch, direction: str, ordered_index
 ) -> None:
-    docs, row, previous, revision, index_name, _columns = ordered_index
+    docs, row, previous, revision, index_name, columns = ordered_index
     with engine.begin() as connection:
         connection.execute(docs.insert(), row)
     _migrate(db_uri, engine, command.downgrade, previous)
@@ -114,7 +173,10 @@ def test_oldest_index_retries_unstamped_ddl_without_losing_documents(
     assert _get_current_db_revision(engine) == start
     _migrate(db_uri, engine, step, target)
     assert _get_current_db_revision(engine) == target
-    assert sa.inspect(engine).has_index(docs.name, index_name) is upgrading
+    indexes = {
+        index["name"]: index["column_names"] for index in sa.inspect(engine).get_indexes(docs.name)
+    }
+    assert indexes.get(index_name) == (columns if upgrading else None)
     if docs.name == "beta_factory_docs":
         assert sa.inspect(engine).has_index(docs.name, "ix_beta_factory_docs_expiry")
     with engine.connect() as connection:
