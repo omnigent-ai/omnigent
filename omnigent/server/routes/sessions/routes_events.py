@@ -862,6 +862,7 @@ async def _reattach_subagent_runner(
     root_id = conv.root_conversation_id
     if (
         client is not None
+        or conv.host_id is not None
         or not root_id
         or root_id == conv.id
         or _side_chat_source_id(conv) is not None
