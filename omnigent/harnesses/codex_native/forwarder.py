@@ -5448,6 +5448,21 @@ async def _maybe_fail_turn_on_certificate_failure(
         return False
     if turn_id in forwarder_state.surfaced_terminal_error_turns:
         return True
+    # Same correlation as a terminal error: a retry replayed from an earlier
+    # turn must not interrupt or fail the turn that is running now.
+    if not clear_active_turn_id_if_matches(
+        bridge_dir, turn_id
+    ) and not _terminal_turn_boundary_matches_idle_bridge(bridge_dir, params, turn_id):
+        _logger.info(
+            "Codex forwarder ignored stale doomed retry",
+            extra=debug_event(
+                "codex_terminal_error_ignored",
+                session_id=session_id,
+                turn_id=turn_id,
+                reason="stale_or_ambiguous_turn",
+            ),
+        )
+        return False
     forwarder_state.surfaced_terminal_error_turns.add(turn_id)
     forwarder_state.turn_failure_surfaced = True
     thread_id = _thread_id_from_params(params)
@@ -5460,7 +5475,6 @@ async def _maybe_fail_turn_on_certificate_failure(
             _logger.warning(
                 "Codex turn interrupt for a doomed retrying turn failed", exc_info=True
             )
-    clear_active_turn_id_if_matches(bridge_dir, turn_id)
     if failure is not None:
         _logger.warning(
             "Codex forwarder failing turn on launcher certificate failure: turn_id=%s evidence=%s",

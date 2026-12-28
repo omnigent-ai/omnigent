@@ -1841,6 +1841,60 @@ async def test_handle_event_fails_retrying_turn_on_gateway_401_or_403(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("certificate", [False, True])
+async def test_handle_event_stale_doomed_retry_cannot_fail_a_newer_turn(
+    tmp_path: Path, certificate: bool
+) -> None:
+    """A doomed retry replayed from an earlier turn leaves the running turn alone.
+
+    Covers both causes: a gateway 401 and a launcher certificate failure. The
+    same retry for the running turn still interrupts and fails it.
+    """
+    client = _RecordingClient()
+    codex_client = _InterruptRecordingCodexClient()
+    _seed_active_turn(tmp_path, "new_turn")
+    if certificate:
+        _record_launcher_certificate_failure(tmp_path)
+    forwarder_state = fwd._CodexForwarderState(
+        parent_session_id="conv_x",
+        codex_client=codex_client,  # type: ignore[arg-type]
+        model="gpt-5",
+    )
+
+    async def retry(turn_id: str) -> None:
+        params = _connection_retry_params(http_status=None if certificate else 401)
+        params["turnId"] = turn_id
+        await fwd._handle_event(
+            client,  # type: ignore[arg-type]
+            session_id="conv_x",
+            bridge_dir=tmp_path,
+            event={"method": "error", "params": params},
+            usage_coalescer=fwd._SessionUsageCoalescer(client, "conv_x"),  # type: ignore[arg-type]
+            elicitation_tracker=fwd._CodexElicitationTaskTracker(),
+            expected_thread_id="thread_123",
+            codex_client=codex_client,  # type: ignore[arg-type]
+            forwarder_state=forwarder_state,
+        )
+
+    await retry("old_turn")
+
+    assert codex_client.requests == []
+    assert client.posts == []
+    state = read_bridge_state(tmp_path)
+    assert state is not None and state.active_turn_id == "new_turn"
+    assert forwarder_state.surfaced_terminal_error_turns == set()
+
+    await retry("new_turn")
+
+    assert codex_client.requests == [
+        ("turn/interrupt", {"threadId": "thread_123", "turnId": "new_turn"})
+    ]
+    [(_url, body)] = client.posts
+    assert body["data"]["status"] == "failed"
+    assert body["data"]["response_id"] == "codex_new_turn"
+
+
+@pytest.mark.asyncio
 async def test_handle_event_leaves_gateway_429_retry_to_codex(tmp_path: Path) -> None:
     """A 429 can clear on its own, so the retry is left to Codex."""
     client = _RecordingClient()
