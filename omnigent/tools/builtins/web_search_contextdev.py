@@ -123,7 +123,7 @@ def _search_contextdev(query: str, config: dict[str, str]) -> str:
         headers["Authorization"] = f"Bearer {api_key}"
 
     try:
-        resp = httpx.post(
+        resp = httpx.post(  # custom-lint: disable=server-call-retry -- fail fast to agent
             f"{_contextdev_base_url()}/v1/search",
             headers=headers,
             json={"query": trimmed_query, "limit": max_results},
