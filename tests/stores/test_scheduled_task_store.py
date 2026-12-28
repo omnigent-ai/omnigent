@@ -3481,8 +3481,8 @@ def test_retry_bookkeeping_seeks_the_runs_it_needs_and_no_others(
     store.update(task.id, max_retries=0)
     reads = _bounded_run_reads(store, lambda: store.list_inbox_failures(owner_user_id=None))
     [(statement, plan)] = [read for read in reads if "UNION ALL" in read[0]]
-    # The offline-skipped retries add two LIMITs: their lookback and its newest-run read.
-    assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 2 == 25
+    # The offline-skipped retries add one LIMIT, their lookback.
+    assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 1 == 24
     if plan:
         seek = (
             "SEARCH scheduled_task_runs USING INDEX ix_scheduled_task_runs_task_status "
@@ -4911,7 +4911,7 @@ def test_inbox_failures_reuse_batched_newest_runs_for_skipped_retries(
     assert reads[0][0].count("LIMIT") == len(tasks)
     _assert_seeks(reads[0][1], "ix_scheduled_task_runs_scheduled_task_id", "scheduled_task_id=?")
     for statement, plan in reads[1:]:
-        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 2
+        assert statement.count("LIMIT") == len(_LATEST_RUN_CLASSES) + 1
         _assert_seeks(
             plan,
             "ix_scheduled_task_runs_task_status",

@@ -1066,7 +1066,10 @@ _OFFLINE_RETRY_LOOKBACK = 20
 
 
 def _newest_offline_skipped_retry(workspace_id: int, task_id: str) -> Select[Any]:
-    """The newest retry skipped for an offline host, if one is among the newest skipped retries."""
+    """The retries skipped for an offline host among the task's newest skipped retries.
+
+    The caller takes the newest, so this needs no sort of its own.
+    """
     recent_skipped_retries = _newest_run(
         workspace_id,
         task_id,
@@ -1074,11 +1077,8 @@ def _newest_offline_skipped_retry(workspace_id: int, task_id: str) -> Select[Any
         SqlScheduledTaskRun.trigger_kind == _RETRY_KIND,
         limit=_OFFLINE_RETRY_LOOKBACK,
     ).subquery()
-    return (
-        select(recent_skipped_retries)
-        .where(recent_skipped_retries.c.error_code.in_(sorted(HOST_OFFLINE_ERROR_CODES)))
-        .order_by(recent_skipped_retries.c.scheduled_at.desc(), recent_skipped_retries.c.id.desc())
-        .limit(1)
+    return select(recent_skipped_retries).where(
+        recent_skipped_retries.c.error_code.in_(sorted(HOST_OFFLINE_ERROR_CODES))
     )
 
 
