@@ -103,11 +103,16 @@ _SDK_HARNESSES: frozenset[str] = frozenset(
     {"claude-sdk", "openai-agents", "openai-agents-sdk", "antigravity"}
 )
 
-# Families/harnesses whose CLIs authenticate via file-based credentials rather
-# than a CLI login-status command. For these, ``harness_is_configured`` checks
-# BOTH the binary (via ``harness_cli_installed``) AND the credential (via the
-# callable here). ``agy`` accepts ``GEMINI_API_KEY`` or writes an OAuth token on
-# its first interactive run; ``kimi login`` writes
+# Families/harnesses whose credential this module checks via the callable
+# here rather than this module calling a CLI login-status command itself.
+# For these, ``harness_is_configured`` checks BOTH the binary (via
+# ``harness_cli_installed``) AND the credential (via the callable here).
+# ``agy`` checks, in order: a non-empty ``GEMINI_API_KEY``; an OAuth token
+# file written on its first interactive run; on Linux only, a local Secret
+# Service keyring probe; and, on every platform — including as the Linux
+# fallback when that keyring probe finds nothing usable — a bounded
+# ``agy models`` CLI login-status probe — see
+# :mod:`omnigent.onboarding.gemini_auth`. ``kimi login`` writes
 # ``~/.kimi-code/credentials/kimi-code.json``, and pay-per-use users instead set
 # an API key in ``~/.kimi-code/config.toml`` (kimi has no login-status probe) —
 # ``kimi_auth_configured`` accepts either. The ``anthropic`` / ``openai``
