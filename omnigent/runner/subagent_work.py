@@ -392,12 +392,15 @@ class MessageSendHold:
         or a native edge's response id.
     :param status: Terminal status of the held report, if one arrived.
     :param replay: Re-delivers the held report once a dispatch can take it.
+    :param unidentified_end: Whether a dropped report naming no turn arrived, which may
+        have been the message's own turn ending.
     """
 
     start_work_id: str | None
     turns: set[int | str] = dataclasses.field(default_factory=set)
     status: str | None = None
     replay: Callable[[], object] | None = None
+    unidentified_end: bool = False
 
 
 # In memory only, and ended by the send that began it, so it needs no teardown.
@@ -440,15 +443,20 @@ def hold_dropped_turn_report(
     """
     Keep a report the registry dropped for the first message send that saw its turn begin.
 
-    A report of any other turn, or one naming no turn, stays dropped, as a repeat of one
-    already delivered is.
+    A report of any other turn stays dropped, as a repeat of one already delivered is. So
+    does one naming no turn, but it marks every send, which then tracks no turn.
     """
     if ack.delivered_now or ack.reason not in (
         _SUBAGENT_DELIVERY_UNTRACKED,
         _SUBAGENT_DELIVERY_ALREADY_DELIVERED,
     ):
         return
-    for hold in _message_send_holds.get(child_session_id, ()):
+    holds = _message_send_holds.get(child_session_id, ())
+    if turn is None:
+        for hold in holds:
+            hold.unidentified_end = True
+        return
+    for hold in holds:
         if turn not in hold.turns:
             continue
         # ``failed`` outranks a held ``completed``, as on a live entry.

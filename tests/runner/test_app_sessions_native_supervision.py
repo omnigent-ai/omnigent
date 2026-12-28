@@ -1676,6 +1676,7 @@ class _ChildTurnHarnessClient(_BlockingHarnessClient):
         "message-turn-ends-before-registering",
         "repeat-report-during-message",
         "running-before-repeat-report",
+        "message-turn-ends-unidentified",
         "message-beside-refused-message",
         "send-beside-refused-message",
         "refused-message",
@@ -1701,9 +1702,10 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     live dispatch joins it. A turn that ends before the accepted message registers
     reaches the parent once, as the message's reply, and leaves no running dispatch;
     a repeat of the delivered turn's report during the send is never taken as that
-    reply. A refused message changes nothing, beside another message or
-    ``sys_session_send`` or alone, and a report it held stays dropped; an unconfirmed
-    one tracks no turn.
+    reply, and a native turn naming no response id is not tracked, as on main, since its
+    report can't be told from a repeat. A refused message changes nothing, beside another
+    message or ``sys_session_send`` or alone, and a report it held stays dropped; an
+    unconfirmed one tracks no turn.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1883,7 +1885,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     )
                     assert server_client.patched == []
                 repeats = ("repeat-report-during-message", "running-before-repeat-report")
-                if followup in ("message-turn-ends-before-registering", *repeats):
+                unnamed = "message-turn-ends-unidentified"
+                if followup in ("message-turn-ends-before-registering", unnamed, *repeats):
                     # The message's turn runs and ends before the message is accepted.
                     held_send = await hold_next_message(refuse=False)
                     if followup in repeats:
@@ -1899,6 +1902,11 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         await post_child_status(
                             {"status": "idle", "output": "SECOND_DONE", **turn}
                         )
+                    elif followup == unnamed:
+                        # The message's native turn names no response id, so its dropped
+                        # report can't be told from a repeat: the message tracks nothing.
+                        await post_child_status({"status": "running"})
+                        await post_child_status({"status": "idle", "output": "SECOND_DONE"})
                     else:
                         # The message starts an SDK turn in the child.
                         sdk_resp = await client.post(
@@ -1947,6 +1955,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 "message-turn-ends-before-registering",
                 "repeat-report-during-message",
                 "running-before-repeat-report",
+                "message-turn-ends-unidentified",
             ):
                 second_resp = await client.post(
                     f"/v1/sessions/{finished_child_id}/events",
@@ -1956,7 +1965,10 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     },
                 )
                 assert second_resp.status_code == 204, second_resp.text
-            await asyncio.wait_for(server_client.wake_seen.wait(), timeout=5.0)
+            untracked = followup == "message-turn-ends-unidentified"
+            expected = ["FIRST_DONE"] if untracked else ["FIRST_DONE", "SECOND_DONE"]
+            if not untracked:
+                await asyncio.wait_for(server_client.wake_seen.wait(), timeout=5.0)
             # No running dispatch stays open for a turn that already reported.
             entry = subagent_work.get_subagent_work(finished_child_id)
             assert entry is not None and (entry.status, entry.delivered) == ("completed", True)
@@ -1972,22 +1984,27 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
         subagent_work._session_inboxes_ref.pop(parent_id, None)
         subagent_work._subagent_recovery_done.discard(parent_id)
 
-    assert session_inbox.qsize() == 2, (
-        f"Expected both completions in the parent inbox, got {session_inbox.qsize()}."
+    assert session_inbox.qsize() == len(expected), (
+        f"Expected {expected} in the parent inbox, got {session_inbox.qsize()} items."
     )
-    outputs = [session_inbox.get_nowait()["output"] for _ in range(2)]
-    assert outputs == ["FIRST_DONE", "SECOND_DONE"]
-    assert len(server_client.wake_posts) == 2, (
-        f"Expected a follow-up wake after the parent turn started, got "
-        f"{len(server_client.wake_posts)} wake posts."
+    outputs = [session_inbox.get_nowait()["output"] for _ in expected]
+    assert outputs == expected
+    assert len(server_client.wake_posts) == len(expected), (
+        f"Expected one wake per completion, got {len(server_client.wake_posts)} wake posts."
     )
-    followup_text = server_client.wake_posts[1]["data"]["content"][0]["text"]
-    title = "followup" if followup == "second-child" else "initial"
-    assert f"sub-agent codex/{title} finished (completed)" in followup_text
-    assert "sys_read_inbox" in followup_text
+    if not untracked:
+        followup_text = server_client.wake_posts[1]["data"]["content"][0]["text"]
+        title = "followup" if followup == "second-child" else "initial"
+        assert f"sub-agent codex/{title} finished (completed)" in followup_text
+        assert "sys_read_inbox" in followup_text
     # The only label writes are dispatch stamps. A message's skips the spawn-tree usage
     # read; a sys_session_send's is main's request.
-    unstamped = ("second-child", "message-to-undelivered-child", "message-to-waiting-child")
+    unstamped = (
+        "second-child",
+        "message-to-undelivered-child",
+        "message-to-waiting-child",
+        "message-turn-ends-unidentified",
+    )
     params = None if followup == "send-beside-refused-message" else {"include_usage": "false"}
     stamps = 0 if followup in unstamped else 1
     assert server_client.patched == [(f"/v1/sessions/{first_child_id}", params)] * stamps
