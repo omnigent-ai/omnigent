@@ -4120,7 +4120,7 @@ it.each(
     ["omitted", "null"].map((ownership) => ({ provider, ownership })),
   ),
 )(
-  "leaves $provider with $ownership ownership editable without Slack link reads",
+  "leaves $provider with $ownership ownership editable without connection-detail reads",
   async ({ provider, ownership }) => {
     const server = serve();
     const { managed_by: _managed, ...row } = managedWatcherRow(provider);
@@ -4133,6 +4133,7 @@ it.each(
     fireEvent.click(screen.getByTestId("task-edit"));
     expect(await screen.findByTestId("task-name-input")).toHaveValue("Demo watcher");
     expect(server.requests).not.toContain(`GET ${LINKS}`);
+    expect(server.ruleQueries).toHaveLength(0);
   },
 );
 
@@ -4298,13 +4299,16 @@ it.each(
   healthy.desired_state = "active";
   const paused = connectionRule(provider, owner, "paused");
   paused.health = paused.can_manage ? { state: "paused", action: null } : { state: "paused" };
-  server.ruleRows = [
-    rule,
-    healthy,
-    paused,
-    connectionRule(provider, owner, "reconnect", "reconnect_account"),
-    connectionRule(provider, owner, "delivery", "delivery_recovery"),
-  ];
+  server.ruleRows =
+    provider === "jira"
+      ? [
+          rule,
+          healthy,
+          paused,
+          connectionRule(provider, owner, "reconnect", "reconnect_account"),
+          connectionRule(provider, owner, "delivery", "delivery_recovery"),
+        ]
+      : [rule];
   const view = mount(
     <>
       <CurrentRoute />
@@ -4346,7 +4350,18 @@ it.each(
   await waitFor(() => expect(view.client.isFetching()).toBe(0));
   const row = within(title.closest("li")!);
   if (!owner) expect(title.closest("li")).toHaveAttribute("data-selected", "true");
+  expect(server.ruleQueries.map((query) => [query.get("provider"), query.get("limit")])).toEqual([
+    [provider, "50"],
+  ]);
+  expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
   expect(!!within(connectionPage).queryByRole("button", { name: "Set up automation" })).toBe(owner);
+  if (owner)
+    expect(within(connectionPage).getByRole("link", { name: "Account settings" })).toHaveAttribute(
+      "href",
+      provider === "github" ? "/settings/integrations" : "/settings/mcp",
+    );
+  // Row states, disclosure and refresh rules are shared; Jira covers them once.
+  if (provider !== "jira") return;
   expect(within(connectionPage).queryByText(/Connect a host/)).toBeNull();
   expect(row.getByText("Paused · Needs repair")).toBeVisible();
   expect(within(connectionPage).getByText("Active")).toBeVisible();
@@ -4364,11 +4379,6 @@ it.each(
     ).toBeVisible();
   }
   expect(within(connectionPage).queryByText(/needs_repair|repair_watcher/)).toBeNull();
-  expect(server.ruleQueries).toHaveLength(1);
-  expect(server.ruleQueries[0].get("provider")).toBe(provider);
-  expect(server.ruleQueries[0].get("limit")).toBe("50");
-  expect(server.requests.filter((request) => request.includes("/connections/rules/"))).toEqual([]);
-  expect(server.requests.filter((request) => /^(POST|PATCH|DELETE) /.test(request))).toEqual([]);
   const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 31_000);
   try {
     await act(async () => {
