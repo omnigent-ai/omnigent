@@ -262,6 +262,7 @@ from omnigent.runner.subagent_work import (
     list_subagent_work,
     mark_subagent_work_started,
     mark_subagent_work_terminal,
+    native_turn_response_id,
     note_message_turn_started,
     note_subagent_child_start_reported,
     note_subagent_child_turn_settled,
@@ -5840,10 +5841,10 @@ def create_runner_app(
         """
         _active_turns[conv_id] = None
         _compaction_stopped_turns.discard(conv_id)
-        note_message_turn_started(conv_id)
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
+        note_message_turn_started(conv_id, _turn_bind_epoch[conv_id])
         _turn_handoff_state[conv_id] = (_turn_bind_epoch[conv_id], False)
         taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
         taken.clear()
@@ -6082,24 +6083,28 @@ def create_runner_app(
                     conv_id,
                     status="failed",
                     output="Error: sub-agent turn failed: runner turn-context desync.",
+                    turn=_turn_bind_epoch.get(conv_id),
                 )
             else:
                 _mark_subagent_terminal_and_wake(
                     conv_id,
                     status="cancelled",
                     output=None,
+                    turn=_turn_bind_epoch.get(conv_id),
                 )
         elif error is not None:
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 status="failed",
                 output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
+                turn=_turn_bind_epoch.get(conv_id),
             )
         elif not _is_native_harness(conv_id) and not has_buffered:
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 status="completed",
                 output=_extract_last_assistant_text(conv_id),
+                turn=_turn_bind_epoch.get(conv_id),
             )
         elif _is_native_harness(conv_id):
             # A clean native turn end acknowledges prompt submission, so the
@@ -7202,6 +7207,7 @@ def create_runner_app(
         only_if_work_id: str | None = None,
         confirmed_completion: bool = False,
         confirmed_cancellation: bool = False,
+        turn: int | str | None = None,
     ) -> _SubagentDeliveryAck:
         ack = mark_subagent_work_terminal(
             child_session_id,
@@ -7219,6 +7225,7 @@ def create_runner_app(
                 child_session_id,
                 ack,
                 status=status,
+                turn=turn,
                 replay=functools.partial(
                     _mark_subagent_terminal_and_wake,
                     child_session_id,
@@ -10469,6 +10476,11 @@ def create_runner_app(
             delivery_ack: _SubagentDeliveryAck | None = None
             recovered_entry: _SubagentWorkEntry | None = None
             terminal_status = None
+            edge_turn = (
+                native_turn_response_id(data.get("response_id"))
+                if isinstance(data, dict)
+                else None
+            )
             if status in ("idle", "failed"):
                 recovered_entry = get_subagent_work(conversation_id)
                 turn_outcome = data.get("turn_outcome") if isinstance(data, dict) else None
@@ -10517,7 +10529,7 @@ def create_runner_app(
                         for queued in retained:
                             queue.put_nowait(queued)
                 if status in ("running", "waiting"):
-                    note_message_turn_started(conversation_id)
+                    note_message_turn_started(conversation_id, edge_turn)
                     note_subagent_child_start_reported(
                         conversation_id,
                         response_id=data.get("response_id")
@@ -10578,6 +10590,7 @@ def create_runner_app(
                     output=output if output is not None else "",
                     confirmed_completion=terminal_status == "completed",
                     confirmed_cancellation=terminal_status == "cancelled",
+                    turn=edge_turn,
                 )
             elif ambiguous_idle:
                 # This harness's forwarder marks genuine turn completions
@@ -10620,6 +10633,7 @@ def create_runner_app(
                         status="completed",
                         output=output if output is not None else "",
                         confirmed_completion=turn_completed is True,
+                        turn=edge_turn,
                     )
                 elif status == "failed":
                     _native_interrupt_runner.clear_pending_interrupt(conversation_id)
@@ -10627,6 +10641,7 @@ def create_runner_app(
                         conversation_id,
                         status="failed",
                         output=output or "Error: native sub-agent turn failed",
+                        turn=edge_turn,
                     )
             if delivery_ack is not None:
                 if (

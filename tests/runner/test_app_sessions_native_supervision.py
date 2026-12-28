@@ -1675,6 +1675,7 @@ class _ChildTurnHarnessClient(_BlockingHarnessClient):
         "message-retried-past-turn-end",
         "message-turn-ends-before-registering",
         "repeat-report-during-message",
+        "running-before-repeat-report",
         "message-beside-refused-message",
         "send-beside-refused-message",
         "refused-message",
@@ -1868,8 +1869,9 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     # Another sender's turn ends while the message is in flight, which is
                     # then refused: that report stays dropped and nothing is written.
                     held_send = await hold_next_message(refuse=True)
-                    await post_child_status({"status": "running"})
-                    await post_child_status({"status": "idle", "output": "OTHER_DONE"})
+                    other = {"response_id": "codex_turn_other"}
+                    await post_child_status({"status": "running", **other})
+                    await post_child_status({"status": "idle", "output": "OTHER_DONE", **other})
                     held_release.set()
                     assert (await held_send)["delivery"] == "refused"
                     assert server_client.patched == []
@@ -1880,18 +1882,23 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         "unconfirmed"
                     )
                     assert server_client.patched == []
-                if followup in (
-                    "message-turn-ends-before-registering",
-                    "repeat-report-during-message",
-                ):
+                repeats = ("repeat-report-during-message", "running-before-repeat-report")
+                if followup in ("message-turn-ends-before-registering", *repeats):
                     # The message's turn runs and ends before the message is accepted.
                     held_send = await hold_next_message(refuse=False)
-                    if followup == "repeat-report-during-message":
+                    if followup in repeats:
                         # The delivered turn's report is repeated, as a retry would, before
-                        # the message's native turn runs.
-                        await finish_first_turn()
-                        await post_child_status({"status": "running"})
-                        await post_child_status({"status": "idle", "output": "SECOND_DONE"})
+                        # or after the message's native turn starts.
+                        turn = {"response_id": "codex_turn_2"}
+                        previous = {"status": "idle", "output": "FIRST_DONE"}
+                        if followup == "repeat-report-during-message":
+                            await post_child_status(previous)
+                        await post_child_status({"status": "running", **turn})
+                        if followup == "running-before-repeat-report":
+                            await post_child_status({**previous, "response_id": "codex_turn_1"})
+                        await post_child_status(
+                            {"status": "idle", "output": "SECOND_DONE", **turn}
+                        )
                     else:
                         # The message starts an SDK turn in the child.
                         sdk_resp = await client.post(
@@ -1939,6 +1946,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
             elif followup not in (
                 "message-turn-ends-before-registering",
                 "repeat-report-during-message",
+                "running-before-repeat-report",
             ):
                 second_resp = await client.post(
                     f"/v1/sessions/{finished_child_id}/events",

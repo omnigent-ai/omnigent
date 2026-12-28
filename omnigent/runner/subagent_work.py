@@ -388,13 +388,14 @@ class MessageSendHold:
     A ``sys_session_message`` send to an own child whose answer is pending.
 
     :param start_work_id: The child's dispatch when the send began, if any.
-    :param turn_started: Whether a turn of the child began since the send began.
+    :param turns: Turns of the child begun since the send began: a runner turn's epoch,
+        or a native edge's response id.
     :param status: Terminal status of the held report, if one arrived.
     :param replay: Re-delivers the held report once a dispatch can take it.
     """
 
     start_work_id: str | None
-    turn_started: bool = False
+    turns: set[int | str] = dataclasses.field(default_factory=set)
     status: str | None = None
     replay: Callable[[], object] | None = None
 
@@ -411,10 +412,12 @@ def begin_message_send_hold(child_session_id: str) -> MessageSendHold:
     return hold
 
 
-def note_message_turn_started(child_session_id: str) -> None:
-    """Record that a turn of the child began while its message sends are in flight."""
+def note_message_turn_started(child_session_id: str, turn: int | str | None) -> None:
+    """Record a turn of the child that began while its message sends are in flight."""
+    if turn is None:
+        return
     for hold in _message_send_holds.get(child_session_id, ()):
-        hold.turn_started = True
+        hold.turns.add(turn)
 
 
 def end_message_send_hold(child_session_id: str, hold: MessageSendHold) -> None:
@@ -427,13 +430,18 @@ def end_message_send_hold(child_session_id: str, hold: MessageSendHold) -> None:
 
 
 def hold_dropped_turn_report(
-    child_session_id: str, ack: _SubagentDeliveryAck, *, status: str, replay: Callable[[], object]
+    child_session_id: str,
+    ack: _SubagentDeliveryAck,
+    *,
+    status: str,
+    turn: int | str | None,
+    replay: Callable[[], object],
 ) -> None:
     """
-    Keep a report the registry dropped for the first message send whose turn has begun.
+    Keep a report the registry dropped for the first message send that saw its turn begin.
 
-    A send that saw no turn begin leaves the report dropped, as a repeat of one already
-    delivered is.
+    A report of any other turn, or one naming no turn, stays dropped, as a repeat of one
+    already delivered is.
     """
     if ack.delivered_now or ack.reason not in (
         _SUBAGENT_DELIVERY_UNTRACKED,
@@ -441,7 +449,7 @@ def hold_dropped_turn_report(
     ):
         return
     for hold in _message_send_holds.get(child_session_id, ()):
-        if not hold.turn_started:
+        if turn not in hold.turns:
             continue
         # ``failed`` outranks a held ``completed``, as on a live entry.
         if hold.replay is None or (hold.status == "completed" and status == "failed"):
@@ -562,12 +570,18 @@ def finish_subagent_child_acceptance(request: _ChildAcceptanceRequest) -> None:
     request.unidentified_settlement_work_ids.clear()
 
 
+def native_turn_response_id(response_id: object) -> str | None:
+    """Return a native status edge's response id when it names one turn, else ``None``."""
+    if not isinstance(response_id, str) or not response_id.startswith("codex_"):
+        return None
+    return response_id if response_id != "codex_" else None
+
+
 def note_subagent_child_start_reported(
     child_session_id: str, *, response_id: str | None = None
 ) -> None:
     """Record real native start evidence, retaining its existing response identity."""
-    if not response_id or not response_id.startswith("codex_") or response_id == "codex_":
-        response_id = None
+    response_id = native_turn_response_id(response_id)
     _children_reporting_start[child_session_id] = response_id
     for request in _pending_child_acceptances.get(child_session_id, ()):
         if response_id is not None:
@@ -595,8 +609,7 @@ def note_subagent_child_turn_settled(
     child_session_id: str, *, response_id: str | None = None
 ) -> None:
     """Settle only matching evidence; stale receipts live no longer than pending requests."""
-    if not response_id or not response_id.startswith("codex_") or response_id == "codex_":
-        response_id = None
+    response_id = native_turn_response_id(response_id)
     entry = _subagent_work_by_child.get(child_session_id)
     for request in _pending_child_acceptances.get(child_session_id, ()):
         if response_id is None:
