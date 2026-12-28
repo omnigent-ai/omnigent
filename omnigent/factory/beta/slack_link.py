@@ -934,7 +934,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         owner=caller.user_id,
                         actor=caller.user_id,
                         snapshot=previous,
-                        teardown=True,
+                        sandbox=previous,
                         retry="Unlink",
                     )
                 # Slow retirement can outlive the hold; never release a newer association.

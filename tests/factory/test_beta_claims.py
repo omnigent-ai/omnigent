@@ -347,16 +347,11 @@ def test_displaced_watcher_cleanup_deletes_only_its_generated_watcher(
 
 # Guards the sweep's switches on the shared retire step, which a reviewer can misread among
 # its flags: bounded passes, the sandbox stops and the audit actor.
-@pytest.mark.parametrize("displaced, pages, stops", [(False, 0, 2), (False, 3, 1), (True, 3, 0)])
+@pytest.mark.parametrize("displaced, pages", [(False, 0), (False, 3), (True, 3)])
 def test_a_deleted_projects_sweep_retires_its_watcher_over_resumable_passes(
-    store: SqlAlchemyBetaFactoryStore,
-    project: str,
-    db_uri: str,
-    displaced: bool,
-    pages: int,
-    stops: int,
+    store: SqlAlchemyBetaFactoryStore, project: str, db_uri: str, displaced: bool, pages: int
 ) -> None:
-    """A pass purges one history page; a live current watcher's sandbox stops around its delete."""
+    """A pass purges one history page; only a live current watcher's sandbox stops, once."""
     from omnigent.factory.beta.slack_manager import pending_manager_retirement
 
     owner, binding, watcher = "owner@example.com", uuid.uuid4().hex, uuid.uuid4().hex
@@ -406,7 +401,7 @@ def test_a_deleted_projects_sweep_retires_its_watcher_over_resumable_passes(
     assert 2 <= pending < 6 if pages else pending == 0
     assert tasks.get(watcher) is None
     # Later passes find the watcher deleted and leave its sandbox alone.
-    assert stopped == [watcher] * stops
+    assert stopped == ([] if displaced else [watcher])
     today = day_of(store.now())
     events = store.read_events(project, "slack_audit", first_day=today, last_day=today).items
     # The sweep's own stop names no actor; the displaced cleanup names the owner.

@@ -580,6 +580,11 @@ def stop_manager(
     return "manager_removed" if grants_done else "manager_removed_grant_cleanup_failed"
 
 
+def _removal_failed(provider: ConnectionProvider, retry: str) -> OmnigentError:
+    message = f"Could not remove the {provider.name} manager; retry {retry}"
+    return OmnigentError(message, code=ErrorCode.CONFLICT)
+
+
 def retire_watcher(
     factory: FactoryRuntime,
     tasks: ScheduledTaskStore,
@@ -590,21 +595,22 @@ def retire_watcher(
     owner: str | None,
     actor: str | None,
     snapshot: ScheduledTask | None,
-    teardown: bool,
+    sandbox: ScheduledTask | None,
     bounded: bool = False,
     defer_history: bool = False,
     retry: str = "cleanup",
 ) -> RetirementAction:
     """Stop a watcher's sandbox, delete its task and audit it, then stop the sandbox again.
 
-    *bounded* is a retention pass's step: its errors propagate, so the next pass resumes it.
+    *sandbox* is the task row whose sandbox is stopped, or None to leave the sandbox alone.
+    *bounded* is a retention pass's step. Its errors propagate so the next pass resumes it,
+    and it stops the sandbox only once, keeping its cleanup lease off a second blocking stop.
     *defer_history* cleans up in bounded steps and leaves the run history to the scheduler.
     """
     provider = document_provider(kind, document)
     assert provider is not None
     project_id, connection_id = target
     task_id = document["manager_task_id"]
-    sandbox = snapshot if teardown else None
     if sandbox is not None:
         teardown_watcher_sandbox(factory, sandbox, document, target, provider)
     action: RetirementAction
@@ -642,11 +648,8 @@ def retire_watcher(
         manager_task_id=task_id,
     )
     if action == "manager_removal_failed":
-        raise OmnigentError(
-            f"Could not remove the {provider.name} manager; retry {retry}",
-            code=ErrorCode.CONFLICT,
-        )
-    if sandbox is not None:
+        raise _removal_failed(provider, retry)
+    if sandbox is not None and not bounded:
         # Again once the watcher is gone: a first start that registered in between
         # saw it still present. A failed stop here is not retried.
         try:
@@ -721,7 +724,7 @@ def cleanup_pending_manager(
         owner=actor,
         actor=actor,
         snapshot=snapshot,
-        teardown=False,
+        sandbox=None,
         bounded=bounded,
     )
     if action in ("manager_removed", "manager_reference_cleared"):
@@ -744,9 +747,7 @@ def cleanup_pending_manager(
                 raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT)
             payload[PENDING_MANAGER_RETIREMENT] = None
     else:
-        raise OmnigentError(
-            f"Could not remove the {provider.name} manager; retry cleanup", code=ErrorCode.CONFLICT
-        )
+        raise _removal_failed(provider, "cleanup")
     return action
 
 
@@ -1206,7 +1207,8 @@ def repair_sandbox_manager(
                     owner=project.user_id,
                     actor=project.user_id,
                     snapshot=tasks.get(task_id),
-                    teardown=True,
+                    # The row checked above, so its sandbox stops even if the row is purged.
+                    sandbox=task,
                     defer_history=True,
                     retry="Repair",
                 )
@@ -1514,6 +1516,8 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                 if tasks is None:
                     raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
                 snapshot = tasks.get(doc.payload["manager_task_id"])
+                # A retried pass finds the watcher retired and its teardown already run.
+                live = snapshot if snapshot is not None and snapshot.state != "deleted" else None
                 try:
                     retire_watcher(
                         factory,
@@ -1524,8 +1528,7 @@ def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> N
                         owner=owner,
                         actor=None,
                         snapshot=snapshot,
-                        # A retried pass finds the watcher retired and its teardown already run.
-                        teardown=snapshot is not None and snapshot.state != "deleted",
+                        sandbox=live,
                         bounded=True,
                     )
                 except _TeardownFailed:
