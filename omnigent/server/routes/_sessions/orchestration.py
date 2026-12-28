@@ -10670,17 +10670,20 @@ _RUNNER_REFUSAL_GUIDANCE: dict[str, tuple[str, str]] = {
 }
 
 
-def _runner_reject_code_and_detail(response: httpx.Response) -> tuple[str | None, str | None]:
+def _runner_reject_reason(response: httpx.Response) -> tuple[str | None, str]:
     """
-    Read the code and detail from a runner's refusal of a forwarded event.
+    Read a runner's refusal of a forwarded event: its code and user-visible detail.
 
-    Runner errors carry a flat code/detail pair or a nested error object.
-    Tolerates response fakes that expose only ``status_code``, since those
-    stand in for the runner across the tests.
+    Runner errors carry a flat code/detail pair or a nested error object. A
+    proxy or an unhandled path can return any shape, so the detail falls back to
+    a body preview and finally to the bare status code — the caller needs a
+    non-empty message either way. Tolerates response fakes that expose only
+    ``status_code``, since those stand in for the runner across the tests.
 
     :param response: The runner's 4xx/5xx response to the forwarded event.
-    :returns: ``(code, detail)``, each ``None`` when absent, e.g.
-        ``("harness_spawn_failed", "harness spawn failed (see runner log)")``.
+    :returns: The runner's error code (``None`` when absent) and a one-line
+        detail, e.g. ``("harness_spawn_failed",
+        "harness_spawn_failed: harness spawn failed (see runner log)")``.
     """
     detail: str | None = None
     code: str | None = None
@@ -10695,28 +10698,12 @@ def _runner_reject_code_and_detail(response: httpx.Response) -> tuple[str | None
             raw_code = raw_code.get("code")
         detail = raw_detail.strip() if isinstance(raw_detail, str) and raw_detail.strip() else None
         code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else None
-    return code, detail
-
-
-def _runner_reject_detail(response: httpx.Response) -> str:
-    """
-    Describe a runner's refusal of a forwarded event, for the user-visible error.
-
-    A proxy or an unhandled path can return any shape, so this falls back to a
-    body preview and finally to the bare status code — the caller needs a
-    non-empty message either way.
-
-    :param response: The runner's 4xx/5xx response to the forwarded event.
-    :returns: A one-line detail, e.g.
-        ``"harness_spawn_failed: harness spawn failed (see runner log)"``.
-    """
-    code, detail = _runner_reject_code_and_detail(response)
     if detail is None and code is not None:
-        return code
+        return code, code
     if detail is None:
         body = getattr(response, "text", "") or ""
-        return body.strip()[:200] or f"runner returned status {response.status_code}"
-    return f"{code}: {detail}" if code else detail
+        return None, body.strip()[:200] or f"runner returned status {response.status_code}"
+    return code, f"{code}: {detail}" if code else detail
 
 
 async def _record_turn_actor(
@@ -11324,7 +11311,7 @@ async def _forward_event_to_runner(
             # SSE-only and would vanish on reload. Not strictly terminal — the
             # item stays persisted, so a later reconnect can still replay it as
             # a recovery turn.
-            _reject_detail = _runner_reject_detail(_forward_resp)
+            _reject_code, _reject_detail = _runner_reject_reason(_forward_resp)
             _logger.warning(
                 "Runner rejected forwarded event for session=%s status=%s detail=%s",
                 session_id,
@@ -11337,7 +11324,6 @@ async def _forward_event_to_runner(
                     detail=_reject_detail,
                 ),
             )
-            _reject_code, _ = _runner_reject_code_and_detail(_forward_resp)
             _reject_title, _reject_remediation = _RUNNER_REFUSAL_GUIDANCE.get(
                 _reject_code or "", (None, None)
             )
@@ -20045,7 +20031,7 @@ __all__ = [
     "_resolve_elicitation",
     "_run_managed_launch",
     "_run_managed_wake",
-    "_runner_reject_detail",
+    "_runner_reject_reason",
     "_schedule_deferred_elicitation_clear",
     "_spawn_archive_stop",
     "_spawn_native_approval_popup_forward",

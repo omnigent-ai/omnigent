@@ -2130,14 +2130,22 @@ describe("chatStore — delivered-but-unacked send", () => {
   }
 
   it.each([
-    ["before", true],
-    ["after", false],
+    ["before", "idle", true, false],
+    ["after", "idle", false, false],
+    ["before", "streaming", true, true],
+    ["after", "streaming", false, true],
   ])(
-    "shows a runner's refusal once when its failed status arrives %s the POST answer",
-    async (_order, statusBeforeAnswer) => {
+    "shows a runner's refusal once when its failed status arrives %s the POST answer (%s)",
+    async (_order, _turn, statusBeforeAnswer, midTurn) => {
       useChatStore.setState({
         conversationId: "conv_existing",
         abortController: new AbortController(),
+        ...(midTurn
+          ? {
+              status: "streaming" as const,
+              activeResponse: { responseId: "resp_in_flight", state: "streaming", error: null },
+            }
+          : {}),
       });
       const publishRefusal = refuseSends(statusBeforeAnswer);
 

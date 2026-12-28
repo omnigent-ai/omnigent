@@ -1220,7 +1220,6 @@ def test_compaction_model_failure_code_survives_its_budget_text() -> None:
         ("terminal_launch_failed", "couldn't be started"),
         ("runner_error", "setting up the turn"),
         ("runner_disconnected", "host dropped"),
-        ("runner_rejected_event", "refused the message"),
         ("connection_error", "connection"),
         ("context_length_exceeded", "context window"),
         ("rate_limit_exceeded", "You can retry this turn"),

@@ -15530,13 +15530,19 @@ async def test_message_forward_failure_surfaces_runner_unavailable(
 
 
 @pytest.mark.parametrize(
-    ("runner_code", "runner_detail", "expected_title"),
+    ("runner_code", "runner_detail", "expected_guidance"),
     [
-        ("harness_spawn_failed", "harness spawn failed (see runner log)", None),
+        ("harness_spawn_failed", "harness spawn failed (see runner log)", {}),
         (
             "runner_credentials_unavailable",
             "Host credential service could not supply workspace credentials.",
-            "The host couldn't get workspace credentials, so this turn didn't start.",
+            {
+                "title": "The host couldn't get workspace credentials, so this turn didn't start.",
+                "remediation": (
+                    "Check the host's workspace sign-in, then send the message again. "
+                    "If it keeps failing, restart the host."
+                ),
+            },
         ),
     ],
     ids=["harness_spawn_failed", "credentials_unavailable"],
@@ -15546,7 +15552,7 @@ async def test_message_forward_rejection_surfaces_failed_with_reason(
     monkeypatch: pytest.MonkeyPatch,
     runner_code: str,
     runner_detail: str,
-    expected_title: str | None,
+    expected_guidance: dict[str, str],
 ) -> None:
     """
     A runner that *rejects* the forward fails the session with the reason.
@@ -15593,12 +15599,13 @@ async def test_message_forward_rejection_surfaces_failed_with_reason(
         assert last_error is not None, f"expected a persisted last_task_error, got {snap}"
         assert last_error["code"] == "runner_rejected_event", last_error
         assert last_error["message"] == f"{runner_code}: {runner_detail}", last_error
-        assert last_error.get("title") == expected_title, last_error
-        recorded = {"code": "runner_rejected_event", "message": last_error["message"]}
-        if expected_title is not None:
-            recorded["title"] = expected_title
-            recorded["remediation"] = last_error["remediation"]
-        assert answered["session_error"] == recorded, answered
+        assert last_error.get("title") == expected_guidance.get("title"), last_error
+        assert last_error.get("remediation") == expected_guidance.get("remediation"), last_error
+        assert answered["session_error"] == {
+            "code": "runner_rejected_event",
+            "message": last_error["message"],
+            **expected_guidance,
+        }, answered
 
 
 async def test_create_child_session_duplicate_title_returns_409(

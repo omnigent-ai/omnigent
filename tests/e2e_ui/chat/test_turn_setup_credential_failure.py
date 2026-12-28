@@ -36,6 +36,7 @@ _ERROR_PILL = '[data-testid="error-pill"][data-level="error"]'
 _TURN_TIMEOUT_MS = 90_000
 _GENERIC_HEADLINE = "Something went wrong"
 _RUNNER_DISCONNECTED = "The session's runner isn't connected to the server."
+_CREDENTIAL_HEADLINE = "The host couldn't get workspace credentials, so this turn didn't start."
 
 _AGENT_YAML = """\
 spec_version: 1
@@ -152,6 +153,7 @@ def run_scripted_turn(page: Page, mock_url: str) -> dict[str, object]:
         pills.nth(index).get_by_test_id("error-headline").inner_text()
         for index in range(pills_before, pills.count())
     ]
+    resume_actions = page.get_by_role("button", name="Resume session").count()
     expander = new_pill.locator('button[aria-expanded="false"]')
     if expander.count() > 0:
         expander.first.click()
@@ -163,7 +165,12 @@ def run_scripted_turn(page: Page, mock_url: str) -> dict[str, object]:
     except (AssertionError, PlaywrightTimeoutError):
         message = ""
     hold_for_recording(page, 5_000)
-    return {"headline": headline, "message": message, "headlines": headlines}
+    return {
+        "headline": headline,
+        "message": message,
+        "headlines": headlines,
+        "resume_actions": resume_actions,
+    }
 
 
 def save_observation(
@@ -215,5 +222,8 @@ def test_credential_outage_names_cause_and_recovers(
     assert _RUNNER_DISCONNECTED not in outage["headlines"], (
         f"an online runner's credential refusal is shown as a disconnected runner: {outage}"
     )
+    assert outage["headlines"] == [_CREDENTIAL_HEADLINE], f"expected one credential card: {outage}"
+    assert "workspace sign-in" in str(outage["message"]), f"the card names no next step: {outage}"
+    assert outage["resume_actions"] == 0, f"the credential card offers Resume session: {outage}"
     assert "reply" in warm, f"a session that needed no new credentials failed: {warm}"
     assert "reply" in recovered, f"turn did not recover once credentials returned: {recovered}"

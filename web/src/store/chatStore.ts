@@ -3785,7 +3785,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       posting = true;
       const postResult = await withStillSendingMark(sessionId, tempId, () => {
         sandboxStatusAtPost = conversationRegistry.peek(sessionId)?.getState().sandboxStatus;
-        blocksAtPost = (setterForState(sessionId) ?? get()).blocks;
+        blocksAtPost = setterForState(sessionId)?.blocks ?? null;
         const post = postEvent(
           sessionId,
           {
@@ -4236,7 +4236,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         deliveredDespiteFailure ||
         parked !== null ||
         (failure.recorded !== undefined &&
-          statusShowedRefusal(failGet().blocks, blocksAtPost, failure.recorded))
+          statusShowedRefusal(failTarget, blocksAtPost, failure.recorded))
           ? null
           : {
               ...makeClientErrorBlock(message, code),
@@ -11397,7 +11397,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           s.blocks.some(
             (block) =>
               block.type === "error" &&
-              block.ctx.responseId === statusResponseId &&
+              (block.ctx.responseId === statusResponseId ||
+                // A refused send's own card, shown before a status edge that names no response.
+                (!event.responseId && block.ctx.responseId === "" && !block.fromSessionStatus)) &&
               block.code === statusError.code &&
               block.message === statusError.message,
           );
@@ -12391,17 +12393,20 @@ function failUnavailableStream(
  * was out: the server publishes the failure before it answers the POST.
  */
 function statusShowedRefusal(
-  blocks: readonly AnyBlock[],
+  conversationId: string | null,
   blocksAtPost: readonly AnyBlock[] | null,
   refusal: { code: string; message: string },
 ): boolean {
-  return blocks.some(
-    (block) =>
-      block.type === "error" &&
-      block.fromSessionStatus === true &&
-      block.code === refusal.code &&
-      block.message === refusal.message &&
-      !(blocksAtPost?.includes(block) ?? false),
+  const blocks = conversationId === null ? undefined : setterForState(conversationId)?.blocks;
+  return (
+    blocks?.some(
+      (block) =>
+        block.type === "error" &&
+        block.fromSessionStatus === true &&
+        block.code === refusal.code &&
+        block.message === refusal.message &&
+        !(blocksAtPost?.includes(block) ?? false),
+    ) ?? false
   );
 }
 

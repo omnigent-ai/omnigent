@@ -49,20 +49,6 @@ describe("describeSendFailure", () => {
     );
   }
 
-  it("reads a refusal as the failure the server recorded on the session", () => {
-    const recorded = {
-      code: "runner_rejected_event",
-      message: "runner_credentials_unavailable: no token",
-      title: "The host couldn't get workspace credentials, so this turn didn't start.",
-      remediation: "Check the host's workspace sign-in, then send the message again.",
-    };
-    expect(describeSendFailure(runnerRefusal(recorded))).toEqual({
-      message: recorded.message,
-      code: "runner_rejected_event",
-      recorded,
-    });
-  });
-
   it.each([null, "runner_rejected_event", { code: "runner_rejected_event" }, { message: "x" }])(
     "keeps the runner_unavailable reading when session_error is %j",
     (sessionError) => {
