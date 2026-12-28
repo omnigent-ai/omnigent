@@ -22,12 +22,14 @@ from pathlib import Path
 
 import cachetools
 
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
 )
 
 _latest: dict[str, str] = {}
+_latest_sdk: dict[str, str] = {}
 _latest_skills: dict[str, frozenset[str]] = {}
 _given: dict[str, str | None] = {}
 # Marks a session whose last delivery attempt failed, so the next turn always retries.
@@ -44,6 +46,22 @@ def remember_session_instructions(session_id: str, text: str | None) -> None:
     if text is None:
         return
     _latest[session_id] = text
+
+
+def remember_sdk_session_instructions(
+    session_id: str, text: str | None, *, session_instructions: str | None
+) -> None:
+    """Save the part of the init's *session_instructions* that claude-sdk adds.
+
+    It changes only with the whole text: an envelope without *session_instructions*
+    keeps it, and one with them but without *text*, as from an older server, clears it.
+    """
+    if session_instructions is None:
+        return
+    if text:
+        _latest_sdk[session_id] = text
+    else:
+        _latest_sdk.pop(session_id, None)
 
 
 def remember_session_skills(session_id: str, names: list[str] | None) -> None:
@@ -63,6 +81,7 @@ def remember_session_skills(session_id: str, names: list[str] | None) -> None:
 def forget_session_instructions(session_id: str) -> None:
     """Remove the saved text and skills of a deleted session."""
     _latest.pop(session_id, None)
+    _latest_sdk.pop(session_id, None)
     _latest_skills.pop(session_id, None)
     _given.pop(session_id, None)
     _pending.pop(session_id, None)
@@ -71,6 +90,17 @@ def forget_session_instructions(session_id: str) -> None:
 def latest_session_instructions(session_id: str) -> str | None:
     """Return the saved text that each native launch of *session_id* adds, or ``None``."""
     return _latest.get(session_id) or None
+
+
+def claude_sdk_session_instructions(harness: str | None, session_id: str) -> tuple[str, ...]:
+    """The saved text a claude-sdk session adds to its instructions, read as its client starts.
+
+    Other harnesses get none here; native launches add the whole saved text themselves.
+    """
+    if canonicalize_harness(harness) != "claude-sdk":
+        return ()
+    text = _latest_sdk.get(session_id)
+    return (text,) if text else ()
 
 
 def latest_session_skills(session_id: str) -> frozenset[str]:
