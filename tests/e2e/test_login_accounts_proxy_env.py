@@ -157,6 +157,8 @@ def test_login_detects_accounts_auth_despite_proxy_env(
     env = {**os.environ}
     env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{env.get('PYTHONPATH', '')}"
     env["HOME"] = str(home)
+    env["OMNIGENT_CONFIG_HOME"] = str(home / "config")
+    env["OMNIGENT_DATA_DIR"] = str(home / "data")
     env["TERM"] = "xterm"
     for var in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"):
         env.pop(var, None)
@@ -187,3 +189,90 @@ def test_login_detects_accounts_auth_despite_proxy_env(
     finally:
         child.close(force=True)
     assert child.exitstatus == 0
+
+
+def _run_login_without_terminal(
+    server: str, tmp_path: Path, args: list[str], extra_env: dict[str, str], stdin: str | None
+) -> dict[str, str]:
+    """Run ``omnigent login`` in its own session with no PTY and return its environment.
+
+    Config, data and home all live under ``tmp_path``, so a successful login
+    cannot change the default server of whoever runs the test.
+    """
+    env = {**os.environ}
+    env["PYTHONPATH"] = f"{_REPO_ROOT}{os.pathsep}{env.get('PYTHONPATH', '')}"
+    for var in ("OMNIGENT_LOGIN_USERNAME", "OMNIGENT_LOGIN_PASSWORD"):
+        env.pop(var, None)
+    for var, name in (
+        ("HOME", "home"),
+        ("OMNIGENT_CONFIG_HOME", "config"),
+        ("OMNIGENT_DATA_DIR", "data"),
+    ):
+        path = tmp_path / name
+        path.mkdir()
+        env[var] = str(path)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "omnigent.cli", "login", *args, server],
+        env={**env, **extra_env},
+        cwd=str(_REPO_ROOT),
+        input=stdin,
+        stdin=None if stdin is not None else subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=_LOGIN_TIMEOUT_S,
+        start_new_session=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"Logged in as {_ADMIN_USERNAME}" in result.stdout
+    return env
+
+
+def _assert_stored_token_is_accepted(server: str, env: dict[str, str]) -> None:
+    """The token ``login`` stored must authenticate as the admin against the server."""
+    script = "import sys; from omnigent.cli_auth import load_token; print(load_token(sys.argv[1]))"
+    stored = subprocess.run(
+        [sys.executable, "-c", script, server],
+        env=env,
+        cwd=str(_REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=_LOGIN_TIMEOUT_S,
+        check=True,
+    )
+    me = httpx.get(
+        f"{server}/v1/me",
+        headers={"Authorization": f"Bearer {stored.stdout.strip()}"},
+        timeout=10,
+        trust_env=False,
+    )
+    assert me.status_code == 200, me.text
+    assert me.json()["user_id"] == _ADMIN_USERNAME
+
+
+def test_login_with_password_on_stdin_needs_no_terminal(
+    accounts_server: str, tmp_path: Path
+) -> None:
+    """``--username`` + ``--password-stdin`` store a token the server accepts."""
+    env = _run_login_without_terminal(
+        accounts_server,
+        tmp_path,
+        ["--username", _ADMIN_USERNAME, "--password-stdin"],
+        {},
+        stdin=_ADMIN_PASSWORD + "\n",
+    )
+    _assert_stored_token_is_accepted(accounts_server, env)
+
+
+def test_login_with_credentials_in_environment_needs_no_stdin(
+    accounts_server: str, tmp_path: Path
+) -> None:
+    """``OMNIGENT_LOGIN_USERNAME`` + ``OMNIGENT_LOGIN_PASSWORD`` work with stdin closed."""
+    env = _run_login_without_terminal(
+        accounts_server,
+        tmp_path,
+        [],
+        {"OMNIGENT_LOGIN_USERNAME": _ADMIN_USERNAME, "OMNIGENT_LOGIN_PASSWORD": _ADMIN_PASSWORD},
+        stdin=None,
+    )
+    _assert_stored_token_is_accepted(accounts_server, env)
