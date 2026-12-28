@@ -175,11 +175,10 @@ def sandbox() -> None:
     Provider notes:
       modal    Sandboxes live at most 24 hours (platform cap). Needs
                `pip install 'omnigent[modal]'` + `modal token new`.
-      daytona  No lifetime cap (idle auto-stop is disabled). Needs
+      daytona  Runs on Daytona v2. Sandboxes stop (keeping their disk)
+               24 hours after `create` or the last `connect`;
+               `connect` starts a stopped sandbox. Needs
                `pip install 'omnigent[daytona]'` + DAYTONA_API_KEY.
-               Tier 1/2 orgs only reach allowlisted domains, so
-               `connect` needs an allowlisted --server (see
-               deploy/daytona/README.md).
       islo     Uses the built-in HTTP client. Needs ISLO_API_KEY
                (and optionally ISLO_BASE_URL for non-default API
                endpoints).

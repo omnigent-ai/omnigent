@@ -21,11 +21,14 @@ from omnigent.planes.api import (
     PLANE_TOKEN_HEADER,
     ROLE_DELEGATION_HEADER,
     ROLE_SESSION_PATH,
+    SESSION_PROMPT_ANSWER_PATH,
     TICKET_WRITE_HEADER,
     TICKET_WRITE_PATH,
     PlaneError,
     RoleSessionRequest,
     SessionEventsRequest,
+    SessionPromptAnswerReply,
+    SessionPromptAnswerRequest,
     TicketActivityRequest,
     TicketCommentRequest,
     TicketCreateRequest,
@@ -131,6 +134,31 @@ def _create_internal_app(
 def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
     """Build the private app explicitly; do not mount it on the public app."""
     app = _create_internal_app(session_app, auth=auth, disabled_is_gone=True)
+
+    @app.post(SESSION_PROMPT_ANSWER_PATH)
+    async def answer_prompt(body: SessionPromptAnswerRequest) -> Any:
+        from omnigent.planes.inprocess import InProcessTurnDelivery
+
+        with workspace_scope(body.workspace_id):
+            try:
+                return await InProcessTurnDelivery(
+                    session_app, session_inputs(session_app)
+                ).answer_prompt(body)
+            except WrongReplicaError:
+                return SessionPromptAnswerReply(outcome="unsupported")
+            except OmnigentError as exc:
+                if exc.code in (ErrorCode.FORBIDDEN, ErrorCode.NOT_FOUND):
+                    return _error(403, "forbidden", exc.message)
+                if exc.code == ErrorCode.INVALID_INPUT:
+                    return _error(422, "invalid", exc.message, delivery_refused=True)
+                return _error(
+                    503, "unavailable", "Prompt answer is unavailable", delivery_refused=True
+                )
+            except Exception:
+                _logger.exception("Prompt answer failed before delivery")
+                return _error(
+                    503, "unavailable", "Prompt answer is unavailable", delivery_refused=True
+                )
 
     @app.post("/internal/v1/sessions/{session_id}/turns")
     async def turn(session_id: str, body: TurnDeliveryRequest) -> Any:

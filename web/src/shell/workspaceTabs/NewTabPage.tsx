@@ -11,6 +11,7 @@ import {
   GitPullRequestIcon,
   ListChecksIcon,
   GlobeIcon,
+  MonitorPlayIcon,
   PanelsTopLeftIcon,
   MessageSquarePlusIcon,
   SquareTerminalIcon,
@@ -44,6 +45,7 @@ const ICONS: Record<string, LucideIcon> = {
   tasks: ListChecksIcon,
   "side-chat": MessageSquarePlusIcon,
   browser: GlobeIcon,
+  "chrome-browser": MonitorPlayIcon,
   search: TextSearchIcon,
   space: PanelsTopLeftIcon,
 };
