@@ -127,6 +127,7 @@ const SESSION_HOTKEY_COMMANDS: Partial<Record<ShortcutId, OpenSessionCommandId>>
 const SESSION_COMMANDS = openSessionCommands({
   canAddAgent: true,
   pinnable: true,
+  factoryRoleCurrent: false,
   pinned: false,
   pinSaving: false,
   canShare: true,
