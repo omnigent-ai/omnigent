@@ -2015,10 +2015,12 @@ async def test_stop_leaving_only_a_background_shell_settles_a_working_report(
     says ``shell`` once the turn ends, so the session reads idle with the shell
     reported as background work, and so does a restarted runner; the next prompts run.
     """
+    import omnigent.harnesses.claude_native.status_file as status_file_module
     from omnigent.harnesses.claude_native.bridge import (
         bridge_dir_for_conversation_id,
         record_hook_event,
     )
+    from omnigent.harnesses.claude_native.status_file import SessionStatus
 
     session_id = "conv_background_shell"
     claude_session_id = "claude-background-shell"
@@ -2065,22 +2067,20 @@ async def test_stop_leaving_only_a_background_shell_settles_a_working_report(
         on_tick()
         await asyncio.sleep(0)
 
+    shell_tasks = [{"id": "s1", "type": "shell", "status": "running", "command": "sleep 9"}]
     write_status("busy")
+    registry.note_session_turn_started(session_id)
     hook("UserPromptSubmit")
     await tick()
     assert statuses == ["running"]
 
     # Claude runs Stop hooks inside its turn, so the file reads busy until they finish.
-    hook(
-        "Stop",
-        transcript_path=str(transcript),
-        background_tasks=[
-            {"id": "s1", "type": "shell", "status": "running", "command": "sleep 9"}
-        ],
-    )
+    hook("Stop", transcript_path=str(transcript), background_tasks=shell_tasks)
     if file_settles_before_idle_edge:
         write_status("shell")
         await tick()
+        # The Stop hook, not the file, ends a prompted turn.
+        assert registry.session_turn_is_active(session_id)
         registry.note_external_session_status(session_id, "idle")
     else:
         registry.note_external_session_status(session_id, "idle")
@@ -2088,7 +2088,7 @@ async def test_stop_leaving_only_a_background_shell_settles_a_working_report(
         write_status("shell")
     await tick()
     await tick()
-    assert statuses[-1] == "idle"
+    assert registry._published_status_edge(session_id) == ("idle", None)
     assert not registry.session_turn_is_active(session_id)
     assert not registry.session_has_background_agents(session_id)
     # A resync re-reports the flag.
@@ -2116,23 +2116,46 @@ async def test_stop_leaving_only_a_background_shell_settles_a_working_report(
     assert statuses == [*settled, "running"]
     assert registry.session_turn_is_active(session_id)
 
-    # A busy read replayed after Stop reopens the turn. A prompt sent before the
-    # poller reads the file's shell runs until that turn ends.
-    hook(
-        "Stop",
-        transcript_path=str(transcript),
-        background_tasks=[
-            {"id": "s1", "type": "shell", "status": "running", "command": "sleep 9"}
-        ],
-    )
-    registry.note_external_session_status(session_id, "idle")
+    async def end_turn_while_the_file_is_busy() -> None:
+        write_status("busy")
+        await tick()
+        hook("Stop", transcript_path=str(transcript), background_tasks=shell_tasks)
+        registry.note_external_session_status(session_id, "idle")
+
+    # A busy read replayed after Stop reopens the turn. The file's next shell may
+    # predate a prompt sent after that replay, before it, or during the file read.
+    await end_turn_while_the_file_is_busy()
     await tick()
     write_status("shell")
     registry.note_session_turn_started(session_id)
     await tick()
     assert statuses[-1] == "running"
     assert registry.session_turn_is_active(session_id)
-    write_status("busy")
+
+    await end_turn_while_the_file_is_busy()
+    registry.note_session_turn_started(session_id)
+    await tick()
+    write_status("shell")
+    await tick()
+    assert statuses[-1] == "running"
+    assert registry.session_turn_is_active(session_id)
+
+    await end_turn_while_the_file_is_busy()
+    await tick()
+    read_session_status = status_file_module.read_session_status
+
+    def read_as_a_prompt_arrives(path: Path) -> SessionStatus | None:
+        registry.note_session_turn_started(session_id)
+        return read_session_status(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(status_file_module, "read_session_status", read_as_a_prompt_arrives)
+        write_status("shell")
+        await tick()
+    assert statuses[-1] == "running"
+    assert registry.session_turn_is_active(session_id)
+
+    await end_turn_while_the_file_is_busy()
     await tick()
     write_status("shell")
     await tick()

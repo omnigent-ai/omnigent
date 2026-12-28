@@ -367,7 +367,6 @@ def test_working_report_reads_idle_once_only_background_shells_outlive_the_turn(
     sessions = tmp_path / "sessions"
     sessions.mkdir()
     status_file = sessions / "4242.json"
-    turn = {"active": True, "starts": 1}
     agent_after_turn = [False]
     published: list[str] = []
 
@@ -376,10 +375,6 @@ def test_working_report_reads_idle_once_only_background_shells_outlive_the_turn(
 
     def write_file(status: str) -> None:
         _write_status_file(status_file, status)
-
-    def start_turn() -> None:
-        turn["active"] = True
-        turn["starts"] += 1
 
     poller = ClaudeProgramStatusPoller(
         ProgramStatusReader(path),
@@ -390,54 +385,54 @@ def test_working_report_reads_idle_once_only_background_shells_outlive_the_turn(
             config_dir=tmp_path,
         ),
         on_status,
-        turn_is_active=lambda: turn["active"],
-        turn_starts=lambda: turn["starts"],
         background_agents_after_turn=lambda: agent_after_turn[0],
     )
     _write_report(path, {"state": "working", "app": "claude-code"})
     write_file("busy")
     poller.tick()
     assert published == ["running"]
+    assert poller.idle_with_shells is False
 
-    # The file can end the turn before the runner hears its Stop hook.
     write_file("shell")
     poller.tick()
     assert published == ["running", "idle"]
     assert poller.reports_idle is True
-    turn["active"] = False
+    assert poller.idle_with_shells is True
     poller.resync()
     poller.tick()
     assert published == ["running", "idle", "idle"]
 
-    # A prompt dispatched before Claude rewrites the file runs at once.
-    start_turn()
+    write_file("busy")
     poller.tick()
     assert published[-1] == "running"
     assert poller.reports_idle is False
-    write_file("busy")
-    poller.tick()
     write_file("shell")
     poller.tick()
-    assert published[-2:] == ["running", "idle"]
+    assert published[-1] == "idle"
 
     # A background agent's hold reads waiting; once it clears, the shells alone read idle.
     agent_after_turn[0] = True
     poller.tick()
+    assert poller.idle_with_shells is False
     agent_after_turn[0] = False
     poller.tick()
     assert published[-3:] == ["idle", "waiting", "idle"]
 
-    # Releases that report done for the shells still run the next prompt's turn.
-    start_turn()
+    # Releases that report done for the shells read idle from OSC itself; a later
+    # working report beside the file's stale ``shell`` is the runner's to gate.
     write_file("busy")
     poller.tick()
     _write_report(path, {"state": "done", "app": "claude-code"})
     write_file("shell")
     poller.tick()
-    start_turn()
+    assert published[-2:] == ["running", "idle"]
+    assert poller.idle_with_shells is False
     _write_report(path, {"state": "working", "app": "claude-code"})
     poller.tick()
-    assert published[-3:] == ["running", "idle", "running"]
+    assert published[-1] == "idle"
+    assert poller.idle_with_shells is True
+    poller.retire()
+    assert poller.idle_with_shells is False
 
 
 def test_forwarded_hook_edge_cancels_the_grace_period(tmp_path: Path) -> None:
