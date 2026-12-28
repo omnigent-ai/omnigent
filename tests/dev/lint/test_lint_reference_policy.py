@@ -409,7 +409,7 @@ def test_hook_and_ci_enforce_policy(repository: Path, prohibited_name: str, base
     )
     assert 'git merge-base "$POLICY_BASE" "$POLICY_HEAD"' in step["run"]
     assert 'ensure_commit "$POLICY_HEAD"' in step["run"]
-    assert 'git fetch --no-tags origin "$1"' in step["run"]
+    assert 'git fetch --no-tags --depth=1 origin "$1"' in step["run"]
     assert step["env"]["POLICY_HEAD"] == "${{ github.event.pull_request.head.sha || github.sha }}"
     event_base = git(repository, "rev-parse", "HEAD").decode().strip()
     git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")

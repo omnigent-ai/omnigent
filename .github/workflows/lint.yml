@@ -61,12 +61,13 @@ jobs:
             if git cat-file -e "${1}^{commit}" 2>/dev/null; then
               return 0
             fi
-            git fetch --no-tags origin "$1"
+            # Depth 1 keeps a SHA fetch from downloading unrelated history.
+            git fetch --no-tags --depth=1 origin "$1"
           }
           if [ -z "$POLICY_BASE" ] || [ "$POLICY_BASE" = "0000000000000000000000000000000000000000" ]; then
             POLICY_BASE=origin/main
             if ! git cat-file -e "origin/main^{commit}" 2>/dev/null; then
-              git fetch --no-tags origin main
+              git fetch --no-tags --depth=1 origin main
             fi
           else
             ensure_commit "$POLICY_BASE"
