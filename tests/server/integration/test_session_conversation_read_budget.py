@@ -498,14 +498,19 @@ async def _create_sub_agent(client: httpx.AsyncClient) -> tuple[str, str]:
     return root["id"], child.json()["id"]
 
 
-async def _evaluate_hook_tool_call(client: httpx.AsyncClient, session_id: str) -> dict[str, Any]:
+async def _evaluate_hook_tool_call(
+    client: httpx.AsyncClient,
+    session_id: str,
+    tool_name: str = "Bash",
+    arguments: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     response = await client.post(
         f"/v1/sessions/{session_id}/policies/evaluate",
         json={
             "event": {
                 "type": "PHASE_TOOL_CALL",
                 "target": "",
-                "data": {"name": "Bash", "arguments": {"command": "make test"}},
+                "data": {"name": tool_name, "arguments": arguments or {"command": "make test"}},
                 "context": {},
             }
         },
@@ -575,8 +580,12 @@ async def test_policy_build_without_a_usage_reader_scans_no_spawn_tree(
 
     with _capture_sql(db_uri) as statements:
         verdict = await _evaluate_hook_tool_call(policy_client, child_id)
+        blocked = await _evaluate_hook_tool_call(
+            policy_client, child_id, "Skill", {"skill": "deploy"}
+        )
 
     assert verdict["result"] == "POLICY_ACTION_ALLOW", verdict
+    assert blocked["result"] == "POLICY_ACTION_DENY", blocked
     assert _conversation_tree_scans(statements) == [], (
         "building an engine whose only policy never reads usage listed the spawn tree: "
         f"{_conversation_tree_scans(statements)}"
