@@ -351,7 +351,7 @@ class _CannotLaunchScheduledFire(RuntimeError):
     """A fire cannot start because its target or launch settings are not usable.
 
     *offline_host* marks a refusal only because the task's host, or every host it could
-    use, has no connection here.
+    use, has no connection here. *host_id* names the host for a ``host_offline`` refusal.
     """
 
     def __init__(
@@ -361,11 +361,13 @@ class _CannotLaunchScheduledFire(RuntimeError):
         error_code: str,
         status: Literal["failed", "skipped"] = "failed",
         offline_host: bool = False,
+        host_id: str | None = None,
     ) -> None:
         super().__init__(message)
         self.error_code = error_code
         self.status = status
         self.offline_host = offline_host
+        self.host_id = host_id
 
 
 @dataclass
@@ -1207,7 +1209,7 @@ async def _run_fire_for_task(
         start_fire_stage("host_validation")
         effective = await _resolve_effective_task(deps, task)
     except _CannotLaunchScheduledFire as exc:
-        await _finish_launch_refusal(task, recorder, exc)
+        await _finish_launch_refusal(deps, task, recorder, exc)
         return
 
     start_fire_stage("input_validation")
@@ -1223,7 +1225,7 @@ async def _run_fire_for_task(
             start_fire_stage("host_validation")
             await preflight(effective)
         except _CannotLaunchScheduledFire as exc:
-            await _finish_launch_refusal(task, recorder, exc)
+            await _finish_launch_refusal(deps, task, recorder, exc)
             return
 
     # Check connected-host workspaces, including the resolved HOME default,
@@ -1279,7 +1281,7 @@ async def _run_fire_for_task(
         )
         log_session_created(conv.id)
     except _CannotLaunchScheduledFire as exc:
-        await _finish_launch_refusal(task, recorder, exc)
+        await _finish_launch_refusal(deps, task, recorder, exc)
         if exc.error_code == "workflow_missing":
             await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
         return
@@ -2712,6 +2714,7 @@ async def _resolve_default_workspace(deps: FireDeps, host_id: str) -> str:
             f"connected host {host_id!r} is not online on this server",
             error_code="host_offline",
             offline_host=True,
+            host_id=host_id,
         )
     try:
         stat = await _ask_host_stat(
@@ -3111,7 +3114,10 @@ async def _create_session_resources(
         host_conn = deps.host_registry.get(task.host_id) if deps.host_registry else None
         if host_conn is None:
             raise _CannotLaunchScheduledFire(
-                "connected host is not online", error_code="host_offline", offline_host=True
+                "connected host is not online",
+                error_code="host_offline",
+                offline_host=True,
+                host_id=task.host_id,
             )
         assert deps.host_registry is not None
         try:
@@ -3695,6 +3701,7 @@ def _make_connected_host_preflight(deps: FireDeps) -> ConnectedHostPreflight:
                 f"connected host {host_id!r} is not online on this server",
                 error_code="host_offline",
                 offline_host=True,
+                host_id=host_id,
             )
 
     return _preflight
@@ -3765,25 +3772,33 @@ def _is_unreachable_session(exc: Exception) -> bool:
 async def _is_offline_user_host(deps: FireDeps, host_id: str | None, exc: Exception) -> bool:
     """Whether a wake failed only because the session's own host is offline.
 
-    Counts only "no runner can be reached or woken", on a host with no tunnel on this
-    replica whose row is not live. A managed sandbox never counts: it wakes or fails as before.
+    Counts only "no runner can be reached or woken"; see :func:`_host_is_offline`.
+    """
+    return isinstance(exc, _SessionUnreachableError) and await _host_is_offline(deps, host_id)
+
+
+async def _host_is_offline(deps: FireDeps, host_id: str | None) -> bool:
+    """Whether a user's host has no tunnel on this replica and its row, read now, isn't live.
+
+    A host live on another replica, one with no row, and a managed sandbox don't count:
+    their runs fail as before.
     """
     from omnigent.stores.host_store import host_is_live
 
-    if not isinstance(exc, _SessionUnreachableError) or host_id is None or deps.host_store is None:
+    if host_id is None or deps.host_store is None:
         return False
     host_registry, host_store = deps.host_registry, deps.host_store
 
-    def _host_is_offline() -> bool:
+    def _check() -> bool:
         # The registry's lock is shared with worker threads, so the check runs off the loop.
         if host_registry is not None and host_registry.get(host_id) is not None:
             return False
-        # Read after the failed wake, not reused from before it, so a reconnect during it is seen.
+        # Read after the failure, not reused from before it, so a reconnect during it is seen.
         host = host_store.get_host(host_id)
         return host is not None and host.sandbox_provider is None and not host_is_live(host)
 
     try:
-        return await asyncio.to_thread(_host_is_offline)
+        return await asyncio.to_thread(_check)
     except Exception:
         _logger.warning(
             "scheduled fire: could not check whether host %s is offline", host_id, exc_info=True
@@ -3824,13 +3839,15 @@ async def _record_offline_host_skip(
 
 
 async def _finish_launch_refusal(
-    task: ScheduledTask, recorder: _FireRecorder, exc: _CannotLaunchScheduledFire
+    deps: FireDeps, task: ScheduledTask, recorder: _FireRecorder, exc: _CannotLaunchScheduledFire
 ) -> None:
     """Record a fire that could not launch: skipped if only its host is offline, else *exc*."""
     if (
         exc.offline_host
         and exc.error_code in HOST_OFFLINE_ERROR_CODES
         and _skips_runs_while_host_offline(task, recorder)
+        # Missing from this replica's connections; its row says whether it's offline.
+        and (exc.error_code != "host_offline" or await _host_is_offline(deps, exc.host_id))
     ):
         await _record_offline_host_skip(task, recorder, error_code=exc.error_code, reason=str(exc))
         return

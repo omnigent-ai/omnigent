@@ -481,15 +481,28 @@ whose host is offline (see [Offline hosts](#offline-hosts)).
 ### Offline hosts
 
 A scheduled run of a repeating task records `skipped`, not `failed`, when only its
-host being offline stops it: `host_offline` when its pinned host has no connection on
-this server, or its continued session's own host is offline and can't be woken, and
-`no_online_host` when an unpinned task finds none of its owner's hosts online. The
-executor logs one INFO line, the card shows a neutral "Host offline" label from the
+host being offline stops it:
+
+- `host_offline`: its pinned host, or its continued session's own host, has no
+  connection on this server, and the host's row, read again after the refusal, is not
+  live. A host whose row is live is connected to another server, so its run fails. So
+  does one with no row, and a managed sandbox.
+- `no_online_host`: an unpinned task finds no host of its owner connected. A connected
+  host the owner can't use (not found, not owned, or revoked) fails the run instead; an
+  existing sandbox, which is never used, counts as no host. So does a host that
+  connected while the candidates were checked.
+
+The executor logs one INFO line, the card shows a neutral "Host offline" label from the
 latest run's `error_code` (`last_run_error_code` on the task), and the Inbox lists no
 failure. The task keeps its schedule, so the first slot after the host reconnects runs
-as usual; nothing catches up the skipped slots. Retries still apply: each skipped try
-records the next one while the task has retries left, and a skipped retry is passed
-over like any retry that never started, so the latest run stays the skipped occurrence.
+as usual, and skipped slots are not queued up to run later.
+
+Retries still apply, as they do to a failed run: each skipped try records the next one
+while the task has retries left. Retries are due at once and stop before the next
+occurrence, so a retry can run a missed slot late if the host reconnects shortly after
+it; this is the only way a skipped slot runs. A retry skipped for an offline host is not
+passed over like other retries that never started: it is the latest run, so the task
+list and the Inbox read it without extra lookups.
 
 A one-time task, a Run now request and an event run have no later slot for that run,
 so theirs still record `failed`. So does a worktree request that loses its host or
@@ -899,8 +912,10 @@ deployment:
   idle runner stays on the host.
 - `host_offline` means the host is not connected to this server. With several
   replicas, this relies on `owned_hosts` sending the run to the server that holds
-  the host's connection. A repeating task's scheduled run records it as `skipped`
-  (see [Offline hosts](#offline-hosts)), so a wrong route would skip runs quietly.
+  the host's connection. A run sent to the wrong server fails rather than being
+  skipped, as long as the host's row is live (see [Offline hosts](#offline-hosts)).
+  `no_online_host` checks only this server's connections, so an unpinned run routed
+  to a server without the owner's host is still skipped.
 - An interrupted occurrence is not retried. Recovery records `failed`, and the
   task waits for its next scheduled time.
 - Each poll reads one page of pending Run now requests, so on a server with many

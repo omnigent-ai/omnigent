@@ -4363,6 +4363,26 @@ async def test_a_repeating_automation_skips_its_run_quietly_while_its_host_is_of
     }
 
 
+@pytest.mark.parametrize("workspace", ["/repo", None], ids=["workspace", "home_workspace"])
+@pytest.mark.parametrize("host_row", ["live", "missing"])
+async def test_a_host_missing_from_this_server_is_offline_only_if_its_row_says_so(
+    store, workspace, host_row
+) -> None:
+    """A live host connected to another server, or one with no row, fails the run."""
+    claimed = _claim(store, workspace=workspace)
+    rows = (
+        {_HOST_ID: _FakeHost(_HOST_ID, None, status="online", updated_at=int(time.time()))}
+        if host_row == "live"
+        else {}
+    )
+    deps = _deps(store, host_store=FakeHostStore(rows), host_registry=FakeHostRegistry())
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert run.status == "failed"
+
+
 @_OFFLINE_HOST_CASES
 async def test_a_one_time_automation_still_fails_while_its_host_is_offline(
     store, host_id, workspace, error_code
