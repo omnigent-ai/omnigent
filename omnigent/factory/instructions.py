@@ -23,16 +23,18 @@ from __future__ import annotations
 
 import functools
 import html
+import json
 import logging
 import re
 import secrets
 import threading
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
@@ -55,6 +57,32 @@ _NOTICE_HISTORY_LIMIT = 1024
 _notice_owner: ContextVar[tuple[str | None] | None] = ContextVar(
     "instructions_notice_owner", default=None
 )
+# Set for one refresh pass, so the sessions it composes share project-wide reads.
+_pass_reads: ContextVar[dict[tuple[str, str], Any] | None] = ContextVar(
+    "factory_pass_reads", default=None
+)
+_Read = TypeVar("_Read")
+
+
+@contextmanager
+def one_read_per_pass() -> Iterator[None]:
+    """Share each project-wide launch read among the sessions composed in this block."""
+    token = _pass_reads.set({})
+    try:
+        yield
+    finally:
+        _pass_reads.reset(token)
+
+
+def read_once_per_pass(key: tuple[str, str], read: Callable[[], _Read]) -> _Read:
+    """*read*'s result, kept for the rest of the current pass; outside one, a fresh read."""
+    reads = _pass_reads.get()
+    if reads is None:
+        return read()
+    if key not in reads:
+        reads[key] = read()
+    return reads[key]
+
 
 #: Factory's own notice, always first in a session's Factory text. It's fixed, not
 #: project text, so no setting changes it and it isn't defused.
@@ -120,6 +148,11 @@ _OPENING = re.compile(r"[<＜﹤〈〈⟨]|&(?:lt|#0*60|#x0*3c);?", re.IGNORECAS
 
 
 _MARKER_RUN = re.compile(r"<{3,}|>{3,}")
+
+
+def inert_json(data: Any) -> str:
+    """JSON with newlines, non-ASCII text and markup escaped, so data can't close a fence."""
+    return json.dumps(data, ensure_ascii=True).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
 def fenced_data(label: str, source: str, text: str, *, max_chars: int | None = None) -> str:
