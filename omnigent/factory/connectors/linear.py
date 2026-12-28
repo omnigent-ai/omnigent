@@ -3,7 +3,22 @@
 from collections.abc import Mapping
 from typing import Any
 
-from .types import PageResult, SourceOccurrence, check_response, timestamp
+from .types import Item, PageResult, SourceOccurrence, check_response, timestamp
+
+
+def issue_source_id(issue: dict[str, Any]) -> str:
+    return str(issue["team"]["id"])
+
+
+def issue_item(issue: dict[str, Any]) -> Item:
+    return Item(
+        title=issue["title"],
+        url=issue["url"],
+        attributes={
+            "assignee_id": (issue["assignee"]["id"],) if issue.get("assignee") else (),
+            "label": tuple(label["id"] for label in (issue.get("labels") or {}).get("nodes", [])),
+        },
+    )
 
 
 def parse_page(
@@ -21,21 +36,17 @@ def parse_page(
         SourceOccurrence(
             provider="linear",
             provider_instance=provider_instance,
-            source_id=str(issue["team"]["id"]),
+            source_id=issue_source_id(issue),
             item_id=issue["id"],
             occurrence_id="created",
             event="issue_created",
             occurred_at=timestamp(issue["createdAt"]),
-            title=issue["title"],
-            url=issue["url"],
-            attributes={
-                "assignee_id": (issue["assignee"]["id"],) if issue.get("assignee") else (),
-                "label": tuple(
-                    label["id"] for label in (issue.get("labels") or {}).get("nodes", [])
-                ),
-            },
+            title=item.title,
+            url=item.url,
+            attributes=item.attributes,
         )
         for issue in connection["nodes"]
+        for item in (issue_item(issue),)
     )
     info = connection["pageInfo"]
     cursor = info.get("endCursor") if info["hasNextPage"] else None

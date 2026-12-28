@@ -3260,6 +3260,25 @@ def test_an_unstamped_workspace_call_encodes_and_reads_as_an_older_servers() -> 
         decode_host_frame(json.dumps({**older, "github_etag_reads": "true"}))
 
 
+@pytest.mark.parametrize("stamp", [True, False])
+def test_a_workspace_call_carries_the_servers_working_copy_snapshot_stamp(stamp: bool) -> None:
+    from omnigent.host.frames import HostWorkspaceCallFrame
+
+    stamped = HostWorkspaceCallFrame(
+        "r", "~/p", "ListWorkingCopyChanges", working_copy_snapshot=stamp
+    )
+    assert json.loads(encode_host_frame(stamped))["working_copy_snapshot"] is stamp
+    assert decode_host_frame(encode_host_frame(stamped)) == stamped
+    unstamped = HostWorkspaceCallFrame("r", "~/p", "ReadFile")
+    assert "working_copy_snapshot" not in json.loads(encode_host_frame(unstamped))
+    older = {"kind": "host.workspace_call", "request_id": "r", "workspace": "~/p", "method": "X"}
+    decoded = decode_host_frame(json.dumps(older))
+    assert isinstance(decoded, HostWorkspaceCallFrame)
+    assert decoded.working_copy_snapshot is None
+    with pytest.raises(ValueError, match="working_copy_snapshot"):
+        decode_host_frame(json.dumps({**older, "working_copy_snapshot": "true"}))
+
+
 @pytest.mark.parametrize("account_rights", ["true", 1, ["yes"]])
 def test_a_workspace_call_whose_account_rights_are_mistyped_is_refused(
     account_rights: object,
