@@ -2075,6 +2075,12 @@ def register_events_routes(
         peer_source: Any = None
         factory_source_session_id: str | None = None
         forwarding_cap: int | None = None
+        # Set only by the server, on a validated forward or the saved input it delivers.
+        connection_delivery = (
+            request.factory_connection_delivery
+            if isinstance(request, StartupInputContext)
+            else None
+        )
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
@@ -2125,11 +2131,14 @@ def register_events_routes(
                 orchestration_message,
             )
 
-            context = await asyncio.to_thread(
+            destination = await asyncio.to_thread(
                 peer_message_context, request.app.state, source, session_id
             )
-            if context is not None:
+            context = destination.context if destination is not None else None
+            if destination is not None:
                 forwarding_source_id = source.id
+                if destination.delivery is not None:
+                    connection_delivery = destination.delivery.saved()
             from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 
             same_project = getattr(request.state, "factory_same_project_message", False) or (
@@ -2644,6 +2653,7 @@ def register_events_routes(
                 user_authored=user_authored,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
+                factory_connection_delivery=connection_delivery,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -5341,6 +5351,7 @@ def register_events_routes(
                 user_authored=user_authored,
                 factory_level_cap=forwarding_cap,
                 factory_source_session_id=factory_source_session_id,
+                factory_connection_delivery=connection_delivery,
             )
             await startup.deliver_pending(request.app, session_id, conv)
             return {
@@ -5395,6 +5406,7 @@ def register_events_routes(
             factory_project=factory_project,
             # Runner posts (sub-agent wake notices) are runtime status, not a person's message.
             sender_context=bool(factory_live),
+            connection_delivery=connection_delivery,
         )
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
