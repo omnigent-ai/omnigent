@@ -6,12 +6,24 @@ import collections
 import os
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import TypeVar, cast
 
-from sqlalchemy import String, case, delete, exists, func, literal, select, union_all, update
+from sqlalchemy import (
+    String,
+    case,
+    delete,
+    exists,
+    func,
+    literal,
+    or_,
+    select,
+    union_all,
+    update,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -43,6 +55,7 @@ from omnigent.db.utils import (
     make_named_managed_session_maker,
     run_write_transaction,
     schema_options,
+    shared_read_scope,
 )
 from omnigent.entities import (
     Account,
@@ -1013,9 +1026,15 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
 
     def list_for_sessions(
-        self, conversation_ids: list[str], *, user_id: str | None = None
+        self,
+        conversation_ids: list[str],
+        *,
+        user_id: str | None = None,
+        after_user_ids: Mapping[str, str] | None = None,
     ) -> dict[str, list[SessionPermission]]:
-        """Return all grants for multiple sessions.  See base class for contract."""
+        """Return grants, applying ``conversation_id != root OR user_id > last``
+        for each bound in ``after_user_ids``. See base class for contract.
+        """
         if not conversation_ids:
             return {}
         with self._session("list_permissions_for_sessions") as session:
@@ -1032,6 +1051,14 @@ class SqlAlchemyPermissionStore(PermissionStore):
                             if user_id is not None
                             else []
                         ),
+                        *(
+                            or_(
+                                SqlSessionPermission.conversation_id != conversation_id,
+                                SqlSessionPermission.user_id > last_user_id,
+                            )
+                            for conversation_id, last_user_id in (after_user_ids or {}).items()
+                            if conversation_id in conversation_ids
+                        ),
                     )
                 )
                 .scalars()
@@ -1039,6 +1066,40 @@ class SqlAlchemyPermissionStore(PermissionStore):
             ]
         result: dict[str, list[SessionPermission]] = {cid: [] for cid in conversation_ids}
         for entity in entities:
+            result[entity.conversation_id].append(entity)
+        return result
+
+    def list_direct_for_sessions_limited(
+        self, conversation_ids: Sequence[str], *, limit: int
+    ) -> dict[str, list[SessionPermission]]:
+        """Return at most *limit* direct grants per session, by user id, in one statement.
+
+        Each session reads its own bounded range of ``ix_session_permissions_conversation_id``.
+        """
+        ids = list(dict.fromkeys(conversation_ids))
+        if not ids:
+            return {}
+        workspace = current_workspace_id()
+        windows = [
+            select(
+                select(SqlSessionPermission)
+                .where(
+                    SqlSessionPermission.workspace_id == workspace,
+                    SqlSessionPermission.conversation_id == conversation_id,
+                )
+                .order_by(SqlSessionPermission.user_id)
+                .limit(limit)
+                .subquery()
+            )
+            for conversation_id in ids
+        ]
+        query = select(SqlSessionPermission).from_statement(union_all(*windows))
+        with self._session("list_bounded_permissions_for_sessions") as session:
+            entities = [_to_entity(row) for row in session.scalars(query)]
+        result: dict[str, list[SessionPermission]] = {
+            conversation_id: [] for conversation_id in ids
+        }
+        for entity in sorted(entities, key=lambda grant: grant.user_id):
             result[entity.conversation_id].append(entity)
         return result
 
@@ -1273,22 +1334,48 @@ class SqlAlchemyPermissionStore(PermissionStore):
         user_id: str | None,
         conversation_id: str,
         required_level: int,
+        *,
+        project_id: str | None = None,
     ) -> bool:
-        """Check grant-level access. See base class for contract."""
+        """Check grant-level access, filtering a filed root's grants through the store seam."""
         if user_id is None:
             return False
 
-        grant = self.get(user_id, conversation_id)
-        if grant is not None and level_satisfies(grant.level, required_level):
-            return True
+        def allows(access: ResolvedAccess) -> bool:
+            return any(
+                level_satisfies(level, required_level)
+                for level in (
+                    access.user_grant_level,
+                    effective_public_level(access.public_grant_level),
+                )
+            )
 
-        public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
-        if level_satisfies(
-            effective_public_level(public_grant.level if public_grant else None), required_level
-        ):
-            return True
+        def filtered_allows(access: ResolvedAccess) -> bool:
+            if project_id is None:
+                return allows(access)
+            return allows(
+                self.filter_session_access(user_id, conversation_id, access, project_id=project_id)
+            )
 
-        return False
+        def last_read() -> AbstractContextManager[None]:
+            # While Factory may be on, the filter's project read reuses the checkout of the
+            # grant read before it, so each grant read keeps main's own checkout.
+            from omnigent.server.session_sharing import factory_session_policy_enabled
+
+            if project_id is not None and factory_session_policy_enabled():
+                return shared_read_scope()
+            return nullcontext()
+
+        with last_read():
+            grant = self.get(user_id, conversation_id)
+            user_level = grant.level if grant is not None else None
+            if level_satisfies(user_level, required_level):
+                return filtered_allows(ResolvedAccess(False, user_level, None))
+        with last_read():
+            public_grant = self.get(RESERVED_USER_PUBLIC, conversation_id)
+            public_level = public_grant.level if public_grant is not None else None
+            access = ResolvedAccess(False, user_level, public_level)
+            return allows(access) and filtered_allows(access)
 
     def get_permission_level(
         self,
@@ -1569,6 +1656,30 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 limit=limit,
                 after_user_id=after_user_id,
             )
+
+    def scheduled_task_ids_with_grants(
+        self, scheduled_task_ids: Collection[str]
+    ) -> frozenset[str]:
+        """Return the requested task ids with grants, probing one share row per task."""
+        ids = list(dict.fromkeys(scheduled_task_ids))
+        if not ids:
+            return frozenset()
+        workspace = current_workspace_id()
+        probes = [
+            select(
+                select(SqlScheduledTaskShare.scheduled_task_id)
+                .where(
+                    SqlScheduledTaskShare.workspace_id == workspace,
+                    SqlScheduledTaskShare.scheduled_task_id == task_id,
+                )
+                .limit(1)
+                .subquery()
+                .c.scheduled_task_id
+            )
+            for task_id in ids
+        ]
+        with self._session("find_shared_scheduled_tasks") as session:
+            return frozenset(session.scalars(union_all(*probes)))
 
     def resolve_scheduled_task_access(
         self,
