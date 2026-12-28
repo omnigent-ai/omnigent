@@ -173,14 +173,15 @@ jobs:
         uses: ./.github/actions/setup-uv
         with:
           enable-cache: true
-      # Same key as the sharded e2e jobs and harness-e2e, so a warm venv is reused.
+      # Same key and extras as e2e-run and harness-e2e, so a warm venv is reused
+      # and this job cannot save a venv that is missing those extras.
       - name: Cache virtualenv
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .venv
           key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
       - name: Install project and test dependencies
-        run: uv sync --locked --extra all --group test
+        run: uv sync --locked --extra all --extra openshell --extra kubernetes --group test
       - name: Exercise the existing end-to-end fixture with two planes
         run: uv run pytest tests/e2e/test_agents_sdk_basic.py --two-process-server --reruns 0 --timeout=180 -q
 

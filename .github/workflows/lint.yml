@@ -27,6 +27,7 @@ env:
   # so PIP_INDEX_URL is needed even though the workflow only invokes uv.
   UV_INDEX_URL: https://pypi.org/simple
   PIP_INDEX_URL: https://pypi.org/simple
+  KTLINT_VERSION: "1.8.0"
 
 concurrency:
   group: lint-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -81,10 +82,11 @@ jobs:
                 echo "reference-policy: cannot find merge base for $POLICY_BASE and $POLICY_HEAD" >&2
                 exit 2
               fi
-              git fetch --no-tags --deepen="$deepen" origin || git fetch --no-tags --unshallow origin
+              git fetch --no-tags --deepen="$deepen" origin "$POLICY_BASE" "$POLICY_HEAD" \
+                || git fetch --no-tags --unshallow origin "$POLICY_BASE" "$POLICY_HEAD"
               deepen=$((deepen * 2))
               if [ "$deepen" -gt 4096 ]; then
-                git fetch --no-tags --unshallow origin || true
+                git fetch --no-tags --unshallow origin "$POLICY_BASE" "$POLICY_HEAD"
                 break
               fi
             done
@@ -180,11 +182,10 @@ jobs:
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: /tmp/ktlint-cache
-          key: ktlint-${{ runner.os }}-${{ runner.arch }}-1.8.0
+          key: ktlint-${{ runner.os }}-${{ runner.arch }}-${{ env.KTLINT_VERSION }}
 
       - name: Install ktlint
         env:
-          KTLINT_VERSION: "1.8.0"
           KTLINT_SHA256: "a3fd620207d5c40da6ca789b95e7f823c54e854b7fade7f613e91096a3706d75"
           KTLINT_CACHE_HIT: ${{ steps.restore-ktlint.outputs.cache-hit }}
         run: |
@@ -206,7 +207,7 @@ jobs:
         uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
         with:
           path: /tmp/ktlint-cache
-          key: ktlint-${{ runner.os }}-${{ runner.arch }}-1.8.0
+          key: ktlint-${{ runner.os }}-${{ runner.arch }}-${{ env.KTLINT_VERSION }}
 
       - name: Check locked dependency regression guards
         run: uv run --no-sync pytest tests/e2e/test_lockfile_vulnerable_pins.py -q --reruns 0 -p tests._helpers.required_tests

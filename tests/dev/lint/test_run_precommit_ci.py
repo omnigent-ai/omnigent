@@ -7,17 +7,23 @@ from dev.lint.run_precommit_ci import configured_hook_ids, partition_hooks
 
 def test_partition_covers_every_configured_hook() -> None:
     hook_ids = configured_hook_ids()
-    groups, leftover, hygiene = partition_hooks(hook_ids)
-    covered = [hook_id for group in groups.values() for hook_id in group]
+    writers, groups, leftover, hygiene = partition_hooks(hook_ids)
+    covered = list(writers)
+    covered.extend(hook_id for group in groups.values() for hook_id in group)
     covered.extend(leftover)
     covered.extend(hygiene)
     assert covered
     assert sorted(covered) == sorted(hook_ids)
     assert len(covered) == len(set(covered))
+    assert "web-prettier" in writers
+    assert "web-tsc" in groups["web-tsc"]
 
 
 def test_unknown_hook_is_kept_in_leftover() -> None:
-    groups, leftover, hygiene = partition_hooks(["web-tsc", "brand-new-hook", "check-yaml"])
+    writers, groups, leftover, hygiene = partition_hooks(
+        ["web-tsc", "web-prettier", "brand-new-hook", "check-yaml"]
+    )
+    assert writers == ["web-prettier"]
     assert groups["web-tsc"] == ["web-tsc"]
     assert leftover == ["brand-new-hook"]
     assert hygiene == ["check-yaml"]

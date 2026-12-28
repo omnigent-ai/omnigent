@@ -6,37 +6,35 @@ description: >
 runs:
   using: composite
   steps:
-    - name: Restore OpenCode CLI
+    # Cache npm downloads, not the installed tree. npm ci still checks the
+    # lockfile integrity hashes before the CLI runs.
+    - name: Restore OpenCode downloads
       id: restore-opencode
       uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
       with:
-        path: ${{ runner.temp }}/omnigent-e2e-opencode
+        path: ${{ runner.temp }}/omnigent-e2e-opencode-npm
         key: opencode-e2e-${{ runner.os }}-${{ runner.arch }}-2.0.32-${{ hashFiles('.github/actions/setup-opencode-e2e/package-lock.json') }}
 
     - name: Install OpenCode CLI
       shell: bash
       env:
         NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
-        OPENCODE_CACHE_HIT: ${{ steps.restore-opencode.outputs.cache-hit }}
       run: |
         # Under RUNNER_TEMP: an npm install inside the checkout would hoist into
         # the repository's root package.
         cli_dir="${RUNNER_TEMP}/omnigent-e2e-opencode"
-        mkdir -p "$cli_dir"
-        if [ "$OPENCODE_CACHE_HIT" = "true" ] && [ -x "$cli_dir/node_modules/.bin/opencode" ]; then
-          "$cli_dir/node_modules/.bin/opencode" --version
-        else
-          cp "${GITHUB_ACTION_PATH}/"{package.json,package-lock.json} "$cli_dir/"
-          npm ci --prefix "$cli_dir" --ignore-scripts --no-audit --no-fund
-          # The wrapper's postinstall links the locked platform binary into bin/.
-          node "$cli_dir/node_modules/@opencode/cli/postinstall.mjs"
-          "$cli_dir/node_modules/.bin/opencode" --version
-        fi
+        npm_cache="${RUNNER_TEMP}/omnigent-e2e-opencode-npm"
+        mkdir -p "$cli_dir" "$npm_cache"
+        cp "${GITHUB_ACTION_PATH}/"{package.json,package-lock.json} "$cli_dir/"
+        npm ci --prefix "$cli_dir" --cache "$npm_cache" --prefer-offline --ignore-scripts --no-audit --no-fund
+        # The wrapper's postinstall links the locked platform binary into bin/.
+        node "$cli_dir/node_modules/@opencode/cli/postinstall.mjs"
+        "$cli_dir/node_modules/.bin/opencode" --version
         echo "$cli_dir/node_modules/.bin" >> "$GITHUB_PATH"
 
-    - name: Save OpenCode CLI
+    - name: Save OpenCode downloads
       if: steps.restore-opencode.outputs.cache-hit != 'true'
       uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
       with:
-        path: ${{ runner.temp }}/omnigent-e2e-opencode
+        path: ${{ runner.temp }}/omnigent-e2e-opencode-npm
         key: opencode-e2e-${{ runner.os }}-${{ runner.arch }}-2.0.32-${{ hashFiles('.github/actions/setup-opencode-e2e/package-lock.json') }}
