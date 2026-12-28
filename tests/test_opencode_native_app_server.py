@@ -114,6 +114,7 @@ def test_find_opencode_cli_missing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_find_opencode_cli_resolved(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", "")
     monkeypatch.setattr(appsrv.shutil, "which", lambda name: f"/usr/bin/{name}")
     assert find_opencode_cli() == "/usr/bin/opencode"
 
@@ -348,6 +349,7 @@ def fake_tree_signals(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _server(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> OpenCodeNativeServer:
+    monkeypatch.setenv("PATH", "")  # Ignore any opencode installed on this machine.
     monkeypatch.setattr(appsrv.shutil, "which", lambda name: f"/usr/bin/{name}")
     return OpenCodeNativeServer(
         bridge_dir=tmp_path,
@@ -821,3 +823,17 @@ async def test_close_terminates_when_stdin_close_is_ignored(
     assert process.stdin.closed is True
     assert process.terminated is True
     assert server.process is None
+
+
+def test_find_opencode_cli_skips_unsupported_version_on_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Launch picks the supported OpenCode, not an older one earlier on PATH (#19746)."""
+    for name, output in (("old", "1.17.7"), ("new", "opencode v2.0.32")):
+        binary = tmp_path / name / "opencode"
+        binary.parent.mkdir()
+        binary.write_text(f"#!/bin/sh\necho '{output}'\n")
+        binary.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "old"), str(tmp_path / "new")]))
+
+    assert find_opencode_cli() == str(tmp_path / "new" / "opencode")

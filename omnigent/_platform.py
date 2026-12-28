@@ -97,6 +97,23 @@ def _fallback_candidate_names(name: str) -> list[str]:
     return names
 
 
+def cli_binaries_on_path(name: str) -> list[str]:
+    """Return every executable called *name* on ``PATH``, in search order."""
+    found: list[str] = []
+    for directory in os.environ.get("PATH", "").split(os.pathsep):
+        if not directory:
+            continue
+        for candidate_name in _fallback_candidate_names(name):
+            candidate = os.path.join(directory, candidate_name)
+            if (
+                candidate not in found
+                and os.path.isfile(candidate)
+                and os.access(candidate, os.X_OK)
+            ):
+                found.append(candidate)
+    return found
+
+
 def resolve_cli_binary(
     name: str,
     *,

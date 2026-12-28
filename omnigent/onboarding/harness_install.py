@@ -54,7 +54,7 @@ from urllib.parse import urlparse
 
 from packaging.version import InvalidVersion, Version
 
-from omnigent._platform import resolve_cli_binary
+from omnigent._platform import cli_binaries_on_path, resolve_cli_binary
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.cli_invocation import cli_invocation
 from omnigent.harness_install_spec import HarnessInstallSpec, SetupStep
@@ -1073,7 +1073,33 @@ def harness_cli_binary(key: str) -> str | None:
         from omnigent.harness_startup_config import resolve_harness_path
 
         command = resolve_harness_path("pi" if key == PI_KEY else "genie") or command
-    return resolve_cli_binary(command)
+    binary = resolve_cli_binary(command)
+    if key == OPENCODE_KEY and binary is not None:
+        return _first_supported_on_path(spec, binary)
+    return binary
+
+
+def _first_supported_on_path(spec: HarnessInstallSpec, default: str) -> str:
+    """Return the first copy of *spec*'s CLI on ``PATH`` with a supported version.
+
+    OpenCode 1.x and 2.x share the ``opencode`` name, so an unsupported copy can
+    come before a supported one. *default*, the copy ``PATH`` order selects, is
+    kept when it is the only copy, when its version probe times out, or when no
+    copy is supported, so readiness still reports why it can't be used.
+    """
+    candidates = cli_binaries_on_path(spec.binary)
+    if len(candidates) < 2:
+        return default
+    for candidate in candidates:
+        try:
+            if _harness_cli_version_satisfies(
+                spec, candidate, READINESS_CLI_PROBE_TIMEOUT_S, raise_on_timeout=True
+            ):
+                return candidate
+        except subprocess.TimeoutExpired:
+            if candidate == default:
+                return default
+    return default
 
 
 def harness_cli_version_satisfies(key: str) -> bool:

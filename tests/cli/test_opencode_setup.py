@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -21,16 +21,12 @@ def _isolated_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return path
 
 
-def _fake_spec() -> SimpleNamespace:
-    return SimpleNamespace(binary="opencode")
-
-
 # ── _list_opencode_models ───────────────────────────────────────────────────
 
 
 def test_list_models_parses_nonblank_lines(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "omnigent.onboarding.harness_install.harness_install_spec", lambda _key: _fake_spec()
+        "omnigent.onboarding.harness_install.harness_cli_binary", lambda _key: "opencode"
     )
     monkeypatch.setattr(
         cli_config.subprocess,
@@ -44,14 +40,14 @@ def test_list_models_parses_nonblank_lines(monkeypatch: pytest.MonkeyPatch) -> N
 
 def test_list_models_empty_when_cli_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "omnigent.onboarding.harness_install.harness_install_spec", lambda _key: None
+        "omnigent.onboarding.harness_install.harness_cli_binary", lambda _key: None
     )
     assert cli_config._list_opencode_models() == []
 
 
 def test_list_models_empty_on_subprocess_error(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "omnigent.onboarding.harness_install.harness_install_spec", lambda _key: _fake_spec()
+        "omnigent.onboarding.harness_install.harness_cli_binary", lambda _key: "opencode"
     )
 
     def _boom(*_a: object, **_k: object) -> object:
@@ -110,3 +106,26 @@ def test_set_default_model_no_models_short_circuits(monkeypatch: pytest.MonkeyPa
     status = cli_config._set_opencode_default_model(current=None)
     assert status is not None and status.startswith("✗")
     assert called is False  # never prompts when there's nothing to pick
+
+
+def test_setup_actions_use_the_supported_opencode_on_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Setup runs the copy sessions launch, not an older one earlier on PATH (#19746)."""
+    calls = tmp_path / "calls"
+    for name, version in (("old", "1.17.7"), ("new", "opencode v2.0.32")):
+        binary = tmp_path / name / "opencode"
+        binary.parent.mkdir()
+        binary.write_text(
+            "#!/bin/sh\n"
+            f"if [ \"$1\" = --version ]; then echo '{version}'; exit; fi\n"
+            f"echo \"{name} $*\" >> '{calls}'\n"
+        )
+        binary.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join([str(tmp_path / "old"), str(tmp_path / "new")]))
+
+    cli_config._launch_opencode_auth_login()
+    cli_config._run_opencode_auth_list()
+    cli_config._list_opencode_models()
+
+    assert calls.read_text().splitlines() == ["new auth login", "new auth list", "new models"]

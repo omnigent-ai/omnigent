@@ -1248,6 +1248,7 @@ def test_configured_harness_map_reports_version_too_low_for_outdated_clis(
     The core promise of the feature is that users see an upgrade prompt instead
     of being told the binary is missing.
     """
+    monkeypatch.setenv("PATH", "")  # Ignore any opencode installed on this machine.
     monkeypatch.setattr(hi.shutil, "which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setattr(hi, "harness_cli_installed", lambda _key, **_kw: False)
     monkeypatch.setattr(hi, "harness_cli_logged_in", lambda _key, **_kw: True)
@@ -2089,3 +2090,61 @@ def test_undecodable_tmux_version_reads_as_unavailable(
     assert result["devin-native"] == HARNESS_TMUX_UNAVAILABLE
     assert result["claude-sdk"] is True
     assert result["codex"] == HARNESS_BINARY_MISSING
+
+
+def _write_opencode_stub(directory: Path, version_output: str) -> Path:
+    directory.mkdir()
+    binary = directory / "opencode"
+    binary.write_text(f"#!/bin/sh\necho '{version_output}'\n")
+    binary.chmod(0o755)
+    return binary
+
+
+def test_opencode_ready_when_supported_cli_follows_unsupported_one_on_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unsupported OpenCode earlier on PATH doesn't hide a supported one (#19746)."""
+    old = _write_opencode_stub(tmp_path / "old", "1.17.7")
+    new = _write_opencode_stub(tmp_path / "new", "opencode v2.0.32")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(old.parent), str(new.parent)]))
+
+    assert hi.harness_cli_binary(hi.OPENCODE_KEY) == str(new)
+    assert harness_is_configured("opencode-native") is True
+
+
+def test_opencode_reports_outdated_when_no_copy_on_path_is_supported(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With only unsupported copies, PATH order still decides which one is reported."""
+    first = _write_opencode_stub(tmp_path / "first", "1.17.7")
+    second = _write_opencode_stub(tmp_path / "second", "1.18.0")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(first.parent), str(second.parent)]))
+
+    assert hi.harness_cli_binary(hi.OPENCODE_KEY) == str(first)
+    assert _binary_availability_reason(hi.OPENCODE_KEY) == HARNESS_VERSION_TOO_LOW
+
+
+def test_single_opencode_on_path_is_selected_without_a_version_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The common one-copy case runs no extra ``--version`` subprocess."""
+    only = _write_opencode_stub(tmp_path / "only", "opencode v2.0.32")
+    monkeypatch.setenv("PATH", str(only.parent))
+    probe = Mock(side_effect=AssertionError("unexpected version probe"))
+    monkeypatch.setattr(hi, "_harness_cli_version_satisfies", probe)
+
+    assert hi.harness_cli_binary(hi.OPENCODE_KEY) == str(only)
+
+
+def test_unresponsive_first_opencode_is_not_replaced(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A probe timeout leaves the version unknown, so the PATH choice stands."""
+    first = _write_opencode_stub(tmp_path / "first", "unused")
+    second = _write_opencode_stub(tmp_path / "second", "opencode v2.0.32")
+    monkeypatch.setenv("PATH", os.pathsep.join([str(first.parent), str(second.parent)]))
+    probe = Mock(side_effect=subprocess.TimeoutExpired("opencode", 10.0))
+    monkeypatch.setattr(hi, "_harness_cli_version_satisfies", probe)
+
+    assert hi.harness_cli_binary(hi.OPENCODE_KEY) == str(first)
+    probe.assert_called_once()
