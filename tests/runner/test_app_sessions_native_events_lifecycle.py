@@ -5393,6 +5393,8 @@ async def test_terminal_exit_release_preserves_a_replacement(
     resources.note_external_session_status(session_id, "idle")
     app.state.native_pane_status[session_id] = "idle"
     assert app.state.request_session_compaction(session_id)["status"] == "queued"
+    forwarder = asyncio.create_task(asyncio.Event().wait())
+    orchestration._register_auto_forwarder_task(session_id, forwarder)
     publish_exit = resources._terminal_exit_publisher
     assert publish_exit is not None
     publish_exit(
@@ -5430,6 +5432,9 @@ async def test_terminal_exit_release_preserves_a_replacement(
             teardown.assert_awaited_once_with(session_id)
             assert session_id not in app.state.session_compact_pending
             assert not app.state.has_active_work()
+            await asyncio.wait({forwarder}, timeout=budget(2.0))
+            assert forwarder.cancelled(), "the exited pane's transcript forwarder kept running"
+            assert session_id not in orchestration._AUTO_FORWARDER_TASKS
         else:
             teardown.assert_not_awaited()
             assert session_id in app.state.session_compact_pending
@@ -5438,6 +5443,81 @@ async def test_terminal_exit_release_preserves_a_replacement(
         # settle loop ends with the app.
         app.state.session_compact_pending.discard(session_id)
         _session_event_queues_ref.pop(session_id, None)
+        forwarder.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await forwarder
+        if orchestration._AUTO_FORWARDER_TASKS.get(session_id) is forwarder:
+            del orchestration._AUTO_FORWARDER_TASKS[session_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replaced_during_drain", [False, True])
+async def test_required_terminal_exit_retires_forwarder_after_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced_during_drain: bool
+) -> None:
+    """A dead pane's forwarder mirrors its last rows first; a re-created pane keeps its own."""
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.app import _session_event_queues_ref
+    from omnigent.runner.native import orchestration
+    from tests._helpers.polling import poll_until_async
+    from tests.runner.helpers import make_test_terminal_instance
+
+    monkeypatch.setattr(runner_app, "_TERMINAL_EXIT_RELEASE_GRACE_S", budget(1.0))
+    monkeypatch.setattr(runner_app, "_launch_native_terminal", AsyncMock(return_value=True))
+    teardown = AsyncMock()
+    monkeypatch.setattr(orchestration, "teardown_codex_native_app_server", teardown)
+    session_id = uuid.uuid4().hex
+    terminals = TerminalRegistry()
+    app, _ = await _build_app_for_spec(_harness_spec("cursor-native"), terminal_registry=terminals)
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": session_id, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201, created.text
+    forwarder = asyncio.create_task(asyncio.Event().wait())
+    replacement = asyncio.create_task(asyncio.Event().wait())
+    orchestration._register_auto_forwarder_task(session_id, forwarder)
+    publish_exit = app.state.session_resource_registry._terminal_exit_publisher
+    assert publish_exit is not None
+    try:
+        publish_exit(
+            TerminalExitEvent(
+                session_id=session_id,
+                terminal_id="terminal_cursor_main",
+                terminal_name="cursor",
+                session_key="main",
+                lifecycle=TerminalLifecycle.REQUIRED,
+                session_was_idle=True,
+            )
+        )
+        exit_teardown = next(
+            task
+            for task in asyncio.all_tasks()
+            if getattr(task.get_coro(), "__name__", None) == "_teardown_after_exit"
+        )
+        await poll_until_async(lambda: teardown.await_count == 1, timeout_s=2)
+        assert orchestration._AUTO_FORWARDER_TASKS.get(session_id) is forwarder
+        assert not forwarder.done()
+        if replaced_during_drain:
+            terminals._by_conversation[session_id] = {
+                ("cursor", "main"): make_test_terminal_instance("cursor", "main", tmp_path)
+            }
+            orchestration._register_auto_forwarder_task(session_id, replacement)
+        await asyncio.wait_for(exit_teardown, timeout=budget(3.0))
+        if replaced_during_drain:
+            assert not replacement.done()
+            assert orchestration._AUTO_FORWARDER_TASKS.get(session_id) is replacement
+        else:
+            assert forwarder.cancelled()
+            assert session_id not in orchestration._AUTO_FORWARDER_TASKS
+    finally:
+        _session_event_queues_ref.pop(session_id, None)
+        for task in (forwarder, replacement):
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            if orchestration._AUTO_FORWARDER_TASKS.get(session_id) is task:
+                del orchestration._AUTO_FORWARDER_TASKS[session_id]
 
 
 @pytest.mark.asyncio

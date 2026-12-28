@@ -978,6 +978,7 @@ _SESSION_STREAM_HEARTBEAT_S = 15.0
 # runner is reading and turn the report into a bare transport error. A pane
 # that died on its own leaves the harness parked on a readiness wait, so the
 # wait is bounded and the stream failure is then attributed to the exit.
+# The exited pane's transcript forwarder gets the same window to mirror its last rows.
 _TERMINAL_EXIT_RELEASE_GRACE_S = 2.0
 # A pane Omnigent closed itself (a delivery timeout) has its turn's own error
 # on the way; releasing the harness before it lands severs the stream carrying
@@ -3127,6 +3128,7 @@ def create_runner_app(
 
         exit_turn_epoch = _turn_bind_epoch.get(event.session_id)
         exited_app_server = _native_runtime._AUTO_CODEX_APP_SERVERS.get(event.session_id)
+        exited_forwarder = _native_runtime._AUTO_FORWARDER_TASKS.get(event.session_id)
 
         def _exit_still_owns_runtime() -> bool:
             return (
@@ -3141,6 +3143,16 @@ def create_runner_app(
             await _cancel_session_compaction(event.session_id)
             if not event.expected_close and _exit_still_owns_runtime():
                 await _native_runtime.teardown_codex_native_app_server(event.session_id)
+            if exited_forwarder is None:
+                return
+            # A forwarder left running keeps discovering transcripts and can adopt
+            # a later session's chat in the same workspace.
+            await asyncio.sleep(_TERMINAL_EXIT_RELEASE_GRACE_S)
+            if (
+                _exit_still_owns_runtime()
+                and _native_runtime._AUTO_FORWARDER_TASKS.get(event.session_id) is exited_forwarder
+            ):
+                await _cancel_auto_forwarder_task(event.session_id)
 
         _teardown_task = asyncio.create_task(_teardown_after_exit())
         _teardown_task.add_done_callback(_background_tasks.discard)
