@@ -78,6 +78,41 @@ it("grows by whole pages to list the reveal row and keeps that window", () => {
   expect(result.current.rows).toHaveLength(10);
 });
 
+it("keeps the first two rows of a run together and adds a full page after them", () => {
+  const fetch = vi.fn();
+  const continuesPrevious = (row: number, previous: number) =>
+    row >= 4 && row <= 8 && previous >= 4 && previous <= 8;
+  const { result, rerender } = renderHook(
+    ({ data, size, revealIndex }) =>
+      useSidebarDisplayPagination(
+        data,
+        "sessions",
+        size,
+        false,
+        fetch,
+        revealIndex,
+        undefined,
+        undefined,
+        continuesPrevious,
+      ),
+    { initialProps: { data: rows, size: 5, revealIndex: -1 } },
+  );
+  expect(result.current.rows).toEqual(rows.slice(0, 6));
+  rerender({ data: rows, size: 5, revealIndex: 5 });
+  expect(result.current.rows).toEqual(rows.slice(0, 6));
+  act(() => result.current.loadMore());
+  expect(result.current.rows).toEqual(rows.slice(0, 11));
+  // A boundary already inside a run stays at the configured size.
+  rerender({ data: rows, size: 6, revealIndex: 5 });
+  expect(result.current.rows).toEqual(rows.slice(0, 6));
+  rerender({ data: rows.slice(0, 6), size: 5, revealIndex: 5 });
+  expect(result.current.rows).toEqual(rows.slice(0, 6));
+  expect(result.current.hasMore).toBe(false);
+  rerender({ data: rows, size: 5, revealIndex: 6 });
+  expect(result.current.rows).toEqual(rows.slice(0, 10));
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it("pages by listed rows, keeping unlisted rows with the listed row before them", () => {
   const fetch = vi.fn();
   // Rows 2-4 and 7-8 are unlisted, as a collapsed family's nested members are.

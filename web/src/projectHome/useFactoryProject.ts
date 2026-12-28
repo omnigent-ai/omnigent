@@ -102,6 +102,8 @@ export function useFactoryProject(projectName: string): {
   permissionLevel: number | null;
   /** Review stage from the existing settings observer, withheld when access is refused. */
   reviewStage?: string | null;
+  /** Mandate from the same settings observer, withheld when access is refused. */
+  mandate?: string;
   canCreateSession: boolean;
   owner: boolean;
   pending: boolean;
@@ -130,13 +132,13 @@ export function useFactoryProject(projectName: string): {
     shared.isError &&
     (shared.data === undefined || shared.data === null || sharedAmbiguous);
   const candidateId =
-    (featureOn ? requestedId : null) ??
-    ownId ??
-    (lookShared ? resolvedSharedProjectId(shared) : null);
+    featureOn && ownProject?.factory_enabled !== false
+      ? (requestedId ?? ownId ?? (lookShared ? resolvedSharedProjectId(shared) : null))
+      : null;
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
     queryFn: () => readFactorySettings(candidateId!),
-    enabled: featureOn && candidateId !== null,
+    enabled: candidateId !== null && !projects.isPending,
     retry: false,
     staleTime: 30_000,
   });
@@ -169,6 +171,7 @@ export function useFactoryProject(projectName: string): {
     permissionLevel:
       featureOn && !denied && settings.data !== undefined ? settings.data.permission_level : null,
     reviewStage: featureOn && !denied ? settings.data?.review_stage : undefined,
+    mandate: featureOn && !denied ? settings.data?.mandate : undefined,
     pending:
       serverInfo === "loading" ||
       (featureOn &&

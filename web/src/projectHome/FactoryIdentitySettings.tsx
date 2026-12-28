@@ -408,7 +408,7 @@ function SettingSelect({
         <SelectTrigger aria-label={label} className="w-full">
           <SelectValue />
         </SelectTrigger>
-        <SelectContent>
+        <SelectContent position="popper" side="bottom" align="start">
           {options.map((option) => (
             <SelectItem key={option.value} value={option.value}>
               {option.icon}
@@ -539,11 +539,13 @@ function OwnerSettings({
     !ownerSet.some((key) => ["agent_id", "harness"].includes(key));
   const inheritsMode =
     !mode && permission?.saved_permission_mode == null && !ownerSet.includes("permission_mode");
-  const projectMode =
-    !overrides.harness &&
+  // The project's mode reaches a role only while the role keeps the project's harness.
+  const projectModeWith = (roleOverrides: SessionOverrides) =>
+    !roleOverrides.harness &&
     identityPermissionModes(projectConfig?.harness, roleModes).find(
       (option) => option.value === projectConfig?.permission_mode,
     );
+  const projectMode = projectModeWith(overrides);
   const defaultLabel = projectDefaultLabel(
     permissionModeLabel(
       harness,
@@ -552,9 +554,8 @@ function OwnerSettings({
         roleModes?.[harness],
     ),
   );
-  const needsExplicitMode = (target: string, roleAgent: string) =>
-    (target === "cursor-native" || target === "devin-native") &&
-    (Boolean(roleAgent) || !projectMode);
+  const needsExplicitMode = (target: string, roleAgent: string, inherited = projectMode) =>
+    (target === "cursor-native" || target === "devin-native") && (Boolean(roleAgent) || !inherited);
   const displayedMode = harness === "codex-native" && mode === "default" ? "approve-for-me" : mode;
   const modeOptions = needsExplicitMode(harness, ownAgent)
     ? modes
@@ -616,23 +617,14 @@ function OwnerSettings({
     );
     onAgentChange(next || null);
     const offered = identityPermissionModes(nextHarness, roleModes);
-    const comparableMode =
-      harness === "codex-native" && nextHarness === "codex-native" && mode === "default"
-        ? "approve-for-me"
-        : mode;
-    const inheritedMode =
-      !next && projectConfig?.harness ? projectConfig.permission_mode : undefined;
-    if (
-      !offered.some((option) => option.value === comparableMode) &&
-      offered.some((option) => option.value === inheritedMode)
-    ) {
+    if (nextHarness !== canonicalNativeHarness(harness)) {
+      changed = withOverride(changed, "model", undefined);
+      changed = withOverride(changed, "effort", undefined);
       changed = withOverride(changed, "permission_mode", undefined);
-    } else if (
-      (mode || needsExplicitMode(nextHarness, next)) &&
-      !offered.some((option) => option.value === comparableMode)
-    ) {
-      changed = withOverride(changed, "permission_mode", offered[0]?.value);
     }
+    // A Cursor or Devin role with no mode to inherit, even on the same harness, needs its own.
+    if (!changed.permission_mode && needsExplicitMode(nextHarness, next, projectModeWith(changed)))
+      changed = withOverride(changed, "permission_mode", offered[0]?.value);
     onChange(changed);
   }
   return (

@@ -88,6 +88,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_POLICIES_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
+    ConversationStore,
     SessionActivity,
     muted_label_key,
 )
@@ -378,6 +379,8 @@ class SequencedScheduledTaskStore(FakeScheduledTaskStore):
 
 
 class FakeConversationStore:
+    create_background_task = ConversationStore.create_background_task
+
     def __init__(self, *, fail_create: bool = False) -> None:
         self.created: list[dict[str, Any]] = []
         self.updated: list[dict[str, Any]] = []
@@ -579,6 +582,9 @@ class _FakeHost:
     sandbox_provider: str | None = None
     # A dormant managed host still has its provider, even without a sandbox id.
     sandbox_id: str | None = None
+    # A live host is online and recently seen (``host_is_live``).
+    status: str = "offline"
+    updated_at: int = 0
 
 
 class _FakeSandboxConfig:
@@ -609,8 +615,11 @@ class _FakeSandboxConfig:
 class FakeHostStore:
     def __init__(self, hosts: dict[str, _FakeHost] | None = None) -> None:
         self.hosts = hosts or {}
+        # Host-row reads, so a test can bound what a path costs the hosts table.
+        self.reads = 0
 
     def get_host(self, host_id: str) -> _FakeHost | None:
+        self.reads += 1
         return self.hosts.get(host_id)
 
     def list_hosts(self, owner: str) -> list[_FakeHost]:

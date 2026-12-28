@@ -1,22 +1,24 @@
 """E2E: switching a codex-native session's approval mode from a phone-width page.
 
-At 390 px Codex's terminal pane is 44 columns, so its one-line permission echo
-wraps. The switch Codex applied must still succeed.
+The phone viewport is narrow enough to wrap both Codex permission echo spellings.
+The switch Codex applied must still succeed.
 """
 
 from __future__ import annotations
 
 import json
 import shutil
+import time
 
 import pytest
 from playwright.sync_api import Browser, ViewportSize, expect
 
 from tests.e2e_ui.chat.test_claude_native_permission_switch_from_dont_ask import _wait_for_footer
 
-_PHONE_VIEWPORT: ViewportSize = {"width": 390, "height": 844}
+_PHONE_VIEWPORT: ViewportSize = {"width": 320, "height": 844}
 _TARGET_MODE = "approve-for-me"
 _TARGET_LABEL = "Approve for me"
+_CONFIRMATION_MARKERS = ("Permissions updated to", "Permission selection requested:")
 
 
 @pytest.mark.nightly
@@ -53,12 +55,26 @@ def test_codex_approval_switch_succeeds_in_phone_width_pane(
         assert json.loads(response.request.post_data or "{}") == {"approval_mode": _TARGET_MODE}
         assert response.status == 200, response.text()
         expect(chip).to_have_attribute("aria-label", f"Permission mode: {_TARGET_LABEL}")
-        screen = _wait_for_footer(
-            base_url, session_id, "permission selection requested: approve", timeout_s=30.0
-        )
-        rows = screen.splitlines()
-        echo_row = max(i for i, row in enumerate(rows) if "Permission selection requested:" in row)
+        deadline = time.monotonic() + 30.0
+        screen = ""
+        while (remaining := deadline - time.monotonic()) > 0:
+            screen = _wait_for_footer(base_url, session_id, "permission", timeout_s=remaining)
+            rows = screen.splitlines()
+            echo_rows = [
+                index
+                for index, row in enumerate(rows)
+                if any(marker in row for marker in _CONFIRMATION_MARKERS)
+            ]
+            if echo_rows:
+                echo_row = echo_rows[-1]
+                break
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+        else:
+            pytest.fail(f"terminal never rendered a confirmation marker; last screen:\n{screen}")
         # Without the wrap this test no longer covers the narrow-pane confirmation.
-        assert rows[echo_row + 1].startswith("for me"), screen
+        assert _TARGET_LABEL not in rows[echo_row], screen
+        assert " ".join(row.strip() for row in rows[echo_row : echo_row + 2]).endswith(
+            _TARGET_LABEL
+        ), screen
     finally:
         context.close()

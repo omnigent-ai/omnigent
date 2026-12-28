@@ -36,6 +36,7 @@ import httpx
 from omnigent.debug_logging import debug_event
 from omnigent.mcp_selection import mcp_service_path
 from omnigent.native.input_diagnostics import input_attributes
+from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 from omnigent.runner import pending_approvals
 from omnigent.runner.identity import (
     GUARDED_TASK_CHANGE_HEADER,
@@ -205,6 +206,7 @@ class ProxyMcpManager:
         compaction_admission_guard: Callable[[], bool] | None = None,
         turn_context: McpTurnContext | None = None,
         claude_sdk_preapproved: Callable[[], bool] | None = None,
+        factory_role_automation: bool = False,
     ) -> None:
         """Create a proxy manager bound to one session.
 
@@ -225,6 +227,7 @@ class ProxyMcpManager:
         :param turn_context: Immutable opening input identity, retained across retries.
         :param claude_sdk_preapproved: Check that this call's original worker still
             runs with Omnigent tools preapproved, including on an approval retry.
+        :param factory_role_automation: Server-resolved active Factory role signal.
         """
         self._session_id = session_id
         self._omnigent_client = ap_client
@@ -234,6 +237,7 @@ class ProxyMcpManager:
         self._compaction_admission_guard = compaction_admission_guard
         self._turn_context = turn_context
         self._claude_sdk_preapproved = claude_sdk_preapproved
+        self._factory_role_automation = factory_role_automation
         self._registry_services: set[str] = set()
 
     @property
@@ -443,6 +447,8 @@ class ProxyMcpManager:
         wire_name = upstream_name if managed else tool_name
         url = ask_only_mcp_path(mcp_service_path(service) if managed else self._mcp_url)
         headers = self._turn_context.headers() if self._turn_context is not None else {}
+        if self._factory_role_automation and tool_name in POLICY_REVIEWED_AUTOMATION_TOOLS:
+            headers[ORCHESTRATION_SOURCE_HEADER] = self._session_id
         if managed:
             headers["X-Omnigent-Session-Id"] = self._session_id
 

@@ -70,16 +70,25 @@ function catalogReviewers(entry: CatalogEntry): PullRequestReviewer[] {
   return [...byLogin.values()];
 }
 
+/** GitHub's review decision, or undefined where the entry holds none it can trust. */
+function catalogReviewDecision(entry: CatalogEntry): string | null | undefined {
+  const read = entry.reviewDecision;
+  // Trusted only for its head: a push can dismiss reviews, and revalidation reads no decision.
+  return read && read.headSha === entry.data.headSha ? read.decision : undefined;
+}
+
 /**
  * The row the catalog's entry makes for `association`: its state, draft, CI and size through
  * the row model as a stats read's, and its title, author, labels and reviewers from the entry.
+ * Without `viewerKnown`, what depends on the account that read it (Needs you) stays blank.
  */
 export function catalogListRow(
   association: PullRequestAssociation,
   entry: CatalogEntry,
   readiness?: MergeReadinessView,
+  { viewerKnown = true }: { viewerKnown?: boolean } = {},
 ): PullRequestListRow {
-  const viewer = entry.key.reader.login;
+  const viewer = viewerKnown ? entry.key.reader.login : null;
   const row = pullRequestListRow(
     association,
     undefined,
@@ -88,6 +97,7 @@ export function catalogListRow(
     readiness,
   );
   const reviewers = catalogReviewers(entry);
+  const reviewDecision = catalogReviewDecision(entry);
   const { data } = entry;
   const author = data.author ?? null;
   const failing = data.ci?.rollup === "failing" ? 1 : 0;
@@ -97,8 +107,9 @@ export function catalogListRow(
     author,
     labels: data.labels?.map((label) => label.name) ?? row.labels,
     reviewers,
-    review: pullRequestReviewStatus(reviewers),
+    review: pullRequestReviewStatus(reviewers, reviewDecision),
     needsYou:
+      viewer !== null &&
       data.state !== undefined &&
       needsViewer(
         {
@@ -106,6 +117,7 @@ export function catalogListRow(
           is_draft: data.isDraft === true,
           author,
           reviewers,
+          review_decision: reviewDecision,
           // The catalog keeps the rollup, not counts: a failing head counts as one failing check.
           checks: { passing: 0, failing, pending: 0, total: failing, runs: [], partial: true },
         },

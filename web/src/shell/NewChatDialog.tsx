@@ -14,7 +14,11 @@ import {
   HomeProjectSendButton,
 } from "./newSessionHome/HomeProjectControls";
 import { homeProjectFallbackMode, homeProjectLeadIssue } from "./newSessionHome/homeProjectLead";
-import { type HomeProjectRequest, useHomeProject } from "./newSessionHome/useHomeProject";
+import {
+  type HomeProjectIdea,
+  type HomeProjectRequest,
+  useHomeProject,
+} from "./newSessionHome/useHomeProject";
 import { useSiblingSessionDestinations } from "@/hooks/useSharing";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
 import { useStableCallback } from "@/hooks/useStableCallback";
@@ -53,6 +57,7 @@ import {
   ComposerMenuTooltip,
 } from "@/components/composer/ComposerControls";
 import { ComposerAddMenu } from "@/components/composer/ComposerAddMenu";
+import { ComposerFileInput } from "@/components/composer/ComposerFileInput";
 import { WorkflowDialog } from "@/components/composer/WorkflowDialog";
 import { type SavedWorkflow, useSavedWorkflows } from "@/hooks/useSavedWorkflows";
 import {
@@ -192,6 +197,7 @@ import {
   isCodexHarness,
   isNativeCursorHarness,
   isNativeOpenCodeHarness,
+  isSdkHarness,
   MIN_TMUX_VERSION,
   skillInvocationPrefix,
   supportsNativeShellInput,
@@ -337,6 +343,7 @@ import {
   nativeAgentHasCapability,
   nativeAgentHasModelSettings,
   nativeCodingAgentForAvailableAgent,
+  nativeCodingAgentForHarness,
   nativeWrapperLabelsForAgent,
 } from "@/lib/nativeCodingAgents";
 import {
@@ -372,6 +379,7 @@ import {
   SMART_ROUTING_MANUAL,
   type SmartRoutingApproval,
 } from "@/lib/nativeHarnessModes";
+import { profileHarnessId } from "@/lib/harnessAliases";
 import { CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY } from "@/lib/codexPlanMode";
 import {
   fetchHostsNow,
@@ -575,6 +583,19 @@ function createdHarnessOptions({
     options.routing = costControlMode === "on" ? "on" : "off";
   }
   return Object.keys(options).length > 0 ? options : null;
+}
+
+/** Why a sandbox target can't run a harness row: a short badge and the full explanation. */
+interface HarnessBlockedReason {
+  badge: string;
+  message: string;
+}
+
+function notInstalledOnProfileMessage(
+  name: string | undefined,
+  profileName: string | undefined,
+): string {
+  return `${name ?? "This harness"} isn't installed on the ${profileName ?? "selected"} sandbox profile. Choose another harness or profile.`;
 }
 
 /** Use a local-friendly label only when the desktop shell proves the host id is this machine. */
@@ -1464,7 +1485,7 @@ export function AgentHarnessPicker({
   cyclePreview?: ComposerConfigSection;
   onDismissCyclePreview?: () => void;
   /** Agent id → why the target can't run it; those rows render disabled. */
-  blockedReasons?: ReadonlyMap<string, string>;
+  blockedReasons?: ReadonlyMap<string, HarnessBlockedReason>;
   /** Called with the ids of rows the menu is about to show. */
   onPrefetchEntries?: (agentIds: string[]) => void;
   /** Set when the deployment curates New Chat: exactly these rows, in this
@@ -1644,10 +1665,10 @@ export function AgentHarnessPicker({
       blockedReason !== undefined || (!readiness.selectable && readiness.fallbackRelevant);
     const warning =
       blockedReason !== undefined
-        ? "No models available"
+        ? blockedReason.badge
         : harnessWarningBadgeText(readiness.reason, collapsedBadge);
     const warningMessage =
-      blockedReason ??
+      blockedReason?.message ??
       harnessWarningMessage(agent.display_name, host?.name, readiness.reason, agent.harness);
     return (
       <HarnessPickerEntry
@@ -3278,12 +3299,15 @@ function NewChatLandingContent({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- a pick changes the stored value
     [effectiveSandboxProvider, sandboxProfilePicks],
   );
-  const { launchError: sandboxProfileError, selection: selectedSandboxProfile } =
-    useSandboxProfileCatalog(
-      sandboxSelected ? effectiveSandboxProvider : null,
-      sandboxProfile,
-      rememberedSandboxProfileId,
-    );
+  const {
+    launchError: sandboxProfileError,
+    selection: selectedSandboxProfile,
+    current: composerSandboxProfile,
+  } = useSandboxProfileCatalog(
+    sandboxSelected ? effectiveSandboxProvider : null,
+    sandboxProfile,
+    rememberedSandboxProfileId,
+  );
   const sandboxMultiRepo =
     info !== "loading" &&
     effectiveSandboxProvider !== null &&
@@ -3583,6 +3607,9 @@ function NewChatLandingContent({
   const projectSandboxProvider =
     homeProjectDraft !== null && sandboxSelected ? effectiveSandboxProvider : null;
   const projectSandboxProfiles = useSandboxProfileCatalog(projectSandboxProvider, null);
+  // The profile a launch runs on: a project's default, not the composer's pick.
+  const currentSandboxProfile =
+    homeProjectDraft !== null ? projectSandboxProfiles.current : composerSandboxProfile;
   // A default the provider no longer lists counts as none.
   const projectProfileIssue =
     projectSandboxProvider !== null &&
@@ -3599,6 +3626,8 @@ function NewChatLandingContent({
       : (projectProfileIssue ?? projectSandboxProfiles.launchError);
   // A card click rings the composer briefly, so the eye follows the prompt up.
   const [homeProjectFlash, setHomeProjectFlash] = useState<number | null>(null);
+  // The prompt the last starter card put in the composer; Custom clears it while it's unchanged.
+  const cardPromptRef = useRef<string | null>(null);
   useEffect(() => {
     if (homeProjectFlash === null) return;
     const timer = window.setTimeout(() => setHomeProjectFlash(null), 700);
@@ -4223,22 +4252,86 @@ function NewChatLandingContent({
       cacheUser,
       sandboxPreviewsOffered,
     );
+  // Harnesses the selected profile declares; null when it doesn't say, so nothing is gated.
+  const sandboxProfileHarnesses = useMemo(() => {
+    const declared = sandboxSelected ? currentSandboxProfile?.harnesses : null;
+    return declared ? new Set(declared.map(profileHarnessId)) : null;
+  }, [sandboxSelected, currentSandboxProfile]);
+  const sandboxProfileName = currentSandboxProfile?.name;
+  // Gates only harnesses the client can name: native-registry rows, in-process SDK
+  // harnesses and SDK labels. Plugin and acp:<slug> ids stay ungated here; the server
+  // checks the same list at create.
+  const profileGatedHarness = useCallback(
+    (harness: string | null | undefined): string | null => {
+      if (!harness || harness === AUTO_HARNESS_ID) return null;
+      const canonical = profileHarnessId(harness);
+      return nativeCodingAgentForHarness(canonical) ||
+        isSdkHarness(canonical) ||
+        Object.hasOwn(brainHarnessLabelsAll, canonical)
+        ? canonical
+        : null;
+    },
+    [brainHarnessLabelsAll],
+  );
+  const sandboxHarnessBlocked = (harness: string | null | undefined): boolean => {
+    const gated = profileGatedHarness(harness);
+    return (
+      sandboxProfileHarnesses !== null && gated !== null && !sandboxProfileHarnesses.has(gated)
+    );
+  };
   const sandboxBlockedReasons = useMemo(
     () =>
       new Map(
-        harnessEntries.flatMap((agent) => {
+        harnessEntries.flatMap((agent): [string, HarnessBlockedReason][] => {
+          const harness = profileGatedHarness(
+            nativeCodingAgentForAvailableAgent(agent)?.harness ?? agent.harness,
+          );
+          if (
+            sandboxProfileHarnesses !== null &&
+            harness !== null &&
+            !sandboxProfileHarnesses.has(harness)
+          ) {
+            return [
+              [
+                agent.id,
+                {
+                  badge: "Not installed",
+                  message: notInstalledOnProfileMessage(agent.display_name, sandboxProfileName),
+                },
+              ],
+            ];
+          }
           if (!sandboxUnsupportedAgents.has(agent.id)) return [];
           const reason = sandboxUnsupportedAgents.get(agent.id);
-          return [[agent.id, reason ?? noReachableModelsMessage(agent.display_name)] as const];
+          return [
+            [
+              agent.id,
+              {
+                badge: "No models available",
+                message: reason ?? noReachableModelsMessage(agent.display_name),
+              },
+            ],
+          ];
         }),
       ),
-    [sandboxUnsupportedAgents, harnessEntries],
+    [
+      sandboxUnsupportedAgents,
+      harnessEntries,
+      sandboxProfileHarnesses,
+      sandboxProfileName,
+      profileGatedHarness,
+    ],
   );
+
   const sandboxHasModelCatalog = sandboxInferenceConfigured || sandboxDefaultModelsEnabled;
   const sandboxBlockedName =
     selectedNativeHarness === null && pickedHarness !== null
       ? (brainHarnessLabelsAll[pickedHarness] ?? pickedHarness)
       : selectedAgent?.display_name;
+  // Agents can switch brains, so the submit check covers the harness that would launch.
+  const sandboxProfileHarnessError = sandboxHarnessBlocked(previewHarness)
+    ? notInstalledOnProfileMessage(sandboxBlockedName, sandboxProfileName)
+    : null;
   const sandboxCatalogError = sandboxSelectedUnsupported
     ? (sandboxModels.data?.error ?? noReachableModelsMessage(sandboxBlockedName))
     : sandboxBoundCatalogError;
@@ -5056,6 +5149,15 @@ function NewChatLandingContent({
                             {AUTO_HARNESS_DESCRIPTION}
                           </span>
                         )}
+                        {sandboxHarnessBlocked(id) && (
+                          <Badge
+                            variant="outline"
+                            className="text-sm"
+                            data-testid={`new-chat-landing-harness-not-installed-${id}`}
+                          >
+                            Not installed
+                          </Badge>
+                        )}
                         {harnessUnconfiguredOnHost(id, harnessWarningHost) && (
                           <Badge
                             variant="outline"
@@ -5071,6 +5173,10 @@ function NewChatLandingContent({
                       </span>
                     ),
                     checked: id === activeSdk,
+                    disabled: sandboxHarnessBlocked(id),
+                    title: sandboxHarnessBlocked(id)
+                      ? notInstalledOnProfileMessage(label, sandboxProfileName)
+                      : undefined,
                     onSelect: () =>
                       handleSetPickedHarness(
                         id === selectedAgent.harness ? null : id,
@@ -6524,12 +6630,17 @@ function NewChatLandingContent({
     }
     if (
       pickerSelectionError !== null ||
+      sandboxProfileHarnessError !== null ||
       sandboxCatalogError !== null ||
       launchProfileError !== null
     ) {
       return {
         field: "other",
-        message: pickerSelectionError ?? sandboxCatalogError ?? launchProfileError,
+        message:
+          pickerSelectionError ??
+          sandboxProfileHarnessError ??
+          sandboxCatalogError ??
+          launchProfileError,
       };
     }
     if (floating && panel.pending)
@@ -7791,13 +7902,15 @@ function NewChatLandingContent({
   const sendLabel = homeProjectDraft !== null ? "Create project" : "Start session";
   const placeholderText = siblingSourceId
     ? "What should this agent work on?"
-    : homeProjectDraft !== null
-      ? "Describe what this project should do…"
-      : isMobileViewport
-        ? "Describe a task..."
-        : selectedProject
-          ? `Start a new session in ${selectedProject}`
-          : "Describe a task to start a new session…";
+    : homeProjectDraft?.custom
+      ? "Describe what your factory should do…"
+      : homeProjectDraft !== null
+        ? "Describe what this project should do…"
+        : isMobileViewport
+          ? "Describe a task..."
+          : selectedProject
+            ? `Start a new session in ${selectedProject}`
+            : "Describe a task to start a new session…";
 
   const isCloudHostEntry = (host: Host) =>
     !!host.sandbox_provider || host.name.toLowerCase().includes("cloud");
@@ -8056,22 +8169,22 @@ function NewChatLandingContent({
               })}
             />
           )}
-          <SandboxProfilePicker
-            provider={effectiveSandboxProvider}
-            // A project shows the default its sandboxes use; ✕ brings back the composer's pick.
-            value={homeProjectDraft !== null ? null : sandboxProfile}
-            onChange={(profile) => {
-              setSandboxProfile(profile);
-              // Saved on pick, like the agent, harness and sandbox provider.
-              if (profile) {
-                writeLastSandboxProfile(profile.provider, profile.id);
-                setSandboxProfilePicks((picks) => picks + 1);
-              }
-            }}
-            rememberedProfileId={homeProjectDraft !== null ? null : rememberedSandboxProfileId}
-            disabled={homeProjectDraft !== null}
-            emptyLabel={projectProfileIssue !== null ? "No default profile" : undefined}
-          />
+          {/* Project mode hides the picker: a project's sandboxes use the provider's default profile. */}
+          {homeProjectDraft === null && (
+            <SandboxProfilePicker
+              provider={effectiveSandboxProvider}
+              value={sandboxProfile}
+              onChange={(profile) => {
+                setSandboxProfile(profile);
+                // Saved on pick, like the agent, harness and sandbox provider.
+                if (profile) {
+                  writeLastSandboxProfile(profile.provider, profile.id);
+                  setSandboxProfilePicks((picks) => picks + 1);
+                }
+              }}
+              rememberedProfileId={rememberedSandboxProfileId}
+            />
+          )}
         </ComposerWorkspaceBar>
       )}
       {!sandboxSelected && homeProjectDraft !== null && (
@@ -8382,22 +8495,37 @@ function NewChatLandingContent({
   // The panel's prompt sits under the window's top edge, so suggestions open below it.
   const suggestionPlacement = floating ? "below" : "above";
 
+  // A starter option's text replaces the draft, and with it the tags and link it came with.
+  const replaceHomePrompt = (prompt: string) => {
+    setMessage(prompt);
+    resetTaggedMentionsRef.current();
+    linkSpaceRef.current = undefined;
+    keptLinkedRef.current = null;
+    forgetKeptLinkedPrompt(siblingSourceId, null);
+    syncsParkedDraftRef.current = true;
+  };
+  const chooseHomeIdea = (idea: HomeProjectIdea) => {
+    homeProject.enter(idea);
+    setHomeProjectFlash(performance.now());
+    textareaRef.current?.focus();
+    landingSurface?.scrollTo?.({ top: 0, behavior: "auto" });
+  };
+
   const factoryIdeas = showFactoryIdeas && (
     <NewSessionFactory
       chosenTitle={homeProjectDraft?.ideaTitle ?? null}
       // A saved project whose setup failed keeps the composer until its retry succeeds.
       disabled={creating || homeProjectSaved}
       onChooseIdea={(idea) => {
-        setMessage(idea.prompt);
-        resetTaggedMentionsRef.current();
-        linkSpaceRef.current = undefined;
-        keptLinkedRef.current = null;
-        forgetKeptLinkedPrompt(siblingSourceId, null);
-        syncsParkedDraftRef.current = true;
-        homeProject.enter(idea);
-        setHomeProjectFlash(performance.now());
-        textareaRef.current?.focus();
-        landingSurface?.scrollTo?.({ top: 0, behavior: "auto" });
+        replaceHomePrompt(idea.prompt);
+        cardPromptRef.current = idea.prompt;
+        chooseHomeIdea(idea);
+      }}
+      onChooseCustom={(idea) => {
+        // A card's prompt goes; text the person wrote stays, with its tags.
+        if (message === cardPromptRef.current) replaceHomePrompt("");
+        cardPromptRef.current = null;
+        chooseHomeIdea(idea);
       }}
     />
   );
@@ -8652,23 +8780,6 @@ function NewChatLandingContent({
                 ),
                 attachments: (
                   <>
-                    {/* Hidden file input for the attach button. */}
-                    <input
-                      ref={fileInputRef}
-                      type="file"
-                      multiple
-                      accept={fileAccept}
-                      className="hidden"
-                      data-testid="new-chat-landing-file-input"
-                      onChange={(e) => {
-                        floating?.onFilePicker("closed");
-                        if (e.target.files) {
-                          addFiles(Array.from(e.target.files));
-                          // Reset so the same file can be re-selected.
-                          e.target.value = "";
-                        }
-                      }}
-                    />
                     {/* Pending attachments — image thumbnails (click to view) + file rows. */}
                     <ComposerAttachments files={files} onRemove={removeFile} />
                     {/* Rejected-attachment feedback: unsupported type or too large */}
@@ -8689,7 +8800,7 @@ function NewChatLandingContent({
               actions={{
                 leading: (
                   <>
-                    <div className="flex shrink-0 items-center">
+                    <div className="relative flex shrink-0 items-center">
                       {/* A project's Lead gets the prompt text only, so nothing attaches. */}
                       {homeProjectDraft === null && (
                         <ComposerAddMenu
@@ -8763,6 +8874,20 @@ function NewChatLandingContent({
                           }}
                         />
                       )}
+                      <ComposerFileInput
+                        ref={fileInputRef}
+                        multiple
+                        accept={fileAccept}
+                        data-testid="new-chat-landing-file-input"
+                        onChange={(e) => {
+                          floating?.onFilePicker("closed");
+                          if (e.target.files) {
+                            addFiles(Array.from(e.target.files));
+                            // Reset so the same file can be re-selected.
+                            e.target.value = "";
+                          }
+                        }}
+                      />
                     </div>
                     {/* Host chip */}
                     <MobileHeaderControlPortal sessionId={null} popoverSlot="host">
@@ -9438,6 +9563,15 @@ function NewChatLandingContent({
               </p>
             )}
 
+            {sandboxProfileHarnessError && (
+              <p
+                className="text-sm text-destructive"
+                role="alert"
+                data-testid="sandbox-profile-harness-error"
+              >
+                {sandboxProfileHarnessError}
+              </p>
+            )}
             {sandboxCatalogError && (
               <p
                 className="flex flex-wrap items-center gap-x-1.5 text-sm text-destructive"
