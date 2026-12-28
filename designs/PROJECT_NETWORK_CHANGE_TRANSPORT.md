@@ -21,9 +21,16 @@ captures the connection capability and pins its generation on dispatch. Missing
 tunnels return `no_tunnel` with no forwarding. Missing capability returns
 `unsupported`; generic TCP support does not imply network-change support.
 
-Version 2 carries the existing `NetworkIntent`, a bounded attempt ID and `apply`
-or `inspect`. Each explicit attempt must use a new attempt ID while preserving
-the intent. The wire limit is 128 KiB; identifiers, rules and route fields also
+Version 2 carries `WireNetworkIntent`, a bounded attempt ID and `apply` or
+`inspect`. The wire intent has exactly six required fields: `key`,
+`operation_id`, `request_id`, `destination`, `expected_version`, `expires_at`.
+`project_intent_to_wire` explicitly copies only those fields from the project
+`NetworkIntent`; its `last_acknowledged_version` stays in trusted project state.
+Never serialize the project dataclass directly. A seventh field is invalid in
+the request, nested request echo and accepted evidence. This preserves the
+frozen version 2 contract without adding defaults or ignoring unknown fields.
+Each explicit attempt must use a new attempt ID while preserving the intent.
+The wire limit is 128 KiB; identifiers, rules and route fields also
 have fixed bounds. HTTP/JSON between planes becomes framed HTTP on the existing
 runner tunnel. Neither endpoint is registered by this module. An all-in-one
 deployment can explicitly invoke the same session receiver in process.
@@ -107,6 +114,11 @@ may explicitly inspect the same command once, without resending or polling.
 The launch receiver dispatches `inspect` only to
 `inspect_sandbox_network_change`; an older injected owner without that method
 returns `unsupported`. It never falls back to the owner's apply callback.
+Only an explicit `apply` reaches that callback; any other action is rejected
+before dispatch. An owner's `rejected` result must prove refusal before mutation
+in that call. An error after possible application remains `unconfirmed`, even
+when subsequent evidence is malformed or cannot be validated. Neither result
+proves that an earlier call did not apply.
 
 There are no automatic retries, redirects, rerouting, local-host fallbacks or
 saved callers. Cancellation propagates without an acknowledgement; tunnel
@@ -114,6 +126,9 @@ cancellation is best effort and cannot prove non-delivery. Lost, late, stale,
 malformed, replaced or uncertain replies remain unconfirmed. Old service 404,
 405, 501/UNIMPLEMENTED and missing runner/provider capabilities are unsupported,
 distinct from rejection. No mixed-fleet rollout depends on new peer support.
+JSON decoder recursion failures are normalized to `ValueError`: malformed
+ingress fails before lookup or dispatch, and a malformed reply remains
+unconfirmed without an additional request or mutation.
 
 ## Review and validation
 
@@ -124,6 +139,14 @@ includes tenant/launch rejection, replacement, capability absence, lost response
 cancellation, interval edges/rounding, expiry narrowing, conflicting reuse,
 bounded history, lost UTC and uncertain closure. These fixtures do not prove
 production provider enforcement or establish a production clock guarantee.
+The mixed-peer fixture loads the frozen transport and its original intent
+dependency from local Git objects under isolated module names. This tests the
+actual historical decoder and encoder in both directions for HTTP and TCP,
+apply and inspect, with a nonzero project acknowledgement fence. The existing
+in-memory scenario remains the transport boundary; no additional service or
+shared test helper is needed. Malformed request and reply regressions stay
+within the existing byte limit and verify phase-specific failure behavior.
+The historical fixture requires those retained Git objects and never fetches.
 
 Run `uv run --no-sync pytest --confcutdir=tests/planes
 tests/planes/test_network_changes.py --reruns 0 -n 0`. The configuration boundary
@@ -132,14 +155,17 @@ keeps unrelated global process/database fixtures out of this isolated scenario.
 Before activation, separately review managed service identity/RPC mapping, trusted
 launch lifecycle registration, provider enforcement/UTC evidence export and the
 project acknowledgement bridge. Existing grant operations accept local bindings
-and observations, not these portable receipts; that contract remains unchanged.
+and observations or a trusted `TrustedGrantConfirmation`, not an unverified
+portable receipt; their authority contract remains unchanged.
 Schema, flags, admission, production callers and launcher registration are
 separate work. No production permission or expiry behavior changes in this slice.
 
 ## Recovery compatibility and proposed binding mapping
 
-The immutable `NetworkIntent` remains unchanged. An initial
-explicit delivery maps to `apply`; `apply_pending(..., retry=True)` must map to
+Keep the complete original project `NetworkIntent`, including
+`last_acknowledged_version`, in trusted call context. Map its six wire fields
+through `project_intent_to_wire` before delivery. An initial explicit delivery
+maps to `apply`; `apply_pending(..., retry=True)` must map to
 `inspect` with the unchanged intent and a new attempt ID. The latter reaches
 the launch owner's inspection method once and cannot invoke its apply callback.
 Both an absent saved command and an older owner remain unconfirmed after that
@@ -147,9 +173,12 @@ read. A new delivery is never inferred from failed or inconclusive inspection.
 
 At the real launch owner, resolve and retain the original local
 `TrustedHostBinding`; delegate to the local apply or inspection method there.
-Export `accepted.expires_at` only from the actual deadline attestation in
-`TrustedHostBinding.bound_expires_at`, with matching fresh local observations.
-Missing attestation cannot confirm a grant. For clipped expiry, retain the
+The current binding's `bound_expires_at` is a nominal UTC deadline; the local
+operation verifier widens it by the trusted host and project clock bounds.
+It is not itself the conservative earliest expiry required on the wire.
+Export `accepted.expires_at` only from a validated retained expiry window,
+rounded down, with matching fresh local observations. Missing attestation cannot
+confirm a grant. For clipped expiry, retain the
 original intent in `reply.request` and report the actual deadline in `accepted`
 and `effective_expires_at`. This is observed narrower enforcement, never proof
 of the longer requested permission. Never copy the requested expiry into an
@@ -166,15 +195,27 @@ The existing project CAS must reject superseded pending operations and late
 proof. Read `GrantInspection.confirmation` and `pending_operation`; transport
 `observed` is not project confirmation, effective permission or completed revoke.
 
-The real remote bridge remains a separate project-plane proposal. Its current
-local API requires `TrustedHostBinding` and `NetworkGrantObservation`, including
-opaque object identity and host-local clock values. A portable reply cannot be
-decoded into those trusted values. Review an authenticated portable-proof
-verifier bound to the captured project fences and original approval before
-connecting acknowledgement or recovery. No such verifier, authority decision,
-project write, route or additional lookup is implemented here. The launch owner
-must separately validate deadline attestation and inspection-only behavior;
-these fixtures do not validate a production binding adapter.
+The real remote bridge remains a separate project-plane proposal. The operation
+API's `TrustedGrantConfirmation` requires the original project intent, resulting
+version, verified provider state, earliest/latest expiry and trusted host bound.
+A verifier must retain the original project intent and use it only after
+validating the wire reply against the captured command, current project fences
+and original approval. Never reconstruct project intent from host evidence or
+synthesize `last_acknowledged_version` from `resulting_version`; only the project
+operation's conditional confirmation may advance that acknowledgement fence.
+
+The frozen wire carries conservative earliest expiry but neither latest expiry
+nor the host clock bound. Its observation interval bounds observation time,
+not expiry. An independently authenticated retained expiry window and clock
+assurance are still required for portable confirmation. Do not treat the
+observation interval as an expiry window, fabricate a zero-width expiry window,
+or widen the already conservative earliest expiry as if it were the nominal
+binding deadline. The source and association of that retained evidence require
+separate review before integration; this follow-up adds no wire fields or proof
+source. Local recovery still requires opaque binding identity and fresh local
+observations, which a portable reply cannot reconstruct. No verifier, authority
+decision, project write, route or additional lookup is implemented here. These
+fixtures do not validate a production binding adapter.
 
 ## Managed mapping handoff
 
@@ -188,7 +229,7 @@ The committed host ID is the routing key; it confers no authority. Plane all
 invokes the same receiver in process with the same trust checks.
 
 Request fields are `version` (2), `attempt_id` (1..256 characters), `action`
-(`apply`/`inspect`) and `intent` (the immutable upstream `NetworkIntent`). Reply
+(`apply`/`inspect`) and `intent` (the six-field `WireNetworkIntent` above). Reply
 fields are `version` (2), the full echoed `request`, `outcome`, and nullable
 `evidence` (omitted evidence also defaults to null). Evidence fields are
 `accepted`, `resulting_version`, `observed_earliest`, `observed_latest`,

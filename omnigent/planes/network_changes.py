@@ -17,7 +17,8 @@ from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.host.network_control import HttpNetworkDestination
 from omnigent.inner.egress.grants import _destination
 from omnigent.planes.grant_decisions import HttpCapability
-from omnigent.planes.grant_operations import GrantDestination, GrantKey, NetworkIntent
+from omnigent.planes.grant_operations import GrantDestination, GrantKey
+from omnigent.planes.grant_operations import NetworkIntent as ProjectNetworkIntent
 from omnigent.planes.handlers import PlaneAuth
 from omnigent.planes.http_client import _HttpPlaneClient
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
@@ -123,7 +124,10 @@ class UnsupportedNetworkChangeVersion(ValueError):
 
 
 def _require_wire_version(body: bytes | bytearray) -> None:
-    payload = json.loads(body)
+    try:
+        payload = json.loads(body)
+    except RecursionError as error:
+        raise ValueError("Network change JSON nesting exceeds decoder limits") from error
     envelopes = [payload]
     if isinstance(payload, dict) and "request" in payload:
         envelopes.append(payload["request"])
@@ -134,7 +138,22 @@ def _require_wire_version(body: bytes | bytearray) -> None:
             raise UnsupportedNetworkChangeVersion("Unsupported network change version")
 
 
-def _bounded_intent(intent: NetworkIntent) -> NetworkIntent:
+@dataclass(frozen=True)
+class WireNetworkIntent:
+    """Frozen six-field wire contract, independent of project-state evolution."""
+
+    key: GrantKey
+    operation_id: str
+    request_id: str
+    destination: GrantDestination
+    expected_version: int
+    expires_at: datetime | None
+
+    def __post_init__(self) -> None:
+        _bounded_intent(self)
+
+
+def _bounded_intent(intent: WireNetworkIntent) -> WireNetworkIntent:
     target = intent.destination
     identifiers = (
         intent.key.project_id,
@@ -187,6 +206,18 @@ def _bounded_intent(intent: NetworkIntent) -> NetworkIntent:
     return intent
 
 
+def project_intent_to_wire(intent: ProjectNetworkIntent) -> WireNetworkIntent:
+    """Project only frozen fields; retain the original intent for trusted fencing."""
+    return WireNetworkIntent(
+        key=intent.key,
+        operation_id=intent.operation_id,
+        request_id=intent.request_id,
+        destination=intent.destination,
+        expected_version=intent.expected_version,
+        expires_at=intent.expires_at,
+    )
+
+
 class _WireValue(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
@@ -195,7 +226,7 @@ class NetworkChangeRequest(_WireValue):
     version: Literal[2] = 2
     attempt_id: str = Field(min_length=1, max_length=256)
     action: Literal["apply", "inspect"]
-    intent: NetworkIntent
+    intent: WireNetworkIntent
 
     _validate_intent = field_validator("intent")(_bounded_intent)
 
@@ -203,7 +234,7 @@ class NetworkChangeRequest(_WireValue):
 class NetworkChangeEvidence(_WireValue):
     """Launch-owner-validated evidence; all wire times are conservative UTC."""
 
-    accepted: NetworkIntent
+    accepted: WireNetworkIntent
     resulting_version: int = Field(ge=1, le=2**63 - 1)
     observed_earliest: int = Field(ge=-_MAX_WIRE_US, le=_MAX_WIRE_US)
     observed_latest: int = Field(ge=-_MAX_WIRE_US, le=_MAX_WIRE_US)
@@ -284,7 +315,7 @@ def _checked_reply(
 
 
 def confirms_network_change(
-    current: NetworkIntent,
+    current: WireNetworkIntent,
     request: NetworkChangeRequest,
     reply: NetworkChangeReply,
     *,
@@ -416,7 +447,7 @@ class SessionNetworkChangeReceiver:
         self,
         auth: PlaneAuth,
         registry: TunnelRegistry,
-        lookup: Callable[[NetworkIntent], RunnerNetworkTarget | None],
+        lookup: Callable[[WireNetworkIntent], RunnerNetworkTarget | None],
         *,
         clock: Callable[[], datetime] = _now,
         clock_guarantee: TrustedClockGuarantee | None = None,
@@ -486,7 +517,7 @@ class TrustedLaunchTiming:
     The project guarantee comes from authenticated runtime assurance metadata.
     """
 
-    intent: NetworkIntent
+    intent: WireNetworkIntent
     project_clock: TrustedClockGuarantee
     expiry_earliest_ns: int | None
     expiry_latest_ns: int | None
@@ -560,7 +591,7 @@ class NetworkChangeLaunchOwner(Protocol):
         ...
 
     async def receive(self, request: NetworkChangeRequest) -> NetworkChangeReply:
-        """Apply once; called only for an explicit apply request."""
+        """Apply once; report rejection only for a proven pre-mutation refusal."""
         ...
 
     async def inspect_sandbox_network_change(
@@ -588,6 +619,8 @@ class LaunchNetworkChangeReceiver:
     ) -> NetworkChangeReply:
         if request.version != 2:
             return _reply(request, "unsupported")
+        if request.action not in ("apply", "inspect"):
+            return _reply(request, "rejected")
         now = _clock_sample(self._clock, self._clock_guarantee)
         if (
             authenticated_launch != self._owner.target
@@ -630,8 +663,10 @@ class LaunchNetworkChangeReceiver:
                 if not callable(getattr(self._owner, "inspect_sandbox_network_change", None)):
                     return _reply(request, "unsupported")
                 reply = await self._owner.inspect_sandbox_network_change(request)
-            else:
+            elif request.action == "apply":
                 reply = await self._owner.receive(request)
+            else:
+                return _reply(request, "rejected")
         except NotImplementedError:
             return _reply(request, "unsupported")
         except (TimeoutError, ConnectionError, ValueError, TypeError):

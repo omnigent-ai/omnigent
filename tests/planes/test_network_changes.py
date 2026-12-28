@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import json
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import httpx
 import pytest
 from pydantic import ValidationError
 from starlette.datastructures import Headers
 
+import omnigent.planes.network_changes as network_changes
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
 from omnigent.host.network_control import HttpNetworkDestination, NetworkControlLaunch
 from omnigent.inner.datamodel import TcpEgressRoute
@@ -56,6 +60,42 @@ from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 
 TOKEN = "test-service-token"
 HEADERS = Headers({PLANE_TOKEN_HEADER: TOKEN})
+FROZEN_WIRE_REVISION = "0745e381fe56741416448f03674580bd154477fd"
+WIRE_INTENT_FIELDS = {
+    "key",
+    "operation_id",
+    "request_id",
+    "destination",
+    "expected_version",
+    "expires_at",
+}
+
+
+@pytest.fixture
+def frozen_peer(monkeypatch):
+    """Load the actual historical peer with its historical intent dependency."""
+    for name, path in (
+        ("_frozen_network_grant_operations", "omnigent/planes/grant_operations.py"),
+        ("_frozen_network_transport", "omnigent/planes/network_changes.py"),
+    ):
+        source = subprocess.run(
+            ["git", "show", f"{FROZEN_WIRE_REVISION}:{path}"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        tree = ast.parse(source, filename=path)
+        if name == "_frozen_network_transport":
+            for node in tree.body:
+                if (
+                    isinstance(node, ast.ImportFrom)
+                    and node.module == "omnigent.planes.grant_operations"
+                ):
+                    node.module = "_frozen_network_grant_operations"
+        module = ModuleType(name)
+        monkeypatch.setitem(sys.modules, name, module)
+        exec(compile(tree, path, "exec"), module.__dict__)
+    return module
 
 
 def utc_us(value):
@@ -312,10 +352,15 @@ def scenario(request):
         target=target,
         context=AuthenticatedProjectService(7, "project"),
         owner=owner,
+        project_intent=intent,
         launch=LaunchNetworkChangeReceiver(
             owner, clock=lambda: clock.now, clock_guarantee=clock.host_guarantee
         ),
-        request=NetworkChangeRequest(attempt_id="attempt", action="apply", intent=intent),
+        request=NetworkChangeRequest(
+            attempt_id="attempt",
+            action="apply",
+            intent=network_changes.project_intent_to_wire(intent),
+        ),
     )
 
 
@@ -341,6 +386,89 @@ async def test_versioned_integer_observation_interval(scenario):
     wire["evidence"]["observed_latest"] = instant
     parsed = NetworkChangeReply.model_validate_json(json.dumps(wire))
     assert parsed.evidence.observed_earliest == parsed.evidence.observed_latest == instant
+
+
+@pytest.mark.parametrize("action", ["apply", "inspect"])
+async def test_six_field_intents_round_trip_with_frozen_peer(scenario, frozen_peer, action):
+    frozen_peer.NetworkChangeRequest.model_validate_json(scenario.request.model_dump_json())
+    project = replace(scenario.project_intent, expected_version=7, last_acknowledged_version=7)
+    intent = network_changes.project_intent_to_wire(project)
+    request = NetworkChangeRequest(attempt_id="mapped-apply", action="apply", intent=intent)
+    scenario.owner.version = 7
+    reply = await FixturePod(scenario).deliver(request)
+    if action == "inspect":
+        request = request.model_copy(update={"action": "inspect", "attempt_id": "mapped-inspect"})
+        reply = await FixturePod(scenario).deliver(request)
+    assert reply.outcome == "observed" and reply.evidence.resulting_version == 8
+    payload = json.loads(reply.model_dump_json())
+    for encoded in (payload["request"]["intent"], payload["evidence"]["accepted"]):
+        assert set(encoded) == WIRE_INTENT_FIELDS
+    old_request = frozen_peer.NetworkChangeRequest.model_validate_json(request.model_dump_json())
+    old_reply = frozen_peer.NetworkChangeReply.model_validate_json(reply.model_dump_json())
+    assert NetworkChangeRequest.model_validate_json(old_request.model_dump_json()) == request
+    assert NetworkChangeReply.model_validate_json(old_reply.model_dump_json()) == reply
+    assert old_reply.model_dump(mode="json") == payload
+    assert project.last_acknowledged_version == project.expected_version == 7
+    with pytest.raises(ValidationError):
+        NetworkChangeRequest(attempt_id="unmapped", action="apply", intent=project)
+
+
+@pytest.mark.parametrize("location", ["intent", "echo", "accepted"])
+async def test_seventh_intent_field_is_invalid(scenario, frozen_peer, location):
+    reply = await FixturePod(scenario).deliver(scenario.request)
+    body = json.loads((scenario.request if location == "intent" else reply).model_dump_json())
+    target = (
+        body["intent"]
+        if location == "intent"
+        else (body["request"]["intent"] if location == "echo" else body["evidence"]["accepted"])
+    )
+    target["last_acknowledged_version"] = 7
+    for peer in (network_changes, frozen_peer):
+        model = peer.NetworkChangeRequest if location == "intent" else peer.NetworkChangeReply
+        with pytest.raises(ValidationError):
+            model.model_validate_json(json.dumps(body))
+
+
+async def test_bounded_deep_json_request_is_refused_without_dispatch(scenario):
+    body = b'{"version":2,"padding":' + b"[" * 60000 + b"0" + b"]" * 60000 + b"}"
+    assert len(body) < NETWORK_CHANGE_BYTES
+    pod = FixturePod(scenario)
+    with pytest.raises(ValueError, match="nesting"):
+        await pod.receiver.receive(scenario.context, HEADERS, body)
+    assert not pod.lookups and pod.connection.outbound_queue.empty()
+    assert scenario.owner.applications == 0
+
+
+async def test_bounded_deep_json_reply_stays_unconfirmed_after_application(scenario):
+    applied = await FixturePod(scenario).deliver(scenario.request)
+    assert applied.outcome == "observed"
+    body = b'{"version":2,"padding":' + b"[" * 60000 + b"0" + b"]" * 60000 + b"}"
+    assert len(body) < NETWORK_CHANGE_BYTES
+    calls = []
+
+    def malformed_reply(request):
+        calls.append(request)
+        return httpx.Response(200, content=body)
+
+    async with HttpNetworkChanges(
+        token=TOKEN,
+        transport=httpx.MockTransport(malformed_reply),
+        clock=lambda: scenario.clock.now,
+        clock_guarantee=scenario.clock.project_guarantee,
+    ) as client:
+        reply = await client.send(scenario.request)
+    assert reply.outcome == "unconfirmed" and not confirmed(scenario, reply)
+    assert len(calls) == scenario.owner.applications == 1
+
+
+async def test_invalid_action_never_falls_back_to_apply(scenario, monkeypatch):
+    async def forbidden_apply(request):
+        pytest.fail("Invalid action fell back to apply")
+
+    monkeypatch.setattr(scenario.owner, "receive", forbidden_apply)
+    request = scenario.request.model_copy(update={"action": "invalid"})
+    reply = await scenario.launch.receive(scenario.target, request)
+    assert reply.outcome == "rejected" and scenario.owner.applications == 0
 
 
 @pytest.mark.parametrize(
