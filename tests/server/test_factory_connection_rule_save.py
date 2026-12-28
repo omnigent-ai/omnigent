@@ -303,6 +303,18 @@ async def test_a_watcher_with_no_place_to_run_saves_nothing(
 
 
 @pytest.mark.asyncio
+async def test_a_server_without_automations_keeps_the_rule_and_answers_409(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    monkeypatch.setattr(app.state.factory, "slack_manager_tasks", lambda: None)
+    response = await save(client, project, _body())
+    assert response.status_code == 409, response.text
+    assert len(ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items) == 1
+    assert watchers(app) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("agent", ["missing", "another-users"])
 async def test_an_unusable_project_agent_saves_nothing(make: Any, db_uri: str, agent: str) -> None:
     app, client, project = await rule_project(make, db_uri)

@@ -31,6 +31,7 @@ from omnigent.factory.beta.slack_manager import (
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import watcher_matches
 from omnigent.factory.managed_tasks import WatcherTarget, managed_task_run_allowed
+from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_owner_id
 
 if TYPE_CHECKING:
@@ -262,7 +263,19 @@ def rule_watcher_problem(
     if (
         configuration is None
         or not watcher_matches(task, watcher, canonical=configuration)
-        or not _usable_manager_session(factory, task)
+        or not _usable_session(factory, task)
     ):
         return "This GitHub watcher can't run as saved; this run was skipped."
     return None
+
+
+def _usable_session(factory: FactoryRuntime, task: ScheduledTask) -> bool:
+    """Whether the watcher's session can run, reading only the labels that check reads."""
+    from omnigent.server.scheduled.fire import continued_session_label_keys
+
+    conversations = factory.conversation_store
+    if conversations is None or not task.session_id:
+        return False
+    keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL)
+    source = conversations.get_conversation(task.session_id, label_keys=keys)
+    return source is not None and _usable_manager_session(factory, task, source=source)

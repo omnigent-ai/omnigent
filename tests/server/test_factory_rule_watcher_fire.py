@@ -80,6 +80,9 @@ async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
     # A Slack manager's sender note would tell a GitHub watcher about Slack senders.
     assert prompts == [task.prompt]
     assert run.status != "skipped", run.error
+    # The preflight's session check, the first label read, reads only the keys it needs.
+    labels = [sql for sql in statements if sql.startswith("SELECT conversation_labels")]
+    assert 'conversation_labels."key" IN (' in labels[0], labels[0]
 
 
 @pytest.mark.asyncio
