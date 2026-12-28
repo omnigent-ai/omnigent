@@ -1,4 +1,5 @@
-"""The server stamps its read budget on the pull request calls it forwards to a host."""
+"""The server stamps its flags on the calls it forwards to a host: the read budget on pull
+request calls, working_copy_snapshot on calls that read snapshots."""
 
 from __future__ import annotations
 
@@ -28,7 +29,11 @@ class _Registry:
         )
 
 
-async def _forwarded(session_id: str | None) -> dict[str, Any]:
+async def _forwarded(
+    session_id: str | None,
+    method: str = "GetPullRequest",
+    request: Any = None,
+) -> dict[str, Any]:
     registry = _Registry()
     host = SimpleNamespace(pending_workspace_calls={})
     service = HostWorkspaceService(
@@ -36,7 +41,7 @@ async def _forwarded(session_id: str | None) -> dict[str, Any]:
         content_search=False,
     )
     async for _ in service._forward(
-        "GetPullRequest", pb.GetPullRequestRequest(), session_id=session_id
+        method, request or pb.GetPullRequestRequest(), session_id=session_id
     ):
         pass
     (frame,) = registry.sent
@@ -60,3 +65,16 @@ async def test_a_pull_request_call_carries_the_servers_read_budget(
     # Only pull request calls, which name the session, carry them.
     unnamed = await _forwarded(None)
     assert "github_read_budget" not in unnamed and "github_etag_reads" not in unnamed
+
+
+@pytest.mark.parametrize("features", ["", "working_copy_snapshot"], ids=["off", "on"])
+async def test_only_calls_that_read_snapshots_carry_the_working_copy_snapshot_stamp(
+    monkeypatch: pytest.MonkeyPatch, features: str
+) -> None:
+    flags = feature_flags.resolve_feature_flags({feature_flags.FEATURES_ENV_VAR: features})
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda: flags)
+
+    listed = await _forwarded(None, "ListWorkingCopyChanges", pb.ListWorkingCopyChangesRequest())
+    assert listed["working_copy_snapshot"] is bool(features)
+    read = await _forwarded(None, "ReadFile", pb.ReadFileRequest())
+    assert "working_copy_snapshot" not in read

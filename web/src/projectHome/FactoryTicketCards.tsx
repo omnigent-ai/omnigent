@@ -20,7 +20,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
-import type { Ticket, TicketLabel } from "@/lib/factoryApi";
+import type { FactoryWorkRules, Ticket, TicketLabel } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import {
   TicketCardActivity,
@@ -34,7 +34,7 @@ import { askAttentionText, askNeedsViewer } from "./factoryTicketDecision";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { CARD_TOOLTIP_GUARDS, TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketNumberLabel } from "./FactoryTicketNumber";
-import { NEEDS_HUMAN_LABEL, personName } from "./factoryTicketLabels";
+import { NEEDS_HUMAN_LABEL, labelWithKindName, personName } from "./factoryTicketLabels";
 import { fitTicketLabels, TICKET_LABEL_MAX_WIDTH_RATIO } from "./factoryTicketLabelFit";
 import { projectTicketPanelSearch } from "./projectHomeNavigation";
 
@@ -52,6 +52,8 @@ export interface TicketCardsProps {
   /** An action shown with the empty state, such as filing in the first stage. */
   emptyAction?: ReactNode;
   desktopPresentation?: boolean;
+  /** Names each kind label by its id in the work rules. */
+  kinds?: FactoryWorkRules["kinds"];
 }
 
 interface TicketRelation {
@@ -110,6 +112,7 @@ export function TicketCards({
   emptyLabel,
   emptyAction,
   desktopPresentation = false,
+  kinds,
 }: TicketCardsProps) {
   const sharedRelations = useContext(TicketCardRelationsContext);
   const [localHovered, setLocalHovered] = useState<TicketRelation | null>(null);
@@ -137,6 +140,7 @@ export function TicketCards({
           unread: unread.includes(ticket.id),
           cancelled,
           desktopPresentation,
+          kinds,
           selected: ticket.id === selectedTicketId,
           related:
             activeRelation !== null &&
@@ -209,6 +213,7 @@ export interface TicketCardProps {
   desktopPresentation?: boolean;
   /** The drag overlay's copy: its chips and agents take no pointer, so they show no tooltip. */
   dragPreview?: boolean;
+  kinds?: FactoryWorkRules["kinds"];
 }
 
 /** A compact board card using only data already included in the ticket list response. */
@@ -225,6 +230,7 @@ export function TicketCard({
   dragging = false,
   desktopPresentation = false,
   dragPreview = false,
+  kinds,
 }: TicketCardProps) {
   const [searchParams] = useSearchParams();
   const overlayLinkProps = dragPreview
@@ -336,6 +342,7 @@ export function TicketCard({
       </span>
       <TicketCardChips
         ticket={ticket}
+        kinds={kinds}
         askShown={Boolean(chipAsk)}
         descriptionId={descriptionId}
         chipLinkProps={overlayLinkProps}
@@ -445,11 +452,13 @@ function TicketCardLink({
 /** Card metadata uses only the list row; detail label controls remain independent. */
 function TicketCardChips({
   ticket,
+  kinds,
   askShown,
   descriptionId,
   chipLinkProps,
 }: {
   ticket: Ticket;
+  kinds: FactoryWorkRules["kinds"] | undefined;
   askShown: boolean;
   descriptionId: string;
   chipLinkProps: TicketCardChipLinkProps | undefined;
@@ -459,8 +468,8 @@ function TicketCardChips({
     return [
       ...(kind ? [kind] : []),
       ...ticket.labels.filter((label) => label.key !== "kind" && label.key !== NEEDS_HUMAN_LABEL),
-    ];
-  }, [ticket.labels]);
+    ].map((label) => labelWithKindName(label, kinds));
+  }, [ticket.labels, kinds]);
   const kind = labels[0]?.key === "kind" ? labels[0] : undefined;
   const labelCount = labels.length - (kind ? 1 : 0);
   const needsHuman = ticket.labels.find((label) => label.key === NEEDS_HUMAN_LABEL);

@@ -29,6 +29,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import spaces as spaces_routes
 from omnigent.server.app import create_app
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_OWNER,
     LEVEL_READ,
@@ -697,6 +698,33 @@ async def test_an_agent_writes_only_from_a_private_session(
         assert refused.status_code == 403, (method, path, refused.text)
         assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
     # Alice herself, outside the agent, still reads them.
+    assert (await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))).status_code == 200
+
+
+async def test_an_agent_reads_no_spaces_once_its_session_is_shared_for_comment(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    created = await client.post("/v1/spaces", json={"name": "From agent"}, headers=agent)
+    assert created.status_code == 201, created.text
+    space_id = created.json()["id"]
+
+    # Bob's comments reach Alice's agent, so a Comment grant closes her spaces to it.
+    stores.permissions.grant(BOB, session.id, LEVEL_COMMENT)
+    for method, path in (
+        ("POST", "/v1/spaces"),
+        ("GET", "/v1/spaces"),
+        ("GET", f"/v1/spaces/{space_id}"),
+    ):
+        refused = await client.request(
+            method, path, json={"name": "Again"} if method == "POST" else None, headers=agent
+        )
+        assert refused.status_code == 403, (method, path, refused.text)
+        assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
     assert (await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))).status_code == 200
 
 
