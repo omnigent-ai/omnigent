@@ -6,7 +6,9 @@ import json
 from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -17,16 +19,22 @@ from sqlalchemy import LargeBinary, insert, literal, select, type_coerce, update
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import SqlScheduledTask, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.beta.connection_rule_reads import (
-    batch_session_permissions,
-    rule_view,
-    session_usable,
-)
+from omnigent.factory.beta.connection_rule_reads import batch_session_permissions, rule_view
 from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
+from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
 from omnigent.factory.beta.slack_manager import _usable_manager_session
-from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore
-from omnigent.factory.beta.watcher_health import WatcherHealth
+from omnigent.factory.beta.store import (
+    BetaRevisionConflictError,
+    BetaStoreError,
+    SqlAlchemyBetaFactoryStore,
+)
+from omnigent.factory.beta.watcher_health import (
+    STARTUP_LABEL_KEYS,
+    WatcherHealth,
+    watcher_session_usable,
+)
+from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -39,6 +47,7 @@ from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_wi
 from omnigent.server.scheduled.fire import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     check_continued_session,
+    continued_session_label_keys,
 )
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from omnigent.stores.host_store import HostStore
@@ -71,6 +80,10 @@ READER_KEYS = {
     "post_ticket_link",
     "health",
     "can_manage",
+    "allow_lead_reply",
+    "ask_ticket_link",
+    "post_as_bot",
+    "post_as_bot_available",
 }
 OWNER_KEYS = READER_KEYS | {
     "provider_instance",
@@ -80,9 +93,9 @@ OWNER_KEYS = READER_KEYS | {
     "revision",
     "account_user_id",
 }
-REPAIR = {"state": "needs_repair", "action": "repair_watcher", "reason": None}
-# A second chunk of sessions reads its rows, labels and metadata again.
-SECOND_LABEL_CHUNK_STATEMENTS = 3
+REPAIR = {"state": "needs_repair", "action": None, "reason": None}
+# Each chunk of sessions after the first reads its rows, labels and metadata again.
+LABEL_CHUNK_STATEMENTS = 3
 
 
 class UnsupportedPermissionStore(SqlAlchemyPermissionStore):
@@ -216,6 +229,8 @@ def _assert_view(item: dict[str, Any], *, owner: bool) -> None:
     assert all(isinstance(event, str) for event in item["events"])
     assert item["can_manage"] is owner
     assert item["post_ticket_link"] is False
+    # No rule provider has a bot sender.
+    assert item["post_as_bot"] is item["post_as_bot_available"] is False
     assert item["destination"] == (
         {"kind": "lead", "stage_id": None} if owner else {"kind": "lead"}
     )
@@ -236,15 +251,21 @@ def _assert_view(item: dict[str, Any], *, owner: bool) -> None:
 async def test_each_role_gets_its_exact_view(rule_server: Any, user: str) -> None:
     rules = [_seed(rule_server, provider) for provider in PROVIDERS]
     project = rule_server[2]
-    # Removed settings stored on a rule never reach the fixed deprecated view keys.
+    # Removed settings never reach the deprecated keys or turn Ask on, which needs Allow;
+    # a non-boolean Allow reads as off and leaves its rule readable.
     beta = rule_server[0].state.factory.beta
-    stored = beta.get_doc_after_gate(project.id, "connection_rule", rules[0].id).payload
-    legacy = {
-        "post_ticket_link": True,
-        "destination": {"kind": "factory_ticket", "stage_id": "stage"},
-        "destination_project_id": uuid4().hex,
-    }
-    assert beta.put_doc(project.id, "connection_rule", rules[0].id, {**stored, **legacy})
+    saved = [
+        {
+            "post_ticket_link": True,
+            "destination": {"kind": "factory_ticket", "stage_id": "stage"},
+            "destination_project_id": uuid4().hex,
+        },
+        {"allow_lead_reply": "true", "ask_ticket_link": True},
+        {"ask_ticket_link": True},
+    ]
+    for rule, settings in zip(rules, saved, strict=False):
+        stored = beta.get_doc_after_gate(project.id, "connection_rule", rule.id).payload
+        assert beta.put_doc(project.id, "connection_rule", rule.id, {**stored, **settings})
     response = await _get(rule_server, _url(project), user)
     assert response.status_code == 200, response.text
     page = response.json()
@@ -254,6 +275,10 @@ async def test_each_role_gets_its_exact_view(rule_server: Any, user: str) -> Non
     for item in page["data"]:
         # Only the project's owner gets the full view, though a Manager has the same level.
         _assert_view(item, owner=user == OWNER)
+        assert (item["allow_lead_reply"], item["ask_ticket_link"]) == (
+            item["id"] != rules[1].id,
+            item["id"] == rules[2].id,
+        )
         individual = await _get(rule_server, _url(project) + "/" + item["id"], user)
         assert individual.status_code == 200
         assert individual.json() == item
@@ -272,6 +297,49 @@ async def test_non_member_gets_404(rule_server: Any, db_uri: str) -> None:
                 "error": {"code": "not_found", "message": "Project not found"}
             }
     assert not any(is_write_statement(sql) for sql in statements)
+
+
+async def test_only_the_owner_saves_reply_settings(rule_server: Any, db_uri: str) -> None:
+    app, client, project = rule_server[:3]
+    rule = _seed(rule_server, state="usable")
+    url = _url(project, rule) + "/reply-settings"
+    tasks = _snapshot(db_uri)[1]
+
+    async def put(body: Any, user: str = OWNER) -> Any:
+        content = body if isinstance(body, bytes) else json.dumps(body)
+        headers = {"X-Forwarded-Email": user, "Content-Type": "application/json"}
+        return await client.put(url, content=content, headers=headers)
+
+    off = {"allow_lead_reply": False, "ask_ticket_link": True}
+    # The owner gate answers before the body is read, and the body is capped.
+    padded = json.dumps(off).encode() + b" " * REPLY_SETTINGS_MAX_BYTES
+    for body, user, status in (
+        (b"{", MANAGER, 404),
+        (b"{", OWNER, 422),
+        (b"\xff", OWNER, 422),
+        (padded, OWNER, 413),
+    ):
+        assert (await put(body, user)).status_code == status, (body[:8], user)
+    for refused in (
+        {"allow_lead_reply": True},
+        {**off, "ask_ticket_link": "true"},
+        {**off, "post_as_bot": False},
+        {**off, "post_ticket_link": False},
+    ):
+        assert (await put(refused)).status_code == 422, refused
+    saved = (await put(off)).json()
+    assert (saved["allow_lead_reply"], saved["ask_ticket_link"]) == (False, False)
+    assert saved["revision"] == rule.revision + 1
+    assert (await _get(rule_server, _url(project, rule), OWNER)).json() == saved
+    stored = app.state.factory.beta.get_doc(project.id, "connection_rule", rule.id).payload
+    assert stored["allow_lead_reply"] is stored["ask_ticket_link"] is False
+    assert (await put({**off, "allow_lead_reply": True})).json()["ask_ticket_link"] is True
+    # Saving never touches the watcher, and one conflict reads the rule again before a 409.
+    assert _snapshot(db_uri)[1] == tasks
+    conflict = BetaRevisionConflictError("The connection rule changed; read it again")
+    with patch.object(ConnectionRuleStore, "put", side_effect=conflict) as conflicted:
+        assert (await put(off)).status_code == 409
+    assert conflicted.call_count == 2
 
 
 def _snapshot(db_uri: str) -> Any:
@@ -543,8 +611,8 @@ def test_bounded_session_grants(connections: Any, db_uri: str) -> None:
 @pytest.mark.parametrize(
     ("state", "expected"),
     [
-        ("missing", REPAIR),
-        ("deleted", REPAIR),
+        ("missing", {**REPAIR, "state": "lead_not_started"}),
+        ("deleted", {**REPAIR, "state": "lead_not_started"}),
         ("shared", REPAIR),
         ("paused", {"state": "paused", "action": None, "reason": None}),
         ("usable", {"state": "lead_not_started", "action": "delivery_recovery", "reason": None}),
@@ -615,8 +683,10 @@ async def test_sql_store_statement_budget(rule_server: Any, db_uri: str, user: s
             shared = next(entry for entry in items if entry["id"] == first.id)
             assert shared["health"]["state"] == "needs_repair"
     assert batch_session_permissions(rule_server[4])
-    # Past 25 sessions the label read takes a second chunk (the 500-key IN limit).
-    assert counts["list", 50] == counts["list", 1] + SECOND_LABEL_CHUNK_STATEMENTS
+    # Past 18 and 36 sessions the label read takes another chunk (the 500-key IN limit).
+    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL, *STARTUP_LABEL_KEYS)
+    assert 500 // len(label_keys) == 18
+    assert counts["list", 50] == counts["list", 1] + 2 * LABEL_CHUNK_STATEMENTS
     assert counts["item", 1] == counts["item", 50]
 
 
@@ -714,20 +784,30 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
     if case == "missing":
         task = replace(task, session_id=uuid4().hex)
     source = None if case == "missing" else conv
+    # The rules list's inputs: batched rows for the SQL store, per-session reads otherwise.
+    batched = batch_session_permissions(store)
     grants = (
-        store.list_direct_for_sessions_limited([conv.id], limit=2)[conv.id]
+        (store.list_direct_for_sessions_limited([conv.id], limit=2)[conv.id], None)
+        if batched
+        else store.list_direct_for_session(conv.id, limit=2)
         if store is not None
         else None
     )
-    expected = _usable_manager_session(factory, task, source=source) is not None
-    actual = session_usable(
-        task,
-        source,
-        target="",
-        grants=grants,
-        permission_store=store,
-        agents_by_id={},
-        hosts_by_id=host_store.get_hosts({conv.host_id}) if host_store else {},
+    problem = (
+        None
+        if source is None
+        else check_continued_session(
+            task,
+            source,
+            permission_store=None if batched else store,
+            host_store=None,
+            agents_by_id={},
+            hosts_by_id=host_store.get_hosts({conv.host_id}) if host_store else {},
+        )
+    )
+    expected = _usable_manager_session(factory, task, source=source)
+    actual = watcher_session_usable(
+        task, source, target="", grants=lambda: grants, problem=lambda: problem
     )
     assert actual == expected
     assert actual is (
@@ -738,6 +818,15 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
 @pytest.mark.parametrize("label", [OWNER, "https://example.test/account", "example"])
 def test_source_labels_omit_account_data(label: str) -> None:
     rule = replace(_rule(uuid4().hex, None, "jira", "missing"), source_scope={}, scope_key=label)
-    view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=False)
+    factory: Any = SimpleNamespace(slack_reply_instructions=None)
+    view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=False, factory=factory)
     assert view["source_label"] == "Jira"
     assert "account_ref" not in view and "account_user_id" not in view
+
+
+def test_a_wired_bot_hook_never_offers_rules_post_as_bot() -> None:
+    # No rule provider has a bot sender, so the deployment's hook alone doesn't offer it.
+    factory: Any = SimpleNamespace(slack_reply_instructions=lambda *_: "Reply as the bot.")
+    rule = _rule(uuid4().hex, None, "jira", "missing")
+    view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=True, factory=factory)
+    assert view["post_as_bot"] is view["post_as_bot_available"] is False
