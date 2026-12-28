@@ -417,7 +417,7 @@ def copilot_compatible_family_name(provider: ProviderEntry, model: str | None) -
     ``openai`` one. A provider with only one of the two serves every model
     through it, as an OpenAI-compatible gateway does for Claude ids. A family
     that defines the model as an alias, or has a default when no model is set,
-    is preferred. Launch and readiness both select through this.
+    is preferred.
 
     :param provider: A key, gateway or local provider.
     :param model: The launch model, or ``None`` for the provider's default.

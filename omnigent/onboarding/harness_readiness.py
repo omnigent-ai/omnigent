@@ -455,21 +455,19 @@ def _provider_entry_locally_credentialed(
 
 
 def copilot_provider_locally_credentialed(provider: ProviderEntry) -> bool:
-    """Whether Copilot's launch could resolve *provider*'s credential on this host.
+    """Whether Copilot could launch through *provider* on this host.
 
-    Checks the family :func:`~omnigent.onboarding.copilot_auth.copilot_compatible_family_name`
-    selects for a launch with no model set; readiness is host-wide and cannot know a
-    given agent's model. No authentication command or network call runs.
+    True when any of the provider's Copilot-compatible families resolves its credential
+    locally. Readiness is host-wide and cannot know an agent's model, so a missing
+    credential on one family must not block a model that launches through another.
+    Launch still picks the family by model and fails clearly if that one has no
+    credential, so an unpinned agent whose default family has none reads ready here
+    and fails on its first turn. No authentication command or network call runs.
 
     :param provider: The key, gateway or local provider Copilot is pointed at.
-    :returns: ``True`` when that family's credential resolves locally.
+    :returns: ``True`` when a family's credential resolves locally.
     """
-    from omnigent.onboarding.copilot_auth import copilot_compatible_family_name
-
-    family = copilot_compatible_family_name(provider, None)
-    return family is not None and _provider_entry_locally_credentialed(
-        provider, family, _SDK_UNUSABLE_PROVIDER_KINDS
-    )
+    return _provider_entry_locally_credentialed(provider, None, _SDK_UNUSABLE_PROVIDER_KINDS)
 
 
 def _family_provider_configured(harness: str) -> bool:

@@ -721,7 +721,7 @@ def test_copilot_ready_via_default_databricks_provider(
     ("provider_name", "anthropic_key_set", "openai_key_set", "ready"),
     [
         ("router", True, False, True),
-        ("router", False, True, False),
+        ("router", False, True, True),
         ("router", False, False, False),
         ("gone", True, True, False),
     ],
@@ -742,10 +742,10 @@ def test_copilot_ready_via_selected_compatible_provider(
 ) -> None:
     """copilot.backend: provider is ready only when its provider can launch.
 
-    The provider must exist and the credential of the family an unpinned launch
-    selects must resolve locally (here ``anthropic``, the only family with a
-    default model); a usable key on the other family does not count, and a
-    reference to an unset key is a first-turn auth failure, not a credential.
+    The provider must exist and at least one of its families must resolve a
+    credential locally, so a key on the non-default family still readies it
+    (an agent pinned to that family's model launches); a reference to an unset
+    key is a first-turn auth failure, not a credential.
     """
     _all_clis_installed(monkeypatch)
     (tmp_path / "config.yaml").write_text(
@@ -781,6 +781,7 @@ def test_copilot_ready_via_selected_compatible_provider(
     # A GitHub token does not make up for a selected provider that cannot launch.
     monkeypatch.setenv("GH_TOKEN", "gho_ambient")
     assert configured_harness_map()["copilot"] is ready
+    assert harness_is_configured("copilot") is ready  # the host launch gate agrees
 
 
 def test_copilot_ready_via_databricks_workspace_profile(

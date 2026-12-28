@@ -1,6 +1,7 @@
 """Session creation refuses unavailable harnesses before persisting a child."""
 
 import json
+from pathlib import Path
 
 import httpx
 import pytest
@@ -152,6 +153,84 @@ async def test_child_create_gates_only_the_tmux_backed_harness(
         assert error["code"] == "harness_not_configured"
         assert "tmux 3.3 or newer" in error["message"]
         assert "quit and reopen the Omnigent app" in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("openai_key_set", "expected_status"),
+    [(True, 201), (False, 412)],
+    ids=["other-family-keyed", "no-family-keyed"],
+)
+async def test_child_create_pinned_to_a_credentialed_copilot_family(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    openai_key_set: bool,
+    expected_status: int,
+) -> None:
+    """A Copilot session pinned to an openai model is created when only that family has a key.
+
+    The host's readiness report comes from the real provider resolution; the
+    provider's default (anthropic) family has no credential, so a readiness
+    that followed the default family would refuse this session at creation and
+    at the host launch check.
+    """
+    from omnigent.onboarding.harness_readiness import configured_harness_map, harness_is_configured
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.host_store import HostStore
+
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
+    monkeypatch.delenv("ROUTER_ANTHROPIC_KEY", raising=False)
+    monkeypatch.delenv("OMNIGENT_ROUTER_ANTHROPIC_KEY", raising=False)
+    monkeypatch.delenv("OMNIGENT_ROUTER_OPENAI_KEY", raising=False)
+    if openai_key_set:
+        monkeypatch.setenv("ROUTER_OPENAI_KEY", "fixture-key")
+    else:
+        monkeypatch.delenv("ROUTER_OPENAI_KEY", raising=False)
+    (tmp_path / "config.yaml").write_text(
+        "providers:\n"
+        "  router:\n"
+        "    kind: gateway\n"
+        "    anthropic:\n"
+        "      base_url: https://llm.example.com\n"
+        "      api_key_ref: env:ROUTER_ANTHROPIC_KEY\n"
+        "      models:\n"
+        "        default: claude-sonnet-4-6\n"
+        "    openai:\n"
+        "      base_url: https://llm.example.com/v1\n"
+        "      api_key_ref: env:ROUTER_OPENAI_KEY\n"
+        "copilot:\n"
+        "  backend: provider\n"
+        "  provider: router\n"
+    )
+    agent = await create_test_agent(client)
+    parent = (await client.post("/v1/sessions", json={"agent_id": agent["id"]})).json()
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_host_id(parent["id"], "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", workspace="/tmp/workspace")
+    store.set_runner_id(parent["id"], "runner_test")
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "test-host",
+        "local",
+        configured_harnesses={"copilot": configured_harness_map()["copilot"]},
+    )
+    app.state.host_store = hosts
+    response = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent["id"],
+            "harness_override": "copilot",
+            "model_override": "gpt-5",
+        },
+    )
+    assert response.status_code == expected_status, response.text
+    assert harness_is_configured("copilot") is openai_key_set  # the host launch check agrees
+    if expected_status == 412:
+        assert response.json()["error"]["code"] == "harness_not_configured"
 
 
 @pytest.mark.parametrize("bundle", [False, True])
