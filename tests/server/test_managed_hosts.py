@@ -7874,6 +7874,103 @@ def test_parse_gensee_rejects_invalid_config(gensee: dict[str, object]) -> None:
         )
 
 
+# ── Cloudflare sandbox provider ─────────────────────────────
+
+
+def test_parse_cloudflare_builds_core_launcher() -> None:
+    """The built-in Cloudflare provider receives its validated server config."""
+    from omnigent.onboarding.sandboxes.cloudflare import CloudflareSandboxLauncher
+
+    deployment = parse_sandbox_config(
+        {
+            "provider": "cloudflare",
+            "server_url": "https://omnigent.example.com",
+            "cloudflare": {
+                "controller_url": "https://omnigent-sandbox.example.workers.dev/",
+                "api_token_env": "CUSTOM_CLOUDFLARE_TOKEN",
+                "request_timeout_s": 30,
+                "env": ["OPENAI_API_KEY", "GIT_TOKEN"],
+            },
+        }
+    )
+
+    assert deployment is not None
+    config = deployment.default
+    assert config.provider == "cloudflare"
+    assert config.managed_launch_supported is True
+    assert config.token_ttl_s == 7 * 24 * 3600
+    launcher = config.launcher_factory()
+    assert isinstance(launcher, CloudflareSandboxLauncher)
+    assert launcher.controller_url == "https://omnigent-sandbox.example.workers.dev"
+    assert launcher.api_token_env == "CUSTOM_CLOUDFLARE_TOKEN"
+    assert launcher.request_timeout_s == 30
+    assert launcher.env == ("OPENAI_API_KEY", "GIT_TOKEN")
+
+
+def test_parse_cloudflare_reads_controller_url_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a block, the controller URL comes from the server environment."""
+    monkeypatch.setenv(
+        "CLOUDFLARE_SANDBOX_CONTROLLER_URL", "https://omnigent-sandbox.example.workers.dev"
+    )
+
+    deployment = parse_sandbox_config(
+        {"provider": "cloudflare", "server_url": "https://omnigent.example.com"}
+    )
+
+    assert deployment is not None
+    launcher = deployment.default.launcher_factory()
+    assert launcher.controller_url == "https://omnigent-sandbox.example.workers.dev"  # type: ignore[attr-defined]
+    assert launcher.api_token_env == "CLOUDFLARE_SANDBOX_API_TOKEN"  # type: ignore[attr-defined]
+
+
+def test_parse_cloudflare_requires_a_controller_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """There is no public default controller: each deployment runs its own."""
+    monkeypatch.delenv("CLOUDFLARE_SANDBOX_CONTROLLER_URL", raising=False)
+
+    with pytest.raises(ValueError, match=r"sandbox\.cloudflare\.controller_url.*required"):
+        parse_sandbox_config(
+            {"provider": "cloudflare", "server_url": "https://omnigent.example.com"}
+        )
+
+
+def test_parse_cloudflare_rejects_unknown_config_key() -> None:
+    with pytest.raises(ValueError, match=r"sandbox\.cloudflare.*unknown"):
+        parse_sandbox_config(
+            {
+                "provider": "cloudflare",
+                "server_url": "https://omnigent.example.com",
+                "cloudflare": {"account_id": "not-a-provider-setting"},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "cloudflare",
+    [
+        {"controller_url": "http://omnigent-sandbox.example.workers.dev"},
+        {"api_token_env": "NOT-AN-ENV"},
+        {"request_timeout_s": 0},
+        {"env": ["NOT-AN-ENV"]},
+        {"env": ["DUPLICATE", "DUPLICATE"]},
+        {"env": ["OMNIGENT_HOST_TOKEN"]},
+    ],
+)
+def test_parse_cloudflare_rejects_invalid_config(cloudflare: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match=r"sandbox\.cloudflare"):
+        parse_sandbox_config(
+            {
+                "provider": "cloudflare",
+                "server_url": "https://omnigent.example.com",
+                "cloudflare": {
+                    "controller_url": "https://omnigent-sandbox.example.workers.dev",
+                    **cloudflare,
+                },
+            }
+        )
+
+
 # ── contributed sandbox providers ───────────────────────────
 
 

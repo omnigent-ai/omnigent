@@ -69,6 +69,7 @@ def test_plugin_state_loads_builtins() -> None:
     assert "modal" in state
     assert "blaxel" in state
     assert "gensee" in state
+    assert "cloudflare" in state
     assert "kubernetes" in state
     assert "lambda_microvm" in state
 
@@ -157,6 +158,14 @@ def test_instantiate_loads_gensee_from_core() -> None:
     launcher = instantiate("gensee")
     assert launcher.provider == "gensee"
     assert launcher.__class__.__module__ == "omnigent.onboarding.sandboxes.gensee"
+
+
+def test_instantiate_loads_cloudflare_from_core() -> None:
+    """Cloudflare resolves to the built-in launcher without a plugin package."""
+    reset_plugin_state_for_tests()
+    launcher = instantiate("cloudflare")
+    assert launcher.provider == "cloudflare"
+    assert launcher.__class__.__module__ == "omnigent.onboarding.sandboxes.cloudflare"
 
 
 def test_instantiate_unknown_raises() -> None:
