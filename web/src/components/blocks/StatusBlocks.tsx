@@ -129,6 +129,9 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
     "Codex couldn't compact the conversation on the previous model, so this turn didn't run.",
   codex_provider_auth_failed:
     "Codex couldn't get a token from the model provider's sign-in command on the host.",
+  provider_auth_failed:
+    "The model provider didn't accept the agent's credentials. Sign in again on the host, then retry.",
+  provider_invalid_request: "The model provider rejected a request as invalid.",
   client_update_required:
     "The agent CLI on the host is too old for the selected model. Update it on the host, then start a new session.",
   content_policy_refusal:
@@ -143,6 +146,8 @@ const NEUTRAL_TONE_CODES = new Set(["budget_exhausted", COMPACTION_MODEL_FAILED_
 
 const RETRYABLE_ERROR_CODES = new Set([
   "required_terminal_exited",
+  // A terminal the host's process limit killed: Retry relaunches it, as the remediation says.
+  "host_process_limit",
   "terminal_launch_failed",
   "runner_disconnected",
   "runner_failed_to_start",

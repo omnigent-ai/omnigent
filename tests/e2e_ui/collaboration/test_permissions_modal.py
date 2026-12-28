@@ -274,8 +274,7 @@ def test_permissions_modal_controls_drive_server_state(
 
     # ── Change that user's role Viewer → Editor via the row select ───
     level_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
-    level_select.click()
-    page.get_by_role("option", name="Editor", exact=True).click()
+    level_select.select_option(label="Editor")
     _wait_for(lambda: _permissions(base_url, session_id).get(grantee) == _LEVEL_EDIT)
 
     # ── Revoke the user: row disappears, grant is gone server-side ───
@@ -385,7 +384,8 @@ def test_public_edit_ceiling_grant_downgrade_revoke(
         role = dialog.get_by_role("combobox", name="General access role")
         expect(role).to_have_text("Viewer")
         role.click()
-        page.get_by_role("option", name="Editor", exact=True).click()
+        # Scoped to the open menu: the dialog's native role selects hold options too.
+        page.get_by_role("listbox").get_by_role("option", name="Editor", exact=True).click()
         expect(role).to_have_text("Editor")
         _wait_for(
             lambda: (
