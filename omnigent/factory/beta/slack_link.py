@@ -696,24 +696,17 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         return resolve
 
-    @router.get(base + "/links")
-    async def get_slack_links(
-        request: Request,
-        caller: BetaCaller = reader,
-        after: str | None = Query(None, max_length=64),
-        limit: int = Query(50, ge=1, le=PAGE_MAX),
-    ) -> dict[str, Any]:
-        """One page of the Slack channels the project is linked to, in link id order."""
-        page = await asyncio.to_thread(
-            list_links, request.app.state.factory, caller.project.id, after=after, limit=limit
-        )
+    async def add_manager_states(
+        request: Request, caller: BetaCaller, links: list[dict[str, Any]]
+    ) -> None:
+        """Add each link's manager state, and why it needs action, the same for every route."""
         from omnigent.factory.beta.slack_manager import manager_lead_started, manager_state
 
         # Shared health checks use the live owner's generation, never the reader's.
-        with await owner_scope(request, caller, bool(page.items)):
+        with await owner_scope(request, caller, bool(links)):
             reason = None
             lead_started: bool | None = None
-            if page.items:
+            if links:
                 if caller.is_owner:
                     try:
                         placement = await check_manager_host(request, caller, None)
@@ -727,7 +720,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     lead_started = await asyncio.to_thread(
                         manager_lead_started, request.app.state.factory, caller.project
                     )
-            for found in page.items:
+            for found in links:
                 found["manager_state"] = await asyncio.to_thread(
                     manager_state,
                     request.app.state.factory,
@@ -741,6 +734,19 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         or reason
                         or "Use Repair to restore this Slack manager"
                     )
+
+    @router.get(base + "/links")
+    async def get_slack_links(
+        request: Request,
+        caller: BetaCaller = reader,
+        after: str | None = Query(None, max_length=64),
+        limit: int = Query(50, ge=1, le=PAGE_MAX),
+    ) -> dict[str, Any]:
+        """One page of the Slack channels the project is linked to, in link id order."""
+        page = await asyncio.to_thread(
+            list_links, request.app.state.factory, caller.project.id, after=after, limit=limit
+        )
+        await add_manager_states(request, caller, page.items)
         data = page.items
         if not caller.is_owner:
             data = [
@@ -1151,8 +1157,6 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Replace this link's reply settings; its watcher keeps running unchanged."""
-        from omnigent.factory.beta.slack_manager import manager_state
-
         body = await read_reply_settings_body(request, SlackReplySettingsBody)
         key = parse_id(binding_id)
         if key is None:
@@ -1167,14 +1171,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ):
                 return None
             current = store.get_doc(caller.project.id, BINDING_KIND, key)
-            return None if current is None else _link_json(key, current.payload, factory)
+            if current is None:
+                return None
+            return _link_json(key, current.payload, factory, now=store.now())
 
         found = await asyncio.to_thread(save)
         if found is None:
             raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
-        found["manager_state"] = await asyncio.to_thread(
-            manager_state, factory, caller.project, found
-        )
+        await add_manager_states(request, caller, [found])
         return found
 
     @router.get(base + "/audit")

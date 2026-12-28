@@ -88,7 +88,8 @@ async def read_reply_settings_body[Body: ReplySettingsBody](
     try:
         return model.model_validate_json(payload)
     except ValidationError as exc:
-        errors = exc.errors(include_url=False)
+        # The raw input can be bytes and the context an exception, neither JSON-encodable.
+        errors = exc.errors(include_url=False, include_input=False, include_context=False)
         raise RequestValidationError(
             [{**error, "loc": ("body", *error["loc"])} for error in errors]
         ) from None

@@ -313,7 +313,12 @@ async def test_only_the_owner_saves_reply_settings(rule_server: Any, db_uri: str
     off = {"allow_lead_reply": False, "ask_ticket_link": True}
     # The owner gate answers before the body is read, and the body is capped.
     padded = json.dumps(off).encode() + b" " * REPLY_SETTINGS_MAX_BYTES
-    for body, user, status in ((b"{", MANAGER, 404), (b"{", OWNER, 422), (padded, OWNER, 413)):
+    for body, user, status in (
+        (b"{", MANAGER, 404),
+        (b"{", OWNER, 422),
+        (b"\xff", OWNER, 422),
+        (padded, OWNER, 413),
+    ):
         assert (await put(body, user)).status_code == status, (body[:8], user)
     for refused in (
         {"allow_lead_reply": True},

@@ -570,6 +570,15 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
         "ask_ticket_link": True,
         "post_as_bot": False,
     }
+    # With a repair left unfinished, a save shows the manager state and reason a read does.
+    unfinished = {"manager_operation": {"token": "abandoned", "started_at": 0}}
+    kind, claim = slack_link.BINDING_KIND, slack_link.CLAIM_KIND
+    assert app.state.factory.beta.update_claim_metadata(
+        project, kind, linked["id"], unfinished, claim_kind=claim
+    )
+    during = (await client.put(settings, json=on)).json()
+    assert during["manager_state"] == "needs_repair"
+    assert during == (await client.get(links)).json()["data"][0]
     assert tasks.list(owner_user_id=ALICE) == watchers
 
     assert (await client.delete(f"{links}/{linked['id']}")).json()["deleted"] is True
