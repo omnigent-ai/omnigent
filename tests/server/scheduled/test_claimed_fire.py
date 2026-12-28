@@ -4190,6 +4190,26 @@ async def test_a_timer_whose_host_is_offline_is_skipped_and_keeps_its_schedule(
     ]
 
 
+async def test_a_one_time_timer_whose_host_is_offline_still_fails(
+    store, monkeypatch, caplog
+) -> None:
+    """Only a repeating timer is skipped; a one-time timer's single firing records its failure."""
+    caplog.set_level(logging.INFO)
+    _allow_input_policy(monkeypatch)
+    claimed = _claim_timer(store, repeat=False)
+    hosts = FakeHostStore({_HOST_ID: _FakeHost(_HOST_ID, None)})
+
+    await ClaimedRunExecutor(_wake_deps(store, hosts, FakeHostRegistry())).fire(
+        claimed.task, claimed.lease
+    )
+
+    assert _startup_outcomes(caplog) == [("failed", "launch_failed")]
+    assert not [record for record in caplog.records if "is offline" in record.getMessage()]
+    # Its one firing is spent, so the timer is cleaned up as any failed one-time timer is.
+    assert store.get(claimed.task.id) is None
+    assert _runs(store, claimed.task) == []
+
+
 @pytest.mark.parametrize(
     ("host_case", "outcome"),
     [
