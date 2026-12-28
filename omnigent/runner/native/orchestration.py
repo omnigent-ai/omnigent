@@ -2115,6 +2115,7 @@ async def _auto_create_opencode_terminal(
         clear_bridge_state,
         connect_env_provider_keys,
         prepare_bridge_dir,
+        restore_user_api_keys,
         seed_opencode_auth,
         seeded_provider_ids,
         write_bridge_state,
@@ -2123,6 +2124,7 @@ async def _auto_create_opencode_terminal(
     )
     from omnigent.harnesses.opencode_native.forwarder import OpenCodeNativeForwarder
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+    from omnigent.onboarding.opencode_auth import user_opencode_credentials
 
     launch_config = await _opencode_native_launch_config(
         session_id=session_id,
@@ -2319,9 +2321,9 @@ async def _auto_create_opencode_terminal(
         client_surface=resource_registry.client_surface(session_id),
     )
 
-    # The per-session DB imports $XDG_DATA_HOME/opencode/auth.json once when it is
-    # created; seed it with the user's auth.json and v2 SQLite credentials.
-    seed_opencode_auth(bridge_dir)
+    # Use one snapshot for OpenCode's auth.json import and the fresh DB restore.
+    credentials = await asyncio.to_thread(user_opencode_credentials)
+    await to_thread_joined(seed_opencode_auth, bridge_dir, auth=credentials.auth)
 
     # Start the Omnigent builtin-tool relay BEFORE opencode boots, so
     # ``tool_relay.json`` exists when opencode launches the ``serve-mcp`` MCP
@@ -2359,10 +2361,31 @@ async def _auto_create_opencode_terminal(
     try:
         client = server.client()
         try:
-            # Keys that live only in the runner's environment reach the
-            # per-session server through its integration API (best effort).
+            # A fresh per-session DB skips the seeded auth.json import, so restore the
+            # user's API keys (best effort). Keep it before the env keys: connect/key
+            # 404s on a fresh server until the restore's GET /api/integration ran.
+            session_credentials: frozenset[str] | None = None
             try:
-                await connect_env_provider_keys(client, stored=seeded_provider_ids(bridge_dir))
+                session_credentials = await restore_user_api_keys(
+                    client, api_keys=credentials.api_keys
+                )
+            except Exception:
+                _logger.warning(
+                    "opencode launch: API key restore failed for %s",
+                    session_id,
+                    exc_info=True,
+                    extra={"session_id": session_id},
+                )
+            # Keys that live only in the runner's environment reach the per-session
+            # server through its integration API (best effort). They skip integrations
+            # the session holds, so an OAuth-only provider (not copied) can use one.
+            stored_ids = (
+                await asyncio.to_thread(seeded_provider_ids, bridge_dir)
+                if session_credentials is None
+                else session_credentials
+            )
+            try:
+                await connect_env_provider_keys(client, stored=stored_ids)
             except Exception:
                 _logger.warning(
                     "opencode launch: env provider key hand-off failed for %s",
