@@ -361,17 +361,12 @@ def _with_live_root_level(
     level: int | None,
     walked: dict[str, Conversation | None],
     root_levels: dict[str, tuple[int | None, int | None]],
-    permission_store: PermissionStore,
 ) -> int | None:
-    """*level* on sub-agent *conv*, raised to its root's when a live Factory project governs it."""
+    """*level* on sub-agent *conv*, raised to the levels the check kept for its live root."""
     root = conv
     while root is not None and root.parent_conversation_id is not None:
         root = walked.get(root.parent_conversation_id)
-    if (
-        root is None
-        or root.project_id is None
-        or not permission_store.factory_projects([root.project_id])
-    ):
+    if root is None or root.id not in root_levels:
         return level
     levels = [found for found in (level, *root_levels[root.id]) if found is not None]
     return max(levels, key=level_rank, default=None)
@@ -501,7 +496,7 @@ def require_access_and_level_sync(
                 root_levels=root_levels if gated else None,
             )
             if allowed and gated and walked is not None:
-                level = _with_live_root_level(conv, level, walked, root_levels, permission_store)
+                level = _with_live_root_level(conv, level, walked, root_levels)
         if allowed:
             report_authorized(user_id, conversation_id, required_level)
             return SessionAccess(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import threading
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
@@ -171,12 +171,14 @@ class _FactoryFor(FeatureFlags):
     """The deployment's Factory gate on, with the flag live only for *users*."""
 
     users: frozenset[str] = frozenset()
+    factory_reads: list[str | None] = field(default_factory=list, compare=False)
 
     def enabled(self, feature: Feature) -> bool:
         return self.enabled_for(feature, current_user_id())
 
     def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
         if feature is Feature.FACTORY:
+            self.factory_reads.append(user_id)
             return user_id in self.users
         return feature in self.enabled_features
 
@@ -727,8 +729,7 @@ async def test_a_page_reads_a_deleted_root_once(
 
 async def _child_levels(app: FastAPI, client: httpx.AsyncClient, child_id: str) -> list[Any]:
     """Bob's level on *child_id* in GET, both lists and the watch; ``None`` where it's hidden."""
-    got = await client.get(f"/v1/sessions/{child_id}", headers=AS_BOB)
-    levels = [got.json()["permission_level"] if got.status_code == 200 else None]
+    levels = [await _level(client, child_id)]
     for path in ("/v1/sessions?kind=any", "/v1/sessions?kind=sub_agent"):
         rows = (await client.get(path, headers=AS_BOB)).json()["data"]
         levels.append(
@@ -799,6 +800,10 @@ async def test_a_child_shows_the_level_its_live_root_gives_everywhere(
         assert levels[0] == levels[3] == LEVEL_READ, levels
         permissions.grant(BOB, root.id, LEVEL_OWNER)
         permissions.grant(BOB, child.id, LEVEL_READ)
+        app.state.feature_flags.factory_reads.clear()
+        assert await _level(client, child.id) == LEVEL_OWNER
+        # The check reads the root's live project once and keeps its levels for the one shown.
+        assert app.state.feature_flags.factory_reads.count(ALICE) == 1
         assert await _child_levels(app, client, child.id) == [LEVEL_OWNER] * 4
         app.state.feature_flags = _factory_for(set())
         assert await _child_levels(app, client, child.id) == [LEVEL_READ] * 4

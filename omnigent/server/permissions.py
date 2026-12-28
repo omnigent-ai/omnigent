@@ -222,7 +222,7 @@ def check_session_access(
         delegation. Grants and admin status are still checked live.
     :param max_ancestors: Optional maximum sessions in a parent walk; cycles and
         incomplete walks deny access. None keeps unrestricted parent delegation.
-    :param root_levels: Gets the root's grant and project levels, by id, from the deciding reads.
+    :param root_levels: Gets a live project root's grant and project levels, by id.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
     # Unless the caller's own Factory flag is on, each store call checks out its own
@@ -295,8 +295,8 @@ def _check_session_access(
         conversation = None
 
     if root_levels is not None:
-        # The caller shows the root's level too, so it keeps the reads that decided.
-        if factory_session_policy_enabled_for(user_id):
+        # The caller shows a live project root's level too, so it keeps the reads that decided.
+        if user_id is not None and factory_session_policy_enabled_for(user_id):
             access = permission_store.resolve_access(user_id, conv.id)
             if conv.project_id:
                 access = permission_store.filter_session_access(
@@ -308,13 +308,13 @@ def _check_session_access(
             allowed, access = permission_store.check_access_with_snapshot(
                 user_id, conv.id, required_level, project_id=conv.project_id
             )
-        # Only a live project's root level is shown, so others ask nothing more than main.
-        shown = not allowed or (
-            conv.project_id and permission_store.factory_projects([conv.project_id])
-        )
-        via_project = project_level(user_id, conv, resolved_level(access)) if shown else None
-        root_levels[conv.id] = (resolved_level(access), via_project)
-        return allowed or level_satisfies(via_project, required_level)
+        via_project = None if allowed else project_level(user_id, conv, resolved_level(access))
+        allowed = allowed or level_satisfies(via_project, required_level)
+        if allowed and conv.project_id and permission_store.factory_projects([conv.project_id]):
+            if via_project is None:
+                via_project = project_level(user_id, conv, resolved_level(access))
+            root_levels[conv.id] = (resolved_level(access), via_project)
+        return allowed
     # A filed root's grants pass the store's Factory filter; stores without it get the old call.
     if permission_store.check_access(
         user_id,
