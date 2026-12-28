@@ -1672,7 +1672,7 @@ class _ChildTurnHarnessClient(_BlockingHarnessClient):
         "message-to-busy-child",
         "message-to-undelivered-child",
         "message-to-waiting-child",
-        "message-retried-past-turn-end",
+        "running-turn-ends-during-message",
         "message-turn-ends-before-registering",
         "repeat-report-during-message",
         "running-before-repeat-report",
@@ -1702,10 +1702,11 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     live dispatch joins it. A turn that ends before the accepted message registers
     reaches the parent once, as the message's reply, and leaves no running dispatch;
     a repeat of the delivered turn's report during the send is never taken as that
-    reply, and a native turn naming no response id is not tracked, as on main, since its
-    report can't be told from a repeat. A refused message changes nothing, beside another
-    message or ``sys_session_send`` or alone, and a report it held stays dropped; an
-    unconfirmed one tracks no turn.
+    reply. A message during which a report arrives that it doesn't keep is not tracked,
+    as on main: the running turn ending, which may have taken the message, or a native
+    report naming no response id, which can't be told from a repeat. A refused message
+    changes nothing, beside another message or ``sys_session_send`` or alone, and a
+    report it held stays dropped; an unconfirmed one tracks no turn.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1776,9 +1777,10 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 )
                 return json.loads(sent)
 
-            if followup == "message-retried-past-turn-end":
+            if followup == "running-turn-ends-during-message":
                 # The parent's message to the running first turn is rate limited, and that
                 # turn ends, its result reaching the inbox, before the retry is accepted.
+                # The turn may have taken the message, so no later report is due.
                 await post_child_status({"status": "running"})
                 monkeypatch.setattr(http_retry, "_sleep", finish_first_turn)
                 server_client.throttle_next = True
@@ -1821,7 +1823,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     agent="codex",
                     title="followup",
                 )
-            elif followup != "message-retried-past-turn-end":
+            elif followup != "running-turn-ends-during-message":
                 targets = [other_id, first_child_id]
                 if followup == "message-to-undelivered-child":
                     # A continued turn's result is held for the parent, its inbox away.
@@ -1952,6 +1954,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 subagent_work._session_inboxes_ref[parent_id] = session_inbox
                 await app.state.recover_undrained_subagent_results(parent_id)
             elif followup not in (
+                "running-turn-ends-during-message",
                 "message-turn-ends-before-registering",
                 "repeat-report-during-message",
                 "running-before-repeat-report",
@@ -1965,7 +1968,10 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     },
                 )
                 assert second_resp.status_code == 204, second_resp.text
-            untracked = followup == "message-turn-ends-unidentified"
+            untracked = followup in (
+                "running-turn-ends-during-message",
+                "message-turn-ends-unidentified",
+            )
             expected = ["FIRST_DONE"] if untracked else ["FIRST_DONE", "SECOND_DONE"]
             if not untracked:
                 await asyncio.wait_for(server_client.wake_seen.wait(), timeout=5.0)
@@ -2003,6 +2009,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
         "second-child",
         "message-to-undelivered-child",
         "message-to-waiting-child",
+        "running-turn-ends-during-message",
         "message-turn-ends-unidentified",
     )
     params = None if followup == "send-beside-refused-message" else {"include_usage": "false"}

@@ -2332,7 +2332,7 @@ async def _track_message_turn(
         parent = _subagent_work._child_session_parents.get(child_id)
         if (
             parent is None
-            or (hold.replay is None and hold.unidentified_end)
+            or (hold.replay is None and hold.unkept_report)
             or (
                 current is not None
                 and (
@@ -2342,8 +2342,8 @@ async def _track_message_turn(
             )
         ):
             # A live dispatch takes the message, a finished one keeps its undelivered
-            # result, one that began during the send already reported, or a report
-            # naming no turn may have been this message's.
+            # result, one that began during the send already reported, or a report the
+            # send didn't keep may have been this message's turn, or one it joined.
             return
         fresh = _subagent_work.register_subagent_work(
             parent_session_id=conversation_id,

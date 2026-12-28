@@ -392,15 +392,15 @@ class MessageSendHold:
         or a native edge's response id.
     :param status: Terminal status of the held report, if one arrived.
     :param replay: Re-delivers the held report once a dispatch can take it.
-    :param unidentified_end: Whether a dropped report naming no turn arrived, which may
-        have been the message's own turn ending.
+    :param unkept_report: Whether a report of the child arrived that this send didn't keep,
+        delivered or dropped, which may have been the message's own turn ending.
     """
 
     start_work_id: str | None
     turns: set[int | str] = dataclasses.field(default_factory=set)
     status: str | None = None
     replay: Callable[[], object] | None = None
-    unidentified_end: bool = False
+    unkept_report: bool = False
 
 
 # In memory only, and ended by the send that began it, so it needs no teardown.
@@ -432,7 +432,7 @@ def end_message_send_hold(child_session_id: str, hold: MessageSendHold) -> None:
         _message_send_holds.pop(child_session_id, None)
 
 
-def hold_dropped_turn_report(
+def hold_turn_report(
     child_session_id: str,
     ack: _SubagentDeliveryAck,
     *,
@@ -443,26 +443,26 @@ def hold_dropped_turn_report(
     """
     Keep a report the registry dropped for the first message send that saw its turn begin.
 
-    A report of any other turn stays dropped, as a repeat of one already delivered is. So
-    does one naming no turn, but it marks every send, which then tracks no turn.
+    A report of any other turn stays dropped, as a repeat of one already delivered is, and
+    a delivered one stays delivered. Each send that doesn't keep the report is marked.
     """
-    if ack.delivered_now or ack.reason not in (
+    kept = False
+    dropped = not ack.delivered_now and ack.reason in (
         _SUBAGENT_DELIVERY_UNTRACKED,
         _SUBAGENT_DELIVERY_ALREADY_DELIVERED,
-    ):
-        return
-    holds = _message_send_holds.get(child_session_id, ())
-    if turn is None:
-        for hold in holds:
-            hold.unidentified_end = True
-        return
-    for hold in holds:
-        if turn not in hold.turns:
-            continue
+    )
+    for hold in _message_send_holds.get(child_session_id, ()):
         # ``failed`` outranks a held ``completed``, as on a live entry.
-        if hold.replay is None or (hold.status == "completed" and status == "failed"):
+        if (
+            dropped
+            and not kept
+            and turn in hold.turns
+            and (hold.replay is None or (hold.status == "completed" and status == "failed"))
+        ):
             hold.status, hold.replay = status, replay
-            return
+            kept = True
+        else:
+            hold.unkept_report = True
 
 
 def register_subagent_work(

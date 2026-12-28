@@ -257,7 +257,7 @@ from omnigent.runner.subagent_work import (
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     get_subagent_work,
-    hold_dropped_turn_report,
+    hold_turn_report,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
     mark_subagent_work_started,
@@ -7219,13 +7219,14 @@ def create_runner_app(
         )
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
-        elif only_if_work_id is None and child_session_id in _message_send_holds:
-            # A message send to this child is in flight: it delivers this as its reply.
-            hold_dropped_turn_report(
+        if child_session_id in _message_send_holds:
+            # A message send to this child is in flight: it may deliver this as its reply,
+            # unless the report is bound to one dispatch.
+            hold_turn_report(
                 child_session_id,
                 ack,
                 status=status,
-                turn=turn,
+                turn=turn if only_if_work_id is None else None,
                 replay=functools.partial(
                     _mark_subagent_terminal_and_wake,
                     child_session_id,
