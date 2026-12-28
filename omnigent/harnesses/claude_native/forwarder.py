@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -12,7 +13,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import AsyncIterator, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
@@ -1117,6 +1118,9 @@ class _ForwardDedupeState:
     # prevents the limiter from recovering.
     cost_retry_not_before: float = 0.0
     cost_retry_failures: int = 0
+    # Whether the server's latest usage acknowledgement allowed a poll's context and
+    # cost usage to go up as one post; see :func:`_forward_available_items`.
+    merged_usage_accepted: bool = False
     # The ``PreCompact`` ``seq`` to dismiss when the transcript phase sees a
     # ``/compact`` refusal (``is_compact_noop``), else ``None``. The dismissal
     # is DEFERRED until after the hook phase, because the ``PreCompact`` hook
@@ -2017,6 +2021,18 @@ async def forward_claude_transcript_to_session(
                             dedupe=dedupe,
                             batch_capability=session_event_batch_capability,
                             end_offset=snapshot_end,
+                            # Folds this poll's cost into the context post. It reads sub-agent
+                            # state before the refresh below, so with sub-agents running the
+                            # cost post below often still sends.
+                            session_cost=functools.partial(
+                                _session_cost_post,
+                                session_id=current_session_id,
+                                bridge_dir=bridge_dir,
+                                parent_transcript_path=transcript_path,
+                                subagent_state=subagent_state,
+                                dedupe=dedupe,
+                                cost_cache=cost_cache,
+                            ),
                         )
                         hook_state = await _forward_available_status_events(
                             client=client,
@@ -4027,6 +4043,16 @@ def _session_cost_estimate(
     return max(candidates)
 
 
+@dataclass(frozen=True)
+class _SessionCostPost:
+    """A cost post ready to send: its payload and the values it advances."""
+
+    payload: dict[str, object]
+    display_cost: float | None
+    policy_cost: float | None
+    subagent_costs: dict[str, float]
+
+
 async def _forward_session_cost(
     *,
     client: httpx.AsyncClient,
@@ -4091,8 +4117,74 @@ async def _forward_session_cost(
         mutated in place.
     :returns: None.
     """
-    if time.monotonic() < dedupe.cost_retry_not_before:
+    post = await _session_cost_post(
+        session_id=session_id,
+        bridge_dir=bridge_dir,
+        parent_transcript_path=parent_transcript_path,
+        subagent_state=subagent_state,
+        dedupe=dedupe,
+        cost_cache=cost_cache,
+    )
+    if post is None:
         return
+    try:
+        dedupe.merged_usage_accepted = await _post_external_session_usage(
+            client,
+            session_id=session_id,
+            usage=post.payload,
+        )
+    except httpx.HTTPError as exc:
+        _note_forwarding_interrupted()
+        dedupe.cost_retry_failures += 1
+        delay = min(30.0, float(2 ** min(dedupe.cost_retry_failures - 1, 5)))
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+            raw_retry_after = exc.response.headers.get("retry-after")
+            with contextlib.suppress(ValueError):
+                delay = max(delay, float(raw_retry_after)) if raw_retry_after else delay
+        dedupe.cost_retry_not_before = time.monotonic() + delay
+        _logger.warning(
+            "Failed to forward Claude session cost; session=%s http_status=%s retry_in=%.1fs",
+            session_id,
+            _http_status_for_log(exc),
+            delay,
+            exc_info=True,
+            extra={"session_id": session_id},
+        )
+        return
+    _note_session_cost_posted(dedupe, post)
+
+
+def _note_session_cost_posted(dedupe: _ForwardDedupeState, post: _SessionCostPost) -> None:
+    """Advance the cost baselines after *post* was accepted, alone or merged."""
+    _note_confirmed_delivery()
+    dedupe.cost_retry_failures = 0
+    dedupe.cost_retry_not_before = 0.0
+    if "cumulative_cost_usd" in post.payload:
+        dedupe.posted_cost = post.display_cost
+    if "policy_cost_usd" in post.payload:
+        dedupe.posted_policy_cost = post.policy_cost
+    if "subagent_costs_usd" in post.payload:
+        dedupe.posted_subagent_costs = post.subagent_costs
+
+
+async def _session_cost_post(
+    *,
+    session_id: str,
+    bridge_dir: Path,
+    parent_transcript_path: Path,
+    subagent_state: SubagentForwardState,
+    dedupe: _ForwardDedupeState,
+    cost_cache: dict[Path, _TranscriptCostCacheEntry],
+) -> _SessionCostPost | None:
+    """
+    The cost post :func:`_forward_session_cost` would send now, or ``None``.
+
+    ``None`` while a failed cost post waits out its backoff, and when neither cost
+    has advanced past what was last posted. Takes the arguments of
+    :func:`_forward_session_cost`, without the client.
+    """
+    if time.monotonic() < dedupe.cost_retry_not_before:
+        return None
 
     def read_status_cost() -> tuple[dict[str, object] | None, float | None]:
         state = read_claude_context_state(bridge_dir)
@@ -4146,7 +4238,7 @@ async def _forward_session_cost(
     ):
         payload["policy_cost_usd"] = policy_cost
     if not payload:
-        return
+        return None
     # Tag a display-cost (S) advance with the active model captured by the
     # statusLine wrapper (``{"model": "claude-opus-4-8", ...}`` in context.json).
     # claude-native sends no token counts with its cost, so the server has
@@ -4162,39 +4254,12 @@ async def _forward_session_cost(
     # them; one that moves while neither cost advances waits for the next post.
     if subagent_costs and subagent_costs != dedupe.posted_subagent_costs:
         payload["subagent_costs_usd"] = subagent_costs
-    try:
-        await _post_external_session_usage(
-            client,
-            session_id=session_id,
-            usage=payload,
-        )
-    except httpx.HTTPError as exc:
-        _note_forwarding_interrupted()
-        dedupe.cost_retry_failures += 1
-        delay = min(30.0, float(2 ** min(dedupe.cost_retry_failures - 1, 5)))
-        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
-            raw_retry_after = exc.response.headers.get("retry-after")
-            with contextlib.suppress(ValueError):
-                delay = max(delay, float(raw_retry_after)) if raw_retry_after else delay
-        dedupe.cost_retry_not_before = time.monotonic() + delay
-        _logger.warning(
-            "Failed to forward Claude session cost; session=%s http_status=%s retry_in=%.1fs",
-            session_id,
-            _http_status_for_log(exc),
-            delay,
-            exc_info=True,
-            extra={"session_id": session_id},
-        )
-        return
-    _note_confirmed_delivery()
-    dedupe.cost_retry_failures = 0
-    dedupe.cost_retry_not_before = 0.0
-    if "cumulative_cost_usd" in payload:
-        dedupe.posted_cost = display_cost
-    if "policy_cost_usd" in payload:
-        dedupe.posted_policy_cost = policy_cost
-    if "subagent_costs_usd" in payload:
-        dedupe.posted_subagent_costs = subagent_costs
+    return _SessionCostPost(
+        payload=payload,
+        display_cost=display_cost,
+        policy_cost=policy_cost,
+        subagent_costs=subagent_costs,
+    )
 
 
 async def _drain_pause(seconds: float) -> None:
@@ -6771,6 +6836,7 @@ async def _forward_available_items(
     batch_capability: _SessionEventBatchCapability | None = None,
     end_offset: int | None = None,
     rewind_old_branch: bool = False,
+    session_cost: Callable[[], Awaitable[_SessionCostPost | None]] | None = None,
 ) -> TranscriptForwardState:
     """
     Forward currently available transcript items after ``state``.
@@ -6793,6 +6859,9 @@ async def _forward_available_items(
     :param rewind_old_branch: The read drains what a rewind's old branch wrote before
         the session moves, so a quiet poll posts no context: the gauge describes the
         new branch.
+    :param session_cost: Reads the cost post this poll would send (see
+        :func:`_session_cost_post`), so it can ride the context-usage post;
+        ``None`` never merges them.
     :returns: The updated transcript cursor state. On post failure it
         is the last durable cursor so retries don't re-post successful
         items.
@@ -6853,6 +6922,7 @@ async def _forward_available_items(
                     bridge_dir=bridge_dir,
                     dedupe=dedupe,
                     latest_usage=None,
+                    session_cost=session_cost,
                 )
             return state
     current_response_id = result.current_response_id
@@ -7286,6 +7356,7 @@ async def _forward_available_items(
         bridge_dir=bridge_dir,
         dedupe=dedupe,
         latest_usage=result.latest_usage,
+        session_cost=session_cost,
     )
     status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
     status_model = concrete_reported_model(status_state.get("model")) if status_state else None
@@ -7315,6 +7386,7 @@ async def _post_context_usage_if_changed(
     bridge_dir: Path,
     dedupe: _ForwardDedupeState,
     latest_usage: Mapping[str, int] | None,
+    session_cost: Callable[[], Awaitable[_SessionCostPost | None]] | None,
 ) -> None:
     """
     POST the session's context usage when a field the server reads moved since the last post.
@@ -7329,6 +7401,8 @@ async def _post_context_usage_if_changed(
     :param dedupe: Last usage / context-window values POSTed; updated on success.
     :param latest_usage: The last complete assistant record's ``message.usage`` read
         this poll, or ``None`` when the poll read no records.
+    :param session_cost: Reads the cost post this poll would send, so a ready cost can
+        ride this post; ``None`` always posts the context alone.
     """
     # Best-effort: a failed post is retried on the next poll.
     #
@@ -7377,14 +7451,37 @@ async def _post_context_usage_if_changed(
     token_usage = _gen_ai_usage_tokens(latest_usage)
     record_token_usage = token_usage if token_usage != dedupe.recorded_token_usage else None
     if usage_changed or window_changed:
+        # Once the server allows it, a cost ready in this same poll rides this post
+        # instead of following as its own. A cost waiting out a failure's backoff
+        # never rides; a merged post that fails leaves the cost to its own post
+        # later in this poll, and this context post retries next poll as before.
+        cost_post: _SessionCostPost | None = None
+        sent_usage = posted_usage
+        if (
+            session_cost is not None
+            and dedupe.merged_usage_accepted
+            and dedupe.cost_retry_failures == 0
+        ):
+            cost_post = await session_cost()
+            merged = (
+                _merged_usage(posted_usage, resolved_context_window, cost_post)
+                if cost_post is not None
+                else None
+            )
+            if merged is None:
+                cost_post = None
+            else:
+                sent_usage = merged
         try:
-            await _post_external_session_usage(
+            dedupe.merged_usage_accepted = await _post_external_session_usage(
                 client,
                 session_id=session_id,
-                usage=posted_usage,
+                usage=sent_usage,
                 context_window=resolved_context_window,
                 token_usage=record_token_usage,
             )
+            if cost_post is not None:
+                _note_session_cost_posted(dedupe, cost_post)
             if usage_changed:
                 dedupe.usage = posted_usage
             if window_changed:
@@ -7965,7 +8062,7 @@ async def _post_external_session_usage(
     usage: Mapping[str, object] | None,
     context_window: int | None = None,
     token_usage: dict[str, int] | None = None,
-) -> None:
+) -> bool:
     """
     Post one ``external_session_usage`` event to the Sessions API.
 
@@ -7984,15 +8081,14 @@ async def _post_external_session_usage(
         "output_tokens": 847}``. ``None`` records no token attributes. Pass
         only counts not already recorded — a backend that sums usage across
         spans double-counts a repeated figure.
+    :returns: Whether the acknowledgement allows merging a poll's context and
+        cost usage into one post (``"merged_usage": true``); ``False`` for an
+        older server, one with the feature off, or a payload not sent.
     :raises httpx.HTTPError: If the Omnigent request fails or is rejected.
     """
-    payload: dict[str, object] = {}
-    if usage is not None:
-        payload.update(usage)
-    if context_window is not None:
-        payload["context_window"] = context_window
+    payload = _external_session_usage_payload(usage, context_window)
     if not payload:
-        return
+        return False
     from omnigent.runtime import telemetry
 
     # A native Claude turn runs to completion in the terminal, so the
@@ -8012,6 +8108,46 @@ async def _post_external_session_usage(
             json={"type": "external_session_usage", "data": payload},
         )
         resp.raise_for_status()
+    try:
+        ack = resp.json()
+    except ValueError:
+        return False
+    return isinstance(ack, dict) and ack.get("merged_usage") is True
+
+
+def _external_session_usage_payload(
+    usage: Mapping[str, object] | None, context_window: int | None
+) -> dict[str, object]:
+    payload: dict[str, object] = {}
+    if usage is not None:
+        payload.update(usage)
+    if context_window is not None:
+        payload["context_window"] = context_window
+    return payload
+
+
+# A merged post carries one poll's context usage and cost. Past this size (a cost
+# with many sub-agent estimates) the two parts go up separately, so merging never
+# makes a usage body larger than the separate posts usually are.
+_MERGED_USAGE_MAX_BODY_BYTES = 16 * 1024
+
+
+def _merged_usage(
+    usage: Mapping[str, object] | None,
+    context_window: int | None,
+    cost: _SessionCostPost,
+) -> dict[str, object] | None:
+    """*usage* with *cost*'s fields added, or ``None`` when they can't share one post."""
+    if usage is None or not usage.keys().isdisjoint(cost.payload):
+        return None
+    merged = {**usage, **cost.payload}
+    body = {
+        "type": "external_session_usage",
+        "data": _external_session_usage_payload(merged, context_window),
+    }
+    if len(json.dumps(body).encode("utf-8")) > _MERGED_USAGE_MAX_BODY_BYTES:
+        return None
+    return merged
 
 
 def _record_claude_token_usage(session_id: str, token_usage: dict[str, int]) -> None:

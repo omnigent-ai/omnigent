@@ -8062,6 +8062,90 @@ async def test_post_external_session_usage_publishes_session_usage(
     assert snapshot["last_total_tokens"] == 44568
 
 
+async def test_merged_usage_post_persists_like_separate_posts(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One body with a poll's context and cost usage persists like its two posts."""
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+    agent = await create_test_agent(client)
+    separate = await _create_session(client, agent["id"], title="separate")
+    merged = await _create_session(client, agent["id"], title="merged")
+    tokens = {"context_tokens": 44568, "input_tokens": 6, "output_tokens": 554}
+    cost = {
+        "cumulative_cost_usd": 1.25,
+        "policy_cost_usd": 1.5,
+        "model": "claude-sonnet-4-5",
+        "subagent_costs_usd": {"toolu_1": 0.25},
+    }
+
+    for data in ({**tokens, "context_window": 200000}, cost):
+        resp = await client.post(
+            f"/v1/sessions/{separate['id']}/events",
+            json={"type": "external_session_usage", "data": data},
+        )
+        assert resp.status_code == 202, resp.text
+    resp = await client.post(
+        f"/v1/sessions/{merged['id']}/events",
+        json={
+            "type": "external_session_usage",
+            "data": {**tokens, "context_window": 200000, **cost},
+        },
+    )
+    assert resp.status_code == 202, resp.text
+
+    def usage_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
+        return {
+            key: value
+            for key, value in snapshot.items()
+            if any(part in key for part in ("cost", "token", "usage", "context", "model"))
+        }
+
+    separate_snapshot = (await client.get(f"/v1/sessions/{separate['id']}")).json()
+    merged_snapshot = (await client.get(f"/v1/sessions/{merged['id']}")).json()
+    assert usage_fields(merged_snapshot) == usage_fields(separate_snapshot)
+    assert merged_snapshot["last_total_tokens"] == 44568
+
+    def usage_events(session_id: str) -> list[dict[str, Any]]:
+        return [
+            {key: value for key, value in event.items() if key != "conversation_id"}
+            for sid, event in published
+            if sid == session_id and event["type"] == "session.usage"
+        ]
+
+    # One event carries both parts, so the ring and the cost badge update together.
+    first, second = usage_events(separate["id"])
+    assert usage_events(merged["id"]) == [{**first, **second}]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_external_session_usage_ack_marks_merged_usage_when_enabled(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    enabled: bool,
+) -> None:
+    """The ack tells the runner it may merge usage posts only while the feature is on."""
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "merged_usage_posts" if enabled else ""}
+    )
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={"type": "external_session_usage", "data": {"cumulative_cost_usd": 0.5}},
+    )
+
+    assert resp.status_code == 202, resp.text
+    expected: dict[str, Any] = {"queued": False}
+    if enabled:
+        expected["merged_usage"] = True
+    assert resp.json() == expected
+
+
 async def test_external_session_usage_broadcasts_parent_subtree_cost_not_own(
     client: httpx.AsyncClient,
     db_uri: str,

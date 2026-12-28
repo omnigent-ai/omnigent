@@ -4305,6 +4305,10 @@ def register_events_routes(
                 user_id,
                 _tel_parse_installation_id(request.headers.get(_TEL_INSTALLATION_ID_HEADER)),
             )
+            if request.app.state.feature_flags.enabled(Feature.MERGED_USAGE_POSTS):
+                # Persisting context and cost from one body matches two bodies, so a runner
+                # that sees this mark may send a poll's two usage posts as one.
+                return {"queued": False, "merged_usage": True}
             return {"queued": False}
         if body.type == _EXTERNAL_MODEL_CHANGE_TYPE:
             await _persist_external_model_change(

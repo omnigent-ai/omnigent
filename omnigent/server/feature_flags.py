@@ -130,6 +130,7 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
+    MERGED_USAGE_POSTS = "merged_usage_posts"
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
@@ -965,6 +966,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Use bounded, index-ordered SQL statements for conversation-store reads so each "
             "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.MERGED_USAGE_POSTS,
+        description=(
+            "Tell Claude-native runners, in each usage post's acknowledgement, that a poll's "
+            "context and cost usage may go up as one post"
         ),
         owner="server",
         review_by_release="0.34.0",

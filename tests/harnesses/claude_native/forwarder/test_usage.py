@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -1819,3 +1820,499 @@ async def test_a_sub_agent_model_report_that_keeps_failing_is_retried_until_it_l
 
     assert len(reports) == 4
     assert entry.posted_model == "claude-haiku-4-5"
+
+
+class _UsagePollHarness:
+    """
+    Drive forwarder polls the way the loop does: transcript items (with the context
+    usage post), then the cost post.
+
+    Records each ``external_session_usage`` body and answers it with ``ack``, or
+    with ``fail_usage_status`` while that is set.
+    """
+
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.bridge_dir = tmp_path / "bridge"
+        self.bridge_dir.mkdir()
+        self.transcript = tmp_path / "sess.jsonl"
+        self.transcript.write_text("", encoding="utf-8")
+        self.status: dict[str, Any] = {
+            "context_window_size": 200_000,
+            "current_usage": {"input_tokens": 100, "output_tokens": 10},
+            "total_cost_usd": 0.01,
+            "model": "claude-opus-4-8",
+        }
+        monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _bridge: self.status)
+        self.ack: dict[str, Any] = {"queued": False}
+        self.fail_usage_status: int | None = None
+        self.usage_posts: list[dict[str, Any]] = []
+        self.dedupe = forwarder._ForwardDedupeState()
+        self.subagent_state = forwarder.SubagentForwardState(subagents={})
+        self.cost_cache: dict[Path, Any] = {}
+        self.state = forwarder.TranscriptForwardState(
+            transcript_path=self.transcript,
+            line_cursor=0,
+            byte_offset=0,
+            cursor_fingerprint=forwarder._jsonl_cursor_fingerprint(self.transcript, 0),
+        )
+        self.retry_tracker = forwarder._PostRetryTracker()
+        self._calls = 0
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        """Record a usage body and answer it; accept every other post."""
+        body = json.loads(request.content)
+        if isinstance(body, dict) and body.get("type") == "external_session_usage":
+            self.usage_posts.append(body["data"])
+            if self.fail_usage_status is not None:
+                return httpx.Response(self.fail_usage_status, request=request)
+            return httpx.Response(200, json=self.ack)
+        return httpx.Response(202, json={})
+
+    def append_assistant(self, input_tokens: int, output_tokens: int) -> None:
+        """Append one completed assistant call to the transcript."""
+        self._calls += 1
+        entry = _assistant_entry(
+            model="claude-opus-4-8",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            message_id=f"msg_{self._calls}",
+        )
+        with self.transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\n")
+
+    async def poll(self, client: httpx.AsyncClient) -> None:
+        """One loop pass: the items step with the cost reader, then the cost post."""
+        self.state = await forwarder._forward_available_items(
+            client=client,
+            session_id="conv_abc",
+            bridge_dir=self.bridge_dir,
+            agent_name="claude-native-ui",
+            state=self.state,
+            retry_tracker=self.retry_tracker,
+            dedupe=self.dedupe,
+            session_cost=functools.partial(
+                forwarder._session_cost_post,
+                session_id="conv_abc",
+                bridge_dir=self.bridge_dir,
+                parent_transcript_path=self.transcript,
+                subagent_state=self.subagent_state,
+                dedupe=self.dedupe,
+                cost_cache=self.cost_cache,
+            ),
+        )
+        await forwarder._forward_session_cost(
+            client=client,
+            session_id="conv_abc",
+            bridge_dir=self.bridge_dir,
+            parent_transcript_path=self.transcript,
+            subagent_state=self.subagent_state,
+            dedupe=self.dedupe,
+            cost_cache=self.cost_cache,
+        )
+
+    def advance(self, *, cost: float, input_tokens: int) -> None:
+        """New assistant output with its statusLine context and cost."""
+        self.append_assistant(input_tokens, 10)
+        self.status = {
+            **self.status,
+            "current_usage": {"input_tokens": input_tokens, "output_tokens": 10},
+            "total_cost_usd": cost,
+        }
+
+
+@contextlib.asynccontextmanager
+async def _usage_client(harness: _UsagePollHarness) -> AsyncIterator[httpx.AsyncClient]:
+    """An HTTP client answered by *harness*."""
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(harness.handler), base_url="http://test"
+    ) as client:
+        yield client
+
+
+@pytest.mark.asyncio
+async def test_usage_posts_stay_separate_without_the_server_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An older server, or one with the feature off, gets today's two posts per poll."""
+    harness = _UsagePollHarness(tmp_path, monkeypatch)
+    async with _usage_client(harness) as client:
+        harness.advance(cost=0.01, input_tokens=100)
+        await harness.poll(client)
+        harness.advance(cost=0.02, input_tokens=200)
+        await harness.poll(client)
+
+    assert [sorted(post) for post in harness.usage_posts] == [
+        ["context_tokens", "context_window", "input_tokens", "output_tokens"],
+        ["cumulative_cost_usd", "model", "policy_cost_usd"],
+    ] * 2
+    assert harness.dedupe.merged_usage_accepted is False
+
+
+@pytest.mark.asyncio
+async def test_marked_ack_merges_a_polls_context_and_cost_into_one_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    After an acknowledgement carries the mark, a poll with both parts ready sends
+    one post, with the cost in the poll's first usage request (never later than the
+    separate cost post would be), and both baselines advance.
+    """
+    harness = _UsagePollHarness(tmp_path, monkeypatch)
+    harness.ack = {"queued": False, "merged_usage": True}
+    async with _usage_client(harness) as client:
+        harness.advance(cost=0.01, input_tokens=100)
+        await harness.poll(client)
+        # The first poll learns the mark, so it still sends two posts.
+        assert len(harness.usage_posts) == 2
+        harness.advance(cost=0.02, input_tokens=200)
+        await harness.poll(client)
+
+    assert harness.usage_posts[2:] == [
+        {
+            "input_tokens": 200,
+            "output_tokens": 10,
+            "context_tokens": 200,
+            "context_window": 200_000,
+            "cumulative_cost_usd": pytest.approx(0.02),
+            "policy_cost_usd": pytest.approx(0.02),
+            "model": "claude-opus-4-8",
+        }
+    ]
+    assert harness.dedupe.posted_cost == pytest.approx(0.02)
+    assert harness.dedupe.posted_policy_cost == pytest.approx(0.02)
+    assert harness.dedupe.usage == {
+        "input_tokens": 200,
+        "output_tokens": 10,
+        "context_tokens": 200,
+    }
+
+
+@pytest.mark.asyncio
+async def test_cost_without_new_items_still_posts_at_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cost that moves with no context post to ride is never held back."""
+    harness = _UsagePollHarness(tmp_path, monkeypatch)
+    harness.ack = {"queued": False, "merged_usage": True}
+    async with _usage_client(harness) as client:
+        harness.advance(cost=0.01, input_tokens=100)
+        await harness.poll(client)
+        harness.status = {**harness.status, "total_cost_usd": 0.05}
+        await harness.poll(client)
+
+    assert harness.usage_posts[-1] == {
+        "cumulative_cost_usd": pytest.approx(0.05),
+        "policy_cost_usd": pytest.approx(0.05),
+        "model": "claude-opus-4-8",
+    }
+    assert len(harness.usage_posts) == 3
+
+
+@pytest.mark.asyncio
+async def test_failed_merged_post_keeps_each_parts_own_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A failed merged post loses neither part: the cost goes up alone later in the
+    same poll (its own backoff applies only if that post fails too), and the
+    context usage retries on the next poll.
+    """
+    harness = _UsagePollHarness(tmp_path, monkeypatch)
+    harness.ack = {"queued": False, "merged_usage": True}
+    async with _usage_client(harness) as client:
+        harness.advance(cost=0.01, input_tokens=100)
+        await harness.poll(client)
+        harness.advance(cost=0.02, input_tokens=200)
+
+        # Only the merged post fails; the cost-only post after it succeeds.
+        original_handler = harness.handler
+        failed: list[dict[str, Any]] = []
+
+        def fail_merged(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            if body.get("type") == "external_session_usage" and "context_tokens" in body["data"]:
+                failed.append(body["data"])
+                return httpx.Response(400, request=request)
+            return original_handler(request)
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(fail_merged), base_url="http://test"
+        ) as failing_client:
+            await harness.poll(failing_client)
+        assert sorted(failed[0]) == [
+            "context_tokens",
+            "context_window",
+            "cumulative_cost_usd",
+            "input_tokens",
+            "model",
+            "output_tokens",
+            "policy_cost_usd",
+        ]
+        assert harness.usage_posts[-1] == {
+            "cumulative_cost_usd": pytest.approx(0.02),
+            "policy_cost_usd": pytest.approx(0.02),
+            "model": "claude-opus-4-8",
+        }
+        assert harness.dedupe.posted_cost == pytest.approx(0.02)
+        assert harness.dedupe.cost_retry_failures == 0
+        assert harness.dedupe.usage == {
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "context_tokens": 100,
+        }
+
+        # The next poll re-sends the context usage, fresh, with nothing new to merge.
+        posted_before = len(harness.usage_posts)
+        harness.append_assistant(200, 10)
+        await harness.poll(client)
+
+    assert harness.usage_posts[posted_before:] == [
+        {
+            "input_tokens": 200,
+            "output_tokens": 10,
+            "context_tokens": 200,
+            "context_window": 200_000,
+        }
+    ]
+    assert harness.dedupe.usage == {
+        "input_tokens": 200,
+        "output_tokens": 10,
+        "context_tokens": 200,
+    }
+
+
+@pytest.mark.asyncio
+async def test_cost_in_backoff_never_rides_the_context_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cost post waiting out a failure's backoff keeps that backoff."""
+    harness = _UsagePollHarness(tmp_path, monkeypatch)
+    harness.ack = {"queued": False, "merged_usage": True}
+    async with _usage_client(harness) as client:
+        harness.advance(cost=0.01, input_tokens=100)
+        await harness.poll(client)
+        harness.dedupe.cost_retry_failures = 1
+        harness.dedupe.cost_retry_not_before = forwarder.time.monotonic() + 60.0
+        harness.advance(cost=0.02, input_tokens=200)
+        await harness.poll(client)
+
+    assert harness.usage_posts[2:] == [
+        {
+            "input_tokens": 200,
+            "output_tokens": 10,
+            "context_tokens": 200,
+            "context_window": 200_000,
+        }
+    ]
+    assert harness.dedupe.posted_cost == pytest.approx(0.01)
+
+
+@pytest.mark.asyncio
+async def test_failed_cost_retry_waits_for_its_backoff_not_a_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    After a cost post fails, its retry is not pulled into a context post even once
+    the backoff has passed; it goes alone, as today, and merging resumes after it.
+    """
+    harness = _UsagePollHarness(tmp_path, monkeypatch)
+    harness.ack = {"queued": False, "merged_usage": True}
+    async with _usage_client(harness) as client:
+        harness.advance(cost=0.01, input_tokens=100)
+        await harness.poll(client)
+        harness.dedupe.cost_retry_failures = 2
+        harness.dedupe.cost_retry_not_before = 0.0
+        harness.advance(cost=0.02, input_tokens=200)
+        await harness.poll(client)
+        assert [sorted(post) for post in harness.usage_posts[2:]] == [
+            ["context_tokens", "context_window", "input_tokens", "output_tokens"],
+            ["cumulative_cost_usd", "model", "policy_cost_usd"],
+        ]
+        assert harness.dedupe.cost_retry_failures == 0
+        harness.advance(cost=0.03, input_tokens=300)
+        await harness.poll(client)
+
+    assert len(harness.usage_posts) == 5
+    assert harness.usage_posts[-1]["policy_cost_usd"] == pytest.approx(0.03)
+    assert harness.usage_posts[-1]["context_tokens"] == 300
+
+
+@pytest.mark.asyncio
+async def test_merged_body_over_the_size_cap_goes_as_two_posts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cost carrying many sub-agent estimates is sent apart from the context usage."""
+    harness = _UsagePollHarness(tmp_path, monkeypatch)
+    harness.ack = {"queued": False, "merged_usage": True}
+    many_children = {f"conv_child_{index:04d}": 0.001 for index in range(1000)}
+    harness.subagent_state = forwarder.SubagentForwardState(
+        subagents={
+            "aaa": forwarder.SubagentEntry(subagent_id="aaa", child_conversation_id="conv_child")
+        }
+    )
+    monkeypatch.setattr(forwarder, "_subagent_cost_estimates", lambda *_args: dict(many_children))
+    monkeypatch.setattr(
+        forwarder, "_session_cost_estimate", lambda **_kw: harness.status["total_cost_usd"]
+    )
+    async with _usage_client(harness) as client:
+        harness.advance(cost=0.01, input_tokens=100)
+        await harness.poll(client)
+        many_children["conv_child_0000"] = 0.002
+        harness.advance(cost=0.02, input_tokens=200)
+        await harness.poll(client)
+
+    merged_size = len(
+        json.dumps(
+            {
+                "type": "external_session_usage",
+                "data": {**harness.usage_posts[2], **harness.usage_posts[3]},
+            }
+        ).encode("utf-8")
+    )
+    assert merged_size > forwarder._MERGED_USAGE_MAX_BODY_BYTES
+    assert [sorted(post) for post in harness.usage_posts[2:]] == [
+        ["context_tokens", "context_window", "input_tokens", "output_tokens"],
+        ["cumulative_cost_usd", "model", "policy_cost_usd", "subagent_costs_usd"],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_merging_stops_once_an_ack_drops_the_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Turning the feature off takes effect from the next acknowledgement."""
+    harness = _UsagePollHarness(tmp_path, monkeypatch)
+    harness.ack = {"queued": False, "merged_usage": True}
+    async with _usage_client(harness) as client:
+        harness.advance(cost=0.01, input_tokens=100)
+        await harness.poll(client)
+        harness.ack = {"queued": False}
+        harness.advance(cost=0.02, input_tokens=200)
+        await harness.poll(client)
+        assert len(harness.usage_posts) == 3, "this poll merged on the earlier mark"
+        harness.advance(cost=0.03, input_tokens=300)
+        await harness.poll(client)
+
+    assert [sorted(post) for post in harness.usage_posts[3:]] == [
+        ["context_tokens", "context_window", "input_tokens", "output_tokens"],
+        ["cumulative_cost_usd", "model", "policy_cost_usd"],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_merged_post_tags_the_model_only_when_the_display_cost_advances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A policy-only cost move rides without the model tag, as the separate post did."""
+    harness = _UsagePollHarness(tmp_path, monkeypatch)
+    harness.ack = {"queued": False, "merged_usage": True}
+    harness.subagent_state = forwarder.SubagentForwardState(
+        subagents={
+            "aaa": forwarder.SubagentEntry(subagent_id="aaa", child_conversation_id="conv_child")
+        }
+    )
+    policy = {"value": 0.01}
+    monkeypatch.setattr(forwarder, "_subagent_cost_estimates", lambda *_args: {})
+    monkeypatch.setattr(forwarder, "_session_cost_estimate", lambda **_kw: policy["value"])
+    async with _usage_client(harness) as client:
+        harness.advance(cost=0.01, input_tokens=100)
+        await harness.poll(client)
+        # A sub-agent spends while the statusLine total stays frozen.
+        policy["value"] = 0.04
+        harness.append_assistant(200, 10)
+        harness.status = {
+            **harness.status,
+            "current_usage": {"input_tokens": 200, "output_tokens": 10},
+        }
+        await harness.poll(client)
+
+    assert harness.usage_posts[2:] == [
+        {
+            "input_tokens": 200,
+            "output_tokens": 10,
+            "context_tokens": 200,
+            "context_window": 200_000,
+            "policy_cost_usd": pytest.approx(0.04),
+        }
+    ]
+
+
+async def _final_gauge_after_last_item(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, merged: bool
+) -> list[dict[str, Any]]:
+    """
+    Run a turn whose final gauge lands after the poll that read its last item.
+
+    :param tmp_path: Per-test directory for the bridge and transcript.
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param merged: Whether the server's acknowledgements carry the merge mark.
+    :returns: The usage bodies the poll after the gauge write sent, in order.
+    """
+    harness = _UsagePollHarness(tmp_path, monkeypatch)
+    if merged:
+        harness.ack = {"queued": False, "merged_usage": True}
+    async with _usage_client(harness) as client:
+        harness.advance(cost=0.01, input_tokens=100)
+        await harness.poll(client)
+        # The turn's last record lands; Claude has not rewritten the gauge yet.
+        harness.append_assistant(200, 10)
+        await harness.poll(client)
+        harness.status = {
+            **harness.status,
+            "current_usage": {"input_tokens": 200, "output_tokens": 10},
+            "total_cost_usd": 0.02,
+        }
+        before = len(harness.usage_posts)
+        await harness.poll(client)
+        after_gauge = harness.usage_posts[before:]
+        # Nothing changes again, so later polls send nothing.
+        await harness.poll(client)
+        await harness.poll(client)
+        assert len(harness.usage_posts) == before + len(after_gauge)
+    return after_gauge
+
+
+def _first_index(posts: list[dict[str, Any]], key: str, value: float) -> int:
+    """
+    Position of the first post whose ``key`` equals ``value``.
+
+    :param posts: Usage bodies in send order.
+    :param key: Body key, e.g. ``"context_tokens"``.
+    :param value: Expected value, e.g. ``200``.
+    :returns: The index in ``posts``.
+    """
+    return next(index for index, post in enumerate(posts) if post.get(key) == pytest.approx(value))
+
+
+@pytest.mark.parametrize("merged", [False, True], ids=["separate", "merged"])
+@pytest.mark.asyncio
+async def test_final_gauge_after_the_last_item_posts_within_one_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, merged: bool
+) -> None:
+    """
+    The turn's final context and cost both reach the server in the poll after the gauge
+    write, with merging on or off.
+    """
+    posts = await _final_gauge_after_last_item(tmp_path, monkeypatch, merged=merged)
+
+    _first_index(posts, "context_tokens", 200)
+    _first_index(posts, "cumulative_cost_usd", 0.02)
+    assert len(posts) == (1 if merged else 2)
+
+
+@pytest.mark.asyncio
+async def test_merged_final_cost_is_no_later_than_separate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With merging on, the final cost goes out no later in the poll than without it."""
+    (tmp_path / "separate").mkdir()
+    (tmp_path / "merged").mkdir()
+    separate = await _final_gauge_after_last_item(tmp_path / "separate", monkeypatch, merged=False)
+    merged = await _final_gauge_after_last_item(tmp_path / "merged", monkeypatch, merged=True)
+
+    assert _first_index(merged, "cumulative_cost_usd", 0.02) <= _first_index(
+        separate, "cumulative_cost_usd", 0.02
+    )
+    assert _first_index(merged, "context_tokens", 200) <= _first_index(
+        separate, "context_tokens", 200
+    )
