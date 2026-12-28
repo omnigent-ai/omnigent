@@ -36,6 +36,7 @@ from omnigent.server.inbox_dedupe import (
     normalize_topic,
 )
 from omnigent.server.inbox_media import MAX_MEDIA_BLOCKS, InboxMediaBlock, stored_media
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
@@ -47,6 +48,7 @@ from omnigent.stores.inbox_item_store import (
     InboxSessionCapError,
     NewInboxItem,
 )
+from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -284,6 +286,14 @@ def create_inbox_items_router(
         )
         assert source_session_id is not None
         agent_id = await asyncio.to_thread(_posting_agent, source_session_id)
+        # Its session is hidden from the viewer, so a reply into it would be unseen.
+        if normalize_uuid(agent_id) in PROACTIVE_AGENT_IDS and any(
+            action.target == "source_session" for action in body.actions
+        ):
+            raise OmnigentError(
+                "Omni Advisor items cannot use target 'source_session'; omit target",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
         links = [link.model_dump(exclude_none=True) for link in body.links]
         try:

@@ -92,11 +92,6 @@ export const SUGGESTION_PAGE_SIZE = 50;
 /** React Query root shared by every suggestion-list variant for one viewer. */
 export const PROACTIVE_INBOX_QUERY_ROOT = "proactive-inbox";
 
-/** Whether an action replies to the posting session in place; Omni Advisor's never do. */
-export function repliesToSourceSession(action: SuggestionAction, fromAdvisor: boolean): boolean {
-  return !fromAdvisor && action.target === "source_session";
-}
-
 /** Reasons the Dismiss menu offers, in menu order. */
 export const DISMISS_REASONS: readonly {
   resolution: Exclude<SuggestionResolution, "none" | "action_taken">;

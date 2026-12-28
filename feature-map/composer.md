@@ -63,8 +63,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   suggestion's action button in the Inbox uses the same handoff with the action's
   prompt, so the viewer edits and sends it. An action with `target: "source_session"`
   does not open the composer: it sends its prompt as the viewer's message to the
-  posting session, in place (see `automation-failures.md`). Omni Advisor items, and
-  any item while Advisor classification is unresolved, keep the composer handoff.
+  posting session, in place (see `automation-failures.md`). Omni Advisor
+  items never carry that target (the server refuses it) and keep the composer handoff.
 - `offline-hosts`: the new-session host picker keeps other offline hosts collapsed,
   revealing five at a time in server recency order in a scrollable list. The selected
   offline host and desktop reconnect action stay visible. Closing the menu resets it.

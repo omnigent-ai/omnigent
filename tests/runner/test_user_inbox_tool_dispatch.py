@@ -143,8 +143,26 @@ async def test_post_retries_once_without_target_when_the_server_predates_it() ->
             },
             status_code=422,
         ),
+        # The server's own refusal of a command-shaped reply prompt.
+        _Resp(
+            {
+                "detail": [
+                    {
+                        "type": "value_error",
+                        "loc": ["body", "actions", 0],
+                        "msg": "Value error, a source_session prompt must be a plain message",
+                    }
+                ]
+            },
+            status_code=422,
+        ),
+        # Right type, but a target path that is not under actions.
+        _Resp(
+            {"detail": [{"type": "extra_forbidden", "loc": ["body", "target"]}]},
+            status_code=422,
+        ),
     ],
-    ids=["target-plus-other-error"],
+    ids=["target-plus-other-error", "value-error", "wrong-location"],
 )
 @pytest.mark.asyncio
 async def test_other_422s_are_not_retried(response: _Resp) -> None:

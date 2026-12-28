@@ -111,16 +111,15 @@ import {
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
   PROACTIVE_INBOX_QUERY_ROOT,
-  repliesToSourceSession,
   suggestionKindLabel,
   suggestionLinkTarget,
   suggestionPreview,
   unreadCountText,
   type Suggestion,
-  type SuggestionAction,
   type SuggestionUpdate,
 } from "@/lib/proactiveInbox";
 import { isEditorLevel } from "@/lib/permissionsApi";
+import { markReplyDelivered } from "@/lib/inboxReplyDelivery";
 import { randomUUID } from "@/lib/randomUUID";
 import { relativeTime } from "@/lib/relativeTime";
 import { describeSendFailure } from "@/lib/sendFailure";
@@ -307,13 +306,6 @@ export function InboxPage() {
   const advisorOnly = filter === "advisor";
   const isAdvisorItem = (item: Suggestion) =>
     advisorSettings !== undefined && item.agentId === advisorSettings.agent_id;
-  // Whether an item's agent is known to be Omni Advisor or not. While the server
-  // info or the Advisor's settings are unresolved, any item could be the
-  // Advisor's, whose hidden session must not receive a reply.
-  const advisorClassified =
-    serverInfo !== "loading" && (!advisorAvailable || advisorSettings !== undefined);
-  const repliesInPlace = (item: Suggestion, action: SuggestionAction) =>
-    repliesToSourceSession(action, isAdvisorItem(item) || !advisorClassified);
   const proactiveInbox = useProactiveInbox(identityReady, OPEN_SUGGESTION_STATUSES);
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
@@ -639,9 +631,10 @@ export function InboxPage() {
   };
   /**
    * Send a reply action's prompt to the session that posted the item, in place,
-   * then resolve the item. Progress lives in the Inbox scope so it outlives this
-   * page. The stable id derives from item and action, so a repeat of the same
-   * send, even after a reload, is deduplicated by the server.
+   * then resolve the item. Progress lives in the Inbox scope, and a delivery is
+   * also kept in storage, so neither leaving the page nor a reload resends it. The
+   * stable id derives from item and action so the server's storage dedupes a repeat;
+   * that does not stop a runner that restarted from running it again.
    */
   const replyToSourceSession = (item: Suggestion, index: number, sessionTitle: string) => {
     const action = item.actions[index];
@@ -666,6 +659,8 @@ export function InboxPage() {
         });
         return;
       }
+      // Recorded before the close, so a reload can't send it again.
+      markReplyDelivered(item.id, index);
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       showToast(`Sent to ${sessionTitle}`);
       closeDeliveredReply(item, index);
@@ -684,11 +679,7 @@ export function InboxPage() {
       .then((closed) => {
         // A successful close already dropped the item's reply progress.
         if (!closed) {
-          proactiveInbox.setReplyStatus(item.id, {
-            state: "delivered",
-            index,
-            message: REPLY_SENT_NOT_CLOSED_MESSAGE,
-          });
+          proactiveInbox.setReplyStatus(item.id, { state: "delivered", index });
         }
       });
   };
@@ -716,7 +707,7 @@ export function InboxPage() {
       const takeAction = (index: number) => {
         const action = item.actions[index];
         if (!action) return;
-        if (repliesInPlace(item, action)) {
+        if (action.target === "source_session") {
           replyToSourceSession(item, index, sourceTitle);
           return;
         }
@@ -725,7 +716,7 @@ export function InboxPage() {
         navigate(newSessionLocation(action.prompt, []));
       };
       const replyActions = item.actions.flatMap((action, index) =>
-        repliesInPlace(item, action) ? [{ action, index }] : [],
+        action.target === "source_session" ? [{ action, index }] : [],
       );
       return (
         <InboxCard
@@ -764,7 +755,7 @@ export function InboxPage() {
           )}
           {(replyStatus?.state === "failed" || replyStatus?.state === "delivered") && (
             <p role="alert" className="text-sm text-status-red">
-              {replyStatus.message}
+              {replyStatus.state === "failed" ? replyStatus.message : REPLY_SENT_NOT_CLOSED_MESSAGE}
             </p>
           )}
           <InboxActions>
@@ -821,7 +812,7 @@ export function InboxPage() {
                   replying || (replyStatus?.state === "delivered" && replyStatus.index !== index)
                 }
                 aria-describedby={
-                  repliesInPlace(item, action) ? replyPromptId(item.id, index) : undefined
+                  action.target === "source_session" ? replyPromptId(item.id, index) : undefined
                 }
                 onClick={() => takeAction(index)}
                 componentId="inbox.suggestion.action"
@@ -1392,8 +1383,8 @@ function SessionLine({ title, detail }: { title: string; detail?: string }) {
 
 /**
  * The send's stable id, 32 lowercase hex as the server requires: an item's id
- * (also 32 hex) with the action index in the last two digits. An item's actions
- * never change, so the same action always sends under the same id.
+ * (also 32 hex) with the action index in the last two digits. The same action
+ * always sends under the same id, which the server's storage dedupes.
  */
 function replyStableId(itemId: string, index: number): string {
   return /^[0-9a-f]{32}$/.test(itemId)

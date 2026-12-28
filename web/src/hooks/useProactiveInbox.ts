@@ -25,6 +25,7 @@ import {
   type SuggestionUpdate,
   type SuggestionUpdateResult,
 } from "@/lib/proactiveInbox";
+import { clearDeliveredReplies, deliveredReplyIndex } from "@/lib/inboxReplyDelivery";
 import { useRebasePath } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { useViewerId } from "./useViewerId";
@@ -111,7 +112,7 @@ export type SuggestionReplyStatus =
   | { state: "sending"; index: number }
   | { state: "failed"; index: number; message: string }
   // The message was delivered but closing the item failed: never send it again.
-  | { state: "delivered"; index: number; message: string };
+  | { state: "delivered"; index: number };
 
 const scopes = new WeakMap<QueryClient, Map<string, ScopeState>>();
 
@@ -321,6 +322,7 @@ export function useProactiveInbox(
           }
           if (saved !== null && "resolution" in change && change.resolution !== "none") {
             scope.replies.delete(id);
+            clearDeliveredReplies([id]);
           }
           return saved !== null;
         })
@@ -363,6 +365,7 @@ export function useProactiveInbox(
         );
         // A change queued behind this batch builds on the status the server
         // now holds, so lists that never loaded the item move their total right.
+        if (effectiveDismiss) clearDeliveredReplies(reply.markedIds);
         for (const id of reply.markedIds) {
           if (scope.confirmed.has(id)) {
             scope.confirmed.set(id, effectiveDismiss ? "dismissed" : "read");
@@ -548,7 +551,13 @@ export function useProactiveInbox(
     refetch: query.refetch,
     update,
     /** The item's in-place reply progress, kept across the page unmounting. */
-    replyStatus: (id: string): SuggestionReplyStatus | undefined => state.replies.get(id),
+    replyStatus: (id: string): SuggestionReplyStatus | undefined => {
+      const live = state.replies.get(id);
+      if (live?.state === "sending") return live;
+      // A delivery recorded by this or another page or tab, which may be newer than memory.
+      const delivered = deliveredReplyIndex(id);
+      return delivered !== undefined ? { state: "delivered", index: delivered } : live;
+    },
     /** Record (or with `null`, clear) the item's reply progress and re-render. */
     setReplyStatus: (id: string, status: SuggestionReplyStatus | null) => {
       if (status === null) state.replies.delete(id);
