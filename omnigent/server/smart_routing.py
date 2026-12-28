@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -33,6 +34,12 @@ from omnigent.models.model_fallbacks import (
     SMART_ROUTING_TASK_V1_CODEX_ARMS,
 )
 from omnigent.models.model_metadata import ModelCostTier, ModelIntent, ModelWireAPI
+from omnigent.runtime.routing_settings import (
+    _MODEL_ROUTE_PREFIX,
+    DEFAULT_ROUTER_NAME,
+    MODEL_ID_PREFIXES,
+    RoutingSettings,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -541,6 +548,46 @@ def _build_rubric(available_models: dict[str, list[str]]) -> str:
     )
 
 
+_STATED_TIER = re.compile(r"This is an? (SIMPLE|MODERATE|COMPLEX) task\b")
+
+
+def _reconcile_with_stated_tier(model: str, rationale: str, models: list[str]) -> str:
+    """Apply the list position the judge's own classification names.
+
+    A small judge can classify a task COMPLEX ("most capable model") yet put
+    a cheaper id in its ``model`` field. The rubric defines each class by
+    position, so the class decides; a verdict with no class keeps its model.
+
+    :param model: The verdict's model, already known to be in *models*.
+    :param rationale: The verdict's rationale, e.g. ``"This is a COMPLEX task (...)"``.
+    :param models: The chosen harness's models, cheapest first.
+    :returns: *model*, or the model at the position its stated class names.
+    """
+    match = _STATED_TIER.match(rationale.lstrip())
+    if match is None or model not in models:
+        return model
+    tier = match.group(1)
+    position = models.index(model)
+    last = len(models) - 1
+    if tier == "SIMPLE":
+        expected = 0
+    elif tier == "COMPLEX":
+        expected = last
+    elif 0 < position < last or last < 2:
+        # Any interior model is "middle"; with fewer than three there is none.
+        return model
+    else:
+        expected = last // 2
+    if expected != position:
+        _logger.info(
+            "routing judge: %s verdict named %r; applying %r",
+            tier,
+            model,
+            models[expected],
+        )
+    return models[expected]
+
+
 _VERDICT_SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
@@ -630,7 +677,8 @@ class LLMRoutingClient:
             return None
 
         # Clamp hallucinated models to the cheapest available.
-        if model not in flat:
+        model_is_candidate = model in flat
+        if not model_is_candidate:
             if flat:
                 _logger.info(
                     "LLMRoutingClient: clamping unknown model %r to %s",
@@ -663,6 +711,10 @@ class LLMRoutingClient:
                 None,
             )
 
+        if model_is_candidate and chosen_harness is not None:
+            model = _reconcile_with_stated_tier(
+                model, str(rationale), available_models[chosen_harness]
+            )
         return RoutingResult(model=model, rationale=str(rationale), harness=chosen_harness)
 
 
@@ -845,16 +897,11 @@ def router_permanently_disabled(status_code: int, body: str) -> bool:
 # expects to be offered, how a pick maps back to a servable catalog id, and
 # which harness can run it. Callers never see router vocabulary.
 
-DEFAULT_ROUTER_NAME = "task_v1"
-
-# Catalog ids carry these prefixes; the router keys ids bare. A deployment with
-# different ones sets ``routing.model_prefix``. Kept in sync with
-# ``claude_model_vocabulary._CATALOG_PREFIXES``, which the hook path uses
-# because it cannot read server config.
-# The prefix a gateway model ROUTE carries (as opposed to a serving endpoint's
-# ``databricks-`` prefix); also how a servable alias below is spelled.
-_MODEL_ROUTE_PREFIX = "system.ai."
-MODEL_ID_PREFIXES: tuple[str, ...] = ("databricks-", _MODEL_ROUTE_PREFIX)
+# DEFAULT_ROUTER_NAME / MODEL_ID_PREFIXES and the :class:`RoutingSettings`
+# value object they default are defined in :mod:`omnigent.runtime.routing_settings`
+# (import-light, no db) and re-exported by this module's top-level import, so
+# existing importers keep working while the runner's caps path reads them
+# without pulling this module's db imports.
 
 
 def strip_catalog_prefix(model: str, prefixes: Sequence[str]) -> str:
@@ -1004,50 +1051,6 @@ def task_v1_claude_arms() -> tuple[str, ...]:
     if menus is None:
         return _TASK_V1_CLAUDE_ARMS
     return tuple(menus.get("cc", _TASK_V1_CLAUDE_ARMS))
-
-
-@dataclass(frozen=True)
-class RoutingSettings:
-    """Deployment routing knobs, parsed from the server ``routing:`` block.
-
-    Hung on :attr:`~omnigent.runtime.caps.RuntimeCaps.routing_settings` so
-    every consumer reads one value object instead of re-parsing config.
-
-    The four table fields carry facts probed against ONE gateway's catalog. They
-    are overridable so a managed deployment fronting a different menu configures
-    it instead of forking this module; ``None`` on any of them keeps the
-    module-level constant, which stays the single definition of the default.
-
-    :param router_name: Router strategy to invoke, e.g. ``"task_v1"``.
-    :param selection_model: Model the router should use for its own
-        extraction call, sent as ``route_selector.config.model``. ``None``
-        leaves the router's frozen default in place — which a workspace may
-        not serve, making every ``routes:select`` 404 until one is pinned.
-    :param model_prefixes: Prefixes this deployment's catalog attaches to
-        model ids that the router keys bare; see :data:`MODEL_ID_PREFIXES`.
-    :param menus: Scenario key (``cc`` / ``codex`` / ``both``) → the full arm
-        menu the router requires when that scenario is inferred. ``None`` uses
-        :data:`TASK_V1_MENUS` for ``task_v1`` and no menu for any other router.
-    :param servable_aliases: Bare model id → the exact id this gateway serves
-        it as, for models whose catalog spelling is not the served one.
-        ``None`` uses :data:`_SERVABLE_ALIASES`.
-    :param current_generation_models: Harness family → the router's own current
-        arms, offered as candidates so a routed arm resolves to its own
-        endpoint. ``None`` uses :data:`_CURRENT_GENERATION_MODELS`.
-    :param model_effort_caps: Per-model reasoning-effort ceilings this
-        gateway imposes. ``None`` uses
-        :data:`~omnigent.util.reasoning_effort.DEFAULT_MODEL_EFFORT_CAPS`. The
-        provider ladders themselves are not configurable — they are the wire
-        APIs' own vocabularies, not a deployment fact.
-    """
-
-    router_name: str = DEFAULT_ROUTER_NAME
-    selection_model: str | None = None
-    model_prefixes: tuple[str, ...] = MODEL_ID_PREFIXES
-    menus: Mapping[str, Sequence[str]] | None = None
-    servable_aliases: Mapping[str, str] | None = None
-    current_generation_models: Mapping[str, Sequence[str]] | None = None
-    model_effort_caps: ModelEffortCaps | None = None
 
 
 def _string_list(raw: Any) -> tuple[str, ...] | None:  # type: ignore[explicit-any]  # parsed YAML

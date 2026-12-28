@@ -40,7 +40,7 @@ def test_bridge_dir_from_env_requires_var(monkeypatch) -> None:
 async def test_run_turn_injects_latest_user_message(tmp_path: Path, monkeypatch) -> None:
     injected: list[tuple[Path, str]] = []
 
-    def _fake_inject(bridge_dir: Path, *, content: str) -> None:
+    async def _fake_inject(bridge_dir: Path, *, content: str) -> None:
         injected.append((bridge_dir, content))
 
     monkeypatch.setattr(gne, "inject_user_message", _fake_inject)
@@ -59,9 +59,11 @@ async def test_run_turn_errors_with_no_user_text(tmp_path: Path, monkeypatch) ->
 
 async def test_enqueue_session_message_injects(tmp_path: Path, monkeypatch) -> None:
     seen: list[str] = []
-    monkeypatch.setattr(
-        gne, "inject_user_message", lambda bridge_dir, *, content: seen.append(content)
-    )
+
+    async def _fake_inject(bridge_dir: Path, *, content: str) -> None:
+        seen.append(content)
+
+    monkeypatch.setattr(gne, "inject_user_message", _fake_inject)
     ex = gne.GooseNativeExecutor(bridge_dir=tmp_path)
     assert await ex.enqueue_session_message("main", "steer") is True
     assert seen == ["steer"]

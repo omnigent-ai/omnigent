@@ -404,7 +404,7 @@ def test_sandbox_launch_path_wraps_active_policy(
             allow_network=True,
         )
 
-    def _fake_launcher(target: str, sandbox: SandboxPolicy) -> str:
+    def _fake_launcher(target: str, sandbox: SandboxPolicy, **_kwargs: object) -> str:
         captured["target"] = target
         captured["policy"] = sandbox
         return "/fake/launcher"
@@ -428,26 +428,6 @@ def test_sandbox_launch_path_wraps_active_policy(
     assert policy.spawn_env_allowlist is not None
     assert "PATH" in policy.spawn_env_allowlist
     assert "OPENAI_BASE_URL" in policy.spawn_env_allowlist
-
-
-def test_sandbox_launch_path_falls_back_when_backend_unavailable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
-    """A backend failure degrades to the bare binary, never blocks startup."""
-    from omnigent.inner import sandbox as sandbox_mod
-    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
-
-    def _boom(_os_env, _cwd) -> None:
-        raise NotImplementedError("no bwrap on this platform")
-
-    monkeypatch.setattr(sandbox_mod, "resolve_sandbox", _boom)
-
-    executor = QwenExecutor(
-        cwd=str(tmp_path),
-        qwen_path="/usr/bin/qwen",
-        os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="linux_bwrap")),
-    )
-    assert executor._sandbox_launch_path(["PATH"]) == "/usr/bin/qwen"
 
 
 @pytest.mark.asyncio
@@ -1897,7 +1877,11 @@ async def test_fs_write_blocked_by_call_policy_prevents_write() -> None:
 
     assert policy.await_args.args == (
         "PHASE_TOOL_CALL",
-        {"name": "write_text_file", "arguments": {"path": "out.txt", "content": "secret"}},
+        {
+            "name": "write_text_file",
+            "arguments": {"path": "out.txt", "content": "secret"},
+            "cwd": executor._cwd,
+        },
     )
     assert fake.write_calls == []  # the write never happened
     assert "error" in sent[0]

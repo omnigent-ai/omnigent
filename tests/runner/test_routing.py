@@ -86,11 +86,12 @@ def _conversation(
     )
 
 
-def _hello(*, harnesses: list[str]) -> HelloFrame:
+def _hello(*, harnesses: list[str], capabilities: list[str] | None = None) -> HelloFrame:
     """
     Build a runner hello frame.
 
     :param harnesses: Harness kinds advertised by the runner.
+    :param capabilities: Capability tokens advertised by the runner.
     :returns: A :class:`HelloFrame`.
     """
     return HelloFrame(
@@ -98,6 +99,7 @@ def _hello(*, harnesses: list[str]) -> HelloFrame:
         frame_protocol_version=1,
         harnesses=harnesses,
         envs=["os_sandbox"],
+        capabilities=capabilities or [],
     )
 
 
@@ -196,6 +198,23 @@ async def test_runner_router_wait_for_runner_resolves_when_runner_registers() ->
         registry.register("runner_one", _FakeWebSocket(), _hello(harnesses=["codex"]))
 
         assert await waiter is True
+    finally:
+        await router.aclose()
+
+
+@pytest.mark.asyncio
+async def test_runner_router_reports_advertised_capabilities() -> None:
+    """Only a connected runner that advertised the token has the capability."""
+    registry = TunnelRegistry()
+    registry.register(
+        "runner_new", _FakeWebSocket(), _hello(harnesses=["codex"], capabilities=["feature_x"])
+    )
+    registry.register("runner_old", _FakeWebSocket(), _hello(harnesses=["codex"]))
+    router = RunnerRouter(registry=registry, conversation_store=_ConversationStore({}))  # type: ignore[arg-type]
+    try:
+        assert router.runner_has_capability("runner_new", "feature_x") is True
+        assert router.runner_has_capability("runner_old", "feature_x") is False
+        assert router.runner_has_capability("runner_offline", "feature_x") is False
     finally:
         await router.aclose()
 
@@ -312,5 +331,35 @@ async def test_runner_router_existing_conversation_returns_none_when_unpinned() 
     router = RunnerRouter(registry=registry, conversation_store=store)  # type: ignore[arg-type]
     try:
         assert router.client_for_existing_conversation("conv_test") is None
+    finally:
+        await router.aclose()
+
+
+@pytest.mark.asyncio
+async def test_existing_conversation_routing_reuses_preloaded_row() -> None:
+    registry = TunnelRegistry()
+    registry.register("runner_one", _FakeWebSocket(), _hello(harnesses=["codex"]))
+    router = RunnerRouter(
+        registry=registry,
+        conversation_store=_FailOnReadConversationStore(),  # type: ignore[arg-type]
+    )
+    try:
+        assert (
+            router.client_for_existing_conversation("conv_test", conversation=_conversation())
+            is None
+        )
+        routed = router.client_for_existing_conversation(
+            "conv_test", conversation=_conversation(runner_id="runner_one")
+        )
+        assert routed is not None and routed.runner_id == "runner_one"
+        with pytest.raises(OmnigentError) as offline:
+            router.client_for_existing_conversation(
+                "conv_test", conversation=_conversation(runner_id="runner_missing")
+            )
+        assert offline.value.code == ErrorCode.RUNNER_UNAVAILABLE
+        with pytest.raises(ValueError, match="conversation id mismatch"):
+            router.client_for_existing_conversation(
+                "conv_test", conversation=_conversation("conv_other")
+            )
     finally:
         await router.aclose()

@@ -662,6 +662,73 @@ async def test_tui_dismissal_failure_does_not_undo_delivered_verdict() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "after_delivery",
+    [
+        [],
+        [{**_permission_step(step_index=2), "status": "CORTEX_STEP_STATUS_DONE"}],
+        [_permission_step(step_index=3)],
+        [_question_step(step_index=2)],
+        [_permission_step(step_index=2, persist_pattern="different-command")],
+    ],
+    ids=["closed", "done", "different-step", "different-kind", "changed-options"],
+)
+async def test_no_tui_keystroke_when_rpc_already_closed_the_menu(
+    after_delivery: list[dict[str, Any]],
+) -> None:
+    """RPC delivery closes agy's menu, so typing the selection would become a chat prompt."""
+    pending = _pending_permission(step_index=2)
+    waiting = _permission_step(step_index=2)
+    request, _ = _elicitation_returner(ElicitationResult(action="accept", content=None))
+    deliver = _DeliverRecorder()
+    inject_tui = _InjectTuiRecorder()
+
+    await bridge_interaction(
+        _CASCADE,
+        pending,
+        port=52548,
+        # A different or changed menu cannot consume this verdict's keys.
+        get_steps=_steps_returner([waiting], after_delivery),
+        request_elicitation=request,
+        deliver=deliver,
+        inject_tui=inject_tui,
+    )
+
+    assert len(deliver.calls) == 1
+    assert inject_tui.calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_tui_keystroke_when_post_delivery_reread_fails() -> None:
+    """With the menu state unknown, typing risks a stray prompt, so nothing is sent."""
+    pending = _pending_permission(step_index=2)
+    waiting = _permission_step(step_index=2)
+    request, _ = _elicitation_returner(ElicitationResult(action="accept", content=None))
+    deliver = _DeliverRecorder()
+    inject_tui = _InjectTuiRecorder()
+    reads = {"n": 0}
+
+    async def _get_steps() -> list[dict[str, Any]]:
+        reads["n"] += 1
+        if reads["n"] > 1:
+            raise AntigravityRpcError("agy went away")
+        return [waiting]
+
+    await bridge_interaction(
+        _CASCADE,
+        pending,
+        port=52548,
+        get_steps=_get_steps,
+        request_elicitation=request,
+        deliver=deliver,
+        inject_tui=inject_tui,
+    )
+
+    assert len(deliver.calls) == 1
+    assert inject_tui.calls == []
+
+
+@pytest.mark.asyncio
 async def test_no_tui_keystroke_when_nothing_delivered() -> None:
     """When the elicitation returns None (timeout/cancel), no TUI key is typed."""
     pending = _pending_permission(step_index=2)
@@ -682,6 +749,43 @@ async def test_no_tui_keystroke_when_nothing_delivered() -> None:
 
     assert deliver.calls == []
     assert inject_tui.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("verdict", "allow"),
+    [
+        ({"action": "accept"}, True),
+        ({"action": "accept", "_meta": {"persist": "session"}}, True),
+        ({"action": "decline"}, False),
+        ({"action": "cancel"}, False),
+    ],
+    ids=["approve", "persist-approve", "deny", "cancel"],
+)
+async def test_a_cascade_without_a_pane_settles_every_verdict_over_rpc(
+    verdict: dict[str, Any], allow: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A sub-agent cascade has no menu to save a rule in, so its card offers none."""
+    pending = _pending_permission(step_index=2, persist_pattern="ls")
+    waiting = _permission_step(step_index=2, persist_pattern="ls")
+    request, calls = _elicitation_returner(ElicitationResult.model_validate(verdict))
+    deliver = _DeliverRecorder()
+
+    await bridge_interaction(
+        _CASCADE,
+        pending,
+        port=52548,
+        get_steps=_steps_returner([waiting]),
+        request_elicitation=request,
+        deliver=deliver,
+        inject_tui=None,
+    )
+
+    assert "always_allow_pattern" not in calls[0][1].model_dump()
+    assert [(call["step_index"], call["payload"]) for call in deliver.calls] == [
+        (2, {"permission": {"allow": allow}})
+    ]
+    assert "TUI" not in caplog.text
 
 
 # ---------------------------------------------------------------------------

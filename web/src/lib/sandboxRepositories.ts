@@ -27,6 +27,24 @@ export function isValidSandboxRepoUrl(url: string): boolean {
   return name !== null && name !== "." && name !== ".." && /^[A-Za-z0-9._-]+$/.test(name);
 }
 
+/** Compare key for a repository URL: SSH and HTTPS forms, a `.git` suffix and GitHub's case agree. */
+export function repoIdentity(url: string): string {
+  const normalized = url
+    .trim()
+    .replace(/^git@([^:]+):/, "https://$1/")
+    .replace(/\/+$/, "");
+  const identity = /^https:\/\/github\.com\//i.test(normalized)
+    ? normalized.toLowerCase()
+    : normalized;
+  return identity.replace(/\.git$/, "");
+}
+
+/** Whether a sandbox provider's repository catalog lists ``url``. */
+export function isSandboxRepoInCatalog(url: string, catalog: readonly { url: string }[]): boolean {
+  const identity = repoIdentity(url);
+  return catalog.some((repo) => repoIdentity(repo.url) === identity);
+}
+
 // Each composed repository is stored in a label capped by server LABEL_VALUE_MAX_LEN.
 export const MAX_SANDBOX_WORKSPACE_LENGTH = 256;
 export const SANDBOX_WORKSPACE_LENGTH_MESSAGE = `Repository URL and branch must be at most ${MAX_SANDBOX_WORKSPACE_LENGTH} characters together.`;
@@ -55,6 +73,45 @@ export function isValidSandboxBranch(branch: string): boolean {
     !value.includes("..") &&
     !value.includes("@{")
   );
+}
+
+/** A problem with the sandbox repository inputs and the input it belongs under. */
+export interface SandboxRepoProblem {
+  field: "repository" | "branch";
+  message: string;
+}
+
+/**
+ * Why a single sandbox repository input can't be submitted, or `null` when it
+ * can. A blank repository is legal (an empty sandbox), but a branch without
+ * one, a malformed URL or branch, or an over-long pair is not.
+ *
+ * @param url Repository URL input, e.g. ``"https://github.com/org/repo"``.
+ * @param branch Branch input, e.g. ``"main"``.
+ * @returns The problem and the input to show it under, or `null`.
+ */
+export function sandboxRepoProblem(url: string, branch: string): SandboxRepoProblem | null {
+  if (url.trim() === "") {
+    return branch.trim() === ""
+      ? null
+      : { field: "repository", message: "Add the repository this branch belongs to." };
+  }
+  if (!isValidSandboxRepoUrl(url)) {
+    return {
+      field: "repository",
+      message: "Enter a repository URL like https://github.com/org/repo.",
+    };
+  }
+  if (!isValidSandboxWorkspaceLength(url, branch)) {
+    return { field: "repository", message: SANDBOX_WORKSPACE_LENGTH_MESSAGE };
+  }
+  if (!isValidSandboxBranch(branch)) {
+    return {
+      field: "branch",
+      message: "Enter a valid branch name or leave it blank for the default branch.",
+    };
+  }
+  return null;
 }
 
 /**

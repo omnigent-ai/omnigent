@@ -11,7 +11,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderHook, waitFor } from "@testing-library/react";
 import { createElement, type ReactNode } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
   useWorkspaceChangedFiles: vi.fn(),
@@ -24,7 +24,7 @@ import {
   useWorkspaceEnvironment,
   useWorkspaceServeable,
 } from "@/hooks/useWorkspaceChangedFiles";
-import { useFileDiff } from "./useFileDiff";
+import { fetchFileDiff, fileDiffQueryKey, useFileDiff } from "./useFileDiff";
 
 const serveableMock = vi.mocked(useWorkspaceServeable);
 const changedFilesMock = vi.mocked(useWorkspaceChangedFiles);
@@ -295,21 +295,57 @@ describe("useFileDiff — error handling", () => {
     expect(result.current.error).toMatchObject({ message: expect.stringContaining("500") });
   });
 
-  it("surfaces the server's reason from the error body when present", async () => {
-    // A git_status_failed 500 carries the real cause in error.message; the
-    // hook must propagate it so the diff view shows what went wrong rather
-    // than a bare status code.
+  it.each([
+    [
+      "runner error envelope",
+      500,
+      { error: { code: "git_status_failed", message: "git status timed out after 5.0s" } },
+    ],
+    ["server proxy detail", 502, { detail: "git status timed out after 5.0s" }],
+  ])("surfaces the server's reason from a %s", async (_shape, status, body) => {
     setHooks({ serveable: true, changedPaths: ["a.ts"] });
-    fetchMock.mockResolvedValueOnce(
-      mockResponse(
-        { error: { code: "git_status_failed", message: "git status timed out after 5.0s" } },
-        { ok: false, status: 500 },
-      ),
-    );
+    fetchMock.mockResolvedValueOnce(mockResponse(body, { ok: false, status }));
     const { result } = renderDiff("conv_1", "a.ts");
     await waitFor(() => expect(result.current.isError).toBe(true));
     expect(result.current.error).toMatchObject({
       message: "git status timed out after 5.0s",
     });
+  });
+});
+
+describe("fetchFileDiff", () => {
+  it("reads one file's diff, and can be cancelled", async () => {
+    fetchMock.mockResolvedValue(mockResponse({ path: "a.ts", before: "old", after: "new" }));
+    const controller = new AbortController();
+
+    expect(await fetchFileDiff("conv_1", "src/a.ts", controller.signal)).toMatchObject({
+      after: "new",
+    });
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(String(url)).toContain(
+      "/v1/sessions/conv_1/resources/environments/default/diff/src/a.ts",
+    );
+    expect((init as RequestInit | undefined)?.signal).toBe(controller.signal);
+  });
+
+  it("stamps a diff with when its request started, not when it arrived", async () => {
+    let answer: (response: Response) => void = () => {};
+    fetchMock.mockReturnValue(
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    onTestFinished(() => now.mockRestore());
+    const reading = fetchFileDiff("conv_1", "a.ts");
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    now.mockReturnValue(5_000);
+    answer(mockResponse({ path: "a.ts", before: "old", after: "new" }));
+
+    expect((await reading).requestedAt).toBe(1_000);
+  });
+
+  it("keys every diff surface's cache the same way", () => {
+    expect(fileDiffQueryKey("conv_1", "a.ts")).toEqual(["file-diff", "conv_1", "a.ts"]);
   });
 });

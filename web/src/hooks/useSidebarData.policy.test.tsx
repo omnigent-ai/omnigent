@@ -1,3 +1,4 @@
+// Guards sidebar loading and polling policy across view changes, paging and query invalidation.
 import {
   QueryClient,
   QueryClientProvider,
@@ -25,7 +26,12 @@ import {
   useProjectSessions,
   type Conversation,
 } from "./useConversations";
-import { SidebarDataProvider, useSidebarData, useSidebarView } from "./useSidebarData";
+import {
+  SidebarDataProvider,
+  useSidebarData,
+  useSidebarView,
+  type SidebarListQuery,
+} from "./useSidebarData";
 import { useArchivedSessions } from "./useScopeCache";
 import { useDirectorySessions } from "./useDirectorySessions";
 
@@ -38,7 +44,10 @@ vi.mock("@/lib/identity", async (importOriginal) => ({
   getCurrentUserId: () => identity.viewerId,
   resolveIdentity: () => identity.resolution,
 }));
-vi.mock("./useSessionUpdatesConnected", () => ({ useSessionUpdatesConnected: () => true }));
+const stream = vi.hoisted(() => ({ connected: true }));
+vi.mock("./useSessionUpdatesConnected", () => ({
+  useSessionUpdatesConnected: () => stream.connected,
+}));
 const fetchMock = vi.fn();
 const row = (id: string, shared = false): Conversation => ({
   id,
@@ -84,6 +93,7 @@ const response = (rows: Conversation[], more = false) => ({
   json: async () => sessionRowsPage(rows, more),
 });
 beforeEach(() => {
+  stream.connected = true;
   groupingUi = false;
   localStorage.clear();
   identity.viewerId = null;
@@ -181,6 +191,7 @@ it.each(["all", "shared"] as const)(
 
 it("stops polling on unmount and separates polling disablement from entry and explicit loading", async () => {
   vi.useFakeTimers();
+  stream.connected = false;
   config = { ...config, mineRefreshMs: false, sharedRefreshMs: 1000 };
   view = "all";
   const { result, rerender } = renderHook(useSidebarData, { wrapper });
@@ -684,4 +695,32 @@ it("keeps Custom on its base's caches and saves cutoff-second arrivals through s
     "arrival",
     "mine",
   ]);
+});
+
+it("lists every loaded Shared row on All only while Shared with me is its own section", async () => {
+  view = "all";
+  config = { ...config, inboxIncludesShared: true };
+  // A page of newer own sessions with more to load, and one older shared session.
+  fetchMock.mockImplementation(async (url: string) => {
+    const p = params(url);
+    if (p.has("pinned")) return response([]);
+    return p.get("visibility") === "shared"
+      ? response([{ ...row("shared-older", true), updated_at: 50 }])
+      : response([row("mine")], true);
+  });
+  const ids = (query: SidebarListQuery) => query.data?.pages[0]?.data.map((r) => r.id);
+  const { result, rerender } = renderHook(useSidebarData, { wrapper });
+  await waitFor(() => expect(result.current.shared.isSuccess).toBe(true));
+  // The flag-off sidebar mixes both scopes into one list, which stops at Mine's tail.
+  expect(ids(result.current.all)).toEqual(["mine"]);
+  groupingUi = true;
+  rerender();
+  expect(result.current.splitShared).toBe(true);
+  expect(ids(result.current.all)).toEqual(["mine", "shared-older"]);
+  // The Inbox still lists both scopes together.
+  expect(ids(result.current.inbox)).toEqual(["mine"]);
+  // Grouping folds Shared into the groups, so All is one mixed list again.
+  act(() => result.current.updateView({ grouping: "status" }));
+  expect(result.current.splitShared).toBe(false);
+  expect(ids(result.current.all)).toEqual(["mine"]);
 });

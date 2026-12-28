@@ -17,12 +17,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangleIcon, Check, Copy, MessageSquareOffIcon } from "lucide-react";
 import { useEditor, EditorContent } from "@tiptap/react";
-import type { Editor } from "@tiptap/core";
 import type { Transaction } from "@tiptap/pm/state";
 import type { Node } from "@tiptap/pm/model";
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
-import { useCanEdit } from "@/hooks/usePermissions";
+import { useCanComment, useCanEdit } from "@/hooks/usePermissions";
 import { useSessionActive } from "@/hooks/useWorkspaceChangedFiles";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
 import { useFileViewer } from "./FileViewerContext";
@@ -35,6 +34,7 @@ import { useScrollRestore } from "./useScrollRestore";
 import { useEditorAutoSave } from "./useEditorAutoSave";
 import { MarkdownCommentPlugin } from "./MarkdownCommentPlugin";
 import { MarkdownLinkBubble } from "./MarkdownLinkBubble";
+import { LinkFormShortcut } from "./markdownLinkEdit";
 import { MarkdownSearchBar } from "./MarkdownSearchBar";
 import {
   createCommentDecorationExtension,
@@ -45,13 +45,14 @@ import {
   type SearchDecorationState,
 } from "./TipTapSearchExtension";
 import { createMarkdownDocumentExtensions } from "./markdownDocumentExtensions";
+import { MarkdownClipboard } from "./TipTapMarkdownClipboard";
 import { isUserEditUpdate } from "./codeBlockLanguageEdit";
 import { applyExternalMarkdown } from "./TipTapEditorHelpers";
 import { rememberSourceBlocks } from "./markdownSourceBlocks";
+import { savedMarkdown } from "./markdownSave";
 import {
   installMarkdownParserPatch,
   installMarkdownSerializerPatch,
-  markdownKeepingSource,
 } from "./tiptapMarkdownPatches";
 
 // Minimal-escaping serialiser override (see tiptapMarkdownPatches.ts) —
@@ -63,14 +64,6 @@ installMarkdownSerializerPatch();
 // a bare inline child — the crash residual #2320 documented (see
 // tiptapMarkdownPatches.ts).
 installMarkdownParserPatch();
-
-// Unedited blocks keep their source (markdownSourceBlocks.ts). TipTap drops the
-// final newline and saves its trailing empty paragraph as blank lines, so end
-// the file the way it was loaded: with one newline, or none.
-function readMarkdown(editor: Editor, endsWithNewline: boolean): string {
-  const markdown = markdownKeepingSource(editor).replace(/\n+$/, "");
-  return endsWithNewline && markdown !== "" ? `${markdown}\n` : markdown;
-}
 
 // ---------------------------------------------------------------------------
 // MarkdownRichTextViewer — outer shell manages the editor key for remounting
@@ -101,6 +94,9 @@ interface MarkdownRichTextViewerProps {
   searchInputRef?: React.RefObject<HTMLInputElement | null>;
 }
 
+/** Above this length the editor's offscreen blocks skip layout; short documents keep full layout. */
+const MARKDOWN_LARGE_DOC_CHARS = 64 * 1024;
+
 export function MarkdownRichTextViewer({
   content,
   conversationId,
@@ -118,6 +114,8 @@ export function MarkdownRichTextViewer({
 }: MarkdownRichTextViewerProps) {
   // A truncated buffer must never be editable, regardless of permission.
   const canEdit = useCanEdit(conversationId) && !truncated;
+  // Comment offsets must match the full file, so a truncated buffer can't be commented on either.
+  const canComment = useCanComment(conversationId) && !truncated;
 
   // True while the owning session's agent turn is in flight — used to warn
   // before edits that would be overwritten by the agent's next write.
@@ -141,6 +139,7 @@ export function MarkdownRichTextViewer({
   } = useMarkdownEditorSync({
     content,
     path,
+    conversationId,
     isSettled,
     onDirtyChange,
     setContentRef,
@@ -163,6 +162,7 @@ export function MarkdownRichTextViewer({
       path={path}
       canEdit={canEdit}
       sessionActive={sessionActive}
+      canComment={canComment}
       truncated={truncated}
       isDirty={isDirty}
       setDirty={setDirty}
@@ -196,6 +196,7 @@ interface InnerProps {
   canEdit: boolean;
   /** True while the owning session's agent turn is in flight. */
   sessionActive: boolean;
+  canComment: boolean;
   truncated: boolean;
   isDirty: boolean;
   setDirty: (dirty: boolean) => void;
@@ -222,6 +223,7 @@ function MarkdownRichTextViewerInner({
   path,
   canEdit,
   sessionActive,
+  canComment,
   truncated,
   isDirty,
   setDirty,
@@ -316,7 +318,7 @@ function MarkdownRichTextViewerInner({
     const ed = editorRef.current;
     if (!ed) return "";
     savingDocRef.current = ed.state.doc;
-    const markdown = readMarkdown(ed, endsWithNewlineRef.current);
+    const markdown = savedMarkdown(ed, endsWithNewlineRef.current);
     // Document attributes can change without changing the saved Markdown.
     // The shared save hook skips the write (and markSaved) in that case.
     if (markdown === baselineRef.current) baselineDocRef.current = savingDocRef.current;
@@ -357,6 +359,8 @@ function MarkdownRichTextViewerInner({
       ...createMarkdownDocumentExtensions(conversationId, path),
       createCommentDecorationExtension(commentStateRef),
       createSearchDecorationExtension(searchStateRef),
+      MarkdownClipboard,
+      LinkFormShortcut,
     ],
     // commentStateRef is stable and a path change remounts this component
     // (editorKey), so the closed-over conversationId/path can't go stale;
@@ -385,7 +389,7 @@ function MarkdownRichTextViewerInner({
       // language change is a user edit even though it arrives blurred (the
       // picker holds focus), so isUserEditUpdate also honours its flag.
       if (baselineDocRef.current === null || !isUserEditUpdate(ed.isFocused, transaction)) {
-        baselineRef.current = readMarkdown(ed, endsWithNewlineRef.current);
+        baselineRef.current = savedMarkdown(ed, endsWithNewlineRef.current);
         baselineDocRef.current = ed.state.doc;
         setDirty(false);
         return;
@@ -397,7 +401,7 @@ function MarkdownRichTextViewerInner({
     onCreate: ({ editor: ed }) => {
       rememberSourceBlocks(ed, content);
       // Capture baseline after the initial content has been parsed.
-      baselineRef.current = readMarkdown(ed, endsWithNewlineRef.current);
+      baselineRef.current = savedMarkdown(ed, endsWithNewlineRef.current);
       baselineDocRef.current = ed.state.doc;
     },
   });
@@ -438,7 +442,7 @@ function MarkdownRichTextViewerInner({
       applyExternalMarkdown(editor, newContent);
       rememberSourceBlocks(editor, newContent);
       endsWithNewlineRef.current = newContent.endsWith("\n");
-      baselineRef.current = readMarkdown(editor, endsWithNewlineRef.current);
+      baselineRef.current = savedMarkdown(editor, endsWithNewlineRef.current);
       baselineDocRef.current = editor.state.doc;
       // Programmatic replace establishes a fresh baseline — no user edits relative to it.
       hasUserEditedRef.current = false;
@@ -547,7 +551,9 @@ function MarkdownRichTextViewerInner({
         )}
         <EditorContent
           editor={editor}
-          className="outline-none max-w-none text-ui text-foreground tiptap-md-content"
+          className={`outline-none max-w-none text-ui text-foreground tiptap-md-content${
+            content.length > MARKDOWN_LARGE_DOC_CHARS ? " tiptap-md-large" : ""
+          }`}
         />
       </div>
       {canEdit && editor && (
@@ -605,7 +611,7 @@ function MarkdownRichTextViewerInner({
         activeSelection={activeSelection}
         onSetActiveSelection={onSetActiveSelection}
         pendingBodyRef={pendingBodyRef}
-        canEdit={canEdit}
+        canComment={canComment}
       />
     </div>
   );

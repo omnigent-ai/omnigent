@@ -13,6 +13,8 @@ equivalents:
   all of its descendants, using the process-group fast path on POSIX and
   :mod:`psutil` walking on every platform.
 * :func:`process_alive` — liveness check that doesn't rely on ``os.kill(pid, 0)``.
+* :func:`run_isolated` — ``subprocess.run`` built on the above, so a timeout
+  kills the child's whole tree instead of only the direct child.
 
 :mod:`psutil` is already a core dependency, so the descendant walk needs no new
 package.
@@ -20,6 +22,7 @@ package.
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import signal
@@ -27,9 +30,10 @@ import subprocess
 import sys
 import time
 import weakref
+from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Protocol, TypedDict
+from typing import Any, Protocol, TypedDict
 
 import psutil  # type: ignore[import-untyped]
 
@@ -92,6 +96,7 @@ _owned_process_identities: weakref.WeakKeyDictionary[object, dict[int, float]] =
 )
 _CENSUS_MAX_ITERATIONS = 3
 _CENSUS_MAX_SECONDS = 0.05
+_RUN_ISOLATED_REAP_TIMEOUT_S = 2.0
 
 
 class SpawnKwargs(TypedDict, total=False):
@@ -137,19 +142,28 @@ def spawn_kwargs() -> SpawnKwargs:
     return {"creationflags": _CREATE_NEW_PROCESS_GROUP}
 
 
-def pipe_supervised_command(command: str, *args: str) -> tuple[str, ...]:
+def pipe_supervised_command(
+    command: str,
+    *args: str,
+    discard_stderr: bool = False,
+) -> tuple[str, ...]:
     """Retain a POSIX group leader while descendants hold captured output pipes.
 
-    Use with ``spawn_kwargs()`` and captured stdout/stderr. The supervisor
-    inherits stdin, cwd and env, and buffers output until EOF, like communicate.
-    Windows retains direct execution and its existing tree-cleanup behavior.
+    Use with ``spawn_kwargs()`` and captured stdout/stderr. Pass
+    ``discard_stderr=True`` when the outer process sets ``stderr=DEVNULL`` so
+    background children that inherit stderr cannot keep the supervisor alive
+    after stdout reaches EOF. The supervisor inherits stdin, cwd and env, and
+    buffers output until EOF, like communicate. Windows retains direct execution
+    and its existing tree-cleanup behavior.
     """
     if not IS_POSIX:
         return (command, *args)
+    flags = ("--discard-stderr", "--") if discard_stderr else ("--",)
     return (
         sys.executable,
         "-I",
         str(Path(__file__).with_name("_pipe_supervisor.py")),
+        *flags,
         command,
         *args,
     )
@@ -240,6 +254,92 @@ def _walk_descendants(pid: int) -> list[psutil.Process]:
     with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
         procs.extend(root.children(recursive=True))
     return procs
+
+
+def direct_child_pids() -> list[int]:
+    """PIDs of this process's direct children, live or exited and unreaped.
+
+    ``psutil.Process.children`` reads every ``/proc/<pid>/stat`` on the
+    machine. On Linux the kernel's per-thread children lists name only this
+    process's children; elsewhere, or without them, psutil answers.
+
+    :raises psutil.Error: When the psutil fallback cannot list children.
+    """
+    procfs = _proc_children_root()
+    if procfs is not None:
+        child_pids = _proc_child_pids(procfs, os.getpid())
+        if child_pids is not None:
+            return child_pids
+    return [child.pid for child in psutil.Process().children()]
+
+
+@functools.cache
+def _proc_children_root() -> str | None:
+    """The procfs mount when it has per-thread children lists, else ``None``."""
+    if not IS_LINUX:
+        return None
+    procfs = getattr(psutil, "PROCFS_PATH", "/proc")
+    own_pid = os.getpid()
+    if not os.path.exists(f"{procfs}/{own_pid}/task/{own_pid}/children"):
+        return None
+    return procfs
+
+
+def _proc_child_pids(procfs: str, pid: int) -> list[int] | None:
+    """Direct children of every thread of ``pid``: ``[]`` once it has exited.
+
+    ``None`` means a children list could not be read for another reason.
+    """
+    try:
+        thread_ids = os.listdir(f"{procfs}/{pid}/task")
+    except (FileNotFoundError, ProcessLookupError):
+        return []
+    except OSError:
+        return None
+    child_pids: list[int] = []
+    for thread_id in thread_ids:
+        try:
+            with open(f"{procfs}/{pid}/task/{thread_id}/children", "rb") as children_file:
+                child_pids.extend(int(field) for field in children_file.read().split())
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # The thread exited after it was listed.
+        except (OSError, ValueError):
+            return None
+    return child_pids
+
+
+def process_age_ms() -> int | None:
+    """Milliseconds since this process was created, or ``None`` if unknown.
+
+    On Linux both readings come from the kernel's boot-relative clock, so the
+    age is exact to a clock tick. psutil's creation time there is built on a
+    whole-second boot timestamp, which can be off by up to a second.
+    """
+    linux_age = linux_process_age_ms()
+    if linux_age is not None:
+        return linux_age
+    try:
+        created_at = psutil.Process().create_time()
+    except psutil.Error:
+        return None
+    return round((time.time() - created_at) * 1000)
+
+
+def linux_process_age_ms(proc_root: str = "/proc") -> int | None:
+    """Process age from ``/proc/uptime`` and ``/proc/self/stat``; ``None`` off Linux.
+
+    :param proc_root: The procfs mount, e.g. ``"/proc"``; tests point it elsewhere.
+    """
+    try:
+        with open(f"{proc_root}/uptime", encoding="ascii") as uptime_file:
+            uptime_s = float(uptime_file.read().split()[0])
+        with open(f"{proc_root}/self/stat", encoding="ascii") as stat_file:
+            # Field 22 (starttime), counted after the parenthesized command name.
+            start_ticks = int(stat_file.read().rsplit(")", 1)[1].split()[19])
+        ticks_per_s = os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        return None
+    return round((uptime_s - start_ticks / ticks_per_s) * 1000)
 
 
 def process_create_time(pid: int) -> float | None:
@@ -454,6 +554,80 @@ def kill_tree(process: _ProcessLike | None) -> None:
             process.kill()
 
 
+def _kill_surviving_leader(process: subprocess.Popen[Any]) -> None:
+    # If the leader outlived group teardown (a denied killpg, or a kill still
+    # pending), end it directly so Popen.__exit__'s unbounded wait() can't hang.
+    if process.poll() is None:
+        with suppress(Exception):
+            process.kill()
+
+
+def run_isolated(
+    args: Sequence[str],
+    *,
+    timeout: float | None = None,
+    capture_output: bool = False,
+    **popen_kwargs: Any,
+) -> subprocess.CompletedProcess[Any]:
+    """
+    Run ``args`` to completion like :func:`subprocess.run`, tearing down its
+    process group and discoverable descendants on timeout.
+
+    ``subprocess.run(timeout=...)`` kills only its direct child, so anything that
+    child spawned (an updater, a ``git fetch``) survives the timeout and is
+    re-parented to this process or to init. Here the child starts in its own
+    session/process group (:func:`spawn_kwargs`) and a timeout runs
+    :func:`kill_tree` over it before re-raising :class:`subprocess.TimeoutExpired`.
+
+    :param args: The argv to execute, e.g. ``["claude", "--version"]``.
+    :param timeout: Seconds to wait before killing the tree; ``None`` waits forever.
+    :param capture_output: Capture stdout and stderr, as in :func:`subprocess.run`.
+    :param popen_kwargs: Remaining :class:`subprocess.Popen` keyword arguments
+        (``stdin``, ``text``, ``env``, ...).
+    :returns: The completed process; a non-zero exit is returned, not raised.
+    :raises ValueError: For ``capture_output`` conflicts or kwargs this helper owns.
+    :raises subprocess.TimeoutExpired: After the tree has been killed.
+    :raises OSError: When the child cannot be started.
+    """
+    if capture_output:
+        if popen_kwargs.get("stdout") is not None or popen_kwargs.get("stderr") is not None:
+            raise ValueError("stdout and stderr arguments may not be used with capture_output.")
+        popen_kwargs["stdout"] = subprocess.PIPE
+        popen_kwargs["stderr"] = subprocess.PIPE
+    isolation = spawn_kwargs()
+    conflicts = popen_kwargs.keys() & isolation.keys()
+    if conflicts:
+        raise ValueError(f"run_isolated manages process isolation; remove {sorted(conflicts)}")
+    with subprocess.Popen(args, **popen_kwargs, **isolation) as process:
+        try:
+            # Inside the try: a Ctrl-C while the group is recorded must still kill the child.
+            remember_process_group(process)
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                kill_tree(process)
+            finally:
+                # Run teardown even if kill_tree raised: reap the leader without
+                # blocking on a surviving descendant holding the pipes, then end
+                # the leader directly so Popen.__exit__'s wait() cannot hang.
+                with suppress(Exception):
+                    reaped: tuple[Any, Any] = process.communicate(
+                        timeout=_RUN_ISOLATED_REAP_TIMEOUT_S
+                    )
+                    exc.stdout, exc.stderr = reaped
+                _kill_surviving_leader(process)
+            raise
+        except BaseException:
+            try:
+                kill_tree(process)
+            finally:
+                with suppress(Exception):
+                    process.communicate(timeout=_RUN_ISOLATED_REAP_TIMEOUT_S)
+                _kill_surviving_leader(process)
+            raise
+    return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+
+
 def _wait_gone(pid: int, timeout: float) -> None:
     with suppress(psutil.NoSuchProcess, psutil.AccessDenied):
         psutil.Process(pid).wait(timeout=timeout)
@@ -461,11 +635,11 @@ def _wait_gone(pid: int, timeout: float) -> None:
 
 def process_alive(pid: int) -> bool:
     """
-    Whether ``pid`` names a live, non-zombie process.
+    Whether ``pid`` names a process that has not exited.
 
     Cross-platform replacement for the ``os.kill(pid, 0)`` liveness probe (which
-    behaves differently on Windows). A zombie/defunct process counts as not
-    alive — it has exited and is only awaiting reaping.
+    behaves differently on Windows). A process that has exited counts as not
+    alive, whether it is a zombie or in Linux's dead state during reaping.
 
     :param pid: The process id to probe.
     :returns: True if the process exists and has not exited.
@@ -473,7 +647,7 @@ def process_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     try:
-        return bool(psutil.Process(pid).status() != psutil.STATUS_ZOMBIE)
+        return psutil.Process(pid).status() not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)
     except psutil.NoSuchProcess:
         # Includes psutil.ZombieProcess (a NoSuchProcess subclass).
         return False

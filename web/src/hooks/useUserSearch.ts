@@ -8,8 +8,8 @@
  * text input.
  */
 
-import { useEffect, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useEffect, useRef, useState } from "react";
+import { replaceEqualDeep, useQuery } from "@tanstack/react-query";
 import { getOmnigentUserSearch, type UserSuggestion } from "@/lib/host";
 
 const DEBOUNCE_MS = 300;
@@ -17,6 +17,10 @@ const DEBOUNCE_MS = 300;
 interface UseUserSearchResult {
   suggestions: UserSuggestion[];
   isLoading: boolean;
+  /** The current text has no search to run, or its lookup completed successfully. */
+  isSettled: boolean;
+  hasError: boolean;
+  retrySearch: () => void;
   /** True when a host searcher is configured (the combobox should be shown). */
   enabled: boolean;
 }
@@ -34,15 +38,27 @@ export function useUserSearch(query: string): UseUserSearchResult {
   const trimmed = debouncedQuery.trim();
   const enabled = !!searchUsers && trimmed.length > 0;
 
-  const { data, isFetching } = useQuery({
+  const { data, isFetching, isSuccess, isError, refetch } = useQuery({
     queryKey: ["omnigentUserSearch", trimmed],
     queryFn: ({ signal }) => searchUsers!(trimmed, { signal }),
     enabled,
   });
 
+  // Unchanged people must not reset keyboard selection when the debounce settles.
+  const suggestions = useRef<UserSuggestion[]>([]);
+  suggestions.current = replaceEqualDeep(suggestions.current, data ?? []);
+
   return {
-    suggestions: data ?? [],
+    suggestions: suggestions.current,
     isLoading: enabled && isFetching,
+    isSettled:
+      !searchUsers ||
+      query.trim().length === 0 ||
+      (query === debouncedQuery && isSuccess && !isFetching),
+    hasError: enabled && query === debouncedQuery && isError && !isFetching,
+    retrySearch: () => {
+      if (enabled && query === debouncedQuery) void refetch();
+    },
     enabled: !!searchUsers,
   };
 }

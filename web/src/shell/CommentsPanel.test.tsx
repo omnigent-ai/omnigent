@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Comment } from "@/hooks/useComments";
 import { getCurrentAuthorId } from "@/lib/identity";
 import type { ActiveSelection } from "./codeViewerHelpers";
-import { CommentsPanel } from "./CommentsPanel";
+import { CommentsPanel, type CommentsPanelProps } from "./CommentsPanel";
 
 // CommentsPanel reads the current user's identity (getCurrentAuthorId) to
 // decide whose comments expose Edit/Delete. Mock it so author-ownership tests
@@ -20,6 +20,7 @@ import { CommentsPanel } from "./CommentsPanel";
 // below rely on — under that default every comment is treated as own.
 vi.mock("@/lib/identity", () => ({
   getCurrentAuthorId: vi.fn<() => string | null>(() => null),
+  getCurrentUserId: () => null,
 }));
 const mockGetCurrentAuthorId = vi.mocked(getCurrentAuthorId);
 
@@ -71,6 +72,63 @@ function renderPanel(
 afterEach(cleanup);
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+describe("CommentsPanel close control", () => {
+  it("closes through its header control when onClose is given", () => {
+    const onClose = vi.fn();
+    render(
+      <CommentsPanel
+        comments={[]}
+        addressedComments={[]}
+        activeSelection={null}
+        onAddComment={vi.fn()}
+        onAddressAll={vi.fn()}
+        onEditComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+        onClickComment={vi.fn()}
+        canAddress={false}
+        addressPending={false}
+        onClose={onClose}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("has no close control when onClose is not given", () => {
+    renderPanel([], []);
+    expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();
+  });
+
+  it.each([
+    [1180, true],
+    [1181, false],
+  ])("at %ipx wide shows the close control only below md: %s", (innerWidth, shown) => {
+    const original = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: innerWidth });
+    try {
+      render(
+        <CommentsPanel
+          comments={[]}
+          addressedComments={[]}
+          activeSelection={null}
+          onAddComment={vi.fn()}
+          onAddressAll={vi.fn()}
+          onEditComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          onClickComment={vi.fn()}
+          canAddress={false}
+          addressPending={false}
+          onClose={vi.fn()}
+        />,
+      );
+      const close = screen.queryByRole("button", { name: "Close comments" });
+      expect(close !== null).toBe(shown);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: original });
+    }
+  });
+});
 
 describe("CommentsPanel copy-comment-link", () => {
   it("shows a link button for each open comment when onCopyCommentLink is provided", () => {
@@ -128,16 +186,16 @@ describe("CommentsPanel copy-comment-link", () => {
   });
 });
 
-// ── Read-only collaborator gating (canEdit) ────────────────────────────────
+// ── Read-only collaborator gating (canComment) ────────────────────────────────
 //
 // A shared session opened by a read-only collaborator (permission level 1)
-// renders the panel with canEdit=false. The panel must then suppress every
+// renders the panel with canComment=false. The panel must then suppress every
 // mutation affordance — add-comment form, per-comment Edit, per-comment
 // Delete — while still letting the viewer read comments and copy links.
-// Edit-or-higher collaborators (canEdit=true, the default) keep all of them.
+// Edit-or-higher collaborators (canComment=true, the default) keep all of them.
 
 // A fresh selection whose range matches no existing comment, so the panel's
-// "add a comment here" form becomes eligible to render (gated on canEdit).
+// "add a comment here" form becomes eligible to render (gated on canComment).
 const FRESH_SELECTION: ActiveSelection = {
   start_index: 10,
   end_index: 20,
@@ -145,7 +203,8 @@ const FRESH_SELECTION: ActiveSelection = {
 };
 
 function renderGated(opts: {
-  canEdit: boolean;
+  canComment?: boolean;
+  canEdit?: boolean;
   comments?: Comment[];
   activeSelection?: ActiveSelection | null;
   handlers?: Partial<{
@@ -166,6 +225,7 @@ function renderGated(opts: {
       onClickComment={vi.fn()}
       canAddress={false}
       addressPending={false}
+      canComment={opts.canComment ?? opts.canEdit}
       canEdit={opts.canEdit}
       onCopyCommentLink={vi.fn()}
     />,
@@ -173,38 +233,56 @@ function renderGated(opts: {
 }
 
 describe("CommentsPanel read-only collaborator gating", () => {
-  it("shows the read-only banner when canEdit is false", () => {
-    renderGated({ canEdit: false });
+  it("shows the read-only banner when canComment is false", () => {
+    renderGated({ canComment: false });
     expect(screen.getByText("You have read-only access to this session.")).toBeInTheDocument();
   });
 
-  it("does not show the read-only banner for editors (canEdit true)", () => {
-    renderGated({ canEdit: true });
+  it("does not show the read-only banner for editors (canComment true)", () => {
+    renderGated({ canComment: true });
     expect(screen.queryByText("You have read-only access to this session.")).toBeNull();
   });
 
   it("hides the add-comment form for a fresh selection when read-only", () => {
     // With a fresh selection an editor would get the compose form; a
     // read-only viewer must not, so they cannot create comments at all.
-    renderGated({ canEdit: false, activeSelection: FRESH_SELECTION });
+    renderGated({ canComment: false, activeSelection: FRESH_SELECTION });
     expect(screen.queryByPlaceholderText("Add a comment…")).toBeNull();
     expect(screen.queryByRole("button", { name: "Add Comment" })).toBeNull();
   });
 
   it("shows the add-comment form for the same selection when editing is allowed", () => {
-    renderGated({ canEdit: true, activeSelection: FRESH_SELECTION });
+    renderGated({ canComment: true, activeSelection: FRESH_SELECTION });
     expect(screen.getByPlaceholderText("Add a comment…")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add Comment" })).toBeInTheDocument();
   });
 
+  it("does not add the comment on the Enter that confirms an IME candidate", () => {
+    const onAddComment = vi.fn();
+    renderGated({ canEdit: true, activeSelection: FRESH_SELECTION, handlers: { onAddComment } });
+    const box = screen.getByPlaceholderText("Add a comment…");
+    fireEvent.change(box, { target: { value: "漢字" } });
+
+    // Chrome flags the confirming Enter with keyCode 229; Safari sends a plain
+    // Enter before compositionend, so only the tracked composition catches it.
+    fireEvent.keyDown(box, { key: "Enter", keyCode: 229 });
+    fireEvent.compositionStart(box);
+    fireEvent.keyDown(box, { key: "Enter" });
+    fireEvent.compositionEnd(box);
+    expect(onAddComment).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(onAddComment).toHaveBeenCalledWith("漢字");
+  });
+
   it("hides per-comment Edit and Delete actions when read-only", () => {
-    renderGated({ canEdit: false, comments: [makeComment("c1")] });
+    renderGated({ canComment: false, comments: [makeComment("c1")] });
     expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
   });
 
   it("shows per-comment Edit and Delete actions for editors", () => {
-    renderGated({ canEdit: true, comments: [makeComment("c1")] });
+    renderGated({ canComment: true, comments: [makeComment("c1")] });
     expect(screen.getByRole("button", { name: "Edit" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
   });
@@ -212,7 +290,7 @@ describe("CommentsPanel read-only collaborator gating", () => {
   it("still lets a read-only viewer read comments and copy links", () => {
     // Read-only gates *mutation*, not visibility — the comment body and
     // the copy-link affordance remain available.
-    renderGated({ canEdit: false, comments: [makeComment("c1")] });
+    renderGated({ canComment: false, comments: [makeComment("c1")] });
     expect(screen.getByText("Comment c1")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Copy link to comment" })).toBeInTheDocument();
   });
@@ -220,7 +298,7 @@ describe("CommentsPanel read-only collaborator gating", () => {
 
 // ── Author-only edit/delete gating (created_by vs current user) ─────────────
 //
-// Even with edit access (canEdit=true), a collaborator may only edit/delete
+// Even with edit access (canComment=true), a collaborator may only edit/delete
 // their OWN comments. The panel compares each comment's created_by against
 // getCurrentAuthorId and exposes Edit/Delete only on a match (the backend
 // enforces this independently; the UI just hides the affordances). Comments
@@ -242,7 +320,7 @@ describe("CommentsPanel author-only edit/delete gating", () => {
   it("shows Edit/Delete on the current user's own comment", () => {
     mockGetCurrentAuthorId.mockReturnValue("alice@example.com");
     renderGated({
-      canEdit: true,
+      canComment: true,
       comments: [makeAuthoredComment("c1", "alice@example.com")],
     });
     // Alice authored c1 → her own affordances appear. Failure means
@@ -254,7 +332,7 @@ describe("CommentsPanel author-only edit/delete gating", () => {
   it("hides Edit/Delete on another user's comment even with edit access", () => {
     mockGetCurrentAuthorId.mockReturnValue("bob@example.com");
     renderGated({
-      canEdit: true,
+      canComment: true,
       comments: [makeAuthoredComment("c1", "alice@example.com")],
     });
     // Bob is an editor but did NOT author c1 → no mutation affordances.
@@ -270,7 +348,7 @@ describe("CommentsPanel author-only edit/delete gating", () => {
   it("shows Edit/Delete on an authorless (legacy/single-user) comment", () => {
     mockGetCurrentAuthorId.mockReturnValue("bob@example.com");
     renderGated({
-      canEdit: true,
+      canComment: true,
       comments: [makeAuthoredComment("c1", null)],
     });
     // created_by null → no author to protect, so any editor may modify,
@@ -280,10 +358,23 @@ describe("CommentsPanel author-only edit/delete gating", () => {
     expect(screen.getByRole("button", { name: "Delete" })).toBeInTheDocument();
   });
 
+  it("hides Edit/Delete on an authorless comment for a comment-only collaborator", () => {
+    mockGetCurrentAuthorId.mockReturnValue("carol@example.com");
+    renderGated({
+      canComment: true,
+      canEdit: false,
+      comments: [makeAuthoredComment("c1", null), makeAuthoredComment("c2", "carol@example.com")],
+    });
+    // The server requires edit access to change an unattributed comment, so a
+    // commenter only gets affordances on their own comment (c2).
+    expect(screen.getAllByRole("button", { name: "Edit" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Delete" })).toHaveLength(1);
+  });
+
   it("renders own-vs-others affordances correctly in a mixed-author list", () => {
     mockGetCurrentAuthorId.mockReturnValue("alice@example.com");
     renderGated({
-      canEdit: true,
+      canComment: true,
       comments: [
         makeAuthoredComment("c1", "alice@example.com"),
         makeAuthoredComment("c2", "bob@example.com"),
@@ -404,34 +495,52 @@ describe("CommentsPanel show more / less", () => {
   });
 });
 
+describe("CommentsPanel emoji shortcodes", () => {
+  it("shows :shortcode: emoji as glyphs and edits the body as typed", () => {
+    renderGated({ canEdit: true, comments: [makeCommentWithBody("c1", "Ship it :rocket:")] });
+    expect(screen.getByText("Ship it 🚀")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("textbox")).toHaveValue("Ship it :rocket:");
+  });
+});
+
 // ── Resize affordance (desktop-only width handle) ───────────────────────────
 //
 // The panel is resizable on desktop via a left-edge drag handle, and stacks
 // full-width (no inline width, no handle) on a narrow/mobile viewport. Desktop
-// vs mobile is decided from window.innerWidth (jsdom defaults to 1024 ≥ md).
+// vs mobile is decided from window.innerWidth (jsdom's default 1024 is below md).
 
 describe("CommentsPanel resize affordance", () => {
-  it("renders a resize handle and applies an inline width on desktop", () => {
-    renderPanel([makeComment("c1")], []);
+  function withInnerWidth(width: number, run: () => void) {
+    const orig = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    try {
+      run();
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: orig });
+    }
+  }
 
-    // The separator is the drag handle; its parent is the panel root, which
-    // gets an explicit pixel width (default 240px) so it can be dragged wider.
-    const handle = screen.getByRole("separator", { name: "Resize comments panel" });
-    expect((handle.parentElement as HTMLElement).style.width).toBe("240px");
+  it("renders a resize handle and applies an inline width on desktop", () => {
+    withInnerWidth(1280, () => {
+      renderPanel([makeComment("c1")], []);
+
+      // The separator is the drag handle; its parent is the panel root, which
+      // gets an explicit pixel width (default 240px) so it can be dragged wider.
+      const handle = screen.getByRole("separator", { name: "Resize comments panel" });
+      expect((handle.parentElement as HTMLElement).style.width).toBe("240px");
+    });
   });
 
   it("omits the handle and inline width on a narrow (mobile) viewport", () => {
-    const orig = window.innerWidth;
-    Object.defineProperty(window, "innerWidth", { configurable: true, value: 500 });
-    try {
+    withInnerWidth(500, () => {
       renderPanel([makeComment("c1")], []);
       // No drag handle, and the panel falls back to the w-full class (no inline width).
       expect(screen.queryByRole("separator", { name: "Resize comments panel" })).toBeNull();
       const panel = screen.getByText("Comments").closest("div")?.parentElement as HTMLElement;
       expect(panel.style.width).toBe("");
-    } finally {
-      Object.defineProperty(window, "innerWidth", { configurable: true, value: orig });
-    }
+    });
   });
 });
 
@@ -447,9 +556,11 @@ function panelWithSelection(
   addressedComments: Comment[],
   activeSelection: ActiveSelection | null,
   onClickComment = vi.fn(),
+  projectOptions?: CommentsPanelProps["projectOptions"],
 ) {
   return (
     <CommentsPanel
+      projectOptions={projectOptions}
       comments={comments}
       addressedComments={addressedComments}
       activeSelection={activeSelection}
@@ -463,6 +574,34 @@ function panelWithSelection(
     />
   );
 }
+
+it("counts recovered edits immediately without replacing newer local typing", () => {
+  const pendingEdits = new Set<string>();
+  const comments = [makeComment("local"), makeComment("saved")];
+  const panel = (editDrafts: Record<string, string>) =>
+    panelWithSelection(comments, [], null, undefined, {
+      level: 2,
+      pendingEdits,
+      selectionTooLong: false,
+      selectionUnavailable: false,
+      unanchoredIds: new Set(),
+      draftBody: "",
+      editDrafts,
+      onEditDraftChange: vi.fn(),
+      onDraftChange: vi.fn(),
+      onStatus: vi.fn(),
+      onReply: vi.fn(),
+      onClearSelection: vi.fn(),
+    });
+  const { rerender } = render(panel({}));
+  fireEvent.click(screen.getAllByRole("button", { name: "Edit comment" })[0]);
+  const input = screen.getByLabelText("Edit file comment");
+  fireEvent.change(input, { target: { value: "Newer local text" } });
+  rerender(panel({ local: "Older saved text", saved: "Recovered edit" }));
+  expect(input).toHaveValue("Newer local text");
+  expect(screen.getByDisplayValue("Recovered edit")).toBeVisible();
+  expect(pendingEdits).toEqual(new Set(["local", "saved"]));
+});
 
 function renderWithSelection(
   comments: Comment[],

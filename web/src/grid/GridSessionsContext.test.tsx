@@ -2,11 +2,11 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { toast } from "sonner";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type Branding } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { useFallbackDocumentTitle } from "@/lib/documentTitle";
 import { GridWorkspace } from "./GridWorkspace";
 import type { ReactNode } from "react";
-import type * as NativeBridge from "@/lib/nativeBridge";
 import { gridSessionIds, splitGrid } from "./gridLayout";
 import { GridSessionsProvider, useGridSessions } from "./GridSessionsContext";
 
@@ -15,14 +15,8 @@ const identity = vi.hoisted(() => ({
   server: "one",
   ready: true,
 }));
-const device = vi.hoisted(() => ({ mobile: false, touch: false, ios: false, android: false }));
+const device = vi.hoisted(() => ({ mobile: false }));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => device.mobile }));
-vi.mock("@/hooks/useIsCoarsePointer", () => ({ useIsCoarsePointer: () => device.touch }));
-vi.mock("@/lib/nativeBridge", async (importOriginal) => ({
-  ...(await importOriginal<typeof NativeBridge>()),
-  isIOSShell: () => device.ios,
-  isAndroidShell: () => device.android,
-}));
 vi.mock("@/hooks/useViewerId", () => ({
   useViewerId: () => identity.viewer,
   useIdentityReady: () => identity.ready,
@@ -66,11 +60,16 @@ function Probe() {
   );
 }
 
-function tree(path: string, enabled = true, children: ReactNode = <Probe />) {
+function tree(
+  path: string,
+  enabled = true,
+  children: ReactNode = <Probe />,
+  branding: Branding | null = null,
+) {
   const element = <GridSessionsProvider>{children}</GridSessionsProvider>;
   return (
     <CapabilitiesProvider
-      info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: enabled } }}
+      info={{ ...FALLBACK_SERVER_INFO, features: { grid_sessions_display_ui: enabled }, branding }}
     >
       <MemoryRouter initialEntries={[path]}>
         <Routes>
@@ -83,7 +82,7 @@ function tree(path: string, enabled = true, children: ReactNode = <Probe />) {
 }
 
 beforeEach(() => {
-  Object.assign(device, { mobile: false, touch: false, ios: false, android: false });
+  device.mobile = false;
   identity.viewer = "alice";
   identity.ready = true;
   identity.server = "one";
@@ -96,31 +95,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it.each(["mobile", "touch", "ios", "android"] as const)(
-  "blocks creation and saved grids on %s without touching storage",
-  (kind) => {
-    const key = "omnigent:session-grids:one:alice";
-    const saved = JSON.stringify([
-      { id: "saved", layout: splitGrid("first", "first", "second", "right") },
-    ]);
-    localStorage.setItem(key, saved);
-    const read = vi.spyOn(Storage.prototype, "getItem");
-    const write = vi.spyOn(Storage.prototype, "setItem");
-    device[kind] = true;
-    const view = render(tree("/c/first"));
-    fireEvent.click(screen.getByText("Split"));
-    expect(screen.getByTestId("path")).toHaveTextContent("/c/first");
-    expect(screen.getByTestId("count")).toHaveTextContent("0");
-    view.unmount();
-    render(tree("/grid/saved", true, <GridWorkspace active={false}>{null}</GridWorkspace>));
-    expect(screen.getByText(/Grids are available on desktop only/)).toBeVisible();
-    expect(screen.getByRole("link", { name: "Back to sessions" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
-    expect(read).not.toHaveBeenCalledWith(key);
-    expect(write).not.toHaveBeenCalled();
-    expect(localStorage.getItem(key)).toBe(saved);
-  },
-);
+it("blocks creation and saved grids in the mobile layout without touching storage", () => {
+  const key = "omnigent:session-grids:one:alice";
+  const saved = JSON.stringify([
+    { id: "saved", layout: splitGrid("first", "first", "second", "right") },
+  ]);
+  localStorage.setItem(key, saved);
+  const read = vi.spyOn(Storage.prototype, "getItem");
+  const write = vi.spyOn(Storage.prototype, "setItem");
+  device.mobile = true;
+  const view = render(tree("/c/first"));
+  fireEvent.click(screen.getByText("Split"));
+  expect(screen.getByTestId("path")).toHaveTextContent("/c/first");
+  expect(screen.getByTestId("count")).toHaveTextContent("0");
+  view.unmount();
+  render(tree("/grid/saved", true, <GridWorkspace active={false}>{null}</GridWorkspace>));
+  expect(screen.getByText(/Grids are available on desktop only/)).toBeVisible();
+  expect(screen.getByRole("link", { name: "Back to sessions" })).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+  expect(read).not.toHaveBeenCalledWith(key);
+  expect(write).not.toHaveBeenCalled();
+  expect(localStorage.getItem(key)).toBe(saved);
+});
 
 it.each([true, false])("persists and scopes grids (secure context: %s)", (secureContext) => {
   if (!secureContext)
@@ -290,8 +286,13 @@ it("never accesses anonymous grids and preserves the session subtree through ide
 });
 
 it("distinguishes loading identity, unavailable identity and a missing saved grid", () => {
-  const grid = () =>
-    tree("/grid/missing", true, <GridWorkspace active={false}>{null}</GridWorkspace>);
+  // The app root titles the tab, since an unavailable grid doesn't.
+  function TitledGrid() {
+    useFallbackDocumentTitle();
+    return <GridWorkspace active={false}>{null}</GridWorkspace>;
+  }
+  let branding: Branding | null = null;
+  const grid = () => tree("/grid/missing", true, <TitledGrid />, branding);
   identity.viewer = null;
   identity.ready = false;
   const view = render(grid());
@@ -303,4 +304,14 @@ it("distinguishes loading identity, unavailable identity and a missing saved gri
   view.rerender(grid());
   expect(screen.getByText(/isn’t saved on this device/)).toBeVisible();
   expect(screen.queryByRole("button", { name: "Reload" })).toBeNull();
+  // Branding that arrives after the first load still names the tab.
+  branding = {
+    app_name: "Acme Agent",
+    heading: null,
+    logos: { main: null, loading: null, favicon: null },
+    powered_by: false,
+  };
+  view.rerender(grid());
+  expect(screen.getByRole("heading")).toHaveTextContent("Grid unavailable");
+  expect(document.title).toBe("Acme Agent");
 });

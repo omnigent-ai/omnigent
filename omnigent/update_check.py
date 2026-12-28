@@ -985,6 +985,35 @@ def _read_build_info() -> tuple[float, str] | None:
     return ts, sha
 
 
+def format_version() -> str:
+    """Render the version line shown by ``--version`` and ``version``.
+
+    Always includes the package version. When the build hook in
+    ``setup.py`` wrote ``omnigent/_build_info.py``, the line is
+    additionally annotated with the short commit SHA and the build
+    time in ISO-8601 UTC. For source checkouts that have never
+    been built, only the bare version prints.
+
+    :returns: Either ``"omnigent 0.1.0"`` (no build info), or
+        ``"omnigent 0.1.0 (010cf77c, built 2026-05-21T14:34:45Z)"``.
+    """
+    import datetime
+
+    from omnigent.version import VERSION
+
+    info = _read_build_info()
+    if info is None:
+        return f"omnigent {VERSION}"
+    epoch, sha = info
+    when = datetime.datetime.fromtimestamp(epoch, tz=datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if sha:
+        # Short SHA (first 8 chars): enough to disambiguate in bug
+        # reports without making the line unwieldy.
+        return f"omnigent {VERSION} ({sha[:8]}, built {when})"
+    # _build_info exists but has no SHA (built without git available).
+    return f"omnigent {VERSION} (built {when})"
+
+
 def _get_distribution() -> importlib.metadata.Distribution | None:
     """Resolve our installed distribution, or ``None`` if not installed.
 
@@ -1299,6 +1328,9 @@ def _uv_tool_receipt_path() -> Path | None:
 def _read_uv_tool_extras() -> list[str] | None:
     """Read requested extras from the uv tool receipt.
 
+    ``uv tool install --with "omnigent[x]" omnigent`` records two ``omnigent``
+    requirements, so extras are collected across every entry for the package.
+
     :returns: A list of extras when a receipt for ``omnigent`` is found.
         An empty list means the receipt exists but no extras were
         requested. ``None`` means no receipt was found or it could not
@@ -1319,16 +1351,17 @@ def _read_uv_tool_extras() -> list[str] | None:
     requirements = tool.get("requirements")
     if not isinstance(requirements, list):
         return None
+    extras: list[str] = []
     for req in requirements:
         if not isinstance(req, dict) or req.get("name") != _DIST_NAME:
             continue
         raw_extras = req.get("extras")
         if not isinstance(raw_extras, list):
-            return []
-        return [
-            str(extra).strip() for extra in raw_extras if isinstance(extra, str) and extra.strip()
-        ]
-    return []
+            continue
+        for extra in raw_extras:
+            if isinstance(extra, str) and extra.strip() and extra.strip() not in extras:
+                extras.append(extra.strip())
+    return extras
 
 
 def _pipx_metadata_path() -> Path | None:
@@ -1410,7 +1443,7 @@ class _UpgradeSuggestion:
     """A suggested upgrade command for the user's install shape.
 
     :param command: The shell command (or prose) we display in the
-        nag panel, e.g. ``"uv tool upgrade omnigent"`` or
+        nag panel, e.g. ``"uv tool upgrade --reinstall --link-mode copy omnigent"`` or
         ``"reinstall omnigent from your original source"``.
         Always populated.
     :param runnable: ``True`` when ``command`` is a real shell
@@ -1545,7 +1578,8 @@ def _build_upgrade_suggestion(
         if installer == "uv":
             return _UpgradeSuggestion(
                 command=(
-                    f"uv tool install --reinstall{_uv_python_pin()} {vcs_url_with_extras}{pre}"
+                    f"uv tool install --reinstall --link-mode copy{_uv_python_pin()} "
+                    f"{vcs_url_with_extras}{pre}"
                 ),
                 runnable=True,
             )
@@ -1589,10 +1623,17 @@ def _build_upgrade_suggestion(
             # version), not extras. Reinstall with the full PEP 508 spec
             # to preserve the extras the user originally requested.
             return _UpgradeSuggestion(
-                command=f"uv tool install --reinstall{_uv_python_pin()} {registry_spec}{pre}",
+                command=(
+                    f"uv tool install --reinstall --link-mode copy{_uv_python_pin()} "
+                    f"{registry_spec}{pre}"
+                ),
                 runnable=True,
             )
-        return _UpgradeSuggestion(command=f"uv tool upgrade {_DIST_NAME}{pre}", runnable=True)
+        # Existing uv tools can retain cache hard links across a plain upgrade.
+        return _UpgradeSuggestion(
+            command=f"uv tool upgrade --reinstall --link-mode copy {_DIST_NAME}{pre}",
+            runnable=True,
+        )
     if installer == "pipx":
         if target_version or extras:
             # ``pipx upgrade`` does not accept extras / version specs.
@@ -1718,7 +1759,7 @@ def _run_upgrade_command(command: str, console: Console) -> int:
     ``shell=True``; the command is tokenized with ``shlex.split``.
 
     :param command: Shell-style command line, e.g.
-        ``"uv tool upgrade omnigent"``.
+        ``"uv tool upgrade --reinstall --link-mode copy omnigent"``.
     :param console: Rich console (stderr) used for the surrounding
         "Running:" / failure status lines, kept consistent with the
         panel above.
@@ -1731,7 +1772,9 @@ def _run_upgrade_command(command: str, console: Console) -> int:
 
     console.print(f"[yellow]Running:[/yellow] {command}")
     try:
-        result = subprocess.run(shlex.split(command), check=False)
+        argv = shlex.split(command)
+        env = {**os.environ, "UV_LINK_MODE": "copy"} if argv[:2] == ["uv", "tool"] else None
+        result = subprocess.run(argv, check=False, env=env)
     except (OSError, ValueError) as exc:
         # OSError: binary not on PATH. ValueError: shlex.split
         # rejected the command (extremely unlikely for our
@@ -1746,7 +1789,7 @@ def upgrade_command_for_installed() -> _UpgradeSuggestion | None:
 
     Convenience wrapper used by ``omni upgrade``: reads the installed
     distribution's metadata and maps it to the installer-appropriate
-    upgrade command (``uv tool upgrade omnigent``, ``pip install -U
+    upgrade command (``uv tool upgrade --reinstall --link-mode copy omnigent``, ``pip install -U
     omnigent``, etc.).
 
     :returns: A :class:`_UpgradeSuggestion`, or ``None`` when the

@@ -30,6 +30,7 @@ vi.mock("@/lib/nativeBridge", () => ({
   // Shortcut labels: a browser tab, without the desktop menu's Cmd/Ctrl+,.
   isNativeShell: () => false,
   supportsDesktopCommands: () => false,
+  shellRoutesDesktopCommands: () => false,
 }));
 
 vi.mock("@/hooks/useViewerId", () => ({
@@ -52,6 +53,7 @@ function renderPicker(initialEntries = ["/"], serverInfo: ServerInfo | "loading"
 function browserServer(overrides: Partial<ServerInfo>): ServerInfo {
   return {
     accounts_enabled: false,
+    comment_sharing_enabled: false,
     single_user: false,
     login_url: null,
     needs_setup: false,
@@ -209,7 +211,7 @@ describe("SidebarServerPicker", () => {
     const initials = await screen.findByText("AS");
     expect(initials).toHaveClass("bg-secondary", "text-secondary-foreground");
     expect(initials).toHaveClass("text-sm");
-    expect(initials.parentElement).toHaveClass("size-7", "after:border-0");
+    expect(initials.parentElement).toHaveClass("size-7", "after:hidden");
     expect(screen.getByText("alice.smith@example.com")).toHaveClass(
       "text-left",
       "font-medium",

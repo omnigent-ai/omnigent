@@ -22,6 +22,8 @@ lifespan) since none of these paths need the runtime.
 from __future__ import annotations
 
 import errno
+import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
@@ -32,6 +34,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import sharing_settings
 from omnigent.server.app import create_app
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
@@ -42,7 +45,8 @@ from omnigent.server.auth import (
     UnifiedAuthProvider,
     workspace_sharing_blocked,
 )
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.client_capabilities import PERMISSION_LEVELS_HEADER
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.sharing_settings import (
     SiblingSessionDestinations,
     read_public_sharing_override,
@@ -88,6 +92,8 @@ def _build_app(
     public_sharing_max_level: str | None = None,
     permission_store: SqlAlchemyPermissionStore | None = None,
     auth_provider: AuthProvider | None = None,
+    comment_sharing: bool | Callable[[], bool] | None = None,
+    feature_flags: FeatureFlags | None = None,
 ) -> FastAPI:
     """Build a real ``create_app`` wired to per-test SQLite stores."""
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
@@ -102,6 +108,8 @@ def _build_app(
         sharing_mode=sharing_mode,
         public_sharing=public_sharing,
         public_sharing_max_level=public_sharing_max_level,
+        comment_sharing=comment_sharing,
+        feature_flags=feature_flags,
     )
 
 
@@ -123,6 +131,8 @@ def _seed_owned_session(
     public_sharing: bool | object | None = None,
     workspace: str | None = None,
     public_sharing_max_level: str | None = None,
+    comment_sharing: bool | None = None,
+    feature_flags: FeatureFlags | None = None,
 ) -> tuple[FastAPI, str]:
     """Build an app whose ``_OWNER`` identity manages a real session.
 
@@ -146,6 +156,8 @@ def _seed_owned_session(
         public_sharing_max_level=public_sharing_max_level,
         permission_store=permission_store,
         auth_provider=UnifiedAuthProvider(source="header"),
+        comment_sharing=comment_sharing,
+        feature_flags=feature_flags,
     )
     return app, conv.id
 
@@ -540,6 +552,66 @@ async def test_revoke_is_unaffected_by_read_only(db_uri: str, tmp_path: Path) ->
         assert revoke.status_code == 204, revoke.text
 
 
+# ── Gate order: the sharing mode is checked before the public checks ──
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode,public_sharing,level,expected_message",
+    [
+        # Read-only cap (403) wins over the public ceiling (400) for an edit grant.
+        (
+            SharingMode.READ_ONLY,
+            True,
+            LEVEL_EDIT,
+            "Sharing is limited to read-only access on this Omnigent server.",
+        ),
+        # The OFF refusal (403) wins over the public kill switch (403).
+        (
+            SharingMode.OFF,
+            False,
+            LEVEL_READ,
+            "Sharing has been disabled for this Omnigent server.",
+        ),
+    ],
+)
+async def test_sharing_mode_refusal_precedes_public_checks(
+    db_uri: str,
+    tmp_path: Path,
+    mode: SharingMode,
+    public_sharing: bool,
+    level: int,
+    expected_message: str,
+) -> None:
+    """A public grant refused by the sharing mode reports the mode's message and status."""
+    app, sid = _seed_owned_session(
+        db_uri,
+        tmp_path,
+        sharing_mode=mode,
+        public_sharing=public_sharing,
+        public_sharing_max_level="read",
+    )
+    async with _client(app, _OWNER) as c:
+        resp = await c.put(
+            f"/v1/sessions/{sid}/permissions",
+            json={"user_id": RESERVED_USER_PUBLIC, "level": level},
+        )
+    assert resp.status_code == 403, resp.text
+    assert resp.json()["error"]["message"] == expected_message
+
+
+async def test_access_check_precedes_sharing_gate(db_uri: str, tmp_path: Path) -> None:
+    """A caller with no access to a missing session gets 404 even when sharing is OFF."""
+    app, _ = _seed_owned_session(db_uri, tmp_path, sharing_mode=SharingMode.OFF)
+    async with _client(app, _GRANTEE) as c:
+        resp = await c.put(
+            f"/v1/sessions/{uuid.uuid4().hex}/permissions",
+            json={"user_id": "carol@sharing.test", "level": LEVEL_READ},
+        )
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["error"]["message"] == "Conversation not found"
+
+
 # ── workspace_sharing_blocked — the home/root cwd predicate ──────────
 
 
@@ -582,22 +654,24 @@ def test_workspace_sharing_blocked_false(workspace: str | None) -> None:
 # ── RESTRICTED_READ_ONLY gate — home/root cwd blocked entirely ───────
 
 
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_COMMENT])
 @pytest.mark.parametrize("blocked_workspace", ["/", "/home/alice", "/root"])
 async def test_restricted_blocks_home_or_root_session_even_read(
-    db_uri: str, tmp_path: Path, blocked_workspace: str
+    db_uri: str, tmp_path: Path, blocked_workspace: str, level: int
 ) -> None:
-    """RESTRICTED_READ_ONLY rejects *all* grants (even read) on a session
-    whose cwd is a home dir or the filesystem root."""
+    """RESTRICTED_READ_ONLY rejects *all* grants (even read or comment) on a
+    session whose cwd is a home dir or the filesystem root."""
     app, sid = _seed_owned_session(
         db_uri,
         tmp_path,
         sharing_mode=SharingMode.RESTRICTED_READ_ONLY,
         workspace=blocked_workspace,
+        comment_sharing=True,
     )
     async with _client(app, _OWNER) as c:
         resp = await c.put(
             f"/v1/sessions/{sid}/permissions",
-            json={"user_id": _GRANTEE, "level": LEVEL_READ},
+            json={"user_id": _GRANTEE, "level": level},
         )
         assert resp.status_code == 403, resp.text
         assert "cannot be shared" in resp.text.lower()
@@ -1066,26 +1140,30 @@ async def test_admin_put_is_atomic_across_mixed_writability(db_uri: str, tmp_pat
         assert read_sharing_mode_override() is None
 
 
-# ── Read-only collaborators may pin a shared session ─────────────────
+# ── Read-only collaborators may set personal preferences ─────────────
 
 
-async def test_read_only_grantee_can_pin_shared_session(db_uri: str, tmp_path: Path) -> None:
-    """Pinning is a personal, per-viewer preference, not an edit to the session.
-    A ``LEVEL_READ`` collaborator on a session shared with them must be able to
-    pin it — a pin-only PATCH needs only read access, and the pin is stored under
-    the caller's own per-user key (not visible to other viewers)."""
+@pytest.mark.parametrize(
+    ("label_key", "value"),
+    [("omnigent.pinned", "1721760000000"), ("omnigent.muted", "1")],
+    ids=["pin", "mute"],
+)
+async def test_read_only_grantee_sets_preference_only_for_themselves(
+    db_uri: str, tmp_path: Path, label_key: str, value: str
+) -> None:
+    """READ collaborators can set and clear preferences without affecting the owner."""
     from omnigent.db.utils import generate_agent_id
-    from omnigent.stores.conversation_store import pinned_label_key
+    from omnigent.stores.conversation_store import muted_label_key, pinned_label_key
 
+    scoped_key = pinned_label_key if label_key == "omnigent.pinned" else muted_label_key
     permission_store = SqlAlchemyPermissionStore(db_uri)
     conversation_store = SqlAlchemyConversationStore(db_uri)
     agent_store = SqlAlchemyAgentStore(db_uri)
     agent_id = generate_agent_id()
-    agent_store.create(agent_id, name="pin-agent", bundle_location="test:///bundle")
+    agent_store.create(agent_id, name="preference-agent", bundle_location="test:///bundle")
     conv = conversation_store.create_conversation(agent_id=agent_id)
     permission_store.ensure_user(_OWNER)
     permission_store.grant(_OWNER, conv.id, LEVEL_OWNER)
-    # Share it read-only with the grantee.
     permission_store.ensure_user(_GRANTEE)
     permission_store.grant(_GRANTEE, conv.id, LEVEL_READ)
     app = _build_app(
@@ -1096,36 +1174,28 @@ async def test_read_only_grantee_can_pin_shared_session(db_uri: str, tmp_path: P
     )
 
     async with _client(app, _GRANTEE) as c:
-        resp = await c.patch(
-            f"/v1/sessions/{conv.id}",
-            json={"labels": {"omnigent.pinned": "1721760000000"}},
-        )
+        resp = await c.patch(f"/v1/sessions/{conv.id}", json={"labels": {label_key: value}})
         assert resp.status_code == 200, resp.text
-        assert resp.json()["labels"].get("omnigent.pinned") == "1721760000000"
+        assert resp.json()["labels"].get(label_key) == value
+        if label_key == "omnigent.pinned":
+            listed = await c.get("/v1/sessions?pinned=true")
+            assert listed.status_code == 200, listed.text
+            assert conv.id in [row["id"] for row in listed.json()["data"]]
+    stored = conversation_store.get_conversation(conv.id)
+    assert stored is not None
+    assert stored.labels.get(scoped_key(_GRANTEE)) == value
 
-    # Stored under the grantee's per-user key, and it surfaces on their
-    # ``?pinned=true`` list.
-    conv = conversation_store.get_conversation(conv.id)
-    assert conv is not None
-    assert conv.labels.get(pinned_label_key(_GRANTEE)) == "1721760000000"
+    async with _client(app, _OWNER) as c:
+        owner_view = await c.get(f"/v1/sessions/{conv.id}")
+        assert owner_view.status_code == 200, owner_view.text
+        assert label_key not in owner_view.json()["labels"]
 
     async with _client(app, _GRANTEE) as c:
-        listed = await c.get("/v1/sessions?pinned=true")
-        assert listed.status_code == 200, listed.text
-        assert conv.id in [s["id"] for s in listed.json()["data"]]
-
-        # Unpin takes the other branch (the ``delete_label`` clear loop) but is
-        # still pin-only, so it also needs just read access: an empty value
-        # clears the grantee's own per-user key.
-        resp = await c.patch(
-            f"/v1/sessions/{conv.id}",
-            json={"labels": {"omnigent.pinned": ""}},
-        )
+        resp = await c.patch(f"/v1/sessions/{conv.id}", json={"labels": {label_key: ""}})
         assert resp.status_code == 200, resp.text
-
-    conv = conversation_store.get_conversation(conv.id)
-    assert conv is not None
-    assert pinned_label_key(_GRANTEE) not in conv.labels
+    stored = conversation_store.get_conversation(conv.id)
+    assert stored is not None
+    assert scoped_key(_GRANTEE) not in stored.labels
 
 
 async def test_read_only_grantee_cannot_edit_other_labels(db_uri: str, tmp_path: Path) -> None:
@@ -1163,8 +1233,187 @@ async def test_read_only_grantee_cannot_edit_other_labels(db_uri: str, tmp_path:
             json={"labels": {"omnigent.pinned": "1721760000000", "omni_project": "Moonshot"}},
         )
         assert resp.status_code == 403, resp.text
+        # Same for a mute bundled with another label.
+        resp = await c.patch(
+            f"/v1/sessions/{conv.id}",
+            json={"labels": {"omnigent.muted": "1", "omni_project": "Moonshot"}},
+        )
+        assert resp.status_code == 403, resp.text
+    assert conversation_store.get_conversation(conv.id).labels == {}
 
 
 @pytest.mark.parametrize("value", [None, "", "typo", 7])
 def test_sibling_destinations_coerce_fails_closed(value) -> None:
     assert SiblingSessionDestinations.coerce(value) is SiblingSessionDestinations.CURRENT_HOST
+
+
+# ── Comment-only grants (level 5) ─────────────────────────────────────
+
+
+async def test_info_reports_comment_sharing(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off by default (the release feature is unset); a static value wins."""
+    monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    async with _client(_build_app(db_uri, tmp_path)) as c:
+        assert (await c.get("/v1/info")).json()["comment_sharing_enabled"] is False
+    async with _client(_build_app(db_uri, tmp_path, comment_sharing=True)) as c:
+        assert (await c.get("/v1/info")).json()["comment_sharing_enabled"] is True
+
+
+def test_comment_sharing_follows_release_feature(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", "comment_sharing")
+    assert _build_app(db_uri, tmp_path).state.comment_sharing() is True
+
+
+def test_comment_sharing_callable_is_resolved_per_request(db_uri: str, tmp_path: Path) -> None:
+    enabled = {"value": False}
+    app = _build_app(db_uri, tmp_path, comment_sharing=lambda: enabled["value"])
+    assert app.state.comment_sharing() is False
+    enabled["value"] = True
+    assert app.state.comment_sharing() is True
+
+
+async def test_comment_grants_follow_live_comment_sharing_flag(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """A rollout flipping the release feature governs the next grant, with no restart."""
+    rollout = {"comment_sharing": False}
+
+    class RolloutFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return feature is Feature.COMMENT_SHARING and rollout["comment_sharing"]
+
+    app, sid = _seed_owned_session(db_uri, tmp_path, feature_flags=RolloutFlags())
+    grant = {"user_id": _GRANTEE, "level": LEVEL_COMMENT}
+    capable = {PERMISSION_LEVELS_HEADER: "comment"}
+    async with _client(app, _OWNER) as c:
+        off = await c.put(f"/v1/sessions/{sid}/permissions", json=grant, headers=capable)
+        assert off.status_code == 403, off.text
+
+        rollout["comment_sharing"] = True
+        on = await c.put(f"/v1/sessions/{sid}/permissions", json=grant, headers=capable)
+        assert on.status_code == 200, on.text
+        assert on.json()["level"] == LEVEL_COMMENT
+
+        rollout["comment_sharing"] = False
+        rolled_back = await c.put(f"/v1/sessions/{sid}/permissions", json=grant, headers=capable)
+        assert rolled_back.status_code == 403, rolled_back.text
+
+
+async def test_comment_grant_rejected_when_comment_sharing_off(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app, sid = _seed_owned_session(db_uri, tmp_path, comment_sharing=False)
+    async with _client(app, _OWNER) as c:
+        resp = await c.put(
+            f"/v1/sessions/{sid}/permissions",
+            json={"user_id": _GRANTEE, "level": LEVEL_COMMENT},
+        )
+        assert resp.status_code == 403, resp.text
+        assert "comment access is not enabled" in resp.text.lower()
+
+
+@pytest.mark.parametrize(
+    "mode", [SharingMode.ON, SharingMode.READ_ONLY, SharingMode.RESTRICTED_READ_ONLY]
+)
+async def test_comment_grant_allowed_wherever_read_is(
+    db_uri: str, tmp_path: Path, mode: SharingMode
+) -> None:
+    """COMMENT is capped like READ, so the read-only sharing modes allow it."""
+    app, sid = _seed_owned_session(
+        db_uri, tmp_path, sharing_mode=mode, workspace="/srv/project", comment_sharing=True
+    )
+    async with _client(app, _OWNER) as c:
+        resp = await c.put(
+            f"/v1/sessions/{sid}/permissions",
+            json={"user_id": _GRANTEE, "level": LEVEL_COMMENT},
+            headers={PERMISSION_LEVELS_HEADER: "comment"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["level"] == LEVEL_COMMENT
+
+
+async def test_comment_grants_read_as_read_to_clients_without_the_capability(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """An older Share dialog only knows read/edit; the stored grant stays 5."""
+    app, sid = _seed_owned_session(db_uri, tmp_path, comment_sharing=True)
+    capable = {PERMISSION_LEVELS_HEADER: "comment"}
+    async with _client(app, _OWNER) as c:
+        grant = {"user_id": _GRANTEE, "level": LEVEL_COMMENT}
+        legacy_grant = await c.put(f"/v1/sessions/{sid}/permissions", json=grant)
+        assert legacy_grant.status_code == 200, legacy_grant.text
+        assert legacy_grant.json()["level"] == LEVEL_READ
+
+        def grantee_level(body: dict) -> int:
+            return next(p["level"] for p in body["permissions"] if p["user_id"] == _GRANTEE)
+
+        legacy_list = await c.get(f"/v1/sessions/{sid}/permissions")
+        assert grantee_level(legacy_list.json()) == LEVEL_READ
+        capable_list = await c.get(f"/v1/sessions/{sid}/permissions", headers=capable)
+        assert grantee_level(capable_list.json()) == LEVEL_COMMENT
+
+
+@pytest.mark.parametrize("public_sharing_max_level", ["read", "edit"])
+async def test_public_comment_grant_rejected(
+    db_uri: str, tmp_path: Path, public_sharing_max_level: str
+) -> None:
+    """Public access is never comment-only, even under an edit ceiling that
+    COMMENT ranks below."""
+    app, sid = _seed_owned_session(
+        db_uri,
+        tmp_path,
+        comment_sharing=True,
+        public_sharing_max_level=public_sharing_max_level,
+    )
+    async with _client(app, _OWNER) as c:
+        resp = await c.put(
+            f"/v1/sessions/{sid}/permissions",
+            json={"user_id": RESERVED_USER_PUBLIC, "level": LEVEL_COMMENT},
+        )
+        assert resp.status_code == 400, resp.text
+        # Refused by the public ceiling: Comment's raw level (5) exceeds both ceilings.
+        assert "Public access is limited to" in resp.text
+
+
+@pytest.mark.parametrize(
+    ("level", "stored"),
+    [
+        pytest.param(LEVEL_READ, LEVEL_READ, id="read"),
+        pytest.param(LEVEL_EDIT, LEVEL_EDIT, id="edit"),
+        pytest.param(LEVEL_MANAGE, LEVEL_MANAGE, id="manage"),
+        pytest.param(LEVEL_COMMENT, LEVEL_COMMENT, id="comment"),
+        pytest.param("2", LEVEL_EDIT, id="edit-as-string"),
+        pytest.param("5", LEVEL_COMMENT, id="comment-as-string"),
+        pytest.param(2.0, LEVEL_EDIT, id="edit-as-whole-float"),
+        pytest.param(0, None, id="zero"),
+        pytest.param(LEVEL_OWNER, None, id="owner"),
+        pytest.param(6, None, id="six"),
+        pytest.param(-1, None, id="negative"),
+        pytest.param(2.5, None, id="fraction"),
+        pytest.param("two", None, id="word"),
+        pytest.param(None, None, id="null"),
+    ],
+)
+async def test_grant_accepts_only_the_grantable_set(
+    db_uri: str, tmp_path: Path, level: object, stored: int | None
+) -> None:
+    """Numeric strings still coerce as they did before the comment level; owner
+    and unknown levels are refused before any store write."""
+    app, sid = _seed_owned_session(db_uri, tmp_path, comment_sharing=True)
+    async with _client(app, _OWNER) as c:
+        resp = await c.put(
+            f"/v1/sessions/{sid}/permissions",
+            json={"user_id": _GRANTEE, "level": level},
+            headers={PERMISSION_LEVELS_HEADER: "comment"},
+        )
+        if stored is None:
+            assert resp.status_code == 422, resp.text
+            listed = await c.get(f"/v1/sessions/{sid}/permissions")
+            assert _GRANTEE not in {p["user_id"] for p in listed.json()["permissions"]}
+        else:
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["level"] == stored

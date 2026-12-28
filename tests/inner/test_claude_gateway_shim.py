@@ -19,6 +19,7 @@ import uvicorn
 
 from omnigent.inner.claude_gateway_shim import (
     ClaudeGatewayShim,
+    gateway_body_transform,
     restore_thinking_display,
 )
 
@@ -114,6 +115,29 @@ def test_restore_passes_through_unparseable_bodies(body: bytes) -> None:
 
 
 # ── shim integration tests (real local upstream) ──────────
+
+
+@pytest.mark.parametrize(
+    "method,host,port,path,patched",
+    [
+        ("POST", "gateway.example", 8443, "/anthropic/v1/messages", True),
+        ("POST", "gateway.example", 8443, "/anthropic/v1/messages?beta=true", True),
+        ("GET", "gateway.example", 8443, "/anthropic/v1/messages", False),
+        ("POST", "other.example", 8443, "/anthropic/v1/messages", False),
+        ("POST", "gateway.example", 443, "/anthropic/v1/messages", False),
+        ("POST", "gateway.example", 8443, "/v1/messages", False),
+    ],
+)
+def test_egress_gateway_patch_is_scoped_to_the_model_endpoint(
+    method: str, host: str, port: int, path: str, patched: bool
+) -> None:
+    body = _body("databricks-claude-opus-4-8", {"type": "adaptive"})
+    transform = gateway_body_transform("https://gateway.example:8443/anthropic/")
+    result = transform(method, host, port, path, body)
+    if patched:
+        assert json.loads(result)["thinking"]["display"] == "summarized"
+    else:
+        assert result == body
 
 
 @dataclass
@@ -399,6 +423,8 @@ async def test_gateway_executor_routes_new_client_through_shim(monkeypatch) -> N
     ``_get_or_create_client`` (the seam where ``options.env`` is
     consumed); spawning the real CLI is infeasible in unit tests.
     """
+    from claude_agent_sdk import ClaudeAgentOptions
+
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.inner.databricks_executor import DatabricksCredentials
 
@@ -415,14 +441,15 @@ async def test_gateway_executor_routes_new_client_through_shim(monkeypatch) -> N
     class _StubClient:
         """Captures ``options.env`` at connect time (= CLI spawn time)."""
 
-        def __init__(self, options) -> None:  # type: ignore[no-untyped-def]  # SDK options shape owned by stub
+        def __init__(self, options, transport=None) -> None:  # type: ignore[no-untyped-def]  # SDK options shape owned by stub
             self.options = options
             self._query = None
-            self._transport = None
+            self._transport = transport
 
         async def connect(self) -> None:
             """Snapshot the env the CLI subprocess would receive."""
-            connect_env.update(self.options.env)
+            assert self._transport is not None
+            connect_env.update(self._transport._options.env)
 
         async def disconnect(self) -> None:
             """No-op disconnect for teardown."""
@@ -432,11 +459,8 @@ async def test_gateway_executor_routes_new_client_through_shim(monkeypatch) -> N
 
         ClaudeSDKClient = _StubClient
 
-    from types import SimpleNamespace
-
-    options = SimpleNamespace(
+    options = ClaudeAgentOptions(
         env={"ANTHROPIC_BASE_URL": "https://example.databricks.com/ai-gateway/anthropic"},
-        stderr=None,
     )
     try:
         await executor._get_or_create_client(

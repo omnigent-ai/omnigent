@@ -1,12 +1,4 @@
-"""Tests for omnigent.repl._repl helpers.
-
-Covers pure parsing helpers used by the Ctrl+O debug overlay. The
-overlay fetches items from the conversation store and walks
-function_call_output rows looking for sys_session_send handles; the
-parsing logic under test here is the seam that decides whether a
-given output is a sub-agent spawn (and therefore deserves a sidebar
-tab) or an unrelated tool result to skip.
-"""
+"""Guard REPL parsing, rendering, input and approval recovery."""
 
 from __future__ import annotations
 
@@ -16,11 +8,13 @@ import logging
 import pytest
 from omnigent_client import PaginatedList
 from prompt_toolkit.document import Document
+from rich.errors import MarkupError
 
 from omnigent.repl._repl import (
     _SLASH_COMMAND_ALIASES,
     COMMANDS,
     WELCOME_HINTS,
+    _attach_failure_notice,
     _build_call_id_to_name_lookup,
     _build_call_id_to_tool_metadata_lookup,
     _build_model_readout_lines,
@@ -384,6 +378,53 @@ def test_render_history_item_function_call_includes_args_summary() -> None:
         f"If absent, args were dropped — resumed conversations show every "
         f"Read as anonymous ``⏵ Read`` with no file context."
     )
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        pytest.param("echo '[/dim]'", id="unmatched-closing-tag"),
+        pytest.param("echo ok # \\", id="trailing-backslash"),
+    ],
+)
+def test_render_history_item_function_call_renders_args_literally(command: str) -> None:
+    """Replayed tool-call args render verbatim on the ``⏵`` line: markup-like text is
+    neither parsed as a tag nor shown with escape backslashes, and a trailing
+    backslash appears exactly once."""
+    host = _CapturingHost()
+    item = {
+        "type": "function_call",
+        "call_id": "c1",
+        "name": "Bash",
+        "arguments": json.dumps({"command": command}),
+    }
+    _render_history_item(item, host)
+    plain = host.render_plain()
+    assert plain.strip() == f"⏵ Bash({command})", plain
+    (line,) = host.outputs
+    spans = [(s.start, s.end, str(s.style)) for s in line.spans]
+    assert spans[0][:2] == (3, len("   ⏵ Bash")) and spans[1] == (
+        len("   ⏵ Bash"),
+        len(line.plain),
+        "dim",
+    ), spans
+
+
+def test_attach_failure_notice_renders_markup_in_error_text_literally() -> None:
+    """An exception whose message quotes Rich markup renders in the notice rather
+    than raising a second ``MarkupError`` from the handler that keeps the REPL alive."""
+    exc = MarkupError("closing tag '[/dim]' at position 48 doesn't match any open tag")
+    notice = _attach_failure_notice("Failed to resume", "6ad83003d41543f795fd2b3c52cb38d2", exc)
+    assert notice.plain == (
+        "  Failed to resume 6ad83003d41543f7…: "
+        "closing tag '[/dim]' at position 48 doesn't match any open tag"
+    )
+    notice = _attach_failure_notice("Failed [bold]to open", "[/dim]0123456789abcdef", exc)
+    assert notice.plain == (
+        "  Failed [bold]to open [/dim]0123456789…: "
+        "closing tag '[/dim]' at position 48 doesn't match any open tag"
+    )
+    assert notice.style == "bold red"
 
 
 def test_render_history_item_function_call_output_renders_panel_with_tool_name() -> None:
@@ -1561,7 +1602,7 @@ def test_startup_header_shows_databricks_workspace_url_not_api_mount() -> None:
         credential="Subscription",
         creds_line=None,
     )
-    api_mount = "https://e2-dogfood.staging.cloud.databricks.com/api/2.0/omnigent"
+    api_mount = "https://example.staging.cloud.databricks.com/api/2.0/omnigent"
     plain = re.sub(
         r"\x1b\[[0-9;]*m",
         "",
@@ -1572,7 +1613,7 @@ def test_startup_header_shows_databricks_workspace_url_not_api_mount() -> None:
         ),
     )
     # The clean workspace URL is shown, the internal API path is NOT.
-    assert "https://e2-dogfood.staging.cloud.databricks.com/omnigent" in plain
+    assert "https://example.staging.cloud.databricks.com/omnigent" in plain
     assert "/api/2.0/omnigent" not in plain
     # No version row for a Databricks workspace server.
     assert "server " not in plain
@@ -3354,3 +3395,93 @@ def test_describe_active_credential_declines_own_auth_acp_harnesses() -> None:
     # resolver: qwen consumes the openai family at spawn.
     qwen_cred = describe_active_credential(config, "qwen")
     assert qwen_cred is not None and qwen_cred.provider_name == "openai"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "automatic,conflicts",
+    [(False, 1), (False, 3), (True, 3)],
+    ids=["human-retry", "human-cap", "automatic-stop"],
+)
+async def test_sessions_adapter_restores_a_contended_elicitation(automatic, conflicts) -> None:
+    """Human prompts reopen within the cap, while automatic answers stop without asking again."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import httpx
+    from omnigent_client import OmnigentClient, StreamHooks
+    from omnigent_ui_sdk import RichBlockFormatter
+
+    from omnigent.repl._repl import _ApprovalState, _ApprovalVerdict, _make_elicitation_prompt
+    from tests._helpers.polling import poll_until_async
+    from tests.repl.helpers import CapturingHost
+
+    payloads = []
+
+    def reply(request):
+        payloads.append(json.loads(request.content))
+        if len(payloads) <= conflicts:
+            return httpx.Response(
+                409, json={"error": {"code": "parent_answer_in_flight", "message": "Retry"}}
+            )
+        return httpx.Response(202, json={"queued": False})
+
+    state, host = _ApprovalState(), CapturingHost()
+    if automatic:
+        state.remember_always("test-policy", "tool_call")
+    rendered = []
+    async with OmnigentClient(
+        "http://server.test", transport=httpx.MockTransport(reply)
+    ) as client:
+        adapter = _SessionsChatReplAdapter(
+            client=client,
+            agent_name="test-agent",
+            hooks=StreamHooks(
+                on_elicitation_request=_make_elicitation_prompt(host, RichBlockFormatter(), state)
+            ),
+            session_id="conv_approval",
+        )
+        adapter._on_event = rendered.append
+        event = SimpleNamespace(
+            elicitation_id="elicit_approval",
+            message="Approve?",
+            requested_schema={},
+            mode="form",
+            phase="tool_call",
+            policy_name="test-policy",
+            content_preview="",
+            url=None,
+        )
+        task = asyncio.create_task(adapter._handle_elicitation("conv_approval", event))
+        try:
+            if automatic:
+                await asyncio.wait_for(task, 2)
+                assert [p["action"] for p in payloads] == ["accept"]
+                assert len(rendered) == 1
+                assert "Please answer again" not in rendered[0].error.message
+            else:
+                attempts = min(conflicts + 1, 3)
+                for attempt in range(attempts):
+                    await poll_until_async(lambda: state.pending)
+                    assert state.resolve_verdict(
+                        _ApprovalVerdict.APPROVE_ONCE if attempt == 0 else _ApprovalVerdict.REFUSE
+                    )
+                    if attempt + 1 < attempts:
+                        await poll_until_async(
+                            lambda expected=attempt + 1: (
+                                len(rendered) == expected and state.pending
+                            )
+                        )
+                        assert not task.done()
+                        assert "Please answer again" in rendered[-1].error.message
+                await task
+                assert [p["action"] for p in payloads] == ["accept"] + ["decline"] * (attempts - 1)
+                if conflicts == 3:
+                    assert len(rendered) == 3
+                    assert "Please answer again" not in rendered[-1].error.message
+            assert all(e.error.code == "parent_answer_in_flight" for e in rendered)
+            assert "Another answer is being delivered" in rendered[-1].error.message
+            assert not state.pending
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)

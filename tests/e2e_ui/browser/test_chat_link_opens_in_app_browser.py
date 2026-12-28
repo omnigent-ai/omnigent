@@ -13,9 +13,9 @@ from playwright.sync_api import Page, expect
 from tests.e2e_ui.conftest import seed_committed_turn
 
 # Loopback, so a click that leaks to a real navigation never leaves the host.
-LINK_URL = "http://127.0.0.1:9/product-docs"
-SECOND_LINK_URL = "http://127.0.0.1:9/release-notes"
-THIRD_LINK_URL = "http://127.0.0.1:9/api-guide"
+LINK_URL = "http://127.0.0.1:8080/product-docs"
+SECOND_LINK_URL = "http://127.0.0.1:8080/release-notes"
+THIRD_LINK_URL = "http://127.0.0.1:8080/api-guide"
 
 _NOOP_SUBSCRIPTIONS = ", ".join(
     f"{name}: () => () => {{}}"
@@ -71,6 +71,12 @@ window.omnigentDesktop = {{
 def test_setting_routes_plain_clicks_in_app(page: Page, seeded_session: tuple[str, str]) -> None:
     """Opted-in links reuse titled tabs and update labels for background pages."""
     base_url, session_id = seeded_session
+    page.context.route(
+        "http://127.0.0.1:8080/**",
+        lambda route: route.fulfill(
+            content_type="text/html", body="<title>Link destination</title>"
+        ),
+    )
     seed_committed_turn(
         session_id,
         prompt="links?",
@@ -121,9 +127,11 @@ def test_setting_routes_plain_clicks_in_app(page: Page, seeded_session: tuple[st
     first_tab = rail.get_by_role("tab", name="Product docs updated", exact=True)
     expect(first_tab).to_have_attribute("aria-selected", "false")
     expect(second_tab).to_have_attribute("aria-selected", "true")
-    expect(
-        rail.get_by_role("button", name="Close Product docs updated", exact=True)
-    ).to_be_visible()
+    # A crowded strip shows background tabs as icons without a close button, so
+    # check the renamed tab's close command through its context menu instead.
+    first_tab.click(button="right")
+    expect(page.get_by_role("menuitem", name="Close", exact=True)).to_be_visible()
+    page.keyboard.press("Escape")
 
     # Reopening the first URL selects its existing tab without reloading the page.
     link.click(modifiers=["ControlOrMeta"])

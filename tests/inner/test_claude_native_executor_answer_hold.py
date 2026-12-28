@@ -10,13 +10,16 @@ and expired holds still fail as before.
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
 
 from omnigent.harnesses.claude_native.bridge import (
+    REQUEST_SESSION_ID_ENV_VAR,
     ClaudeComposerNotCleared,
     ClaudeInputBoxOccupied,
+    ClaudePromptTimeout,
     ClaudeTerminalDialog,
     ClaudeUserPromptPending,
 )
@@ -179,6 +182,35 @@ async def test_repeated_prompts_share_one_hold(pane: _Pane, tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", [True, ClaudeComposerNotCleared(_NOT_CLEARED)])
+async def test_clearing_a_held_conversation_does_not_deliver_into_its_replacement(
+    pane: _Pane, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: bool | Exception
+) -> None:
+    """An answered prompt must not replay the old conversation's held message after /clear."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    active_session = bridge_dir / "bridge.json"
+    active_session.write_text(json.dumps({"active_session_id": "old-session"}))
+    monkeypatch.setenv(REQUEST_SESSION_ID_ENV_VAR, "old-session")
+    pane.refusals = [refusal]
+
+    def prompt_cleared(*_args: object, **_kwargs: object) -> bool:
+        active_session.write_text(json.dumps({"active_session_id": "new-session"}))
+        return not isinstance(refusal, bool)
+
+    monkeypatch.setattr(claude_native_executor, "has_pending_user_prompt", prompt_cleared)
+    monkeypatch.setattr(claude_native_executor, "input_box_reads_clear", prompt_cleared)
+    events = await _run(tmp_path)
+
+    assert pane.deliveries == 1
+    assert pane.delivered == []
+    assert pane.kills == 0
+    assert len(events) == 1 and isinstance(events[0], ExecutorError)
+    assert events[0].undelivered is True
+    assert "no longer active after /clear" in events[0].message
+
+
+@pytest.mark.asyncio
 async def test_a_refusal_after_typing_began_is_reported_at_once(
     pane: _Pane, tmp_path: Path
 ) -> None:
@@ -207,6 +239,23 @@ async def test_the_hold_ends_with_the_refusal_when_nobody_answers(
 
     assert len(events) == 1 and isinstance(events[0], ExecutorError)
     assert events[0].message == _REFUSAL
+    assert events[0].code == "claude_prompt_pending"
+    assert events[0].undelivered is True
+    assert pane.deliveries == 1
+    assert pane.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_a_terminal_that_never_becomes_ready_fails_with_its_code(
+    pane: _Pane, tmp_path: Path
+) -> None:
+    """A prompt timeout before typing fails the turn at once, carrying its own code."""
+    pane.refusals = [ClaudePromptTimeout("Claude Code's input box did not render in time.")]
+
+    events = await _run(tmp_path)
+
+    assert len(events) == 1 and isinstance(events[0], ExecutorError)
+    assert events[0].code == "claude_terminal_not_ready"
     assert events[0].undelivered is True
     assert pane.deliveries == 1
     assert pane.delivered == []

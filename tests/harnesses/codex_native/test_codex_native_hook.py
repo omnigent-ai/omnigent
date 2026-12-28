@@ -23,7 +23,11 @@ from omnigent.harnesses.codex_native.bridge import (
     write_policy_hook_config,
 )
 from omnigent.native import native_policy_hook, policy_allow_cache
-from tests.native_hook_helpers import make_failing_client, make_verdict_client
+from tests.native_hook_helpers import (
+    make_failing_client,
+    make_verdict_client,
+    route_policy_client_to,
+)
 
 
 class _DenyHttpxClient:
@@ -180,6 +184,69 @@ def _run_hook(
     """
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
     return codex_native_hook.main(["evaluate-policy", "--bridge-dir", str(bridge_dir)])
+
+
+def test_argument_nested_past_the_decode_depth_is_sent_as_its_text(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """
+    A deeply nested argument string reaches the server as text and the hook allows it.
+
+    Decoding it would hand httpx a dict whose encoding can exhaust the stack;
+    the hook must send the original string and never crash.
+    """
+    write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
+    nested = '{"path": ' + "[" * 9_990 + "]" * 9_990 + "}"
+    sent: list[dict[str, object]] = []
+
+    def answer_allow(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0},
+            request=request,
+        )
+
+    route_policy_client_to(monkeypatch, answer_allow)
+    exit_code = _run_hook(
+        bridge_dir,
+        {"hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_input": nested},
+        monkeypatch,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    assert len(sent) == 1
+    assert sent[0]["event"]["data"]["arguments"] == nested  # type: ignore[index]
+    assert captured.out == ""
+
+
+def test_request_that_cannot_be_encoded_denies(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A forced encoding failure yields a PreToolUse deny instead of an unhandled crash."""
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
+    write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
+
+    def cannot_encode(*args: object, **kwargs: object) -> httpx.Response:
+        raise RecursionError("maximum recursion depth exceeded while encoding")
+
+    monkeypatch.setattr(native_policy_hook, "_post_evaluate_request", cannot_encode)
+    exit_code = _run_hook(
+        bridge_dir,
+        {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "ls"}},
+        monkeypatch,
+    )
+
+    captured = capsys.readouterr()
+    assert exit_code == 0
+    result = json.loads(captured.out)
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "could not be encoded" in result["hookSpecificOutput"]["permissionDecisionReason"]
 
 
 def test_pre_tool_use_converts_posts_and_returns_deny(
@@ -416,6 +483,7 @@ def test_pre_tool_use_fails_closed_when_verdict_unavailable(
     so a server outage / non-2xx / empty / malformed response must fail
     CLOSED (deny) instead of "no opinion" — the bypass reported in #536.
     """
+    monkeypatch.delenv(native_policy_hook.POLICY_UNAVAILABLE_ACTION_ENV, raising=False)
     write_policy_hook_config(bridge_dir, ap_server_url="http://127.0.0.1:8787", ap_auth_headers={})
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client(mode))

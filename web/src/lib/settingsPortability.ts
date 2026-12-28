@@ -7,16 +7,33 @@
 // holds a non-default value.
 
 import { DELETE_WORKTREES_ON_ARCHIVE_STORAGE_KEY } from "./archiveWorktreePreferences";
+import {
+  CODE_BLOCK_WORD_WRAP_STORAGE_KEY,
+  notifyCodeBlockWordWrapChanged,
+} from "./codeWrapPreferences";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "./composerSendShortcutPreferences";
+import { FULL_WIDTH_CHAT_STORAGE_KEY } from "./fullWidthChatPreferences";
 import {
   FOLD_ASSISTANT_NARRATION_STORAGE_KEY,
   notifyFoldAssistantNarrationChanged,
 } from "./foldNarrationPreferences";
 import {
+  notifyPeerSessionMessageDisplayChanged,
+  PEER_SESSION_MESSAGES_STORAGE_KEY,
+} from "./peerSessionMessagePreferences";
+import {
   notifyProjectFolderPaginationChanged,
   PROJECT_FOLDER_COLLAPSE_STORAGE_KEY,
   PROJECT_FOLDER_PAGE_SIZE_STORAGE_KEY,
 } from "./projectFolderPaginationPreferences";
+import {
+  notifySessionRowQuickActionsChanged,
+  SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
+} from "./sessionRowQuickActionsPreferences";
+import {
+  NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
+  notifyNestedAgentsPlacementChanged,
+} from "./nestedAgentsPlacementPreferences";
 import {
   HIDDEN_PICKER_AGENTS_STORAGE_KEY,
   notifyHiddenPickerAgentsChanged,
@@ -25,10 +42,13 @@ import {
   resetSessionWorkspaceTabSelections,
   unpinSessionWorkspaceTabs,
 } from "./sessionWorkspaceState";
+import { notifyTerminalThemeChanged } from "./terminalThemePreferences";
 import {
+  notifyWorkspaceTabPreferencesChanged,
   PINNED_WORKSPACE_TABS_STORAGE_KEY,
   readDefaultWorkspaceTab,
   readPinnedWorkspaceTabs,
+  type WorkspaceTabsLayout,
 } from "./workspaceTabPreferences";
 
 /** localStorage keys that constitute exportable user preferences. */
@@ -38,6 +58,7 @@ const EXPORTABLE_KEYS = [
   "omnigent:code-font-size",
   "omnigent:code-font-family",
   "omnigent:code-font-weight",
+  CODE_BLOCK_WORD_WRAP_STORAGE_KEY,
   "omnigent:terminal-theme",
   "omnigent:ui-theme-palette",
   "omnigent:custom-theme",
@@ -47,9 +68,13 @@ const EXPORTABLE_KEYS = [
   "omnigent:default-transcript-view",
   "omnigent:hide-unconfigured-harnesses",
   FOLD_ASSISTANT_NARRATION_STORAGE_KEY,
+  PEER_SESSION_MESSAGES_STORAGE_KEY,
   PROJECT_FOLDER_COLLAPSE_STORAGE_KEY,
   PROJECT_FOLDER_PAGE_SIZE_STORAGE_KEY,
+  SESSION_ROW_QUICK_ACTIONS_STORAGE_KEY,
+  NESTED_AGENTS_PLACEMENT_STORAGE_KEY,
   HIDDEN_PICKER_AGENTS_STORAGE_KEY,
+  FULL_WIDTH_CHAT_STORAGE_KEY,
   "omnigent:default-base-branch",
   "omnigent:always-use-worktree",
   DELETE_WORKTREES_ON_ARCHIVE_STORAGE_KEY,
@@ -144,10 +169,13 @@ export function readSettingsFile(file: File): Promise<ExportedSettings> {
  * first to ensure a true overwrite (not merge). Returns the number of keys
  * written.
  */
-export function applyImportedSettings(imported: ExportedSettings): number {
+export function applyImportedSettings(
+  imported: ExportedSettings,
+  layout: WorkspaceTabsLayout = "classic",
+): number {
   if (typeof window === "undefined") return 0;
   const allowedKeys = new Set<string>(EXPORTABLE_KEYS);
-  const previousPins = readPinnedWorkspaceTabs();
+  const previousPins = readPinnedWorkspaceTabs(layout);
   const previousDefault = readDefaultWorkspaceTab();
 
   // Clear all exportable keys first to honor the "overwrite" contract.
@@ -175,11 +203,17 @@ export function applyImportedSettings(imported: ExportedSettings): number {
   notifyHiddenPickerAgentsChanged();
   notifyProjectFolderPaginationChanged();
   notifyFoldAssistantNarrationChanged();
-  const nextPins = readPinnedWorkspaceTabs();
+  notifyCodeBlockWordWrapChanged();
+  notifyPeerSessionMessageDisplayChanged();
+  notifySessionRowQuickActionsChanged();
+  notifyNestedAgentsPlacementChanged();
+  notifyTerminalThemeChanged();
+  const nextPins = readPinnedWorkspaceTabs(layout);
   const removedPins = previousPins.filter((tab) => !nextPins.includes(tab));
   unpinSessionWorkspaceTabs(removedPins);
   if (previousDefault !== readDefaultWorkspaceTab()) {
     resetSessionWorkspaceTabSelections();
   }
+  notifyWorkspaceTabPreferencesChanged();
   return count;
 }

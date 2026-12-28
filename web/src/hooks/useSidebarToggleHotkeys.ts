@@ -13,8 +13,11 @@
 
 import { useEffect, useRef } from "react";
 
-import { hasCommandModifier, isMacPlatform } from "@/lib/hotkeys";
+import { RUN_IN_BACKGROUND_KEY_OWNER } from "@/components/chat/runInBackground";
+import { COMPOSER_INPUT_SELECTOR } from "@/components/composer/engine/composerInput";
+import { isMacPlatform } from "@/lib/hotkeys";
 import { isNativeShell } from "@/lib/nativeBridge";
+import { matchesShortcut } from "@/lib/shortcuts/registry";
 
 export interface SidebarToggleHandlers {
   /** Flip the left (Conversations) sidebar. */
@@ -23,8 +26,8 @@ export interface SidebarToggleHandlers {
   onToggleRight?: () => void;
 }
 
-// Rich-text editors keep ⌘B for Bold.
-const RICH_TEXT_SELECTOR = "[contenteditable]:not([contenteditable='false'])";
+// Rich-text editors keep ⌘B for Bold; the chat composer's input is plain text and binds none.
+const RICH_TEXT_SELECTOR = `[contenteditable]:not([contenteditable='false']):not(${COMPOSER_INPUT_SELECTOR})`;
 
 /** The sidebar a keydown toggles, or null when it isn't a sidebar chord here. */
 export function sidebarToggleSide(
@@ -32,27 +35,28 @@ export function sidebarToggleSide(
   isMac = isMacPlatform(),
   native = isNativeShell(),
 ): "left" | "right" | null {
-  if (!hasCommandModifier(e, isMac)) return null;
-  // AltGr often reports as Ctrl+Alt; ignore it so intl-layout typing doesn't
-  // accidentally toggle sidebars while focused in an editor/composer. Guard
-  // the call: not every environment implements getModifierState.
-  if (typeof e.getModifierState === "function" && e.getModifierState("AltGraph")) return null;
+  // AltGr often reports as Ctrl+Alt; the chords ignore it so intl-layout typing
+  // doesn't toggle sidebars while focused in an editor or composer.
+  const environment = { mac: isMac, native };
+  const side = matchesShortcut(e, "sidebar.left", environment)
+    ? "left"
+    : matchesShortcut(e, "sidebar.right", environment)
+      ? "right"
+      : null;
+  if (side === null) return null;
   const focused = document.activeElement;
   if (native) {
-    if (e.altKey || e.key.toLowerCase() !== "b") return null;
-    if (e.shiftKey) return "right";
+    if (side === "right") return side;
     if (focused?.closest(RICH_TEXT_SELECTOR)) return null;
-    // Ctrl+B is the tmux prefix in a terminal off macOS.
-    if (!isMac && focused?.closest(".xterm")) return null;
-    return "left";
+    // Ctrl+B is the tmux prefix in a terminal off macOS, and runs a task in the background
+    // from the input of a composer that claims it; the composer's buttons keep the toggle.
+    const backgroundingInput = `[${RUN_IN_BACKGROUND_KEY_OWNER}] ${COMPOSER_INPUT_SELECTOR}`;
+    if (!isMac && focused?.closest(`.xterm, ${backgroundingInput}`)) return null;
+    return side;
   }
-  // The ⌘⌥ chord without Shift, which is the ⌘⌥⇧ pane-cycle chord.
-  if (!e.altKey || e.shiftKey) return null;
   // Monaco folds with ⌘⌥[ / ⌘⌥] on macOS (Ctrl+Shift elsewhere).
   if (isMac && focused?.closest(".monaco-editor")) return null;
-  // Match the physical key, not the character: ⌥ turns "[" / "]" into "“" /
-  // "‘" on macOS, but e.code is stable across layouts and modifiers.
-  return e.code === "BracketLeft" ? "left" : e.code === "BracketRight" ? "right" : null;
+  return side;
 }
 
 export function useSidebarToggleHotkeys(

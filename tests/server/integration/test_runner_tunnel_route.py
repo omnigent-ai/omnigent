@@ -47,6 +47,7 @@ from omnigent.server.disconnect_evidence import DisconnectEvidence
 from omnigent.server.routes.runner_tunnel import create_runner_tunnel_router
 from tests.budgets import budget
 from tests.runner.helpers import NullServerClient
+from tests.server.helpers import wait_for_tunnel_registration
 
 pytestmark = pytest.mark.asyncio
 
@@ -230,18 +231,7 @@ async def _send_hello(
         {"type": "websocket.receive", "text": encode_frame(hello)},
     )
 
-    await asyncio.wait_for(_wait_until_registered(registry, runner_id), timeout=budget(1.0))
-
-
-async def _wait_until_registered(registry: TunnelRegistry, runner_id: str) -> None:
-    """Wait for runner registration.
-
-    :param registry: Registry shared with the tunnel router.
-    :param runner_id: Runner id expected to register.
-    :returns: None.
-    """
-    while registry.get(runner_id) is None:
-        await asyncio.sleep(0.01)
+    await wait_for_tunnel_registration(communicator, registry, runner_id)
 
 
 async def _route_requests_to_runner(
@@ -255,7 +245,8 @@ async def _route_requests_to_runner(
     :returns: None.
     """
     while True:
-        output = await communicator.receive_output()
+        # Fixture teardown owns this pump; idle time must not cancel the ASGI app.
+        output = await communicator.receive_output(timeout=None)
         if output["type"] == "websocket.close":
             return
         if output["type"] != "websocket.send":
@@ -378,6 +369,9 @@ async def test_ws_tunnel_status_reports_registration(
         if getattr(r, "event_name", None) == "runner_tunnel"
     }
     assert rows["connected"]["connection_id"] == "conn-status-1"
+    # The connected row splits its wait since accept into the runner's side and the server's.
+    assert rows["connected"]["hello_wait_ms"] >= 0
+    assert rows["connected"]["registration_ms"] >= 0
     ends = _tunnel_end_events(caplog)
     assert len(ends) == 1
     disconnected = ends[0]
@@ -1501,21 +1495,38 @@ async def test_ws_tunnel_managed_runner_resolves_owner_from_binding_token(
         admitted.append(rid)
         return admission
 
+    resolver_calls: list[list[float]] = []
+
+    def resolve_owner(rid: str) -> str | None:
+        call = [time.monotonic()]
+        resolver_calls.append(call)
+        owner = "owner@example.com" if rid == runner_id else None
+        call.append(time.monotonic())
+        return owner
+
     route_app = _tunnel_route_app(
         auth_provider=_CredentialHeaderAuthProvider(),
-        resolve_managed_runner_owner=(
-            lambda rid: "owner@example.com" if rid == runner_id else None
-        ),
+        resolve_managed_runner_owner=resolve_owner,
         admit_managed_runner=admit if admission is not None else None,
     )
-    communicator = await _connect_route(
-        route_app.app,
-        f"/v1/runners/{runner_id}/tunnel",
-        headers=[
-            (RUNNER_TUNNEL_TOKEN_HEADER.lower().encode("ascii"), token.encode("ascii")),
-        ],
-        client_host="203.0.113.7",
-    )
+    connect_started = time.monotonic()
+    try:
+        communicator = await _connect_route(
+            route_app.app,
+            f"/v1/runners/{runner_id}/tunnel",
+            headers=[
+                (RUNNER_TUNNEL_TOKEN_HEADER.lower().encode("ascii"), token.encode("ascii")),
+            ],
+            client_host="203.0.113.7",
+        )
+    except TimeoutError as exc:
+        # Shows whether the owner lookup's worker thread ran late or the route resumed late.
+        offsets = [[round(at - connect_started, 3) for at in call] for call in resolver_calls]
+        raise AssertionError(
+            f"no websocket.accept after {time.monotonic() - connect_started:.3f}s; "
+            f"resolver (entered, returned) offsets={offsets}; "
+            f"threads={threading.active_count()}"
+        ) from exc
 
     if admission is False:
         await communicator.send_input(

@@ -699,6 +699,57 @@ final class DatabricksLifecycleTests: XCTestCase {
       session.isAuthenticationURL(URL(string: "https://workspace.databricks.com/omnigent")!))
   }
 
+  func testCoordinatorDefersRootWhileLoadingAndRequestsRecoveryForLastAppPage() async throws {
+    var requestedPages: [URL] = []
+    let h = try await coordinatorFixture(
+      recover: { requestedPages.append($0) }, failure: { _ in XCTFail("Unexpected failure") })
+    let origin = h.context.scope.workspaceOrigin.absoluteString
+    let deepLink = URL(string: origin + "/omnigent/c/abc?o=123")!
+    let root = URL(string: origin + "/?o=123")!
+    h.view.requests.append(URLRequest(url: deepLink))
+    h.coordinator.webView(h.view, didCommit: nil)
+
+    // A root observed while loading must not bounce if the page moves away before finish.
+    h.view.simulatedIsLoading = true
+    h.view.requests.append(URLRequest(url: root))
+    h.coordinator.workspaceURLDidChange(in: h.view)
+    h.view.requests.append(URLRequest(url: deepLink))
+    h.view.simulatedIsLoading = false
+    let requestCount = h.view.requests.count
+    h.coordinator.webView(h.view, didFinish: nil)
+    let queueDrained = expectation(description: "posted navigation work drained")
+    DispatchQueue.main.async { queueDrained.fulfill() }
+    await fulfillment(of: [queueDrained], timeout: 2)
+    XCTAssertEqual(h.view.requests.count, requestCount)
+    XCTAssertEqual(h.view.requests.last?.url, deepLink)
+
+    let bounced = expectation(description: "deferred root bounce")
+    h.view.onLoad = { bounced.fulfill() }
+    h.view.requests.append(URLRequest(url: root))
+    h.view.simulatedIsLoading = true
+    h.coordinator.workspaceURLDidChange(in: h.view)
+    XCTAssertEqual(h.view.requests.last?.url, root)
+    XCTAssertTrue(requestedPages.isEmpty)
+
+    h.view.simulatedIsLoading = false
+    h.coordinator.webView(h.view, didFinish: nil)
+    // Repeated observations before the posted bounce must not spend the budget again.
+    h.coordinator.workspaceURLDidChange(in: h.view)
+    h.coordinator.webView(h.view, didCommit: nil)
+    XCTAssertTrue(requestedPages.isEmpty)
+    await fulfillment(of: [bounced], timeout: 2)
+    XCTAssertEqual(h.view.requests.last?.url, h.context.pageURL)
+
+    // The coordinator only requests recovery; WebShellView performs it.
+    h.view.requests.append(URLRequest(url: root))
+    h.coordinator.webView(h.view, didCommit: nil)
+    XCTAssertEqual(requestedPages, [deepLink])
+    h.coordinator.detach()
+    h.view.removeFromSuperview()
+    await h.coordinator.websiteDataStore.removeData(
+      ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+  }
+
   func testCoordinatorRecovers401ButDoesNotRetry403() async throws {
     for status in [401, 403] {
       let restored = expectation(description: "recovery or failure")
@@ -762,6 +813,32 @@ final class DatabricksLifecycleTests: XCTestCase {
     XCTAssertTrue(cookies.isEmpty)
     XCTAssertNil(h.model.signOut)
     h.view.removeFromSuperview()
+  }
+
+  func testDownloadLinksBecomeDownloadsAndOtherBlobNavigationsLoad() async throws {
+    let h = try await coordinatorFixture(
+      recover: { _ in XCTFail("Unexpected recovery") },
+      failure: { _ in XCTFail("Unexpected failure") })
+    let url = URL(string: "blob:\(h.context.scope.workspaceOrigin.absoluteString)/file")!
+    var policies: [WKNavigationActionPolicy] = []
+    for shouldPerformDownload in [true, false] {
+      h.coordinator.webView(
+        h.view, decidePolicyFor: BlobNavigationAction(url, download: shouldPerformDownload),
+        decisionHandler: { policies.append($0) })
+    }
+    XCTAssertEqual(policies, [.download, .allow])
+    h.coordinator.detach()
+    h.view.removeFromSuperview()
+    await h.coordinator.websiteDataStore.removeData(
+      ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+  }
+
+  func testDownloadFileNamesStayInsideTheirDirectory() {
+    XCTAssertEqual(
+      ["report.pdf", "../../Library/settings", "", ".", "..", "/"].map {
+        OmnigentWebView.Coordinator.downloadFileName($0)
+      },
+      ["report.pdf", "settings", "download", "download", "download", "download"])
   }
 
   private struct CoordinatorFixture {
@@ -898,9 +975,31 @@ private final class FakeWorkspaceSessions: DatabricksSessionCreating {
   }
 }
 
+private final class MainFrameInfo: WKFrameInfo {
+  override var isMainFrame: Bool { true }
+}
+
+/// A main-frame `blob:` navigation, as the web app's `<a download>` save starts.
+private final class BlobNavigationAction: WKNavigationAction {
+  private let url: URL
+  private let download: Bool
+
+  init(_ url: URL, download: Bool) {
+    self.url = url
+    self.download = download
+    super.init()
+  }
+
+  override var request: URLRequest { URLRequest(url: url) }
+  override var targetFrame: WKFrameInfo? { MainFrameInfo() }
+  override var shouldPerformDownload: Bool { download }
+}
+
 @MainActor
 private final class RecordingWorkspaceWebView: WKWebView {
   override var url: URL? { requests.last?.url }
+  override var isLoading: Bool { simulatedIsLoading }
+  var simulatedIsLoading = false
   var requests: [URLRequest] = []
   var onLoad: (() -> Void)?
   override func load(_ request: URLRequest) -> WKNavigation? {

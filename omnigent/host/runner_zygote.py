@@ -15,7 +15,7 @@ This module owns:
   ``_RunnerHandle`` and the daemon's watch/stop/cleanup paths use unchanged. The
   daemon is NOT the forked runner's OS parent, so ``poll``/``returncode``/
   ``wait`` round-trip to the zygote (the real parent) for exit status, while
-  ``terminate``/``kill`` signal the pid directly.
+  ``terminate``/``kill`` signal the captured process identity directly.
 
 This code runs on any POSIX host (the gate is ``IS_POSIX``); the copy-on-write
 *savings* are Linux-specific, but the fork/protocol path executes on macOS too.
@@ -68,7 +68,8 @@ class ZygoteRunnerProc:
 
     Implements only the surface the daemon uses on a runner handle: ``pid``,
     ``poll()``, ``returncode``, ``wait()``, ``terminate()``, ``kill()``, ``stop()``. Exit
-    status comes from the zygote (the real parent); signals go to the pid.
+    status comes from the zygote (the real parent); signals use the captured
+    process identity.
 
     :param pid: The forked runner's process id.
     :param manager: The owning :class:`ZygoteManager`, used to poll exit status.
@@ -129,19 +130,23 @@ class ZygoteRunnerProc:
         """Send ``SIGKILL`` to the runner (best-effort)."""
         self._signal(getattr(signal, "SIGKILL", signal.SIGTERM))
 
-    def stop(self, timeout: float = 5.0) -> None:
+    def stop(self, timeout: float = 5.0) -> bool:
         """Terminate without waiting for forkserver IPC, then escalate after *timeout*.
 
         The captured process identity protects against PID reuse. Only the
         forkserver poller may consume and cache this child's actual exit code.
+
+        :returns: Whether the captured runner's exit was confirmed.
         """
         process = self._process
-        if self.returncode is not None or process is None:
-            return
-        with contextlib.suppress(psutil.NoSuchProcess):
+        if self.returncode is not None:
+            return True
+        if process is None:
+            return False
+        try:
             for send_signal in (process.terminate, process.kill):
                 if not process.is_running() or not _proc.process_alive(self.pid):
-                    return
+                    return True
                 send_signal()
                 deadline = time.monotonic() + timeout
                 while process.is_running() and _proc.process_alive(self.pid):
@@ -150,15 +155,21 @@ class ZygoteRunnerProc:
                         break
                     time.sleep(min(0.05, remaining))
                 else:
-                    return
+                    return True
+        except psutil.NoSuchProcess:
+            return True
+        return False
 
     def _signal(self, sig: int) -> None:
-        """Signal the runner pid, ignoring an already-exited process.
+        """Signal the captured runner, ignoring an exited or inaccessible process.
 
         :param sig: POSIX signal number.
         """
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            os.kill(self.pid, sig)
+        process = self._process
+        if self.returncode is not None or process is None:
+            return
+        with contextlib.suppress(psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+            process.send_signal(sig)
 
 
 class ZygoteManager:

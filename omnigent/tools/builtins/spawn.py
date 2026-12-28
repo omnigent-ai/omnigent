@@ -19,12 +19,15 @@ from omnigent.entities import (
 from omnigent.runtime.prompt import SUBAGENT_WAKE_NOTICE_SHAPE
 from omnigent.spec import AgentSpec
 from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
 from omnigent.tools.base import Tool, ToolContext
+from omnigent.tools.builtins.session_message import SESSION_MESSAGE_MAX_CHARS
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
     CLOSED_TITLE_INFIX,
     is_session_closed,
+    title_without_closed_marker,
 )
 
 # Maximum number of recent conversation items to include in
@@ -512,9 +515,11 @@ class SysSessionListTool(Tool):
       ``sys_session_send`` continues rather than spawns) and to grab each
       child's ``conversation_id`` for ``sys_session_get_history`` /
       ``sys_session_get_info`` / ``sys_session_close``.
-    - ``sessions`` — a **global** view of every session the caller can
-      access (bounded by the server's per-user permission model), each
-      with its status and runner connectivity. An optional
+    - ``sessions`` — a **global** view of the caller's own sessions
+      (``visibility="mine"``, the UI sidebar's default), each with its
+      status and runner connectivity. ``visibility="shared"`` lists
+      sessions other users shared with the caller instead, and ``"all"``
+      lists both; those rows carry ``owner``. An optional
       ``agent_name`` filter narrows this list. This powers
       orchestration: discovering sessions to inspect
       (``sys_agent_get`` / ``sys_session_get_info``) or drive
@@ -538,19 +543,22 @@ class SysSessionListTool(Tool):
             "(agent, title) children under this conversation (and your "
             "parent/siblings) — use their conversation_id to read "
             "history, get info, or close. 'sessions': a global list of "
-            "every session "
-            "you can access, each with status, runner connectivity and "
-            "created_by_session_id (creation origin for independent workers). "
-            "Match that field to your session ID to find workers you created. "
+            "the sessions you own (visibility 'mine', the default), each "
+            "with status, runner connectivity, created_at and last_activity_at "
+            "(Unix seconds), and created_by_session_id (creation origin for "
+            "independent workers). "
+            "Match that field to your session ID to find workers you created, or "
+            "pass created_by_this_session true to list only those. "
+            "Pass visibility 'shared' for sessions other users shared with you, "
+            "or 'all' for both; those rows carry owner, so check it before "
+            "treating a session as yours. "
             "Inspect via sys_agent_get / sys_session_get_info; use sys_session_send "
             "for children or sys_session_message for independent sessions. "
             "Pass agent_name to filter the global list to "
             "sessions running that agent, and include_archived to also list "
-            "archived sessions (marked archived). Calls without pagination keep "
-            "the complete result while it fits the tool-output budget; "
-            "larger global session lists return a page with has_more "
-            "metadata and an opaque next_cursor. Pass that cursor to continue; sub_agents stays "
-            "complete."
+            "archived sessions (marked archived). 'sessions' returns the newest 50 by "
+            "default; when more remain, pass page.next_cursor as cursor to continue. "
+            "sub_agents stays complete."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -569,6 +577,13 @@ class SysSessionListTool(Tool):
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "project": {
+                            "type": "string",
+                            "description": (
+                                'Filter global sessions by project name; "" lists unfiled '
+                                "sessions. Sub_agents is unchanged."
+                            ),
+                        },
                         "agent_name": {
                             "type": "string",
                             "description": (
@@ -576,6 +591,16 @@ class SysSessionListTool(Tool):
                                 "list to sessions whose bound agent has "
                                 "this name, e.g. 'researcher'. Does not "
                                 "affect the 'sub_agents' view."
+                            ),
+                        },
+                        "visibility": {
+                            "type": "string",
+                            "enum": ["mine", "shared", "all"],
+                            "description": (
+                                "Optional: which sessions the global 'sessions' "
+                                "view covers. 'mine' (default): sessions you own. "
+                                "'shared': sessions other users shared with you. "
+                                "'all': both. Does not affect 'sub_agents'."
                             ),
                         },
                         "include_archived": {
@@ -586,13 +611,21 @@ class SysSessionListTool(Tool):
                                 "'archived'. Defaults to false."
                             ),
                         },
+                        "created_by_this_session": {
+                            "type": "boolean",
+                            "description": (
+                                "Optional: list only sessions this session started "
+                                "(created_by_session_id is your session ID) in the "
+                                "global 'sessions' view, in one call where possible; "
+                                "sub_agents is then empty. Defaults to false."
+                            ),
+                        },
                         "limit": {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 100,
                             "description": (
-                                "Optional maximum rows returned from 'sessions'. "
-                                "Omit it to keep the complete result while it fits."
+                                "Optional maximum rows returned from 'sessions'. Defaults to 50."
                             ),
                         },
                         "cursor": {
@@ -651,7 +684,7 @@ class SysSessionListTool(Tool):
             # never re-surface to the LLM.
             if child.title is None or ":" not in child.title:
                 continue
-            if is_session_closed(child.labels, child.title):
+            if is_session_closed(child.labels, child.title, conversation_id=child.id):
                 continue
             sa_agent, _, sa_title = child.title.partition(":")
             result.append(
@@ -674,21 +707,22 @@ class SysSessionGetInfoTool(Tool):
     A **global read**: resolves against any session the caller is
     permitted to access (bounded by the server's per-user permission
     model), not just the caller's spawn subtree. Reports lifecycle
-    status, title, agent binding (id + name), runner binding and live
+    status, archived state, title, agent binding (id + name), runner binding and live
     connectivity, host and its reported harness readiness, reasoning effort,
-    effective model, parent
-    linkage, workspace / git branch, persisted last-activity time, and
+    effective model, current permission mode, parent
+    linkage, workspace / git branch, project, persisted last-activity time, and
     the count of outstanding approval prompts. Comparing
     ``last_activity_at`` across polls distinguishes a running session that
-    is advancing from one whose persisted output has stalled. For the
-    conversation transcript, use
+    is advancing from one whose persisted output has stalled. With
+    ``include_usage`` it also reports cost and token usage so far, the same
+    totals the session's cost badge shows. For the conversation transcript, use
     ``sys_session_get_history`` instead.
 
     ``session_id`` is optional — when omitted, the caller's own
     session is described.
 
     Runner-dispatched: the runner proxies ``GET /v1/sessions/{id}``
-    (plus best-effort runner status and host readiness lookups) and projects
+    (plus best-effort runner status, host readiness and project name lookups) and projects
     the result. Returns
     ``session_not_found`` when the id is unknown and ``access_denied``
     when the server refuses the read.
@@ -703,12 +737,28 @@ class SysSessionGetInfoTool(Tool):
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
         return (
-            "Return a session's metadata: lifecycle status, title, "
+            "Return a session's metadata: lifecycle status, whether it is "
+            "archived, title, "
             "agent binding (id/name), runner binding + connectivity, "
             "host + configured harness readiness, reasoning effort, model, "
-            "parent session, workspace, "
+            "permission_mode (the mode it is in now, named as "
+            "sys_session_create's permission_mode names it; a mode that skips "
+            "approval shows only if the session launched in it; null when its "
+            "harness has no permission modes or the mode is unknown), "
+            "parent session, workspace, project_id, project_name, "
             "persisted last-activity time, and outstanding approval "
-            "prompts. Global read — any "
+            "prompts. pending_input_ids and failed_input_ids contain receipt IDs only "
+            f"(null when unavailable), capped at {MAX_PENDING_INPUTS} each with "
+            "*_ids_truncated flags. "
+            "Match a send's pending_id to check whether it is "
+            "awaiting a receipt or failed. Absence alone does not prove consumption or "
+            "work started; use ticket-specific history or acknowledgement. "
+            "Pass include_usage: true to add a usage object with "
+            "cost so far (total_cost_usd) and token totals, overall and per "
+            "model. Usage counts the session and the sub-agents it started; "
+            "total_cost_usd is null when the session is unpriced or the "
+            "server hides cost, and for some harnesses it is an estimate. "
+            "Global read — any "
             "session you can access. Pass session_id to target another "
             "session; omit it to describe your own. Metadata only — "
             "use sys_session_get_history for the conversation transcript."
@@ -719,7 +769,8 @@ class SysSessionGetInfoTool(Tool):
         Return the OpenAI-format tool schema.
 
         :returns: Dict with ``"type": "function"`` and a
-            ``"function"`` sub-dict; ``session_id`` is optional.
+            ``"function"`` sub-dict; ``session_id`` and ``include_usage``
+            are optional.
         """
         return {
             "type": "function",
@@ -737,6 +788,14 @@ class SysSessionGetInfoTool(Tool):
                                 "from sys_session_list or a prior "
                                 "sys_session_send handle. Omit to "
                                 "describe the calling session itself."
+                            ),
+                        },
+                        "include_usage": {
+                            "type": "boolean",
+                            "description": (
+                                "Also return the session's cost and token "
+                                "usage so far. Off by default because it sums "
+                                "usage over the session's sub-agents."
                             ),
                         },
                     },
@@ -764,8 +823,9 @@ class SysSessionShareTool(Tool):
     is shared, which is the common case ("share this session with X").
     ``user_id`` is the grantee's email, or (when ``allow_public``) the
     sentinel ``"__public__"`` for link access. ``level``
-    is ``"read"`` (default), ``"edit"``, or ``"manage"``; the server
-    caps public grants at its configured maximum (read by default, optionally edit).
+    is ``"read"`` (default), ``"comment"``, or ``"edit"``; the server
+    caps public grants at its configured maximum (read by default, optionally
+    edit) and never grants public comment access.
 
     Runner-dispatched: the runner proxies ``PUT
     /v1/sessions/{id}/permissions`` using its authenticated server
@@ -799,7 +859,7 @@ class SysSessionShareTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Share a session with another user by granting them access "
-            "(level 'read' default, 'edit', or 'manage'). Omit "
+            "(level 'read' default, 'comment', or 'edit'). Omit "
             "session_id to share the calling session itself, or pass it "
             "to share another session you manage. Requires manage-level "
             "access (the session owner has it)."
@@ -843,11 +903,14 @@ class SysSessionShareTool(Tool):
                         },
                         "level": {
                             "type": "string",
-                            "enum": ["read", "edit", "manage"],
+                            "enum": ["read", "comment", "edit"],
                             "description": (
                                 "Permission level to grant. Defaults to "
-                                "'read'. Public grants are capped at "
-                                "'read' regardless of this value."
+                                "'read'. 'comment' lets the grantee read "
+                                "and leave review comments without "
+                                "editing or messaging the agent. Public "
+                                "grants are capped at 'read' regardless "
+                                "of this value."
                             ),
                         },
                         "session_id": {
@@ -898,10 +961,12 @@ class SysSessionCreateTool(Tool):
       a fresh session-scoped agent.
 
     An optional ``message`` starts the session's first user turn;
-    an optional ``title`` labels the session.
+    an optional ``title`` labels the session. With ``agent_id``, an optional
+    ``workflow_id`` starts the session as a run of a saved workflow.
 
-    Returns a handle ``{conversation_id, agent_id, title, status}``. The
-    session runs asynchronously — use ``sys_session_get_history`` /
+    Returns a handle ``{conversation_id, agent_id, title, status}``, plus
+    ``project_id`` and ``project_name`` for an independent session. The session runs
+    asynchronously — use ``sys_session_get_history`` /
     ``sys_session_get_info`` to monitor it. Use ``sys_session_send`` for
     further child work and ``sys_session_message`` for independent sessions.
     """
@@ -934,19 +999,26 @@ class SysSessionCreateTool(Tool):
             "re-upload its bundle. Optionally queue an initial user "
             "message. By default the new session is a child of the caller. "
             "With agent_id, placement='same_host' creates a private independent session "
-            "on the caller's host/workspace; placement='managed' creates one on a new sandbox "
+            "on the caller's host/workspace; placement='host' uses your chosen host_id "
+            "and absolute workspace, optionally creating a git worktree. "
+            "placement='managed' creates one on a new sandbox "
             "using the server's configured default provider. These sessions are grouped as "
             "nested agents when enabled on the server; otherwise they appear at the top level. "
             "Managed creation requires a "
             "configured sandbox provider; use same_host for an existing connected host. "
             "These placements require orchestration enabled "
-            "and a sending session that is private or shared read-only, including its "
-            "side-chat source chain. "
+            "and a sending session you own, including its side-chat source chain; "
+            "sharing it does not block them. "
+            "project_name files an independent session in your project with that name, "
+            "or in a new one; the project's agent, workspace and git defaults don't apply. "
+            "A project_name other than this session's project makes a standalone "
+            "session there, not a nested agent. "
             "An independent worker's optional "
-            "first message must contain 1–8000 characters. "
+            f"first message must contain 1–{SESSION_MESSAGE_MAX_CHARS} characters. "
             "Independent sessions do not forward replies: "
             "read their status/history, and use sys_session_message for subsequent work. "
-            "Returns {conversation_id, agent_id, title, status}; the "
+            "Returns {conversation_id, agent_id, title, status}, plus project_id "
+            "and project_name for an independent session; the "
             "session runs asynchronously — monitor it with "
             "sys_session_get_history / sys_session_get_info or drive it "
             "with sys_session_send for children or sys_session_message for independent sessions."
@@ -972,11 +1044,42 @@ class SysSessionCreateTool(Tool):
                     "properties": {
                         "placement": {
                             "type": "string",
-                            "enum": ["child", "same_host", "managed"],
+                            "enum": ["child", "same_host", "host", "managed"],
                             "description": (
-                                "Default child; same_host or managed launches a private "
+                                "Default child; same_host, host or managed launches a private "
                                 "independent session (agent_id only), grouped in this family "
-                                "when nested agents are enabled."
+                                "when nested agents are enabled, unless project_name names "
+                                "another project."
+                            ),
+                        },
+                        "host_id": {
+                            "type": "string",
+                            "description": "Owned host ID; required for placement='host'.",
+                        },
+                        "workspace": {
+                            "type": "string",
+                            "description": (
+                                "Absolute path on the chosen host; required for placement='host'."
+                            ),
+                        },
+                        "git": {
+                            "type": "object",
+                            "description": (
+                                "For placement='host', create a new worktree from workspace."
+                            ),
+                            "properties": {
+                                "branch_name": {"type": "string", "minLength": 1},
+                                "base_branch": {"type": "string", "minLength": 1},
+                            },
+                            "required": ["branch_name"],
+                            "additionalProperties": False,
+                        },
+                        "project_id": {
+                            "type": "string",
+                            "description": (
+                                "Existing owned project ID for an independent session. "
+                                "Use project_id or project_name, not both. "
+                                "Project defaults do not apply."
                             ),
                         },
                         "sandbox_provider": {
@@ -1026,6 +1129,17 @@ class SysSessionCreateTool(Tool):
                                 "new session, e.g. 'auth refactor'."
                             ),
                         },
+                        "project_name": {
+                            "type": "string",
+                            "description": (
+                                "Optional project, by the name shown in the UI (not "
+                                "the project id), to file an independent session "
+                                "(same_host, host or managed) in: your existing project "
+                                "with this name, or a new one if you have none. "
+                                "A project other than this session's project gives a "
+                                "standalone session, not a nested agent."
+                            ),
+                        },
                         "message": {
                             "type": "string",
                             "description": (
@@ -1062,6 +1176,33 @@ class SysSessionCreateTool(Tool):
                                 "session, e.g. 'high'. Only for harnesses "
                                 "with effort plumbing; omit to use the "
                                 "agent's default."
+                            ),
+                        },
+                        "permission_mode": {
+                            "type": "string",
+                            "description": (
+                                "Optional permission mode for the new session, in its "
+                                "harness's vocabulary, e.g. Claude Code 'auto' or Codex "
+                                "'approve-for-me' (agent_id only). Modes that skip "
+                                "approval, such as 'bypassPermissions' or 'full-access', "
+                                "are refused. Omit it and a child of a Claude Code or "
+                                "Codex session starts in the closest match to that "
+                                "session's current mode, if the agent sets none; another "
+                                "session starts in your current mode when both run Claude "
+                                "Code or Codex and its agent sets none (a mode that skips "
+                                "approval only on your own host), else in the agent's "
+                                "default."
+                            ),
+                        },
+                        "workflow_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional ID of one of your saved workflows, from "
+                                "sys_workflow_list or sys_workflow_load (agent_id only). "
+                                "The session starts as a run of it, with the workflow's "
+                                "steps as its plan, and the workflow's page lists the run. "
+                                "Still give it a message asking it to run the workflow "
+                                "with the workflow skill."
                             ),
                         },
                     },
@@ -1204,7 +1345,11 @@ def _find_open_child_by_title(
         limit=1,
     )
     return next(
-        (c for c in children.data if not is_session_closed(c.labels, c.title)),
+        (
+            c
+            for c in children.data
+            if not is_session_closed(c.labels, c.title, conversation_id=c.id)
+        ),
         None,
     )
 
@@ -1294,8 +1439,8 @@ def _agent_title_from_conversation(child: Conversation) -> _AgentTitle:
             f"sub-agent conversation {child.id!r} has malformed title "
             f"{child.title!r} — expected '<agent>:<title>' format"
         )
-    sa_agent, _, remainder = child.title.partition(":")
-    sa_title, _, _closed_marker = remainder.partition(_CLOSED_TITLE_INFIX)
+    visible = title_without_closed_marker(child.title, conversation_id=child.id) or ""
+    sa_agent, _, sa_title = visible.partition(":")
     return _AgentTitle(agent=sa_agent, title=sa_title)
 
 
@@ -1723,6 +1868,76 @@ class SysSessionGetHistoryTool(Tool):
                 "title": labelled.title,
                 "items": items,
             }
+        )
+
+
+class SysSessionAnswerQuestionTool(Tool):
+    """Answer an informational question from a direct child, or pass it to the human."""
+
+    @classmethod
+    def name(cls) -> str:
+        return "sys_session_answer_question"
+
+    @classmethod
+    def description(cls) -> str:
+        return (
+            "Answer a direct child's pending question using the elicitation_id and generation "
+            "from its child_question inbox item. Pass action=answer and content keyed by question "
+            "id (Codex) or question text (Claude), or action=pass_up and a reason to leave it for "
+            "the human. Only informational questions are eligible, for 60 seconds. Permission "
+            "and safety approvals always require the human."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name(),
+                "description": self.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "conversation_id": {"type": "string"},
+                        "elicitation_id": {"type": "string"},
+                        "generation": {
+                            "type": "string",
+                            "description": "Copy from child_question to identify this question.",
+                        },
+                        "action": {"type": "string", "enum": ["answer", "pass_up"]},
+                        "content": {"type": "object", "additionalProperties": True},
+                        "reason": {"type": "string", "maxLength": 2000},
+                    },
+                    "required": ["conversation_id", "elicitation_id", "generation", "action"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+    def is_async(self, arguments: str | None = None) -> bool:
+        return True
+
+    async def dispatch_async(
+        self,
+        *,
+        parent_task_id: str,
+        parent_conversation_id: str,
+        agent_id: str,
+        agent_name: str,
+        arguments: str,
+        workspace_path: str | None,
+    ) -> str:
+        from omnigent.runtime import get_conversation_store
+        from omnigent.server.child_questions import answer_child_question
+
+        args = _parse_session_args(
+            arguments,
+            required=("conversation_id", "elicitation_id", "action"),
+            tool_name=self.name(),
+        )
+        if isinstance(args, str):
+            return args
+        return json.dumps(
+            await answer_child_question(parent_conversation_id, args, get_conversation_store())
         )
 
 
