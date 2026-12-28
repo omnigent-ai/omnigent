@@ -51,7 +51,11 @@ from omnigent.server.auth import (
     level_satisfies,
 )
 from omnigent.server.host_registry import HostRegistry
-from omnigent.server.routes.terminal_attach import create_terminal_attach_router
+from omnigent.server.routes.terminal_attach import (
+    _RunnerWSClosed,
+    _shuttle_ws_frames,
+    create_terminal_attach_router,
+)
 from omnigent.terminals import TerminalRegistry
 from omnigent.terminals.ws_common import WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_WRONG_REPLICA
 from tests._helpers.websocket import receive_json_before
@@ -833,6 +837,89 @@ async def test_attach_terminal_proxies_to_runner_ws_factory(app: FastAPI) -> Non
     (first_output,) = [row for row in rows if row["event_name"] == "terminal_attach_first_output"]
     assert first_output["session_id"] == "conv_ws"
     assert int(cast(dict[str, str], first_output["attributes"])["first_output_ms"]) >= 0
+
+
+@pytest.mark.parametrize("frame", [b"terminal output", "control output"])
+@pytest.mark.parametrize(
+    "send_error",
+    [
+        WebSocketDisconnect(1001),
+        RuntimeError('Cannot call "send" once a close message has been sent.'),
+        RuntimeError('Cannot call "send" after sending "websocket.close".'),
+        RuntimeError("Cannot call send once a response already completed."),
+    ],
+)
+async def test_browser_disconnect_while_forwarding_runner_output_ends_cleanly(
+    frame: bytes | str, send_error: Exception
+) -> None:
+    class BrowserSocket:
+        async def receive(self) -> dict[str, object]:
+            return await asyncio.Future()
+
+        async def send_bytes(self, data: bytes) -> None:
+            raise send_error
+
+        async def send_text(self, data: str) -> None:
+            raise send_error
+
+    class RunnerSocket:
+        async def recv(self) -> bytes | str:
+            return frame
+
+    first_output: list[bool] = []
+    side = await _shuttle_ws_frames(
+        cast(WebSocket, BrowserSocket()),
+        RunnerSocket(),
+        on_first_output=lambda: first_output.append(True),
+    )
+    assert side == "runner-to-client"
+    assert first_output == []
+
+
+async def test_unrelated_browser_send_failure_remains_a_relay_error() -> None:
+    class BrowserSocket:
+        async def receive(self) -> dict[str, object]:
+            return await asyncio.Future()
+
+        async def send_bytes(self, data: bytes) -> None:
+            raise RuntimeError("unexpected send failure")
+
+    class RunnerSocket:
+        async def recv(self) -> bytes:
+            return b"terminal output"
+
+    with pytest.raises(_RunnerWSClosed) as closed:
+        await _shuttle_ws_frames(cast(WebSocket, BrowserSocket()), RunnerSocket())
+    assert closed.value.side == "runner-to-client"
+    assert isinstance(closed.value.__cause__, RuntimeError)
+
+
+async def test_browser_disconnect_does_not_send_runner_failure_close(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_runner_ws_factory(_FakeRunnerWSFactory(_FakeRunnerWSConn()))
+
+    async def browser_disconnected(*args: object, **kwargs: object) -> str:
+        return "runner-to-client"
+
+    close_codes: list[int] = []
+    original_close = WebSocket.close
+
+    async def record_close(
+        websocket: WebSocket, *, code: int = 1000, reason: str | None = None
+    ) -> None:
+        close_codes.append(code)
+        await original_close(websocket, code=code, reason=reason)
+
+    monkeypatch.setattr(
+        "omnigent.server.routes.terminal_attach._shuttle_ws_frames", browser_disconnected
+    )
+    monkeypatch.setattr(WebSocket, "close", record_close)
+    with TestClient(app).websocket_connect(
+        "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+    ):
+        pass
+    assert close_codes == []
 
 
 async def test_attach_terminal_control_only_attach_logs_no_first_output(app: FastAPI) -> None:

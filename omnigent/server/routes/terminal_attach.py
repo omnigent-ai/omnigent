@@ -278,6 +278,8 @@ def create_terminal_attach_router(
                                 session_id, terminal_id, attach_started_at
                             ),
                         )
+                        close_code = None
+                        close_reason = "browser disconnected"
                         log_level = logging.INFO
             except _RunnerWSClosed as closed:
                 relay_side = closed.side
@@ -287,11 +289,12 @@ def create_terminal_attach_router(
             except Exception:  # noqa: BLE001
                 close_reason = "runner attach proxy failed"
             finally:
-                with contextlib.suppress(RuntimeError, WebSocketDisconnect):
-                    await websocket.close(
-                        code=close_code,
-                        reason=close_reason,
-                    )
+                if close_code is not None:
+                    with contextlib.suppress(RuntimeError, WebSocketDisconnect):
+                        await websocket.close(
+                            code=close_code,
+                            reason=close_reason,
+                        )
                 _logger.log(
                     log_level,
                     "terminal attach relay ended for session %s "
@@ -580,15 +583,30 @@ async def _shuttle_ws_frames(
         first_output_callback = on_first_output
         while True:
             msg = await runner_ws.recv()  # type: ignore[attr-defined]
-            if isinstance(msg, bytes | bytearray | memoryview):
-                data = bytes(msg)
-                await browser_ws.send_bytes(data)
-                # Binary frames carry pane output; text frames carry control JSON.
-                if data and first_output_callback is not None:
-                    first_output_callback()
-                    first_output_callback = None
-            else:
-                await browser_ws.send_text(msg)
+            data: bytes | None = None
+            try:
+                if isinstance(msg, bytes | bytearray | memoryview):
+                    data = bytes(msg)
+                    await browser_ws.send_bytes(data)
+                else:
+                    await browser_ws.send_text(msg)
+            except WebSocketDisconnect:
+                return
+            except RuntimeError as exc:
+                if any(
+                    message in str(exc)
+                    for message in (
+                        '"websocket.close"',
+                        "response already completed",
+                        "once a close message has been sent",
+                    )
+                ):
+                    return
+                raise
+            # Binary frames carry pane output; text frames carry control JSON.
+            if data and first_output_callback is not None:
+                first_output_callback()
+                first_output_callback = None
 
     tasks = {
         asyncio.create_task(_browser_to_runner()): "client-to-runner",
