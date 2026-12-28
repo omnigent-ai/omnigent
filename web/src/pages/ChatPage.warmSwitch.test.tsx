@@ -461,6 +461,15 @@ afterEach(() => {
 });
 
 describe("ChatPage warm switch", () => {
+  it("floats startup status above the composer without adding a layout row", async () => {
+    renderWarmComposer({ session: { createdAt: Date.now() / 1000 } });
+    const indicator = await screen.findByTestId("connecting-indicator");
+    expect(indicator.closest("form")).not.toBeNull();
+    expect(indicator.parentElement).toHaveClass("relative");
+    expect(indicator).toHaveClass("absolute", "bottom-full", "left-0", "pointer-events-none");
+    expect(indicator).toHaveAttribute("role", "status");
+  });
+
   it.each([
     ["claude-native", "claude-code-native-ui", "/example-skill check"],
     ["codex-native", "codex-native-ui", "$example-skill check"],
