@@ -1569,10 +1569,8 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     finally:
         sa.event.remove(engine, "before_cursor_execute", record_root_grant_read)
     assert _listed(raw_child) == {child}
-    # The project ACL adds one read of the root's grants each for Alice and the public.
-    assert len(grant_reads) == 3, grant_reads
+    assert len(grant_reads) == 1, grant_reads
     assert "LIMIT" in grant_reads[0], grant_reads
-    assert all("session_permissions.user_id = ?" in read for read in grant_reads[1:])
 
     enabled_owners = {ALICE if root_enabled else BOB}
 

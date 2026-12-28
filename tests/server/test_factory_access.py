@@ -36,6 +36,7 @@ from omnigent.server.auth import (
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
 from omnigent.server.routes._auth_helpers import require_access_and_level_sync
+from omnigent.server.routes.sessions import routes_core
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.server.session_sharing import project_policy_read_scope
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -191,6 +192,15 @@ def _factory_for(users: set[str], features: str = "") -> FeatureFlags:
 async def _level(client: httpx.AsyncClient, session_id: str) -> int | None:
     response = await client.get(f"/v1/sessions/{session_id}", headers=AS_BOB)
     return response.json()["permission_level"] if response.status_code == 200 else None
+
+
+def _set_times(db_uri: str, times: dict[str, int], *columns: str) -> None:
+    """Set *columns*, both times by default, of each session in *times* to its time."""
+    columns = columns or ("created_at", "updated_at")
+    with get_or_create_engine(db_uri).begin() as conn:
+        for session_id, time in times.items():
+            update = sa.update(SqlConversation).where(SqlConversation.id == session_id)
+            conn.execute(update.values(dict.fromkeys(columns, time)))
 
 
 @pytest.mark.asyncio
@@ -437,15 +447,8 @@ async def test_session_list_private_cursor_crosses_revoked_page(
         for session_id in (first, hidden, sub.id, last):
             permissions.grant(BOB, session_id, LEVEL_READ)
         _shares(db_uri, project_id, None)
-        # Give the generated sessions distinct sort positions.
-        with get_or_create_engine(db_uri).begin() as conn:
-            for index, session_id in enumerate((first, hidden, sub.id, last), 1):
-                created = index if order == "asc" else 5 - index
-                conn.execute(
-                    sa.update(SqlConversation)
-                    .where(SqlConversation.id == session_id)
-                    .values(created_at=created, updated_at=created)
-                )
+        rows = (first, hidden, sub.id, last) if order == "asc" else (last, sub.id, hidden, first)
+        _set_times(db_uri, dict(zip(rows, range(1, 5), strict=True)))
         base = {"visibility": "shared", "order": order, "sort_by": sort_by, "kind": "any"}
         params = {**base, "limit": 1}
         page = (await client.get("/v1/sessions", params=params, headers=AS_BOB)).json()
@@ -463,19 +466,18 @@ async def test_session_list_private_cursor_crosses_revoked_page(
         assert [row["id"] for row in next_page.json()["data"]] == [last]
         assert reads == {"conversations": [1, 1] if caller_on else [1, 1, 1], "projects": [1]}
         flipped = "desc" if order == "asc" else "asc"
-        # The resolver refuses the cursor to another user, or for another query.
-        for headers, query in ((AS_ALICE, params), (AS_BOB, {**params, "order": flipped})):
+        backward = {**base, "limit": 1, "before": denied["first_id"]}
+        # The resolver refuses either cursor to another user, or for another query.
+        for headers, query in (
+            (AS_ALICE, params),
+            (AS_BOB, {**params, "order": flipped}),
+            (AS_BOB, {**backward, "order": flipped}),
+        ):
             refused = await client.get("/v1/sessions", params=query, headers=headers)
             assert refused.status_code == 400
             assert refused.json()["error"]["code"] == "stale_cursor"
         # Only a private cursor pages backward; a plain id keeps prefix semantics.
         assert len(denied["first_id"]) == 32
-        backward = {**base, "limit": 1, "before": denied["first_id"]}
-        refused = await client.get(
-            "/v1/sessions", params={**backward, "order": flipped}, headers=AS_BOB
-        )
-        assert refused.status_code == 400
-        assert refused.json()["error"]["code"] == "stale_cursor"
         previous = await client.get("/v1/sessions", params=backward, headers=AS_BOB)
         assert [row["id"] for row in previous.json()["data"]] == [first]
         permissions.revoke(BOB, hidden)
@@ -518,13 +520,7 @@ async def test_side_chat_cursor_only_hidden_by_live_owner_policy(
         if owner_enabled:
             permissions.grant(BOB, sibling.id, LEVEL_READ)
         _shares(db_uri, project, None)
-        with get_or_create_engine(db_uri).begin() as conn:
-            for position, session_id in enumerate((root, child.id, sibling.id), 1):
-                conn.execute(
-                    sa.update(SqlConversation)
-                    .where(SqlConversation.id == session_id)
-                    .values(created_at=position)
-                )
+        _set_times(db_uri, {root: 1, child.id: 2, sibling.id: 3}, "created_at")
         query = {"after": root, "order": "asc", "sort_by": "created_at", "kind": "any", "limit": 1}
         provider.calls.clear()
         with (
@@ -541,11 +537,20 @@ async def test_side_chat_cursor_only_hidden_by_live_owner_policy(
         if owner_enabled:
             assert child.id not in response.text and sibling.id not in response.text
             assert any(map(is_write_statement, statements))
-            # The boundary and the sibling's batch share one read of the root, its project and
-            # each grantee's grants; the rest are main's cursor and page reads.
+            # The boundary and the sibling's batch share one read of the root and its project;
+            # with Bob's flag on, his cursor snapshot holds the root's grants, else each is read.
             asked = [name for name, _ in provider.calls].count("session_levels")
             counts = [len(found) for found in reads.values()]
-            assert (counts, asked) == ([3, 1, 4 + (not caller_enabled)], 1)
+            assert (counts, asked) == ([3, 1, 1 if caller_enabled else 5], 1)
+            # A page of only the denied side chat gives a cursor its next page accepts.
+            later = _seed_session(db_uri, ALICE)
+            permissions.grant(BOB, later, LEVEL_READ)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(routes_core, "_SIDE_CHAT_PAGE_REREADS", 0)
+                page = (await client.get("/v1/sessions", params=query, headers=AS_BOB)).json()
+            query.update(after=page["last_id"], limit=2)
+            page = (await client.get("/v1/sessions", params=query, headers=AS_BOB)).json()
+            assert [row["id"] for row in page["data"]] == [later]
         else:
             assert result["last_id"] == child.id
             assert not any(map(is_write_statement, statements))
@@ -562,12 +567,7 @@ async def test_session_list_before_preserves_order_with_tied_times(
     session_ids = [_seed_session(db_uri, ALICE) for _ in range(6)]
     for session_id in session_ids:
         permissions.grant(BOB, session_id, LEVEL_READ)
-    with get_or_create_engine(db_uri).begin() as conn:
-        conn.execute(
-            sa.update(SqlConversation)
-            .where(SqlConversation.id.in_(session_ids))
-            .values(created_at=100, updated_at=100)
-        )
+    _set_times(db_uri, dict.fromkeys(session_ids, 100))
     async with _client(app) as client:
         params = {"visibility": "shared", "order": order, "sort_by": sort_by}
         full = (await client.get("/v1/sessions", params=params, headers=AS_BOB)).json()["data"]
@@ -681,9 +681,10 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
         # Both decisions share one read of the missing roots and of their project.
         assert sorted(root_rows) == sorted(batches(len(root_ids)))
         assert project_reads == [1]
-        # Bob's own flag adds one bounded owner read for each of the page's two boundary roots.
+        # Bob's own flag reads the two boundary roots' bounded owner snapshots, not their grants.
         boundary_reads = [1, 1] if caller_on else []
-        assert sorted(grant_reads) == sorted(batches(len(root_ids)) * 3 + boundary_reads)
+        fetched = batches(len(root_ids) - len(boundary_reads)) * 3
+        assert sorted(grant_reads) == sorted(fetched + boundary_reads)
 
     watched = child_ids[:250]
     with (

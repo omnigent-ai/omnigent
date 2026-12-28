@@ -504,6 +504,7 @@ class _ProjectAclReads:
     loaded: dict[str, Conversation | None] = dataclasses.field(default_factory=dict)
     projects: ProjectPolicyReads = dataclasses.field(default_factory=ProjectPolicyReads)
     grants: dict[str, list[SessionPermission]] = dataclasses.field(default_factory=dict)
+    snapshots: dict[str, list[SessionPermission]] = dataclasses.field(default_factory=dict)
     levels: dict[str, int | None] = dataclasses.field(default_factory=dict)
 
 
@@ -600,7 +601,8 @@ def _project_acl_levels(
         if (root := roots.get(conv.id)) is not None and root.project_id in enabled_projects
     }
     governing_roots = {root.id: root for root in governed.values()}
-    perms_by_conv.update({**reads.grants, **perms_by_conv})
+    cached = {key: value for key, value in reads.snapshots.items() if key in governing_roots}
+    perms_by_conv.update({**cached, **reads.grants, **perms_by_conv})
     missing_grants = [root_id for root_id in governing_roots if root_id not in perms_by_conv]
     grantee_roots = {user_id: missing_grants, RESERVED_USER_PUBLIC: missing_grants}
     for root_id in missing_grants:
@@ -4466,12 +4468,14 @@ def register_core_routes(
                     else False
                 )
                 denied_side_boundaries: set[str] = set()
+                policy_hidden: set[str] = set()
 
                 def _acl_levels(
                     rows: Sequence[Conversation], grants: dict[str, list[SessionPermission]]
                 ) -> tuple[set[str], dict[str, int]]:
                     if permission_store is None:
                         return set(), {}
+                    acl_reads.snapshots.update(_cached_root_grants(list(owners)))
                     return _project_acl_levels(
                         user_id,
                         rows,
@@ -4517,9 +4521,8 @@ def register_core_routes(
                         )
                         is None
                     }
-                    live_boundary_ids.update(denied_side_boundaries)
+                    policy_hidden.update(denied_side_boundaries)
                 batches: list[_SessionBatchReads] = []
-                policy_hidden: set[str] = set()
                 # Expanded families can contain many more rows than the source page.
                 for list_batch in batched(page.data, _SESSION_LIST_BATCH_SIZE):
                     # list_conversations may return rows with agent_id=None for
@@ -4587,7 +4590,7 @@ def register_core_routes(
                             pull_request_summaries=_pull_request_summaries_sync(conv_ids),
                         )
                     )
-                # A boundary row a live project ACL hid gets a private cursor like any other.
+                # A boundary row policy hid or denied gets a private cursor bound to this query.
                 boundary_id = page_boundary["id"] if page_boundary else None
                 if hidden_boundaries := policy_hidden & {page.first_id, page.last_id, boundary_id}:
                     live_boundary_ids.update(hidden_boundaries)
