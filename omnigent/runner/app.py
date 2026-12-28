@@ -243,6 +243,7 @@ from omnigent.runner.subagent_work import (
     _deliver_subagent_completion,
     _format_async_result_wake_notice,
     _format_subagent_wake_notice,
+    _message_send_holds,
     _post_subagent_wake,
     _session_inboxes_ref,
     _session_status_to_task_status,
@@ -256,6 +257,7 @@ from omnigent.runner.subagent_work import (
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     get_subagent_work,
+    hold_dropped_turn_report,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
     mark_subagent_work_started,
@@ -2666,13 +2668,6 @@ def create_runner_app(
                     event_body.get("blocked_on"),
                     inferred=event_body.get("inferred"),
                 )
-                # A child this runner runs reports its turns only here; a native child's
-                # own edges keep its start evidence instead.
-                if session_id in _child_session_parents and not _is_native_harness(session_id):
-                    if _status_value in ("running", "waiting"):
-                        note_subagent_child_start_reported(session_id)
-                    elif _status_value in ("idle", "failed"):
-                        note_subagent_child_turn_settled(session_id)
         _fan_out_child_delta_to_parent(session_id, event_body)
 
     def _child_preview_from_status(
@@ -7216,6 +7211,21 @@ def create_runner_app(
         )
         if ack.entry is not None and ack.delivered_now:
             _schedule_subagent_wake(ack.entry)
+        elif only_if_work_id is None and child_session_id in _message_send_holds:
+            # A message send to this child is in flight: it delivers this as its reply.
+            hold_dropped_turn_report(
+                child_session_id,
+                ack,
+                status=status,
+                replay=functools.partial(
+                    _mark_subagent_terminal_and_wake,
+                    child_session_id,
+                    status=status,
+                    output=output,
+                    confirmed_completion=confirmed_completion,
+                    confirmed_cancellation=confirmed_cancellation,
+                ),
+            )
         return ack
 
     # Seam for the entrypoint's launch reaper (and tests): terminal delivery

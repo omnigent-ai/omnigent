@@ -1,6 +1,5 @@
 """Adapt peer messages to the existing session event API."""
 
-import dataclasses
 import json
 from typing import Any, Literal
 
@@ -88,24 +87,14 @@ def _failed_send(error: str, delivery: _Delivery, **fields: str) -> str:
     return json.dumps({"error": error, "delivery": delivery, **fields})
 
 
-@dataclasses.dataclass(frozen=True)
-class CheckedMessage:
-    """A peer message that passed every check this runner makes without the server."""
-
-    target: str
-    alias: bool
-    message: str
-    client: httpx.AsyncClient
-    source_id: str
-
-
-def check_message(
+async def execute_message_tool(
     args: dict[str, Any], client: httpx.AsyncClient | None, source_id: str | None
-) -> CheckedMessage | str:
+) -> str:
     """
-    Validate a send of ``args["message"]`` to ``args["session_id"]`` without a request.
+    Send ``args["message"]`` to session ``args["session_id"]`` as session ``source_id``.
 
-    :returns: The checked message, or the refusal JSON for a send nothing could queue.
+    :returns: The server's acknowledgement JSON (a boolean ``queued``) when it accepted
+        the message, else an ``error`` with ``delivery`` saying whether it may be queued.
     """
     raw_target = args.get("session_id")
     alias = isinstance(raw_target, str) and raw_target.strip() in SESSION_MESSAGE_ROUTER_ALIASES
@@ -126,32 +115,7 @@ def check_message(
         return _failed_send("Session messaging requires an authenticated runner", "refused")
     if not peer_session_messaging_enabled():
         return _failed_send("Messaging other sessions is disabled on this runner", "refused")
-    return CheckedMessage(target, alias, message, client, source_id)
 
-
-async def execute_message_tool(
-    args: dict[str, Any], client: httpx.AsyncClient | None, source_id: str | None
-) -> str:
-    """
-    Send ``args["message"]`` to session ``args["session_id"]`` as session ``source_id``.
-
-    :returns: The server's acknowledgement JSON (a boolean ``queued``) when it accepted
-        the message, else an ``error`` with ``delivery`` saying whether it may be queued.
-    """
-    checked = check_message(args, client, source_id)
-    if isinstance(checked, str):
-        return checked
-    return await send_checked_message(checked)
-
-
-async def send_checked_message(checked: CheckedMessage) -> str:
-    """
-    Send a message that passed :func:`check_message`.
-
-    :returns: As :func:`execute_message_tool`.
-    """
-    target, alias, message = checked.target, checked.alias, checked.message
-    client, source_id = checked.client, checked.source_id
     last_refusal: list[httpx.HTTPStatusError] = []
     refusal_is_final = False
 

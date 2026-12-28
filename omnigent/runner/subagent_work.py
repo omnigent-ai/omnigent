@@ -232,9 +232,6 @@ class _SubagentWorkEntry:
     :param awaiting_child_start_since: Unix timestamp when runner delivery
         finalization first recorded a validated native receipt, or ``None``
         when no turn-start report is awaited.
-    :param unconfirmed_message_sends: ``sys_session_message`` sends that opened or
-        joined this dispatch and are still unanswered; reset to 0 once one may have
-        been queued. A refusal drops the dispatch only when it was the last one.
     """
 
     parent_session_id: str
@@ -256,7 +253,6 @@ class _SubagentWorkEntry:
     child_start_response_id: str | None = None
     awaiting_child_start_since: float | None = None
     native_acceptance: NativeTurnAcceptance | None = None
-    unconfirmed_message_sends: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -384,6 +380,58 @@ def in_flight_send_lock(child_session_id: str) -> asyncio.Lock:
         lock = asyncio.Lock()
         _in_flight_send_locks[child_session_id] = lock
     return lock
+
+
+@dataclasses.dataclass(eq=False)
+class MessageSendHold:
+    """
+    A ``sys_session_message`` send to an own child whose answer is pending.
+
+    :param start_work_id: The child's dispatch when the send began, if any.
+    :param status: Terminal status of the held report, if one arrived.
+    :param replay: Re-delivers the held report once a dispatch can take it.
+    """
+
+    start_work_id: str | None
+    status: str | None = None
+    replay: Callable[[], object] | None = None
+
+
+# In memory only, and ended by the send that began it, so it needs no teardown.
+_message_send_holds: dict[str, list[MessageSendHold]] = {}
+
+
+def begin_message_send_hold(child_session_id: str) -> MessageSendHold:
+    """Start holding the child's dropped turn reports for a message send in flight."""
+    entry = _subagent_work_by_child.get(child_session_id)
+    hold = MessageSendHold(start_work_id=entry.work_id if entry is not None else None)
+    _message_send_holds.setdefault(child_session_id, []).append(hold)
+    return hold
+
+
+def end_message_send_hold(child_session_id: str, hold: MessageSendHold) -> None:
+    """Stop holding reports for one send; a report still held stays dropped."""
+    holds = _message_send_holds.get(child_session_id, [])
+    if hold in holds:
+        holds.remove(hold)
+    if not holds:
+        _message_send_holds.pop(child_session_id, None)
+
+
+def hold_dropped_turn_report(
+    child_session_id: str, ack: _SubagentDeliveryAck, *, status: str, replay: Callable[[], object]
+) -> None:
+    """Keep a report the registry dropped for the first message send to the child in flight."""
+    if ack.delivered_now or ack.reason not in (
+        _SUBAGENT_DELIVERY_UNTRACKED,
+        _SUBAGENT_DELIVERY_ALREADY_DELIVERED,
+    ):
+        return
+    for hold in _message_send_holds.get(child_session_id, ()):
+        # ``failed`` outranks a held ``completed``, as on a live entry.
+        if hold.replay is None or (hold.status == "completed" and status == "failed"):
+            hold.status, hold.replay = status, replay
+            return
 
 
 def register_subagent_work(

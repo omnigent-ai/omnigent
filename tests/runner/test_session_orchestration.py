@@ -303,8 +303,8 @@ async def test_runner_disabled_message_never_contacts_server(monkeypatch, own_ch
 
 
 @pytest.mark.asyncio
-async def test_cancelled_message_to_own_child_is_not_left_unanswered():
-    """A send cancelled mid-post may have been queued, so its dispatch counts no pending send."""
+async def test_cancelled_message_to_own_child_ends_its_hold():
+    """A send cancelled mid-post holds no later report and tracks no turn, as on the peer path."""
     from omnigent.runner import subagent_work
 
     child_id = uuid4().hex
@@ -339,8 +339,8 @@ async def test_cancelled_message_to_own_child_is_not_left_unanswered():
             send.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await send
-        entry = subagent_work.get_subagent_work(child_id)
-        assert entry is not None and entry.unconfirmed_message_sends == 0
+        assert child_id not in subagent_work._message_send_holds
+        assert subagent_work.get_subagent_work(child_id) is None
     finally:
         subagent_work.unregister_subagent_work(child_id)
         subagent_work.unregister_child_session(child_id)
