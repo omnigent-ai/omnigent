@@ -1767,10 +1767,11 @@ describe("agent suggestions", () => {
       fireEvent.click(screen.getByRole("button", { name: "Hold off" }));
 
       await waitFor(() =>
-        expect(update).toHaveBeenCalledWith("sug_1", {
-          resolution: "action_taken",
-          resolutionAction: 1,
-        }),
+        expect(update).toHaveBeenCalledWith(
+          "sug_1",
+          { resolution: "action_taken", resolutionAction: 1 },
+          { onError: expect.any(Function) },
+        ),
       );
       expect(sessionsApi.postEvent).toHaveBeenCalledOnce();
       expect(sessionsApi.postEvent).toHaveBeenCalledWith(
@@ -1838,6 +1839,29 @@ describe("agent suggestions", () => {
       await waitFor(() => expect(update).toHaveBeenCalledOnce());
       const [first, second] = vi.mocked(sessionsApi.postEvent).mock.calls;
       expect(second![1]).toEqual(first![1]);
+    });
+
+    it("never resends a delivered reply when closing the item fails", async () => {
+      const toasts = toastsDuringTest();
+      const update = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+      stub({ items: [replyItem()], update });
+      renderPage();
+      openCard();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent("Your reply was sent, but");
+      expect(update.mock.calls[0]![2]).toEqual({ onError: expect.any(Function) });
+      // The other reply can't go out by accident; Dismiss still works.
+      expect(screen.getByRole("button", { name: "Hold off" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Dismiss" })).toBeEnabled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+      expect(update.mock.calls[1]![1]).toEqual({ resolution: "action_taken", resolutionAction: 0 });
+      await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      expect(sessionsApi.postEvent).toHaveBeenCalledOnce();
+      expect(toasts.filter((text) => text === "Sent to the source session")).toHaveLength(1);
     });
 
     it("sends a different action under a new stable id after a failure", async () => {

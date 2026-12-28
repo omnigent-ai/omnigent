@@ -151,6 +151,8 @@ const REPLY_HOST_OFFLINE_MESSAGE =
   "The host for that session is still offline, so the reply can’t be sent yet. Try again once it reconnects.";
 const REPLY_SANDBOX_STARTING_MESSAGE =
   "That session's sandbox is still starting, so the reply can’t be sent yet. Try again shortly.";
+const REPLY_SENT_NOT_CLOSED_MESSAGE =
+  "Your reply was sent, but this item couldn’t be closed. Click the button again to retry closing it, or dismiss it.";
 const REPLY_SESSION_UNAVAILABLE_MESSAGE =
   "That session was deleted or you can no longer reply to it. Dismiss this item or open a new session instead.";
 
@@ -161,7 +163,9 @@ type ResumeStatus =
 /** Per-suggestion reply state; absent means idle. A retry of the same action reuses `retryStableId`. */
 type ReplyStatus =
   | { state: "sending"; index: number }
-  | { state: "failed"; index: number; message: string; retryStableId: string };
+  | { state: "failed"; index: number; message: string; retryStableId: string }
+  // The message was delivered but closing the item failed: never send it again.
+  | { state: "delivered"; index: number; message: string };
 
 type SendOutcome = { ok: true } | { ok: false; message: string };
 
@@ -640,6 +644,11 @@ export function InboxPage() {
     const action = item.actions[index];
     if (!action || replyInFlight.current.has(item.id)) return;
     const previous = replyStatuses[item.id];
+    // Delivered but not closed: only the same action's close is retried; nothing is sent.
+    if (previous?.state === "delivered") {
+      if (previous.index === index) closeDeliveredReply(item, index);
+      return;
+    }
     // The same text may reuse a failed send's id; a different action is a different message.
     const stableId =
       previous?.state === "failed" && previous.index === index
@@ -660,11 +669,34 @@ export function InboxPage() {
         }));
         return;
       }
-      setReplyStatuses(({ [item.id]: _status, ...rest }) => rest);
-      void proactiveInbox.update(item.id, { resolution: "action_taken", resolutionAction: index });
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });
       showToast(`Sent to ${sessionTitle}`);
+      closeDeliveredReply(item, index);
     });
+  };
+  /** Resolve an item whose reply was accepted; on failure, remember the delivery. */
+  const closeDeliveredReply = (item: Suggestion, index: number) => {
+    replyInFlight.current.add(item.id);
+    setReplyStatuses((prev) => ({ ...prev, [item.id]: { state: "sending", index } }));
+    void proactiveInbox
+      .update(
+        item.id,
+        { resolution: "action_taken", resolutionAction: index },
+        // The card says so below, so the generic toast would only repeat it.
+        { onError: () => {} },
+      )
+      .then((closed) => {
+        replyInFlight.current.delete(item.id);
+        setReplyStatuses((prev) => {
+          const { [item.id]: _status, ...rest } = prev;
+          return closed
+            ? rest
+            : {
+                ...rest,
+                [item.id]: { state: "delivered", index, message: REPLY_SENT_NOT_CLOSED_MESSAGE },
+              };
+        });
+      });
   };
   const rowsById = new Map(allRows.map((row) => [row.id, row]));
   const renderEntry = (entry: InboxEntry) => {
@@ -736,7 +768,7 @@ export function InboxPage() {
           {replyActions.length > 0 && (
             <SuggestionReplies itemId={item.id} sessionTitle={sourceTitle} replies={replyActions} />
           )}
-          {replyStatus?.state === "failed" && (
+          {(replyStatus?.state === "failed" || replyStatus?.state === "delivered") && (
             <p role="alert" className="text-sm text-status-red">
               {replyStatus.message}
             </p>
@@ -791,7 +823,9 @@ export function InboxPage() {
                 size="xs"
                 className={index === 0 ? PRIMARY_ACTION : OUTLINE_ACTION}
                 variant={index === 0 ? undefined : "outline"}
-                disabled={replying}
+                disabled={
+                  replying || (replyStatus?.state === "delivered" && replyStatus.index !== index)
+                }
                 aria-describedby={
                   repliesToSourceSession(action, fromAdvisor)
                     ? replyPromptId(item.id, index)
