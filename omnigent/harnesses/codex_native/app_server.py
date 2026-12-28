@@ -25,6 +25,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, TypeAlias, cast
@@ -193,6 +194,10 @@ _POLICY_HOOK_TIMEOUT_SECONDS = 86400
 # ``hook_trust_status``). Anything else means the hook is silently
 # skipped — which for a policy gate is a fail-open we must reject.
 _TRUSTED_HOOK_STATUSES = frozenset({"trusted", "managed"})
+# Value of ``hooks/list``'s per-hook ``source`` for hooks a plugin supplies. The
+# other values Codex reports are "user" and "project". Older Codex omits the
+# field, so such hooks are never classed as plugin hooks.
+_PLUGIN_HOOK_SOURCE = "plugin"
 # Minimum codex CLI version whose ``hooks/list`` returns the
 # ``currentHash`` / ``trustStatus`` fields the trust handshake needs.
 # Below this codex never exposes those fields, so the policy hook can
@@ -3330,16 +3335,7 @@ class CodexNativeAppServer:
         """
         owns_client = client is None
         if client is None:
-            if self.listen_url and self.listen_url.startswith("ws://"):
-                client = CodexAppServerClient(
-                    ws_url=self.listen_url,
-                    client_name="omnigent-policy-trust",
-                )
-            else:
-                client = CodexAppServerClient(
-                    self.socket_path,
-                    client_name="omnigent-policy-trust",
-                )
+            client = self._transient_trust_client()
         try:
             if owns_client:
                 await client.connect()
@@ -3386,6 +3382,48 @@ class CodexNativeAppServer:
         finally:
             if owns_client:
                 await client.close()
+
+    def _transient_trust_client(self) -> CodexAppServerClient:
+        """
+        Return an unconnected client for this app-server's listener.
+
+        ``--listen`` may be a loopback websocket (host runner) or a unix socket
+        (local CLI); both transports are handled.
+        """
+        if self.listen_url and self.listen_url.startswith("ws://"):
+            return CodexAppServerClient(
+                ws_url=self.listen_url,
+                client_name="omnigent-policy-trust",
+            )
+        return CodexAppServerClient(
+            self.socket_path,
+            client_name="omnigent-policy-trust",
+        )
+
+    async def retrust_plugin_hooks(self, review_hook_count: int | None) -> list[str] | None:
+        """
+        Re-run trust for plugin hooks that appeared after startup.
+
+        A plugin refresh can add hooks after the startup pass, and Codex then
+        raises its review screen. The hook-review mirror calls this before it
+        posts a card. Only plugin-sourced hooks are trusted; see
+        :func:`trust_plugin_codex_hooks`. It opens a transient client, as
+        :meth:`_trust_policy_hooks` does for direct callers.
+
+        :param review_hook_count: How many hooks Codex's review counts, or ``None``.
+        :returns: Keys of hooks still untrusted, from any source; empty when every
+            hook is trusted; ``None`` when the listing can't account for the review.
+        :raises Exception: If the app-server cannot be reached or the trust
+            write fails; the caller decides the fallback.
+        """
+        client = self._transient_trust_client()
+        try:
+            await client.connect()
+            return await trust_plugin_codex_hooks(
+                client.request, cwd=str(self.cwd), review_hook_count=review_hook_count
+            )
+        finally:
+            await client.close()
 
     def _codex_config_error_hint(self) -> str:
         """
@@ -3906,6 +3944,18 @@ def _our_hooks_from_list(listed: _JsonObject, cwd: str, module: str | None) -> l
     :returns: The matching hook metadata dicts (possibly empty), each
         with ``key``, ``currentHash``, ``trustStatus``.
     """
+    hooks = _listed_cwd_hooks(listed, cwd) or []
+    return [hook for hook in hooks if module is None or module in str(hook.get("command", ""))]
+
+
+def _listed_cwd_hooks(listed: _JsonObject, cwd: str) -> list[_JsonObject] | None:
+    """
+    The hooks a ``hooks/list`` response reports for *cwd*.
+
+    :param listed: Parsed ``hooks/list`` response envelope.
+    :param cwd: The cwd whose hook set to read, e.g. ``"/home/user/repo"``.
+    :returns: The hook metadata dicts, or ``None`` when the response has no entry for *cwd*.
+    """
     result = _string_object_dict(listed.get("result"))
     if result is None:
         result = listed
@@ -3915,12 +3965,9 @@ def _our_hooks_from_list(listed: _JsonObject, cwd: str, module: str | None) -> l
         if entry is not None and entry.get("cwd") == cwd:
             hooks = _object_list(entry.get("hooks")) or []
             return [
-                hook
-                for raw_hook in hooks
-                if (hook := _string_object_dict(raw_hook)) is not None
-                and (module is None or module in str(hook.get("command", "")))
+                hook for raw_hook in hooks if (hook := _string_object_dict(raw_hook)) is not None
             ]
-    return []
+    return None
 
 
 def _our_policy_hooks_from_list(listed: _JsonObject, cwd: str) -> list[_JsonObject]:
@@ -4151,6 +4198,56 @@ async def trust_all_codex_hooks(request: CodexRequestFn, *, cwd: str) -> list[st
         return [str(h.get("key")) for h in still_untrusted]
     _logger.info("codex hook trust-all: trusted %d hook(s) for cwd %s", len(untrusted), cwd)
     return []
+
+
+async def trust_plugin_codex_hooks(
+    request: CodexRequestFn, *, cwd: str, review_hook_count: int | None
+) -> list[str] | None:
+    """
+    Persist trust for untrusted plugin hooks only, for a review raised mid-session.
+
+    A plugin refresh can list new hooks after the startup trust pass, and Codex
+    then raises its review. Only hooks whose ``hooks/list`` ``source`` is
+    ``"plugin"`` are trusted here. User, project and agent-written hooks stay
+    untrusted, so the review still asks about them.
+
+    :param request: Bound app-server JSON-RPC request coroutine, e.g.
+        ``client.request``.
+    :param cwd: The session cwd the hooks are scoped to, e.g.
+        ``"/home/user/repo"``.
+    :param review_hook_count: How many hooks Codex's review counts, e.g. ``2``;
+        ``None`` when the screen shows no count.
+    :returns: Keys of hooks still untrusted afterwards, from any source; empty when this
+        pass trusted plugin hooks and nothing is left. ``None`` when the listing's untrusted
+        hooks for *cwd* can't account for every hook the review counts, or one has no
+        key; nothing is written.
+    :raises RuntimeError: When the listing after the trust write has no hooks for *cwd*,
+        or no longer lists a hook that was untrusted before it.
+    """
+    all_hooks = _listed_cwd_hooks(await request("hooks/list", {"cwds": [cwd]}), cwd) or []
+    untrusted = [h for h in all_hooks if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES]
+    if not untrusted or review_hook_count is None or review_hook_count > len(untrusted):
+        # Closing the review would leave hooks this listing doesn't show unasked.
+        return None
+    if any(not h.get("key") for h in untrusted):
+        # A keyless hook can't be found again in the re-list.
+        return None
+    plugin_untrusted = [h for h in untrusted if h.get("source") == _PLUGIN_HOOK_SOURCE]
+    if not plugin_untrusted:
+        return [str(h.get("key")) for h in untrusted]
+    await _persist_hook_trust(request, plugin_untrusted)
+    relisted = _listed_cwd_hooks(await request("hooks/list", {"cwds": [cwd]}), cwd)
+    if not relisted:
+        raise RuntimeError(f"hooks/list lists no hooks for {cwd} after the plugin trust write")
+    if not {str(h.get("key")) for h in untrusted} <= {str(h.get("key")) for h in relisted}:
+        # A hook the review counts dropped out of the re-list, so its trust is unknown.
+        raise RuntimeError(f"hooks/list dropped a reviewed hook for {cwd} after the trust write")
+    _logger.info(
+        "codex plugin hook trust: trusted %d hook(s) for cwd %s", len(plugin_untrusted), cwd
+    )
+    return [
+        str(h.get("key")) for h in relisted if h.get("trustStatus") not in _TRUSTED_HOOK_STATUSES
+    ]
 
 
 async def trust_native_policy_hooks(client: CodexAppServerClient, *, cwd: str) -> None:
@@ -4459,8 +4556,60 @@ def databricks_profile_codex_models(profile: str) -> DatabricksCodexModelListing
     return _databricks_servable_codex_models(host.rstrip("/"), profile)
 
 
+class _LaunchListings:
+    """One launch's workspace listings by ``(host, profile)``; unused once the launch ends."""
+
+    def __init__(self) -> None:
+        self.open = True
+        self.by_workspace: dict[tuple[str, str], DatabricksCodexModelListing] = {}
+
+
+_launch_listings: ContextVar[_LaunchListings | None] = ContextVar(
+    "codex_launch_listings", default=None
+)
+
+
+@contextlib.contextmanager
+def codex_launch_listing_scope() -> Iterator[None]:
+    """
+    Ask each Databricks workspace for its model list at most once during one launch.
+
+    Inside the scope, every listing of the same host and profile reuses the first
+    answer, including an empty one. Nothing outlives the scope, so the next launch
+    asks the workspace again. A scope opened inside an open one shares it.
+    """
+    current = _launch_listings.get()
+    if current is not None and current.open:
+        yield
+        return
+    listings = _LaunchListings()
+    token = _launch_listings.set(listings)
+    try:
+        yield
+    finally:
+        listings.open = False
+        listings.by_workspace.clear()
+        _launch_listings.reset(token)
+
+
 def _databricks_servable_codex_models(host: str, profile: str) -> DatabricksCodexModelListing:
-    """List codex-servable ids in Codex's preference order; empty when no listing reads."""
+    """List codex-servable ids in Codex's preference order; empty when no listing reads.
+
+    Inside :func:`codex_launch_listing_scope`, a workspace already listed returns its answer.
+    """
+    listings = _launch_listings.get()
+    if listings is not None and listings.open:
+        known = listings.by_workspace.get((host, profile))
+        if known is not None:
+            return known
+    listing = _ordered_servable_codex_models(host, profile)
+    if listings is not None and listings.open:
+        listings.by_workspace[(host, profile)] = listing
+    return listing
+
+
+def _ordered_servable_codex_models(host: str, profile: str) -> DatabricksCodexModelListing:
+    """List the workspace live, then order its ids by Codex's catalog."""
     from omnigent.models.databricks_model_discovery import order_by_codex_catalog
 
     listing = _databricks_listed_codex_models(host, profile)

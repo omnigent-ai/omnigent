@@ -23,6 +23,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import functools
 import io
 import json
 import logging
@@ -62,6 +63,7 @@ from omnigent.entities.scheduled_task import (
     DEFAULT_AUTOMATION_PROJECT_NAME,
     create_uses_default_automation_project,
 )
+from omnigent.errors import ErrorCode
 from omnigent.harness_aliases import (
     canonicalize_harness,
     is_native_harness,
@@ -159,7 +161,7 @@ from omnigent.tools.builtins.sys_terminal import (
 from omnigent.tools.builtins.timer import (
     # Shared with the in-process tool and the server's timer route, so every
     # surface rejects the same arguments and honors one delay ceiling.
-    DURABLE_TIMER_MIN_SECONDS,
+    resolve_durable_timer_min_seconds,
     validate_timer_set_args,
 )
 from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
@@ -178,6 +180,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.session_list_cursor import is_private_session_list_cursor
 
 _logger = logging.getLogger(__name__)
 
@@ -955,6 +958,7 @@ class _DiscoveryPage:
     row_cursors: bool = False
     # Per-row positions to resume after, used instead of the row id when set.
     row_positions: tuple[str, ...] | None = None
+    cursor_expired: bool = False
 
 
 def _parse_discovery_page(body: object) -> _DiscoveryPage:
@@ -983,6 +987,27 @@ def _parse_discovery_page(body: object) -> _DiscoveryPage:
     return _DiscoveryPage(rows, has_more, cast(str | None, last_id))
 
 
+def _discovery_response_page(
+    response: httpx.Response, *, sent_cursor: str | None
+) -> _DiscoveryPage:
+    """Distinguish expired positions from retryable discovery read failures."""
+    try:
+        body = response.json()
+    except ValueError:
+        return _DiscoveryPage([], False, failed=True)
+    if response.status_code == 400 and isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict) and error.get("code") == ErrorCode.STALE_CURSOR:
+            details = error.get("details")
+            if (isinstance(details, dict) and details.get("private_cursor") is True) or (
+                sent_cursor is not None and is_private_session_list_cursor(sent_cursor)
+            ):
+                return _DiscoveryPage([], False, cursor_expired=True)
+    if response.status_code != 200:
+        return _DiscoveryPage([], False, failed=True)
+    return _parse_discovery_page(body)
+
+
 def _bounded_discovery_result(
     sections: dict[str, list[_JsonObject]],
     *,
@@ -999,6 +1024,15 @@ def _bounded_discovery_result(
 
     ``default_limit`` caps paged rows when the caller passes no ``limit``.
     """
+    if any(page.cursor_expired for page in source_pages.values()):
+        return json.dumps(
+            {
+                "error": (
+                    f"{tool_name}: this listing's position expired; list again without a cursor."
+                ),
+                "code": ErrorCode.STALE_CURSOR,
+            }
+        )
     paged = page_sections or tuple(sections)
     complete = json.dumps(sections)
     if (
@@ -2829,8 +2863,9 @@ def _normalize_subagent_model(
     from omnigent.inference_config import binding_for_harness, load_runtime_inference_config
     from omnigent.models.model_catalog import resolve_model_provider
 
-    # ACP commands own their model namespace, even when provider credentials are shared.
-    if canonicalize_harness(harness) == "acp" or (
+    # ACP commands and the native agy CLI own their model namespaces (agy never
+    # takes a Databricks spelling), even when provider credentials are shared.
+    if canonicalize_harness(harness) in ("acp", "antigravity-native") or (
         harness is not None
         and binding_for_harness(load_runtime_inference_config(), harness) is not None
     ):
@@ -5285,9 +5320,15 @@ async def _execute_timer_set(
             extra={"session_id": conversation_id},
         )
         return json.dumps({"error": f"The timer was not set: {exc}."})
-    if seconds < DURABLE_TIMER_MIN_SECONDS:
-        minutes = DURABLE_TIMER_MIN_SECONDS // 60
-        reason = f"timers under {minutes} minutes aren't saved on the server"
+    durable_min_seconds = resolve_durable_timer_min_seconds()
+    if seconds < durable_min_seconds:
+        # Whole-minute minima keep the production wording. A shortened test
+        # minimum such as 30 s would otherwise say "under 0 minutes".
+        if durable_min_seconds % 60 == 0:
+            minutes = int(durable_min_seconds) // 60
+            reason = f"timers under {minutes} minutes aren't saved on the server"
+        else:
+            reason = f"timers under {durable_min_seconds:g} seconds aren't saved on the server"
     elif not await _server_saves_timers(server_client):
         reason = "this server doesn't save timers, or couldn't be reached to save it"
     else:
@@ -6571,6 +6612,45 @@ _USER_INBOX_LIST_PAGE = 100
 _USER_INBOX_LIST_MAX_PAGES = 3
 
 
+# Told to the agent when an older server could not take ``target`` on actions.
+_USER_INBOX_TARGET_UNSUPPORTED_NOTE = (
+    "This server does not support action targets, so the item was posted without them: "
+    "every action button opens a new session prefilled with its prompt instead of replying "
+    "to this session."
+)
+
+
+def _rejects_action_target_only(resp: httpx.Response) -> bool:
+    """
+    Return whether every 422 validation error rejects only an action's ``target`` field.
+
+    :param resp: The server's response to the post.
+    :returns: ``True`` when every validation error is the ``target`` extra field.
+    """
+    if resp.status_code != 422:
+        return False
+    try:
+        detail = resp.json().get("detail")
+    except (ValueError, AttributeError):
+        return False
+    if not isinstance(detail, list) or not detail:
+        return False
+    for error in detail:
+        loc = error.get("loc") if isinstance(error, dict) else None
+        if not (
+            isinstance(error, dict)
+            and error.get("type") == "extra_forbidden"
+            and isinstance(loc, list)
+            and len(loc) == 4
+            and loc[0] == "body"
+            and loc[1] == "actions"
+            and isinstance(loc[2], int)
+            and loc[3] == "target"
+        ):
+            return False
+    return True
+
+
 async def _execute_user_inbox_tool(
     tool_name: str,
     arguments: str,
@@ -6619,15 +6699,40 @@ async def _execute_user_inbox_tool(
         if tool_name == "sys_user_inbox_post":
             if conversation_id is None:
                 return json.dumps({"error": f"{tool_name} requires a session"})
-            resp = await server_client.post(
-                "/v1/inbox/items",
-                json=args,
-                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
-                timeout=30.0,
+            post_headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id}
+            resp = await wait_out_rate_limits(
+                lambda: server_client.post(
+                    "/v1/inbox/items", json=args, headers=post_headers, timeout=30.0
+                )
             )
+            note: str | None = None
+            actions = args.get("actions")
+            if (
+                resp.status_code == 422
+                and isinstance(actions, list)
+                and any(isinstance(a, dict) and "target" in a for a in actions)
+                and _rejects_action_target_only(resp)
+            ):
+                # An older server: retry once with plain new-session buttons.
+                stripped = {
+                    **args,
+                    "actions": [
+                        {k: v for k, v in a.items() if k != "target"} if isinstance(a, dict) else a
+                        for a in actions
+                    ],
+                }
+                resp = await wait_out_rate_limits(
+                    lambda: server_client.post(
+                        "/v1/inbox/items", json=stripped, headers=post_headers, timeout=30.0
+                    )
+                )
+                note = _USER_INBOX_TARGET_UNSUPPORTED_NOTE
             if resp.status_code >= 400:
                 return _server_error(resp)
-            return json.dumps(resp.json())
+            reply = resp.json()
+            if note is not None and isinstance(reply, dict):
+                reply = {**reply, "note": note}
+            return json.dumps(reply)
         created_after = int(time.time()) - USER_INBOX_LIST_WINDOW_DAYS * 86_400
         items: list[_JsonObject] = []
         cursor: str | None = None
@@ -6638,7 +6743,11 @@ async def _execute_user_inbox_tool(
             }
             if cursor is not None:
                 params["after"] = cursor
-            resp = await server_client.get("/v1/inbox/items", params=params, timeout=30.0)
+            resp = await wait_out_rate_limits(
+                functools.partial(
+                    server_client.get, "/v1/inbox/items", params=params, timeout=30.0
+                )
+            )
             if resp.status_code >= 400:
                 return _server_error(resp)
             page = resp.json()
@@ -7416,7 +7525,7 @@ async def _session_share_via_rest(
 
     :param args: Parsed tool arguments. Requires ``user_id`` (grantee
         email or ``"__public__"``); optional ``level`` (``"read"``
-        default / ``"edit"`` / ``"manage"``) and ``session_id``.
+        default / ``"comment"`` / ``"edit"``; ``"manage"`` is a legacy alias) and ``session_id``.
     :param conversation_id: The caller's own session id, used as the
         default target when ``session_id`` is omitted.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -7460,12 +7569,14 @@ async def _session_share_via_rest(
             }
         )
     # Friendly level name -> the server's numeric permission level
-    # (GrantPermissionRequest accepts 1=read, 2=edit, 3=manage).
-    level_by_name = {"read": 1, "edit": 2, "manage": 3}
+    # (see GrantPermissionRequest; comment is 5, not between read and edit).
+    # "manage" is no longer advertised but still accepted from older callers.
+    level_by_name = {"read": 1, "edit": 2, "comment": 5, "manage": 3}
+    advertised_levels = ("read", "comment", "edit")
     level_name = args.get("level", "read")
     if level_name not in level_by_name:
         return json.dumps(
-            {"error": f"sys_session_share: level must be one of {sorted(level_by_name)}"}
+            {"error": f"sys_session_share: level must be one of {sorted(advertised_levels)}"}
         )
     try:
         resp = await server_client.put(
@@ -7478,7 +7589,13 @@ async def _session_share_via_rest(
     if resp.status_code == 404:
         return json.dumps({"error": "session_not_found", "session_id": target})
     if resp.status_code in (401, 403):
-        return json.dumps({"error": "access_denied", "session_id": target})
+        denied: dict[str, str] = {"error": "access_denied", "session_id": target}
+        # A 403 isn't always about ownership — e.g. the server refuses comment
+        # grants while comment sharing is off — so pass its reason along.
+        detail = _omnigent_error_message(resp)
+        if detail is not None:
+            denied["detail"] = detail
+        return json.dumps(denied)
     if resp.status_code >= 400:
         # Surface the server's own message when present — e.g. the 400
         # rejecting a __public__ grant above read level carries "Public
@@ -7792,13 +7909,7 @@ async def _agent_list_fetch(
         resp = await server_client.get(path, params=params, timeout=30.0)
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    if resp.status_code != 200:
-        return _DiscoveryPage([], False, failed=True)
-    try:
-        body = resp.json()
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return _DiscoveryPage([], False, failed=True)
-    return _parse_discovery_page(body)
+    return _discovery_response_page(resp, sent_cursor=after)
 
 
 def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
@@ -8351,6 +8462,8 @@ async def _collect_created_sessions(
             after=server_after,
             limit=_AGENT_LIST_PAGE_LIMIT,
         )
+        if page.cursor_expired:
+            return page
         if page.failed:
             # A failed read can't prove a worker is absent, so never report "none".
             return _DiscoveryPage(
@@ -8739,14 +8852,8 @@ async def _collect_global_sessions(
         )
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    if resp.status_code != 200:
-        return _DiscoveryPage([], False, failed=True)
-    try:
-        body = resp.json()
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return _DiscoveryPage([], False, failed=True)
-    page = _parse_discovery_page(body)
-    if page.failed:
+    page = _discovery_response_page(resp, sent_cursor=after)
+    if page.failed or page.cursor_expired:
         return page
     rows = page.rows
     if scope_locally:
