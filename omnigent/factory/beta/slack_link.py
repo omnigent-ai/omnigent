@@ -35,6 +35,7 @@ from omnigent.entities import Agent, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.reply_settings import (
     SlackReplySettingsBody,
+    read_reply_settings_body,
     reply_view,
     stored_reply_settings,
 )
@@ -1147,11 +1148,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.put(base + "/links/{binding_id}/reply-settings")
     async def put_slack_reply_settings(
-        request: Request, binding_id: str, body: SlackReplySettingsBody, caller: BetaCaller = owner
+        request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Replace this link's reply settings; its watcher keeps running unchanged."""
         from omnigent.factory.beta.slack_manager import manager_state
 
+        body = await read_reply_settings_body(request, SlackReplySettingsBody)
         key = parse_id(binding_id)
         if key is None:
             raise _invalid("Give a binding id")

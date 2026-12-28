@@ -6,9 +6,12 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, ConfigDict, StrictBool
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from omnigent.factory.managed_tasks import ConnectionProvider
+from omnigent.server.preference_requests import read_preference_payload
 
 if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
@@ -20,6 +23,8 @@ ALLOW_LEAD_REPLY_DEFAULT = True
 _POST_AS_BOT_KEY = "reply_as_bot"
 #: What the Lead is told when "Allow Lead to reply" is off for a Slack link.
 REPLIES_OFF = "The project owner turned off Lead replies to this Slack channel; do not post."
+#: A saved body is three booleans, far under this cap.
+REPLY_SETTINGS_MAX_BYTES = 4 * 1024
 
 
 @dataclass(frozen=True)
@@ -71,6 +76,22 @@ class ReplySettingsBody(BaseModel):
 
 class SlackReplySettingsBody(ReplySettingsBody):
     post_as_bot: StrictBool
+
+
+async def read_reply_settings_body[Body: ReplySettingsBody](
+    request: Request, model: type[Body]
+) -> Body:
+    """The capped body, read once the owner gate has passed; a bad one gets FastAPI's 422."""
+    payload = await read_preference_payload(
+        request, REPLY_SETTINGS_MAX_BYTES, action="Reply settings"
+    )
+    try:
+        return model.model_validate_json(payload)
+    except ValidationError as exc:
+        errors = exc.errors(include_url=False)
+        raise RequestValidationError(
+            [{**error, "loc": ("body", *error["loc"])} for error in errors]
+        ) from None
 
 
 def stored_reply_settings(

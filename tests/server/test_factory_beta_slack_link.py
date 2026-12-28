@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import threading
 import uuid
@@ -22,6 +23,7 @@ from fastapi import FastAPI
 
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta import slack_link
+from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
 from omnigent.factory.beta.slack_link import SlackLinkBody
 from omnigent.factory.beta.store import WORKSPACE_SCOPE, BetaClaimTakenError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
@@ -490,13 +492,15 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
         ("POST", f"{links}/{uuid.uuid4().hex}/repair"),
         ("POST", f"{links}/{uuid.uuid4().hex}/pause"),
         ("POST", f"{links}/{uuid.uuid4().hex}/resume"),
-        # The owner gate answers before the missing body is read.
         ("PUT", f"{links}/{uuid.uuid4().hex}/reply-settings"),
         ("DELETE", f"{links}/{uuid.uuid4().hex}"),
         ("GET", f"/v1/projects/{project}/slack/audit"),
     ):
+        # The owner gate answers before a malformed reply settings body is read.
         body = {"channel_id": CHANNEL} if method == "POST" else None
-        response = await client.request(method, path, json=body, headers=BOB_HEADERS)
+        raw = b"{" if method == "PUT" else None
+        headers = {**BOB_HEADERS, "Content-Type": "application/json"}
+        response = await client.request(method, path, json=body, content=raw, headers=headers)
         assert response.status_code == 404, (method, path)
     assert _claim(app) is None
     from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -547,6 +551,12 @@ async def test_only_the_owner_changes_links_and_a_manager_is_refused(
         {"post_as_bot": True},
     ):
         assert (await client.put(settings, json=refused)).status_code == 422, refused
+    padded = json.dumps(off).encode() + b" " * REPLY_SETTINGS_MAX_BYTES
+    for raw, status in ((b"{", 422), (padded, 413)):
+        response = await client.put(
+            settings, content=raw, headers={"Content-Type": "application/json"}
+        )
+        assert response.status_code == status, raw[:8]
     saved = (await client.put(settings, json=off)).json()
     assert saved == {**linked, "allow_lead_reply": False, "post_as_bot": False}
     assert (await client.get(links)).json()["data"] == [saved]

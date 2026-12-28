@@ -19,6 +19,7 @@ from omnigent.factory.beta.connection_rules import (
 )
 from omnigent.factory.beta.reply_settings import (
     ReplySettingsBody,
+    read_reply_settings_body,
     reply_view,
     stored_reply_settings,
 )
@@ -287,9 +288,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.put(base + "/{rule_id}/reply-settings")
     async def put_connection_rule_reply_settings(
-        request: Request, rule_id: str, body: ReplySettingsBody, caller: BetaCaller = owner
+        request: Request, rule_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Replace the rule's reply settings; its watcher keeps running unchanged."""
+        body = await read_reply_settings_body(request, ReplySettingsBody)
         rules = ConnectionRuleStore(request.app.state.factory.beta)
 
         def save() -> ConnectionRule:

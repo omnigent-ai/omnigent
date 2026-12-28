@@ -26,6 +26,7 @@ from omnigent.factory.beta.connection_rule_reads import (
 )
 from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
+from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
 from omnigent.factory.beta.slack_manager import _usable_manager_session
 from omnigent.factory.beta.store import (
     BetaRevisionConflictError,
@@ -305,11 +306,15 @@ async def test_only_the_owner_saves_reply_settings(rule_server: Any, db_uri: str
     tasks = _snapshot(db_uri)[1]
 
     async def put(body: Any, user: str = OWNER) -> Any:
-        return await client.put(url, json=body, headers={"X-Forwarded-Email": user})
+        content = body if isinstance(body, bytes) else json.dumps(body)
+        headers = {"X-Forwarded-Email": user, "Content-Type": "application/json"}
+        return await client.put(url, content=content, headers=headers)
 
-    # The owner gate answers before the body is read.
-    assert (await put(None, MANAGER)).status_code == 404
     off = {"allow_lead_reply": False, "ask_ticket_link": True}
+    # The owner gate answers before the body is read, and the body is capped.
+    padded = json.dumps(off).encode() + b" " * REPLY_SETTINGS_MAX_BYTES
+    for body, user, status in ((b"{", MANAGER, 404), (b"{", OWNER, 422), (padded, OWNER, 413)):
+        assert (await put(body, user)).status_code == status, (body[:8], user)
     for refused in (
         {"allow_lead_reply": True},
         {**off, "ask_ticket_link": "true"},
