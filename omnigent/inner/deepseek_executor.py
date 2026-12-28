@@ -120,8 +120,9 @@ _STREAM_READ_CHUNK_SIZE = 65536
 #: bounds the rest.
 _TURN_IDLE_TIMEOUT_S = 120.0
 _HANDSHAKE_TIMEOUT_S = 60.0
-#: Kept at or under the adapter's 3 s interrupt slice.
-_RPC_CLOSE_REAP_TIMEOUT_S = 2.0
+#: ``close_session`` spends this on ``shutdown`` and again on SIGTERM; both must
+#: fit the adapter's 3 s interrupt slice so SIGKILL is still sent inside it.
+_RPC_CLOSE_REAP_TIMEOUT_S = 1.0
 _RPC_CLOSE_KILL_TIMEOUT_S = 1.0
 _STDERR_LINE_LIMIT = 50
 
@@ -307,7 +308,7 @@ def resolve_route(
     if base_url:
         return DeepSeekRoute(
             provider=_GATEWAY_PROVIDER,
-            model=model or _OFFICIAL_MODEL,
+            model=(model or "").strip(),
             base_url=base_url,
             api_key=api_key,
             wire_api=wire_api or "openai-completions",
@@ -389,6 +390,11 @@ def build_session_overlay(
     inserts: list[_JsonObject] = []
 
     if route.mounts_provider:
+        if not route.model.strip():
+            raise ValueError(
+                "DeepSeek gateway route requires an explicit model ID (set executor.model, "
+                "provider openai.models.default, or HARNESS_DEEPSEEK_MODEL)."
+            )
         route_max_tokens = (
             max(route.max_tokens, max_tokens_override)
             if max_tokens_override is not None
@@ -752,6 +758,7 @@ class _DeepSeekRpcSession:
     _progress_seen: bool = False
     _prompt_transmitted: bool = False
     _rx_seq: int = 0
+    last_prompt_ack_seq: int = 0
 
     def mark_turn_start(self) -> None:
         """Reset per-turn delivery markers before sending a new prompt."""
@@ -1055,6 +1062,7 @@ class _DeepSeekSessionState:
     """Per-Omnigent-session subprocess and the facts that justify reusing it."""
 
     rpc: _DeepSeekRpcSession | None = None
+    starting_rpc: _DeepSeekRpcSession | None = None
     tmp_dir: str | None = None
     system_prompt: str | None = None
     provider: str | None = None
@@ -1065,7 +1073,6 @@ class _DeepSeekSessionState:
     has_prompted: bool = False
     abort_requested: bool = False
     turn_active: bool = False
-    last_prompt_ack_seq: int = 0
     in_flight_followups: int = 0
     followups_settled: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -1164,6 +1171,11 @@ class DeepSeekExecutor(Executor):
             (config.model if config else None) or self._model
         )
         try:
+            if route.mounts_provider and not route.model.strip():
+                raise ValueError(
+                    "DeepSeek gateway route requires an explicit model ID (set executor.model, "
+                    "provider openai.models.default, or HARNESS_DEEPSEEK_MODEL)."
+                )
             extra = (config.extra or {}) if config else {}
             effort = _effort_for_dsh(extra.get("reasoning_effort"), gateway=route.mounts_provider)
             max_tokens = _resolve_turn_max_tokens(config, route)
@@ -1218,14 +1230,18 @@ class DeepSeekExecutor(Executor):
                 "session/prompt",
                 {"sessionId": state.dsh_session_id, "contentBlocks": blocks},
             )
-            state.last_prompt_ack_seq = max(state.last_prompt_ack_seq, ack_seq)
+            rpc.last_prompt_ack_seq = max(rpc.last_prompt_ack_seq, ack_seq)
             state.has_prompted = True
+        except asyncio.CancelledError:
+            state.turn_active = False
+            await self._evict(session_key, rpc)
+            raise
         except Exception as exc:  # noqa: BLE001 — delivery boundary
             state.turn_active = False
             if consumed_abort and not state.abort_requested:
                 state.abort_requested = True
             undelivered = isinstance(exc, HarnessTransportClosed) and exc.replay_safe
-            self._evict(session_key, rpc)
+            await self._evict(session_key, rpc)
             yield ExecutorError(
                 message=f"Failed to send prompt to dsh: {describe_exception(exc)}",
                 undelivered=undelivered,
@@ -1234,8 +1250,12 @@ class DeepSeekExecutor(Executor):
             )
             return
 
-        async for event in self._stream_turn(session_key, state, rpc, tools, route):
-            yield event
+        try:
+            async for event in self._stream_turn(session_key, state, rpc, tools, route):
+                yield event
+        except asyncio.CancelledError:
+            await self._evict(session_key, rpc)
+            raise
 
     async def _stream_turn(
         self,
@@ -1259,7 +1279,7 @@ class DeepSeekExecutor(Executor):
                 if stamped is None:
                     if rpc.at_eof():
                         error = rpc.transport_error
-                        self._evict(session_key, rpc)
+                        await self._evict(session_key, rpc)
                         yield ExecutorError(
                             message=str(error) if error else "dsh closed its transport",
                             undelivered=bool(error and error.replay_safe),
@@ -1284,7 +1304,7 @@ class DeepSeekExecutor(Executor):
                     ):
                         if state.in_flight_followups > 0:
                             await state.followups_settled.wait()
-                        if frame_seq < state.last_prompt_ack_seq:
+                        if frame_seq < rpc.last_prompt_ack_seq:
                             # Emitted before an accepted follow-up prompt woke the
                             # session again; wait for the follow-up's own idle.
                             continue
@@ -1485,6 +1505,11 @@ class DeepSeekExecutor(Executor):
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(rpc.request("shutdown"), _RPC_CLOSE_REAP_TIMEOUT_S)
             await rpc.close(remove_tmp_dir=False)
+            if state.rpc is not rpc:
+                # An interrupt or close took the session meanwhile: do not respawn.
+                raise HarnessTransportClosed(
+                    "dsh session closed while rotating subprocess", replay_safe=True
+                )
             state.rpc = None
 
         dsh_path = self._dsh_path or _find_dsh_cli()
@@ -1522,22 +1547,6 @@ class DeepSeekExecutor(Executor):
             max_tokens_override=max_tokens,
         )
         overlay_path = _write_overlay(tmp_dir, overlay)
-        try:
-            await session.start(
-                dsh_path=dsh_path,
-                overlay_path=overlay_path,
-                env=env,
-                cwd=self._cwd,
-                tmp_dir=tmp_dir,
-            )
-        except BaseException:
-            # Remove a freshly created scratch dir on a failed initial spawn; keep
-            # an existing session's store intact so persisted history survives.
-            if created_tmp_dir:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-                state.tmp_dir = None
-            raise
-
         params: _JsonObject = {
             "cwd": self._cwd or os.getcwd(),
             "provider": route.provider,
@@ -1549,14 +1558,31 @@ class DeepSeekExecutor(Executor):
             params["reasoningEffort"] = effort
         if max_tokens:
             params["maxTokens"] = int(max_tokens)
+        state.starting_rpc = session
         try:
+            await session.start(
+                dsh_path=dsh_path,
+                overlay_path=overlay_path,
+                env=env,
+                cwd=self._cwd,
+                tmp_dir=tmp_dir,
+            )
             await asyncio.wait_for(session.request("initialize", params), _HANDSHAKE_TIMEOUT_S)
-        except Exception:
+        except BaseException:
             await session.close(remove_tmp_dir=created_tmp_dir)
-            if created_tmp_dir:
+            if state.starting_rpc is session:
+                state.starting_rpc = None
+            if created_tmp_dir and state.tmp_dir == tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
                 state.tmp_dir = None
             raise
 
+        if state.starting_rpc is not session:
+            await session.close(remove_tmp_dir=created_tmp_dir)
+            raise HarnessTransportClosed(
+                "dsh session closed during initialization", replay_safe=True
+            )
+        state.starting_rpc = None
         state.rpc = session
         state.system_prompt = system_prompt
         state.provider = route.provider
@@ -1564,7 +1590,11 @@ class DeepSeekExecutor(Executor):
         state.effort = effort
         state.max_tokens = max_tokens
         state.has_prompted = False
-        resumed = await self._resume_if_stored(session, state)
+        try:
+            resumed = await self._resume_if_stored(session, state)
+        except BaseException:
+            await self._evict(session_key, session)
+            raise
         return state, session, not resumed
 
     async def _resume_if_stored(
@@ -1614,14 +1644,13 @@ class DeepSeekExecutor(Executor):
             loop=asyncio.get_running_loop(),
         )
 
-    def _evict(self, session_key: str, rpc: _DeepSeekRpcSession) -> None:
+    async def _evict(self, session_key: str, rpc: _DeepSeekRpcSession) -> None:
         """Drop *rpc* so frames it still emits cannot reach the next turn."""
         state = self._session_states.get(session_key)
         if state is not None and state.rpc is rpc:
             state.rpc = None
             state.has_prompted = False
-        task = asyncio.create_task(rpc.close(remove_tmp_dir=False))
-        task.add_done_callback(lambda _: None)
+        await rpc.close(remove_tmp_dir=False)
 
     # ── inbound decisions ───────────────────────────────────────────────────
     def _observe_rpc_event(self, frame: Mapping[str, object]) -> None:
@@ -1722,10 +1751,8 @@ class DeepSeekExecutor(Executor):
         state = self._session_states.get(session_key)
         if state is None:
             return False
-        if state.abort_requested:
-            return True
-        if state.rpc is None:
-            return False
+        if state.rpc is None and state.starting_rpc is None:
+            return state.abort_requested
         state.abort_requested = True
         try:
             await self.close_session(session_key)
@@ -1756,16 +1783,19 @@ class DeepSeekExecutor(Executor):
         state.in_flight_followups += 1
         state.followups_settled.clear()
         try:
-            if not state.turn_active or state.rpc is None:
+            rpc = state.rpc
+            if not state.turn_active or rpc is None:
                 return False
-            ack_seq, _ = await state.rpc.request_with_seq(
+            ack_seq, _ = await rpc.request_with_seq(
                 "session/prompt",
                 {
                     "sessionId": state.dsh_session_id,
                     "contentBlocks": blocks,
                 },
             )
-            state.last_prompt_ack_seq = max(state.last_prompt_ack_seq, ack_seq)
+            if state.rpc is not rpc:
+                return False
+            rpc.last_prompt_ack_seq = max(rpc.last_prompt_ack_seq, ack_seq)
             return True
         except Exception as exc:  # noqa: BLE001 — steering is best-effort
             logger.debug("DeepSeekExecutor: followup delivery failed: %s", exc)
@@ -1782,12 +1812,15 @@ class DeepSeekExecutor(Executor):
         if state is None:
             return
         rpc, state.rpc = state.rpc, None
+        starting_rpc, state.starting_rpc = state.starting_rpc, None
         tmp_dir, state.tmp_dir = state.tmp_dir, None
         state.has_prompted = False
         if rpc is not None:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(rpc.request("shutdown"), _RPC_CLOSE_REAP_TIMEOUT_S)
             await rpc.close(remove_tmp_dir=True)
+        if starting_rpc is not None and starting_rpc is not rpc:
+            await starting_rpc.close(remove_tmp_dir=True)
         if tmp_dir is not None:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 

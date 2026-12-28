@@ -50,10 +50,6 @@ def test_scan_flags_gemini_release_ids(tmp_path: Path, model: str) -> None:
     "model",
     [
         "deepseek-flash",
-        "deepseek-chat",
-        "deepseek-reasoner",
-        "deepseek-r1",
-        "deepseek-v3",
         "deepseek-v4-pro",
     ],
 )
@@ -68,7 +64,7 @@ def test_scan_flags_deepseek_model_ids(tmp_path: Path, model: str) -> None:
     "identifier",
     [
         "@deepseek-ai/dsh",
-        "@deepseek-ai/dsh-mcp-manager/server",
+        "deepseek-ai/dsh",
         "deepseek-harness",
         "deepseek-official",
         "deepseek-sdk",

@@ -79,6 +79,7 @@ from omnigent.onboarding.provider_config import (
     ProviderEntry,
     default_provider_for_harness,
     first_available_provider,
+    first_deepseek_compatible_provider,
     harness_family,
     load_config,
     load_providers,
@@ -695,6 +696,15 @@ def configure_agent_harness_with_provider(
             ),
         )
     if entry.kind == SUBSCRIPTION_KIND:
+        if harness_type == "deepseek":
+            raise HarnessConfigurationError(
+                "CLI subscription providers cannot drive the DeepSeek harness. "
+                "Configure a key/gateway provider or use direct authentication instead.",
+                diagnostic=(
+                    f"provider {entry.name!r} (kind 'subscription') belongs to another CLI "
+                    "and cannot be mounted by 'deepseek'."
+                ),
+            )
         # A logged-in CLI (claude / codex) carries its own auth; the
         # native/CLI harness reads its own login. Emitting inline-family
         # gateway vars here would point the harness at a non-existent
@@ -974,7 +984,16 @@ def _apply_provider_to_deepseek(env: dict[str, str], family: FamilyConfig) -> No
         env["HARNESS_DEEPSEEK_WIRE_API"] = (
             "openai-responses" if family.wire_api == RESPONSES_WIRE_API else "openai-completions"
         )
-    if "HARNESS_DEEPSEEK_MODEL" not in env and family.default_model:
+    if "HARNESS_DEEPSEEK_MODEL" not in env:
+        if not family.default_model:
+            raise HarnessConfigurationError(
+                "DeepSeek gateway routing requires a model ID. Set 'executor.model' in "
+                "the agent spec or 'openai.models.default' on the configured provider.",
+                diagnostic=(
+                    f"OpenAI-compatible endpoint {family.base_url!r} has no default model "
+                    "configured and the agent spec sets no 'executor.model'."
+                ),
+            )
         env["HARNESS_DEEPSEEK_MODEL"] = family.default_model
     if "HARNESS_DEEPSEEK_CONTEXT_WINDOW" not in env and family.context_window is not None:
         env["HARNESS_DEEPSEEK_CONTEXT_WINDOW"] = str(family.context_window)
@@ -1330,6 +1349,10 @@ def _resolve_provider_for_build(
     explicit_default = default_provider_for_harness(explicit_config, harness)
     if explicit_default is not None:
         return explicit_default
+    if harness_type == "deepseek":
+        # dsh cannot use global auth or ambient keys: take the first saved compatible
+        # OpenAI-surface entry, else fall back to dsh's own auth.
+        return first_deepseek_compatible_provider(explicit_config) if for_launch else None
     global_auth = _load_global_auth()
     if isinstance(global_auth, DatabricksAuth):
         # None (readout / non-gateway) → defer to the builder's global-auth path.
@@ -1355,21 +1378,6 @@ def _resolve_provider_for_build(
                 return detected
         # The model name itself signals Databricks intent (no pinned profile).
         return _legacy_databricks_provider(None, harness_type=harness_type, for_launch=for_launch)
-    if harness_type == "deepseek":
-        # Never infer DeepSeek gateway intent from unrelated ambient credentials
-        # (such as OPENAI_API_KEY or OPENROUTER_API_KEY); fall back to dsh's own
-        # DEEPSEEK_API_KEY / `dsh login` routes unless a compatible OpenAI-surface
-        # provider was explicitly configured in config.yaml.
-        if for_launch:
-            candidate = first_available_provider(explicit_config, OPENAI_FAMILY)
-            if candidate is not None and candidate.kind not in (
-                DATABRICKS_KIND,
-                SUBSCRIPTION_KIND,
-                BEDROCK_KIND,
-                CLI_CONFIG_KIND,
-            ):
-                return candidate
-        return None
     effective = effective_config_with_detected(explicit_config)
     ambient_default = default_provider_for_harness(effective, harness)
     if ambient_default is not None:
@@ -2028,6 +2036,15 @@ def _build_deepseek_spawn_env(
     provider = _resolve_provider_for_build(spec, harness_type="deepseek", for_launch=True)
     if provider is not None:
         configure_agent_harness_with_provider(env, provider, harness_type="deepseek")
+    elif spec.executor.auth is not None:
+        raise HarnessConfigurationError(
+            "The DeepSeek harness accepts only 'type: provider' in executor.auth. "
+            "Name a key/gateway provider, or remove executor.auth to use direct authentication.",
+            diagnostic=(
+                f"executor.auth of type {type(spec.executor.auth).__name__!r} cannot be "
+                "mounted by 'deepseek'."
+            ),
+        )
     if cwd is not None:
         env["HARNESS_DEEPSEEK_CWD"] = str(cwd)
     os_env_payload = _serialize_os_env(spec.os_env)

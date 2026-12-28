@@ -11,7 +11,7 @@ Aliases: `dsh`, `deepseek-harness`, `deepseek-sdk`.
 ```yaml
 executor:
   harness: deepseek
-  model: deepseek-flash          # optional; the route's own default otherwise
+  model: deepseek-flash          # optional on DeepSeek's own route; required on a gateway
   reasoning_effort: high         # low | medium | high | xhigh (see below)
 ```
 
@@ -28,9 +28,16 @@ the harness reaches a model:
    OpenAI-compatible endpoint, including a local vLLM. Omnigent mounts it as a
    provider route in the session overlay and attaches compaction to that route.
    When no explicit `executor.auth` or `inference.harnesses` binding is set,
-   Omnigent selects a compatible OpenAI-surface provider saved in
-   `~/.omnigent/config.yaml` (the OpenAI default first, then any saved
-   compatible non-default entry) ahead of `DEEPSEEK_API_KEY` or `dsh login`.
+   Omnigent selects the first compatible OpenAI-surface provider saved in
+   `~/.omnigent/config.yaml` (the OpenAI default first, then the first saved
+   compatible non-default entry, skipping incompatible subscription, Databricks,
+   Bedrock, or CLI-config entries) ahead of `DEEPSEEK_API_KEY` or `dsh login`.
+   An explicit `executor.auth` must name a provider (`type: provider`); `api_key`
+   and `databricks` auth blocks are rejected.
+   Gateway routes require an explicit model ID (`executor.model`,
+   `inference.harnesses.deepseek.default_model`, or `openai.models.default`)
+   rather than assuming an arbitrary endpoint serves DeepSeek's official
+   catalog IDs.
    Unconfigured ambient credentials (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`)
    never trigger gateway routing on their own.
 2. **`DEEPSEEK_API_KEY`** in the environment — the built-in `deepseek-official`
@@ -95,7 +102,7 @@ The harness wrap reads these; the parent process sets them from the agent spec.
 | Variable | Meaning |
 |---|---|
 | `OMNIGENT_DSH_PATH` | Path to the `dsh` binary; otherwise `PATH` and the usual global npm locations |
-| `HARNESS_DEEPSEEK_MODEL` | Model id |
+| `HARNESS_DEEPSEEK_MODEL` | Model id (required on gateway routes unless supplied per turn; defaults to `deepseek-flash` on `deepseek-official`) |
 | `HARNESS_DEEPSEEK_CWD` | Workspace recorded on every session |
 | `HARNESS_DEEPSEEK_BASE_URL` | OpenAI-compatible API root, selecting the gateway route |
 | `HARNESS_DEEPSEEK_API_KEY` | Key for that route; a keyless endpoint gets a placeholder, which the provider plugin requires |

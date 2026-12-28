@@ -15,7 +15,7 @@ vars the parent process sets before spawning. Mirrors the pi wrap
 Env vars read at startup:
 
 - ``HARNESS_DEEPSEEK_MODEL``: model id, e.g. ``"deepseek-flash"``. ``None``
-  leaves the route's own default in place.
+  uses the official route's default; a gateway route requires one.
 - ``HARNESS_DEEPSEEK_CWD``: the workspace directory recorded on every session;
   falls back to ``OMNIGENT_RUNNER_WORKSPACE``.
 - ``HARNESS_DEEPSEEK_BASE_URL``: an OpenAI-compatible API root. Present, it

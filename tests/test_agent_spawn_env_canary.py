@@ -44,6 +44,7 @@ CANARY_SECRETS = {
 HARNESS_PREFIXES = {
     "pi": ("PI_", "NODE_"),
     "codex": ("OPENAI_", "REQUESTS_", "CODEX_HOME"),
+    "deepseek": ("DSH_", "DEEPSEEK_", "NODE_"),
     "qwen": ("QWEN_", "OPENAI_", "DASHSCOPE_"),
     "goose": ("GOOSE_",),
     "kimi": ("KIMI_", "MOONSHOT_"),
@@ -137,9 +138,16 @@ def _codex_spawn_env():
     return _clean_codex_env()
 
 
+def _deepseek_spawn_env():
+    from omnigent.inner.deepseek_executor import _clean_dsh_env
+
+    return _clean_dsh_env()
+
+
 SPAWN_ENV_BUILDERS = {
     "acp": _acp_spawn_env,
     "codex": _codex_spawn_env,
+    "deepseek": _deepseek_spawn_env,
     "goose": _goose_spawn_env,
     "hermes": _hermes_spawn_env,
     "kimi": _kimi_spawn_env,

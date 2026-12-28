@@ -251,9 +251,10 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
     requires the ``@deepseek-ai/dsh`` CLI binary and routes through
     ``HARNESS_DEEPSEEK_BASE_URL`` / ``HARNESS_DEEPSEEK_API_KEY`` (or
     ``DEEPSEEK_API_KEY`` / ``dsh login``) rather than the shared
-    ``HARNESS_<H>_GATEWAY`` / ``DATABRICKS_PROFILE`` probe wiring. Both its
-    direct ``dsh --profile sdk`` subprocess flows and its ``omnigent run
-    --harness deepseek`` launcher startup round-trip are covered by
+    ``HARNESS_<H>_GATEWAY`` / ``DATABRICKS_PROFILE`` probe wiring. Its direct
+    ``dsh --profile sdk`` subprocess flows are covered by
+    ``tests/integration/test_deepseek_vendor_integration.py`` and its
+    ``omnigent run --harness deepseek`` launcher round-trip by
     ``tests/e2e/test_deepseek_live_smoke.py``.
 
     ``hermes-native`` is excluded for the union of both reasons: it is a

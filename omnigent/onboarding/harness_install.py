@@ -686,11 +686,13 @@ _UI_AUTH_STEP_BY_KEY: dict[str, SetupStep] = {
     ),
     DEEPSEEK_KEY: SetupStep(
         kind="auth",
+        # Readiness only probes whether ``dsh`` is installed, so leave auth
+        # untracked rather than marking sign-in done without a credential.
         title="Sign in to DeepSeek",
         detail="Sign in on the host, or run omni setup to add an API key or gateway.",
         action="command",
         command="dsh login",
-        status_key="authed",
+        status_key=None,
     ),
     PI_KEY: SetupStep(
         kind="auth",

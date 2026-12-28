@@ -135,6 +135,7 @@ def parse_inference_config(config: dict[str, object]) -> dict[str, HarnessInfere
             "claude-native",
             "codex",
             "codex-native",
+            "deepseek",
             "openai-agents",
             "qwen",
             "jcode",
@@ -220,6 +221,7 @@ def resolve_bound_model(config: dict[str, object], harness: str, model: str | No
                     in {
                         "codex",
                         "codex-native",
+                        "deepseek",
                         "openai-agents",
                         "qwen",
                         "jcode",

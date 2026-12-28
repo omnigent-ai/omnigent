@@ -1,15 +1,18 @@
 """DeepSeek Harness executor against a scripted ``dsh --profile sdk`` peer.
 
 The peer here answers the real wire: newline-delimited JSON-RPC 2.0, the eight
-client methods, the six notifications, and both inbound decision requests. It
-never spawns a process, so the whole protocol surface is exercised in-process.
+client methods, the six notifications, and both inbound decision requests. Only
+the initialize-teardown scenario spawns a real child; the rest runs in-process.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
+import sys
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -21,9 +24,6 @@ from omnigent.inner import deepseek_executor
 from omnigent.inner.deepseek_executor import (
     DeepSeekExecutor,
     DeepSeekRoute,
-    _DeepSeekSessionState,
-    _effort_for_dsh,
-    _usage_from_dsh,
     build_session_overlay,
     mcp_server_rows,
     resolve_route,
@@ -42,6 +42,7 @@ from omnigent.inner.executor import (
     ToolCallStatus,
     TurnComplete,
 )
+from tests._helpers.polling import poll_until_async
 
 
 def _run(coro):
@@ -130,6 +131,7 @@ class _ScriptedPeer:
         inbound: list[dict[str, Any]] | None = None,
         answer_prompt: bool = True,
         go_idle: bool = True,
+        answer_shutdown: bool = True,
     ) -> None:
         self.stdin = _PeerStdin(self)
         self.stdout = _PeerStdout()
@@ -148,6 +150,7 @@ class _ScriptedPeer:
         self._inbound = list(inbound or [])
         self._answer_prompt = answer_prompt
         self._go_idle = go_idle
+        self._answer_shutdown = answer_shutdown
         self._session_id: str | None = None
         self._buffer = bytearray()
         self._next_inbound_id = 0
@@ -231,7 +234,8 @@ class _ScriptedPeer:
                 )
             return
         if method == "shutdown":
-            self.stdout.push({"jsonrpc": "2.0", "id": request_id, "result": {}})
+            if self._answer_shutdown:
+                self.stdout.push({"jsonrpc": "2.0", "id": request_id, "result": {}})
             return
         self.stdout.push(
             {
@@ -350,9 +354,9 @@ def _patch_spawn(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     # process tree, which costs a second per fake peer and proves nothing here.
     for executor in _BUILT:
         for state in executor._session_states.values():
-            scratch = getattr(state.rpc, "_tmp_dir", None)
-            if scratch:
-                shutil.rmtree(scratch, ignore_errors=True)
+            for scratch in (state.tmp_dir, getattr(state.rpc, "_tmp_dir", None)):
+                if scratch:
+                    shutil.rmtree(scratch, ignore_errors=True)
     _BUILT.clear()
 
 
@@ -459,42 +463,10 @@ def test_overlay_mounts_a_gateway_route_with_compaction_and_mcp() -> None:
     assert (efforts["off"], efforts["medium"], efforts["xhigh"]) == ("none", "medium", "xhigh")
 
 
-def test_effort_maps_onto_the_dsh_vocabulary() -> None:
-    assert _effort_for_dsh(None) is None
-    assert _effort_for_dsh("default") is None
-    assert _effort_for_dsh("low") == "low"
-    # dsh-official has no medium rung, and ties resolve downward.
-    assert _effort_for_dsh("medium") == "low"
-    assert _effort_for_dsh("high") == "high"
-    assert _effort_for_dsh("xhigh") == "max"
-    # A mounted gateway route preserves the full OpenAI ladder.
-    assert _effort_for_dsh("none", gateway=True) == "off"
-    assert _effort_for_dsh("minimal", gateway=True) == "minimal"
-    assert _effort_for_dsh("medium", gateway=True) == "medium"
-    assert _effort_for_dsh("xhigh", gateway=True) == "xhigh"
-    with pytest.raises(ValueError):
-        _effort_for_dsh("turbo")
-
-
-def test_usage_counts_are_disjoint_in_the_harness_report() -> None:
-    usage = _usage_from_dsh(
-        {"inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 5, "cacheWriteTokens": 2}
-    )
-    assert usage == {
-        "input_tokens": 107,
-        "output_tokens": 20,
-        "total_tokens": 127,
-        "cache_read_input_tokens": 5,
-        "cache_creation_input_tokens": 2,
-    }
-    assert _usage_from_dsh(None) is None
-    assert _usage_from_dsh({"inputTokens": 0}) is None
-
-
 def test_wrapper_validates_gateway_route_and_propagates_token_limits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Wrapper rejects malformed gateway URLs and reconciles route vs per-turn token caps."""
+    """Wrapper rejects malformed gateway URLs, missing models, and reconciles token caps."""
     from omnigent.errors import OmnigentError
     from omnigent.inner import deepseek_harness
 
@@ -504,6 +476,18 @@ def test_wrapper_validates_gateway_route_and_propagates_token_limits(
             deepseek_harness._build_deepseek_executor()
 
     monkeypatch.setenv("HARNESS_DEEPSEEK_BASE_URL", "http://127.0.0.1:18001/v1/")
+    monkeypatch.delenv("HARNESS_DEEPSEEK_MODEL", raising=False)
+    monkeypatch.setenv("OMNIGENT_DSH_PATH", "/fake/dsh")
+    modelless_exec = deepseek_harness._build_deepseek_executor()
+    assert isinstance(modelless_exec, DeepSeekExecutor)
+    _BUILT.append(modelless_exec)
+    missing_model_events = _run(_collect(modelless_exec))
+    assert (
+        isinstance(missing_model_events[0], ExecutorError)
+        and missing_model_events[0].retryable is False
+        and "requires an explicit model ID" in missing_model_events[0].message
+    )
+
     monkeypatch.setenv("HARNESS_DEEPSEEK_MODEL", "qwen3.8-27b")
     monkeypatch.setenv("HARNESS_DEEPSEEK_CONTEXT_WINDOW", "49152")
     monkeypatch.setenv("HARNESS_DEEPSEEK_MAX_TOKENS", "6144")
@@ -604,24 +588,50 @@ def test_declared_env_passthrough_reaches_dsh_while_preserving_cleaner_denylist(
 # ── the turn, end to end against the peer ───────────────────────────────────
 
 
-def test_handshake_declares_both_inbound_capabilities() -> None:
+@pytest.mark.parametrize(
+    ("base_url", "requested_effort", "expected_wire_effort"),
+    [
+        (None, None, None),
+        (None, "medium", "low"),
+        (None, "xhigh", "max"),
+        ("http://127.0.0.1:18001/v1", "none", "off"),
+        ("http://127.0.0.1:18001/v1", "medium", "medium"),
+    ],
+)
+def test_handshake_declares_both_inbound_capabilities(
+    base_url: str | None, requested_effort: str | None, expected_wire_effort: str | None
+) -> None:
     peer = _ScriptedPeer(events=[_assistant(text="hello"), _TURN_END])
-    executor = _executor(peer)
-    events = _run(
-        _collect(executor, config=ExecutorConfig(model=None, extra={"reasoning_effort": "high"}))
+    route = (
+        resolve_route(model="qwen3.8-27b", base_url=base_url, api_key="k")
+        if base_url is not None
+        else None
     )
+    executor = _executor(peer, route=route)
+    config = (
+        ExecutorConfig(model=None, extra={"reasoning_effort": requested_effort})
+        if requested_effort is not None
+        else None
+    )
+    events = _run(_collect(executor, config=config))
 
     initialize = next(r for r in peer.requests if r["method"] == "initialize")
     params = initialize["params"]
-    assert params["provider"] == "deepseek-official"
-    assert params["model"] == "deepseek-flash"
+    assert params["provider"] == (
+        "omnigent-gateway" if base_url is not None else "deepseek-official"
+    )
+    assert params["model"] == ("qwen3.8-27b" if base_url is not None else "deepseek-flash")
     assert params["approvalRequests"] is True
     assert params["capabilities"] == {"userQuestions": True}
     assert params["cwd"] == "/tmp"
-    assert params["reasoningEffort"] == "high"
+    assert params.get("reasoningEffort") == expected_wire_effort
+    if expected_wire_effort is None:
+        assert "reasoningEffort" not in params
     assert "".join(e.text for e in events if isinstance(e, TextChunk)) == "hello"
     assert isinstance(events[-1], TurnComplete)
 
+
+def test_unknown_reasoning_effort_fails_before_spawn() -> None:
     unspawned_peer = _ScriptedPeer(events=[])
     bad = _run(
         _collect(
@@ -665,7 +675,16 @@ def test_reasoning_and_text_render_once_each() -> None:
 def test_usage_sums_every_step_of_a_tool_loop() -> None:
     peer = _ScriptedPeer(
         events=[
-            _assistant(text="step one", usage={"inputTokens": 10, "outputTokens": 2}),
+            _assistant(
+                text="step one",
+                usage={
+                    "inputTokens": 10,
+                    "outputTokens": 2,
+                    "cacheReadTokens": 5,
+                    "cacheWriteTokens": 2,
+                },
+            ),
+            _assistant(text="empty usage ignored", usage={"inputTokens": 0}),
             _assistant(text="step two", usage={"inputTokens": 20, "outputTokens": 5}),
             _TURN_END,
         ]
@@ -673,9 +692,13 @@ def test_usage_sums_every_step_of_a_tool_loop() -> None:
     events = _run(_collect(_executor(peer)))
     complete = events[-1]
     assert isinstance(complete, TurnComplete)
-    assert complete.usage is not None
-    assert complete.usage["input_tokens"] == 30
-    assert complete.usage["output_tokens"] == 7
+    assert complete.usage == {
+        "input_tokens": 37,
+        "output_tokens": 7,
+        "total_tokens": 44,
+        "cache_read_input_tokens": 5,
+        "cache_creation_input_tokens": 2,
+    }
 
 
 def test_tool_cards_pair_on_the_harness_call_id() -> None:
@@ -728,34 +751,13 @@ def test_tool_cards_pair_on_the_harness_call_id() -> None:
     assert completion.status is ToolCallStatus.SUCCESS
 
 
-def test_a_policy_blocked_result_is_reported_as_blocked() -> None:
-    peer = _ScriptedPeer(
-        events=[
-            _event(
-                "tool/call",
-                {"turn": 0, "step": 0, "callId": "c", "name": "bash", "arguments": "{}"},
-            ),
-            _event(
-                "tool/result",
-                {
-                    "turn": 0,
-                    "step": 0,
-                    "message": {"role": "tool", "toolCallId": "c", "isError": True},
-                    "error": {"blocked": True, "reason": "policy"},
-                },
-            ),
-            _TURN_END,
-        ]
-    )
-    events = _run(_collect(_executor(peer)))
-    completion = next(event for event in events if isinstance(event, ToolCallComplete))
-    assert completion.status is ToolCallStatus.BLOCKED
-
-
-def test_compaction_bracket_becomes_start_and_complete() -> None:
-    peer = _ScriptedPeer(
-        events=[
-            _event("compaction/start", {"compactionId": "c1", "turn": 0}),
+@pytest.mark.parametrize("compaction_error", [None, "overflow"])
+def test_compaction_bracket_becomes_start_and_complete(
+    compaction_error: str | None,
+) -> None:
+    bracket = [_event("compaction/start", {"compactionId": "c1", "turn": 0})]
+    if compaction_error is None:
+        bracket.append(
             _event(
                 "compaction/summary",
                 {
@@ -763,37 +765,31 @@ def test_compaction_bracket_becomes_start_and_complete() -> None:
                     "summary": [{"type": "text", "text": "we discussed tests"}],
                     "shadowedTokenCount": 4096,
                 },
-            ),
-            _event("compaction/end", {"compactionId": "c1", "turn": 0}),
-            _assistant(text="carrying on"),
-            _TURN_END,
-        ]
-    )
+            )
+        )
+        bracket.append(_event("compaction/end", {"compactionId": "c1", "turn": 0}))
+    else:
+        bracket.append(
+            _event("compaction/end", {"compactionId": "c1", "turn": 0, "error": compaction_error})
+        )
+    peer = _ScriptedPeer(events=[*bracket, _assistant(text="carrying on"), _TURN_END])
     events = _run(_collect(_executor(peer)))
     assert any(isinstance(event, CompactionStarted) for event in events)
-    complete = next(event for event in events if isinstance(event, CompactionComplete))
-    assert complete.summary == "we discussed tests"
-    assert complete.token_count == 4096
-
-
-def test_a_failed_compaction_keeps_the_turn_going_without_a_summary() -> None:
-    peer = _ScriptedPeer(
-        events=[
-            _event("compaction/start", {"compactionId": "c1", "turn": 0}),
-            _event("compaction/end", {"compactionId": "c1", "turn": 0, "error": "overflow"}),
-            _assistant(text="still here"),
-            _TURN_END,
-        ]
-    )
-    events = _run(_collect(_executor(peer)))
-    assert not any(isinstance(event, CompactionComplete) for event in events)
+    if compaction_error is None:
+        complete = next(event for event in events if isinstance(event, CompactionComplete))
+        assert complete.summary == "we discussed tests"
+        assert complete.token_count == 4096
+    else:
+        assert not any(isinstance(event, CompactionComplete) for event in events)
     assert isinstance(events[-1], TurnComplete)
 
 
-def test_subagent_notifications_surface_as_child_rows() -> None:
+def test_a_child_session_going_idle_does_not_end_the_turn() -> None:
+    """Child subagent lifecycle rows surface while child idle frames cannot end the parent turn."""
     peer = _ScriptedPeer(
         events=[
             {"notification": "subagent.started", "params": {"childSessionId": "child-1"}},
+            {"status_for": "child-1"},
             {
                 "notification": "subagent.finished",
                 "params": {
@@ -803,7 +799,7 @@ def test_subagent_notifications_surface_as_child_rows() -> None:
                     "lastAssistantMessage": [{"type": "text", "text": "reviewed"}],
                 },
             },
-            _assistant(text="done"),
+            _assistant(text="after the child finished"),
             _TURN_END,
         ]
     )
@@ -811,22 +807,7 @@ def test_subagent_notifications_surface_as_child_rows() -> None:
     started = next(event for event in events if isinstance(event, SubAgentStarted))
     finished = next(event for event in events if isinstance(event, SubAgentCompleted))
     assert started.child_key == "child-1"
-    assert finished.child_key == "child-1"
-    assert finished.ok is True
-    assert finished.summary == "reviewed"
-
-
-def test_a_child_session_going_idle_does_not_end_the_turn() -> None:
-    """``session.status`` reports every session in the runtime, children too."""
-    peer = _ScriptedPeer(
-        events=[
-            {"notification": "subagent.started", "params": {"childSessionId": "child-1"}},
-            {"status_for": "child-1"},
-            _assistant(text="after the child finished"),
-            _TURN_END,
-        ]
-    )
-    events = _run(_collect(_executor(peer)))
+    assert (finished.child_key, finished.ok, finished.summary) == ("child-1", True, "reviewed")
     text = "".join(event.text for event in events if isinstance(event, TextChunk))
     assert text == "after the child finished"
     assert isinstance(events[-1], TurnComplete)
@@ -878,24 +859,35 @@ def test_transport_eof_before_prompt_transmission_is_undelivered() -> None:
 
 
 def test_transport_eof_after_prompt_transmission_or_ack_is_not_undelivered() -> None:
-    """Once session/prompt is written (before or after ack), EOF is ambiguous, not undelivered."""
-    for answer_prompt in (False, True):
-        peer = _ScriptedPeer(events=[], answer_prompt=answer_prompt, go_idle=False)
+    """Once session/prompt is written, acknowledged, or streamed, EOF is not replay-safe."""
+    for mode in ("before_ack", "after_ack", "after_output"):
+        peer = _ScriptedPeer(
+            events=[_assistant(text="partial")] if mode == "after_output" else [],
+            answer_prompt=mode != "before_ack",
+            go_idle=False,
+        )
         executor = _executor(peer)
 
-        async def drain(agen: Any, sink: list[Any]) -> None:
-            async for event in agen:
-                sink.append(event)
-
-        async def scenario(ex: DeepSeekExecutor = executor, p: _ScriptedPeer = peer) -> list[Any]:
+        async def scenario(
+            ex: DeepSeekExecutor = executor,
+            p: _ScriptedPeer = peer,
+            variant: str = mode,
+        ) -> list[Any]:
             events: list[Any] = []
-            prompt_seen = asyncio.Event()
-            p.on_prompt = prompt_seen.set
-            agen = ex.run_turn(
-                [{"role": "user", "content": "hi", "session_id": "s1"}], [], "prompt", None
-            )
-            task = asyncio.create_task(drain(agen, events))
-            await asyncio.wait_for(prompt_seen.wait(), timeout=2.0)
+            ready = asyncio.Event()
+            if variant != "after_output":
+                p.on_prompt = ready.set
+
+            async def drain() -> None:
+                async for event in ex.run_turn(
+                    [{"role": "user", "content": "hi", "session_id": "s1"}], [], "prompt", None
+                ):
+                    events.append(event)
+                    if variant == "after_output" and isinstance(event, TextChunk):
+                        ready.set()
+
+            task = asyncio.create_task(drain())
+            await asyncio.wait_for(ready.wait(), timeout=2.0)
             p.stdout.eof()
             await task
             return events
@@ -905,33 +897,8 @@ def test_transport_eof_after_prompt_transmission_or_ack_is_not_undelivered() -> 
         assert isinstance(error, ExecutorError)
         assert error.undelivered is False
         assert error.retryable is True
-
-
-def test_eof_mid_turn_after_output_is_not_replay_safe() -> None:
-    """Once the harness streamed a step, a retry could duplicate the work."""
-    peer = _ScriptedPeer(events=[_assistant(text="partial")], go_idle=False)
-    executor = _executor(peer)
-
-    async def drain(agen: Any, sink: list[Any]) -> None:
-        async for event in agen:
-            sink.append(event)
-
-    async def scenario() -> list[Any]:
-        events: list[Any] = []
-        agen = executor.run_turn(
-            [{"role": "user", "content": "hi", "session_id": "s1"}], [], "prompt", None
-        )
-        task = asyncio.create_task(drain(agen, events))
-        await asyncio.sleep(0.05)
-        peer.stdout.eof()
-        await task
-        return events
-
-    events = _run(scenario())
-    error = events[-1]
-    assert isinstance(error, ExecutorError)
-    assert error.undelivered is False
-    assert any(isinstance(event, TextChunk) for event in events)
+        if mode == "after_output":
+            assert any(isinstance(event, TextChunk) for event in events)
 
 
 # ── policies, elicitation and questions ─────────────────────────────────────
@@ -1009,7 +976,16 @@ def test_approval_forwards_observed_tool_arguments_to_policy_and_card() -> None:
                 },
                 _event(
                     "tool/result",
-                    {"message": {"toolCallId": "c1", "isError": not approved, "content": "ok"}},
+                    {
+                        "message": {
+                            "toolCallId": "c1",
+                            "isError": not approved,
+                            "content": "ok"
+                            if approved
+                            else "[Blocked by harness approval policy]",
+                        },
+                        **({} if approved else {"error": {"blocked": True, "reason": "policy"}}),
+                    },
                 ),
                 _assistant(text="done"),
                 _TURN_END,
@@ -1030,7 +1006,7 @@ def test_approval_forwards_observed_tool_arguments_to_policy_and_card() -> None:
 
         executor._policy_evaluator = _real_policy_evaluator("ASK", seen=seen_policy)  # type: ignore[attr-defined]
         executor._elicitation_handler = elicitation  # type: ignore[assignment]
-        _run(_collect(executor))
+        events = _run(_collect(executor))
 
         assert seen_policy == [
             ("PHASE_TOOL_CALL", {"name": "bash", "arguments": {"command": "rm -rf /tmp/x"}})
@@ -1039,6 +1015,10 @@ def test_approval_forwards_observed_tool_arguments_to_policy_and_card() -> None:
             ("bash", {"command": "rm -rf /tmp/x", "call_id": "c1", "reason": "shell access"})
         ]
         assert peer.answers[0]["result"] == {"outcome": expected_outcome}
+        completion = next(event for event in events if isinstance(event, ToolCallComplete))
+        assert completion.status is (
+            ToolCallStatus.SUCCESS if approved else ToolCallStatus.BLOCKED
+        )
         assert executor._observed_tool_args == {}
 
 
@@ -1092,7 +1072,8 @@ def test_user_questions_are_answered_once_per_question_id() -> None:
     peer = _ScriptedPeer(
         events=[_assistant(text="done"), _TURN_END],
         inbound=[
-            {"method": "user-question/ask", "params": {"requestId": "r1", "questions": questions}}
+            {"method": "user-question/ask", "params": {"requestId": "r1", "questions": questions}},
+            {"method": "user-question/ask", "params": {"requestId": "r1", "questions": questions}},
         ],
     )
     executor = _executor(peer)
@@ -1102,10 +1083,11 @@ def test_user_questions_are_answered_once_per_question_id() -> None:
     )
     _run(_collect(executor))
     answered = peer.answers[0]["result"]["answers"]
-    # Every id exactly once, translated from question text back to question id.
+    # Every question id appears once; duplicate inbound requestId is refused.
     assert [entry["id"] for entry in answered] == ["q1", "q2"]
     assert answered[0]["selected"] == ["main"]
     assert answered[1]["selected"] == []
+    assert peer.answers[1]["error"]["code"] == -32602
 
 
 def test_a_dismissed_question_card_cancels() -> None:
@@ -1134,55 +1116,160 @@ def test_a_dismissed_question_card_cancels() -> None:
     assert peer.answers[0]["result"] == {"cancelled": True}
 
 
-def test_a_repeated_request_id_is_refused() -> None:
-    from types import SimpleNamespace
-
-    q = {"id": "q1", "question": "Proceed?", "options": [{"label": "ok"}]}
-    peer = _ScriptedPeer(
-        events=[_assistant(text="done"), _TURN_END],
-        inbound=[
-            {"method": "user-question/ask", "params": {"requestId": "r1", "questions": [q]}},
-            {"method": "user-question/ask", "params": {"requestId": "r1", "questions": [q]}},
-        ],
-    )
-    executor = _executor(peer)
-    executor._ask_question_handler = _adapter_question_handler(
-        SimpleNamespace(action="accept", content={"Proceed?": "ok"})
-    )
-    _run(_collect(executor))
-    assert peer.answers[0]["result"] == {"answers": [{"id": "q1", "selected": ["ok"]}]}
-    assert peer.answers[1]["error"]["code"] == -32602
-
-
 # ── session lifecycle ───────────────────────────────────────────────────────
 
 
 def test_a_declined_resume_rebuilds_the_conversation_cold() -> None:
-    history = [
-        {"role": "user", "content": "first", "session_id": "s1"},
-        {"role": "assistant", "content": "answer", "session_id": "s1"},
-        {"role": "user", "content": "second", "session_id": "s1"},
-    ]
-    # Warm resume suppresses cold transcript replay.
-    warm_peer = _ScriptedPeer(events=[_assistant(text="warm ok"), _TURN_END], resume_ok=True)
-    warm_executor = _executor(warm_peer)
-    warm_executor._session_states["s1"] = _DeepSeekSessionState(dsh_session_id="stored-session")
-    warm_events = _run(_collect(warm_executor, messages=history))
-    warm_prompt = next(r for r in warm_peer.requests if r["method"] == "session/prompt")
-    assert warm_prompt["params"]["contentBlocks"][0]["text"] == "second"
-    assert "".join(e.text for e in warm_events if isinstance(e, TextChunk)) == "warm ok"
-    assert isinstance(warm_events[-1], TurnComplete)
+    """Process replacement after multiple turns resets wire sequence watermarks."""
+    for resume_ok, expected_reply in ((True, "warm ok"), (False, "cold ok")):
+        first_peer = _ScriptedPeer(
+            events=[_assistant(text="step a"), _assistant(text="step b"), _TURN_END]
+        )
+        replacement_peer = _ScriptedPeer(
+            events=[_assistant(text=expected_reply), _TURN_END],
+            resume_ok=resume_ok,
+        )
+        executor = _executor(first_peer)
 
-    # Declined resume falls back cleanly to a cold transcript rebuild.
-    cold_peer = _ScriptedPeer(events=[_assistant(text="cold ok"), _TURN_END], resume_ok=False)
-    cold_executor = _executor(cold_peer)
-    cold_executor._session_states["s1"] = _DeepSeekSessionState(dsh_session_id="gone")
-    cold_events = _run(_collect(cold_executor, messages=history))
-    cold_prompt = next(r for r in cold_peer.requests if r["method"] == "session/prompt")
-    text = cold_prompt["params"]["contentBlocks"][0]["text"]
-    assert "Conversation so far" in text and "first" in text and "second" in text
-    assert "".join(e.text for e in cold_events if isinstance(e, TextChunk)) == "cold ok"
-    assert isinstance(cold_events[-1], TurnComplete)
+        async def scenario(
+            ex: DeepSeekExecutor = executor,
+            p1: _ScriptedPeer = first_peer,
+            p2: _ScriptedPeer = replacement_peer,
+        ) -> list[Any]:
+            history: list[dict[str, Any]] = []
+            for turn_idx in range(3):
+                history.append({"role": "user", "content": f"q{turn_idx}", "session_id": "s1"})
+                out = await asyncio.wait_for(
+                    _collect(ex, messages=list(history)),
+                    timeout=2.0,
+                )
+                assert isinstance(out[-1], TurnComplete)
+                history.append(
+                    {"role": "assistant", "content": "step a\nstep b", "session_id": "s1"}
+                )
+            assert ex._session_states["s1"].rpc is not None
+            assert ex._session_states["s1"].rpc.last_prompt_ack_seq >= 9
+            assert p1.terminated is False
+
+            # Changing reasoning_effort replaces the RPC subprocess, whose _rx_seq restarts at 0.
+            _PEER["peer"] = p2
+            history.append({"role": "user", "content": "after swap", "session_id": "s1"})
+            return await asyncio.wait_for(
+                _collect(
+                    ex,
+                    messages=history,
+                    config=ExecutorConfig(extra={"reasoning_effort": "high"}),
+                ),
+                timeout=2.0,
+            )
+
+        events = _run(scenario())
+        assert first_peer.terminated is True
+        prompt = next(r for r in replacement_peer.requests if r["method"] == "session/prompt")
+        prompt_text = prompt["params"]["contentBlocks"][0]["text"]
+        if resume_ok:
+            assert prompt_text == "after swap"
+        else:
+            assert (
+                "Conversation so far" in prompt_text
+                and "q0" in prompt_text
+                and "after swap" in prompt_text
+            )
+        assert "".join(e.text for e in events if isinstance(e, TextChunk)) == expected_reply
+        assert isinstance(events[-1], TurnComplete)
+
+
+@pytest.mark.parametrize("teardown", ["interrupt", "close"])
+def test_teardown_while_rotating_does_not_respawn(teardown: str) -> None:
+    """A session interrupted or closed while its old process shuts down is not respawned."""
+    old_peer = _ScriptedPeer(events=[_assistant(text="one"), _TURN_END], answer_shutdown=False)
+    new_peer = _ScriptedPeer(events=[_assistant(text="respawned"), _TURN_END])
+    executor = _executor(old_peer)
+
+    async def scenario() -> list[Any]:
+        assert isinstance((await _collect(executor))[-1], TurnComplete)
+        _PEER["peer"] = new_peer
+        turn = asyncio.create_task(
+            _collect(executor, config=ExecutorConfig(extra={"reasoning_effort": "high"}))
+        )
+        await poll_until_async(lambda: any(r["method"] == "shutdown" for r in old_peer.requests))
+        if teardown == "interrupt":
+            assert await executor.interrupt_session("s1") is True
+        else:
+            await executor.close_session("s1")
+        return await asyncio.wait_for(turn, timeout=5.0)
+
+    events = _run(scenario())
+    assert [type(event) for event in events] == [ExecutorError]
+    assert new_peer.argv == []
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("teardown", ["cancel", "interrupt", "close"])
+def test_teardown_during_initialize_terminates_spawned_child(
+    teardown: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancel, interrupt, or close while ``initialize`` is held reaps the child and scratch dir."""
+    monkeypatch.setattr(
+        deepseek_executor, "_create_subprocess_exec", asyncio.create_subprocess_exec
+    )
+    scratch_root = tmp_path / "scratch"
+    scratch_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch_root))
+    pid_file = tmp_path / "held_dsh.pid"
+    fake_dsh = tmp_path / "held_dsh.py"
+    # The pid file appears only after the initialize request is read, proving the hold.
+    fake_dsh.write_text(
+        f"#!{sys.executable}\n"
+        "import os, pathlib, sys, time\n"
+        "sys.stdin.readline()\n"
+        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    fake_dsh.chmod(0o755)
+    executor = DeepSeekExecutor(
+        dsh_path=str(fake_dsh),
+        cwd=str(tmp_path),
+        env={"PATH": os.environ.get("PATH", "/usr/bin"), "HOME": str(tmp_path)},
+        omnigent_mcp=False,
+    )
+
+    async def scenario() -> tuple[int, list[Any]]:
+        events: list[Any] = []
+
+        async def consume() -> None:
+            async for event in executor.run_turn(
+                [{"role": "user", "content": "hi", "session_id": "s_cancel"}],
+                [],
+                "prompt",
+                None,
+            ):
+                events.append(event)
+
+        task = asyncio.create_task(consume())
+        await poll_until_async(
+            lambda: pid_file.exists() and pid_file.read_text(encoding="utf-8").strip()
+        )
+        child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        if teardown == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5.0)
+        else:
+            if teardown == "interrupt":
+                assert await executor.interrupt_session("s_cancel") is True
+            else:
+                await executor.close_session("s_cancel")
+            await asyncio.wait_for(task, timeout=5.0)
+        return child_pid, events
+
+    child_pid, events = _run(scenario())
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+    assert list(scratch_root.iterdir()) == []
+    if teardown != "cancel":
+        assert [type(event) for event in events] == [ExecutorError]
 
 
 def test_a_followup_reaches_the_live_session() -> None:

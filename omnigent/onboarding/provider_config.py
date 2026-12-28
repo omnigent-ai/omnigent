@@ -1407,6 +1407,27 @@ def first_available_provider(config: dict[str, object], family: str) -> Provider
     return None
 
 
+_DEEPSEEK_UNUSABLE_PROVIDER_KINDS: frozenset[str] = frozenset(
+    {DATABRICKS_KIND, SUBSCRIPTION_KIND, BEDROCK_KIND, CLI_CONFIG_KIND}
+)
+
+
+def is_deepseek_compatible_provider(entry: ProviderEntry) -> bool:
+    """Return whether *entry* is an inline OpenAI-surface provider ``dsh`` can mount."""
+    return (
+        entry.kind not in _DEEPSEEK_UNUSABLE_PROVIDER_KINDS
+        and OPENAI_FAMILY in provider_families(entry)
+    )
+
+
+def first_deepseek_compatible_provider(config: dict[str, object]) -> ProviderEntry | None:
+    """Return the first saved OpenAI-surface provider ``dsh`` can mount, or ``None``."""
+    for entry in load_providers(config).values():
+        if is_deepseek_compatible_provider(entry):
+            return entry
+    return None
+
+
 def default_provider_for_harness(config: dict[str, object], harness: str) -> ProviderEntry | None:
     """Return the default provider for *harness* (resolving its family).
 
@@ -1434,19 +1455,14 @@ def default_provider_for_harness(config: dict[str, object], harness: str) -> Pro
         default serves the resolved family.
     """
     if harness == "deepseek":
-        # DeepSeek consumes OpenAI-compatible inline providers (key/gateway/local)
-        # when explicitly configured as the openai default, and falls back to
-        # direct DEEPSEEK_API_KEY / `dsh login` when the default is Anthropic-only
-        # or a harness-specific kind (databricks, subscription, bedrock, cli-config).
+        # Only inline OpenAI-compatible providers can be mounted in the dsh overlay;
+        # harness-bound kinds fall back to DEEPSEEK_API_KEY or `dsh login`.
         provider = get_default_provider(config, OPENAI_FAMILY)
-        if provider is None or provider.kind in (
-            DATABRICKS_KIND,
-            SUBSCRIPTION_KIND,
-            BEDROCK_KIND,
-            CLI_CONFIG_KIND,
-        ):
-            return None
-        return provider
+        return (
+            provider
+            if provider is not None and is_deepseek_compatible_provider(provider)
+            else None
+        )
     family = _HARNESS_FAMILY.get(harness)
     if family is not None:
         return get_default_provider(config, family)
@@ -1541,7 +1557,8 @@ def _family_for_harness(provider: ProviderEntry, harness: str) -> str | None:
     :returns: ``"anthropic"`` / ``"openai"`` when the provider configures a
         matching family, else ``None``.
     """
-    preferred = _HARNESS_FAMILY.get(harness)
+    # dsh mounts only the OpenAI surface, matching default_provider_for_harness.
+    preferred = OPENAI_FAMILY if harness == "deepseek" else _HARNESS_FAMILY.get(harness)
     if preferred is not None and preferred in provider.families:
         return preferred
     if preferred is not None:
