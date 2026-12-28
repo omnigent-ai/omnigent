@@ -69,6 +69,16 @@ class GrantSnapshot:
         return not self.closed and self.expires_at is not None
 
 
+@dataclass(frozen=True)
+class GrantEnforcementStatus:
+    """Local enforcement evidence; admission removal alone is not traffic closure."""
+
+    enforcing: bool
+    optional: bool
+    baseline: bool
+    traffic_stopped: bool
+
+
 @dataclass
 class _GrantState:
     version: int = 0
@@ -136,6 +146,7 @@ class SandboxNetworkGrants:
         self._closed = False
         self._lock = Lock()
         self._claimed = False
+        self._control_claimed = False
         self._on_change: Callable[[], None] | None = None
 
     def allows(self, host: str, port: int) -> bool:
@@ -145,11 +156,31 @@ class SandboxNetworkGrants:
         except ValueError:
             return False
         with self._lock:
-            if destination not in self._states:
-                return False
-            now = self._now()
-            state = self._expire(destination, now)
-            return now is not None and state.expires_at is not None
+            return self._allows_locked(destination)
+
+    def allows_without_waiting(self, host: str, port: int) -> bool:
+        """Fail closed on contention for callbacks holding an enforcement lock.
+
+        One destination has at most 32 approvals. The trusted clock must remain
+        nonblocking and must not acquire any enforcement lock.
+        """
+        try:
+            destination = _destination(host, port)
+        except ValueError:
+            return False
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return self._allows_locked(destination)
+        finally:
+            self._lock.release()
+
+    def _allows_locked(self, destination: tuple[str, int]) -> bool:
+        if destination not in self._states:
+            return False
+        now = self._now()
+        state = self._expire(destination, now)
+        return now is not None and state.expires_at is not None
 
     def inspect(self, host: str, port: int) -> GrantSnapshot:
         """Observe a trusted destination, including its token for the next update."""
@@ -224,6 +255,13 @@ class SandboxNetworkGrants:
                 raise ValueError("grant state is already bound or closed")
             self._claimed = True
             self._on_change = on_change
+
+    def _claim_control(self) -> None:
+        """Bind the generation to one trusted launch controller, without transfer."""
+        with self._lock:
+            if self._control_claimed or self._closed:
+                raise ValueError("grant generation is already controlled or closed")
+            self._control_claimed = True
 
     def _observe(self) -> tuple[float | None, dict[tuple[str, int], GrantSnapshot]]:
         """Take one bounded, consistent observation for the owning proxy timer."""
