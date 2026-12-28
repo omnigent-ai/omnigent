@@ -175,9 +175,10 @@ class _Board:
         session_owner: Callable[[Conversation], str | None] | None = None,
         permission_store: PermissionStore | None = None,
         ticket_numbers_ready: Callable[[], bool] | None = None,
+        conversations: SqlAlchemyConversationStore | None = None,
     ) -> None:
         self.db_uri = db_uri
-        self.conversations = SqlAlchemyConversationStore(db_uri)
+        self.conversations = conversations or SqlAlchemyConversationStore(db_uri)
         self.owners: dict[str, str] = {}
         self.flag_off: set[str] = set()
         self.flag_reads: list[tuple[str | None, int, str | None]] = []
@@ -908,6 +909,62 @@ async def test_a_failed_lookup_is_called_once_until_its_backoff_is_due(
     assert private_detail not in caplog.text
     assert len([call for call in calls if call]) == 1
     assert board.sent.turns == []
+
+
+class _NoBackgroundPrincipalStore(SqlAlchemyConversationStore):
+    """A store that, like a deployment checking each read's caller, refuses background reads."""
+
+    def __init__(self, db_uri: str) -> None:
+        super().__init__(db_uri)
+        self.refusing = False
+        self.refused_reads = 0
+
+    def get_conversation(
+        self, conversation_id: str, *, label_keys: tuple[str, ...] | None = None
+    ) -> Conversation | None:
+        if self.refusing:
+            self.refused_reads += 1
+            raise background.BackgroundScopeUnavailableError("no request context")
+        return super().get_conversation(conversation_id, label_keys=label_keys)
+
+
+@pytest.mark.parametrize("pending", ["comment", "creation"])
+async def test_a_session_read_without_a_background_principal_backs_off(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, pending: str
+) -> None:
+    # A comment is delivered event by event; a new ticket's creation goes out on a digest page.
+    store = _NoBackgroundPrincipalStore(db_uri)
+    board = _Board(db_uri, conversations=store)
+    try:
+        clock = [1_800_000_001.0]
+        monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
+        project = board.project()
+        lead = board.lead(project)
+        if pending == "comment":
+            board.comment(project, board.ticket(project), "Status?")
+        else:
+            tickets.create_ticket(board.factory, board.person(project), title="Fix the login")
+        monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+        store.refusing = True
+        start = clock[0]
+        for elapsed in range(0, 21, 5):  # Every pass falls before the 24 s earliest retry.
+            clock[0] = start + elapsed
+            await board.worker.run_pass()
+        assert "Background principal unavailable" in caplog.text
+        assert "BackgroundScopeUnavailableError" in caplog.text
+        assert "Notification storage unavailable" not in caplog.text
+        assert store.refused_reads == 1
+        assert board.sent.turns == []
+
+        clock[0] = start + notifications.RETRY_SECONDS
+        await board.worker.run_pass()
+        assert store.refused_reads == 2
+        store.refusing = False
+        clock[0] = start + notifications.RETRY_SECONDS + notifications.RETRY_MAX_SECONDS
+        await board.worker.run_pass()
+        assert board.sent.to() == [lead]
+    finally:
+        board.factory.close()
 
 
 async def test_an_ambiguous_route_waits_out_its_backoff_before_the_next_lookup(

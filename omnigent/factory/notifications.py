@@ -653,6 +653,10 @@ class FactoryNotifications:
         self._mention_retry_at: OrderedDict[tuple[int, str, str], tuple[int, float]] = (
             OrderedDict()
         )
+        # Background passes whose session reads had no principal to act as, by event or page.
+        self._principal_retry_at: OrderedDict[tuple[int, str, str], tuple[int, float]] = (
+            OrderedDict()
+        )
         # Each project's roles, loaded once per delivery pass.
         self._pass_roles: dict[tuple[int, str], _HopRoles] = {}
         # The deployment's session lookup, and what it reported this pass by workspace and
@@ -1028,12 +1032,20 @@ class FactoryNotifications:
 
     async def _drop_lost_projects(self, resolve: ResolveProjects) -> None:
         """Recheck even quiet projects without resetting shared discovery cursors."""
-        retained = [key[1] for key in chain(self._retry_at, self._candidate_cursors, self._relays)]
+        retained = [
+            key[1]
+            for key in chain(
+                self._retry_at, self._principal_retry_at, self._candidate_cursors, self._relays
+            )
+        ]
         retained.extend(self._poll_delivery_tasks.values())
         ownership = await resolve(retained)
         for key in list(self._retry_at):
             if key[1] in ownership.not_owned:
                 self._forget_batch(key)
+        for key in list(self._principal_retry_at):
+            if key[1] in ownership.not_owned:
+                del self._principal_retry_at[key]
         for key in list(self._candidate_cursors):
             if key[1] in ownership.not_owned:
                 del self._candidate_cursors[key]
@@ -1239,6 +1251,10 @@ class FactoryNotifications:
             if opened.notification_state in DIGEST_STATES:
                 digests.append(opened)
                 continue
+            principal_key = self._singleton_retry_key(opened)
+            if self._principal_backoff_active(principal_key):
+                again = True
+                continue
             decision = Decision()
             try:
                 result = await self._event_or_backoff(project, opened, decision)
@@ -1248,6 +1264,14 @@ class FactoryNotifications:
                 # Lookup calls are spent this pass; the event stays pending, uncharged.
                 result = None
                 again = True
+            except BackgroundScopeUnavailableError as error:
+                _logger.warning(
+                    "Background principal unavailable for event %s (%s)",
+                    event.id,
+                    type(error).__name__,
+                )
+                self._defer_principal(principal_key)
+                result = None
             except EnvelopeCipherUnavailableError:
                 _logger.warning("Notification storage unavailable for event %s", event.id)
                 result = None
@@ -1257,16 +1281,29 @@ class FactoryNotifications:
             except Exception:
                 _logger.exception("Could not deliver ticket event %s", event.id)
                 result = None
+            else:
+                self._principal_retry_at.pop(principal_key, None)
             if result is None:
                 again = True
             else:
                 observed, state = result
                 await self._settle_all([observed], state, decision, project)
-        if digests:
+        digest_key = (digests[0].workspace_id, digests[0].project_id, "") if digests else None
+        if digest_key is not None and self._principal_backoff_active(digest_key):
+            again = True
+        elif digest_key is not None:
             try:
                 again |= await self._digest_events(project, digests)
             except EnvelopeWorkspaceError:
                 raise
+            except BackgroundScopeUnavailableError as error:
+                _logger.warning(
+                    "Background principal unavailable for a digest page (%d events, %s)",
+                    len(digests),
+                    type(error).__name__,
+                )
+                self._defer_principal(digest_key)
+                again = True
             except (
                 SQLAlchemyError,
                 EnvelopeDecodeError,
@@ -1275,7 +1312,21 @@ class FactoryNotifications:
             ):
                 _logger.warning("Could not deliver a digest page (%d events)", len(digests))
                 again = True
+            else:
+                self._principal_retry_at.pop(digest_key, None)
         return again
+
+    def _principal_backoff_active(self, retry_key: tuple[int, str, str]) -> bool:
+        """Whether a background read that had no principal still waits out its backoff."""
+        return self._clock() < self._principal_retry_at.get(retry_key, (0, 0.0))[1]
+
+    def _defer_principal(self, retry_key: tuple[int, str, str]) -> None:
+        attempts = self._principal_retry_at.get(retry_key, (0, 0.0))[0] + 1
+        delay = retry_delay(attempts, base_seconds=RETRY_SECONDS, max_seconds=RETRY_MAX_SECONDS)
+        self._principal_retry_at[retry_key] = (attempts, self._clock() + delay)
+        self._principal_retry_at.move_to_end(retry_key)
+        if len(self._principal_retry_at) > CANDIDATE_CURSORS_MAX:
+            self._principal_retry_at.popitem(last=False)
 
     async def _event_or_backoff(
         self, project: Project, event: TicketEvent, decision: Decision | None = None
