@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from omnigent.onboarding import goose_auth
 
@@ -144,3 +147,21 @@ def test_summary_tolerates_missing_config(tmp_path: Path, monkeypatch) -> None:
     summary = goose_auth.goose_config_summary()
     assert summary.provider is None and summary.model is None
     assert summary.ready is True
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub")
+def test_goose_info_config_replaces_invalid_utf8(tmp_path: Path, monkeypatch) -> None:
+    """Non-UTF-8 bytes in goose info output must not raise UnicodeDecodeError."""
+    import stat
+    import sys
+
+    fake_goose = tmp_path / "goose"
+    fake_goose.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stdout.buffer.write(b'goose Configuration:\\n  GOOSE_PROVIDER: anthropic\\n"
+        "  GOOSE_MODEL: claude-haiku-4-5-20251001\\n  note: \\x81\\n')\n"
+    )
+    fake_goose.chmod(fake_goose.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(goose_auth, "_goose_binary", lambda: str(fake_goose))
+    assert goose_auth.goose_info_config() == ("anthropic", "claude-haiku-4-5-20251001")
