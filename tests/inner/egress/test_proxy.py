@@ -2419,6 +2419,171 @@ async def test_s6_connect_reserializes_request_line_to_upstream(
         await upstream.wait_closed()
 
 
+def _mitm_client_websocket_echo(
+    proxy_port: int, host: str, upstream_port: int, ca_bundle: Path, message: bytes
+) -> tuple[bytes, bytes]:
+    raw = socket.create_connection(("127.0.0.1", proxy_port), timeout=10)
+    with contextlib.closing(raw):
+        raw.sendall(f"CONNECT {host}:{upstream_port} HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+        established = b""
+        while b"\r\n\r\n" not in established and (chunk := raw.recv(4096)):
+            established += chunk
+        tls = ssl.create_default_context(cafile=str(ca_bundle)).wrap_socket(
+            raw, server_hostname=host
+        )
+        with contextlib.closing(tls):
+            tls.sendall(
+                f"GET /v1/responses HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n"
+                "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n".encode()
+            )
+            received = b""
+            while b"\r\n\r\n" not in received and (chunk := tls.recv(4096)):
+                received += chunk
+            head, _, frame = received.partition(b"\r\n\r\n")
+            if not head.startswith(b"HTTP/1.1 101"):
+                return head, b""
+            mask = b"\x01\x02\x03\x04"
+            masked = bytes(byte ^ mask[index % 4] for index, byte in enumerate(message))
+            tls.sendall(bytes([0x81, 0x80 | len(message)]) + mask + masked)
+            with contextlib.suppress(TimeoutError):
+                while len(frame) < 2 + len(message) and (chunk := tls.recv(4096)):
+                    frame += chunk
+            return head, frame
+
+
+@pytest.mark.asyncio
+async def test_connect_relays_websocket_session_for_allowed_host(
+    ca_paths: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cert_path, key_path, bundle_path = ca_paths
+    host = "model.example.com"
+
+    async def _upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        with contextlib.suppress(Exception):
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+            headers = {
+                name.strip().lower(): value.strip()
+                for name, _, value in (
+                    line.decode("latin-1").partition(":") for line in head.split(b"\r\n")[1:]
+                )
+            }
+            # RFC 6455 servers refuse a handshake whose Connection header lacks "upgrade".
+            if "upgrade" not in headers.get("connection", "").lower():
+                writer.write(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\n\r\n")
+            else:
+                writer.write(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                    b"Connection: Upgrade\r\nSec-WebSocket-Accept: "
+                    b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+                )
+                await writer.drain()
+                frame_head = await asyncio.wait_for(reader.readexactly(2), timeout=10)
+                mask = await reader.readexactly(4)
+                payload = await reader.readexactly(frame_head[1] & 0x7F)
+                echoed = bytes(byte ^ mask[index % 4] for index, byte in enumerate(payload))
+                writer.write(bytes([0x81, len(echoed)]) + echoed)
+            await writer.drain()
+        writer.close()
+
+    upstream_ctx = HostCertCache(cert_path, key_path).get_ssl_context(host)
+    upstream = await asyncio.start_server(_upstream, "127.0.0.1", 0, ssl=upstream_ctx)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    proxy = EgressProxy(
+        parse_rules([f"* {host}/**"]),
+        cert_path,
+        key_path,
+        upstream_ca_bundle=bundle_path,
+        block_private_destinations=False,
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_event_loop(), "getaddrinfo", _resolve_to_loopback())
+    try:
+        head, frame = await asyncio.wait_for(
+            asyncio.to_thread(
+                _mitm_client_websocket_echo, proxy_port, host, upstream_port, bundle_path, b"ping"
+            ),
+            timeout=30,
+        )
+        assert head.startswith(b"HTTP/1.1 101"), head
+        assert frame == b"\x81\x04ping"
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
+
+
+@pytest.mark.parametrize(
+    ("rule", "expected_status", "expected_connection"),
+    [
+        pytest.param("GET {host}/**", b"426", "close", id="path-without-post"),
+        pytest.param("* {host}/**", b"403", "upgrade", id="upstream-refuses"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_connect_never_relays_client_bytes_after_websocket_upgrade_is_not_granted(
+    ca_paths: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    rule: str,
+    expected_status: bytes,
+    expected_connection: str,
+) -> None:
+    cert_path, key_path, bundle_path = ca_paths
+    host = "model.example.com"
+    heads: list[bytes] = []
+    trailing: list[bytes] = []
+
+    async def _upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        heads.append(head)
+        status = b"403 Forbidden" if b"connection: upgrade" in head.lower() else b"426 Upgrade"
+        writer.write(b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\n\r\n")
+        await writer.drain()
+        with contextlib.suppress(TimeoutError):
+            trailing.append(await asyncio.wait_for(reader.read(4096), timeout=0.5))
+        writer.close()
+
+    upstream_ctx = HostCertCache(cert_path, key_path).get_ssl_context(host)
+    upstream = await asyncio.start_server(_upstream, "127.0.0.1", 0, ssl=upstream_ctx)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    proxy = EgressProxy(
+        parse_rules([rule.format(host=host)]),
+        cert_path,
+        key_path,
+        upstream_ca_bundle=bundle_path,
+        block_private_destinations=False,
+    )
+    proxy_port = await proxy.start_tcp()
+    monkeypatch.setattr(asyncio.get_event_loop(), "getaddrinfo", _resolve_to_loopback())
+    handshake = (
+        f"GET /v1/responses HTTP/1.1\r\nHost: {host}\r\nConnection: Upgrade\r\n"
+        "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    ).encode()
+    smuggled = f"POST /admin HTTP/1.1\r\nHost: {host}\r\nContent-Length: 0\r\n\r\n".encode()
+    try:
+        response = await asyncio.wait_for(
+            asyncio.to_thread(
+                _mitm_client_send_inner,
+                proxy_port,
+                f"{host}:{upstream_port}",
+                host,
+                bundle_path,
+                handshake + smuggled,
+            ),
+            timeout=30,
+        )
+        assert response.split(b" ", 2)[1] == expected_status, response
+        assert len(heads) == 1
+        assert f"connection: {expected_connection}\r\n".encode() in heads[0].lower()
+        assert trailing in ([], [b""])
+    finally:
+        await proxy.stop()
+        upstream.close()
+        await upstream.wait_closed()
+
+
 # ---------------------------------------------------------------------------
 # Upstream trust anchor pinned at construction, not re-read per request
 #
