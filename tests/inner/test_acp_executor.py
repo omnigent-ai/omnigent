@@ -3236,6 +3236,9 @@ def _user_item(text: str) -> dict[str, Any]:
     return {"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}
 
 
+_ASSISTANT_REPLY = {"type": "message", "role": "assistant", "content": "earlier reply"}
+
+
 async def _prompt_texts(executor: AcpExecutor, prompts: list, history: list) -> list[str]:
     from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
 
@@ -3263,25 +3266,29 @@ async def test_live_session_prompt_carries_every_undelivered_user_message(
 ) -> None:
     """The runner coalesces messages held during a busy turn; the agent must get them all."""
     executor, prompts = _live_executor_recording_prompts()
-    history = [
-        _user_item("earlier request"),
-        {"type": "message", "role": "assistant", "content": "earlier reply"},
-        *(_user_item(text) for text in tail),
-    ]
+    history = [_user_item("earlier request"), _ASSISTANT_REPLY, *map(_user_item, tail)]
     assert await _prompt_texts(executor, prompts, history) == [expected_text]
 
 
-async def test_live_session_prompt_skips_a_message_already_delivered_without_reply() -> None:
-    """A turn whose agent only ran tools leaves no reply; its message is not sent again."""
+@pytest.mark.parametrize(
+    ("delivered", "since", "expected_text"),
+    [
+        ("run the tools", ["held one", "held two"], "held one\n\nheld two"),
+        ("run the tools", ["run the tools", "held"], "run the tools\n\nheld"),
+        ("yes", [_ASSISTANT_REPLY, "yes", "no"], "yes\n\nno"),
+        ("", ["held one", "held two"], "held one\n\nheld two"),
+    ],
+    ids=["tool-only-turn", "repeated-without-reply", "repeated-after-reply", "empty-initiating"],
+)
+async def test_live_session_prompt_sends_only_messages_after_the_delivered_one(
+    delivered: str, since: list[Any], expected_text: str
+) -> None:
+    """A tool-only turn leaves no reply, so the delivered message's position bounds the run."""
     executor, prompts = _live_executor_recording_prompts()
-    history = [
-        _user_item("earlier request"),
-        {"type": "message", "role": "assistant", "content": "earlier reply"},
-        _user_item("run the tools"),
-    ]
-    assert await _prompt_texts(executor, prompts, history) == ["run the tools"]
-    history += [_user_item("held one"), _user_item("held two")]
-    assert await _prompt_texts(executor, prompts, history) == ["held one\n\nheld two"]
+    history = [_user_item("earlier request"), _ASSISTANT_REPLY, _user_item(delivered)]
+    assert await _prompt_texts(executor, prompts, history) == [delivered]
+    history += [item if isinstance(item, dict) else _user_item(item) for item in since]
+    assert await _prompt_texts(executor, prompts, history) == [expected_text]
 
 
 # ---------------------------------------------------------------------------

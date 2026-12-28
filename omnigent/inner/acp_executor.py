@@ -1047,8 +1047,8 @@ class AcpExecutor(Executor):
         # actually reports that authentication is required.
         self._auth_advertisement: _AcpJsonObject = {}
         self._system_prompt_sent: bool = False
-        # Content of the last user message a ``session/prompt`` delivered to this session.
-        self._prompted_user_content: object = None
+        # History index and content of the last user message a ``session/prompt`` delivered.
+        self._prompted_user: tuple[int, object] | None = None
         # Model ids the agent listed in ``session/new.models.availableModels``.
         # Non-empty means the agent selects models through ``session/set_model``
         # rather than a ``model`` session config option.
@@ -2096,14 +2096,24 @@ class AcpExecutor(Executor):
         of them. The run stops at the agent's reply, an interruption marker, or the
         message the previous prompt delivered, which a tool-only turn leaves unanswered.
         """
+        floor = 0
+        if self._prompted_user is not None:
+            prompted_idx, prompted_content = self._prompted_user
+            # Later history drops an empty initiating message, so what follows it shifts back.
+            floor = prompted_idx + 1 if prompted_content else prompted_idx
+            prompted = messages[prompted_idx] if prompted_idx < len(messages) else None
+            if prompted_content and (
+                not isinstance(prompted, dict) or prompted.get("content") != prompted_content
+            ):
+                # History no longer lines up with the record; never repeat a delivered message.
+                return latest_user_idx
         start = latest_user_idx
-        while start > 0:
+        while start > floor:
             msg = messages[start - 1]
             if (
                 not isinstance(msg, dict)
                 or msg.get("role") != "user"
                 or is_interruption_marker(msg)
-                or msg.get("content") == self._prompted_user_content
             ):
                 break
             start -= 1
@@ -2249,7 +2259,7 @@ class AcpExecutor(Executor):
         self._session_id = None
         self._initial_model = None
         self._system_prompt_sent = False
-        self._prompted_user_content = None
+        self._prompted_user = None
         self._advertised_models = None
         self._tool_names.clear()
         self._tool_inputs.clear()
@@ -2848,7 +2858,7 @@ class AcpExecutor(Executor):
             }
         )
         if latest_user_idx is not None:
-            self._prompted_user_content = messages[latest_user_idx].get("content")
+            self._prompted_user = (latest_user_idx, messages[latest_user_idx].get("content"))
 
         deadline = loop.time() + _PROMPT_TIMEOUT_SECONDS
         accumulated_text: list[str] = []
