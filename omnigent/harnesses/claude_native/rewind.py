@@ -21,9 +21,11 @@ records have been seen.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from omnigent.harnesses.claude_native.bridge import (
     ClaudeTranscriptItem,
@@ -114,21 +116,26 @@ def _read_records(
     with (
         path.open("rb") if transcript_root is None else open_transcript(path, transcript_root)
     ) as handle:
-        handle.seek(start)
-        offset = start
-        for raw in handle:
-            if end is not None and offset >= end:
-                return
-            line_offset = offset
-            offset += len(raw)
-            if not raw.endswith(b"\n"):
-                return
-            try:
-                entry = json.loads(raw)
-            except ValueError:
-                continue
-            if isinstance(entry, dict):
-                yield _Record(line_offset, entry)
+        yield from _handle_records(handle, start, end)
+
+
+def _handle_records(handle: BinaryIO, start: int, end: int | None) -> Iterator[_Record]:
+    """Yield the complete JSON object records in ``[start, end)`` of an open transcript."""
+    handle.seek(start)
+    offset = start
+    for raw in handle:
+        if end is not None and offset >= end:
+            return
+        line_offset = offset
+        offset += len(raw)
+        if not raw.endswith(b"\n"):
+            return
+        try:
+            entry = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(entry, dict):
+            yield _Record(line_offset, entry)
 
 
 def _chained_uuid(entry: dict[str, object]) -> str | None:
@@ -309,13 +316,32 @@ def find_branched_prompt(
         rewinds, none has arrived, or the conversation cannot be compared.
     """
     try:
-        end = min(end, path.stat().st_size, cursor + _TAIL_SCAN_BYTES)
-        if end <= cursor:
-            return None
-        tail = [
-            (record, human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name))
-            for record in _read_records(path, cursor, end, transcript_root)
-        ]
+        if transcript_root is None:
+            end = min(end, path.stat().st_size, cursor + _TAIL_SCAN_BYTES)
+            if end <= cursor:
+                return None
+            tail = [
+                (
+                    record,
+                    human_prompt_item(record.entry, offset=record.offset, agent_name=agent_name),
+                )
+                for record in _read_records(path, cursor, end)
+            ]
+        else:
+            # A stat by path would follow a symlink, so the size comes from the confined handle.
+            with open_transcript(path, transcript_root) as handle:
+                end = min(end, os.fstat(handle.fileno()).st_size, cursor + _TAIL_SCAN_BYTES)
+                if end <= cursor:
+                    return None
+                tail = [
+                    (
+                        record,
+                        human_prompt_item(
+                            record.entry, offset=record.offset, agent_name=agent_name
+                        ),
+                    )
+                    for record in _handle_records(handle, cursor, end)
+                ]
         if not any(prompt for _, prompt in tail):
             return None
         since_previous_prompt: set[str] | None = None
