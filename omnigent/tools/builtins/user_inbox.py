@@ -78,12 +78,32 @@ class SysUserInboxPostTool(Tool):
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "type": {"type": "string", "enum": ["session", "pr", "url"]},
+                                    "type": {
+                                        "type": "string",
+                                        "enum": ["session", "pr", "url", "terminal"],
+                                        "description": (
+                                            "'terminal' opens one of a session's named "
+                                            "terminals, as launched with sys_terminal_launch."
+                                        ),
+                                    },
                                     "ref": {
                                         "type": "string",
-                                        "description": ("Session id, or a full http(s) URL."),
+                                        "description": (
+                                            "Session id (for session and terminal links), "
+                                            "or a full http(s) URL."
+                                        ),
                                     },
                                     "label": {"type": "string"},
+                                    "terminal": {
+                                        "type": "string",
+                                        "description": "Terminal links only: the terminal name.",
+                                    },
+                                    "terminal_session": {
+                                        "type": "string",
+                                        "description": (
+                                            "Terminal links only: the terminal's session key."
+                                        ),
+                                    },
                                 },
                                 "required": ["type", "ref"],
                                 "additionalProperties": False,

@@ -7971,6 +7971,62 @@ describe("Terminal-first shells — opening a shell from the mobile drawer", () 
     expect(probe).toHaveAttribute("data-view", "terminal");
     expect(probe).toHaveAttribute("data-terminal-view-key", "terminal:terminal_tui_main");
   });
+
+  function mockTwoShells(listCompleteAt?: number) {
+    useEnvironmentMock.mockReturnValue({
+      data: { available: true, root: null },
+      isLoading: false,
+    } as unknown as ReturnType<typeof useWorkspaceEnvironment>);
+    mockConversations([{ id: "conv_abc", permission_level: 4 }]);
+    useTerminalsMock.mockReturnValue({
+      terminals: [
+        { id: "terminal_bash_s1", name: "bash", session: "s1", running: true },
+        { id: "terminal_zsh_s2", name: "zsh", session: "s2", running: true },
+      ],
+      isLoading: false,
+      listCompleteAt,
+      error: null,
+    });
+  }
+
+  it("opens the shell a ?terminal= link names in the phone's shells drawer", async () => {
+    mockTwoShells();
+
+    renderShell("/c/conv_abc?terminal=zsh&terminal_session=s2");
+
+    await waitFor(() =>
+      expect(screen.getByTestId("terminals-panel")).toHaveAttribute(
+        "data-initial-key",
+        "terminal:terminal_zsh_s2",
+      ),
+    );
+    expect(screen.getByTestId("terminals-panel")).toHaveAttribute("data-state", "open");
+  });
+
+  it("opens the shell a ?terminal= link names in the desktop rail", async () => {
+    const baseMatchMedia = window.matchMedia;
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      ...baseMatchMedia(query),
+      matches: query === "(min-width: 1181px)",
+    }));
+    onTestFinished(() => matchMedia.mockRestore());
+    mockTwoShells();
+
+    renderShell("/c/conv_abc?terminal=zsh&terminal_session=s2");
+
+    expect(await screen.findByTestId("terminal-view-stub")).toHaveTextContent("terminal_zsh_s2");
+  });
+
+  it("says a linked shell has ended once the complete list lacks it", async () => {
+    const error = vi.spyOn(toast, "error");
+    mockTwoShells(Date.now());
+
+    renderShell("/c/conv_abc?terminal=fish&terminal_session=s9");
+
+    await waitFor(() => expect(error).toHaveBeenCalledWith("That shell has ended."));
+    expect(screen.queryByTestId("terminal-view-stub")).toBeNull();
+    error.mockRestore();
+  });
 });
 
 describe("file navigation request precedence", () => {

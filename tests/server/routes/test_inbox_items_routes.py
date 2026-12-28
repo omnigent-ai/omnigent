@@ -173,6 +173,40 @@ async def test_post_creates_an_item(client: httpx.AsyncClient, stores: SimpleNam
     assert (item["status"], item["resolution"]) == ("unread", "none")
 
 
+async def test_post_stores_a_terminal_link(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session_id = _session(stores)
+    link = {"type": "terminal", "ref": session_id, "terminal": "bash", "terminal_session": "s1"}
+
+    resp = await client.post(
+        "/v1/inbox/items", json=_body(links=[link]), headers=_from(session_id)
+    )
+
+    assert resp.status_code == 200, resp.text
+    item = resp.json()["item"]
+    assert item["links"] == [link]
+    assert item["primary_link"] == f"terminal:{session_id.replace('-', '')}/terminal_bash_s1"
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        {"type": "terminal", "ref": "0123456789abcdef0123456789abcdef", "terminal": "bash"},
+        {"type": "session", "ref": "0123456789abcdef0123456789abcdef", "terminal": "bash"},
+    ],
+    ids=["terminal-without-session-key", "terminal-fields-on-a-session-link"],
+)
+async def test_post_rejects_mismatched_terminal_fields(
+    client: httpx.AsyncClient, stores: SimpleNamespace, link: dict[str, str]
+) -> None:
+    resp = await client.post(
+        "/v1/inbox/items", json=_body(links=[link]), headers=_from(_session(stores))
+    )
+
+    assert resp.status_code == 422, resp.text
+
+
 async def test_post_event_identifies_owner_and_source_without_content(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:

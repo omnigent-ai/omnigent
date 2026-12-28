@@ -158,6 +158,8 @@ import {
   type TerminalInfo,
 } from "@/hooks/useTerminals";
 import { useWorkspaceResources } from "./useWorkspaceResources";
+import { terminalResourceId } from "@/lib/terminals";
+import { TERMINAL_LINK_PARAM, TERMINAL_SESSION_LINK_PARAM } from "@/lib/proactiveInbox";
 import { relativizeToWorkspace } from "@/hooks/useWorkspaceChangedFiles";
 import { isShareableWorkspacePath } from "./fileCommands/model";
 import { useUiOpenFile } from "@/hooks/useUiOpenFile";
@@ -1174,6 +1176,7 @@ function AppShellImpl() {
   const terminalFirst = sessionLabels["omnigent.ui"] === "terminal";
   const {
     terminals,
+    terminalListCompleteAt,
     agentTerminal,
     openTerminals,
     environmentQuery,
@@ -2984,6 +2987,41 @@ function AppShellImpl() {
     conversationId,
     createTerminal,
     shellDrafts,
+    guardFileNavigation,
+    openTerminalsPanel,
+    openTerminalTab,
+  ]);
+
+  // A link (an Inbox item, say) can name one of the session's terminals with
+  // ``?terminal=<name>&terminal_session=<key>``. Show that terminal's tab once
+  // the list has it, or say it has ended once a complete list lacks it.
+  const linkedTerminal = searchParams.get(TERMINAL_LINK_PARAM);
+  const linkedTerminalSession = searchParams.get(TERMINAL_SESSION_LINK_PARAM);
+  useEffect(() => {
+    if (!conversationId || !linkedTerminal || !linkedTerminalSession) return;
+    const key = `terminal:${terminalResourceId(linkedTerminal, linkedTerminalSession)}`;
+    const found = openTerminals.includes(key);
+    if (!found && terminalListCompleteAt === 0) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete(TERMINAL_LINK_PARAM);
+    next.delete(TERMINAL_SESSION_LINK_PARAM);
+    setSearchParams(next, { replace: true });
+    if (!found) {
+      toast.error("That shell has ended.");
+      return;
+    }
+    guardFileNavigation(null, undefined, () => {
+      if (classicDrawers()) openTerminalsPanel(key);
+      else openTerminalTab(key);
+    });
+  }, [
+    conversationId,
+    linkedTerminal,
+    linkedTerminalSession,
+    openTerminals,
+    terminalListCompleteAt,
+    searchParams,
+    setSearchParams,
     guardFileNavigation,
     openTerminalsPanel,
     openTerminalTab,

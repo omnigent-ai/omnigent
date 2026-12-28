@@ -211,6 +211,19 @@ describe("suggestionLinkTarget", () => {
     });
   });
 
+  it("routes terminal links to the session with the terminal named in the query", () => {
+    expect(
+      suggestionLinkTarget({
+        type: "terminal",
+        ref: "sess 1",
+        terminal: "bash",
+        terminal_session: "round 2",
+      }),
+    ).toEqual({ kind: "session", path: "/c/sess%201?terminal=bash&terminal_session=round+2" });
+    // Without a terminal name or session key there is nothing to open.
+    expect(suggestionLinkTarget({ type: "terminal", ref: "sess", terminal: "bash" })).toBeNull();
+  });
+
   it("allows only web links", () => {
     expect(suggestionLinkTarget({ type: "pr", ref: "https://github.com/acme/app/pull/7" })).toEqual(
       { kind: "external", href: "https://github.com/acme/app/pull/7" },
