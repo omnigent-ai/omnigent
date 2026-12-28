@@ -139,14 +139,15 @@ includes tenant/launch rejection, replacement, capability absence, lost response
 cancellation, interval edges/rounding, expiry narrowing, conflicting reuse,
 bounded history, lost UTC and uncertain closure. These fixtures do not prove
 production provider enforcement or establish a production clock guarantee.
-The mixed-peer fixture loads the frozen transport and its original intent
-dependency from local Git objects under isolated module names. This tests the
-actual historical decoder and encoder in both directions for HTTP and TCP,
-apply and inspect, with a nonzero project acknowledgement fence. The existing
-in-memory scenario remains the transport boundary; no additional service or
-shared test helper is needed. Malformed request and reply regressions stay
-within the existing byte limit and verify phase-specific failure behavior.
-The historical fixture requires those retained Git objects and never fetches.
+Literal frozen version 2 request/reply examples independently specify every
+envelope and nested intent field. Tests compare complete encoded messages and
+decode the examples in both directions for HTTP and TCP, apply and inspect,
+with a nonzero project acknowledgement fence distinct from the expected version.
+The prior historical-peer comparison is local evidence only; committed tests
+require no Git objects, historical code or network access. The existing in-memory
+scenario remains the transport boundary; no additional service or shared test
+helper is needed. Malformed request and reply regressions stay within the
+existing byte limit and verify phase-specific failure behavior.
 
 Run `uv run --no-sync pytest --confcutdir=tests/planes
 tests/planes/test_network_changes.py --reruns 0 -n 0`. The configuration boundary

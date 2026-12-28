@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import ast
 import asyncio
 import json
-import subprocess
-import sys
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -60,7 +57,6 @@ from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
 
 TOKEN = "test-service-token"
 HEADERS = Headers({PLANE_TOKEN_HEADER: TOKEN})
-FROZEN_WIRE_REVISION = "0745e381fe56741416448f03674580bd154477fd"
 WIRE_INTENT_FIELDS = {
     "key",
     "operation_id",
@@ -72,30 +68,60 @@ WIRE_INTENT_FIELDS = {
 
 
 @pytest.fixture
-def frozen_peer(monkeypatch):
-    """Load the actual historical peer with its historical intent dependency."""
-    for name, path in (
-        ("_frozen_network_grant_operations", "omnigent/planes/grant_operations.py"),
-        ("_frozen_network_transport", "omnigent/planes/network_changes.py"),
-    ):
-        source = subprocess.run(
-            ["git", "show", f"{FROZEN_WIRE_REVISION}:{path}"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        tree = ast.parse(source, filename=path)
-        if name == "_frozen_network_transport":
-            for node in tree.body:
-                if (
-                    isinstance(node, ast.ImportFrom)
-                    and node.module == "omnigent.planes.grant_operations"
-                ):
-                    node.module = "_frozen_network_grant_operations"
-        module = ModuleType(name)
-        monkeypatch.setitem(sys.modules, name, module)
-        exec(compile(tree, path, "exec"), module.__dict__)
-    return module
+def frozen_v2_exchange(scenario, action):
+    """Literal peer examples, independent of model schemas and serialization."""
+    if scenario.protocol == "http":
+        destination = {"host": "api.example.test", "port": 443}
+        capability = {
+            "rules": [
+                {
+                    "methods": ["GET"],
+                    "host_pattern": "api.example.test",
+                    "path_pattern": "/status",
+                    "port": 443,
+                    "protocol": "http",
+                    "grpc_service_pattern": None,
+                    "grpc_method_pattern": None,
+                }
+            ],
+        }
+    else:
+        destination = {
+            "name": "database",
+            "host": "data.example.test",
+            "port": 5432,
+            "allowed_cidrs": ["192.0.2.0/24"],
+        }
+        capability = {"route": destination}
+    intent = {
+        "key": {"workspace_id": 7, "project_id": "project", "grant_id": "grant"},
+        "operation_id": "operation",
+        "request_id": "request",
+        "destination": {
+            "launch": {"launch_id": "launch", "generation": "generation"},
+            "host_launch": {"host_id": "host", "session_id": "session", "runner_id": "runner"},
+            "destination": destination,
+            "capability": capability,
+        },
+        "expected_version": 9,
+        "expires_at": "2026-01-01T00:00:30Z",
+    }
+    request = {"version": 2, "attempt_id": f"mapped-{action}", "action": action, "intent": intent}
+    reply = {
+        "version": 2,
+        "request": request,
+        "outcome": "observed",
+        "evidence": {
+            "accepted": intent,
+            "resulting_version": 10,
+            "observed_earliest": 1767225600000000,
+            "observed_latest": 1767225600000000,
+            "remaining_access": "grant",
+            "effective_expires_at": "2026-01-01T00:00:30Z",
+            "affected_traffic_stopped": True,
+        },
+    }
+    return request, reply
 
 
 def utc_us(value):
@@ -348,6 +374,7 @@ def scenario(request):
     )
     owner = FixtureLaunchOwner(target, clock)
     return SimpleNamespace(
+        protocol=request.param,
         clock=clock,
         target=target,
         context=AuthenticatedProjectService(7, "project"),
@@ -389,32 +416,35 @@ async def test_versioned_integer_observation_interval(scenario):
 
 
 @pytest.mark.parametrize("action", ["apply", "inspect"])
-async def test_six_field_intents_round_trip_with_frozen_peer(scenario, frozen_peer, action):
-    frozen_peer.NetworkChangeRequest.model_validate_json(scenario.request.model_dump_json())
-    project = replace(scenario.project_intent, expected_version=7, last_acknowledged_version=7)
+async def test_six_field_intents_round_trip_with_frozen_v2(scenario, frozen_v2_exchange, action):
+    frozen_request, frozen_reply = frozen_v2_exchange
+    project = replace(scenario.project_intent, expected_version=9, last_acknowledged_version=7)
     intent = network_changes.project_intent_to_wire(project)
     request = NetworkChangeRequest(attempt_id="mapped-apply", action="apply", intent=intent)
-    scenario.owner.version = 7
+    scenario.owner.version = 9
     reply = await FixturePod(scenario).deliver(request)
     if action == "inspect":
         request = request.model_copy(update={"action": "inspect", "attempt_id": "mapped-inspect"})
         reply = await FixturePod(scenario).deliver(request)
-    assert reply.outcome == "observed" and reply.evidence.resulting_version == 8
+    assert reply.outcome == "observed" and reply.evidence.resulting_version == 10
+    assert json.loads(request.model_dump_json()) == frozen_request
     payload = json.loads(reply.model_dump_json())
+    assert payload == frozen_reply
     for encoded in (payload["request"]["intent"], payload["evidence"]["accepted"]):
         assert set(encoded) == WIRE_INTENT_FIELDS
-    old_request = frozen_peer.NetworkChangeRequest.model_validate_json(request.model_dump_json())
-    old_reply = frozen_peer.NetworkChangeReply.model_validate_json(reply.model_dump_json())
-    assert NetworkChangeRequest.model_validate_json(old_request.model_dump_json()) == request
-    assert NetworkChangeReply.model_validate_json(old_reply.model_dump_json()) == reply
-    assert old_reply.model_dump(mode="json") == payload
-    assert project.last_acknowledged_version == project.expected_version == 7
+    decoded_request = NetworkChangeRequest.model_validate_json(json.dumps(frozen_request))
+    decoded_reply = NetworkChangeReply.model_validate_json(json.dumps(frozen_reply))
+    assert decoded_request == request
+    assert decoded_reply == reply
+    assert json.loads(decoded_request.model_dump_json()) == frozen_request
+    assert json.loads(decoded_reply.model_dump_json()) == frozen_reply
+    assert project.last_acknowledged_version == 7 and project.expected_version == 9
     with pytest.raises(ValidationError):
         NetworkChangeRequest(attempt_id="unmapped", action="apply", intent=project)
 
 
 @pytest.mark.parametrize("location", ["intent", "echo", "accepted"])
-async def test_seventh_intent_field_is_invalid(scenario, frozen_peer, location):
+async def test_seventh_intent_field_is_invalid(scenario, location):
     reply = await FixturePod(scenario).deliver(scenario.request)
     body = json.loads((scenario.request if location == "intent" else reply).model_dump_json())
     target = (
@@ -423,10 +453,9 @@ async def test_seventh_intent_field_is_invalid(scenario, frozen_peer, location):
         else (body["request"]["intent"] if location == "echo" else body["evidence"]["accepted"])
     )
     target["last_acknowledged_version"] = 7
-    for peer in (network_changes, frozen_peer):
-        model = peer.NetworkChangeRequest if location == "intent" else peer.NetworkChangeReply
-        with pytest.raises(ValidationError):
-            model.model_validate_json(json.dumps(body))
+    model = NetworkChangeRequest if location == "intent" else NetworkChangeReply
+    with pytest.raises(ValidationError):
+        model.model_validate_json(json.dumps(body))
 
 
 async def test_bounded_deep_json_request_is_refused_without_dispatch(scenario):
