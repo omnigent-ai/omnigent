@@ -4,7 +4,10 @@ producer so a multi-MB tool result can't become one giant SSE frame."""
 import json
 
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result, encode_mcp_image_result
-from omnigent.runtime.tool_result_replay import image_omitted_placeholder
+from omnigent.runtime.tool_result_replay import (
+    document_omitted_placeholder,
+    image_omitted_placeholder,
+)
 from omnigent.util.json_types import JsonObject
 
 # 1 MiB: bounds AP's streamed/persisted mirror; the model's own view stays full.
@@ -19,10 +22,11 @@ def cap_tool_output(output: str, *, max_bytes: int | None = None) -> str:
     encoded = output if output.isascii() else output.encode("utf-8")
     if len(encoded) <= max_bytes:
         return output
-    output = _cap_image_envelope(output, max_bytes)
-    encoded = output if output.isascii() else output.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return output
+    for omit_media in (_cap_image_envelope, _cap_document_blocks):
+        output = omit_media(output, max_bytes)
+        encoded = output if output.isascii() else output.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return output
     omitted = len(encoded) - max_bytes
     # Drop a partial trailing multibyte char left by slicing on a byte boundary.
     prefix = encoded[:max_bytes]
@@ -74,3 +78,46 @@ def _cap_image_envelope(output: str, max_bytes: int) -> str:
                 content = [{"type": "text", "text": "Error:"}, *content]
             return json.dumps(content)
     return output
+
+
+def _cap_document_blocks(output: str, max_bytes: int) -> str:
+    """Omit base64 documents, largest first, so a capped content-block list stays valid JSON."""
+    try:
+        blocks = json.loads(output)
+    except (ValueError, TypeError):
+        return output
+    if not isinstance(blocks, list):
+        return output
+    document_bytes = {
+        index: _compact_json_bytes(block)
+        for index, block in enumerate(blocks)
+        if _is_base64_document(block)
+    }
+    if not document_bytes:
+        return output
+    total_bytes = _compact_json_bytes(blocks)
+    for index in sorted(document_bytes, key=document_bytes.__getitem__, reverse=True):
+        media_type = blocks[index]["source"].get("media_type")
+        blocks[index] = {
+            "type": "text",
+            "text": document_omitted_placeholder(
+                media_type if isinstance(media_type, str) else None
+            ),
+        }
+        # Compact separators make each replacement change the list by its own size delta.
+        total_bytes += _compact_json_bytes(blocks[index]) - document_bytes[index]
+        if total_bytes <= max_bytes:
+            break
+    return json.dumps(blocks, separators=(",", ":"))
+
+
+def _is_base64_document(block: object) -> bool:
+    if not isinstance(block, dict) or block.get("type") != "document":
+        return False
+    source = block.get("source")
+    return isinstance(source, dict) and source.get("type") == "base64"
+
+
+def _compact_json_bytes(value: object) -> int:
+    # ``ensure_ascii`` output is ASCII, so its length is its UTF-8 size.
+    return len(json.dumps(value, separators=(",", ":")))

@@ -58,6 +58,15 @@ def image_omitted_placeholder(media_type: str | None) -> str:
     return _omitted_placeholder(media_type, "image")
 
 
+def document_omitted_placeholder(media_type: str | None) -> str:
+    """Return the placeholder text for a stripped inline document.
+
+    :param media_type: Document MIME type when known, e.g. ``"application/pdf"``.
+    :returns: Human/agent-readable placeholder naming how to recover it.
+    """
+    return _omitted_placeholder(media_type, "document")
+
+
 def _omitted_placeholder(media_type: object, kind: str) -> str:
     """Return the placeholder text for a stripped inline payload.
 

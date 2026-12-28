@@ -6,6 +6,7 @@ Each assertion is chosen so the corresponding production breakage turns it red.
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import Any
 
@@ -14,6 +15,7 @@ import pytest
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result
 from omnigent.runtime.tool_output import MAX_TOOL_OUTPUT_BYTES, cap_tool_output
 from omnigent.runtime.tool_result_replay import (
+    document_omitted_placeholder,
     image_omitted_placeholder,
     tool_result_content_blocks,
 )
@@ -218,3 +220,67 @@ def test_cap_ordinary_json_with_image_field_uses_existing_byte_cap() -> None:
     output = json.dumps({"content": "A" * MAX_TOOL_OUTPUT_BYTES, "image": "ordinary data"})
     assert cap_tool_output(output).startswith(output[:MAX_TOOL_OUTPUT_BYTES])
     assert _TRUNCATION_MARKER in cap_tool_output(output)
+
+
+def _pdf_document(size_bytes: int) -> dict[str, Any]:
+    pdf = b"%PDF-1.4\n" + b"0" * size_bytes
+    return {
+        "type": "document",
+        "source": {
+            "type": "base64",
+            "media_type": "application/pdf",
+            "data": base64.b64encode(pdf).decode(),
+        },
+    }
+
+
+def test_cap_document_history_keeps_read_result_valid_json() -> None:
+    read_result = [
+        {"type": "text", "text": "PDF file read: /tmp/report.pdf"},
+        _pdf_document(2 * MAX_TOOL_OUTPUT_BYTES),
+    ]
+    output = json.dumps(read_result, separators=(",", ":"))
+
+    capped = cap_tool_output(output)
+
+    assert len(capped.encode("utf-8")) <= MAX_TOOL_OUTPUT_BYTES
+    assert _TRUNCATION_MARKER not in capped
+    assert tool_result_content_blocks(capped).blocks == [
+        {"type": "text", "text": "PDF file read: /tmp/report.pdf"},
+        {"type": "text", "text": document_omitted_placeholder("application/pdf")},
+    ]
+    assert cap_tool_output(capped) == capped
+
+
+def test_cap_document_history_omits_largest_documents_first() -> None:
+    small = _pdf_document(1_000)
+    content = [small, {"type": "text", "text": "between"}, _pdf_document(MAX_TOOL_OUTPUT_BYTES)]
+    expected = json.dumps(
+        [
+            small,
+            {"type": "text", "text": "between"},
+            {"type": "text", "text": document_omitted_placeholder("application/pdf")},
+        ],
+        separators=(",", ":"),
+    )
+
+    capped = cap_tool_output(json.dumps(content), max_bytes=len(expected))
+
+    assert capped == expected
+    blocks = tool_result_content_blocks(capped).blocks
+    assert blocks is not None
+    assert blocks[0]["source"]["data"] == small["source"]["data"]
+
+
+def test_cap_non_base64_document_uses_existing_byte_cap() -> None:
+    document = {
+        "type": "document",
+        "source": {
+            "type": "text",
+            "media_type": "text/plain",
+            "data": "A" * MAX_TOOL_OUTPUT_BYTES,
+        },
+    }
+    capped = cap_tool_output(json.dumps([document]))
+    assert capped.startswith(json.dumps([document])[:MAX_TOOL_OUTPUT_BYTES])
+    assert _TRUNCATION_MARKER in capped
