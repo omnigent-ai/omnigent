@@ -116,29 +116,87 @@ const options = {
   timeout: 240_000,
 };
 
-it("opens a new window on the current page from the Dock menu", options, async () => {
-  await withDesktop("demo-cuj-1", async ({ electronApp, window, serverUrl, sessionId }) => {
-    await window.goto(`${serverUrl}/c/${sessionId}`);
-    await window.getByText(SESSION_TITLE).first().waitFor({ timeout: 45_000 });
-    step("session open in the only window");
-    await pause();
-    const before = await listWindows(electronApp);
-    assert.equal(before.length, 1);
+/** Focus window `id` in the main process, as clicking it does. */
+async function focusWindow(electronApp, id) {
+  await electronApp.evaluate(({ BrowserWindow }, windowId) => {
+    BrowserWindow.fromId(windowId).focus();
+  }, id);
+}
 
-    await clickDockNewWindow(electronApp);
-    step("Dock menu New Window clicked");
-    const opened = await eventually(
-      () => electronApp.windows().find((page) => page !== window && page.url().includes("/c/")),
-      "new window",
-      20_000,
+/** A small non-Omnigent window in front, standing in for another app having focus. */
+async function focusAnotherApp(electronApp) {
+  await electronApp.evaluate(({ BrowserWindow }) => {
+    const other = new BrowserWindow({ width: 420, height: 160, x: 40, y: 40 });
+    void other.loadURL(
+      "data:text/html,<body style='font:24px sans-serif;padding:24px'>Another app in front</body>",
     );
-    await opened.getByText(SESSION_TITLE).first().waitFor({ timeout: 45_000 });
-    step("new window shows the same session");
-    assert.equal(new URL(opened.url()).pathname, `/c/${sessionId}`);
-    assert.equal((await listWindows(electronApp)).length, 2);
-    await pause(3_000);
+    other.focus();
   });
-});
+  await eventually(
+    () =>
+      electronApp.evaluate(
+        ({ BrowserWindow }) =>
+          !/^https?:/.test(BrowserWindow.getFocusedWindow()?.webContents.getURL() ?? "http:"),
+      ),
+    "another app focused",
+    10_000,
+  );
+}
+
+it(
+  "opens a new window on the most recently used window's page from the Dock menu",
+  options,
+  async () => {
+    await withDesktop("demo-cuj-1", async ({ electronApp, window, serverUrl, sessionId }) => {
+      await window.goto(`${serverUrl}/c/${sessionId}`);
+      await window.getByText(SESSION_TITLE).first().waitFor({ timeout: 45_000 });
+      step("session open in the only window");
+      await pause();
+      const [first] = await listWindows(electronApp);
+
+      await clickDockNewWindow(electronApp);
+      step("Dock menu New Window clicked");
+      const second = await eventually(
+        () => electronApp.windows().find((page) => page !== window && page.url().includes("/c/")),
+        "new window",
+        20_000,
+      );
+      await second.getByText(SESSION_TITLE).first().waitFor({ timeout: 45_000 });
+      step("new window shows the same session");
+      assert.equal(new URL(second.url()).pathname, `/c/${sessionId}`);
+      const afterFirst = await listWindows(electronApp);
+      assert.equal(afterFirst.length, 2);
+      await pause(2_500);
+
+      // The newer window moves to the home page and is used last; then another app takes focus.
+      await second.goto(`${serverUrl}/`);
+      await eventually(() => new URL(second.url()).pathname === "/", "home page");
+      await focusWindow(electronApp, afterFirst.find((win) => win.id !== first.id).id);
+      step("newer window on the home page, used last");
+      await pause();
+      await focusAnotherApp(electronApp);
+      step("another app in front");
+      await pause();
+
+      await clickDockNewWindow(electronApp);
+      step("Dock menu New Window clicked again");
+      const third = await eventually(
+        () =>
+          electronApp
+            .windows()
+            .find((page) => page !== window && page !== second && /^https?:/.test(page.url())),
+        "third window",
+        20_000,
+      );
+      await third.waitForLoadState("domcontentloaded");
+      // Cloning the oldest window instead would reopen the session.
+      assert.equal(new URL(third.url()).pathname, "/");
+      assert.equal((await listWindows(electronApp)).length, 3);
+      step("third window clones the home page of the window used last");
+      await pause(3_000);
+    });
+  },
+);
 
 it("opens a window on the saved server from the Dock menu when none is open", options, async () => {
   await withDesktop("demo-cuj-2", async ({ electronApp, window, serverUrl, sessionId }) => {
@@ -163,7 +221,10 @@ it("opens a window on the saved server from the Dock menu when none is open", op
     await clickDockNewWindow(electronApp);
     step("Dock menu New Window clicked");
     const opened = await eventually(
-      () => electronApp.windows().find((page) => page.url().startsWith(serverUrl)),
+      () =>
+        electronApp
+          .windows()
+          .find((page) => page !== window && !page.isClosed() && page.url().startsWith(serverUrl)),
       "new window",
       20_000,
     );
