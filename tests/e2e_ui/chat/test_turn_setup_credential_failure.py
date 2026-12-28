@@ -18,7 +18,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from playwright.sync_api import Browser, Page, expect
+from playwright.sync_api import Browser, Page, Response, expect
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from tests._helpers.browser import user_page
@@ -34,6 +34,8 @@ _ASSISTANT = '[data-testid="message-bubble"][data-role="assistant"]'
 _USER = '[data-testid="message-bubble"][data-role="user"]'
 _ERROR_PILL = '[data-testid="error-pill"][data-level="error"]'
 _TURN_TIMEOUT_MS = 90_000
+_GENERIC_HEADLINE = "Something went wrong"
+_RUNNER_DISCONNECTED = "The session's runner isn't connected to the server."
 
 _AGENT_YAML = """\
 spec_version: 1
@@ -119,7 +121,11 @@ def hold_for_recording(page: Page, milliseconds: int) -> None:
         page.wait_for_timeout(milliseconds)
 
 
-def run_scripted_turn(page: Page, mock_url: str) -> dict[str, str]:
+def is_send_post(response: Response) -> bool:
+    return response.request.method == "POST" and response.url.endswith("/events")
+
+
+def run_scripted_turn(page: Page, mock_url: str) -> dict[str, object]:
     """Send a prompt with a scripted reply; return the reply or this turn's error pill text."""
     nonce = uuid.uuid4().hex[:8]
     marker, token = f"usr-{nonce}", f"ast-{nonce}"
@@ -127,17 +133,25 @@ def run_scripted_turn(page: Page, mock_url: str) -> dict[str, str]:
     # Spare copies stop background requests such as title generation from taking the reply.
     configure_mock_llm(mock_url, [{"text": token}] * 4, key=marker, match=marker)
     pills = page.locator(_ERROR_PILL)
-    new_pill = pills.nth(pills.count())
+    pills_before = pills.count()
+    new_pill = pills.nth(pills_before)
     page.get_by_role("textbox", name="Message the agent").fill(
         f"Context marker {marker}. Reply with exactly this token and nothing else: {token}"
     )
-    page.get_by_role("button", name="Send", exact=True).click()
+    with page.expect_response(is_send_post, timeout=_TURN_TIMEOUT_MS):
+        page.get_by_role("button", name="Send", exact=True).click()
     reply = page.locator(_ASSISTANT, has_text=token).first
     expect(reply.or_(new_pill)).to_be_visible(timeout=_TURN_TIMEOUT_MS)
     if reply.is_visible():
         hold_for_recording(page, 1_500)
         return {"reply": token}
+    # A refused send's own card renders after its response; let it land before reading.
+    page.wait_for_timeout(1_000)
     headline = new_pill.get_by_test_id("error-headline").inner_text()
+    headlines = [
+        pills.nth(index).get_by_test_id("error-headline").inner_text()
+        for index in range(pills_before, pills.count())
+    ]
     expander = new_pill.locator('button[aria-expanded="false"]')
     if expander.count() > 0:
         expander.first.click()
@@ -149,11 +163,11 @@ def run_scripted_turn(page: Page, mock_url: str) -> dict[str, str]:
     except (AssertionError, PlaywrightTimeoutError):
         message = ""
     hold_for_recording(page, 5_000)
-    return {"headline": headline, "message": message}
+    return {"headline": headline, "message": message, "headlines": headlines}
 
 
 def save_observation(
-    name: str, page: Page, observed: dict[str, str], stack: ServerRunner, session_id: str
+    name: str, page: Page, observed: dict[str, object], stack: ServerRunner, session_id: str
 ) -> None:
     directory = os.environ.get("OMNIGENT_E2E_RECORD_DIR")
     if not directory:
@@ -197,5 +211,9 @@ def test_credential_outage_names_cause_and_recovers(
     assert "reply" not in outage, f"the new session replied despite the outage: {outage}"
     shown = f"{outage['headline']} {outage['message']}"
     assert "credential" in shown.lower(), f"error does not name the credential failure: {shown!r}"
+    assert _GENERIC_HEADLINE not in outage["headlines"], f"generic outage headline: {outage}"
+    assert _RUNNER_DISCONNECTED not in outage["headlines"], (
+        f"an online runner's credential refusal is shown as a disconnected runner: {outage}"
+    )
     assert "reply" in warm, f"a session that needed no new credentials failed: {warm}"
     assert "reply" in recovered, f"turn did not recover once credentials returned: {recovered}"

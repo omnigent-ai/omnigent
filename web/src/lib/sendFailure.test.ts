@@ -36,4 +36,40 @@ describe("describeSendFailure", () => {
     const error = new ApiError("Session not found", 404, "not_found");
     expect(describeSendFailure(error)).toEqual({ message: "Session not found", code: "not_found" });
   });
+
+  function runnerRefusal(sessionError: unknown): ApiError {
+    return new ApiError(
+      "Runner rejected the message: runner_credentials_unavailable: no token",
+      503,
+      "runner_unavailable",
+      null,
+      null,
+      null,
+      { errorFields: { session_error: sessionError } },
+    );
+  }
+
+  it("reads a refusal as the failure the server recorded on the session", () => {
+    const recorded = {
+      code: "runner_rejected_event",
+      message: "runner_credentials_unavailable: no token",
+      title: "The host couldn't get workspace credentials, so this turn didn't start.",
+      remediation: "Check the host's workspace sign-in, then send the message again.",
+    };
+    expect(describeSendFailure(runnerRefusal(recorded))).toEqual({
+      message: recorded.message,
+      code: "runner_rejected_event",
+      recorded,
+    });
+  });
+
+  it.each([null, "runner_rejected_event", { code: "runner_rejected_event" }, { message: "x" }])(
+    "keeps the runner_unavailable reading when session_error is %j",
+    (sessionError) => {
+      expect(describeSendFailure(runnerRefusal(sessionError))).toEqual({
+        message: "Runner rejected the message: runner_credentials_unavailable: no token",
+        code: "runner_unavailable",
+      });
+    },
+  );
 });

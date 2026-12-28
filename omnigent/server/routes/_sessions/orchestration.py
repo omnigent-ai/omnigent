@@ -10659,19 +10659,28 @@ def _publish_routed_model(session_id: str, model: str) -> None:
     session_stream.publish(session_id, event.model_dump())
 
 
-def _runner_reject_detail(response: httpx.Response) -> str:
-    """
-    Describe a runner's refusal of a forwarded event, for the user-visible error.
+# Headline and next step for runner refusals whose cause the user can act on,
+# keyed by the runner's error code.
+_RUNNER_REFUSAL_GUIDANCE: dict[str, tuple[str, str]] = {
+    "runner_credentials_unavailable": (
+        "The host couldn't get workspace credentials, so this turn didn't start.",
+        "Check the host's workspace sign-in, then send the message again. "
+        "If it keeps failing, restart the host.",
+    ),
+}
 
-    Runner errors carry a flat code/detail pair or a nested error object. A
-    proxy or an unhandled path can return any shape, so this falls back to a
-    body preview and finally to the bare status code — the caller needs a
-    non-empty message either way. Tolerates response fakes that expose only
-    ``status_code``, since those stand in for the runner across the tests.
+
+def _runner_reject_code_and_detail(response: httpx.Response) -> tuple[str | None, str | None]:
+    """
+    Read the code and detail from a runner's refusal of a forwarded event.
+
+    Runner errors carry a flat code/detail pair or a nested error object.
+    Tolerates response fakes that expose only ``status_code``, since those
+    stand in for the runner across the tests.
 
     :param response: The runner's 4xx/5xx response to the forwarded event.
-    :returns: A one-line detail, e.g.
-        ``"harness_spawn_failed: harness spawn failed (see runner log)"``.
+    :returns: ``(code, detail)``, each ``None`` when absent, e.g.
+        ``("harness_spawn_failed", "harness spawn failed (see runner log)")``.
     """
     detail: str | None = None
     code: str | None = None
@@ -10686,6 +10695,22 @@ def _runner_reject_detail(response: httpx.Response) -> str:
             raw_code = raw_code.get("code")
         detail = raw_detail.strip() if isinstance(raw_detail, str) and raw_detail.strip() else None
         code = raw_code.strip() if isinstance(raw_code, str) and raw_code.strip() else None
+    return code, detail
+
+
+def _runner_reject_detail(response: httpx.Response) -> str:
+    """
+    Describe a runner's refusal of a forwarded event, for the user-visible error.
+
+    A proxy or an unhandled path can return any shape, so this falls back to a
+    body preview and finally to the bare status code — the caller needs a
+    non-empty message either way.
+
+    :param response: The runner's 4xx/5xx response to the forwarded event.
+    :returns: A one-line detail, e.g.
+        ``"harness_spawn_failed: harness spawn failed (see runner log)"``.
+    """
+    code, detail = _runner_reject_code_and_detail(response)
     if detail is None and code is not None:
         return code
     if detail is None:
@@ -11312,7 +11337,16 @@ async def _forward_event_to_runner(
                     detail=_reject_detail,
                 ),
             )
-            _reject_error = ErrorDetail(code="runner_rejected_event", message=_reject_detail)
+            _reject_code, _ = _runner_reject_code_and_detail(_forward_resp)
+            _reject_title, _reject_remediation = _RUNNER_REFUSAL_GUIDANCE.get(
+                _reject_code or "", (None, None)
+            )
+            _reject_error = ErrorDetail(
+                code="runner_rejected_event",
+                message=_reject_detail,
+                title=_reject_title,
+                remediation=_reject_remediation,
+            )
             # Persist before publishing: a client that reloads on the ``failed``
             # edge must not race a snapshot that has no ``last_task_error`` yet.
             # The item id lets a client whose 503 was lost match the refusal to
@@ -11330,9 +11364,12 @@ async def _forward_event_to_runner(
                 _reject_error,
                 failure_origin="runner_rejected_event",
             )
+            # The code stays runner_unavailable for older clients; ``session_error``
+            # lets a client show this refusal as the failure it just recorded.
             raise OmnigentError(
                 f"Runner rejected the message: {_reject_detail}",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
+                fields={"session_error": _reject_error.model_dump(exclude_none=True)},
             )
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.

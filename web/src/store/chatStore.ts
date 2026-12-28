@@ -3632,6 +3632,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     };
 
     let sandboxStatusAtPost: SandboxStatus | null | undefined;
+    let blocksAtPost: readonly AnyBlock[] | null = null;
     inFlightSends.set(stableId, false);
     try {
       await waitForPrior();
@@ -3784,6 +3785,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       posting = true;
       const postResult = await withStillSendingMark(sessionId, tempId, () => {
         sandboxStatusAtPost = conversationRegistry.peek(sessionId)?.getState().sandboxStatus;
+        blocksAtPost = (setterForState(sessionId) ?? get()).blocks;
         const post = postEvent(
           sessionId,
           {
@@ -4231,10 +4233,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // or a parked upload already says what happened, so it adds none.
       const sentText = failGet().isNativeTerminalSession ? messageContentText(content) : "";
       const failureCard: ErrorBlock | null =
-        deliveredDespiteFailure || parked !== null
+        deliveredDespiteFailure ||
+        parked !== null ||
+        (failure.recorded !== undefined &&
+          statusShowedRefusal(failGet().blocks, blocksAtPost, failure.recorded))
           ? null
           : {
               ...makeClientErrorBlock(message, code),
+              ...structuredErrorFields(failure.recorded ?? null),
               // Throttling leaves the session healthy: a notice, so its row shows no error.
               ...(throttled ? { level: "info" as const, title: message } : {}),
               ...(serverRefused
@@ -12378,6 +12384,25 @@ function failUnavailableStream(
       ],
     };
   });
+}
+
+/**
+ * Whether the session's failed status already showed this refusal while its POST
+ * was out: the server publishes the failure before it answers the POST.
+ */
+function statusShowedRefusal(
+  blocks: readonly AnyBlock[],
+  blocksAtPost: readonly AnyBlock[] | null,
+  refusal: { code: string; message: string },
+): boolean {
+  return blocks.some(
+    (block) =>
+      block.type === "error" &&
+      block.fromSessionStatus === true &&
+      block.code === refusal.code &&
+      block.message === refusal.message &&
+      !(blocksAtPost?.includes(block) ?? false),
+  );
 }
 
 /**
