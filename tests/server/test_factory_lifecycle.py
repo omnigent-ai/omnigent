@@ -1186,6 +1186,7 @@ def test_bounded_session_reads_restore_the_default_policy(db_uri: str, owner_sta
             complete = factory.session_conversation(child.id)
             assert complete is not None and complete.labels["unrelated"] == "full read"
             assert factory.owner_of_session(complete) == expected_owner
-        assert any("ORDER BY session_permissions.level DESC" in query for query in statements)
+        # The default read ranks grants, so its ORDER BY is the level's rank.
+        assert any("ORDER BY CASE session_permissions.level WHEN" in query for query in statements)
     finally:
         factory.close()

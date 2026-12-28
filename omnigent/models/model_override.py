@@ -95,16 +95,12 @@ _CLAUDE_FAMILY_HARNESSES: frozenset[str] = frozenset(
 # dispatch gate instead of leaking a ``HARNESS_ANTIGRAVITY_MODEL`` the SDK can
 # never route.
 _ANTIGRAVITY_FAMILY_HARNESSES: frozenset[str] = frozenset(
-    {
-        "antigravity",
-        "agy",
-        "google-antigravity",
-        # The native agy TUI bridge is equally Gemini-native (it drives the
-        # same Gemini-backed ``agy`` runtime), so it shares the reject-list.
-        "antigravity-native",
-        "native-antigravity",
-    }
+    {"antigravity", "agy", "google-antigravity"}
 )
+# The native agy harness is deliberately absent above: it passes the override to
+# ``agy --model``, whose catalog is the signed-in account's (Gemini plus Claude/GPT)
+# and never lists Databricks-served spellings, even behind a Databricks profile.
+_ANTIGRAVITY_NATIVE_HARNESSES: frozenset[str] = frozenset({"antigravity-native"})
 # A ``databricks-`` gateway prefix marks an id bound to the Databricks gateway,
 # which antigravity never reaches — a definitive mismatch on its own.
 _DATABRICKS_GATEWAY_PREFIX = "databricks-"
@@ -158,9 +154,12 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
     Single-vendor harnesses reject the other family and ids whose family
     cannot be determined — failing loud at dispatch beats an opaque
     harness/gateway error after spawn.
-    The Gemini-native ``antigravity`` harness rejects the Claude/GPT
+    The Gemini-native ``antigravity`` SDK harness rejects the Claude/GPT
     families and any ``databricks-`` gateway id (it has no gateway path),
     but accepts Gemini shapes and bare/ambiguous ids the SDK may honor.
+    The native ``antigravity-native`` harness rejects only Databricks-served
+    ids (:func:`is_databricks_model_id`): the agy CLI serves whatever its
+    account's catalog lists, under agy's own model names.
     Multi-model harnesses (pi, openai-agents) accept any validated id.
 
     :param harness: Harness id from the sub-agent spec, alias or
@@ -196,6 +195,12 @@ def model_family_mismatch(harness: str, model: str) -> str | None:
             f"harness {canon!r} is Gemini-native and cannot run Claude/GPT or "
             f"Databricks-gateway models; got {model!r}. Use a Gemini id "
             "or the claude_code / codex / pi worker for those families."
+        )
+    if canon in _ANTIGRAVITY_NATIVE_HARNESSES and is_databricks_model_id(model):
+        return (
+            f"harness {canon!r} launches the agy CLI, which takes the ids `agy models` "
+            f"lists, not Databricks-served ids; got {model!r}. Use an agy model id, "
+            "or the claude_code / codex / pi worker for gateway models."
         )
     return None
 

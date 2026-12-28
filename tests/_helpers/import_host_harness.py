@@ -314,8 +314,12 @@ def patch_local_sessions(
     sessions: Mapping[str, LocalSessionImport | Exception],
     *,
     load_delay_s: float = 0.0,
+    before_load: Callable[[str], None] | None = None,
 ) -> contextlib.ExitStack:
-    """Make the host's transcript readers serve ``sessions`` (oldest last)."""
+    """Make the host's transcript readers serve ``sessions`` (oldest last).
+
+    ``before_load`` runs on the host's reader thread before each session is read.
+    """
     order = list(sessions)
 
     def _across(*, limit: int) -> list[tuple[str, str]]:
@@ -325,6 +329,8 @@ def patch_local_sessions(
         return tuple(order[:limit])
 
     def _load(_source: str, session_id: str) -> LocalSessionImport:
+        if before_load is not None:
+            before_load(session_id)
         if load_delay_s:
             time.sleep(load_delay_s)
         value = sessions[session_id]
