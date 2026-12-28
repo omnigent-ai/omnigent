@@ -876,7 +876,8 @@ async def test_firing_refuses_what_the_link_reports(manager: Any, fault: str, er
         changes, values = {}, {"user_id": BOB, "account_generation": generation}
     elif fault == "stalled":
         changes = {INITIALIZING_FIELD: env.task_id}
-        values = {"created_at": int(time.time()) - 20 * 60}
+        # Past its first hourly fire, that fire's widest stagger and the 20-minute timeout.
+        values = {"created_at": int(time.time()) - 2 * 3600}
         env.tasks.update(env.task_id, session_id=None)
     if values:
         with get_or_create_engine(env.db_uri).begin() as connection:

@@ -168,6 +168,11 @@ def fire_offset_seconds(task_id: str, window_s: float) -> int:
     return int.from_bytes(hashlib.sha256(task_id.encode("utf-8")).digest()[:8], "big") % window
 
 
+def max_stagger_seconds(occurrence: int, following: int) -> int:
+    """The widest stagger window for *occurrence*: half the gap to *following*."""
+    return (following - occurrence) // 2
+
+
 def manual_trigger_key(authorized_session_id: str | None = None) -> str:
     """A fresh key for one Run now request; each request is its own occurrence."""
     key = f"manual:{uuid.uuid4().hex}"

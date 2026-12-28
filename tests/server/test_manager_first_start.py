@@ -202,6 +202,12 @@ async def _first_start(make: Any) -> tuple[Any, Any, str, dict[str, Any], Any, A
     return app, client, project, binding, watcher, fake
 
 
+def _deadline(task: Any) -> int:
+    """When a marked first start stalls: 20 minutes after its first hourly fire, whose claim
+    the durable scheduler may stagger by up to half an hour."""
+    return (task.created_at // 3600 + 1) * 3600 + 30 * 60 + 20 * 60
+
+
 async def _shown(client: Any, project: str, binding_id: str) -> dict[str, Any]:
     """The link as the settings page lists it."""
     links = (await client.get(_links(project))).json()["data"]
@@ -372,7 +378,7 @@ async def test_a_stalled_first_start_needs_repair_and_gets_a_fresh_deadline(
         monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake, failures=1))
         await _fire_on_sandbox(app, task, fake=fake, startup=startup)
     if start != "failed":
-        now = task.created_at + 20 * 60 - 1
+        now = _deadline(task) - 1
         monkeypatch.setattr(time, "time", lambda: now)
         await _shown(client, project, binding["id"])
         with recorded_statements(engines=[sa.Engine]) as starting_statements:
@@ -394,7 +400,7 @@ async def test_a_stalled_first_start_needs_repair_and_gets_a_fresh_deadline(
     else:
         # A failed launch retries, so its link shows starting until the deadline.
         assert (await _shown(client, project, binding["id"]))["manager_state"] == "starting"
-        now = task.created_at + 20 * 60 + 1
+        now = _deadline(task) + 1
         monkeypatch.setattr(time, "time", lambda: now)
         shown = await _shown(client, project, binding["id"])
         assert shown["manager_reason"] == "The watcher didn't finish starting."
@@ -404,7 +410,7 @@ async def test_a_stalled_first_start_needs_repair_and_gets_a_fresh_deadline(
     replacement = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
     assert replacement.id != task.id
     assert replacement.created_at == now
-    now += 20 * 60 - 1
+    now = _deadline(replacement) - 1
     assert (await _shown(client, project, binding["id"]))["manager_state"] == "starting"
     now += 2
     assert (await _shown(client, project, binding["id"]))["manager_state"] == "needs_repair"
@@ -481,6 +487,8 @@ async def test_the_poll_after_a_failed_first_start_starts_fresh_only_when_it_nev
             shown = await _shown(client, project, binding["id"])
         assert shown["manager_state"] == "needs_repair"
         assert "Repair" in shown["manager_reason"]
+        [refused] = [run for run in tasks.list_runs(task.id)[0] if run.status == "skipped"]
+        assert (refused.error, tasks.get(task.id).state) == (shown["manager_reason"], "paused")
         conversations = app.state.factory.conversation_store
         # Even an empty settlement marker distinguishes a move from an initial launch.
         tasks.update(task.id, state="active")  # The refused poll paused the watcher.
@@ -641,15 +649,20 @@ async def test_a_first_prompt_saved_before_unlink_is_never_delivered(
         await inputs.shutdown()
 
 
-# Guards Pause, Repair and Resume before any session exists; a reviewer would miss it because
-# a paused replacement and a Resume of a sessionless watcher each take their own branch.
+# Guards Pause, Repair and Resume before any session exists, then a start on the first hourly
+# fire 55 minutes after the link; a reviewer would miss it because a paused replacement and a
+# Resume of a sessionless watcher each take their own branch, and other rows fire at once.
 @pytest.mark.asyncio
 async def test_a_link_paused_repaired_and_resumed_before_its_first_fire_still_starts(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.server.routes import sessions
+    from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 
+    real_time, hour = time.time, (int(time.time()) // 3600 + 1) * 3600
+    shift = [hour - 55 * 60 - real_time()]  # The link is made at :05.
+    monkeypatch.setattr(time, "time", lambda: real_time() + shift[0])
     app, client, project, binding, _watcher, fake = await _first_start(make)
     path = f"{_links(project)}/{binding['id']}"
     assert (await client.post(f"{path}/pause")).status_code == 200
@@ -662,7 +675,20 @@ async def test_a_link_paused_repaired_and_resumed_before_its_first_fire_still_st
     watcher = app.state.scheduled_task_store.get(repaired.json()["manager_task_id"])
     monkeypatch.setattr(sessions, "_run_managed_launch", _Launches(app, fake))
     startup = FakeStartupInputs()
-    await _fire_on_sandbox(app, watcher, fake=fake, startup=startup)
+    armed: list[tuple[float, Any]] = []
+    scheduler = ScheduledTaskScheduler(
+        app.state.scheduled_task_store,
+        build_on_fire(_deps_for_app(app, fake=fake, startup=startup)),
+        now=lambda: time.time(),
+        schedule_call=lambda delay, fire: armed.append((delay, fire)),
+        cancel_call=lambda _timer: None,
+    )
+    scheduler.add(watcher)
+    assert round(time.time() + armed[0][0]) == hour
+    shift[0] = hour - real_time()
+    await armed[0][1]()
+    await _drain()
+    await _drain_managed_launches()
     session_id = app.state.scheduled_task_store.get(watcher.id).session_id
     assert session_id is not None
     assert [item["session_id"] for item in startup.enqueued] == [session_id]

@@ -28,6 +28,7 @@ from omnigent.server.scheduled.schedule import (
     is_queued_trigger_key,
     is_trigger_automation,
     manual_trigger_key,
+    max_stagger_seconds,
     next_scheduled_time,
     occurrence_host_id,
     retry_attempt,
@@ -1561,7 +1562,7 @@ class PersistentTaskScheduler:
             return task.next_run_at
         window = stagger_seconds
         if next_run is not None:
-            window = min(window, (next_run - task.next_run_at) // 2)
+            window = min(window, max_stagger_seconds(task.next_run_at, next_run))
         return task.next_run_at + fire_offset_seconds(task.id, window)
 
     def _deferred_by_stagger(

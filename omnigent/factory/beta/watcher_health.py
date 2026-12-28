@@ -15,6 +15,7 @@ from omnigent.factory.managed_tasks import (
     WatcherTarget,
     watcher_target,
 )
+from omnigent.server.scheduled.schedule import max_stagger_seconds, next_scheduled_time
 from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
@@ -34,6 +35,17 @@ INITIALIZING_FIELD = "manager_initializing"
 START_FAILURE_FIELD = "manager_start_failure"
 # Bound the marked watcher's first start; Repair creates a watcher with a fresh clock.
 STARTING_TIMEOUT_SECONDS = 20 * 60
+
+
+def _first_start_deadline(task: ScheduledTask) -> int:
+    """When a marked first start counts as stalled: the timeout after the latest moment the
+    durable scheduler may claim its first scheduled fire."""
+    active = replace(task, state="active")  # A paused watcher keeps its deadline.
+    first = next_scheduled_time(active, task.created_at)
+    following = next_scheduled_time(active, first) if first is not None else None
+    if first is None or following is None:
+        return task.created_at + STARTING_TIMEOUT_SECONDS
+    return first + max_stagger_seconds(first, following) + STARTING_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True)
@@ -177,7 +189,7 @@ def watcher_health(
                 return repair
             if task.state == "paused" and desired == "paused":
                 return WatcherHealth("paused")
-            if time.time() - task.created_at >= STARTING_TIMEOUT_SECONDS:
+            if time.time() >= _first_start_deadline(task):
                 return replace(repair, reason="The watcher didn't finish starting.")
             if task.state != "active" or desired != "active":
                 return repair
