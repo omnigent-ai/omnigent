@@ -90,6 +90,7 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.managed_hosts import parse_project_repository
+from omnigent.server.project_session_cleanup import runner_binding_options
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
@@ -1396,7 +1397,10 @@ def create_hosts_router(
                     exc_info=True,
                 )
 
-        from omnigent.stores.conversation_store import ProfileHostBinding
+        from omnigent.stores.conversation_store import (
+            CleanupArchivedLaunchError,
+            ProfileHostBinding,
+        )
 
         profile_binding: ProfileHostBinding | None = None
         profile_catalog = getattr(request.app.state, "sandbox_profiles", None)
@@ -1536,6 +1540,9 @@ def create_hosts_router(
                     workspace = worktree.workspace or worktree.worktree_path
                     git_branch = worktree.branch
 
+            binding_options = await runner_binding_options(
+                getattr(request.app.state, "factory", None), target.conv
+            )
             try:
                 await host_registry.admit_launch(
                     conn,
@@ -1547,17 +1554,19 @@ def create_hosts_router(
                 await _rollback_worktree()
                 raise
 
-            bound = host_profile is not None or await asyncio.to_thread(
-                conversation_store.set_runner_id,
-                body.session_id,
-                runner_id,
-            )
+            refusal = "session already has a runner bound"
+            try:
+                bound = host_profile is not None or await asyncio.to_thread(
+                    conversation_store.set_runner_id,
+                    body.session_id,
+                    runner_id,
+                    **binding_options,
+                )
+            except CleanupArchivedLaunchError as error:
+                bound, refusal = False, error.message
             if not bound:
                 await _rollback_worktree()
-                raise HTTPException(
-                    status_code=400,
-                    detail="session already has a runner bound",
-                )
+                raise HTTPException(status_code=400, detail=refusal)
 
             async def persist_binding() -> None:
                 """Record cleanup identity before making the new binding visible."""
@@ -1614,6 +1623,7 @@ def create_hosts_router(
                             git_branch=git_branch,
                             expected_binding=profile_binding,
                             replace_stale_runner=True,
+                            **binding_options,
                         )
                     except ValueError as exc:
                         raise HTTPException(status_code=409, detail=str(exc)) from exc
