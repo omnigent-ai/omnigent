@@ -401,6 +401,7 @@ OpenCode credential. See the [OpenCode harness guide](opencode-native.md).
 executor:
   harness: opencode-native     # aliases: opencode, native-opencode
   model: anthropic/<model-id>  # optional; OpenCode's provider/model form
+  variant: max                 # optional; same as a model#max suffix, and wins over one
 ```
 
 ### Goose

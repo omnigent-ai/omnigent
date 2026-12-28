@@ -155,6 +155,7 @@ from omnigent.server.feature_flags import (
     serve_feature_flags,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
+from omnigent.server.health_liveness_cache import HealthLivenessReads
 from omnigent.server.known_errors import known_exception_error
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
 from omnigent.server.managed_sandbox_reaper import ManagedSandboxReaper
@@ -3311,6 +3312,12 @@ def create_app(
                 stop_when_closed=True, context=startup_context.copy(), project_plane=True
             )
 
+    def undelivered_notices_enabled() -> bool:
+        return deployment_gate_enabled(
+            lambda: app.state.feature_flags.enabled(Feature.FACTORY_UNDELIVERED_NOTICES),
+            "factory_undelivered_notices",
+        )
+
     def build_factory_notifications(*, project_plane: bool = False) -> FactoryNotifications | None:
         """The Factory outbox worker for this plane's owned projects; None without Factory.
 
@@ -3337,6 +3344,7 @@ def create_app(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
             ),
+            undelivered_notices_enabled=undelivered_notices_enabled,
             agent_role_mentions_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
                 "factory_agent_role_mentions",
@@ -4260,6 +4268,7 @@ def create_app(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_DIGEST_WRITES),
                 "factory_digest_writes",
             ),
+            undelivered_notices_enabled=undelivered_notices_enabled,
             agent_role_mentions_enabled=lambda: deployment_gate_enabled(
                 lambda: app.state.feature_flags.enabled(Feature.FACTORY_AGENT_ROLE_MENTIONS),
                 "factory_agent_role_mentions",
@@ -5180,7 +5189,12 @@ def create_app(
         )
 
     @shared_read_scope()
-    def _bulk_session_liveness(ids: list[str]) -> dict[str, SessionLiveness]:
+    def _bulk_session_liveness(
+        ids: list[str],
+        *,
+        read_connectivity: Callable[[list[str]], dict[str, SessionConnectivity]] | None = None,
+        read_hosts_online: Callable[[list[str]], set[str]] | None = None,
+    ) -> dict[str, SessionLiveness]:
         """
         Bulk strict-liveness check with a fixed, small number of SQL
         queries.
@@ -5219,13 +5233,15 @@ def create_app(
 
         :param ids: Session/conversation ids to check, e.g.
             ``["conv_abc123", "conv_def456"]``.
+        :param read_connectivity: Optional connectivity read for the polled health route.
+        :param read_hosts_online: Optional host status read for the polled health route.
         :returns: Mapping ``session_id -> SessionLiveness``. Ids with
             no conversation row default to
             ``SessionLiveness(runner_online=True, host_online=None)``
             (mirrors the legacy single-session path, which treated a
             missing row as reachable).
         """
-        connectivity = conversation_store.get_session_connectivity(ids)
+        connectivity = (read_connectivity or conversation_store.get_session_connectivity)(ids)
         # One consistent clock for the whole batch's freshness checks.
         liveness_now = int(time.time())
 
@@ -5241,7 +5257,7 @@ def create_app(
         host_ids_to_check = {
             conn.host_id for conn in connectivity.values() if conn.host_id is not None
         }
-        online_hosts = _bulk_hosts_online(list(host_ids_to_check))
+        online_hosts = (read_hosts_online or _bulk_hosts_online)(list(host_ids_to_check))
         host_versions = _bulk_host_versions(list(host_ids_to_check))
         result: dict[str, SessionLiveness] = {}
         for sid in ids:
@@ -5276,6 +5292,8 @@ def create_app(
                 host_version=host_version,
             )
         return result
+
+    health_liveness_reads = HealthLivenessReads()
 
     @app.get("/health")
     async def health(
@@ -5322,7 +5340,21 @@ def create_app(
         # them (a trivial conversation load queued for seconds). See
         # ``_bulk_session_liveness`` for the query-count reduction.
         all_ids = ([session_id] if session_id is not None else []) + batch_ids
-        liveness = await asyncio.to_thread(_bulk_session_liveness, all_ids) if all_ids else {}
+        liveness = (
+            await asyncio.to_thread(
+                _bulk_session_liveness,
+                all_ids,
+                read_connectivity=partial(
+                    health_liveness_reads.connectivity,
+                    read=conversation_store.get_session_connectivity,
+                ),
+                read_hosts_online=partial(
+                    health_liveness_reads.hosts_online, read=_bulk_hosts_online
+                ),
+            )
+            if all_ids
+            else {}
+        )
         # Missing ids default to reachable / no-host, matching the bulk
         # lookup's own missing-row terminal.
         _missing = SessionLiveness(runner_online=True, host_online=None)

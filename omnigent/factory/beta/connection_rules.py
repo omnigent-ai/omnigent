@@ -51,13 +51,6 @@ class ConnectionAccountRef:
 
 
 @dataclass(frozen=True)
-class ConnectionDestination:
-    kind: Literal["lead", "factory_ticket"]
-    stage_id: str | None = None
-    extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
-
-
-@dataclass(frozen=True)
 class ConnectionRule:
     id: str
     project_id: str
@@ -68,8 +61,6 @@ class ConnectionRule:
     account_ref: ConnectionAccountRef
     events: list[str]
     filters: dict[str, Any]
-    destination: ConnectionDestination
-    destination_project_id: str
     desired_state: Literal["active", "paused"]
     revision: int
     created_by: str
@@ -77,19 +68,13 @@ class ConnectionRule:
     request_key: str
     manager_task_id: str | None = None
     manager_operation: dict[str, Any] | None = None
-    # Post a link to the Factory ticket on the source item; off unless stored as JSON true.
-    post_ticket_link: bool = False
     extra: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> ConnectionRule:
         values = fields_with_extensions(cls, payload, version=1)
-        values["post_ticket_link"] = values.get("post_ticket_link") is True
         values["account_ref"] = ConnectionAccountRef(
             **fields_with_extensions(ConnectionAccountRef, values["account_ref"])
-        )
-        values["destination"] = ConnectionDestination(
-            **fields_with_extensions(ConnectionDestination, values["destination"])
         )
         rule = cls(**values)
         _require_field_types(rule)
@@ -136,7 +121,6 @@ def _require_field_types(rule: ConnectionRule) -> None:
         rule.project_id,
         rule.provider_instance,
         rule.scope_key,
-        rule.destination_project_id,
         rule.account_ref.connection_ref,
         rule.account_ref.principal_user_id,
     )
@@ -144,8 +128,6 @@ def _require_field_types(rule: ConnectionRule) -> None:
         all(isinstance(text, str) for text in texts)
         and rule.provider in RULE_PROVIDERS
         and rule.desired_state in ("active", "paused")
-        and rule.destination.kind in ("lead", "factory_ticket")
-        and (rule.destination.stage_id is None or isinstance(rule.destination.stage_id, str))
         and isinstance(rule.source_scope, dict)
         and isinstance(rule.filters, dict)
         and _within_depth(rule.source_scope)
@@ -188,8 +170,7 @@ class ConnectionRuleStore:
         """
         _require_field_types(rule)
         payload = asdict(rule)
-        for name in ("account_ref", "destination"):
-            payload[name] = payload_with_extensions(payload[name])
+        payload["account_ref"] = payload_with_extensions(payload["account_ref"])
         stored = payload_with_extensions(payload, version=1)
         require_decoded_limit("connection_rule", stored, label="A connection rule")
         if stored.get("revision") != (1 if expected_revision is None else expected_revision + 1):
