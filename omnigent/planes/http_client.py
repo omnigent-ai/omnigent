@@ -22,6 +22,7 @@ from omnigent.planes.api import (
     PLANE_TOKEN_HEADER,
     ROLE_DELEGATION_HEADER,
     ROLE_SESSION_PATH,
+    SESSION_PROMPT_ANSWER_PATH,
     TICKET_WRITE_HEADER,
     TICKET_WRITE_PATH,
     CommentReceipt,
@@ -32,6 +33,8 @@ from omnigent.planes.api import (
     RoleSessionRequest,
     SessionEventsRequest,
     SessionEventsUnsupported,
+    SessionPromptAnswerReply,
+    SessionPromptAnswerRequest,
     TicketActivityProjectUnavailable,
     TicketActivityRequest,
     TicketActivityUnsupported,
@@ -240,6 +243,50 @@ class HttpTicketWrites(_HttpPlaneClient):
 
 class HttpTurnDelivery(_HttpPlaneClient):
     """Accept a turn through the private API, keeping ambiguous outcomes pending."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        base_url: str = "http://session-plane",
+        transport: httpx.AsyncBaseTransport | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        host_routed: bool = False,
+    ) -> None:
+        super().__init__(token=token, base_url=base_url, transport=transport, clock=clock)
+        self.prompt_answers_reach_other_replicas = host_routed
+
+    async def answer_prompt(self, request: SessionPromptAnswerRequest) -> SessionPromptAnswerReply:
+        """Never retry an answer: only an old route's refusal is definitively unsupported."""
+        if not self.prompt_answers_reach_other_replicas:
+            return SessionPromptAnswerReply(outcome="unsupported")
+        headers = {OMNIGENT_SLICE_KEY_HEADER: request.host_id} if request.host_id else {}
+        try:
+            response = await self._client.post(
+                SESSION_PROMPT_ANSWER_PATH,
+                json=request.model_dump(),
+                headers=headers,
+                timeout=15.0,
+            )
+            if response.status_code in (404, 405, 501):
+                return SessionPromptAnswerReply(outcome="unsupported")
+            if response.status_code in (401, 422):
+                return SessionPromptAnswerReply(outcome="not_delivered")
+            if response.status_code == 503:
+                refusal = response.json()
+                if isinstance(refusal, dict) and refusal.get("delivery_refused") is True:
+                    return SessionPromptAnswerReply(outcome="not_delivered")
+            if response.status_code == 200:
+                return SessionPromptAnswerReply.model_validate(response.json())
+            if response.status_code == 403:
+                raise OmnigentError(
+                    "The target server refused this prompt answer", code=ErrorCode.FORBIDDEN
+                )
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return SessionPromptAnswerReply(outcome="not_delivered")
+        except (httpx.RequestError, ValueError):
+            pass
+        return SessionPromptAnswerReply(outcome="delivery_unknown")
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._clock() < self._auth_retry_at:
