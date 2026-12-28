@@ -459,7 +459,7 @@ _AUTOMATION_MARKER_LABEL_KEYS: tuple[str, ...] = (
 )
 
 # Every label the watcher check reads from a session in the chain.
-_WATCH_CHAIN_LABEL_KEYS: tuple[str, ...] = (
+WATCH_CHAIN_LABEL_KEYS: tuple[str, ...] = (
     WRAPPER_LABEL_KEY,
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
     *REVIEW_SELECTION_LABEL_KEYS,
@@ -512,14 +512,25 @@ def _chain_mode_concept(session: Conversation, harness: str) -> str | None:
 
 
 def _chain_allows_watcher_skip(
-    worker_id: str, worker_harness: str | None, conversation_store: ConversationStore
+    worker_id: str,
+    worker_harness: str | None,
+    conversation_store: ConversationStore,
+    loaded_rows: Mapping[str, Conversation] | None = None,
 ) -> bool:
     """Walk up from the worker and report whether its watchers may skip the card.
 
-    Each session is read by primary key when the check runs, so a mode changed after the
-    policy build is seen.
+    A session in *loaded_rows*, which the policy build read for this request with the watch
+    labels, is used as loaded. Any other session is read by primary key here.
     """
-    worker = conversation_store.get_conversation(worker_id, label_keys=_WATCH_CHAIN_LABEL_KEYS)
+
+    def chain_row(conversation_id: str) -> Conversation | None:
+        if loaded_rows is not None and conversation_id in loaded_rows:
+            return loaded_rows[conversation_id]
+        return conversation_store.get_conversation(
+            conversation_id, label_keys=WATCH_CHAIN_LABEL_KEYS
+        )
+
+    worker = chain_row(worker_id)
     if worker is None:
         return False
     chain: list[tuple[Conversation, str | None]] = [(worker, canonicalize_harness(worker_harness))]
@@ -527,7 +538,7 @@ def _chain_allows_watcher_skip(
         # The cap also stops a cycle of parent links.
         if len(chain) >= MAX_WATCH_APPROVAL_CHAIN_SESSIONS:
             return False
-        parent = conversation_store.get_conversation(parent_id, label_keys=_WATCH_CHAIN_LABEL_KEYS)
+        parent = chain_row(parent_id)
         if parent is None:
             return False
         chain.append((parent, _chain_member_harness(parent)))
@@ -560,7 +571,10 @@ def _chain_allows_watcher_skip(
 
 
 def watcher_approval_skip_allowed(
-    worker_id: str, worker_harness: str | None, conversation_store: ConversationStore
+    worker_id: str,
+    worker_harness: str | None,
+    conversation_store: ConversationStore,
+    loaded_rows: Mapping[str, Conversation] | None = None,
 ) -> bool:
     """Whether a worker's ``sys_watch_set`` may run without its approval card.
 
@@ -571,10 +585,13 @@ def watcher_approval_skip_allowed(
     :param worker_id: The worker session, started by an agent.
     :param worker_harness: The harness the worker runs, from its spec, or ``None``.
     :param conversation_store: The store the chain is read from.
+    :param loaded_rows: Sessions the policy build already read for this request, by id.
     :returns: Whether the watcher skips the card.
     """
     try:
-        return _chain_allows_watcher_skip(worker_id, worker_harness, conversation_store)
+        return _chain_allows_watcher_skip(
+            worker_id, worker_harness, conversation_store, loaded_rows
+        )
     except Exception:
         _logger.warning("Could not check the session chain for a watcher; asking", exc_info=True)
         return False
