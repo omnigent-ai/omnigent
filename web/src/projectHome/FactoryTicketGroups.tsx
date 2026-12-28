@@ -2,12 +2,11 @@
 // from the server, so a lane shows even when none of its tickets is on a stage's first
 // page, and every cell pages on its own.
 
-import { useCallback, useEffect, useState, type CSSProperties, type ReactNode } from "react";
+import { useState, type CSSProperties, type ReactNode } from "react";
 import {
   keepPreviousData,
   useInfiniteQuery,
   useQuery,
-  useQueryClient,
   type UseQueryResult,
 } from "@tanstack/react-query";
 import {
@@ -36,6 +35,7 @@ import {
   TICKET_COUNTS_MAX_LANES,
   type TicketActions,
   type FactoryStage,
+  type FactoryWorkRules,
   type StageCount,
   type Ticket,
   type TicketGroup,
@@ -44,7 +44,6 @@ import {
 } from "@/lib/factoryApi";
 import { finishedSummary } from "@/lib/factoryStages";
 import { isRetryableRequestError } from "@/lib/queryRetry";
-import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import {
   BOARD_MENU_TRIGGER_CLASS,
@@ -54,6 +53,8 @@ import {
 } from "./factoryBoardStyles";
 import { StageBadge } from "./FactoryStageAppearance";
 import { ticketLaneLabel as laneLabel, ticketLaneQuery, ticketLanes } from "./factoryTicketLanes";
+import type { ticketFilterRestrictions } from "./factoryTicketFilters";
+import { useRefreshSettingsOnRefusal, useReportRefusal } from "./useFactoryRefusal";
 
 /** Past this many lanes, the rest start collapsed and load their counts when opened. */
 export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
@@ -87,17 +88,6 @@ function groupKey(
   return [...factoryKeys.boardView(projectId, viewerId, actions), "group", group] as const;
 }
 
-/** Unsupported grouping responses require a fresh settings read. */
-function useReportRefusal(error: Error | null, onRefused: () => void, group: TicketGroup) {
-  useEffect(() => {
-    if (
-      error instanceof ApiError &&
-      (error.status === 409 || (group === "kind" && error.status === 422))
-    )
-      onRefused();
-  }, [error, onRefused, group]);
-}
-
 /** A lane's counts from a counts response, joined on its exact value. */
 function countsFor(
   counted: TicketGroupCounts | undefined,
@@ -115,7 +105,9 @@ export function TicketGroupMenu({
   groupings,
   group,
   onChange,
+  restrictions,
 }: {
+  restrictions?: ReturnType<typeof ticketFilterRestrictions>;
   groupings: readonly TicketGroup[];
   group: TicketGroup | null;
   onChange: (group: TicketGroup | null) => void;
@@ -140,11 +132,22 @@ export function TicketGroupMenu({
           onValueChange={(value) => onChange(value === "none" ? null : (value as TicketGroup))}
         >
           <DropdownMenuRadioItem value="none">None</DropdownMenuRadioItem>
-          {groupings.map((option) => (
-            <DropdownMenuRadioItem key={option} value={option}>
-              {GROUP_LABELS[option]}
-            </DropdownMenuRadioItem>
-          ))}
+          {groupings.map((option) => {
+            const reason = option === "owner" ? restrictions?.groupOwner : undefined;
+            return (
+              <DropdownMenuRadioItem
+                key={option}
+                value={option}
+                disabled={Boolean(reason)}
+                title={reason}
+              >
+                <span className="flex flex-col">
+                  <span>{GROUP_LABELS[option]}</span>
+                  {reason && <span className="text-xs text-muted-foreground">{reason}</span>}
+                </span>
+              </DropdownMenuRadioItem>
+            );
+          })}
         </DropdownMenuRadioGroup>
       </DropdownMenuContent>
     </DropdownMenu>
@@ -161,6 +164,7 @@ export function FactoryTicketGroups({
   finished,
   foldControlFor,
   group,
+  kinds,
   stageCounts,
   renderCards,
   overlayClearance,
@@ -176,12 +180,26 @@ export function FactoryTicketGroups({
   /** The control that folds Finished away again, on the stage that shows it. */
   foldControlFor?: (stage: FactoryStage) => (() => void) | undefined;
   group: TicketGroup;
+  kinds?: FactoryWorkRules["kinds"];
   stageCounts: ReadonlyMap<string, StageCount>;
   renderCards: RenderTicketCards;
   overlayClearance?: string;
 }) {
-  const lanePages = useInfiniteQuery(ticketLaneQuery(projectId, group, viewerId, actions));
-  const lanes = ticketLanes(group, lanePages.data?.pages ?? []);
+  const needsLanePages = group !== "kind" || actions.kind === undefined;
+  const lanePages = useInfiniteQuery({
+    ...ticketLaneQuery(projectId, group, viewerId),
+    enabled: needsLanePages,
+  });
+  const lanes: TicketGroupLane[] =
+    group === "kind" && actions.kind !== undefined
+      ? [
+          {
+            value: actions.kind,
+            no_value: actions.kind === "",
+            label: kinds?.find((kind) => kind.id === actions.kind)?.name,
+          },
+        ]
+      : ticketLanes(group, lanePages.data?.pages ?? []);
   // Keyed by exact lane value; Maps, since any text can be a value.
   const [openedByHand, setOpenedByHand] = useState<ReadonlyMap<string, boolean>>(new Map());
   // Whether a lane starts open is fixed when it first appears, so a refresh that adds a lane
@@ -212,27 +230,17 @@ export function FactoryTicketGroups({
     placeholderData: keepPreviousData,
     ...GROUP_QUERY,
   });
-  // One settings read per burst of refusals; fresh settings drop the grouping. It replaces
-  // any read already in flight, which may predate the refusal.
-  const queryClient = useQueryClient();
-  const [refused, setRefused] = useState(false);
-  const onRefused = useCallback(() => setRefused(true), []);
-  useEffect(() => {
-    if (!refused) return;
-    void queryClient
-      .invalidateQueries({ queryKey: factoryKeys.settings(projectId) })
-      .finally(() => setRefused(false));
-  }, [refused, projectId, queryClient]);
-  useReportRefusal(lanePages.error, onRefused, group);
+  const onRefused = useRefreshSettingsOnRefusal(projectId);
+  useReportRefusal(needsLanePages ? lanePages.error : null, onRefused, group);
   useReportRefusal(sharedCounts.error, onRefused, group);
   const columns: CSSProperties = {
     gridTemplateColumns: `repeat(${stages.length}, minmax(13rem, 1fr))${finished ? " 8rem" : ""}`,
   };
   const boardFinished = finished && finishedSummary(finished.stages, stageCounts);
   let status: ReactNode = null;
-  if (lanePages.isPending) {
+  if (needsLanePages && lanePages.isPending) {
     status = <Spinner className="m-2 size-4 text-muted-foreground" aria-label="Loading lanes" />;
-  } else if (lanePages.isError) {
+  } else if (needsLanePages && lanePages.isError) {
     let failure = "Couldn’t load the lanes.";
     if (lanePages.isFetchNextPageError) failure = "Couldn’t load more lanes.";
     else if (lanes.length > 0) failure = "Couldn’t refresh the lanes.";
@@ -343,7 +351,7 @@ export function FactoryTicketGroups({
           />
         ))}
         {status}
-        {lanePages.hasNextPage && !lanePages.isFetchNextPageError && (
+        {actions.kind === undefined && lanePages.hasNextPage && !lanePages.isFetchNextPageError && (
           <Button
             variant="ghost"
             size="sm"

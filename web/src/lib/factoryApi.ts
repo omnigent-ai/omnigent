@@ -441,6 +441,8 @@ export interface StageCount extends TicketCount {
 export interface TicketActions {
   needs?: "you" | "input";
   owner?: string | readonly string[];
+  /** Stage lists only; kind counts use group=kind and value instead. */
+  kind?: string;
   onUnsupportedOwnerFilter?: () => void;
 }
 
@@ -555,6 +557,7 @@ export const factoryKeys = {
       viewer,
       actions.needs ?? null,
       actions.owner ?? null,
+      ...(actions.kind === undefined ? [] : ["kind", actions.kind]),
     ] as const,
   boardReadState: (projectId: string, viewer: string | null) =>
     [
@@ -1150,6 +1153,15 @@ async function ticketPage(
   };
 }
 
+function kindFiltered<T>(page: T, kind: string | undefined): T {
+  if (kind !== undefined) {
+    const applied = page as { group?: unknown; value?: unknown };
+    if (applied.group !== "kind" || applied.value !== kind)
+      throw new ApiError("This server can't filter tickets by Kind.", 409, null);
+  }
+  return page;
+}
+
 /** One page of a stage's tickets, newest first. */
 export function listTickets(
   projectId: string,
@@ -1161,11 +1173,11 @@ export function listTickets(
   return ticketPage(
     projectPath(
       projectId,
-      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions), kind: actions.kind })}`,
     ),
     signal,
     actions,
-  );
+  ).then((page) => kindFiltered(page, actions.kind));
 }
 
 /** One page of the project's tickets, newest first, in one stage or, without `stageId`, all of them. */
@@ -1213,12 +1225,7 @@ export async function listCellTickets(
     ...actions,
     owner: params.owner,
   });
-  if (filter.group === "kind") {
-    const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
-    if (applied.group !== "kind" || applied.value !== filter.value)
-      throw new ApiError("This server does not support grouping by Kind.", 409, null);
-  }
-  return page;
+  return kindFiltered(page, filter.group === "kind" ? filter.value : undefined);
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */

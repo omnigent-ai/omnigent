@@ -1,27 +1,58 @@
 // A Factory board's ticket filters. The URL carries them, so Back and Forward restore them;
 // this viewer's last choice on a project is saved in this browser for a return that names none.
 
-import type { TicketActions } from "@/lib/factoryApi";
+import type { TicketActions, TicketGroup } from "@/lib/factoryApi";
 import { readJson, writeJson } from "./factoryBoardLanes";
 
 export type TicketNeeds = NonNullable<TicketActions["needs"]>;
 
-/** The filters a board applies: one ticket action, and the owners to match. */
+/** The filters a board remembers, including choices temporarily set aside during search. */
 export interface TicketFilters {
   needs?: TicketNeeds;
   owners: string[];
+  /** Empty selects No kind; undefined leaves kinds unfiltered. */
+  kind?: string;
 }
 
 const NEEDS_PARAM = "needs";
 const OWNER_PARAM = "owner";
+const KIND_PARAM = "kind";
+
+/** Owner takes precedence until Kind and Owner can combine. */
+function compatibleFilters(filters: TicketFilters): TicketFilters {
+  return {
+    ...filters,
+    kind: filters.owners.length > 0 ? undefined : filters.kind,
+  };
+}
+
+/** Keep temporary intersection restrictions together so they can be lifted together. */
+export function ticketFilterRestrictions(
+  filters: TicketFilters,
+  group: TicketGroup | null,
+  searching: boolean,
+) {
+  const kind = filters.kind !== undefined;
+  return {
+    kind: searching
+      ? "Clear the search to filter by kind."
+      : filters.owners.length > 0
+        ? "Clear the Owner filter to filter by kind."
+        : group === "owner"
+          ? "Clear Group by Owner to filter by kind."
+          : undefined,
+    owner: kind ? "Clear the Kind filter to filter by owner." : undefined,
+    groupOwner: kind ? "Clear the Kind filter to group by owner." : undefined,
+  };
+}
 
 /** Whether the URL names a ticket filter, even one this board can't apply. */
 export function hasTicketFilterParams(search: URLSearchParams): boolean {
-  return search.has(NEEDS_PARAM) || search.has(OWNER_PARAM);
+  return search.has(NEEDS_PARAM) || search.has(OWNER_PARAM) || search.has(KIND_PARAM);
 }
 
 export function hasTicketFilters(filters: TicketFilters): boolean {
-  return filters.needs !== undefined || filters.owners.length > 0;
+  return filters.needs !== undefined || filters.owners.length > 0 || filters.kind !== undefined;
 }
 
 function parseNeeds(value: unknown): TicketNeeds | undefined {
@@ -29,10 +60,11 @@ function parseNeeds(value: unknown): TicketNeeds | undefined {
 }
 
 export function ticketFiltersFromSearch(search: URLSearchParams): TicketFilters {
-  return {
+  return compatibleFilters({
     needs: parseNeeds(search.get(NEEDS_PARAM)),
     owners: [...new Set(search.getAll(OWNER_PARAM))],
-  };
+    kind: search.get(KIND_PARAM) ?? undefined,
+  });
 }
 
 /** *search* with its ticket filters replaced by *filters*; its other parameters keep their order. */
@@ -43,8 +75,11 @@ export function withTicketFilters(
   const next = new URLSearchParams(search);
   next.delete(NEEDS_PARAM);
   next.delete(OWNER_PARAM);
+  next.delete(KIND_PARAM);
   if (filters.needs) next.set(NEEDS_PARAM, filters.needs);
   for (const owner of filters.owners) next.append(OWNER_PARAM, owner);
+  const { kind } = compatibleFilters(filters);
+  if (kind !== undefined) next.set(KIND_PARAM, kind);
   return next;
 }
 
@@ -58,13 +93,14 @@ export function readSavedTicketFilters(storageKey: string | null): TicketFilters
   if (storageKey === null) return { owners: [] };
   const stored = readJson<unknown>(storageKey, null);
   if (typeof stored !== "object" || stored === null) return { owners: [] };
-  const { needs, owners } = stored as { needs?: unknown; owners?: unknown };
-  return {
+  const { needs, owners, kind } = stored as { needs?: unknown; owners?: unknown; kind?: unknown };
+  return compatibleFilters({
     needs: parseNeeds(needs),
     owners: Array.isArray(owners)
       ? owners.filter((owner): owner is string => typeof owner === "string")
       : [],
-  };
+    kind: typeof kind === "string" ? kind : undefined,
+  });
 }
 
 /** Saves *filters* under *storageKey*; nothing is saved without a key. */

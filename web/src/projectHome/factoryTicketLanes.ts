@@ -2,7 +2,6 @@ import { infiniteQueryOptions } from "@tanstack/react-query";
 import {
   factoryKeys,
   listTicketLanes,
-  type TicketActions,
   type TicketGroup,
   type TicketGroupLane,
 } from "@/lib/factoryApi";
@@ -36,26 +35,14 @@ export function ticketLanes(group: TicketGroup, pages: { lanes: TicketGroupLane[
     });
 }
 
-/** The menu and grouped board share pages; selecting a kind doesn't change the lanes. */
-export function ticketLaneQuery(
-  projectId: string,
-  group: TicketGroup,
-  viewerId: string | null,
-  actions: TicketActions,
-) {
+/** Lane identities do not depend on the board's ticket filters. */
+export function ticketLaneQuery(projectId: string, group: TicketGroup, viewerId: string | null) {
   return infiniteQueryOptions({
-    queryKey: [
-      ...factoryKeys.boardView(projectId, viewerId, { needs: actions.needs, owner: actions.owner }),
-      "group",
-      group,
-      "lanes",
-    ],
+    queryKey: [...factoryKeys.boardView(projectId, viewerId, {}), "group", group, "lanes"],
     queryFn: ({ pageParam, signal }) => listTicketLanes(projectId, group, pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor,
     gcTime: 0,
-    // Live board invalidations refresh these pages; opening another observer reuses them.
-    staleTime: Infinity,
     retry: (failures: number, error: Error) => failures < 3 && isRetryableRequestError(error),
   });
 }
