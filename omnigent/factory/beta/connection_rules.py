@@ -29,8 +29,6 @@ _logger = logging.getLogger(__name__)
 RULE_MAX_DEPTH = 16
 #: Most rules a project holds; the store refuses a new rule past it.
 RULE_CAP = DOC_KINDS["connection_rule"].cap
-#: Watcher lifecycle fields, written without a new revision.
-_WATCHER_FIELDS = ("manager_task_id", "manager_operation")
 
 
 class ConnectionRuleUnreadableError(BetaUnreadableDocumentError):
@@ -165,35 +163,12 @@ class ConnectionRuleStore:
             ) from error
         return read_connection_rule(doc.payload) if doc is not None else None
 
-    def put(
-        self,
-        rule: ConnectionRule,
-        *,
-        expected_revision: int | None,
-        previous: ConnectionRule | None = None,
-    ) -> bool:
-        """Insert with no expected revision, or replace exactly the revision and watcher read.
+    def put(self, rule: ConnectionRule, *, expected_revision: int | None) -> bool:
+        """Insert with no expected revision, or replace exactly the revision read.
 
-        Given *previous*, the rule as read, only *rule*'s watcher fields are written, at the
-        same revision, and only while the stored ones are still *previous*'s.
         Returns False only when the project's gate is closed; any other refusal raises.
         """
         _require_field_types(rule)
-        if previous is not None:
-            watcher = {name: getattr(rule, name) for name in _WATCHER_FIELDS}
-            read = {name: getattr(previous, name) for name in _WATCHER_FIELDS}
-            return self._store.update_doc(
-                rule.project_id,
-                "connection_rule",
-                rule.id,
-                lambda current: {**current, **watcher},
-                matches=lambda current: (
-                    current.get("v") == 1
-                    and current.get("revision") == previous.revision
-                    and all(current.get(name) == value for name, value in read.items())
-                ),
-                conflict_message="The connection rule changed; read it again",
-            )
         payload = asdict(rule)
         payload["account_ref"] = payload_with_extensions(payload["account_ref"])
         stored = payload_with_extensions(payload, version=1)
@@ -214,11 +189,8 @@ class ConnectionRuleStore:
             "connection_rule",
             rule.id,
             lambda _current: stored,
-            # Watcher writes keep the revision, so a snapshot read before one must also conflict.
             matches=lambda current: (
-                current.get("v") == 1
-                and current.get("revision") == expected_revision
-                and all(current.get(name) == stored.get(name) for name in _WATCHER_FIELDS)
+                current.get("v") == 1 and current.get("revision") == expected_revision
             ),
             conflict_message="The connection rule changed; read it again",
         )

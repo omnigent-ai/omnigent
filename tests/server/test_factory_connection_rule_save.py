@@ -190,7 +190,7 @@ async def test_a_settings_write_read_before_the_watcher_started_cannot_undo_it(
     response = await save(client, project, _body())
     assert response.status_code == 200, response.text
     [stale] = snapshots
-    # Starting the watcher keeps the revision, so the stale settings write must still conflict.
+    # Each watcher write advances the revision, so a settings write read before one conflicts.
     settings = replace(stale, revision=stale.revision + 1)
     with pytest.raises(BetaRevisionConflictError):
         rules.put(settings, expected_revision=stale.revision)

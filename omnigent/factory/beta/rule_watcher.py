@@ -131,7 +131,7 @@ def _changed() -> OmnigentError:
 def _put_watcher(
     rules: ConnectionRuleStore, rule: ConnectionRule, previous: ConnectionRule
 ) -> None:
-    if not rules.put(rule, expected_revision=previous.revision, previous=previous):
+    if not rules.put(rule, expected_revision=previous.revision):
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
 
 
@@ -200,7 +200,7 @@ def start_rule_watcher(
             user_id=scheduled_task_owner_id(project.user_id), name=name
         )
         operation = {"start_task_id": task_id, "started_at": int(factory.beta.now())}
-        reserving = replace(rule, manager_operation=operation)
+        reserving = replace(rule, manager_operation=operation, revision=rule.revision + 1)
         try:
             _put_watcher(rules, reserving, rule)
             rule = reserving
@@ -227,7 +227,9 @@ def start_rule_watcher(
                 raise
     if task.session_id is None:
         _attach_session(factory, tasks, task, project, rule.desired_state)
-    started = replace(rule, manager_task_id=task_id, manager_operation=None)
+    started = replace(
+        rule, manager_task_id=task_id, manager_operation=None, revision=rule.revision + 1
+    )
     try:
         _put_watcher(rules, started, rule)
     except BetaRevisionConflictError:
