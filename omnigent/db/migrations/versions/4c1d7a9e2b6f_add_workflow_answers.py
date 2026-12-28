@@ -44,7 +44,14 @@ _ENVELOPE = sa.LargeBinary().with_variant(VARBINARY(16_383), "mysql")
 
 
 def upgrade() -> None:
-    """Create ``workflow_answers`` and its session index."""
+    """Create ``workflow_answers`` and its session index.
+
+    Guarded with ``has_table``: the migration tests rewind ``alembic_version`` by
+    hand and re-run the chain over a database whose table is still present, as
+    ``6f11a0d98172`` also allows for.
+    """
+    if sa.inspect(op.get_bind()).has_table(_TABLE):
+        return
     op.create_table(
         _TABLE,
         sa.Column("workspace_id", sa.BigInteger(), nullable=False),
