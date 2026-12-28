@@ -92,7 +92,9 @@ factory_connections = connection_rule_ownership.connections
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("frozen_recurrence_clock")]
 
-_SHARED_APPS: dict[object, tuple[FastAPI, dict[str, object], dict[str, dict[str, object]]]] = {}
+_SHARED_APPS: dict[
+    tuple[object, str], tuple[FastAPI, dict[str, object], dict[str, dict[str, object]]]
+] = {}
 
 
 def _object_state(app: FastAPI) -> dict[str, dict[str, object]]:
@@ -246,16 +248,17 @@ def _clear_database(db_uri: str) -> None:
             conn.execute(sa.text("DELETE FROM conversation_items_fts"))
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture(scope="session")
 def db_uri(
     tmp_path_factory: pytest.TempPathFactory,
     _worker_db_uri: str,
     _sqlite_db_template: Path | None,
 ) -> Iterator[str]:
-    """One database for this module so each test can reuse a built app.
+    """One database for this worker so a cached app keeps the same file.
 
-    SQLite gets a module file copied from the migrated template. An external
-    worker database keeps its existing URI. Each test clears rows before it runs.
+    Worksteal can run another module between two tests here. SQLite gets one
+    session file copied from the migrated template. An external worker
+    database keeps its existing URI. Each test clears rows before it runs.
     """
     if _worker_db_uri:
         yield _worker_db_uri
@@ -269,6 +272,8 @@ def db_uri(
     try:
         yield uri
     finally:
+        for key in [key for key in _SHARED_APPS if key[1] == uri]:
+            del _SHARED_APPS[key]
         _clear_cached_database_stores(uri)
         with _engine_lock:
             _engine_cache.pop(uri, None)
@@ -319,7 +324,8 @@ def auth_app(
     # ``"overlap"`` and ``"overlap_without_dispatch"`` for overlap modes. ``"queue"``
     # adds queuing to them, and ``"queue_without_overlap"`` enables only its feature.
     param = getattr(request, "param", False)
-    cached = _SHARED_APPS.get(param)
+    cache_key = (param, db_uri)
+    cached = _SHARED_APPS.get(cache_key)
     if cached is None:
         app = _build_app(
             db_uri,
@@ -349,7 +355,7 @@ def auth_app(
             policies=param == "policies",
             policy_store=param in ("policies", "policy_store_without_feature"),
         )
-        _SHARED_APPS[param] = (app, dict(app.state._state), _object_state(app))
+        _SHARED_APPS[cache_key] = (app, dict(app.state._state), _object_state(app))
     else:
         app, snapshot, object_state = cached
         _reset_shared_app(app, snapshot, object_state, tmp_path)
