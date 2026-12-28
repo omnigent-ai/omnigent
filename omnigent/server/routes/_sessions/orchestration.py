@@ -227,7 +227,10 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.permissions import check_session_access
-from omnigent.server.project_session_cleanup import project_fence_options
+from omnigent.server.project_session_cleanup import (
+    project_fence_options,
+    runner_binding_options,
+)
 from omnigent.server.routes._auth_helpers import (
     SessionAccess,
     require_access_and_level_sync,
@@ -566,6 +569,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_LAUNCH_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    CleanupArchivedLaunchError,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     SessionActivity,
@@ -8646,9 +8650,17 @@ async def _recover_side_chat_runner_via_source(
                 if side_chat.runner_id is None:
                     # Absent-only bind: a concurrent recovery wins the
                     # NULL → runner transition instead of being overwritten.
-                    await asyncio.to_thread(
-                        conversation_store.set_runner_id, side_chat.id, source.runner_id
+                    binding_options = await runner_binding_options(
+                        getattr(app_state, "factory", None), side_chat
                     )
+                    # Cleanup's archive leaves the side chat unbound; the re-read below sees it.
+                    with contextlib.suppress(CleanupArchivedLaunchError):
+                        await asyncio.to_thread(
+                            conversation_store.set_runner_id,
+                            side_chat.id,
+                            source.runner_id,
+                            **binding_options,
+                        )
                     refreshed = await asyncio.to_thread(
                         conversation_store.get_conversation, side_chat.id
                     )
@@ -8941,6 +8953,7 @@ def _kick_managed_wake_impl(
             session_id,
             extra={"session_id": session_id},
         )
+    factory = getattr(app_state, "factory", None)
     wake_task = conversation_store.create_background_task(
         _run_managed_wake(
             session_id=session_id,
@@ -8957,6 +8970,12 @@ def _kick_managed_wake_impl(
             keyed_wake=keyed_wake,
             skip_if_running=skip_if_running,
             expected_host_id=expected_host_id,
+            # Factory's stale-launch check needs the filing the wake started from.
+            original_project_id=(
+                conv.project_id
+                if conv.project_id is not None and factory is not None and factory.may_be_enabled()
+                else None
+            ),
         )
     )
     _managed_launch_tasks.add(wake_task)
@@ -8979,6 +8998,7 @@ async def _run_managed_wake(
     keyed_wake: bool | None = None,
     skip_if_running: bool = False,
     expected_host_id: str | None = None,
+    original_project_id: str | None = None,
 ) -> None:
     """
     Wake a dormant resumable managed host in the background, settling the
@@ -9016,6 +9036,8 @@ async def _run_managed_wake(
         :func:`_managed_wake_is_keyed`), or ``None`` to read it from the session's labels.
     :param skip_if_running: Whether the resume leaves a running sandbox alone while its
         host is live elsewhere (see :func:`resume_managed_host`).
+    :param original_project_id: The project the session was filed in when the wake was
+        kicked, kept through the launch's re-read; ``None`` while Factory is off.
     """
     from omnigent.onboarding.sandboxes.base import SandboxGoneError
     from omnigent.server.managed_hosts import (
@@ -9189,6 +9211,7 @@ async def _run_managed_wake(
                 host_registry,
                 host_conn,
                 expected_host_id=expected_host_id,
+                **({"original_project_id": original_project_id} if original_project_id else {}),
             )
             if expected_host_id is not None and launch_attempt.error_code in {
                 "session_binding_changed",
@@ -16230,6 +16253,8 @@ async def _create_session_from_existing_agent(
         if source_project is not None:
             project_id = created_by_project_id
             launch_project = source_project
+    # The inline host launch's bind reuses this read instead of reading the project again.
+    request.state.launch_project = launch_project
     creation_metadata(
         parent_session_id=body.parent_session_id,
         host_type=body.host_type,

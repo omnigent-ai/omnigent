@@ -161,7 +161,10 @@ from omnigent.server.proactive_agent import reject_proactive_agent_id
 from omnigent.server.proactive_agent import (
     start_provisioning as start_proactive_provisioning,
 )
-from omnigent.server.project_session_cleanup import project_fence_options
+from omnigent.server.project_session_cleanup import (
+    project_fence_options,
+    runner_binding_options,
+)
 from omnigent.server.routes._agent_origin import is_agent_connection
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
@@ -2081,14 +2084,20 @@ def register_core_routes(
                 sandbox_profiles=getattr(request.app.state, "sandbox_profiles", None),
             )
         conn = target.conn
+        binding_options = await runner_binding_options(
+            getattr(request.app.state, "factory", None),
+            target.conv,
+            project=getattr(request.state, "launch_project", None),
+        )
         await host_registry.admit_launch(conn, session_id)
         binding_token = secrets.token_urlsafe(32)
         runner_id = token_bound_runner_id(binding_token)
-        # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU.
+        # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU; cleanup's archive refuses it.
         bound = await asyncio.to_thread(
             conversation_store.set_runner_id,
             session_id,
             runner_id,
+            **binding_options,
         )
         if not bound:
             raise OmnigentError(

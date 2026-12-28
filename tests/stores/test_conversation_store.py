@@ -14764,8 +14764,8 @@ def _enable_factory_binding(store: SqlAlchemyConversationStore, *project_ids: st
     for project_id in project_ids:
         projects.create(project_id, f"Board {project_id[0]}", None)
         factory.settings.update(project_id, actor_user_id=None, changes={"enabled": True})
-    store.runner_binding_project = lambda member: runner_binding_project(
-        factory, member, refuse_missing=True
+    store.runner_binding_project = lambda member, read_project: runner_binding_project(
+        factory, member, refuse_missing=True, read_project=read_project
     )
     return factory
 
