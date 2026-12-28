@@ -3024,6 +3024,13 @@ class AutomaticSessionRenameResponse(BaseModel):
     reason: Literal["not_top_level", "no_seed", "title_changed", "generation_failed"] | None = None
 
 
+class SessionTitleSuggestionResponse(BaseModel):
+    """A proposed session title, returned without changing the stored title."""
+
+    title: str | None = None
+    reason: Literal["not_top_level", "unsupported", "inactive", "generation_failed"] | None = None
+
+
 class ResetSessionModelOverrideRequest(BaseModel):
     """Reset a launch-time model selection only while that selection is current."""
 
