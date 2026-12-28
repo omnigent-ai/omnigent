@@ -7885,7 +7885,7 @@ def _managed_wake_is_keyed(conv: Conversation, request: Any) -> bool:
 
 async def _managed_host_connected_elsewhere(
     conv: Conversation, host: Host, app_state: Any
-) -> bool:
+) -> bool | None:
     """
     Whether a managed host with no tunnel on this replica is connected on another one.
 
@@ -7896,14 +7896,16 @@ async def _managed_host_connected_elsewhere(
     :param conv: Session row whose host may need a wake.
     :param host: The session's managed host row.
     :param app_state: ``request.app.state`` — supplies the tracker and sandbox config.
-    :returns: ``True`` when waking the host would restart a connected host.
+    :returns: ``True`` when waking the host would restart a connected host, ``False``
+        when its provider reports the sandbox stopped, and ``None`` when the row or an
+        in-flight wake rules a connection out without asking the provider.
     """
     if not host_is_live(host):
-        return False
+        return None
     tracker = getattr(app_state, "managed_launches", None)
     launch = tracker.get(conv.id) if tracker is not None else None
     if launch is not None and not launch.settled.is_set():
-        return False
+        return None
     sandbox_config = getattr(app_state, "sandbox_config", None)
     try:
         running = await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
@@ -7959,7 +7961,7 @@ async def _raise_if_managed_wake_misses_host_tunnel(
     host: Host,
     request: Any,
     app_state: Any,
-) -> None:
+) -> bool:
     """
     Re-address a client request that would wake a managed host off its tunnel's replica.
 
@@ -7968,7 +7970,8 @@ async def _raise_if_managed_wake_misses_host_tunnel(
     default route. A wake run from any other replica lands its tunnel elsewhere,
     so the request parks for the whole wake. Answer ``WRONG_REPLICA`` first so
     the client re-addresses to the key that starts the wake where the tunnel
-    lands. A host connected on another replica (see
+    lands. Key matching applies only on a host-sharded deployment. On any
+    deployment, a host connected on another replica (see
     :func:`_managed_host_connected_elsewhere`) is never force-woken, which would
     restart it under every session it serves; the request is re-addressed
     instead. Only a fastapi ``Request`` names a
@@ -7978,6 +7981,8 @@ async def _raise_if_managed_wake_misses_host_tunnel(
     :param host: The session's managed host row, already loaded by the caller.
     :param request: The inbound request, or ``None``/a non-HTTP context to skip.
     :param app_state: ``request.app.state`` — supplies the host registry.
+    :returns: Whether the provider reported the host's sandbox stopped during the
+        check, so the caller need not ask it again.
     :raises WrongReplicaError: Naming the host's id, for a request that must be
         resent keyed by it.
     :raises OmnigentError: ``WRONG_REPLICA`` (no key to resend) for a request to
@@ -7988,18 +7993,18 @@ async def _raise_if_managed_wake_misses_host_tunnel(
     from omnigent.server.routes._host_launch import _deployment_is_sharded, routed_slice_key
 
     if not isinstance(request, Request):
-        return
+        return False
     host_registry = getattr(app_state, "host_registry", None)
-    if conv.host_id is None or host_registry is None or not _deployment_is_sharded():
-        return
+    if conv.host_id is None or host_registry is None:
+        return False
     if host_registry.get(conv.host_id) is not None or host.sandbox_provider is None:
-        return
+        return False
     keyed = _managed_wake_is_keyed(conv, request)
     routed_key = routed_slice_key(request)
-    if routed_key == (
-        conv.host_id if keyed else None
-    ) and not await _managed_host_connected_elsewhere(conv, host, app_state):
-        return
+    if not _deployment_is_sharded() or routed_key == (conv.host_id if keyed else None):
+        connected = await _managed_host_connected_elsewhere(conv, host, app_state)
+        if not connected:
+            return connected is False
     if routed_key != conv.host_id and (keyed or routed_key is None):
         raise WrongReplicaError(
             f"managed host {conv.host_id} wakes on the replica its slice key names",
@@ -8060,7 +8065,7 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
     host = await asyncio.to_thread(host_store.get_host, conv.host_id)
     if host is None or not host_resume_supported(host, sandbox_config):
         return False
-    await _raise_if_managed_wake_misses_host_tunnel(
+    sandbox_stopped = await _raise_if_managed_wake_misses_host_tunnel(
         conv=conv, host=host, request=request, app_state=app_state
     )
     host_registry = cast(HostRegistry | None, getattr(app_state, "host_registry", None))
@@ -8089,7 +8094,11 @@ async def _maybe_wake_stale_resumable_managed_sandbox(
         )
 
     host_row_online = host_is_live(host)
-    sandbox_running = await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
+    sandbox_running = (
+        False
+        if sandbox_stopped
+        else await asyncio.to_thread(host_sandbox_is_running, host, sandbox_config)
+    )
     if (
         sandbox_running is not False
         and host_row_online
