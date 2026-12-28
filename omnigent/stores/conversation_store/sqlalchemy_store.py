@@ -2853,6 +2853,19 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).all()
         return {row.id: row.runner_id for row in rows}
 
+    def get_agent_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
+        """Single ``SELECT id, agent_id WHERE id IN (...)`` on the conversations table."""
+        if not conversation_ids:
+            return {}
+        with self._conv_session("select_agent_ids") as session:
+            rows = session.execute(
+                select(SqlConversation.id, SqlConversation.agent_id).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id.in_(list(set(conversation_ids))),
+                )
+            ).all()
+        return {row.id: row.agent_id for row in rows}
+
     def get_runner_liveness(self, conversation_id: str) -> tuple[str | None, int | None] | None:
         """Read one session's bound runner and heartbeat from the metadata DB only."""
         with self._session("get_runner_liveness") as session:

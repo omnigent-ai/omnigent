@@ -68,6 +68,14 @@ class _FakeConversationStore:
             agent_id="ag_test",
         )
 
+    def get_agent_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
+        """Return the stub binding for each id.
+
+        :param conversation_ids: Session ids, e.g. ``["sess_1"]``.
+        :returns: Each id mapped to ``"ag_test"``.
+        """
+        return dict.fromkeys(conversation_ids, "ag_test")
+
     def get_conversation_labels(self, conversation_id: str) -> dict[str, str]:
         """Return pre-seeded labels.
 

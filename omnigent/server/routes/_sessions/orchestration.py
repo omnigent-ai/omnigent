@@ -14577,8 +14577,10 @@ def _build_policy_engine_for_context(
     if not automation_kwargs and _no_policy_applies(
         spec, session_id, conv, ctx.phase, ctx.tool_name
     ):
-        fresh = conversation_store.get_conversation(session_id, label_keys=())
-        if fresh is None or (conv.agent_id is not None and fresh.agent_id != conv.agent_id):
+        fresh = conversation_store.get_agent_ids([session_id])
+        if session_id not in fresh or (
+            conv.agent_id is not None and fresh[session_id] != conv.agent_id
+        ):
             raise OmnigentError(
                 f"Session {session_id!r} no longer resolves to agent {conv.agent_id!r}; "
                 f"the spec this engine would enforce is stale. Re-resolve and retry.",
