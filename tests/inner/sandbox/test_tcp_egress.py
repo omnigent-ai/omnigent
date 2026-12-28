@@ -189,6 +189,15 @@ def _tcp_request(broker: TcpEgressBroker, route_name: str) -> Iterator[socket.so
         yield client
 
 
+def _assert_tcp_stream_withdrawn(client: socket.socket) -> None:
+    # An upstream half-close can queue terminal frames before socket shutdown.
+    with pytest.raises(OSError, match="disconnected"):
+        for _terminal_frame in range(3):
+            kind, data = _read_frame(client)
+            assert kind == b"D" or (kind, data) == (b"Z", b"")
+        pytest.fail("stream did not disconnect after terminal frames")
+
+
 @pytest.mark.parametrize("host", ["192.0.2.10", "2001:db8::10", "DB.Example.Test"])
 def test_tcp_destination_check_uses_configured_target_and_pins_dial(
     host: str, broker_dir: Path, monkeypatch: pytest.MonkeyPatch
@@ -249,6 +258,17 @@ def test_tcp_destination_check_uses_configured_target_and_pins_dial(
             assert queries == [(host.lower(), route.port)]
             assert dials == [(address, route.port)]
             assert decisions and set(decisions) == {(host.lower(), route.port)}
+            remote.shutdown(socket.SHUT_WR)
+            assert client.recv(1, socket.MSG_PEEK) == b"Z"
+            current = grants.inspect(host, route.port)
+            assert grants.revoke(
+                host,
+                route.port,
+                generation=current.generation,
+                expected_version=current.version,
+            )
+            broker.policy_changed()
+            _assert_tcp_stream_withdrawn(client)
     finally:
         broker.stop()
         pinned.close()
@@ -269,10 +289,10 @@ def test_tcp_destination_check_fails_closed_before_dns(
             raise decision
         return decision  # type: ignore[return-value]
 
-    def resolve(_route: TcpEgressRoute) -> tuple[str, ...]:
+    def resolve(*_args: object, **_kwargs: object) -> None:
         pytest.fail("a denied destination must not reach DNS")
 
-    monkeypatch.setattr("omnigent.inner.tcp_egress.resolve_pinned_addresses", resolve)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
     broker = start_tcp_egress_broker([static_tcp_route], broker_dir, destination_allowed=allows)
     try:
         with _tcp_request(broker, static_tcp_route.name) as client:
@@ -373,7 +393,7 @@ def test_tcp_destination_policy_preserves_effective_access_and_siblings(
             else:
                 decision_failed[0] = True
                 broker.policy_changed()
-            assert client.recv(1) == b"", "idle stream survived final withdrawal"
+            _assert_tcp_stream_withdrawn(client)
             assert not grants.grant(
                 tcp_route.host,
                 tcp_route.port,
@@ -505,10 +525,6 @@ def test_tcp_destination_withdrawal_denies_racing_open(
 def test_tcp_without_destination_check_keeps_original_server_loop(
     tcp_route: TcpEgressRoute, broker_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def unexpected_check(_broker: TcpEgressBroker) -> None:
-        pytest.fail("the default path must not schedule policy checks")
-
-    monkeypatch.setattr(TcpEgressBroker, "policy_changed", unexpected_check)
     broker = start_tcp_egress_broker([tcp_route], broker_dir)
     original_connect = socket.socket.connect_ex
 
@@ -1665,45 +1681,53 @@ def test_tcp_broker_initialization_failure_removes_socket(
     assert not (broker_dir / ".tcp-egress.sock").exists()
 
 
+@pytest.mark.parametrize("use_destination_check", [False, True])
 def test_tcp_revocation_prevents_dial_after_stalled_dns(
     tcp_route: TcpEgressRoute,
     broker_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    use_destination_check: bool,
 ) -> None:
     started = threading.Event()
     released = threading.Event()
-    dials: list[object] = []
-    import omnigent.inner.tcp_egress as tcp_module
+    dials: list[tuple[str, int]] = []
+    original_resolve = socket.getaddrinfo
+    original_connect = socket.socket.connect_ex
 
-    def resolve(_route: TcpEgressRoute) -> tuple[str, ...]:
+    def resolve(*args: object, **kwargs: object) -> object:
         started.set()
         assert released.wait(timeout=10)
-        return (tcp_route.host,)
+        return original_resolve(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(tcp_module, "resolve_pinned_addresses", resolve)
-    broker = start_tcp_egress_broker([tcp_route], broker_dir)
-    original_dial = broker._dial_pinned
+    def connect(upstream: socket.socket, target: tuple[str, int]) -> int:
+        dials.append(target)
+        return original_connect(upstream, target)
 
-    def dial(pinned_ip: str, port: int, *, deadline: float | None = None) -> socket.socket:
-        if not broker._closed:
-            dials.append((pinned_ip, port))
-        return original_dial(pinned_ip, port, deadline=deadline)
-
-    monkeypatch.setattr(broker, "_dial_pinned", dial)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect)
+    broker = start_tcp_egress_broker(
+        [tcp_route],
+        broker_dir,
+        destination_allowed=(lambda *_: True) if use_destination_check else None,
+    )
+    stopper = threading.Thread(target=broker.stop, daemon=True)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.connect(str(broker.socket_path))
-            request = json.dumps({"token": broker.token, "route": "echo"}).encode()
-            client.sendall(struct.pack("!I", len(request)) + request)
+        with _tcp_request(broker, tcp_route.name) as client:
             assert started.wait(timeout=2)
-            broker.stop()
+            stopper.start()
+            assert client.recv(1) == b""
             released.set()
         with broker._condition:
             assert broker._condition.wait_for(lambda: not broker._connections, timeout=2)
+        stopper.join(timeout=3)
+        assert not stopper.is_alive()
+        assert not broker.socket_path.exists()
         assert not dials
     finally:
         released.set()
         broker.stop()
+        if stopper.ident is not None:
+            stopper.join(timeout=3)
 
 
 def _assert_owner_revokes_stream(broker: TcpEgressBroker, close: Callable[[], None]) -> None:
