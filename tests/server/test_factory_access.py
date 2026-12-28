@@ -943,17 +943,18 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         site("clear_host_binding", lambda: store.clear_host_binding(dropped.id))
         unfiled = store.create_conversation(host_id=host_id, workspace="/w")
         site("unfiled", lambda: store.set_host_id(unfiled.id, host_id, "/work/d"))
+        store.replace_runner_id(unfiled.id, runner[0])
+        site("unfiled_drop", lambda: store.clear_host_binding(unfiled.id))
         return created.id, captured
 
     # Main's store has no receipt hooks; the app installs them.
-    possible = store.cleared_runner_receipts_possible
-    store.cleared_runner_receipts_enabled = store.cleared_runner_receipts_possible = None
+    store.cleared_runner_receipts_enabled = None
     main_session, main = run_sites("m")
     store.cleared_runner_receipts_enabled = installed
-    store.cleared_runner_receipts_possible = possible
     session_id, ours = run_sites("o")
-    # A bound runner or an unfiled session needs no receipt, so nothing is read.
-    for name in ("bound", "unfiled"):
+    # A bound runner or an unfiled session needs no receipt, so nothing is read or withdrawn.
+    unread = {"bound", "unfiled", "unfiled_drop"}
+    for name in unread:
         assert ours[name] == main[name], name
     for name in sites:
         if state == "gate-off":
@@ -968,21 +969,22 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
         if state == "owner-off":
             assert [sql for sql in ours[name] if sql != project_read] == main[name], name
     withdrawing = {"rollback_runner_reassignment", "rollback_profiled_host", "clear_host_binding"}
-    for name in ours.keys() - {*sites, "bound", "unfiled"}:
-        # A bind writes as on main. While Factory may be on, a rollback or host clear that
-        # drops the session's runner also marks the receipt withdrawn in its own transaction.
+    for name in ours.keys() - {*sites, *unread}:
+        # A bind writes as on main. A rollback or host clear that drops the session's runner
+        # reads the project as a record does, and withdraws only where its flag is on.
         if state == "gate-off" or name not in withdrawing:
             assert ours[name] == main[name], name
             continue
-        (withdrawn,) = [s for s in ours[name] if s.startswith("INSERT INTO conversation_labels")]
-        assert [sql for sql in ours[name] if sql != withdrawn] == main[name], name
+        withdrawn = [s for s in ours[name] if s.startswith("INSERT INTO conversation_labels")]
+        assert len(withdrawn) == (1 if state == "owner-on" else 0), name
+        (project_read,) = [sql for sql in ours[name] if "FROM projects" in sql]
+        added = {project_read, *withdrawn}
+        assert [sql for sql in ours[name] if sql not in added] == main[name], name
     receipted = store.get_conversation(session_id)
     assert has_cleared_runner_receipt(receipted) is (state == "owner-on")
     assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in store.get_conversation(main_session).labels
     if state != "owner-on":
-        # None is recorded, but with the gate on an unbinding rollback marks one withdrawn.
-        withdrawn = None if state == "gate-off" else ""
-        assert receipted.labels.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY) == withdrawn
+        assert PROJECT_CLEANUP_CLEARED_LABEL_KEY not in receipted.labels
         return
 
     # A never-launched session carries its receipt from creation.
@@ -1019,8 +1021,7 @@ async def test_cleared_runner_receipts_record_in_each_sites_transaction(
     # With labels in their own database the withdraw commits before the unbind, so a
     # failure between the two leaves the runner bound, not a receipt that matches.
     split = SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path / 'split-history.db'}")
-    for hook in ("cleared_runner_receipts_enabled", "cleared_runner_receipts_possible"):
-        setattr(split, hook, getattr(store, hook))
+    split.cleared_runner_receipts_enabled = store.cleared_runner_receipts_enabled
     held = split.create_conversation(project_id=project_id, host_id=host_id, workspace="/w/s")
     previous = split.bind_profiled_host(
         *(held.id, host_id, "/w/s", _ACCEPTED_PROFILE), runner_id="s" * 32
@@ -1129,24 +1130,43 @@ async def test_cleared_runner_receipt_is_withdrawn_when_a_dropped_runner_may_be_
     from unittest.mock import AsyncMock
 
     from omnigent.server.routes import sessions as sessions_routes
+    from omnigent.server.sandbox_profiles import SandboxProfileCatalog
+    from omnigent.stores.host_store import HostStore
     from tests.server.helpers import create_test_agent, register_test_runner
     from tests.server.integration._session_continuation import save_inference_snapshot
 
     register_test_runner(app, "f" * 32, owner=ALICE)
     rejecting = SimpleNamespace(post=AsyncMock(return_value=httpx.Response(409)))
     monkeypatch.setattr(sessions_routes, "_get_runner_client", AsyncMock(return_value=rejecting))
+    # Without a profile catalog, and with one whose providers manage no profiles.
+    for catalog in (None, SandboxProfileCatalog(store, None, HostStore(db_uri))):
+        app.state.sandbox_profiles = catalog
+        async with _client(app) as client:
+            refused_id = (await create_test_agent(client, user=ALICE))["_session_id"]
+            store.set_conversation_project(refused_id, project_id)
+            store.set_host_id(refused_id, host_id, "/w/f")
+            save_inference_snapshot(db_uri, refused_id, {"runtime_config": {}})
+            assert has_cleared_runner_receipt(store.get_conversation(refused_id))
+            response = await client.patch(
+                f"/v1/sessions/{refused_id}", json={"runner_id": "f" * 32}, headers=AS_ALICE
+            )
+        assert response.status_code == 503, response.text
+        assert "saved inference configuration" in response.text
+        refused = store.get_conversation(refused_id)
+        assert refused.runner_id is None and refused.host_id == host_id
+        assert refused.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == ""
+    assert rejecting.post.await_count == 2
+    # A refused sandbox move releases its claim on the restored host without a receipt.
+    app.state.sandbox_profiles = None
     async with _client(app) as client:
-        refused_id = (await create_test_agent(client, user=ALICE))["_session_id"]
-        store.set_conversation_project(refused_id, project_id)
-        store.set_host_id(refused_id, host_id, "/w/f")
-        save_inference_snapshot(db_uri, refused_id, {"runtime_config": {}})
-        assert has_cleared_runner_receipt(store.get_conversation(refused_id))
-        response = await client.patch(
-            f"/v1/sessions/{refused_id}", json={"runner_id": "f" * 32}, headers=AS_ALICE
+        unmoved_id = (await create_test_agent(client, user=ALICE))["_session_id"]
+        store.set_conversation_project(unmoved_id, project_id)
+        store.set_host_id(unmoved_id, host_id, "/w/v")
+        assert has_cleared_runner_receipt(store.get_conversation(unmoved_id))
+        moved = await client.post(
+            f"/v1/sessions/{unmoved_id}/managed-host", json={}, headers=AS_ALICE
         )
-    assert response.status_code == 503, response.text
-    assert "saved inference configuration" in response.text
-    rejecting.post.assert_awaited_once()
-    refused = store.get_conversation(refused_id)
-    assert refused.runner_id is None and refused.host_id == host_id
-    assert refused.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == ""
+    assert moved.status_code == 400 and "not configured" in moved.text, moved.text
+    unmoved = store.get_conversation(unmoved_id)
+    assert unmoved.runner_id is None and unmoved.host_id == host_id
+    assert unmoved.labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] == ""

@@ -1214,8 +1214,6 @@ class ConversationStore(ABC):
         self.cleared_runner_receipts_enabled: (
             Callable[[str, Callable[[str], Project | None]], bool] | None
         ) = None
-        # Query-free: whether any project may need them, so an unbinding rollback withdraws one.
-        self.cleared_runner_receipts_possible: Callable[[], bool] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:

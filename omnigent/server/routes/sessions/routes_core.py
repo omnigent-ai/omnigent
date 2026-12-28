@@ -8667,8 +8667,11 @@ def register_core_routes(
                             if runner_initialized:
                                 # Drop the binding to the vanished runner, so the
                                 # fork relaunches on its host like an offline one.
+                                # Offline isn't stopped: it took the fork's init.
                                 await asyncio.to_thread(
-                                    conversation_store.clear_runner_id, fork.id
+                                    conversation_store.clear_runner_id,
+                                    fork.id,
+                                    **runner_rollback_options(factory),
                                 )
                     if runner_bound and host_bound:
                         # As native /clear does: the fork now holds the runner, so

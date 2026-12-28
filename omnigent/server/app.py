@@ -3078,9 +3078,6 @@ def create_app(
         )
         is not None
     )
-    conversation_store.cleared_runner_receipts_possible = lambda: (
-        (factory := getattr(app.state, "factory", None)) is not None and factory.may_be_enabled()
-    )
     conversation_store = guard_store(
         conversation_store, name="conversation", plane=plane, reads=CONVERSATION_READS
     )
