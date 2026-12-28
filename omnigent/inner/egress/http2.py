@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
+from omnigent.inner.egress.grant_lifecycle import GrantAdmission, ProxyGrantLifecycle
 from omnigent.inner.egress.rules import EgressRule, check_request, is_dns_safe_host
 
 if TYPE_CHECKING:
@@ -542,7 +543,7 @@ AuthHeaderRewriter = Callable[
     Awaitable[tuple[list[tuple[bytes, bytes]], str | None, int]],
 ]
 UpstreamOpener = Callable[
-    [],
+    [GrantAdmission | None],
     Awaitable[tuple[asyncio.StreamReader, asyncio.StreamWriter]],
 ]
 
@@ -559,6 +560,8 @@ async def forward_http2_tunnel(
     open_http1_upstream: UpstreamOpener | None = None,
     rewrite_auth: AuthHeaderRewriter,
     host_policy_check: HostPolicyCheck | None = None,
+    grant_lifecycle: ProxyGrantLifecycle | None = None,
+    optional_rules: list[EgressRule] | None = None,
 ) -> None:
     """Terminate inbound HTTP/2, enforce L7 rules per stream, and relay upstream."""
     import h2.config
@@ -593,6 +596,18 @@ async def forward_http2_tunnel(
     h1_window_events: dict[int, asyncio.Event] = {}
     h1_fallback_streams: dict[int, _Http1FallbackStream] = {}
     h1_tasks: dict[int, asyncio.Task[None]] = {}
+    grant_admissions: dict[int, GrantAdmission] = {}
+
+    def _release_grant(stream_id: int) -> None:
+        admission = grant_admissions.pop(stream_id, None)
+        if admission is not None:
+            admission.close()
+
+    def _require_grant(stream_id: int) -> GrantAdmission | None:
+        admission = grant_admissions.get(stream_id)
+        if admission is not None:
+            admission.require_active()
+        return admission
 
     async def flush_client() -> None:
         async with client_write_lock:
@@ -654,6 +669,7 @@ async def forward_http2_tunnel(
         conn: _UpstreamH2Conn, client_stream_id: int, up_stream_id: int
     ) -> None:
         _detach_stream_from_upstream(conn, client_stream_id, up_stream_id, drop_response=True)
+        _release_grant(client_stream_id)
 
     def _maybe_cleanup(conn: _UpstreamH2Conn, client_stream_id: int, up_stream_id: int) -> None:
         c2u = conn.c2u_states.get(up_stream_id)
@@ -733,6 +749,7 @@ async def forward_http2_tunnel(
         *,
         is_grpc: bool,
     ) -> None:
+        _release_grant(stream_id)
         headers, body = build_h2_error_response(status, message, is_grpc=is_grpc)
         try:
             client_h2.send_headers(stream_id, headers, end_stream=body is None)
@@ -922,6 +939,7 @@ async def forward_http2_tunnel(
                                     _detach_stream_from_upstream(conn, client_sid, event.stream_id)
                                     if u2c.ended:
                                         u2c_states.pop(client_sid, None)
+                                        _release_grant(client_sid)
                                 else:
                                     _safe_reset(client_h2, client_sid, event.error_code)
                                     _cleanup_stream_pair(conn, client_sid, event.stream_id)
@@ -949,6 +967,7 @@ async def forward_http2_tunnel(
                     _detach_stream_from_upstream(conn, client_sid, up_sid)
                     if u2c.ended:
                         u2c_states.pop(client_sid, None)
+                        _release_grant(client_sid)
                 else:
                     _safe_reset(client_h2, client_sid, h2.errors.ErrorCodes.INTERNAL_ERROR)
                     _cleanup_stream_pair(conn, client_sid, up_sid)
@@ -979,7 +998,10 @@ async def forward_http2_tunnel(
             if conn is not None:
                 reader, writer = conn
             else:
-                reader, writer = await (open_http1_upstream or open_upstream)()
+                reader, writer = await (open_http1_upstream or open_upstream)(
+                    _require_grant(stream_id)
+                )
+            _require_grant(stream_id)
             req = pending_stream.request
             expected_cl = pending_stream.content_length
             declares_trailers = any(
@@ -1253,6 +1275,8 @@ async def forward_http2_tunnel(
         finally:
             if not response_completed:
                 u2c_states.pop(stream_id, None)
+            if stream_id not in u2c_states:
+                _release_grant(stream_id)
             if upload_task is not None and not upload_task.done():
                 upload_task.cancel()
                 with contextlib.suppress(BaseException):
@@ -1316,13 +1340,15 @@ async def forward_http2_tunnel(
         return conn.h2_conn.open_outbound_streams < limit
 
     async def _ensure_upstream(
-        *, force_new: bool = False
+        *, force_new: bool = False, admission: GrantAdmission | None = None
     ) -> tuple[
         _UpstreamH2Conn | None,
         tuple[asyncio.StreamReader, asyncio.StreamWriter] | None,
     ]:
         nonlocal active_upstream, upstream_is_http1
         async with upstream_connect_lock:
+            if admission is not None:
+                admission.require_active()
             if upstream_is_http1:
                 return None, None
             if (
@@ -1341,7 +1367,13 @@ async def forward_http2_tunnel(
                 else:
                     active_upstream.task.cancel()
                 active_upstream = None
-            reader, writer = await open_upstream()
+            reader, writer = await open_upstream(admission)
+            try:
+                if admission is not None:
+                    admission.require_active()
+            except BaseException:
+                writer.close()
+                raise
             ssl_obj = writer.get_extra_info("ssl_object")
             selected_alpn = ssl_obj.selected_alpn_protocol() if ssl_obj is not None else None
             if selected_alpn != "h2":
@@ -1357,6 +1389,8 @@ async def forward_http2_tunnel(
             conn = _UpstreamH2Conn(h2_conn=up_h2, reader=reader, writer=writer)
             try:
                 await conn.flush()
+                if admission is not None:
+                    admission.require_active()
             except BaseException:
                 writer.close()
                 raise
@@ -1411,7 +1445,7 @@ async def forward_http2_tunnel(
 
             logger.info("ALLOW-H2 %s https://%s:%d%s", req.method, host, port, req.path)
             try:
-                up_conn, h1_conn = await _ensure_upstream()
+                up_conn, h1_conn = await _ensure_upstream(admission=_require_grant(stream_id))
             except PermissionError as exc:
                 if admit.cancelled or admitting_streams.get(stream_id) is not admit:
                     return
@@ -1501,7 +1535,9 @@ async def forward_http2_tunnel(
                 )
             except h2.exceptions.TooManyStreamsError:
                 try:
-                    retry_conn, retry_h1 = await _ensure_upstream(force_new=True)
+                    retry_conn, retry_h1 = await _ensure_upstream(
+                        force_new=True, admission=_require_grant(stream_id)
+                    )
                 except PermissionError as exc:
                     if admit.cancelled or admitting_streams.get(stream_id) is not admit:
                         return
@@ -1590,11 +1626,62 @@ async def forward_http2_tunnel(
         finally:
             if admitting_streams.get(stream_id) is admit:
                 admitting_streams.pop(stream_id, None)
+            if (
+                stream_id not in client_stream_conn
+                and stream_id not in h1_tasks
+                and stream_id not in u2c_states
+            ):
+                _release_grant(stream_id)
             if admit.pending_ack > 0:
                 _safe_ack(client_h2, admit.pending_ack, stream_id)
                 admit.pending_ack = 0
                 with contextlib.suppress(Exception):
                     await flush_client()
+
+    def _reset_stream(stream_id: int, error_code: int) -> None:
+        _release_grant(stream_id)
+        denied_client_streams.discard(stream_id)
+        admit = admitting_streams.pop(stream_id, None)
+        if admit is not None:
+            admit.cancelled = True
+            if admit.pending_ack > 0:
+                _safe_ack(client_h2, admit.pending_ack, stream_id)
+                admit.pending_ack = 0
+            if admit.task is not None:
+                admit.task.cancel()
+        pending_h1 = h1_fallback_streams.pop(stream_id, None)
+        if pending_h1 is not None:
+            if pending_h1.prefetched_upstream is not None:
+                pending_h1.prefetched_upstream[1].close()
+                pending_h1.prefetched_upstream = None
+            if pending_h1.pending_ack > 0:
+                _safe_ack(client_h2, pending_h1.pending_ack, stream_id)
+                pending_h1.pending_ack = 0
+        active_h1 = h1_tasks.pop(stream_id, None)
+        if active_h1 is not None:
+            active_h1.cancel()
+        if (win_ev := h1_window_events.pop(stream_id, None)) is not None:
+            win_ev.set()
+        up_conn = client_stream_conn.get(stream_id)
+        up_sid = up_conn.client_to_up.get(stream_id) if up_conn is not None else None
+        if up_conn is not None and up_sid is not None:
+            _safe_reset(up_conn.h2_conn, up_sid, error_code)
+            _cleanup_stream_pair(up_conn, stream_id, up_sid)
+        else:
+            u2c_states.pop(stream_id, None)
+
+    def _retire_grant_stream(stream_id: int) -> None:
+        _reset_stream(stream_id, h2.errors.ErrorCodes.CANCEL)
+        _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.CANCEL)
+        # Small reset frames need no background task; existing pumps handle backpressure.
+        with contextlib.suppress(ConnectionError, RuntimeError):
+            client_writer.write(client_h2.data_to_send())
+        conns = list(draining_upstreams)
+        if active_upstream is not None:
+            conns.append(active_upstream)
+        for conn in conns:
+            with contextlib.suppress(ConnectionError, RuntimeError):
+                conn.writer.write(conn.h2_conn.data_to_send())
 
     async def _process_client_bytes(chunk: bytes) -> bool:
         try:
@@ -1623,8 +1710,23 @@ async def forward_http2_tunnel(
                     await _send_client_error(stream_id, 403, exc.reason, is_grpc=exc.is_grpc)
                     continue
 
-                if not check_request(
+                baseline = check_request(
                     rules, req.method, host, req.path, port=port, is_grpc=req.is_grpc
+                )
+                if not (
+                    baseline
+                    or (
+                        grant_lifecycle is not None
+                        and check_request(
+                            optional_rules or [],
+                            req.method,
+                            host,
+                            req.path,
+                            port=port,
+                            is_grpc=req.is_grpc,
+                        )
+                        and grant_lifecycle.grants.allows(host, port)
+                    )
                 ) or (
                     host_policy_check is not None
                     and not host_policy_allows(host_policy_check, host, port)
@@ -1641,6 +1743,16 @@ async def forward_http2_tunnel(
                     _mark_denied()
                     _safe_reset(client_h2, stream_id, h2.errors.ErrorCodes.REFUSED_STREAM)
                     continue
+
+                if not baseline and grant_lifecycle is not None:
+                    try:
+                        grant_admissions[stream_id] = grant_lifecycle.admit(
+                            host, port, lambda sid=stream_id: _retire_grant_stream(sid)
+                        )
+                    except PermissionError as exc:
+                        _mark_denied()
+                        await _send_client_error(stream_id, 403, str(exc), is_grpc=req.is_grpc)
+                        continue
 
                 ended_on_headers = event.stream_ended is not None
                 admit = _AdmittingStream(
@@ -1754,6 +1866,7 @@ async def forward_http2_tunnel(
                     else:
                         if state.ended:
                             u2c_states.pop(client_sid, None)
+                            _release_grant(client_sid)
                         if (win_ev := h1_window_events.get(client_sid)) is not None:
                             win_ev.set()
 
@@ -1787,39 +1900,11 @@ async def forward_http2_tunnel(
                         else:
                             if state.ended:
                                 u2c_states.pop(client_sid, None)
+                                _release_grant(client_sid)
                             if (win_ev := h1_window_events.get(client_sid)) is not None:
                                 win_ev.set()
             elif isinstance(event, h2.events.StreamReset):
-                stream_id = event.stream_id
-                denied_client_streams.discard(stream_id)
-                admit = admitting_streams.pop(stream_id, None)
-                if admit is not None:
-                    admit.cancelled = True
-                    if admit.pending_ack > 0:
-                        _safe_ack(client_h2, admit.pending_ack, stream_id)
-                        admit.pending_ack = 0
-                    if admit.task is not None:
-                        admit.task.cancel()
-                pending_h1 = h1_fallback_streams.pop(stream_id, None)
-                if pending_h1 is not None:
-                    if pending_h1.prefetched_upstream is not None:
-                        pending_h1.prefetched_upstream[1].close()
-                        pending_h1.prefetched_upstream = None
-                    if pending_h1.pending_ack > 0:
-                        _safe_ack(client_h2, pending_h1.pending_ack, stream_id)
-                        pending_h1.pending_ack = 0
-                active_h1 = h1_tasks.pop(stream_id, None)
-                if active_h1 is not None:
-                    active_h1.cancel()
-                if (win_ev := h1_window_events.pop(stream_id, None)) is not None:
-                    win_ev.set()
-                up_conn = client_stream_conn.get(stream_id)
-                up_sid = up_conn.client_to_up.get(stream_id) if up_conn is not None else None
-                if up_conn is not None and up_sid is not None:
-                    _safe_reset(up_conn.h2_conn, up_sid, event.error_code)
-                    _cleanup_stream_pair(up_conn, stream_id, up_sid)
-                else:
-                    u2c_states.pop(stream_id, None)
+                _reset_stream(event.stream_id, event.error_code)
             elif isinstance(event, h2.events.ConnectionTerminated):
                 return False
 
@@ -1840,6 +1925,9 @@ async def forward_http2_tunnel(
     except (ConnectionResetError, BrokenPipeError):
         pass
     finally:
+        for admission in grant_admissions.values():
+            admission.close()
+        grant_admissions.clear()
         admit_tasks = [a.task for a in admitting_streams.values() if a.task is not None]
         for admit in admitting_streams.values():
             admit.cancelled = True
