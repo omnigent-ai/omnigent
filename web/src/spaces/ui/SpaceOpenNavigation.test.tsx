@@ -42,8 +42,8 @@ const hostRouting = {
 
 // Like the app root, record the committed pathname before the page's effects run.
 function AppRoot({ children }: { children: ReactNode }) {
-  const { pathname } = useLocation();
-  useSpaceNavigationTracker(pathname);
+  const { pathname, search } = useLocation();
+  useSpaceNavigationTracker(pathname, search);
   return <div>{children}</div>;
 }
 

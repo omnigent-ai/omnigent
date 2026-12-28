@@ -108,6 +108,7 @@ describe("Space in the sidebar", () => {
     const location = screen.getByLabelText("location");
     // The space page is current while its session is looked up.
     expect(location).toHaveTextContent(/^\/space\/kpi$/);
+    expect(location).toHaveAttribute("data-state", JSON.stringify({ inApp: true }));
     expect(kpi).toHaveAttribute("aria-current", "page");
     expect(kpi).not.toHaveAttribute("aria-busy");
     expect(screen.getByText("Opening space…")).toBeVisible();

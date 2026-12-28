@@ -10,17 +10,18 @@ import { Loader2Icon } from "lucide-react";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
-import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
+import { Link, useLocation, useNavigate, useParams, useRebasePath } from "@/lib/routing";
 import {
   beginSpaceOpening,
   endSpaceOpening,
+  SPACE_FULL_SCREEN_PARAM,
   spaceOpensFullScreen,
   withSpaceFullScreen,
 } from "@/lib/spaceRailTabs";
 import { startSpaceOpen } from "./openSpace";
 import { onSpaceOpenStart } from "./useOpenSpaceInPlace";
 import { SpaceUnavailable } from "./SpaceUnavailable";
-import { appPathFromUrl, spaceOpenIsInApp } from "./spaceNavigation";
+import { appPathFromUrl, onSpaceNavigation, spaceOpenIsInApp } from "./spaceNavigation";
 import { useLinkedSpacesSync, useSpace } from "./spaceQueries";
 
 export function SpaceOpenPage() {
@@ -40,6 +41,7 @@ export function SpaceOpenPage() {
   useLinkedSpacesSync();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const rebasePath = useRebasePath();
   const go = useCallback(
     (url: string) => {
       const path = appPathFromUrl(url);
@@ -86,10 +88,21 @@ export function SpaceOpenPage() {
     // A space opened from the Spaces menu meanwhile wins: this open then changes nothing more.
     // Watched past this page's unmount too, for the open's remembered-session correction.
     let supersededLater = false;
-    const stopWatching = onSpaceOpenStart(() => {
+    let ownedPath: string | null = null;
+    let left = false;
+    const stopWatchingOpen = onSpaceOpenStart(() => {
       supersededLater = true;
     });
-    const superseded = () => supersededRef.current || supersededLater;
+    const stopWatchingNavigation = onSpaceNavigation((pathname, search) => {
+      if (ownedPath === null || left) return;
+      const shownSpace = new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM);
+      if (pathname !== ownedPath || (shownSpace !== null && shownSpace !== spaceId)) left = true;
+    });
+    const stopWatching = () => {
+      stopWatchingOpen();
+      stopWatchingNavigation();
+    };
+    const superseded = () => supersededRef.current || supersededLater || left;
     let atKnownSession = false;
     setOpenError(undefined);
     // StrictMode mounts effects twice. Start only after its first cleanup has run, so it cannot
@@ -102,7 +115,10 @@ export function SpaceOpenPage() {
       const opening = startSpaceOpen(
         data,
         (url) => {
-          if (!cancelled && !superseded()) go(url);
+          if (cancelled || superseded()) return;
+          const pathname = new URL(appPathFromUrl(url), window.location.origin).pathname;
+          ownedPath = rebasePath(pathname).replace(/\/+$/, "") || "/";
+          go(url);
         },
         {
           fullScreen,
@@ -125,7 +141,7 @@ export function SpaceOpenPage() {
       }
     };
     // Each navigation to this page opens the space again, even when its details are cached.
-  }, [data, go, fullScreen, attempt, queryClient, location.key]);
+  }, [data, go, fullScreen, attempt, queryClient, location.key, rebasePath, spaceId]);
 
   if (error === undefined) {
     return (
