@@ -920,8 +920,15 @@ def _is_profile_launch_gateway(profile: str, base_url: str, helper: str) -> bool
 
     A configured workspace launches with its recorded auth command, not the
     generated one. The setup is recorded per workspace, not per profile, so the
-    command is accepted only when it names this profile and no other.
+    command is accepted only when it names this profile and no other. The
+    recorded gateway must also sit on the profile's own workspace host, so an
+    edited record cannot send the profile's token anywhere else.
     """
+    from omnigent.onboarding.databricks_config import get_workspace_url_for_profile
+
+    workspace_host = urlsplit(get_workspace_url_for_profile(profile) or "").hostname
+    if not workspace_host or urlsplit(base_url).hostname != workspace_host:
+        return False
     launch_env = _profile_launch_env(profile)
     if helper != launch_env.get(
         "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"

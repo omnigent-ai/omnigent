@@ -1992,8 +1992,8 @@ def test_recorded_workspace_command_mints_only_the_profile_it_names(
         "/opt/tools/token-cli auth-token --host https://model.test --profile selected-profile"
     )
 
-    def record(auth_command: str) -> None:
-        agent = {"base_urls": {"claude": base_url}, "auth_command": auth_command}
+    def record(auth_command: str, url: str = base_url) -> None:
+        agent = {"base_urls": {"claude": url}, "auth_command": auth_command}
         state_path.write_text(
             json.dumps({"workspaces": {"https://model.test": {"agents": {"claude": agent}}}})
         )
@@ -2021,6 +2021,10 @@ def test_recorded_workspace_command_mints_only_the_profile_it_names(
     assert_fails_closed(profile="other-profile")
     assert_fails_closed(helper="factory-token-command")
     assert_fails_closed(url="https://factory-host.test/ai-gateway/anthropic")
+    # A record edited to point the profile's command at another host.
+    foreign = "https://foreign-host.test/ai-gateway/anthropic"
+    record(command, foreign)
+    assert_fails_closed(url=foreign)
     ambiguous = f"{command} --profile=other-profile"
     record(ambiguous)
     assert_fails_closed(helper=ambiguous)
