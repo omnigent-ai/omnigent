@@ -11,7 +11,7 @@ import json
 import secrets
 import time
 import weakref
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Never, cast, get_args
 
@@ -2610,12 +2610,31 @@ def register_events_routes(
 
                 raise OmnigentError(FORWARDING_UNAVAILABLE, code=ErrorCode.FORBIDDEN)
 
-        async def record_saved_forward() -> None:
-            if forwarded is not None and forwarded.record is not None:
-                from omnigent.factory.session_messaging import record_forward
+        async def send_forward[T](
+            send: Coroutine[Any, Any, T], *, sent: Callable[[T], bool] = lambda _: True
+        ) -> T:
+            """Record a connection forward, then run *send*; one that fails takes it back.
 
-                factory = getattr(request.app.state, "factory", None)
-                await asyncio.to_thread(record_forward, factory, forwarded)
+            A forward whose record can't be written is refused before *send* starts.
+            """
+            if forwarded is None or forwarded.record is None:
+                return await send
+            from omnigent.factory.session_messaging import record_forward, undo_forward
+
+            runtime = getattr(request.app.state, "factory", None)
+            try:
+                await asyncio.to_thread(record_forward, runtime, forwarded)
+            except BaseException:
+                send.close()
+                raise
+            try:
+                result = await send
+            except BaseException:
+                await asyncio.to_thread(undo_forward, runtime, forwarded)
+                raise
+            if not sent(result):
+                await asyncio.to_thread(undo_forward, runtime, forwarded)
+            return result
 
         async def unless_forward_unavailable[T](attempt: Awaitable[T]) -> T:
             """Ready the Lead for a forward, refusing the forward if that fails or stalls."""
@@ -5377,7 +5396,8 @@ def register_events_routes(
                 raise OmnigentError(
                     "The forwarded input's cap cannot be saved", code=ErrorCode.FORBIDDEN
                 )
-            saved = await startup.enqueue(
+            # The save starts only once a connection forward is recorded.
+            saving = startup.enqueue(
                 session_id,
                 body,
                 user_id=factory_message_actor if factory_message_actor is not None else user_id,
@@ -5388,7 +5408,7 @@ def register_events_routes(
                 factory_source_session_id=factory_source_session_id,
                 factory_connection_delivery=connection_delivery,
             )
-            await record_saved_forward()
+            saved = await send_forward(saving)
             await startup.deliver_pending(request.app, session_id, conv)
             return {
                 "queued": True,
@@ -5409,7 +5429,8 @@ def register_events_routes(
             from omnigent.server.child_questions import require_child_question_wake
 
             require_child_question_wake(session_id, body.question_wake)
-        dispatch = await _dispatch_session_event_to_runner(
+        # The dispatch starts only once a connection forward is recorded.
+        dispatching = _dispatch_session_event_to_runner(
             session_id,
             conv,
             body,
@@ -5444,8 +5465,7 @@ def register_events_routes(
             sender_context=bool(factory_live),
             connection_delivery=connection_delivery,
         )
-        if dispatch.rejected is None:
-            await record_saved_forward()
+        dispatch = await send_forward(dispatching, sent=lambda done: done.rejected is None)
         if pending_background_title is not None:
             pending_background_title.schedule(expected_seed_title=conv.title)
         response: dict[str, Any] = {"queued": True}

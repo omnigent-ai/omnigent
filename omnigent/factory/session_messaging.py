@@ -30,7 +30,7 @@ class ForwardingDestination:
     #: The whole forward the server rebuilt, its checked lines and then the sender's other
     #: text fenced; ``None`` fences the sender's message after *context*.
     text: str | None = None
-    #: Written once the input is saved, so a retry of a failed send isn't refused.
+    #: Written before the forward is sent and taken back if the send fails.
     record: ForwardRecord | None = None
 
 
@@ -77,12 +77,24 @@ def forwarding_context(
 
 
 def record_forward(factory: FactoryRuntime | None, destination: ForwardingDestination) -> None:
-    """Record a connection forward after its input is saved; other forwards record nothing."""
+    """Record a connection forward before it's sent; other forwards record nothing.
+
+    :raises OmnigentError: When the record can't be written, so the forward isn't sent.
+    """
     if factory is None or destination.record is None:
         return
-    from omnigent.factory.beta.connection_forwarding import save_forward
+    from omnigent.factory.beta.connection_forwarding import record_forward as record
 
-    save_forward(factory, destination.record)
+    record(factory, destination.record)
+
+
+def undo_forward(factory: FactoryRuntime | None, destination: ForwardingDestination) -> None:
+    """Take back a recorded connection forward whose send failed."""
+    if factory is None or destination.record is None:
+        return
+    from omnigent.factory.beta.connection_forwarding import undo_forward as undo
+
+    undo(factory, destination.record)
 
 
 def link_context(project_id: str, binding_id: str, channel_id: str) -> str:

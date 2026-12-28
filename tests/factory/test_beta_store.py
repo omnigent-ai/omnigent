@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from omnigent.db.beta_factory_models import (
     SqlBetaFactoryDoc,
 )
 from omnigent.db.utils import get_or_create_engine
-from omnigent.factory.beta import slack_reply
+from omnigent.factory.beta import kinds, slack_reply
 from omnigent.factory.beta import store as beta_store
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES
 from omnigent.factory.beta.store import (
@@ -121,6 +122,31 @@ def test_documents_replace_by_key_and_list_in_key_order(
         store.put_doc(project, "note", "d", {"text": "unversioned"})
     with pytest.raises(BetaStoreError):
         store.put_doc(project, "unknown", "d", {"v": 1})
+
+
+def test_a_connection_forward_rechecks_its_limit_and_its_undo_takes_it_back(
+    store: SqlAlchemyBetaFactoryStore, project: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A duplicate or a full counter writes nothing; an undo deletes the record and its counts.
+
+    Two slots fit a record beside its counter, so a leaked slot refuses the last record.
+    """
+    spec = kinds.DOC_KINDS["connection_forward"]
+    monkeypatch.setitem(kinds.DOC_KINDS, "connection_forward", replace(spec, cap=2))
+    first, second, counter = "a" * 64, "b" * 64, "h0000001:project"
+
+    def count() -> int:
+        doc = store.get_doc(project, "connection_forward", counter)
+        return doc.payload["n"] if doc is not None else 0
+
+    assert store.record_connection_forward(project, first, {"v": 1}, [(counter, 2)]) == "recorded"
+    assert store.record_connection_forward(project, first, {"v": 1}, [(counter, 2)]) == "duplicate"
+    assert store.record_connection_forward(project, second, {"v": 1}, [(counter, 1)]) == "limited"
+    assert store.get_doc(project, "connection_forward", second) is None and count() == 1
+    assert store.undo_connection_forward(project, first, [counter])
+    assert store.get_doc(project, "connection_forward", first) is None and count() == 0
+    assert not store.undo_connection_forward(project, first, [counter])
+    assert store.record_connection_forward(project, second, {"v": 1}, [(counter, 1)]) == "recorded"
 
 
 def test_generic_locked_reads_apply_the_kind_decode_limit(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 import uuid
 from dataclasses import replace
@@ -17,6 +18,7 @@ import sqlalchemy as sa
 from omnigent.db.db_models import SqlScheduledTask
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta import connection_forwarding, kinds
 from omnigent.factory.beta import slack_forwarding as forwarding
 from omnigent.factory.beta.acceptance import rule_authority_digest
 from omnigent.factory.beta.connection_rules import (
@@ -132,6 +134,10 @@ def _record(env: Any, key: str) -> dict[str, Any] | None:
     return doc.payload if doc is not None else None
 
 
+def _counts(env: Any) -> list[int]:
+    return [(_record(env, counter) or {}).get("n", 0) for counter in _counters(env)]
+
+
 async def test_a_forward_is_rebuilt_fenced_and_recorded_once_saved(
     github: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -186,8 +192,7 @@ async def test_a_failed_send_is_not_deduplicated(
     try:
         refused = await _send(env, _event())
         assert not refused.is_success or refused.json().get("rejected"), refused.text
-        assert _record(env, _key(env)) is None
-        assert [_record(env, counter) for counter in _counters(env)] == [None, None]
+        assert _record(env, _key(env)) is None and _counts(env) == [0, 0]
     finally:
         await runner.aclose()
     if failure == "cap-not-preserved":
@@ -196,9 +201,81 @@ async def test_a_failed_send_is_not_deduplicated(
     try:
         retried = await _send(env, _event())
         assert retried.is_success and not retried.json().get("rejected"), retried.text
+        assert _record(env, _key(env)) is not None and _counts(env) == [1, 1]
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.parametrize("path", ["queued", "dispatched"])
+@pytest.mark.parametrize("fault", ["kind-cap", "write-rate"])
+async def test_a_forward_that_cant_be_recorded_is_refused_unsent(
+    github: Any, monkeypatch: pytest.MonkeyPatch, path: str, fault: str
+) -> None:
+    env = github
+    env.app.state.factory_forwarded_caps_enabled = lambda: path == "queued"
+    spec = kinds.DOC_KINDS["connection_forward"]
+    # A record and its two new counters need three slots; an empty bucket takes no write.
+    limited = replace(spec, cap=2) if fault == "kind-cap" else replace(spec, burst=0)
+    monkeypatch.setitem(kinds.DOC_KINDS, "connection_forward", limited)
+    runner = _stub_runner(monkeypatch)
+    try:
+        refused = await _send(env, _event())
+    finally:
+        await runner.aclose()
+    assert refused.json()["error"]["code"] == ErrorCode.RATE_LIMITED, refused.text
+    assert not env.conversations.list_pending_inputs(env.router)
+    items = [item.model_dump() for item in env.conversations.list_items(env.router).data]
+    assert "Widgets break" not in json.dumps(items, default=str)
+    assert _record(env, _key(env)) is None and _counts(env) == [0, 0]
+
+
+def _failing(env: Any, verb: str) -> Any:
+    """Fail each *verb* on beta documents, as a database that drops its connection would."""
+
+    def fail(_conn: Any, _cursor: Any, sql: str, params: Any, _context: Any, _many: Any) -> None:
+        if sql.lstrip().upper().startswith(verb) and "beta_factory_docs" in sql:
+            raise sa.exc.OperationalError(sql, params, Exception("connection lost"))
+
+    return _database_events(env, before_cursor_execute=fail)
+
+
+async def test_a_database_error_refuses_the_forward_unsent(
+    github: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = github
+    env.app.state.factory_forwarded_caps_enabled = lambda: True
+    runner = _stub_runner(monkeypatch)
+    try:
+        with _failing(env, "INSERT"):
+            refused = await _send(env, _event())
+        assert refused.json()["error"]["code"] == ErrorCode.STORAGE_UNAVAILABLE, refused.text
+        assert not env.conversations.list_pending_inputs(env.router)
+        assert _record(env, _key(env)) is None and _counts(env) == [0, 0]
+        retried = await _send(env, _event())
+        assert retried.is_success, retried.text
         assert _record(env, _key(env)) is not None
     finally:
         await runner.aclose()
+
+
+async def test_a_failed_undo_keeps_the_sends_own_error(
+    github: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    env = github
+    runner = _stub_runner(monkeypatch, status=500)
+    try:
+        undone = await _send(env, _event())
+        assert _record(env, _key(env)) is None
+        with (
+            _failing(env, "DELETE"),
+            caplog.at_level(logging.ERROR, logger=connection_forwarding.__name__),
+        ):
+            kept = await _send(env, _event())
+    finally:
+        await runner.aclose()
+    assert (kept.status_code, kept.json()) == (undone.status_code, undone.json())
+    # The record stays, so the event is deduplicated until it expires.
+    assert _record(env, _key(env)) is not None and "stays deduplicated" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -305,9 +382,11 @@ async def test_a_forward_to_another_session_is_refused_before_the_counters(githu
 async def test_the_purge_deletes_expired_counters_and_then_records(github: Any) -> None:
     env = github
     record = {"v": 1, "rule_id": env.rule.id}
-    assert env.beta.record_connection_forward(env.project, _key(env), record, _counters(env))
-    assert not env.beta.record_connection_forward(env.project, _key(env), record, _counters(env))
-    assert [_record(env, counter)["n"] for counter in _counters(env)] == [1, 1]
+    limited = list(zip(_counters(env), (20, 60), strict=True))
+    for outcome in ("recorded", "duplicate"):
+        stored = env.beta.record_connection_forward(env.project, _key(env), record, limited)
+        assert stored == outcome
+    assert _counts(env) == [1, 1]
     counters, purge = _counters(env), env.beta.purge_steps()[0]
 
     def purged(days: int) -> None:

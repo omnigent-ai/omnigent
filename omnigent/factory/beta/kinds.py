@@ -311,10 +311,11 @@ DOC_KINDS: dict[str, DocKind] = {
         max_decoded_bytes=DELIVERY_BACKLOG_MAX_BYTES,
     ),
     # Each forwarded connection event, then each hour's forward counts for the project and
-    # for each rule. 60 forwards an hour fill it for 8 days, beside 2 days of counters.
+    # for each rule. At 60 forwards an hour, 8 days of records and 2 days of counters
+    # come to about 14,400, under half of the cap.
     "connection_forward": DocKind(
         code=129,
-        cap=15_000,
+        cap=32_000,
         key=one_of(
             key_format(external_id("digest", "[0-9a-f]{64}", "0" * 64)),
             key_format(HOUR, literal("project")),
