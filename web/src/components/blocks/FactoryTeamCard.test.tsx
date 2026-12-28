@@ -144,9 +144,9 @@ describe("the team card", () => {
     show(MANAGER, { roles: [BLOCK.roles[2]!, BLOCK.roles[0]!, BLOCK.roles[1]!] });
     const rows = screen.getAllByTestId("factory-team-row");
     expect(rows.map((row) => row.textContent)).toEqual([
-      expect.stringContaining("OttoCoordinates the project"),
+      expect.stringMatching(/Otto.*Coordinates the project/),
       expect.stringContaining("QA Engineer· No session yetTests the feature"),
-      expect.stringContaining("Frontend EngineerBuilds the interface"),
+      expect.stringMatching(/Frontend Engineer.*Builds the interface/),
     ]);
     // Each harness badge stays on its own role's row.
     const badged = rows.map((row) => within(row).queryByTestId("factory-team-harness") !== null);
