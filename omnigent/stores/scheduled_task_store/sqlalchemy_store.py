@@ -229,6 +229,16 @@ _RUNNING_RUN_READ_LIMIT = 20
 _TASK_ID_BATCH_SIZE = 500
 
 
+def _seek_task_status(stmt: Select[Any]) -> Select[Any]:
+    """Pin MySQL to the (task, status, kind) index for a read of one task's runs by status.
+
+    Unpinned, MySQL can read the workspace's whole PRIMARY range and filter it.
+    """
+    return stmt.with_hint(
+        SqlScheduledTaskRun, "FORCE INDEX (ix_scheduled_task_runs_task_status)", "mysql"
+    )
+
+
 def _trigger_kind_code(trigger_key: str) -> int | None:
     """The ``trigger_kind`` code stored with a run keyed *trigger_key*."""
     kind = trigger_kind(trigger_key)
@@ -244,7 +254,7 @@ def _waiting_retry(
     took the task lock: a MySQL REPEATABLE READ snapshot from then would miss a retry
     recorded since.
     """
-    stmt = (
+    stmt = _seek_task_status(
         select(SqlScheduledTaskRun)
         .where(
             SqlScheduledTaskRun.workspace_id == task.workspace_id,
@@ -337,18 +347,23 @@ def _has_later_occurrence(session: Session, run: SqlScheduledTaskRun) -> bool:
     first_due = _occurrence_due_at(session, run)
     if first_due is None:
         return True
-    later = session.scalar(
-        select(SqlScheduledTaskRun.id)
-        .where(
-            SqlScheduledTaskRun.workspace_id == run.workspace_id,
-            SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
-            SqlScheduledTaskRun.status.in_(_NOT_SKIPPED_STATUSES),
-            SqlScheduledTaskRun.trigger_kind == _SCHEDULE_KIND,
-            SqlScheduledTaskRun.scheduled_at > first_due,
+    # One seek per status: with an IN list on status, MySQL's LIMIT can't bound the
+    # scheduled_at range read.
+    return any(
+        session.scalar(
+            _seek_task_status(select(SqlScheduledTaskRun.id))
+            .where(
+                SqlScheduledTaskRun.workspace_id == run.workspace_id,
+                SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
+                SqlScheduledTaskRun.status == status,
+                SqlScheduledTaskRun.trigger_kind == _SCHEDULE_KIND,
+                SqlScheduledTaskRun.scheduled_at > first_due,
+            )
+            .limit(1)
         )
-        .limit(1)
+        is not None
+        for status in _NOT_SKIPPED_STATUSES
     )
-    return later is not None
 
 
 def _schedule_retry(
@@ -866,7 +881,7 @@ def _fail_stale_runs(session: Session, task: SqlScheduledTask, running_since: in
     The caller holds the task lock.
     """
     page = session.scalars(
-        select(SqlScheduledTaskRun)
+        _seek_task_status(select(SqlScheduledTaskRun))
         .where(
             SqlScheduledTaskRun.workspace_id == task.workspace_id,
             SqlScheduledTaskRun.scheduled_task_id == task.id,
@@ -894,7 +909,9 @@ def _has_unfinished_run(
 
     def runs(*where: ColumnElement[bool], limit: int = 1) -> Sequence[Row[Any]]:
         return session.execute(
-            select(SqlScheduledTaskRun.fired_at, SqlScheduledTaskRun.scheduled_at)
+            _seek_task_status(
+                select(SqlScheduledTaskRun.fired_at, SqlScheduledTaskRun.scheduled_at)
+            )
             .where(
                 SqlScheduledTaskRun.workspace_id == workspace_id,
                 SqlScheduledTaskRun.scheduled_task_id == task_id,
@@ -934,7 +951,7 @@ def _skip_run(run: SqlScheduledTaskRun, now: int, error_code: str) -> None:
 def _has_queued_run(session: Session, workspace_id: int, task_id: str) -> bool:
     """Whether an occurrence of the task is queued; the task has at most one."""
     queued = session.scalar(
-        select(SqlScheduledTaskRun.id)
+        _seek_task_status(select(SqlScheduledTaskRun.id))
         .where(
             SqlScheduledTaskRun.workspace_id == workspace_id,
             SqlScheduledTaskRun.scheduled_task_id == task_id,
@@ -977,7 +994,7 @@ def _drop_queued_run(session: Session, task: SqlScheduledTask, now: int, error_c
     queued run at once, whatever its task's state. The caller holds the task lock.
     """
     queued = session.scalars(
-        select(SqlScheduledTaskRun)
+        _seek_task_status(select(SqlScheduledTaskRun))
         .where(
             SqlScheduledTaskRun.workspace_id == task.workspace_id,
             SqlScheduledTaskRun.scheduled_task_id == task.id,
@@ -1053,7 +1070,7 @@ _LATEST_RUN_CLASSES = tuple(
 
 def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) -> Select[Any]:
     """A one-row read of the newest of the task's runs that match *where*."""
-    return (
+    stmt = (
         select(
             SqlScheduledTaskRun.id,
             SqlScheduledTaskRun.scheduled_task_id,
@@ -1071,6 +1088,11 @@ def _newest_run(workspace_id: int, task_id: str, *where: ColumnElement[bool]) ->
         )
         .order_by(SqlScheduledTaskRun.scheduled_at.desc(), SqlScheduledTaskRun.id.desc())
         .limit(1)
+    )
+    if where:
+        return _seek_task_status(stmt)
+    return stmt.with_hint(
+        SqlScheduledTaskRun, "FORCE INDEX (ix_scheduled_task_runs_scheduled_task_id)", "mysql"
     )
 
 
@@ -1487,12 +1509,17 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         with self._session("list_tasks") as session:
             stmt = (
                 select(SqlScheduledTask)
+                .with_hint(SqlScheduledTask, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
                 .where(SqlScheduledTask.workspace_id == current_workspace_id())
                 .where(SqlScheduledTask.state != encode_scheduled_task_state("deleted"))
                 .order_by(asc(SqlScheduledTask.created_at), asc(SqlScheduledTask.id))
             )
             if owner_user_id is not None:
-                stmt = stmt.where(SqlScheduledTask.user_id == owner_user_id)
+                stmt = stmt.where(SqlScheduledTask.user_id == owner_user_id).with_hint(
+                    SqlScheduledTask,
+                    "FORCE INDEX (ix_scheduled_tasks_user_scope)",
+                    dialect_name="mysql",
+                )
             if exclude_agent_ids:
                 stmt = stmt.where(SqlScheduledTask.agent_id.not_in(sorted(exclude_agent_ids)))
             if kinds is not None:
@@ -1594,7 +1621,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             for scope, cursor_columns, order in walks:
                 cursor: tuple[Any, ...] | None = None
                 while True:
-                    stmt = select(SqlScheduledTask).where(active, scope)
+                    stmt = (
+                        select(SqlScheduledTask)
+                        .with_hint(
+                            SqlScheduledTask,
+                            "FORCE INDEX (ix_scheduled_tasks_due)",
+                            dialect_name="mysql",
+                        )
+                        .where(active, scope)
+                    )
                     if cursor is not None:
                         stmt = stmt.where(self._cursor_after(cursor_columns, cursor))
                     # Refresh rows read on an earlier page, so a moved task's cursor is current.
