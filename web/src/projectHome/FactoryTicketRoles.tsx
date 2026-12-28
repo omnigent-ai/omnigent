@@ -252,13 +252,16 @@ function SessionCard({
   const unavailable = denied || (query.isError && query.dataUpdatedAt === 0);
   const harness = unavailable ? null : factorySessionHarness(session);
   const live = !unavailable && Boolean(session) && !session?.archived;
-  const respond = live && (raisedAsk || state?.kind === "awaiting");
+  // Only a prompt in the session itself waits there; the ticket's question is answered on the ticket.
+  const respond = live && state?.kind === "awaiting";
   const name = card.role?.name ?? (session ? conversationDisplayLabel(session) : "Linked session");
-  const responseStatus =
-    state?.kind === "awaiting" && !raisedAsk ? awaitingStateCopy(state).label : "Needs response";
-  const status = respond
-    ? responseStatus
-    : statusText(unavailable, session ?? undefined, state?.kind);
+  const sessionStatus = statusText(unavailable, session ?? undefined, state?.kind);
+  const status =
+    respond && state?.kind === "awaiting"
+      ? awaitingStateCopy(state).label
+      : live && raisedAsk && !sessionStatus
+        ? "Asked you a question"
+        : sessionStatus;
   return (
     <Tooltip>
       <TooltipTrigger asChild>
