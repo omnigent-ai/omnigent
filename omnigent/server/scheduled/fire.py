@@ -1147,9 +1147,11 @@ async def _run_fire_for_task(
             except _CannotLaunchScheduledFire as exc:
                 await recorder.finish(exc.status, error=str(exc), error_code=exc.error_code)
                 return
-        await _continue_session(
-            deps, task, fire_dispatch.reuse or _make_reuse_dispatch(deps), recorder
-        )
+        # The placement check, the wake and the offline check share the host rows they read.
+        with host_observation_scope():
+            await _continue_session(
+                deps, task, fire_dispatch.reuse or _make_reuse_dispatch(deps), recorder
+            )
         return
 
     if task.source_session_id is not None:
@@ -2276,6 +2278,8 @@ def continued_session_placement_problem(
             else None
         )
     if host is not None:
+        assert conv.host_id is not None
+        record_host_observation(conv.host_id, host)
         if task.execution_target == "managed_sandbox" and not _task_owns_host(task, host):
             return (
                 "the session runs in a sandbox the automation's owner does not own",

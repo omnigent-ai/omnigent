@@ -5021,7 +5021,13 @@ async def test_continued_timer_on_an_offline_host_is_skipped(
     conv_store = _ExistingConversationStore(_continued_session())
     task = _continuing_task(kind="timer", rrule=rrule)
     store = FakeScheduledTaskStore(rows={"task_1": task})
-    hosts = FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)})
+    # With no row read before the wake, the offline check reads the host itself.
+    rows = (
+        {}
+        if host_state == "lookup_fails"
+        else {"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)}
+    )
+    hosts = FakeHostStore(rows)
     online = host_state == "online"
     registry = FakeHostRegistry(online={"host_1"} if online else set())
 

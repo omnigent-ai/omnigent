@@ -219,8 +219,12 @@ _observed_hosts: ContextVar[dict[str, Host | None] | None] = ContextVar(
 
 @contextlib.contextmanager
 def host_observation_scope() -> Iterator[None]:
-    """Keep the host rows one operation reads, so a later check in it reuses them."""
-    token = _observed_hosts.set({})
+    """Keep the host rows one operation reads, so a later check in it reuses them.
+
+    A nested scope shares the enclosing scope's rows.
+    """
+    enclosing = _observed_hosts.get()
+    token = _observed_hosts.set({} if enclosing is None else enclosing)
     try:
         yield
     finally:
