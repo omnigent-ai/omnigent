@@ -907,7 +907,9 @@ def _factory_bind_refusal(
     key = (
         PROJECT_CLEANUP_COMPLETED_LABEL_KEY if launch_archived else ROLE_LAUNCH_WITHDRAWN_LABEL_KEY
     )
-    labels = _fetch_labels(session, conversation_id, keys=(key,))
+    # A current read: under REPEATABLE READ, the bind's earlier project read fixed a snapshot
+    # that predates cleanup's label.
+    labels = _fetch_labels(session, conversation_id, keys=(key,), for_update=True)
     # An owner's archive binds as on main. A resume is refused by a certificate from this
     # project's cleanup; any other launch by cleanup's withdrawal for this session.
     if launch_archived:
