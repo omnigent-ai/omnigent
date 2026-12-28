@@ -42,6 +42,7 @@ from omnigent.factory.role_guidance import (
     helper_limit_section,
 )
 from omnigent.factory.role_launch import (
+    ROLE_PERMISSION_CONFIG_LABEL_KEY,
     ROLE_PERMISSION_MODE_LABEL_KEY,
     ROLE_PERMISSION_MODE_LABELS,
     role_permission_args,
@@ -749,8 +750,16 @@ async def test_role_init_reapplies_saved_mode(
     labels = {PROJECT_IDENTITY_LABEL_KEY: role.id, **live_labels}
     if configuration_source != "absent":
         labels.update(
-            role_permission_config_labels(harness, running, role_permission_args(harness, None))
+            role_permission_config_labels(
+                harness, running, role_permission_args(harness, None), applied_mode=running
+            )
         )
+    legacy_record = configured == "auto" and not split_database
+    if legacy_record:
+        record = json.loads(labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])
+        record["configured_mode"] = configured
+        record.pop("applied_mode")
+        labels[ROLE_PERMISSION_CONFIG_LABEL_KEY] = json.dumps(record)
     session = store.create_conversation(
         project_id=project_id,
         harness_override=harness,
@@ -783,14 +792,28 @@ async def test_role_init_reapplies_saved_mode(
             assert saved == session
             assert not any(is_write_statement(sql) for sql in statements)
             return
-        assert role_permission_record_matches(saved.labels, harness, configured)
+        assert role_permission_record_matches(
+            saved.labels, harness, configured, saved.terminal_launch_args
+        )
         if harness == "claude-native":
             assert saved.labels[launch_key] == configured
+
+        if legacy_record:
+            assert any(is_write_statement(sql) for sql in statements)
+            with recorded_statements(engines=store_engines) as statements:
+                await initialize()
+            assert not any(is_write_statement(sql) for sql in statements)
 
         # A matching record keeps a picker switch without writing next-start state.
         picker_mode = running
         picker_args = role_permission_args(harness, picker_mode)
         store.update_conversation(session.id, terminal_launch_args=picker_args)
+        store.set_labels(
+            session.id,
+            role_permission_config_labels(
+                harness, configured, role_permission_args(harness, None), applied_mode=picker_mode
+            ),
+        )
         if harness == "claude-native":
             store.set_labels(session.id, {launch_key: picker_mode})
         identities.update_identity(
@@ -824,24 +847,32 @@ async def test_role_init_reapplies_saved_mode(
         await initialize()
         saved = store.get_conversation(session.id)
         assert saved.terminal_launch_args == role_permission_args(harness, changed)
-        assert role_permission_record_matches(saved.labels, harness, changed)
+        assert role_permission_record_matches(
+            saved.labels, harness, changed, saved.terminal_launch_args
+        )
         assert {key: saved.labels.get(key) for key in live_labels} == live_labels
 
         if configured != "auto":
             return
 
-        identities.update_identity(
-            project_id, role.id, actor_user_id=None, session_overrides={"permission_mode": "auto"}
-        )
-        for phase in ("concurrent-init", "args-only-picker", "split-heals"):
+        for phase in ("earlier-manual-init", "concurrent-init", "args-only-picker", "split-heals"):
+            identities.update_identity(
+                project_id,
+                role.id,
+                actor_user_id=None,
+                session_overrides={"permission_mode": "auto"},
+            )
             store.update_conversation(
-                session.id, terminal_launch_args=role_permission_args(harness, "plan")
+                session.id,
+                terminal_launch_args=role_permission_args(
+                    harness, "default" if phase == "earlier-manual-init" else "plan"
+                ),
             )
             store.set_labels(
                 session.id,
                 {
                     **role_permission_config_labels(
-                        harness, "plan", role_permission_args(harness, None)
+                        harness, "plan", role_permission_args(harness, None), applied_mode="plan"
                     ),
                     launch_key: "plan",
                 },
@@ -865,6 +896,17 @@ async def test_role_init_reapplies_saved_mode(
             ) -> bool:
                 nonlocal interleaved, winner
                 if not interleaved:
+                    if phase == "earlier-manual-init":
+                        # Init B records Manual before A commits its stale Auto flags.
+                        interleaved = True
+                        identities.update_identity(
+                            project_id,
+                            role.id,
+                            actor_user_id=None,
+                            session_overrides={"permission_mode": "default"},
+                        )
+                        asyncio.run_coroutine_threadsafe(initialize(), loop).result(timeout=10)
+                        return reconcile(session_id, expected, updates, **kwargs)
                     if phase == "concurrent-init":
                         # Init B commits between A's args and record writes.
                         interleaved = True
@@ -890,7 +932,20 @@ async def test_role_init_reapplies_saved_mode(
                         await initialize()
             assert interleaved, phase
             saved = store.get_conversation(session.id)
-            if phase == "concurrent-init":
+            if phase == "earlier-manual-init":
+                assert saved.terminal_launch_args == role_permission_args(harness, "auto")
+                record = json.loads(saved.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])
+                assert record["configured_mode"] == record["applied_mode"] == "default"
+                assert not role_permission_record_matches(
+                    saved.labels, harness, "default", saved.terminal_launch_args
+                )
+                await initialize()
+                healed = store.get_conversation(session.id)
+                assert healed.terminal_launch_args == role_permission_args(harness, "default")
+                assert role_permission_record_matches(
+                    healed.labels, harness, "default", healed.terminal_launch_args
+                )
+            elif phase == "concurrent-init":
                 assert winner is not None
                 assert (
                     saved.terminal_launch_args
@@ -898,22 +953,30 @@ async def test_role_init_reapplies_saved_mode(
                     == role_permission_args(harness, "auto")
                 )
                 assert saved.labels == winner.labels
-                assert role_permission_record_matches(saved.labels, harness, "auto")
+                assert role_permission_record_matches(
+                    saved.labels, harness, "auto", saved.terminal_launch_args
+                )
                 assert saved.labels[launch_key] == "auto"
             elif phase == "args-only-picker":
                 assert saved.terminal_launch_args == other_args
-                assert role_permission_record_matches(saved.labels, harness, "auto")
+                assert role_permission_record_matches(
+                    saved.labels, harness, "auto", saved.terminal_launch_args
+                )
                 with recorded_statements(engines=store_engines) as statements:
                     await initialize()
                 assert store.get_conversation(session.id).terminal_launch_args == other_args
                 assert not any(is_write_statement(sql) for sql in statements)
             else:
                 assert saved.terminal_launch_args == role_permission_args(harness, "auto")
-                assert not role_permission_record_matches(saved.labels, harness, "auto")
+                assert not role_permission_record_matches(
+                    saved.labels, harness, "auto", saved.terminal_launch_args
+                )
                 await initialize()
                 healed = store.get_conversation(session.id)
                 assert healed.terminal_launch_args == saved.terminal_launch_args
-                assert role_permission_record_matches(healed.labels, harness, "auto")
+                assert role_permission_record_matches(
+                    healed.labels, harness, "auto", healed.terminal_launch_args
+                )
                 assert healed.labels[launch_key] == "auto"
 
         if split_database:
@@ -951,7 +1014,7 @@ async def test_role_init_reapplies_saved_mode(
                 session.id,
                 {
                     **role_permission_config_labels(
-                        harness, "plan", role_permission_args(harness, None)
+                        harness, "plan", role_permission_args(harness, None), applied_mode="plan"
                     ),
                     launch_key: "auto",
                 },

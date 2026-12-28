@@ -16962,16 +16962,20 @@ async def _create_session_from_existing_agent(
             if default_mode is not None
             else factory_default_launch_args(selected_harness)
         )
-        initial_labels.update(
-            role_permission_config_labels(
-                selected_harness, json.loads(permission_record)["configured_mode"], default_args
-            )
-        )
-        initial_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = next(
+        applied_mode = next(
             mode
             for mode, flags in PERMISSION_LAUNCH_ARGS[selected_harness].items()
             if flags == validated_launch_args
         )
+        initial_labels.update(
+            role_permission_config_labels(
+                selected_harness,
+                json.loads(permission_record)["configured_mode"],
+                default_args,
+                applied_mode,
+            )
+        )
+        initial_labels[ROLE_PERMISSION_MODE_LABEL_KEY] = applied_mode
     if role_session is not None and role_session.started_by is not None:
         from omnigent.stores.conversation_store import FACTORY_STARTED_BY_LABEL_KEY
 

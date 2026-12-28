@@ -40,6 +40,11 @@ ROLE_PERMISSION_MODE_LABELS = {
     "codex-native": "omnigent.codex_native.approval_mode",
 }
 
+_ROLE_PERMISSION_MODE_ORDER = {
+    "claude-native": ("plan", "default", "acceptEdits", "auto"),
+    "codex-native": ("read-only", "ask-for-approval", "approve-for-me"),
+}
+
 # User pass-through flags need an explicit policy before roles can accept them.
 ROLE_LAUNCH_FLAGS: frozenset[str] = frozenset()
 # Explicit defaults and re-launches without stored flags keep their original policy.
@@ -229,15 +234,26 @@ def _role_permission_record(labels: Mapping[str, str]) -> dict[str, Any] | None:
 
 
 def role_permission_record_matches(
-    labels: Mapping[str, str], harness: str, configured_mode: str | None
+    labels: Mapping[str, str], harness: str, configured_mode: str | None, args: list[str] | None
 ) -> bool:
-    """Whether this session was prepared with the current role/project choice."""
+    """Match the saved setting only with canonical args no wider than the applied mode."""
     record = _role_permission_record(labels)
-    return (
-        record is not None
-        and record.get("harness") == harness
-        and "configured_mode" in record
-        and record["configured_mode"] == configured_mode
+    ordered_modes = _ROLE_PERMISSION_MODE_ORDER.get(harness, ())
+    if (
+        record is None
+        or record.get("harness") != harness
+        or "configured_mode" not in record
+        or record["configured_mode"] != configured_mode
+        or not isinstance(applied_mode := record.get("applied_mode"), str)
+        or applied_mode not in ordered_modes
+    ):
+        return False
+    stored_mode = next(
+        (mode for mode in ordered_modes if PERMISSION_LAUNCH_ARGS[harness][mode] == args),
+        None,
+    )
+    return stored_mode is not None and ordered_modes.index(stored_mode) <= ordered_modes.index(
+        applied_mode
     )
 
 
@@ -278,10 +294,7 @@ def role_observed_permission_args(
     """Persist observations only when they narrow the stored permission choice."""
     stored = role_relaunch_args(harness, labels, args)
     observed = role_permission_args(harness, mode)
-    ordered_modes = {
-        "claude-native": ("plan", "default", "acceptEdits", "auto"),
-        "codex-native": ("read-only", "ask-for-approval", "approve-for-me"),
-    }[harness]
+    ordered_modes = _ROLE_PERMISSION_MODE_ORDER[harness]
     stored_mode = next(
         name for name in ordered_modes if PERMISSION_LAUNCH_ARGS[harness][name] == stored
     )
@@ -311,6 +324,7 @@ def role_permission_config_labels(
     harness: str,
     configured_mode: str | None,
     default_args: list[str] | None,
+    applied_mode: str,
 ) -> dict[str, str]:
     """Record the configured choice separately from the session's running mode."""
     default_args = role_relaunch_args(harness, {PROJECT_IDENTITY_LABEL_KEY: ""}, default_args)
@@ -321,6 +335,7 @@ def role_permission_config_labels(
         "harness": harness,
         "configured_mode": configured_mode,
         "default_mode": default_mode,
+        "applied_mode": applied_mode,
     }
     return {ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(record, sort_keys=True)}
 
@@ -346,6 +361,7 @@ def role_permission_launch_labels(
         harness,
         configured_mode if configured_mode is not None else project_mode,
         role_permission_args(harness, None),
+        resolved_mode,
     )
     if harness == "claude-native":
         # Launch memory follows the validated selection, never an observed escalation.

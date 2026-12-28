@@ -456,7 +456,10 @@ async def test_launch_window_statement_budget(
         factory.agent_cache.load_spec(NATIVE_AGENT_ID, f"{NATIVE_AGENT_ID}/bundle")
         labels.update(
             role_permission_config_labels(
-                "claude-native", "default", role_permission_args("claude-native", None)
+                "claude-native",
+                "default",
+                role_permission_args("claude-native", None),
+                applied_mode="default",
             )
         )
         labels["omnigent.claude_native.launch_permission_mode"] = "plan"
@@ -6925,6 +6928,7 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
     picker: str,
 ) -> None:
     from omnigent.factory.role_launch import (
+        ROLE_PERMISSION_CONFIG_LABEL_KEY,
         ROLE_PERMISSION_MODE_LABEL_KEY,
         role_permission_args,
         role_permission_config_labels,
@@ -6956,7 +6960,7 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
             PROJECT_IDENTITY_LABEL_KEY: identity_id,
             WRAPPER_LABEL_KEY: native.wrapper_label,
             **role_permission_config_labels(
-                harness, initial, role_permission_args(harness, initial)
+                harness, initial, role_permission_args(harness, initial), applied_mode=initial
             ),
             ROLE_PERMISSION_MODE_LABEL_KEY: initial,
         },
@@ -6981,6 +6985,10 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         assert live is not None
         assert live.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == selected
         assert live.terminal_launch_args == session.terminal_launch_args
+        assert (
+            live.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY]
+            == session.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY]
+        )
         if harness == "claude-native":
             launch_key = "omnigent.claude_native.launch_permission_mode"
             assert live.labels.get(launch_key) == session.labels.get(launch_key)
@@ -6989,39 +6997,74 @@ async def test_only_owner_picker_permissions_survive_role_reconnect(
         resumed = store.get_conversation(session.id)
         assert resumed is not None
         assert resumed.terminal_launch_args == role_permission_args(harness, selected)
+        assert (
+            json.loads(resumed.labels[ROLE_PERMISSION_CONFIG_LABEL_KEY])["applied_mode"]
+            == selected
+        )
         assert role_session_permission_args(
             harness, resumed.labels, resumed.terminal_launch_args
         ) == (role_permission_args(harness, selected))
+        # Report the admin's narrowing after the owner has pinned the wider mode.
+        admin_response = await client.patch(
+            url, json={picker: initial}, headers={"X-Forwarded-Email": "admin@example.com"}
+        )
+        assert admin_response.status_code == 200, admin_response.text
+        report = await client.post(
+            f"{url}/events",
+            headers=HEADERS,
+            json={
+                "type": "external_permission_mode_change"
+                if harness == "claude-native"
+                else "external_codex_approval_mode_change",
+                "data": {"permission_mode": initial, "initial_observation": False}
+                if harness == "claude-native"
+                else {
+                    "approval_mode": initial,
+                    "terminal_launch_args": role_permission_args(harness, initial),
+                },
+            },
+        )
+        assert report.status_code == 202, report.text
+        observed = store.get_conversation(session.id)
+        assert observed is not None
+        assert observed.labels[ROLE_PERMISSION_MODE_LABEL_KEY] == initial
+        assert observed.terminal_launch_args == resumed.terminal_launch_args
         if harness == "claude-native":
-            unregister = register_session_instructions_provider(
-                FactoryInstructionsProvider(client._transport.app.state.factory)
+            assert observed.labels.get(launch_key) == resumed.labels.get(launch_key)
+        unregister = register_session_instructions_provider(
+            FactoryInstructionsProvider(client._transport.app.state.factory)
+        )
+        try:
+            changes = (
+                ((False, selected), (True, "default"))
+                if harness == "claude-native"
+                else ((False, selected),)
             )
-            try:
-                for changed, expected in ((False, selected), (True, "default")):
-                    if changed:
-                        SqlAlchemyProjectIdentityStore(db_uri).update_identity(
-                            project_id,
-                            identity_id,
-                            actor_user_id=ALICE,
-                            session_overrides={"permission_mode": "default"},
-                        )
-                    current = store.get_conversation(session.id)
-                    payload = build_runner_session_init_payload(current, server_version="test")
-                    sent = await session_instructions.session_init_payload_with_window(
-                        payload, current
+            for changed, expected in changes:
+                if changed:
+                    SqlAlchemyProjectIdentityStore(db_uri).update_identity(
+                        project_id,
+                        identity_id,
+                        actor_user_id=ALICE,
+                        session_overrides={"permission_mode": "default"},
                     )
-                    saved = store.get_conversation(session.id)
-                    assert saved.terminal_launch_args == role_permission_args(harness, expected)
-                    assert (
-                        sent["session_init"]["snapshot"]["terminal_launch_args"]
-                        == saved.terminal_launch_args
-                    )
-                    assert (
-                        saved.labels[ROLE_PERMISSION_MODE_LABEL_KEY]
-                        == resumed.labels[ROLE_PERMISSION_MODE_LABEL_KEY]
-                    )
-            finally:
-                unregister()
+                current = store.get_conversation(session.id)
+                payload = build_runner_session_init_payload(current, server_version="test")
+                sent = await session_instructions.session_init_payload_with_window(
+                    payload, current
+                )
+                saved = store.get_conversation(session.id)
+                assert saved.terminal_launch_args == role_permission_args(harness, expected)
+                assert (
+                    sent["session_init"]["snapshot"]["terminal_launch_args"]
+                    == saved.terminal_launch_args
+                )
+                assert (
+                    saved.labels[ROLE_PERMISSION_MODE_LABEL_KEY]
+                    == observed.labels[ROLE_PERMISSION_MODE_LABEL_KEY]
+                )
+        finally:
+            unregister()
     finally:
         await runner.client.aclose()
 

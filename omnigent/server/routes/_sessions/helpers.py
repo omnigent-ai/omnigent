@@ -3543,10 +3543,14 @@ async def _persist_external_permission_mode_change(
     identity_role = (
         PROJECT_IDENTITY_LABEL_KEY in conv.labels and conv.parent_conversation_id is None
     )
+    # A mode the server already recorded came from a picker switch; only its owner path pins flags.
     if identity_role:
-        merged_args = role_observed_permission_args(
-            "claude-native", conv.labels, conv.terminal_launch_args, mode
-        )
+        if conv.labels.get(ROLE_PERMISSION_MODE_LABEL_KEY) == mode:
+            merged_args = conv.terminal_launch_args
+        else:
+            merged_args = role_observed_permission_args(
+                "claude-native", conv.labels, conv.terminal_launch_args, mode
+            )
     labels_to_set: dict[str, str] = {
         _CLAUDE_NATIVE_PERMISSION_MODE_REVISION_LABEL_KEY: secrets.token_hex(16)
     }
@@ -3633,6 +3637,7 @@ async def _persist_external_codex_approval_mode_change(
         ):
             raw_args = role_permission_args("codex-native", raw_mode)
 
+    # A mode the server already recorded came from a picker switch; only its owner path pins flags.
     terminal_launch_args = conv.terminal_launch_args
     if raw_args is not None:
         if not isinstance(raw_args, list):
@@ -3668,6 +3673,11 @@ async def _persist_external_codex_approval_mode_change(
                 terminal_launch_args = role_observed_permission_args(
                     "codex-native", conv.labels, conv.terminal_launch_args, observed_mode
                 )
+                if (
+                    raw_mode is not None
+                    and conv.labels.get(ROLE_PERMISSION_MODE_LABEL_KEY) == raw_mode
+                ):
+                    terminal_launch_args = conv.terminal_launch_args
         if conv.terminal_launch_args != terminal_launch_args:
             if is_role:
                 changed = await asyncio.to_thread(

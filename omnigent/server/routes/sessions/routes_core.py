@@ -6754,6 +6754,40 @@ def register_core_routes(
                             "codex-native", requested_codex_approval_mode
                         ),
                     )
+        if (
+            pin_for_restart
+            and live_forward
+            and (
+                requested_permission_mode is not None or requested_codex_approval_mode is not None
+            )
+            and PROJECT_IDENTITY_LABEL_KEY in updated.labels
+            and updated.parent_conversation_id is None
+        ):
+            from omnigent.factory.role_launch import (
+                ROLE_PERMISSION_CONFIG_LABEL_KEY,
+                ROLE_PERMISSION_MODE_LABEL_KEY,
+            )
+
+            permission_harness = (
+                "claude-native" if requested_permission_mode is not None else "codex-native"
+            )
+            try:
+                permission_record = json.loads(
+                    updated.labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY, "null")
+                )
+            except (TypeError, ValueError, RecursionError):
+                permission_record = None
+            if (
+                isinstance(permission_record, dict)
+                and permission_record.get("harness") == permission_harness
+            ):
+                labels_to_set[ROLE_PERMISSION_CONFIG_LABEL_KEY] = json.dumps(
+                    {
+                        **permission_record,
+                        "applied_mode": labels_to_set[ROLE_PERMISSION_MODE_LABEL_KEY],
+                    },
+                    sort_keys=True,
+                )
         if family_pin_value is not None:
             await asyncio.to_thread(
                 conversation_store.set_family_pin, session_id, family_pin_value, user_id=user_id

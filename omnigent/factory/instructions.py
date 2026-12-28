@@ -402,7 +402,10 @@ class FactoryInstructionsProvider:
                     if (
                         conversation.parent_conversation_id is None
                         and not role_permission_record_matches(
-                            conversation.labels, harness, configured
+                            conversation.labels,
+                            harness,
+                            configured,
+                            conversation.terminal_launch_args,
                         )
                     ):
                         try:
@@ -463,7 +466,8 @@ class FactoryInstructionsProvider:
                     )
                     if store is None:
                         raise conflict
-                    # Write the record last so a match means the launch args were applied.
+                    # Flags first, record last: a record never names flags narrower
+                    # than the stored ones.
                     snapshot_args = conversation.terminal_launch_args
                     args_changed = args != snapshot_args
                     if args_changed and not store.set_labels_if_match(

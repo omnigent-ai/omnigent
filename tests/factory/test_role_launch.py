@@ -1,5 +1,6 @@
 """Factory role modes remain explicit across creation, reports and restarts."""
 
+import json
 from typing import Any
 from unittest.mock import Mock
 
@@ -215,9 +216,7 @@ async def test_observed_role_permissions_persist_only_downgrades_across_reconnec
         {
             **ROLE,
             **role_permission_config_labels(
-                harness,
-                initial,
-                role_permission_args(harness, initial),
+                harness, initial, role_permission_args(harness, initial), applied_mode=initial
             ),
             ROLE_PERMISSION_MODE_LABELS[harness]: initial,
             ROLE_PERMISSION_MODE_LABEL_KEY: initial,
@@ -316,7 +315,16 @@ async def test_observed_role_permissions_persist_only_downgrades_across_reconnec
 def test_role_readback_cannot_bypass_launch_refusals(harness: str, mode: str) -> None:
     labels = {
         **ROLE,
-        **role_permission_config_labels(harness, None, role_permission_args(harness, None)),
+        **role_permission_config_labels(
+            harness,
+            None,
+            role_permission_args(harness, None),
+            applied_mode=next(
+                mode
+                for mode, flags in PERMISSION_LAUNCH_ARGS[harness].items()
+                if flags == role_permission_args(harness, None)
+            ),
+        ),
         ROLE_PERMISSION_MODE_LABEL_KEY: mode,
     }
     # Labels forged through an older replica never override validated launch args.
@@ -515,14 +523,43 @@ def test_forged_permission_provenance_never_selects_mode_or_breaks_init(
             ROLE_PERMISSION_MODE_LABEL_KEY: forged,
         },
     )
-    assert not role_permission_record_matches(session.labels, harness, configured)
+    assert not role_permission_record_matches(
+        session.labels, harness, configured, session.terminal_launch_args
+    )
     updates = role_permission_launch_labels(
         session, configured, resolved_mode=role_saved_permission_mode(harness, configured, None)
     )
     expected = role_permission_config_labels(
-        harness, configured, role_permission_args(harness, None)
+        harness, configured, role_permission_args(harness, None), applied_mode=configured
     )
     if harness == "claude-native":
         expected["omnigent.claude_native.launch_permission_mode"] = configured
     assert updates == expected
     assert role_session_permission_args(harness, session.labels, args) == args
+
+    if record == "invalid":
+        modes = (
+            ("plan", "default", "acceptEdits", "auto")
+            if harness == "claude-native"
+            else ("read-only", "ask-for-approval", "approve-for-me")
+        )
+        for mode in modes:
+            flags = role_permission_args(harness, mode)
+            matching = role_permission_config_labels(harness, configured, flags, applied_mode=mode)
+            assert role_permission_record_matches(matching, harness, configured, flags)
+        matching = role_permission_config_labels(
+            harness, configured, args, applied_mode=configured
+        )
+        assert role_permission_record_matches(matching, harness, configured, args)
+        for applied in (None, "unknown", [], stored):
+            value = json.loads(matching[ROLE_PERMISSION_CONFIG_LABEL_KEY])
+            if applied is None:
+                value.pop("applied_mode")
+            else:
+                value["applied_mode"] = applied
+            labels = {ROLE_PERMISSION_CONFIG_LABEL_KEY: json.dumps(value)}
+            assert not role_permission_record_matches(
+                labels, harness, configured, role_permission_args(harness, configured)
+            )
+        for invalid_args in (None, [], ["--custom"], [*args, "--custom"]):
+            assert not role_permission_record_matches(matching, harness, configured, invalid_args)
