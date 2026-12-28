@@ -9,7 +9,7 @@ from typing import Any, Literal
 import pytest
 import sqlalchemy as sa
 
-from omnigent.db.db_models import SqlProject, SqlProjectShare
+from omnigent.db.db_models import SqlProject
 from omnigent.entities import Project
 from omnigent.factory.beta.acceptance import DeliveryReason, PendingDelivery
 from omnigent.factory.beta.connection_rules import ConnectionRule, ConnectionRuleStore
@@ -22,7 +22,6 @@ from omnigent.factory.beta.disclosure import (
 from omnigent.factory.beta.source_access import Granted, NotVisible, Revoked, SourceGrant, Unknown
 from omnigent.factory.connectors.types import Item, PageResult
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
-from omnigent.server.auth import LEVEL_COMMENT, LEVEL_MANAGE
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.test_factory_accept_page import (
@@ -39,12 +38,6 @@ TICKET = "ticket"
 ITEM = Item(RESTRICTED, RESTRICTED, {"private": (RESTRICTED,)})
 BLANK = Item("", "")
 STATES = {"pending", "held", "delivered", "invalidated"}
-# After acceptance, the rule's project goes to someone else and its principal keeps this.
-NOT_OWNER = {
-    "source_manager": LEVEL_MANAGE,
-    "source_commenter": LEVEL_COMMENT,
-    "source_owner_changed": None,
-}
 
 
 @dataclass
@@ -61,10 +54,6 @@ class World:
     projects: SqlAlchemyProjectStore
     tasks: Any
     spare: str
-
-    @property
-    def principal(self) -> str:
-        return self.rule.account_ref.principal_user_id
 
     def projects_by_id(self) -> dict[str, Project]:
         return self.projects.get_for_access([self.rule.project_id, self.spare])
@@ -113,7 +102,7 @@ def make_change(
         for part in first:
             record, _ = make_change(world, record, part)
         return make_change(world, record, last)
-    beta, rule, principal = world.beta, world.rule, world.principal
+    beta, rule = world.beta, world.rule
     if change in {"provider_mismatch", "instance_mismatch", "missing_digest"}:
         if change == "provider_mismatch":
             record = replace(record, provider="linear")
@@ -124,24 +113,11 @@ def make_change(
             record = replace(record, authority_digest="")
             payload.pop("authority_digest")
         assert beta.put_doc(rule.project_id, "pending_delivery", record.dedup_key, payload)
-    if change in NOT_OWNER:
-        level = NOT_OWNER[change]
-        project_id = rule.project_id
+    if change == "source_owner_changed":
+        # After acceptance, someone else becomes the owner of the rule's project.
+        owner = sa.update(SqlProject).where(SqlProject.id == rule.project_id)
         with world.projects._engine.begin() as connection:
-            connection.execute(
-                sa.update(SqlProject).where(SqlProject.id == project_id).values(user_id=OTHER)
-            )
-            if level is not None:
-                # Projects never grant Commenter, so its stored row goes in directly.
-                connection.execute(
-                    sa.insert(SqlProjectShare).values(
-                        project_id=project_id,
-                        user_id=principal,
-                        level=level,
-                        created_at=1,
-                        created_by=OTHER,
-                    )
-                )
+            connection.execute(owner.values(user_id=OTHER))
     edits: dict[str, Any] = {
         "principal": {"account_ref": replace(rule.account_ref, principal_user_id=OTHER)},
         "paused": {"desired_state": "paused"},
@@ -225,8 +201,6 @@ FETCHED = {"none", "held", "repair"}
         ("paused+source_owner_changed", BLANK, "defer", None),
         ("principal", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("other_connection", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("source_manager", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
-        ("source_commenter", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("source_owner_changed", ITEM, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
         ("project_moved", BLANK, "invalidate", DeliveryReason.CONNECTION_CHANGED),
         ("provider_mismatch", BLANK, "invalidate", DeliveryReason.ACCESS_UNAVAILABLE),
@@ -286,7 +260,7 @@ REPLY_REACHES_SOURCE = {"none", "no_ticket"}
         ("held", ITEM, Granted(), "wait", "not_delivered"),
         ("invalidated", ITEM, Granted(), "cancel", "delivery_invalidated"),
         ("paused", ITEM, Granted(), "wait", "rule_paused"),
-        ("source_manager", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
+        ("source_owner_changed", ITEM, Granted(), "cancel", DeliveryReason.ACCESS_UNAVAILABLE),
         ("unlinked", ITEM, Granted(), "cancel", "ticket_not_linked"),
         *((change, ITEM, Granted(), "cancel", "link_mismatch") for change in LINKS),
         (
