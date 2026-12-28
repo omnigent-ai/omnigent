@@ -171,6 +171,13 @@ function EffortSlider({ section }: { section: ComposerConfigSection }) {
             aria-labelledby={labelId}
             aria-disabled={rangeDisabled || undefined}
             aria-valuetext={typeof value === "string" ? value : undefined}
+            onKeyDown={(event) => {
+              // An unset thumb already sits at zero, so Radix won't emit a change for Home.
+              if (event.key === "Home" && selected < 0 && !rangeDisabled) {
+                event.preventDefault();
+                select(0);
+              }
+            }}
             className={cn(
               "block size-5 rounded-full bg-background ring-1 ring-foreground/60 shadow-xs outline-none",
               index < 0 && "opacity-0 focus-visible:opacity-100",
