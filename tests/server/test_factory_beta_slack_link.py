@@ -471,6 +471,14 @@ async def test_failed_watcher_repair_reason_is_private_and_clears_on_recovery(
     assert owner["manager_state"] == "active"
     assert owner["manager_task_id"] != original.id
     assert "manager_reason" not in owner
+    # Guards that a mismatched session is rejected before any permission read; outcome-only
+    # asserts can't see the order.
+    watcher = app.state.scheduled_task_store.get(owner["manager_task_id"])
+    app.state.factory.conversation_store.update_conversation(watcher.session_id, archived=True)
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        archived = (await client.get(links)).json()["data"][0]
+    assert archived["manager_state"] == "needs_repair"
+    assert not any("session_permissions" in sql for sql in statements), statements
 
 
 @pytest.mark.asyncio

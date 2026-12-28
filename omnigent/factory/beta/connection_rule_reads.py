@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import itertools
-from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
 
-from omnigent.entities import Agent, Conversation, ScheduledTask, SessionPermission
+from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.connection_rules import (
     ConnectionRule,
@@ -24,13 +23,14 @@ from omnigent.factory.beta.reply_settings import (
     stored_reply_settings,
 )
 from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
-from omnigent.factory.beta.slack_manager import (
-    manager_lead_started,
-    manager_session_matches,
-    sole_owner_grant,
-)
+from omnigent.factory.beta.slack_manager import manager_lead_started
 from omnigent.factory.beta.store import BetaRevisionConflictError
-from omnigent.factory.beta.watcher_health import STARTUP_LABEL_KEYS, WatcherHealth, watcher_health
+from omnigent.factory.beta.watcher_health import (
+    STARTUP_LABEL_KEYS,
+    WatcherHealth,
+    watcher_health,
+    watcher_session_usable,
+)
 from omnigent.factory.connectors.types import RuleProvider
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
 from omnigent.factory.runtime import FactoryRuntime
@@ -38,7 +38,6 @@ from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
 from omnigent.server.scheduled.fire import check_continued_session, continued_session_label_keys
-from omnigent.stores.host_store import Host
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -60,43 +59,6 @@ def batch_session_permissions(
             "get",
             "check_access",
         )
-    )
-
-
-def session_usable(
-    task: ScheduledTask,
-    session: Conversation | None,
-    *,
-    target: str,
-    grants: Sequence[SessionPermission] | None,
-    permission_store: PermissionStore | None,
-    agents_by_id: Mapping[str, Agent],
-    hosts_by_id: Mapping[str, Host],
-) -> bool:
-    """Apply Slack's private-continuation checks to prefetched observations."""
-    if session is None or not manager_session_matches(task, session, target=target):
-        return False
-    batched = batch_session_permissions(permission_store)
-    if permission_store is None:
-        if task.user_id is not None:
-            return False
-    else:
-        after = None
-        if not batched:
-            grants, after = permission_store.list_direct_for_session(session.id, limit=2)
-        if grants is None or not sole_owner_grant(task, grants, after):
-            return False
-    # For the SQL store, the exact direct owner grant is the owner access check.
-    return (
-        check_continued_session(
-            task,
-            session,
-            permission_store=None if batched else permission_store,
-            host_store=None,
-            agents_by_id=agents_by_id,
-            hosts_by_id=hosts_by_id,
-        )
-        is None
     )
 
 
@@ -175,10 +137,11 @@ def _views(
             sessions.update(conversations.get_conversations(list(chunk), label_keys=label_keys))
     permissions = factory.slack_manager_permissions
     shared_tasks = scheduled_tasks_with_grants(permissions, list(tasks))
+    batched = batch_session_permissions(permissions)
     # Two direct grants are enough to tell a sole owner grant from a shared session.
     grants = (
         permissions.list_direct_for_sessions_limited(list(sessions), limit=2)
-        if sessions and batch_session_permissions(permissions)
+        if sessions and batched
         else {}
     )
     agent_ids = list(dict.fromkeys(task.agent_id for task in tasks.values() if task.agent_id))
@@ -200,15 +163,30 @@ def _views(
     for rule in rules:
         task = tasks.get(rule.manager_task_id) if rule.manager_task_id else None
         session = sessions.get(task.session_id) if task is not None and task.session_id else None
-        usable = task is not None and session_usable(
-            task,
-            session,
-            target=f"{rule.project_id}:{rule.id}",
-            grants=grants.get(session.id, []) if session is not None else None,
-            permission_store=permissions,
-            agents_by_id=agents,
-            hosts_by_id=hosts,
-        )
+        usable = False
+        if task is not None and session is not None:
+            # Defaults bind this rule's task and session; each callable runs within the call.
+            usable = watcher_session_usable(
+                task,
+                session,
+                target=f"{rule.project_id}:{rule.id}",
+                grants=lambda session=session: (
+                    (grants.get(session.id, []), None)
+                    if batched
+                    else permissions.list_direct_for_session(session.id, limit=2)
+                    if permissions is not None
+                    else None
+                ),
+                # For the SQL store, the exact direct owner grant is the owner access check.
+                problem=lambda task=task, session=session: check_continued_session(
+                    task,
+                    session,
+                    permission_store=None if batched else permissions,
+                    host_store=None,
+                    agents_by_id=agents,
+                    hosts_by_id=hosts,
+                ),
+            )
         health = watcher_health(
             PROVIDERS[rule.provider],
             # Shallow: an unknown key may nest deeper than asdict can recurse.
