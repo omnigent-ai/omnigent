@@ -19,11 +19,13 @@ const {
   createDatabricksAppSession,
   createDatabricksAppRequestHook,
 } = require("../src/databricks-app-session");
+const { isHttpsSubdomainUrl } = require("../src/url");
 
-const APPS_DOMAIN = "databricksapps.com";
-const APP = `https://demo-123.aws.${APPS_DOMAIN}`;
-const WORKSPACE_DOMAIN = "databricks.com";
-const WS = `https://ws.cloud.${WORKSPACE_DOMAIN}`;
+// Stand-ins for the Databricks App and workspace host rules, which url.test.js covers.
+const APP = "https://demo-123.apps.example.test";
+const WS = "https://ws.cloud.example";
+const isAppUrl = (url) => isHttpsSubdomainUrl(url, ["apps.example.test"]);
+const isTrustedOrigin = (origin) => isHttpsSubdomainUrl(origin, ["cloud.example"]);
 const NOW = 1_800_000_000_000;
 const EXPIRES_AT = NOW / 1000 + 3600;
 
@@ -38,7 +40,7 @@ describe("discoverAppWorkspace", () => {
       calls.push({ url, redirect: init.redirect });
       return response(302, `${WS}/oidc/oauth2/v2.0/authorize?client_id=app`);
     };
-    assert.equal(await discoverAppWorkspace(APP, { fetchFn }), WS);
+    assert.equal(await discoverAppWorkspace(APP, { fetchFn, isTrustedOrigin }), WS);
     assert.deepEqual(calls, [{ url: `${APP}/`, redirect: "manual" }]);
   });
 
@@ -53,7 +55,10 @@ describe("discoverAppWorkspace", () => {
     ]) {
       // oxlint-disable-next-line no-await-in-loop -- One case at a time.
       await assert.rejects(
-        discoverAppWorkspace(APP, { fetchFn: async () => response(status, location) }),
+        discoverAppWorkspace(APP, {
+          fetchFn: async () => response(status, location),
+          isTrustedOrigin,
+        }),
         (error) => error.phase === "workspace discovery" && error.status === status,
         `${status} ${location}`,
       );
@@ -64,6 +69,7 @@ describe("discoverAppWorkspace", () => {
 function appSession({ stored, loaded, now = () => NOW } = {}) {
   const calls = { discover: [], login: [], saved: [], stored: [] };
   const session = createDatabricksAppSession({
+    isAppUrl,
     discoverWorkspace: async (origin) => {
       calls.discover.push(origin);
       return WS;
@@ -81,7 +87,8 @@ function appSession({ stored, loaded, now = () => NOW } = {}) {
       if (!stored) throw Object.assign(new Error("none"), { code: "NO_STORED_TOKEN" });
       return stored;
     },
-    loadToken: () => loaded ?? (stored ? { access_token: stored, expires_at: EXPIRES_AT } : null),
+    loadToken: () =>
+      loaded ?? (stored ? { access_token: stored, expires_at: EXPIRES_AT, workspace: WS } : null),
     saveToken: (...args) => calls.saved.push(args),
     now,
   });
@@ -92,10 +99,18 @@ describe("Databricks App session", () => {
   it("restores stored credentials without opening the browser", async () => {
     const { session, calls } = appSession({ stored: "kept" });
     assert.equal(await session.ensure(APP, { interactive: false }), APP);
-    assert.deepEqual(calls.stored, [[APP, { minValiditySeconds: 120 }]]);
+    assert.deepEqual(calls.stored, [[APP, { minValiditySeconds: 120, forceRefresh: false }]]);
     assert.deepEqual(calls.login, []);
     assert.equal(session.authorization(APP), "Bearer kept");
     assert.equal(session.expiresAt(APP), EXPIRES_AT * 1000);
+    assert.equal(session.workspaceOrigin(APP), WS);
+  });
+
+  it("refreshes a stored credential the App rejected", async () => {
+    const { session, calls } = appSession({ stored: "refreshed" });
+    await session.ensure(APP, { interactive: false, refresh: true });
+    assert.deepEqual(calls.stored, [[APP, { minValiditySeconds: 120, forceRefresh: true }]]);
+    assert.equal(session.authorization(APP), "Bearer refreshed");
   });
 
   it("signs in through the App's workspace when no stored credential is usable", async () => {
@@ -109,9 +124,10 @@ describe("Databricks App session", () => {
       assert.deepEqual(calls.discover, [APP]);
       assert.deepEqual(calls.login, [WS]);
       assert.deepEqual(calls.saved, [
-        [APP, { access_token: "fresh", refresh_token: "r", expires_at: EXPIRES_AT }, WS],
+        [APP, { access_token: "fresh", refresh_token: "r", expires_at: EXPIRES_AT }, WS, WS],
       ]);
       assert.equal(session.authorization(APP), "Bearer fresh");
+      assert.equal(session.workspaceOrigin(APP), WS);
     }
   });
 
@@ -138,6 +154,7 @@ describe("Databricks App session", () => {
 
   it("marks a failed browser sign-in as not resumable", async () => {
     const session = createDatabricksAppSession({
+      isAppUrl,
       discoverWorkspace: async () => WS,
       login: async () => {
         throw new Error("denied");
@@ -156,6 +173,7 @@ describe("Databricks App session", () => {
       await assert.rejects(session.ensure(origin), /Databricks App URL/);
     }
     assert.deepEqual(calls.stored, []);
+    await assert.rejects(createDatabricksAppSession().ensure(APP), /Databricks App URL/);
   });
 
   it("stops sending an expired or forgotten credential", async () => {
@@ -168,6 +186,7 @@ describe("Databricks App session", () => {
     session.forget(APP);
     assert.equal(session.authorization(APP), null);
     assert.equal(session.expiresAt(APP), null);
+    assert.equal(session.workspaceOrigin(APP), null);
   });
 });
 
@@ -179,26 +198,36 @@ describe("Databricks App request hook", () => {
   const request = (details) => hook({ webContentsId: 7, requestHeaders: {}, ...details });
 
   it("adds the bearer to the connected window's own App requests, replacing any other", () => {
+    const bearer = { Authorization: "Bearer app-token" };
     assert.deepEqual(
       request({
         url: `${APP}/v1/sessions`,
         initiatorOrigin: APP,
         requestHeaders: { Accept: "*/*", authorization: "Basic x", Origin: APP },
       }),
-      { Accept: "*/*", Origin: APP, Authorization: "Bearer app-token" },
+      { Accept: "*/*", Origin: APP, ...bearer },
     );
-    assert.deepEqual(request({ url: `${APP.replace("https:", "wss:")}/v1/stream` }), {
-      Authorization: "Bearer app-token",
-    });
+    assert.deepEqual(
+      request({ url: `${APP.replace("https:", "wss:")}/v1/stream`, initiatorOrigin: APP }),
+      bearer,
+    );
+    assert.deepEqual(request({ url: `${APP}/`, resourceType: "mainFrame" }), bearer);
   });
 
   it("leaves requests other windows, sites or Apps make untouched", () => {
     for (const details of [
-      { url: `${APP}/v1/sessions`, webContentsId: 8 },
+      { url: `${APP}/v1/sessions`, webContentsId: 8, initiatorOrigin: APP },
       { url: `${APP}/v1/sessions`, initiatorOrigin: "https://other.example" },
-      { url: `${APP}/v1/sessions`, requestHeaders: { origin: "https://other.example" } },
-      { url: `https://other-1.aws.${APPS_DOMAIN}/v1/sessions` },
-      { url: `${WS}/api/2.0/preview/scim/v2/Me` },
+      { url: `${APP}/`, resourceType: "mainFrame", initiatorOrigin: "https://other.example" },
+      {
+        url: `${APP}/v1/sessions`,
+        initiatorOrigin: APP,
+        requestHeaders: { origin: "https://other.example" },
+      },
+      { url: `${APP}/image.png`, resourceType: "image" },
+      { url: `${APP}/`, resourceType: "subFrame" },
+      { url: "https://other-1.apps.example.test/v1/sessions", initiatorOrigin: APP },
+      { url: `${WS}/api/2.0/preview/scim/v2/Me`, initiatorOrigin: APP },
       { url: "not a url" },
     ]) {
       assert.equal(request(details), null, JSON.stringify(details));

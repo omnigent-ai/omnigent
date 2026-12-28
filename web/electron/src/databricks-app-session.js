@@ -21,7 +21,7 @@ const DATABRICKS_APP_REQUEST_URLS = [
   "wss://*.databricksapps.com/*",
 ];
 const DISCOVERY_TIMEOUT_MS = 8_000;
-// Refresh a stored token renewal could not replace before it expires.
+// Refresh a stored token that expires within this window rather than adopt it.
 const MIN_TOKEN_VALIDITY_SECONDS = 120;
 
 /**
@@ -29,10 +29,17 @@ const MIN_TOKEN_VALIDITY_SECONDS = 120;
  * redirects to that workspace's OAuth endpoints.
  *
  * @param {string} appOrigin The App's HTTPS origin.
- * @param {{ signal?: AbortSignal, fetchFn?: typeof fetch }} [options]
+ * @param {{
+ *   signal?: AbortSignal,
+ *   fetchFn?: typeof fetch,
+ *   isTrustedOrigin?: (origin: string) => boolean,
+ * }} [options]
  * @returns {Promise<string>} The workspace origin.
  */
-async function discoverAppWorkspace(appOrigin, { signal, fetchFn = fetch } = {}) {
+async function discoverAppWorkspace(
+  appOrigin,
+  { signal, fetchFn = fetch, isTrustedOrigin = isTrustedDatabricksOrigin } = {},
+) {
   const timeout = AbortSignal.timeout(DISCOVERY_TIMEOUT_MS);
   const response = await fetchFn(`${appOrigin}/`, {
     redirect: "manual",
@@ -48,7 +55,7 @@ async function discoverAppWorkspace(appOrigin, { signal, fetchFn = fetch } = {})
     response.status >= 300 &&
     response.status < 400 &&
     target &&
-    isTrustedDatabricksOrigin(target.origin) &&
+    isTrustedOrigin(target.origin) &&
     target.pathname.startsWith("/oidc/")
   ) {
     return target.origin;
@@ -64,6 +71,7 @@ async function discoverAppWorkspace(appOrigin, { signal, fetchFn = fetch } = {})
  * the request hook and persisted by databricks-oauth.js for restore.
  */
 function createDatabricksAppSession({
+  isAppUrl = isDatabricksAppServerUrl,
   discoverWorkspace = discoverAppWorkspace,
   login = runInteractiveLogin,
   storedToken = getValidStoredToken,
@@ -76,30 +84,41 @@ function createDatabricksAppSession({
   /**
    * Make sure `appOrigin` has a live credential, signing in through the system
    * browser only for an interactive connect without usable stored credentials.
-   * Same contract as ensureDatabricksSession in databricks-session.js.
+   * Same contract as ensureDatabricksSession in databricks-session.js; `refresh`
+   * replaces a stored token the App rejected even if it has not expired.
    *
    * @param {string} appOrigin
-   * @param {{ interactive?: boolean, useStoredCredentials?: boolean, signal?: AbortSignal }} [opts]
+   * @param {{
+   *   interactive?: boolean,
+   *   useStoredCredentials?: boolean,
+   *   refresh?: boolean,
+   *   signal?: AbortSignal,
+   * }} [opts]
    * @returns {Promise<string>} `appOrigin`.
    */
   async function ensure(
     appOrigin,
-    { interactive = true, useStoredCredentials = true, signal } = {},
+    { interactive = true, useStoredCredentials = true, refresh = false, signal } = {},
   ) {
     signal?.throwIfAborted();
-    if (!isDatabricksAppServerUrl(appOrigin)) {
+    if (!isAppUrl(appOrigin)) {
       throw new Error("App sign-in requires an HTTPS Databricks App URL");
     }
     if (!interactive || useStoredCredentials) {
       try {
         const accessToken = await storedToken(appOrigin, {
           minValiditySeconds: MIN_TOKEN_VALIDITY_SECONDS,
+          forceRefresh: refresh,
         });
         signal?.throwIfAborted();
         const stored = loadToken(appOrigin);
         const expiresAt = stored?.access_token === accessToken ? stored.expires_at : null;
         if (typeof expiresAt !== "number") throw new Error("stored App token has no expiry");
-        credentials.set(appOrigin, { accessToken, expiresAt: expiresAt * 1000 });
+        credentials.set(appOrigin, {
+          accessToken,
+          expiresAt: expiresAt * 1000,
+          workspaceOrigin: stored.workspace ?? stored.issuer,
+        });
         return appOrigin;
       } catch (error) {
         signal?.throwIfAborted();
@@ -122,10 +141,11 @@ function createDatabricksAppSession({
     });
     const { tokens, issuerOrigin } = await login(workspaceOrigin, { signal }).catch(notResumable);
     signal?.throwIfAborted();
-    saveToken(appOrigin, tokens, issuerOrigin);
+    saveToken(appOrigin, tokens, issuerOrigin, workspaceOrigin);
     credentials.set(appOrigin, {
       accessToken: tokens.access_token,
       expiresAt: tokens.expires_at * 1000,
+      workspaceOrigin,
     });
     return appOrigin;
   }
@@ -142,6 +162,10 @@ function createDatabricksAppSession({
     expiresAt(origin) {
       return credentials.get(origin)?.expiresAt ?? null;
     },
+    /** The workspace whose sign-in the App at `origin` redirects to, or null. */
+    workspaceOrigin(origin) {
+      return credentials.get(origin)?.workspaceOrigin ?? null;
+    },
     forget(origin) {
       credentials.delete(origin);
     },
@@ -156,7 +180,8 @@ function headerValue(headers, name) {
 /**
  * Request hook adding an App's bearer credential to requests a window connected
  * to that App makes to it. Requests another site starts, including from a frame
- * inside the App's page, never carry it.
+ * inside the App's page, never carry it. Only the shell's own top-level loads may
+ * lack an initiator.
  *
  * @param {{
  *   authorization: (origin: string) => string | null,
@@ -167,9 +192,11 @@ function headerValue(headers, name) {
 function createDatabricksAppRequestHook({ authorization, isConnectedWindow }) {
   return (details) => {
     const origin = requestTargetOrigin(details.url);
-    const credential = origin && isDatabricksAppServerUrl(origin) ? authorization(origin) : null;
+    const credential = origin ? authorization(origin) : null;
     if (!credential || !isConnectedWindow(details.webContentsId, origin)) return null;
-    if (details.initiatorOrigin !== undefined && details.initiatorOrigin !== origin) return null;
+    const initiator =
+      details.initiatorOrigin ?? (details.resourceType === "mainFrame" ? origin : null);
+    if (initiator !== origin) return null;
     const pageOrigin = headerValue(details.requestHeaders, "origin");
     if (pageOrigin !== null && pageOrigin !== origin) return null;
     const kept = Object.entries(details.requestHeaders ?? {}).filter(

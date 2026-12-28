@@ -1156,7 +1156,7 @@ const customRequestHeadersHook = createCustomRequestHeadersHook({
 });
 
 /** Signs windows in to Databricks Apps with their workspace's OAuth tokens. */
-const databricksAppSession = createDatabricksAppSession();
+const databricksAppSession = createDatabricksAppSession({ isAppUrl: isDatabricksAppServerUrl });
 
 /** Adds an App's bearer credential to the requests a window connected to it makes. */
 const databricksAppRequestHook = createDatabricksAppRequestHook({
@@ -1246,7 +1246,7 @@ function usesBrowserAuth(url) {
     });
     console.log(`[omnigent] databricks auth: selected workspace auth mode=${databricksAuthMode}`);
   }
-  return usesDatabricksBrowserAuth(url, databricksAuthMode);
+  return usesDatabricksBrowserAuth(url, databricksAuthMode, isDatabricksAppServerUrl);
 }
 
 // Chromium net errors that mean the host could not be reached at all.
@@ -1499,7 +1499,9 @@ function getDatabricksAuth() {
     getOrigin: (win) => (usesBrowserAuth(pinnedOrigin(win)) ? pinnedOrigin(win) : null),
     onAuthRequired: showDatabricksAuthRequired,
     isSetupUrl: isSetupPageUrl,
+    isAppOrigin: isDatabricksAppServerUrl,
     getAppCredentialExpiry: (origin) => databricksAppSession.expiresAt(origin),
+    getAppWorkspace: (origin) => databricksAppSession.workspaceOrigin(origin),
   });
   return databricksAuth;
 }
@@ -3459,7 +3461,10 @@ function createWindow(targetUrl, opts = {}) {
     const designOverlay = sharedDesignTools().windowOpen(win, { url, frameName });
     if (designOverlay) return designOverlay;
     const origin = pinnedOrigin(win);
-    if (usesBrowserAuth(origin) && isDatabricksLoginUrl(url, origin)) {
+    if (
+      usesBrowserAuth(origin) &&
+      isDatabricksLoginUrl(url, origin, databricksAppSession.workspaceOrigin(origin))
+    ) {
       getDatabricksAuth().recover(win);
       return { action: "deny" };
     }

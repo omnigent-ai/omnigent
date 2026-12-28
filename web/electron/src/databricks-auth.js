@@ -22,22 +22,16 @@ function readDatabricksAuthMode({
   }
 }
 
-function usesDatabricksBrowserAuth(url, mode) {
-  return mode === "browser" && (isDatabricksOAuthServerUrl(url) || isDatabricksAppServerUrl(url));
+function usesDatabricksBrowserAuth(url, mode, isAppUrl = isDatabricksAppServerUrl) {
+  return mode === "browser" && (isDatabricksOAuthServerUrl(url) || isAppUrl(url));
 }
 
-function isDatabricksLoginUrl(rawUrl, origin) {
+function isDatabricksLoginUrl(rawUrl, origin, appWorkspace = null) {
   try {
     const url = new URL(rawUrl);
     const p = url.pathname.toLowerCase();
-    if (url.origin !== origin) {
-      // A Databricks App sends a signed-out request to its workspace's OAuth endpoints.
-      return (
-        isDatabricksAppServerUrl(origin) &&
-        isDatabricksOAuthServerUrl(url.origin) &&
-        p.startsWith("/oidc/")
-      );
-    }
+    // A Databricks App sends a signed-out request to its own workspace's OAuth endpoints.
+    if (url.origin !== origin) return url.origin === appWorkspace && p.startsWith("/oidc/");
     return (
       p === "/login" ||
       p.startsWith("/login/") ||
@@ -95,7 +89,9 @@ function createDatabricksAuth({
   getOrigin,
   onAuthRequired,
   isSetupUrl = () => false,
+  isAppOrigin = isDatabricksAppServerUrl,
   getAppCredentialExpiry = () => null,
+  getAppWorkspace = () => null,
   now = Date.now,
   setTimeoutFn = setTimeout,
   clearTimeoutFn = clearTimeout,
@@ -154,9 +150,9 @@ function createDatabricksAuth({
     const generation = ++ctx.scheduleGeneration;
     clearTimeoutFn(ctx.timer);
     let expiries;
-    if (isDatabricksAppServerUrl(ctx.origin)) {
+    if (isAppOrigin(ctx.origin)) {
       const expiresAt = getAppCredentialExpiry(ctx.origin);
-      if (expiresAt == null) throw new Error("Databricks App credential is missing");
+      if (typeof expiresAt !== "number") throw new Error("Databricks App credential is missing");
       expiries = [expiresAt];
     } else {
       const cookies = await session.cookies.get({ url: ctx.serverUrl, name: "DBAUTH" });
@@ -180,7 +176,7 @@ function createDatabricksAuth({
 
   function renew(
     ctx,
-    { reload = false, reason = "cookie renewal", superseded = () => false } = {},
+    { reload = false, refresh = false, reason = "cookie renewal", superseded = () => false } = {},
   ) {
     if (!current(ctx)) return Promise.resolve();
     if (reload) ctx.reloadVersion = ctx.navigationVersion;
@@ -198,7 +194,9 @@ function createDatabricksAuth({
     });
     const pending =
       renewals.get(ctx.origin) ??
-      Promise.resolve().then(() => ensureSession(session, ctx.origin, { interactive: false }));
+      Promise.resolve().then(() =>
+        ensureSession(session, ctx.origin, { interactive: false, refresh }),
+      );
     renewals.set(ctx.origin, pending);
     ctx.pending = pending
       .then(async () => {
@@ -263,12 +261,13 @@ function createDatabricksAuth({
       return;
     }
     ctx.lastRejectedAt = now();
-    void renew(ctx, { reload: true, reason: "blocked workspace login" });
+    // The server refused the current credential, so a cached token that looks valid isn't.
+    void renew(ctx, { reload: true, refresh: true, reason: "blocked workspace login" });
   }
 
   async function attach(win, serverUrl, loadUrl = serverUrl) {
     const origin = new URL(serverUrl).origin;
-    if (!usesDatabricksBrowserAuth(origin, "browser") || getOrigin(win) !== origin) {
+    if (!usesDatabricksBrowserAuth(origin, "browser", isAppOrigin) || getOrigin(win) !== origin) {
       throw new Error("Browser session renewal requires a pinned Databricks workspace");
     }
     reset(win);
@@ -342,7 +341,7 @@ function createDatabricksAuth({
       callback({});
       return;
     }
-    const login = isDatabricksLoginUrl(details.url, origin);
+    const login = isDatabricksLoginUrl(details.url, origin, getAppWorkspace(origin));
     let foreignDocument = false;
     try {
       foreignDocument =

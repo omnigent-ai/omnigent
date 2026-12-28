@@ -13,10 +13,12 @@ const {
   SESSION_TRANSPORT,
   createDatabricksAuth,
 } = require("../src/databricks-auth");
+const { isHttpsSubdomainUrl } = require("../src/url");
 
 const ORIGIN = "https://workspace.cloud.databricks.com";
-const APPS_DOMAIN = "databricksapps.com";
-const APP = `https://demo-123.aws.${APPS_DOMAIN}`;
+// A stand-in for the Databricks App host rule, which url.test.js covers.
+const APP = "https://demo-123.apps.example.test";
+const isAppUrl = (url) => isHttpsSubdomainUrl(url, ["apps.example.test"]);
 const TARGET = `${ORIGIN}/omnigent/c/chat`;
 const NOW = 1_800_000_000_000;
 const cookie = () => ({
@@ -32,7 +34,13 @@ const drain = () =>
     setImmediate(resolve);
   });
 
-function harness({ mode = "browser", ensureSession, loadRejection, appExpiry = () => null } = {}) {
+function harness({
+  mode = "browser",
+  ensureSession,
+  loadRejection,
+  appExpiry = () => null,
+  appWorkspace = () => null,
+} = {}) {
   const timers = new Map();
   const calls = { renew: [], load: [], errors: [] };
   let jar = [cookie()];
@@ -52,7 +60,7 @@ function harness({ mode = "browser", ensureSession, loadRejection, appExpiry = (
     getWindow: (id) =>
       [...windows.keys()].find((win) => !win.isDestroyed() && win.webContents.id === id),
     getOrigin: (win) =>
-      usesDatabricksBrowserAuth(windows.get(win), mode) ? windows.get(win) : null,
+      usesDatabricksBrowserAuth(windows.get(win), mode, isAppUrl) ? windows.get(win) : null,
     isSetupUrl: (url) => url === "file:///setup/index.html",
     onAuthRequired: (win, url, error) => calls.errors.push({ win, url, error }),
     ensureSession: async (...args) => {
@@ -61,7 +69,9 @@ function harness({ mode = "browser", ensureSession, loadRejection, appExpiry = (
       jar = [cookie()];
       return ORIGIN;
     },
+    isAppOrigin: isAppUrl,
     getAppCredentialExpiry: appExpiry,
+    getAppWorkspace: appWorkspace,
     now: () => NOW,
     setTimeoutFn: (fn, delay) => {
       const id = {};
@@ -165,15 +175,11 @@ describe("Databricks authentication mode", () => {
       ORIGIN,
       "https://accounts.cloud.databricks.com",
       "https://adb-1.2.azuredatabricks.net/omnigent",
-      `${APP}/omnigent`,
     ]) {
       assert.equal(usesDatabricksBrowserAuth(url, "browser"), true);
       assert.equal(usesDatabricksBrowserAuth(url, "embedded"), false);
     }
     for (const url of [
-      APP.replace("https:", "http:"),
-      `${APP}:8443`,
-      "https://databricksapps.com",
       "http://localhost:8000",
       "https://server.example",
       "https://notdatabricks.com",
@@ -181,8 +187,13 @@ describe("Databricks authentication mode", () => {
       `${ORIGIN}:8443`,
       null,
     ]) {
-      assert.equal(usesDatabricksBrowserAuth(url, "browser"), false);
+      assert.equal(usesDatabricksBrowserAuth(url, "browser", isAppUrl), false);
     }
+  });
+  it("uses browser mode for a Databricks App unless embedded sign-in is selected", () => {
+    assert.equal(usesDatabricksBrowserAuth(`${APP}/omnigent`, "browser", isAppUrl), true);
+    assert.equal(usesDatabricksBrowserAuth(`${APP}/omnigent`, "embedded", isAppUrl), false);
+    assert.equal(usesDatabricksBrowserAuth(`${APP}/omnigent`, "browser"), false);
   });
   it("recognizes workspace auth gates without classifying app authentication as platform SSO", () => {
     for (const path of [
@@ -198,20 +209,24 @@ describe("Databricks authentication mode", () => {
       assert.equal(isDatabricksLoginUrl(url, ORIGIN), false);
     }
   });
-  it("treats a Databricks App's redirect to workspace OAuth as its sign-in gate", () => {
-    assert.equal(isDatabricksLoginUrl(`${ORIGIN}/oidc/oauth2/v2.0/authorize?x=1`, APP), true);
-    assert.equal(isDatabricksLoginUrl(`${APP}/.auth/callback`, APP), true);
+  it("treats a Databricks App's redirect to its workspace's OAuth as its sign-in gate", () => {
+    const signIn = `${ORIGIN}/oidc/oauth2/v2.0/authorize?x=1`;
+    assert.equal(isDatabricksLoginUrl(signIn, APP, ORIGIN), true);
+    assert.equal(isDatabricksLoginUrl(signIn, APP), false, "without a known workspace");
+    assert.equal(isDatabricksLoginUrl(`${APP}/.auth/callback`, APP, ORIGIN), true);
     for (const url of [
       `${ORIGIN}/login`,
       `${ORIGIN}/omnigent`,
+      "https://other.cloud.example/oidc/v1/authorize",
+      "https://accounts.cloud.databricks.com/oidc/v1/authorize",
       "https://server.example/oidc/v1/authorize",
       `${APP}/v1/sessions`,
     ]) {
-      assert.equal(isDatabricksLoginUrl(url, APP), false, url);
+      assert.equal(isDatabricksLoginUrl(url, APP, ORIGIN), false, url);
     }
     // A workspace never treats another workspace's OAuth endpoints as its own gate.
     assert.equal(
-      isDatabricksLoginUrl(`${ORIGIN.replace("workspace", "other")}/oidc/v1/authorize`, ORIGIN),
+      isDatabricksLoginUrl("https://other.cloud.example/oidc/v1/authorize", ORIGIN),
       false,
     );
   });
@@ -544,20 +559,42 @@ describe("Databricks browser session lifecycle", () => {
   });
   it("renews a Databricks App's token before expiry and when the App redirects to sign-in", async (t) => {
     let expiry = NOW + 3_600_000;
-    const h = harness({ appExpiry: (origin) => (origin === APP ? expiry : null) });
+    const h = harness({
+      appExpiry: (origin) => (origin === APP ? expiry : null),
+      appWorkspace: (origin) => (origin === APP ? ORIGIN : null),
+    });
     t.after(() => h.auth.dispose());
     const win = h.window(APP);
     await h.auth.attach(win, `${APP}/`, `${APP}/c/chat`);
     assert.equal([...h.timers.values()][0].delay, 3_540_000);
+    expiry = NOW + 5_400_000;
+    [...h.timers.values()][0].fn();
+    await drain();
+    assert.deepEqual(h.calls.renew[0].slice(1), [APP, { interactive: false, refresh: false }]);
+    assert.deepEqual(h.calls.load, [], "a scheduled renewal does not reload the App");
+    assert.equal([...h.timers.values()][0].delay, 5_340_000);
+    h.calls.renew.length = 0;
     h.removeCookie();
     await drain();
     assert.equal(h.calls.renew.length, 0, "workspace cookies are not the App's credential");
+    for (const url of [
+      "https://other.cloud.example/oidc/.well-known/openid-configuration",
+      "https://accounts.cloud.databricks.com/oidc/v1/authorize",
+    ]) {
+      assert.deepEqual(h.request(win, url, "xhr"), {}, url);
+    }
+    await drain();
+    assert.equal(
+      h.calls.renew.length,
+      0,
+      "other Databricks OAuth endpoints are not the App's gate",
+    );
 
     expiry = NOW + 7_200_000;
     const signIn = `${ORIGIN}/oidc/oauth2/v2.0/authorize?client_id=app`;
     assert.deepEqual(h.request(win, signIn), { cancel: true });
     await drain();
-    assert.deepEqual(h.calls.renew[0].slice(1), [APP, { interactive: false }]);
+    assert.deepEqual(h.calls.renew[0].slice(1), [APP, { interactive: false, refresh: true }]);
     assert.deepEqual(h.calls.load, [{ win, url: `${APP}/c/chat` }]);
     assert.equal([...h.timers.values()][0].delay, 7_140_000);
 

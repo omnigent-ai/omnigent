@@ -276,8 +276,8 @@
     return isDatabricksWorkspaceHost(host);
   }
 
-  /** Workspace/account hosts, whose browser sign-in is bridged into a DBAUTH session cookie. */
-  function isDatabricksOAuthServerUrl(rawUrl) {
+  /** An https URL on its default port, without credentials, on a subdomain of one of `domains`. */
+  function isHttpsSubdomainUrl(rawUrl, domains) {
     try {
       const url = new URL(rawUrl);
       return (
@@ -285,27 +285,21 @@
         !url.username &&
         !url.password &&
         !url.port &&
-        WORKSPACE_DOMAINS.some((domain) => url.hostname.endsWith(`.${domain}`))
+        domains.some((domain) => url.hostname.endsWith(`.${domain}`))
       );
     } catch {
       return false;
     }
   }
 
+  /** Workspace/account hosts, whose browser sign-in is bridged into a DBAUTH session cookie. */
+  function isDatabricksOAuthServerUrl(rawUrl) {
+    return isHttpsSubdomainUrl(rawUrl, WORKSPACE_DOMAINS);
+  }
+
   /** A Databricks App host, which accepts its workspace's OAuth tokens as bearer credentials. */
   function isDatabricksAppServerUrl(rawUrl) {
-    try {
-      const url = new URL(rawUrl);
-      return (
-        url.protocol === "https:" &&
-        !url.username &&
-        !url.password &&
-        !url.port &&
-        url.hostname.endsWith(`.${DATABRICKS_APPS_HOST_SUFFIX}`)
-      );
-    } catch {
-      return false;
-    }
+    return isHttpsSubdomainUrl(rawUrl, [DATABRICKS_APPS_HOST_SUFFIX]);
   }
 
   /**
@@ -559,6 +553,7 @@
     databricksWorkspaceUiUrl,
     expandDatabricksWorkspaceUrl,
     isDatabricksManagedServerUrl,
+    isHttpsSubdomainUrl,
     isDatabricksOAuthServerUrl,
     isDatabricksAppServerUrl,
     WELL_KNOWN_MANIFEST_PATH,

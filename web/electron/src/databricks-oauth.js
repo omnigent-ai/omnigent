@@ -134,17 +134,21 @@ function saveWorkspaceToken(workspaceOrigin, tokens, account) {
  *
  * @param {string} appOrigin
  * @param {{ access_token: string, refresh_token?: string, expires_at: number }} tokens
- * @param {string} issuerOrigin The workspace that issued the tokens and refreshes them.
+ * @param {string} issuerOrigin The origin that issued the tokens and refreshes them.
+ * @param {string} workspaceOrigin The workspace whose sign-in the App redirects to.
  */
-function saveDatabricksAppToken(appOrigin, tokens, issuerOrigin) {
-  if (!isTrustedDatabricksOrigin(issuerOrigin)) {
-    throw new Error(`refusing to store a token from an untrusted issuer: ${issuerOrigin}`);
+function saveDatabricksAppToken(appOrigin, tokens, issuerOrigin, workspaceOrigin) {
+  for (const origin of [issuerOrigin, workspaceOrigin]) {
+    if (!isTrustedDatabricksOrigin(origin)) {
+      throw new Error(`refusing to store a token for an untrusted origin: ${origin}`);
+    }
   }
   saveTokens(appOrigin, {
     access_token: tokens.access_token,
     refresh_token: tokens.refresh_token,
     expires_at: tokens.expires_at,
     issuer: issuerOrigin,
+    workspace: workspaceOrigin,
   });
 }
 
@@ -294,6 +298,7 @@ async function doRefresh(workspaceOrigin, entry) {
     expires_at: minted.expires_at,
     account: entry.account,
     issuer: entry.issuer,
+    workspace: entry.workspace,
   };
   saveTokens(workspaceOrigin, next);
   console.log(
@@ -319,10 +324,14 @@ function refreshStoredToken(workspaceOrigin, entry) {
  * fails — the caller decides whether to fall back to an interactive login.
  *
  * @param {string} workspaceOrigin
- * @param {{ minValiditySeconds?: number }} [options] Refresh a token that expires sooner.
+ * @param {{ minValiditySeconds?: number, forceRefresh?: boolean }} [options]
+ *   Refresh a token that expires sooner, or one the server already rejected.
  * @returns {Promise<string>} A bearer access token.
  */
-async function getValidStoredToken(workspaceOrigin, { minValiditySeconds = 0 } = {}) {
+async function getValidStoredToken(
+  workspaceOrigin,
+  { minValiditySeconds = 0, forceRefresh: rejected = false } = {},
+) {
   const entry = loadTokens(workspaceOrigin);
   if (!entry || typeof entry.access_token !== "string") {
     throw Object.assign(new Error(`no stored Databricks token for ${workspaceOrigin}`), {
@@ -333,7 +342,7 @@ async function getValidStoredToken(workspaceOrigin, { minValiditySeconds = 0 } =
   // Testing lever: OMNIGENT_DATABRICKS_OAUTH_FORCE_REFRESH=1 treats the stored
   // access token as always expired, so the refresh path runs on every connect
   // and every session-expiry reload — no waiting for real expiry to exercise it.
-  const forceRefresh = process.env.OMNIGENT_DATABRICKS_OAUTH_FORCE_REFRESH === "1";
+  const forceRefresh = rejected || process.env.OMNIGENT_DATABRICKS_OAUTH_FORCE_REFRESH === "1";
   if (
     !forceRefresh &&
     typeof entry.expires_at === "number" &&
@@ -353,7 +362,9 @@ async function getValidStoredToken(workspaceOrigin, { minValiditySeconds = 0 } =
     return (await refreshStoredToken(workspaceOrigin, entry)).access_token;
   }
   throw Object.assign(
-    new Error(`stored Databricks token for ${workspaceOrigin} is expired with no refresh token`),
+    new Error(
+      `stored Databricks token for ${workspaceOrigin} needs refreshing but has no refresh token`,
+    ),
     { errorCode: "NO_REFRESH_TOKEN" },
   );
 }

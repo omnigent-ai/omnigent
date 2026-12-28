@@ -143,8 +143,8 @@ system browser, and sends the workspace access token as a bearer credential on
 that window's own requests to the App, including its WebSocket. The token is
 stored under the App's URL and refreshed at the workspace before it expires. When
 the App redirects to its workspace's sign-in, the window blocks that page and
-renews the token silently, as below. Requests other sites start from the page
-never carry the token.
+refreshes the token at the workspace silently, even if it has not expired yet.
+Requests other sites start from the page never carry the token.
 
 The desktop completes browser sign-in and creates a DBAUTH cookie before loading
 the workspace. It renews the cookie before its known expiry and on cookie removal.

@@ -14,6 +14,7 @@ const {
   isPlainHttpRemote,
   normalizeSavedServerUrl,
   isDatabricksManagedServerUrl,
+  isHttpsSubdomainUrl,
   isDatabricksOAuthServerUrl,
   isDatabricksAppServerUrl,
   databricksWorkspaceUiUrl,
@@ -223,22 +224,33 @@ describe("isDatabricksOAuthServerUrl", () => {
   });
 });
 
-describe("isDatabricksAppServerUrl", () => {
-  it("accepts only an https Databricks App host, on its default port", () => {
-    const appsDomain = "databricksapps.com";
-    const app = `demo-123.aws.${appsDomain}`;
-    for (const url of [`https://${app}`, `https://demo-123.azure.${appsDomain}/omnigent/c/chat`]) {
-      assert.equal(isDatabricksAppServerUrl(url), true, url);
+describe("isHttpsSubdomainUrl", () => {
+  it("accepts only an https subdomain of a listed domain, on its default port", () => {
+    const domains = ["apps.example.test"];
+    for (const url of ["https://demo-123.apps.example.test", "https://a.b.apps.example.test/x"]) {
+      assert.equal(isHttpsSubdomainUrl(url, domains), true, url);
     }
     for (const url of [
-      `http://${app}`,
-      `https://${app}:8443`,
-      `https://user@${app}`,
-      "https://databricksapps.com",
-      "https://demo.databricksapps.com.attacker.test",
-      "https://evil-databricksapps.com",
+      "http://demo-123.apps.example.test",
+      "https://demo-123.apps.example.test:8443",
+      "https://user@demo-123.apps.example.test",
+      "https://apps.example.test",
+      "https://demo.apps.example.test.attacker.test",
+      "https://evilapps.example.test",
+      "wss://demo-123.apps.example.test",
+      "not a url",
+    ]) {
+      assert.equal(isHttpsSubdomainUrl(url, domains), false, url);
+    }
+  });
+});
+
+describe("isDatabricksAppServerUrl", () => {
+  it("rejects workspace, apex and non-Databricks hosts", () => {
+    for (const url of [
       "https://accounts.cloud.databricks.com",
-      `wss://${app}`,
+      "https://databricksapps.com",
+      "https://demo-123.apps.example.test",
       "not a url",
     ]) {
       assert.equal(isDatabricksAppServerUrl(url), false, url);
