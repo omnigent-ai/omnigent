@@ -396,12 +396,20 @@ def test_hook_and_ci_enforce_policy(repository: Path, prohibited_name: str, base
     assert set(hooks) == {"reference-policy"}
     assert "stages" not in hooks["reference-policy"]
     assert 'lint_reference_policy.py --base "$POLICY_BASE" --head "$POLICY_HEAD"' in workflow
-    assert "fetch-depth: 0" in workflow
+    checkout = next(
+        step
+        for step in yaml.safe_load(workflow)["jobs"]["pre-commit"]["steps"]
+        if step.get("name") == "Check out repo"
+    )
+    assert checkout.get("with", {}).get("fetch-depth") != 0
     step = next(
         step
         for step in yaml.safe_load(workflow)["jobs"]["pre-commit"]["steps"]
         if step.get("name") == "Check reference policy"
     )
+    assert 'git merge-base "$POLICY_BASE" "$POLICY_HEAD"' in step["run"]
+    assert 'ensure_commit "$POLICY_HEAD"' in step["run"]
+    assert 'git fetch --no-tags origin "$1"' in step["run"]
     assert step["env"]["POLICY_HEAD"] == "${{ github.event.pull_request.head.sha || github.sha }}"
     event_base = git(repository, "rev-parse", "HEAD").decode().strip()
     git(repository, "update-ref", "refs/remotes/origin/main", "HEAD")

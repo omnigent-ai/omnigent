@@ -171,6 +171,14 @@ jobs:
           python-version-file: ".python-version"
       - name: Install uv
         uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+      # Same key as the sharded e2e jobs and harness-e2e, so a warm venv is reused.
+      - name: Cache virtualenv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
       - name: Install project and test dependencies
         run: uv sync --locked --extra all --group test
       - name: Exercise the existing end-to-end fixture with two planes
@@ -222,8 +230,13 @@ jobs:
 
       - name: Install tmux
         run: |
-          sudo apt-get update
-          sudo apt-get install -y tmux
+          # ubuntu-24.04 images already ship tmux; skip apt when it is present.
+          if command -v tmux >/dev/null 2>&1; then
+            tmux -V
+          else
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
 
       - name: Install OpenCode CLI
         if: matrix.harness == 'opencode'

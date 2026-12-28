@@ -63,6 +63,7 @@ def test_ktlint_download_preserves_integrity_and_bounds_retries(
     release_url = "https://github.com/ktlint/ktlint/releases/download/${KTLINT_VERSION}/ktlint"
     script = step["run"].replace(release_url, f"http://127.0.0.1:{server.server_port}/ktlint")
     assert script != step["run"]
+    script = script.replace("/tmp/ktlint-cache", str(tmp_path / "ktlint-cache"))
     script = script.replace("/tmp/ktlint", str(download))
     script = script.replace("/usr/local/bin/ktlint", str(destination))
     environment = {

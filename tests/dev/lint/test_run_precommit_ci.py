@@ -1,0 +1,29 @@
+"""The CI pre-commit runner must keep every configured hook."""
+
+from pathlib import Path
+
+from dev.lint.run_precommit_ci import configured_hook_ids, partition_hooks
+
+
+def test_partition_covers_every_configured_hook() -> None:
+    hook_ids = configured_hook_ids()
+    groups, leftover, hygiene = partition_hooks(hook_ids)
+    covered = [hook_id for group in groups.values() for hook_id in group]
+    covered.extend(leftover)
+    covered.extend(hygiene)
+    assert covered
+    assert sorted(covered) == sorted(hook_ids)
+    assert len(covered) == len(set(covered))
+
+
+def test_unknown_hook_is_kept_in_leftover() -> None:
+    groups, leftover, hygiene = partition_hooks(["web-tsc", "brand-new-hook", "check-yaml"])
+    assert groups["web-tsc"] == ["web-tsc"]
+    assert leftover == ["brand-new-hook"]
+    assert hygiene == ["check-yaml"]
+
+
+def test_lint_workflow_runs_the_parallel_precommit_runner() -> None:
+    workflow = Path(".github/workflows/lint.yml").read_text()
+    assert "python dev/lint/run_precommit_ci.py" in workflow
+    assert "pre-commit run --all-files --show-diff-on-failure" not in workflow
