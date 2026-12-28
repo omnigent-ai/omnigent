@@ -45,6 +45,17 @@ def _write_report(path: Path, status: dict[str, object]) -> None:
     path.write_text(json.dumps({"relay_pid": os.getpid(), "status": status}))
 
 
+def _write_status_file(status_file: Path, status: str) -> None:
+    previous = status_file.stat().st_mtime if status_file.exists() else None
+    status_file.write_text(
+        json.dumps({"pid": 4242, "sessionId": "s", "kind": "interactive", "status": status})
+    )
+    if previous is not None:
+        # Consecutive writes must stay observable on coarse-mtime filesystems.
+        mtime = max(status_file.stat().st_mtime, previous + 1)
+        os.utime(status_file, (mtime, mtime))
+
+
 def _poller(
     tmp_path: Path,
     path: Path,
@@ -307,14 +318,7 @@ def test_osc_owns_status_while_the_file_reports_background_shells(tmp_path: Path
         statuses.append(status)
 
     def write_file(status: str) -> None:
-        previous = status_file.stat().st_mtime if status_file.exists() else None
-        status_file.write_text(
-            json.dumps({"pid": 4242, "sessionId": "s", "kind": "interactive", "status": status})
-        )
-        if previous is not None:
-            # Consecutive writes must stay observable on coarse-mtime filesystems.
-            mtime = max(status_file.stat().st_mtime, previous + 1)
-            os.utime(status_file, (mtime, mtime))
+        _write_status_file(status_file, status)
 
     poller = ClaudeProgramStatusPoller(
         ProgramStatusReader(path),
@@ -363,7 +367,7 @@ def test_working_report_reads_idle_once_only_background_shells_outlive_the_turn(
     sessions = tmp_path / "sessions"
     sessions.mkdir()
     status_file = sessions / "4242.json"
-    turn = {"active": True, "epoch": 1}
+    turn = {"active": True, "starts": 1}
     agent_after_turn = [False]
     published: list[str] = []
 
@@ -371,17 +375,11 @@ def test_working_report_reads_idle_once_only_background_shells_outlive_the_turn(
         published.append(status)
 
     def write_file(status: str) -> None:
-        previous = status_file.stat().st_mtime if status_file.exists() else None
-        status_file.write_text(
-            json.dumps({"pid": 4242, "sessionId": "s", "kind": "interactive", "status": status})
-        )
-        if previous is not None:
-            mtime = max(status_file.stat().st_mtime, previous + 1)
-            os.utime(status_file, (mtime, mtime))
+        _write_status_file(status_file, status)
 
     def start_turn() -> None:
         turn["active"] = True
-        turn["epoch"] += 1
+        turn["starts"] += 1
 
     poller = ClaudeProgramStatusPoller(
         ProgramStatusReader(path),
@@ -393,7 +391,7 @@ def test_working_report_reads_idle_once_only_background_shells_outlive_the_turn(
         ),
         on_status,
         turn_is_active=lambda: turn["active"],
-        turn_activity_epoch=lambda: turn["epoch"],
+        turn_starts=lambda: turn["starts"],
         background_agents_after_turn=lambda: agent_after_turn[0],
     )
     _write_report(path, {"state": "working", "app": "claude-code"})

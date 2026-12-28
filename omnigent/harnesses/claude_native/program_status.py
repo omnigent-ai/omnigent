@@ -51,6 +51,7 @@ class ClaudeProgramStatusPoller:
         terminal_launch_id: str | None = None,
         turn_is_active: Callable[[], bool] | None = None,
         turn_activity_epoch: Callable[[], int] | None = None,
+        turn_starts: Callable[[], int] | None = None,
         on_failure: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
         background_agents_after_turn: Callable[[], bool] | None = None,
@@ -64,14 +65,15 @@ class ClaudeProgramStatusPoller:
         self._holding_background_agents = False
         # Claude also reports working while a background shell outlives its turn.
         self._idle_with_shells = False
-        # Turn activity epoch when the file last began reporting ``shell``.
-        self._shell_epoch: int | None = None
+        # Runner turn starts counted before the file's last read other than ``shell``.
+        self._turn_starts_before_shell: int | None = None
         self._omnigent_session_id = omnigent_session_id
         self._terminal_instance_id = terminal_instance_id
         self._terminal_launch_id = terminal_launch_id
         self._error_observed = False
         self._turn_is_active = turn_is_active
         self._turn_activity_epoch = turn_activity_epoch
+        self._turn_starts = turn_starts
         self._on_failure = on_failure
         self._error_activity_epoch: int | None = None
         self._clock = clock
@@ -156,6 +158,7 @@ class ClaudeProgramStatusPoller:
         self._error_observed = is_error
         if report is not None:
             self._using_osc = True
+            turn_starts = self._turn_starts() if self._turn_starts is not None else 0
             # Only the file says ``shell`` once a turn ends with a background shell running.
             self._fallback.observe()
             holding = (
@@ -163,7 +166,7 @@ class ClaudeProgramStatusPoller:
                 and self._background_agents_after_turn is not None
                 and self._background_agents_after_turn()
             )
-            ended_with_shells = self._turn_ended_with_shells()
+            ended_with_shells = self._turn_ended_with_shells(turn_starts)
             idle_with_shells = report.state == "working" and not holding and ended_with_shells
             changed = (
                 report != self._last
@@ -192,27 +195,26 @@ class ClaudeProgramStatusPoller:
             self._using_osc = False
             self._holding_background_agents = False
             self._idle_with_shells = False
-            self._shell_epoch = None
+            self._turn_starts_before_shell = None
             self._last = None
             self._fail_if_hook_overdue(None)
             self._fallback.tick()
 
-    def _turn_ended_with_shells(self) -> bool:
+    def _turn_ended_with_shells(self, turn_starts: int) -> bool:
         """Whether the file's ``shell`` read ended every turn the runner counts in flight.
 
-        A turn that started after that read is still running, even though the
-        file may not have reported it yet.
+        A ``shell`` read can predate a prompt sent since the file last read
+        otherwise, so that turn runs until the file or its Stop hook ends it.
+
+        :param turn_starts: Runner turn starts counted before this file read.
         """
         if not self._fallback.reports_background_shells:
-            self._shell_epoch = None
+            self._turn_starts_before_shell = turn_starts
             return False
-        epoch = self._turn_activity_epoch() if self._turn_activity_epoch is not None else 0
-        if self._shell_epoch is None:
-            self._shell_epoch = epoch
         return (
             self._turn_is_active is None
             or not self._turn_is_active()
-            or epoch == self._shell_epoch
+            or turn_starts == self._turn_starts_before_shell
         )
 
     def _fail_if_hook_overdue(self, report: ProgramStatus | None) -> None:

@@ -2013,7 +2013,7 @@ async def test_stop_leaving_only_a_background_shell_settles_a_working_report(
 
     Claude's OSC report stays working while the shell runs, but its status file
     says ``shell`` once the turn ends, so the session reads idle with the shell
-    reported as background work, and so does a restarted runner; the next prompt runs.
+    reported as background work, and so does a restarted runner; the next prompts run.
     """
     from omnigent.harnesses.claude_native.bridge import (
         bridge_dir_for_conversation_id,
@@ -2115,6 +2115,29 @@ async def test_stop_leaving_only_a_background_shell_settles_a_working_report(
     await tick()
     assert statuses == [*settled, "running"]
     assert registry.session_turn_is_active(session_id)
+
+    # A busy read replayed after Stop reopens the turn. A prompt sent before the
+    # poller reads the file's shell runs until that turn ends.
+    hook(
+        "Stop",
+        transcript_path=str(transcript),
+        background_tasks=[
+            {"id": "s1", "type": "shell", "status": "running", "command": "sleep 9"}
+        ],
+    )
+    registry.note_external_session_status(session_id, "idle")
+    await tick()
+    write_status("shell")
+    registry.note_session_turn_started(session_id)
+    await tick()
+    assert statuses[-1] == "running"
+    assert registry.session_turn_is_active(session_id)
+    write_status("busy")
+    await tick()
+    write_status("shell")
+    await tick()
+    assert statuses[-1] == "idle"
+    assert not registry.session_turn_is_active(session_id)
 
 
 @pytest.mark.asyncio

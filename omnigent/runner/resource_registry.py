@@ -694,6 +694,8 @@ class SessionResourceRegistry:
         # under ``self._lock``.
         self._last_session_status: dict[str, str] = {}
         self._session_activity_epoch: dict[str, int] = {}
+        # Turns started by a dispatched prompt or a forwarded edge, never by a status poll.
+        self._session_turn_starts: dict[str, int] = {}
         self._active_session_turns: set[str] = set()
         # Bumped each time a session's turn becomes active, so a watcher can
         # tell a new turn from the one it was timing.
@@ -869,6 +871,13 @@ class SessionResourceRegistry:
             self._active_session_turns.discard(session_id)
         self._last_session_status[session_id] = status
 
+    def _note_session_turn_start(self, session_id: str) -> None:
+        with self._lock:
+            self._session_turn_starts[session_id] = (
+                self._session_turn_starts.get(session_id, 0) + 1
+            )
+            self._set_session_status_memo_locked(session_id, "running", True)
+
     def _take_session_status_memo(self, session_id: str) -> str | None:
         """Pop and return the session's recorded PTY status (or ``None``)."""
         return self._take_session_exit_status(session_id)[0]
@@ -1023,6 +1032,11 @@ class SessionResourceRegistry:
         with self._lock:
             return self._session_activity_epoch.get(session_id, 0)
 
+    def session_turn_starts(self, session_id: str) -> int:
+        """Count turns started by dispatched prompts or forwarded ``running`` edges."""
+        with self._lock:
+            return self._session_turn_starts.get(session_id, 0)
+
     def session_turn_is_active(self, session_id: str) -> bool:
         """Whether an explicitly observed turn is unfinished, excluding pane repaints."""
         with self._lock:
@@ -1064,7 +1078,7 @@ class SessionResourceRegistry:
 
         :param session_id: Session/conversation identifier, e.g. ``"conv_abc"``.
         """
-        self._set_session_status_memo(session_id, "running")
+        self._note_session_turn_start(session_id)
         self._note_terminal_status(session_id, "running", "runner_turn_start")
 
     def note_external_session_status(self, session_id: str, status: str) -> None:
@@ -1085,7 +1099,9 @@ class SessionResourceRegistry:
         """
         if status in {"idle", "failed"}:
             self._set_session_status_memo(session_id, status)
-        elif status in {"running", "waiting"}:
+        elif status == "running":
+            self._note_session_turn_start(session_id)
+        elif status == "waiting":
             self._set_session_status_memo(session_id, "running")
         self._sync_status_edge(session_id, status)
         self._note_terminal_status(session_id, status, "forwarded_status")
@@ -2477,6 +2493,7 @@ class SessionResourceRegistry:
                 terminal_launch_id=instance.lifecycle_trace.launch_id,
                 turn_is_active=lambda: self.session_turn_is_active(session_id),
                 turn_activity_epoch=lambda: self.session_activity_epoch(session_id),
+                turn_starts=lambda: self.session_turn_starts(session_id),
                 on_failure=on_failure,
                 background_agents_after_turn=_background_agents_after_turn,
             )
@@ -2888,6 +2905,7 @@ class SessionResourceRegistry:
         self._take_session_status_memo(session_id)
         with self._lock:
             self._session_activity_epoch.pop(session_id, None)
+            self._session_turn_starts.pop(session_id, None)
             self._session_turn_generation.pop(session_id, None)
             self._client_surfaces.pop(session_id, None)
             self._execution_sources.pop(session_id, None)
