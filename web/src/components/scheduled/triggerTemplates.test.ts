@@ -2438,7 +2438,7 @@ describe("change-event prompts", () => {
     expect(prompt).toContain(
       "if the queue reaches that, start no sessions in this run, keep the previous check time",
     );
-    expect(prompt).not.toContain("created:>=");
+    expect(prompt).not.toContain("created:>=<that time>");
     expect(prompt).toContain(
       "the time the last review request you handled (started or skipped) before you stopped was requested",
     );
@@ -2469,9 +2469,12 @@ describe("change-event prompts", () => {
     expect(prompt).toContain(
       "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:>=<that time>' -f sort=updated -f order=asc -f per_page=100).",
     );
-    // Offset pages over a mutable update order can skip a pull request, so the search steps by update time.
+    // Offset pages over a mutable update order can skip a pull request, so the search steps by update second.
     expect(prompt).toContain(
-      "Instead, whenever a search returns 100, search again from the update time of its last result, skipping pull requests you have already seen, until a search returns fewer.",
+      "Instead, whenever a search returns 100, read every pull request updated in the same second as its last result, then search again for repo:acme/app is:pr author:@me updated:><that second>, and keep going until a search returns fewer.",
+    );
+    expect(prompt).toContain(
+      "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:<that second>..<that second>' -f sort=created -f order=asc -f per_page=100), and whenever that returns 100, search it again adding created:>=<the last result's creation time>, until it returns fewer.",
     );
     // Reviews have no since filter, so the prompt filters them by submission time.
     expect(prompt).toContain(
@@ -2496,9 +2499,9 @@ describe("change-event prompts", () => {
     expect(prompt).toContain(
       "Leave out comments and reviews whose time falls in the same second as the time you noted or later: more can still arrive in that second, and the next run picks them all up together.",
     );
-    // A full page of one update second can't be stepped past, so that run fails closed.
+    // Only a full page sharing both seconds can't be stepped past, so that run fails closed.
     expect(prompt).toContain(
-      "If a search returns 100 pull requests you have all seen already, more than 100 share one update time and can't all be read: count the read as incomplete and say in your reply that conditions can narrow the search.",
+      "If a search of one second returns 100 pull requests you have all seen already, more than 100 were created and updated in the same second and can't all be read: count the read as incomplete and say in your reply that conditions can narrow the search.",
     );
     expect(prompt).toContain(
       "If you can't read them all, start no sessions in this run and keep the previous check time.",
@@ -2519,7 +2522,7 @@ describe("change-event prompts", () => {
     );
     expect(prompt).toContain('Above it, repeat the "Watching since: <time>" line unchanged.');
     expect(prompt).toContain("otherwise the previous check time, and say why you stopped.");
-    expect(prompt).not.toContain("created:>=");
+    expect(prompt).not.toContain("created:>=<that time>");
     expect(prompt).not.toContain("Omnigent session:");
 
     const filtered = comments({
