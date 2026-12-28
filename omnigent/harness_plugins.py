@@ -378,6 +378,7 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # Role automation create and update delegate to server review.
         factory_role_mode="default",
         factory_backlog_notes=True,
+        connection_delivery_notices=True,
         parent_answerable_questions=True,
     ),
     "codex-native": _C(
@@ -643,6 +644,8 @@ _BUILTIN_CAPABILITIES: dict[str, HarnessCapabilities] = {
         # Runs roles without a launch mode; claude-native carries the native default.
         factory_role_mode=None,
         factory_backlog_notes=True,
+        # The SDK can merge buffered messages into one prompt that a delivery's notice would cover.
+        connection_delivery_notices=False,
         parent_answerable_questions=True,
     ),
     "codex": _C(

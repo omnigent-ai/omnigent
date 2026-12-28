@@ -2482,6 +2482,8 @@ class SessionFamily(BaseModel):
     id: str
     representative_id: str | None
     representative_title: str | None = None
+    # The representative is a worker that a role session in this family started.
+    role_created: bool = False
     pinned: bool = False
     pinned_at: str | None = None
 

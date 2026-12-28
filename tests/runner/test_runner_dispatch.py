@@ -16794,6 +16794,82 @@ async def test_routing_flip_rebuilds_advertised_tools_without_dropping_mcp(monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness", "stream"), [("claude-sdk", False), ("claude-sdk", True), ("pi", False)]
+)
+async def test_claude_sdk_turns_add_only_the_sdk_part_of_the_saved_text(harness, stream):
+    """The init's SDK part follows a claude-sdk session's instructions; nothing else does.
+
+    Without that part, as with Factory off, every harness gets what it does on main.
+    """
+    from omnigent.entities import Conversation
+    from omnigent.runner.session_init_protocol import (
+        SESSION_INIT_PAYLOAD_KEY,
+        build_runner_session_init_payload,
+    )
+    from omnigent.runner.session_instructions import forget_session_instructions
+    from omnigent.runtime.prompt import build_instructions
+    from omnigent.server.fork_environment_instructions import FORK_ENVIRONMENT_INSTRUCTIONS
+
+    sid = f"conv_sdk_part_{harness}_{stream}"
+    spec = AgentSpec(
+        spec_version=1,
+        name="role",
+        instructions="Review the change.",
+        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+    )
+
+    async def resolver(agent_id, session_id=None):
+        return spec
+
+    recording = _RecordingHarnessClient(_INSTRUCTION_WARN_CHUNKS)
+    app = create_runner_app(
+        process_manager=cast(HarnessProcessManager, _FakeProcessManager(recording)),
+        spec_resolver=resolver,
+        server_client=NullServerClient(),
+    )
+    conv = Conversation(
+        id=sid,
+        agent_id="ag_role",
+        runner_id="runner_test",
+        created_at=0,
+        updated_at=0,
+        root_conversation_id=sid,
+    )
+
+    async def turn(http: Any, **saved: str) -> str:
+        """Initialize the session with the *saved* text, then run one turn."""
+        payload = build_runner_session_init_payload(conv, server_version="t")
+        payload[SESSION_INIT_PAYLOAD_KEY].update(saved)
+        response = await http.post("/v1/sessions", json=payload)
+        assert response.status_code in (200, 201), response.text
+        response = await http.post(
+            f"/v1/sessions/{sid}/events?stream={str(stream).lower()}",
+            json={"type": "message", "role": "user", "agent_id": "ag_role", "harness": harness},
+        )
+        assert response.status_code == (200 if stream else 202), response.text
+        if not stream:
+            await _await_bg_turn_task(sid)
+        return recording.posted_bodies[-1]["instructions"]
+
+    factory_text = "## Factory project notice\nShip weekly."
+    try:
+        async with _runner_test_client(app) as http:
+            with_part = await turn(
+                http,
+                session_instructions=f"{FORK_ENVIRONMENT_INSTRUCTIONS}\n\n{factory_text}",
+                sdk_session_instructions=factory_text,
+            )
+            # Factory off, or an older server: the init carries no SDK part.
+            without_part = await turn(http, session_instructions=FORK_ENVIRONMENT_INSTRUCTIONS)
+    finally:
+        forget_session_instructions(sid)
+    on_main = build_instructions(spec, None, [])
+    assert with_part == (f"{on_main}\n\n{factory_text}" if harness == "claude-sdk" else on_main)
+    assert without_part == on_main
+
+
+@pytest.mark.asyncio
 async def test_routing_flip_during_another_sessions_mcp_discovery_keeps_both_sessions_tools(
     monkeypatch,
 ):
