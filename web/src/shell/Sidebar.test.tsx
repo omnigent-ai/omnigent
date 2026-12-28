@@ -50,6 +50,8 @@ import {
   within,
 } from "@testing-library/react";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
+import { resetDesktopHostIdForTests } from "@/lib/desktopHostId";
+import type * as ServerOriginModule from "@/lib/serverOrigin";
 import { type ComponentType, type ContextType, type ReactNode, useEffect, useMemo } from "react";
 import { FileViewerContext } from "./FileViewerContext";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
@@ -2978,9 +2980,13 @@ describe("Sidebar latest-activity error label", () => {
 describe("Sidebar sections", () => {
   it("splits owned and shared sessions across the My / Shared filters", () => {
     mockConversations([
-      conv("conv_mine_legacy", "Claude Code"), // owner absent = owned
+      conv("conv_mine_legacy", "Claude Code"), // owner absent, no level = owned
       conv("conv_mine_acl", "Claude Code", { owner: null }),
       conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+      // No owner-level grant left: the server returns owner: null, but the row
+      // still carries the viewer's own read grant in permission_level. It reads
+      // as shared, from the level, where a null owner alone read as owned.
+      conv("conv_shared_no_owner", "Claude Code", { owner: null, permission_level: 1 }),
     ]);
     renderSidebar();
 
@@ -2997,10 +3003,13 @@ describe("Sidebar sections", () => {
     expect(screen.getByText("conv_mine_legacy")).toBeInTheDocument();
     expect(screen.getByText("conv_mine_acl")).toBeInTheDocument();
     expect(screen.queryByText("conv_shared")).toBeNull();
+    expect(screen.queryByText("conv_shared_no_owner")).toBeNull();
 
-    // "Shared with me": only the shared one, owned ones hidden.
+    // "Shared with me": both shared ones (including the one with no owner),
+    // owned ones hidden.
     showSharedTab();
     expect(screen.getByText("conv_shared")).toBeInTheDocument();
+    expect(screen.getByText("conv_shared_no_owner")).toBeInTheDocument();
     expect(screen.queryByText("conv_mine_legacy")).toBeNull();
     expect(screen.queryByText("conv_mine_acl")).toBeNull();
   });
@@ -6480,6 +6489,31 @@ describe("Sidebar view options", () => {
     expect(meta).toHaveTextContent(/^This /);
     expect(within(meta).getByText(/^This /)).toHaveClass("sr-only");
     expect(meta).not.toHaveTextContent("Build Mac");
+  });
+
+  it("labels the only online host Remote when the desktop shell has no host for this machine", async () => {
+    const getHostIdentity = vi.fn(async () => ({ cliInstalled: true, hostId: null }));
+    vi.stubGlobal("omnigentDesktop", { kind: "electron", getHostIdentity });
+    resetDesktopHostIdForTests();
+    onTestFinished(() => {
+      vi.unstubAllGlobals();
+      resetDesktopHostIdForTests();
+    });
+    localStorage.setItem("omnigent:sidebar-view", JSON.stringify({ show: ["environment"] }));
+    const serverOrigin = await vi.importActual<typeof ServerOriginModule>("@/lib/serverOrigin");
+    isServerLocalMock.mockImplementation(serverOrigin.isCurrentServerLocal);
+    useHostsMock.mockReturnValue({
+      data: [{ host_id: "host_remote", name: "dev-box", sandbox_provider: null, status: "online" }],
+    });
+    mockConversations([conv("conv_remote", "Codex", { status: "idle", host_id: "host_remote" })]);
+    renderGroupingSidebar();
+    await act(async () => {});
+    const meta = within(screen.getByText("conv_remote").closest("li")!).getByTestId(
+      "session-row-meta",
+    );
+    expect(getHostIdentity).toHaveBeenCalled();
+    expect(meta).toHaveTextContent(/^Remote/);
+    expect(meta).not.toHaveTextContent(/^This /);
   });
 
   it("shows a managed-sandbox session's repo name from its label when Property visibility → Repo is on", () => {
