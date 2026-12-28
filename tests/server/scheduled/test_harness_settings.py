@@ -852,6 +852,24 @@ _CURSOR_AUTO_REVIEW_ROOT = _Member(
             id="manual-root",
         ),
         pytest.param(
+            [_Member("auto"), _Member("bypassPermissions")],
+            "claude-native",
+            False,
+            id="looser-child-under-automatic-root",
+        ),
+        pytest.param(
+            [_Member("dontAsk"), _Member("dontAsk")],
+            "claude-native",
+            False,
+            id="deny-root",
+        ),
+        pytest.param(
+            [_Member("auto"), _Member("auto", owner=None)],
+            "claude-native",
+            False,
+            id="owner-missing",
+        ),
+        pytest.param(
             [
                 _Member("auto"),
                 _Member("bypassPermissions", labels={_CLAUDE_PERMISSION_MODE: "auto"}),
