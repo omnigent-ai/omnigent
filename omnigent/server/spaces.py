@@ -2469,7 +2469,9 @@ def create_spaces_router(
         return _json(
             await run(
                 request,
-                lambda service: service.list_comments(app_id, status, limit, cursor),
+                lambda service: service.list_comments(
+                    app_id, status, limit, cursor, for_agent=request_from_agent(request)
+                ),
                 maintaining_home=True,
             )
         )
@@ -2684,7 +2686,13 @@ def create_spaces_router(
         try:
             result = await run(
                 request,
-                lambda service: service.rpc(app_id, body.get("revision_id"), method, params),
+                lambda service: service.rpc(
+                    app_id,
+                    body.get("revision_id"),
+                    method,
+                    params,
+                    for_agent=request_from_agent(request),
+                ),
                 maintaining_home=True,
             )
             payload: dict[str, Any] = {"result": result}

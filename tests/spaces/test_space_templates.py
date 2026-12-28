@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.spaces.access import TEMPLATE_ONLY
-from omnigent.spaces.service import SpaceError, SpaceService
+from omnigent.spaces.service import SpaceError, SpaceService, SpaceViewer
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -163,6 +163,8 @@ def test_creating_from_a_template_copies_defaults_never_live_records(spaces: Fix
     assert source is not None and source.value == {
         "template_id": app["template_id"],
         "revision_id": app["published_revision"],
+        "template_name": "Synthetic course",
+        "publisher": person(1),
     }
 
 
@@ -1010,3 +1012,90 @@ def test_an_owner_opening_their_own_link_doesnt_list_it_as_shared(spaces: Fixtur
 
     assert owner.templates()["items"] == []
     assert owner._shelf.get("templates", "all") is None
+
+
+NAMES = {person(1): "Ada Lovelace", person(2): "Grace Hopper", person(3): "Sam Doe"}
+
+
+def named(spaces: Fixture, user: int) -> SpaceService:
+    return SpaceService(
+        spaces.store,
+        spaces.access,
+        SpaceViewer(person(user)),
+        display_names=lambda ids: {i: NAMES.get(i, i) for i in ids},
+    )
+
+
+def test_a_space_made_from_a_template_says_where_it_came_from(spaces: Fixture) -> None:
+    app = publish_template(spaces)
+    made = named(spaces, 2).use_template(app["template_id"], {"name": "My course"})
+
+    origin = named(spaces, 2).get(made["id"])["origin"]
+    assert origin == {
+        "template_id": app["template_id"],
+        "revision_id": app["published_revision"],
+        "template_name": "Synthetic course",
+        "publisher": person(1),
+        "publisher_name": "Ada Lovelace",
+    }
+    assert named(spaces, 2).describe(made["id"])["origin"] == origin
+    # A space that was not made from a template has none.
+    assert spaces.service(1).get(app["id"])["origin"] is None
+
+
+def test_the_publisher_is_the_one_the_store_recorded_not_a_name_the_template_carries(
+    spaces: Fixture,
+) -> None:
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    forged = owner.create_revision(
+        app["id"],
+        {
+            "html": "<main>Published by someone else</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read"],
+            "collections": COLLECTIONS,
+            "guide": "published_by: person3@example.com",
+        },
+    )
+    app = owner.publish(app["id"], {"revision_id": forged["id"], "if_version": None})
+    spaces.access.share(app, 2, TEMPLATE_ONLY)
+
+    made = spaces.service(2).use_template(app["template_id"], {})
+
+    assert spaces.service(2).get(made["id"])["origin"]["publisher"] == person(1)
+
+
+def test_a_copy_of_a_copy_keeps_the_original_template(spaces: Fixture) -> None:
+    app = publish_template(spaces)
+    first = spaces.service(2).use_template(app["template_id"], {})
+    second = spaces.service(2).copy(first["id"], {})
+    spaces.access.share(second, 3, READ)
+
+    shown = named(spaces, 3).get(second["id"])["origin"]
+    assert shown["template_id"] == app["template_id"]
+    assert shown["publisher"] == person(1)
+
+
+def test_a_space_made_before_origins_named_their_template_still_opens(spaces: Fixture) -> None:
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    app = publish_template(spaces)
+    made = spaces.service(2).use_template(app["template_id"], {})
+    # Rewrites the record as an earlier release wrote it: the two IDs only.
+    state = ImmutableDocumentStore(spaces.store.space_files(made["id"]), "code/state")
+    current = state.get("template", "source")
+    assert current is not None
+    state.replace(
+        "template",
+        "source",
+        {"template_id": app["template_id"], "revision_id": app["published_revision"]},
+        current.version,
+        "older-release",
+        person(2),
+    )
+
+    origin = spaces.service(2).get(made["id"])["origin"]
+    assert origin["template_id"] == app["template_id"]
+    assert origin["template_name"] is None and origin["publisher"] is None
+    assert spaces.service(2).copy(made["id"], {})["name"].startswith("Copy of")

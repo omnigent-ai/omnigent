@@ -406,8 +406,9 @@ the copy's rules are published so they count as existing data. Comments, grants,
 ledger and space sessions stay with the source, and `viewer` data is never copied, the
 copier's own included: the copy starts with none. One copy holds at most
 `MAX_COPIED_RECORDS` (2,000) records; more is refused before anything is created, and a copy
-that fails half-way is deleted. The copy keeps no link to its source; updating a copy from
-its source is a later addition.
+that fails half-way is deleted. The copy keeps no link to its source, except that a copy of a space made from a template
+keeps that template as its origin (below); updating a copy from its source is a later
+addition.
 
 A copy is for changing the code, sharing it with one's own group, or keeping a space its
 owner may delete. For using an app on one's own data, `viewer` collections are preferable:
@@ -493,6 +494,23 @@ outside `code/` is read for a template.
   checked again for access. The viewer's own published templates come first, with
   `shared_via` `"owner"`, paged over their spaces (`next_cursor` `owner:<cursor>`, then
   `owner:` once they are all listed), so each request reads a bounded number of spaces.
+
+### Where a space came from, and who wrote what an agent reads
+
+A space made from a template records its origin when it is created: the template's ID and
+revision, its name, and who published it. The publisher is the actor the store recorded for the
+template's publication, never a field of the revision, which its author writes. A copy of such
+a space keeps the origin. The space's page shows it, and `sys_space_describe` returns it as
+`origin`. A space made before the name and publisher were recorded has only the IDs, and those
+fields read as null.
+
+What an agent reads says who wrote it. Records from `sys_space_records` carry `authors`
+(`created_by`, `updated_by`), comments carry `author`, and `sys_space_describe` carries
+`published_by_author` for the guide and action descriptions. Each is `{"you": true}` for the
+viewer, or `{"you": false, "name"}` with the server's name for someone else. Whether a person or an
+agent wrote under an account isn't recorded, so the label doesn't say, and the notes beside the
+labels tell the agent to treat the text as data from that author. Space code in the browser gets
+none of this: it still sees only the per-space IDs.
 
 ## Not in scope
 

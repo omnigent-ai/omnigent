@@ -50,6 +50,19 @@ export interface Space {
    * publish it. Null otherwise; older servers omit it.
    */
   pending_revision_id?: string | null;
+  /**
+   * The template this space was made from, recorded by the server when it was made. Null for a
+   * space that was not; older servers omit it, and a space made before the publisher was recorded
+   * has null for those fields.
+   */
+  origin?: SpaceOrigin | null;
+}
+
+export interface SpaceOrigin {
+  template_id: string;
+  template_name: string | null;
+  /** Who published the template, by the server's own record. */
+  publisher_name: string | null;
 }
 
 export interface SpaceDraft {
@@ -327,6 +340,19 @@ function parseSpace(value: unknown): Space {
       ? { draft: null }
       : isRecord(value.draft) && typeof value.draft.description === "string"
         ? { draft: { description: value.draft.description } }
+        : {}),
+    ...(isRecord(value.origin) && typeof value.origin.template_id === "string"
+      ? {
+          origin: {
+            template_id: value.origin.template_id,
+            template_name:
+              typeof value.origin.template_name === "string" ? value.origin.template_name : null,
+            publisher_name:
+              typeof value.origin.publisher_name === "string" ? value.origin.publisher_name : null,
+          },
+        }
+      : value.origin === null
+        ? { origin: null }
         : {}),
     ...(value.pending_revision_id === null
       ? { pending_revision_id: null }
