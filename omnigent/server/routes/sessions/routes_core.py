@@ -513,7 +513,7 @@ def _shared_rows_in_factory_projects(
     perms_by_conv: Mapping[str, list[SessionPermission]],
     permission_store: PermissionStore,
     conversation_store: ConversationStore,
-    loaded: dict[str, Conversation | None],
+    reads: _ProjectAclReads,
 ) -> bool:
     """Whether a live Factory project could change a row *user_id*'s grant gives them."""
 
@@ -526,7 +526,7 @@ def _shared_rows_in_factory_projects(
         root = (
             conv
             if conv.parent_conversation_id is None
-            else loaded.get(conv.root_conversation_id or conv.parent_conversation_id)
+            else reads.loaded.get(conv.root_conversation_id or conv.parent_conversation_id)
         )
         # Unread roots are read; owning both root and row leaves a live project nothing to change.
         return root is None or not (
@@ -540,7 +540,7 @@ def _shared_rows_in_factory_projects(
     shared = [conv for conv in conversations if reached(conv)]
     if not shared:
         return False
-    roots = session_access_roots(conversation_store, shared, loaded)
+    roots = session_access_roots(conversation_store, shared, reads.loaded)
     return bool(
         permission_store.factory_projects(
             [root.project_id for root in roots.values() if root is not None and root.project_id]
@@ -548,7 +548,9 @@ def _shared_rows_in_factory_projects(
     )
 
 
-def _filter_project_session_grants(
+# One bounded read: the batch's project rows are read once for both decisions.
+@project_policy_read_scope()
+def _project_acl_levels(
     user_id: str | None,
     conversations: Sequence[Conversation],
     perms_by_conv: dict[str, list[SessionPermission]],
@@ -557,9 +559,19 @@ def _filter_project_session_grants(
     conversation_store: ConversationStore,
     *,
     follow_project_acl: bool,
-    reads: _ProjectAclReads,
+    reads: _ProjectAclReads | None = None,
 ) -> tuple[set[str], dict[str, int]]:
-    """Resolve root policy once for a batch: its live Factory rows and the levels projects give."""
+    """A batch's live Factory rows and project levels; shared rows follow their owner's flag."""
+    reads = _ProjectAclReads() if reads is None else reads
+    reads.loaded.update((conv.id, conv) for conv in conversations)
+    follow_project_acl = follow_project_acl or (
+        user_id is not None
+        and not user_is_admin
+        and factory_session_policy_enabled()
+        and _shared_rows_in_factory_projects(
+            user_id, conversations, perms_by_conv, permission_store, conversation_store, reads
+        )
+    )
     if user_is_admin or user_id is None or not follow_project_acl:
         return set(), _project_levels(user_id, conversations, perms_by_conv, user_is_admin)
     roots = session_access_roots(conversation_store, conversations, reads.loaded)
@@ -650,47 +662,6 @@ def _filter_project_session_grants(
         if level is not None:
             levels[conv.id] = level
     return set(governed), levels
-
-
-def _project_acl_levels(
-    user_id: str | None,
-    conversations: Sequence[Conversation],
-    perms_by_conv: dict[str, list[SessionPermission]],
-    user_is_admin: bool,
-    permission_store: PermissionStore,
-    conversation_store: ConversationStore,
-    *,
-    follow_project_acl: bool,
-    reads: _ProjectAclReads | None = None,
-) -> tuple[set[str], dict[str, int]]:
-    """A batch's live Factory rows and project levels; shared rows follow their owner's flag."""
-    reads = _ProjectAclReads() if reads is None else reads
-    reads.loaded.update((conv.id, conv) for conv in conversations)
-    # One bounded read: the batch's project rows are read once for both decisions.
-    with project_policy_read_scope():
-        return _filter_project_session_grants(
-            user_id,
-            conversations,
-            perms_by_conv,
-            user_is_admin,
-            permission_store,
-            conversation_store,
-            follow_project_acl=follow_project_acl
-            or (
-                user_id is not None
-                and not user_is_admin
-                and factory_session_policy_enabled()
-                and _shared_rows_in_factory_projects(
-                    user_id,
-                    conversations,
-                    perms_by_conv,
-                    permission_store,
-                    conversation_store,
-                    reads.loaded,
-                )
-            ),
-            reads=reads,
-        )
 
 
 def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = None) -> bool:
@@ -4503,6 +4474,23 @@ def register_core_routes(
                     else False
                 )
                 denied_side_boundaries: set[str] = set()
+
+                def _acl_levels(
+                    rows: Sequence[Conversation], grants: dict[str, list[SessionPermission]]
+                ) -> tuple[set[str], dict[str, int]]:
+                    if permission_store is None:
+                        return set(), {}
+                    return _project_acl_levels(
+                        user_id,
+                        rows,
+                        grants,
+                        user_is_admin,
+                        permission_store,
+                        conversation_store,
+                        follow_project_acl=follow_project_acl,
+                        reads=acl_reads,
+                    )
+
                 if (
                     side_boundaries
                     and permission_store is not None
@@ -4527,16 +4515,7 @@ def register_core_routes(
                                 boundary_ids, user_id=grantee
                             ).items():
                                 boundary_grants[row_id].extend(grants)
-                    _, levels = _project_acl_levels(
-                        user_id,
-                        side_boundaries,
-                        boundary_grants,
-                        user_is_admin,
-                        permission_store,
-                        conversation_store,
-                        follow_project_acl=follow_project_acl,
-                        reads=acl_reads,
-                    )
+                    _, levels = _acl_levels(side_boundaries, boundary_grants)
                     denied_side_boundaries = {
                         row.id
                         for row in side_boundaries
@@ -4588,20 +4567,7 @@ def register_core_routes(
                                 perms_by_conv[row_id].extend(owner.grants or ())
                         else:
                             perms_by_conv = permission_store.list_for_sessions(conv_ids)
-                    restricted, project_levels = (
-                        _project_acl_levels(
-                            user_id,
-                            list_batch,
-                            perms_by_conv,
-                            user_is_admin,
-                            permission_store,
-                            conversation_store,
-                            follow_project_acl=follow_project_acl,
-                            reads=acl_reads,
-                        )
-                        if permission_store is not None
-                        else (set(), {})
-                    )
+                    restricted, project_levels = _acl_levels(list_batch, perms_by_conv)
                     visible_batch = [
                         conv
                         for conv in list_batch
@@ -4630,16 +4596,8 @@ def register_core_routes(
                         )
                     )
                 # A boundary row a live project ACL hid gets a private cursor like any other.
-                hidden_boundaries = {
-                    row_id
-                    for row_id in (
-                        page.first_id,
-                        page.last_id,
-                        page_boundary["id"] if page_boundary else None,
-                    )
-                    if isinstance(row_id, str) and row_id in policy_hidden
-                }
-                if hidden_boundaries:
+                boundary_id = page_boundary["id"] if page_boundary else None
+                if hidden_boundaries := policy_hidden & {page.first_id, page.last_id, boundary_id}:
                     live_boundary_ids.update(hidden_boundaries)
                     policy_can_filter = True
             # Harness resolution may load agent bundles, so it runs after the

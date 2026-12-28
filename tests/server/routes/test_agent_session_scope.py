@@ -1004,15 +1004,13 @@ async def test_a_persons_requests_never_reach_the_scope(
     monkeypatch.setattr(AgentSessionScope, "source", unreachable)
     with recorded_statements(db_uri, own_work_only=True) as statements:
         assert alice["other_session"] in _listed(await client.get(_LIST, headers=_as_user(ALICE)))
-    owner_reads = [
-        statement
-        for statement in statements
-        if "FROM (SELECT session_permissions.user_id AS user_id" in statement
-    ]
     # With her own flag on, the project ACL adds an owner read for each of the page's two
     # boundary roots and one project read. Off, the list runs main's statements.
     assert len(statements) == (13 if caller_on else 10), statements
-    assert len(owner_reads) == (2 if caller_on else 0), statements
+    assert (2 if caller_on else 0) == sum(
+        "FROM (SELECT session_permissions.user_id AS user_id" in statement
+        for statement in statements
+    ), statements
     response = await client.get(f"/v1/sessions/{alice['other_session']}", headers=_as_user(ALICE))
     assert response.status_code == 200, response.text
 

@@ -12,7 +12,7 @@ import contextlib
 from collections.abc import Callable, Iterator, Sequence
 from contextvars import ContextVar
 from itertools import batched
-from typing import Any, Protocol, cast
+from typing import Protocol
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -305,11 +305,9 @@ def _check_session_access(
             allowed = resolved_allows(access, required_level)
         else:
             # Without the caller's own flag, main's uncached check decides.
-            decided: list[ResolvedAccess] = []
-            allowed = permission_store.check_access(
-                user_id, conv.id, required_level, project_id=conv.project_id, resolved=decided
+            allowed, access = permission_store.check_access_with_snapshot(
+                user_id, conv.id, required_level, project_id=conv.project_id
             )
-            access = decided[0] if decided else ResolvedAccess(False, None, None)
         # Only a live project's root level is shown, so others ask nothing more than main.
         shown = not allowed or (
             conv.project_id and permission_store.factory_projects([conv.project_id])
@@ -322,7 +320,7 @@ def _check_session_access(
         user_id,
         conv.id,
         required_level,
-        **cast(dict[str, Any], {"project_id": conv.project_id} if conv.project_id else {}),
+        **({"project_id": conv.project_id} if conv.project_id else {}),
     ):
         return True
     via_project = project_level(user_id, conv, None)
