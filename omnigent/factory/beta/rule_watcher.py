@@ -188,6 +188,7 @@ def start_rule_watcher(
     rule creates that task, and a start that stopped partway is finished by the next.
     """
     if rule.manager_task_id is not None:
+        _resume_paused_watcher(factory, rule)
         return rule
     configuration = _configuration(rule)
     tasks = factory.slack_manager_tasks()
@@ -245,6 +246,24 @@ def start_rule_watcher(
             raise _changed() from None
         return current
     return started
+
+
+def _resume_paused_watcher(factory: FactoryRuntime, rule: ConnectionRule) -> None:
+    """Resume the rule's own watcher that an older server paused, while the rule asks it to run."""
+    tasks, configuration = factory.slack_manager_tasks(), _configuration(rule)
+    task = tasks.get(rule.manager_task_id) if tasks is not None and rule.manager_task_id else None
+    watcher = WatcherTarget(rule.project_id, rule.id, "connection_rule")
+
+    def resumable(current: ScheduledTask) -> bool:
+        canonical = watcher_matches(current, watcher, canonical=configuration)
+        return canonical and current.state == "paused"
+
+    def unchanged(current: ScheduledTask) -> None:
+        if not resumable(current):
+            raise _changed()
+
+    if task is not None and managed_task_run_allowed(vars(rule), task.id) and resumable(task):
+        tasks.update(task.id, state="active", guard=unchanged)
 
 
 def rule_watcher_problem(

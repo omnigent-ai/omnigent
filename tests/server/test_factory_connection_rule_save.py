@@ -127,6 +127,20 @@ async def test_a_save_registers_its_watcher_with_a_legacy_scheduler(
 
 
 @pytest.mark.asyncio
+async def test_a_re_save_resumes_a_watcher_an_older_server_paused(make: Any, db_uri: str) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    assert (await save(client, project, _body())).status_code == 200
+    [task] = watchers(app)
+    tasks = app.state.scheduled_task_store
+    tasks.configure_dispatch(True)  # Durable dispatch keeps each active task's next run.
+    # An older server pauses the task, as for a Slack manager whose link is gone.
+    tasks.update(task.id, state="paused")
+    assert (await save(client, project, _body())).status_code == 200
+    resumed = tasks.get(task.id)
+    assert resumed is not None and resumed.state == "active" and resumed.next_run_at is not None
+
+
+@pytest.mark.asyncio
 async def test_a_retried_or_concurrent_save_keeps_one_rule_and_one_watcher(
     make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
