@@ -11011,3 +11011,176 @@ async def test_a_failed_read_after_creation_still_publishes_its_events(
     assert [event.kind for event in change.events] == ["created"]
     committed = board.factory.tickets.list_events(project.id, change.ticket_id).items
     assert [event.kind for event in committed] == ["created"]
+
+
+async def _expiry_pass(
+    board: _Board, *, flag: bool, case: str
+) -> tuple[list[str], list[str], int, FactoryNotifications, Project]:
+    """Expire pending comments for an offline QA role in one pass; return its SQL and lines."""
+    project = board.project()
+    board.role(project, "QA", running=False)
+    tickets_ = [board.ticket(project) for _ in range(2 if case == "warm" else 1)]
+    events = [board.comment(project, ticket, "@QA please look") for ticket in tickets_]
+    if case == "removed":
+        [qa] = [
+            role
+            for role in board.factory.identities.list_identities(project.id).items
+            if role.name == "QA"
+        ]
+        assert board.factory.identities.delete_identity(project.id, qa.id, actor_user_id=OWNER)
+    # Aged in storage, so new notice lines are fresh and their digest isn't due in this pass.
+    with sa.create_engine(board.db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketEvent)
+            .where(SqlProjectTicketEvent.id.in_([event["id"] for event in events]))
+            .values(
+                created_at=SqlProjectTicketEvent.created_at - notifications.PENDING_MAX_AGE_SECONDS
+            )
+        )
+    flag_reads: list[None] = []
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: flag_reads.append(None) or flag,
+    )
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        await worker.run_pass()
+    for ticket in tickets_:
+        assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+    lines = [
+        event.payload["text"]
+        for ticket in tickets_
+        for event in board.factory.tickets.list_events(project.id, ticket).items
+        if event.kind == "execution"
+    ]
+    return [q.lstrip().upper() for q in statements], lines, len(flag_reads), worker, project
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "flag", "expected", "posted"),
+    [
+        # Off costs what the pass cost before expiry lines existed.
+        ("cold", False, (12, 1, 0), 0),
+        ("warm", False, (12, 2, 0), 0),
+        ("removed", False, (12, 1, 0), 0),
+        # One role read per pass, then one append per line.
+        ("cold", True, (14, 2, 1), 1),
+        ("warm", True, (15, 4, 2), 2),
+        ("removed", True, (13, 1, 0), 0),
+    ],
+)
+async def test_expiry_names_the_mentioned_role_within_its_sql_budget(
+    board: _Board, case: str, flag: bool, expected: tuple[int, int, int], posted: int
+) -> None:
+    """Expiry posts one line per waiting role, reading the roles once per pass, and settles."""
+    sql, lines, flag_reads, worker, _ = await _expiry_pass(board, flag=flag, case=case)
+    assert lines == ["Not delivered to QA: notification expired"] * posted
+    _assert_mention_budget(board, sql, expected[0], expected[1])
+    assert sum(q.startswith("INSERT") for q in sql) == expected[2]
+    assert flag_reads == (2 if case == "warm" else 1)
+    # Each event settled once, so a later pass has nothing left to post.
+    with recorded_statements(board.db_uri, own_work_only=True) as later:
+        await worker.run_pass()
+    assert not any(q.lstrip().upper().startswith("INSERT") for q in later)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [False, True])
+async def test_expiry_settle_lost_to_another_pod_reads_nothing_more(
+    board: _Board, flag: bool
+) -> None:
+    """A pod whose expiry UPDATE loses reads neither the flag nor the roles and posts nothing."""
+    from omnigent.factory.notification_outcomes import Decision
+
+    project = board.project()
+    board.role(project, "QA", running=False)
+    ticket = board.ticket(project)
+    board.comment(project, ticket, "@QA please look")
+    store = board.factory.tickets
+    [event] = [e for e in store.list_events(project.id, ticket).items if e.kind == "comment"]
+    assert store.set_notification_state(event, NOTIFICATION_QUEUED)
+    flag_reads: list[None] = []
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: event.created_at + notifications.PENDING_MAX_AGE_SECONDS,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: flag_reads.append(None) or flag,
+    )
+    with recorded_statements(board.db_uri, own_work_only=True) as statements:
+        settled = await worker._settle_all(
+            [event], NOTIFICATION_SKIPPED, Decision("expired"), project
+        )
+    assert not settled and flag_reads == []
+    sql = [q.lstrip().upper() for q in statements]
+    _assert_mention_budget(board, sql, 0, 1)
+    assert not any(q.startswith("INSERT") for q in sql)
+    assert board.states(project, ticket) == [NOTIFICATION_QUEUED]
+    assert board.states(project, ticket, "execution") == []
+
+
+@pytest.mark.asyncio
+async def test_expired_move_into_review_names_the_offline_reviewer(board: _Board) -> None:
+    """A move into review that expires names the first reviewer, which never got it."""
+    project = board.project()
+    reviewer = board.role(project, "Reviewer", running=False)
+    project = board.factory.settings.update(
+        project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
+    )
+    assert project is not None
+    ticket = board.ticket(project)
+    tickets.update_ticket(board.factory, board.person(project), ticket, stage_id="review")
+    store = board.factory.tickets
+    [move] = [e for e in store.list_events(project.id, ticket).items if e.kind == "updated"]
+    assert move.notification_state == NOTIFICATION_PENDING
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: move.created_at + notifications.PENDING_MAX_AGE_SECONDS,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    await worker.run_pass()
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED]
+    events = store.list_events(project.id, ticket).items
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == [
+        "Not delivered to Reviewer: notification expired"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [["Docs", "Build"], ["Docs", "Build", "Design"]])
+async def test_expiry_line_shares_the_cap_with_saved_misses(
+    board: _Board, saved: list[str]
+) -> None:
+    """Saved misses come first and an expired mention fills only a free slot of the three."""
+    project = board.project()
+    board.role(project, "QA", running=False)
+    ticket = board.ticket(project)
+    store = board.factory.tickets
+    payload = _notice_payload(saved)
+    payload["text"] = "@QA please look"
+    event = store.append_event(
+        project.id,
+        ticket,
+        kind="comment",
+        actor=EventActor(OWNER),
+        payload=payload,
+        notification_state=NOTIFICATION_PENDING,
+    )
+    assert event is not None
+    worker = FactoryNotifications(
+        board.factory,
+        board.sent,
+        clock=lambda: event.created_at + notifications.PENDING_MAX_AGE_SECONDS,
+        batch_writes_enabled=lambda: True,
+        undelivered_notices_enabled=lambda: True,
+    )
+    await worker.run_pass()
+    assert board.states(project, ticket) == [NOTIFICATION_SKIPPED]
+    events = store.list_events(project.id, ticket).items
+    assert [e.payload["text"] for e in events if e.kind == "execution"] == [
+        f"Not delivered to {name}: no available session" for name in saved
+    ] + (["Not delivered to QA: notification expired"] if len(saved) < 3 else [])

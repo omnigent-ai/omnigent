@@ -1403,7 +1403,13 @@ class FactoryNotifications:
                 return False
             decision.record(event, state)
             if state != event.notification_state and project is not None:
-                self._publish_notices(project, event, decision)
+                expired = (
+                    state == NOTIFICATION_SKIPPED
+                    and decision.reason == "expired"
+                    and event.notification_state == NOTIFICATION_PENDING
+                    and isinstance(event, TicketEvent)
+                )
+                self._publish_notices(project, event, decision, expired=expired)
             return True
 
         settled_all = True
@@ -1421,19 +1427,23 @@ class FactoryNotifications:
         decision: Decision | None = None,
         *,
         writes_enabled: bool | None = None,
+        expired: bool = False,
     ) -> None:
-        """Restore one event's saved misses and append only after its settlement commits."""
+        """Restore one event's saved misses and append only after its settlement commits.
+
+        An *expired* event also names the roles it waited on, after the saved misses.
+        """
         try:
             if event.actor.agent_id == SYSTEM_ACTOR:
                 return
             decision = decision or Decision()
             entries = _saved_notice_entries(event)
             # Most settles have nothing to post; skip the flag read for them.
-            if not entries and not decision.notices:
+            if not entries and not decision.notices and not expired:
                 return
             if not self._undelivered_notices_enabled():
                 return
-            if entries:
+            if entries or expired:
                 decision = replace(
                     decision,
                     missed=list(decision.missed),
@@ -1452,6 +1462,10 @@ class FactoryNotifications:
                         ):
                             decision.notices.setdefault(role, reason)
                             decision.role_names.setdefault(role, name)
+            if expired and isinstance(event, TicketEvent):
+                for role in self._waiting_roles(project, event):
+                    decision.notices.setdefault(role.id, "expired")
+                    decision.role_names.setdefault(role.id, role.name)
             if (
                 decision.notices
                 and (self._batch_writes_enabled() if writes_enabled is None else writes_enabled)
@@ -1505,6 +1519,38 @@ class FactoryNotifications:
                     self._runtime.ticket_activity_hinted(project.id, (event.ticket_id,))
             except Exception:  # noqa: BLE001 - A notice must never reopen a settled delivery.
                 log_notice(event, "Could not append delivery notice", role_id)
+
+    def _waiting_roles(self, project: Project, event: TicketEvent) -> list[ProjectIdentity]:
+        """The roles an expired *event* named: its @mentions, or the Reviewer for a move into
+        review. Who else it waited on depends on planning reads that expiry skips."""
+        payload = event.payload
+        metadata = payload.get(BATCH_PAYLOAD_KEY, {})
+        text = str(payload.get("text") or "") if event.kind == "comment" else ""
+        # The mention lane already delivered, or saved a miss for, each mentioned role.
+        mentions = "@" in text and AGENT_MENTIONS_KEY not in metadata
+        changes = payload.get("changes")
+        reviewer = None
+        if event.kind == "updated" and isinstance(changes, dict):
+            settings = factory_settings(project.config)
+            stage = review_stage(settings, project_stages(settings))
+            reviewers = reviewer_identities(settings)
+            if stage is not None and reviewers and changes.get("stage_id") == stage.id:
+                reviewer = reviewers[0]
+        if not mentions and reviewer is None:
+            return []
+        roles = self._pass_roles_for(project)()
+        if mentions:
+            named = mentioned_roles(text, {role.id: role.name for role in roles.values()})
+        else:
+            named = [reviewer]
+        # A session that took its part of the route, or wrote the event, wasn't waited on.
+        done = metadata.get("immediate_route", {}).get("done", {})
+        reached = {session for session in (*done, event.actor.session_id) if session}
+        return [
+            roles[role_id]
+            for role_id in named
+            if role_id in roles and roles[role_id].active_session_id not in reached
+        ]
 
     def _pass_roles_for(self, project: Project) -> _HopRoles:
         """The project's roles for this delivery pass, loaded at most once."""
