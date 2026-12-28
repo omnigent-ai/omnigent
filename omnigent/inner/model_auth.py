@@ -324,7 +324,6 @@ def _profile_uses_pat(profile: str, config_file: Path | None) -> bool:
     """Whether *profile* uses a static token, as the helper's ``--use-pat`` route requires.
 
     Reads the file the helper reads: *config_file*, else ``$HOME/.databrickscfg``.
-    The section's own ``auth_type`` decides; without one, a ``token`` makes it a PAT.
     """
     parser = configparser.ConfigParser(default_section=_NO_DEFAULT_INHERITANCE, interpolation=None)
     try:
