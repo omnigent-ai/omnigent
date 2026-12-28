@@ -144,6 +144,7 @@ def test_claude_terminal_request_pins_launch_cwd(tmp_path, monkeypatch) -> None:
         "ENABLE_TOOL_SEARCH": "true",
         "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1",
         "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+        "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_ENV_FILE": claude_native.claude_tool_env_file(),
         "API_TIMEOUT_MS": "120000",
     }
@@ -477,6 +478,7 @@ def test_claude_terminal_request_injects_claude_config(tmp_path, monkeypatch) ->
         "ENABLE_TOOL_SEARCH": "true",
         "CLAUDE_CODE_DISABLE_AGENT_VIEW": "1",
         "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+        "DISABLE_AUTOUPDATER": "1",
         "CLAUDE_ENV_FILE": claude_native.claude_tool_env_file(),
         "API_TIMEOUT_MS": "120000",
         "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK": "1",
@@ -2451,6 +2453,7 @@ def test_remote_daemon_run_attaches_without_cli_forwarder(
     spec_path.write_text("name: claude-native-ui\nprompt: hi\n", encoding="utf-8")
     captured_attach: dict[str, Any] = {}
     recorded_launches: list[str] = []
+    host_identity_loads: list[str] = []
 
     async def fake_prepare(**kwargs: object) -> claude_native.PreparedClaudeTerminal:
         """
@@ -2489,9 +2492,14 @@ def test_remote_daemon_run_attaches_without_cli_forwarder(
     )
     monkeypatch.setattr("omnigent.chat._server_auth", lambda server_url=None, **_kw: None)
     monkeypatch.setattr("omnigent.cli._ensure_host_daemon", lambda base_url: None)
+
+    def fake_host_identity() -> SimpleNamespace:
+        host_identity_loads.append("host_test")
+        return SimpleNamespace(host_id="host_test")
+
     monkeypatch.setattr(
         "omnigent.host.identity.load_or_create_host_identity",
-        lambda: SimpleNamespace(host_id="host_test"),
+        fake_host_identity,
     )
     monkeypatch.setattr(claude_native, "_prepare_claude_terminal_via_daemon", fake_prepare)
     monkeypatch.setattr(
@@ -2525,6 +2533,8 @@ def test_remote_daemon_run_attaches_without_cli_forwarder(
         "forwarder; the runner already owns the forwarder and a second "
         "tailer duplicates every web chat message"
     )
+    # The launch reads the host identity once and reuses it for the daemon prepare and reconnects.
+    assert host_identity_loads == ["host_test"]
 
 
 @pytest.mark.asyncio

@@ -84,6 +84,16 @@ def _advertise(bridge_dir: Path) -> None:
     bridge.write_tmux_target(bridge_dir, socket_path=Path(_SOCK), tmux_target=_TARGET)
 
 
+def _echo_paste_as(tmux: _Tmux, pane: str) -> None:
+    """After the paste, the pane shows *pane*, as the terminal echoes the typed text."""
+
+    def paste_buffer(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        tmux.handlers["capture-pane"] = _capture_returns(pane)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    tmux.handlers["paste-buffer"] = paste_buffer
+
+
 def _capture_returns(*panes: str) -> Callable[[list[str]], subprocess.CompletedProcess[str]]:
     """Serve successive pane captures; the last one repeats."""
     remaining = list(panes)
@@ -414,12 +424,9 @@ def test_inject_waits_for_the_paste_to_render_before_enter(
     tmp_path: Path, tmux: _Tmux, clock: _Clock
 ) -> None:
     _advertise(tmp_path)
-    # Four settled prompt captures, the render polls, then the pre-Enter check.
-    captures = iter(
-        [_PROMPT] * 4 + ["not yet", "still not", "finished message here", "finished message here"]
-    )
-    tmux.handlers["capture-pane"] = lambda argv: subprocess.CompletedProcess(
-        argv, 0, stdout=next(captures), stderr=""
+    # Four settled prompt captures, then two empty render polls, then the typed text shows.
+    tmux.handlers["capture-pane"] = _capture_returns(
+        *([_PROMPT] * 4 + ["not yet", "still not", "> finished message here"])
     )
 
     asyncio.run(bridge.inject_user_message(tmp_path, content="finished message here"))
@@ -434,6 +441,7 @@ def test_inject_submits_blind_when_content_has_no_usable_needle(
 ) -> None:
     _advertise(tmp_path)
     tmux.handlers["capture-pane"] = _capture_returns(_PROMPT)
+    _echo_paste_as(tmux, "> ok")
 
     asyncio.run(bridge.inject_user_message(tmp_path, content="ok"))
 
@@ -448,9 +456,15 @@ def test_inject_gives_up_waiting_for_render_after_the_commit_timeout(
     _advertise(tmp_path)
     tmux.handlers["capture-pane"] = _capture_returns(_PROMPT)  # needle never appears
 
-    asyncio.run(bridge.inject_user_message(tmp_path, content="this never renders"))
+    # The render wait ends at its timeout, but Enter still waits for the typed text on screen.
+    with pytest.raises(bridge.GooseApprovalPendingError):
+        asyncio.run(
+            bridge.inject_user_message(
+                tmp_path, content="this never renders", prompt_timeout_s=1.5
+            )
+        )
 
-    assert tmux.send_keys()[-1] == "Enter"
+    assert "Enter" not in tmux.send_keys()
     assert clock.now - 1000.0 >= bridge._PASTE_COMMIT_TIMEOUT_S
 
 
