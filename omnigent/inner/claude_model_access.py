@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import itertools
 import json
 import math
 import os
@@ -918,12 +919,18 @@ def _is_profile_launch_gateway(profile: str, base_url: str, helper: str) -> bool
     """Whether the profile's workspace setup recorded exactly this gateway and command.
 
     A configured workspace launches with its recorded auth command, not the
-    generated one. It names the same workspace identity, so it is not an override.
+    generated one. The setup is recorded per workspace, not per profile, so the
+    command is accepted only when it names this profile and no other.
     """
     launch_env = _profile_launch_env(profile)
-    return helper == launch_env.get(
+    if helper != launch_env.get(
         "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"
-    ) and base_url == launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL")
+    ) or base_url != launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"):
+        return False
+    words = shlex.split(helper)
+    named = [word.removeprefix("--profile=") for word in words if word.startswith("--profile=")]
+    named += [value for flag, value in itertools.pairwise(words) if flag == "--profile"]
+    return named == [profile]
 
 
 def resolve_claude_model_access(
