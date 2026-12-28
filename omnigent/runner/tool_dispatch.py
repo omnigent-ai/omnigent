@@ -2002,6 +2002,8 @@ async def _patch_subagent_label(
     try:
         resp = await server_client.patch(
             f"{_session_url(child_session_id)}",
+            # No caller reads the snapshot, so skip its spawn-tree usage read.
+            params={"include_usage": "false"},
             json={"labels": {key: value}},
             timeout=30.0,
         )
@@ -3719,53 +3721,82 @@ async def _execute_session_message(
             entry.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES and entry.delivered
         )
 
-    opened: _SubagentWorkEntry | str | None = None
+    # The dispatch this send opened or joined while another message's send is unanswered.
+    held: _SubagentWorkEntry | None = None
     if (
         child_id is not None
         and conversation_id is not None
         and parent is not None
         and parent.parent_id == conversation_id
         and server_client is not None
-        and opens(_subagent_work.get_subagent_work(child_id))
     ):
-        created_by = await _session_turn_actor(
-            server_client=server_client, conversation_id=conversation_id
-        )
-        # Held across the check and the registration, as a steer's is; never the post.
-        async with _subagent_work.in_flight_send_lock(child_id):
-            current = _subagent_work.get_subagent_work(child_id)
-            if opens(current):
-                opened = await _open_child_dispatch(
-                    child_id,
-                    server_client=server_client,
-                    parent_session_id=conversation_id,
-                    agent=parent.tool,
-                    title=parent.session_name,
-                    display_title=parent.title,
-                    wrapper_label=current.wrapper_label if current is not None else None,
-                    created_by=created_by,
-                    publish_event=publish_event,
-                    # A reported, unsettled start: the child is mid-turn with no live dispatch.
-                    running=child_id in _subagent_work._children_reporting_start,
-                )
-        if isinstance(opened, str):
-            _logger.warning(
-                "sys_session_message to child %s opened no dispatch (stamp failed: %s); "
-                "its next turn will not report back",
-                child_id,
-                opened,
+        if opens(_subagent_work.get_subagent_work(child_id)):
+            created_by = await _session_turn_actor(
+                server_client=server_client, conversation_id=conversation_id
             )
+            # Held across the check and the registration, as a steer's is; never the post.
+            async with _subagent_work.in_flight_send_lock(child_id):
+                current = _subagent_work.get_subagent_work(child_id)
+                if opens(current):
+                    wrapper_label = current.wrapper_label if current is not None else None
+                    if current is None:
+                        # A drained result leaves no entry; read the wrapper a hard-stop needs.
+                        with contextlib.suppress(httpx.HTTPError, ValueError):
+                            snap = await _get_session_metadata(
+                                server_client, child_id, timeout=10.0
+                            )
+                            payload = _string_object_dict(snap.json()) if snap.is_success else None
+                            if payload is not None:
+                                wrapper_label = _session_wrapper_label(payload)
+                    opened = await _open_child_dispatch(
+                        child_id,
+                        server_client=server_client,
+                        parent_session_id=conversation_id,
+                        agent=parent.tool,
+                        title=parent.session_name,
+                        display_title=parent.title,
+                        wrapper_label=wrapper_label,
+                        created_by=created_by,
+                        publish_event=publish_event,
+                        # A reported, unsettled start: the child is mid-turn with no live dispatch.
+                        running=child_id in _subagent_work._children_reporting_start,
+                    )
+                    if isinstance(opened, str):
+                        _logger.warning(
+                            "sys_session_message to child %s opened no dispatch "
+                            "(stamp failed: %s); its next turn will not report back",
+                            child_id,
+                            opened,
+                        )
+                    else:
+                        held = opened
+        current = _subagent_work.get_subagent_work(child_id)
+        if held is None and current is not None and current.unconfirmed_message_sends:
+            held = current
+        if held is not None:
+            held.unconfirmed_message_sends += 1
     output = await execute_message_tool(args, server_client, conversation_id)
-    if child_id is None or server_client is None or opened is None or isinstance(opened, str):
+    if child_id is None or server_client is None or held is None:
         return output
     try:
         refused = json.loads(output).get("delivery") == "refused"
     except (ValueError, AttributeError):
         refused = False
-    if refused:
-        # Nothing was queued, so no turn will settle this dispatch.
-        _subagent_work.unregister_subagent_work(child_id, work_id=opened.work_id)
-        await _record_subagent_receipt(server_client, child_id, opened.work_id)
+    if not refused:
+        # This send may have started the turn, so no later refusal drops the dispatch.
+        held.unconfirmed_message_sends = 0
+        return output
+    if held.unconfirmed_message_sends == 0:
+        return output
+    held.unconfirmed_message_sends -= 1
+    if held.unconfirmed_message_sends:
+        return output
+    if held.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES and not held.delivered:
+        # The turn it joined finished first; recovery still delivers that result.
+        return output
+    # No send to it was queued, so no turn will settle this dispatch.
+    _subagent_work.unregister_subagent_work(child_id, work_id=held.work_id)
+    await _record_subagent_receipt(server_client, child_id, held.work_id)
     return output
 
 

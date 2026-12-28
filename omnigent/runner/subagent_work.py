@@ -232,6 +232,9 @@ class _SubagentWorkEntry:
     :param awaiting_child_start_since: Unix timestamp when runner delivery
         finalization first recorded a validated native receipt, or ``None``
         when no turn-start report is awaited.
+    :param unconfirmed_message_sends: ``sys_session_message`` sends that opened or
+        joined this dispatch and are still unanswered; reset to 0 once one may have
+        been queued. A refusal drops the dispatch only when it was the last one.
     """
 
     parent_session_id: str
@@ -253,6 +256,7 @@ class _SubagentWorkEntry:
     child_start_response_id: str | None = None
     awaiting_child_start_since: float | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    unconfirmed_message_sends: int = 0
 
 
 @dataclasses.dataclass(frozen=True)

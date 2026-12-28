@@ -1572,7 +1572,10 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         :param parent_id: Parent session whose ``/events`` POSTs to capture.
         """
         super().__init__(parent_id)
-        self.patched: list[str] = []
+        self.patched: list[tuple[str, Any]] = []
+        # When set, the next message waits for it and is then refused.
+        self.refuse_after: asyncio.Event | None = None
+        self.refusal_held = asyncio.Event()
 
     async def post(self, url: str, **kwargs: Any) -> Any:
         """Queue a message to another session, else record wakes like the base.
@@ -1582,17 +1585,22 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         :returns: A queued acknowledgement for another session, else the base response.
         """
         if url.endswith("/events") and url != self._parent_events_path:
+            release, self.refuse_after = self.refuse_after, None
+            if release is not None:
+                self.refusal_held.set()
+                await release.wait()
+                return httpx.Response(400, json={"error": {"message": "Not accepted."}})
             return httpx.Response(202, json={"queued": True})
         return await super().post(url, **kwargs)
 
     async def patch(self, url: str, **kwargs: Any) -> Any:
-        """Record a label write's path, then answer like the base.
+        """Record a label write's path and query, then answer like the base.
 
-        :param url: Request URL, e.g. ``"/v1/sessions/<id>/labels"``.
+        :param url: Request URL, e.g. ``"/v1/sessions/<id>"``.
         :param kwargs: Request kwargs.
         :returns: The base response.
         """
-        self.patched.append(url)
+        self.patched.append((url, kwargs.get("params")))
         return await super().patch(url, **kwargs)
 
 
@@ -1604,6 +1612,8 @@ class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
         "message-to-own-child",
         "message-to-busy-child",
         "message-to-undelivered-child",
+        "message-beside-refused-message",
+        "refused-message-to-busy-child",
     ],
 )
 async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
@@ -1622,6 +1632,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     the parent's child opens no dispatch. A message while another sender's turn runs
     in the child lets that turn settle the dispatch, which the launch reaper leaves,
     and one after a finished turn whose result is not yet in the inbox keeps that result.
+    A message that joins another message's dispatch keeps it when that one is refused,
+    and a refused message leaves a result its dispatch's turn already finished with.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
@@ -1631,6 +1643,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     server_client = _MessageAckingWakeRecordingServerClient(parent_id)
     gate = asyncio.Event()
+    refusal_release = asyncio.Event()
     harness_client = _BlockingHarnessClient(
         [
             _sse({"type": "response.created", "response": {"id": "resp_wake_turn"}}),
@@ -1690,6 +1703,18 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
             await asyncio.wait_for(harness_client.post_seen.wait(), timeout=5.0)
             assert harness_client.posted_bodies, "parent wake turn must reach the harness"
 
+            async def finish_while_inbox_away() -> None:
+                # The child's turn finishes while the parent's inbox is away from here.
+                subagent_work._session_inboxes_ref.pop(parent_id)
+                held = await client.post(
+                    f"/v1/sessions/{first_child_id}/events",
+                    json={
+                        "type": "external_session_status",
+                        "data": {"status": "idle", "output": "SECOND_DONE"},
+                    },
+                )
+                assert held.status_code == 503, held.text
+
             if followup == "second-child":
                 subagent_work.register_subagent_work(
                     parent_session_id=parent_id,
@@ -1699,30 +1724,41 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                 )
             else:
                 if followup == "message-to-undelivered-child":
-                    # A continued turn finishes while the parent's inbox is away from here.
+                    # A continued turn's result is held for the parent.
                     subagent_work.register_subagent_work(
                         parent_session_id=parent_id,
                         child_session_id=first_child_id,
                         agent="codex",
                         title="initial",
                     )
-                    subagent_work._session_inboxes_ref.pop(parent_id)
-                    held = await client.post(
-                        f"/v1/sessions/{first_child_id}/events",
-                        json={
-                            "type": "external_session_status",
-                            "data": {"status": "idle", "output": "SECOND_DONE"},
-                        },
-                    )
-                    assert held.status_code == 503, held.text
-                if followup == "message-to-busy-child":
+                    await finish_while_inbox_away()
+                if followup in ("message-to-busy-child", "refused-message-to-busy-child"):
                     # Another sender's message already started the child's next turn.
                     running_resp = await client.post(
                         f"/v1/sessions/{first_child_id}/events",
                         json={"type": "external_session_status", "data": {"status": "running"}},
                     )
                     assert running_resp.status_code == 204, running_resp.text
-                for target in (other_id, first_child_id):
+                if followup in ("message-beside-refused-message", "refused-message-to-busy-child"):
+                    # Another message opens the dispatch and is still unanswered.
+                    server_client.refuse_after = refusal_release
+                    refused_send = asyncio.ensure_future(
+                        tool_dispatch.execute_tool(
+                            tool_name="sys_session_message",
+                            arguments=json.dumps(
+                                {"session_id": first_child_id, "message": "Wait."}
+                            ),
+                            server_client=server_client,  # type: ignore[arg-type]
+                            conversation_id=parent_id,
+                        )
+                    )
+                    await asyncio.wait_for(server_client.refusal_held.wait(), timeout=5.0)
+                targets = [other_id, first_child_id]
+                if followup == "refused-message-to-busy-child":
+                    # The turn it joined finishes before every message to the child is refused.
+                    await finish_while_inbox_away()
+                    targets.remove(first_child_id)
+                for target in targets:
                     sent = await tool_dispatch.execute_tool(
                         tool_name="sys_session_message",
                         arguments=json.dumps({"session_id": target, "message": "Continue."}),
@@ -1730,8 +1766,10 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         conversation_id=parent_id,
                     )
                     assert json.loads(sent) == {"queued": True}
+                if followup in ("message-beside-refused-message", "refused-message-to-busy-child"):
+                    refusal_release.set()
+                    assert json.loads(await refused_send)["delivery"] == "refused"
                 assert subagent_work.get_subagent_work(other_id) is None
-                assert not any(other_id in url for url in server_client.patched)
                 if followup == "message-to-busy-child":
                     reaped = subagent_work.reap_stalled_subagent_launches(
                         now=time.time() + 181.0,
@@ -1739,7 +1777,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                         mark_terminal=app.state.mark_subagent_terminal_and_wake,
                     )
                     assert reaped == []
-            if followup == "message-to-undelivered-child":
+            if followup in ("message-to-undelivered-child", "refused-message-to-busy-child"):
                 # The parent's inbox returns, and the result kept for it is handed over.
                 subagent_work._session_inboxes_ref[parent_id] = session_inbox
                 await app.state.recover_undrained_subagent_results(parent_id)
@@ -1756,6 +1794,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
             gate.set()
     finally:
         gate.set()
+        refusal_release.set()
         subagent_work.unregister_subagent_work(first_child_id)
         subagent_work.unregister_subagent_work(second_child_id)
         subagent_work.unregister_child_session(first_child_id)
@@ -1775,6 +1814,11 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     title = "followup" if followup == "second-child" else "initial"
     assert f"sub-agent codex/{title} finished (completed)" in followup_text
     assert "sys_read_inbox" in followup_text
+    # The only label write is a message's dispatch stamp, which skips the spawn-tree usage read.
+    stamped = followup not in ("second-child", "message-to-undelivered-child")
+    assert server_client.patched == (
+        [(f"/v1/sessions/{first_child_id}", {"include_usage": "false"})] if stamped else []
+    )
 
 
 class _PolicyAllowingWakeRecordingServerClient(_WakeRecordingServerClient):

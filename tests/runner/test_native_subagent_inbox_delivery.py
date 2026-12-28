@@ -1210,6 +1210,7 @@ async def test_recovered_pending_child_outlives_launch_timeout_and_delivers_orig
     await _cleanup_drained_subagent_work(payload, server_client=server)
     server.patch.assert_awaited_once_with(
         f"/v1/sessions/{CHILD_SESSION_ID}",
+        params={"include_usage": "false"},
         json={"labels": {subagent_work.SUBAGENT_DELIVERED_ID_LABEL_KEY: DISPATCH_ID}},
         timeout=30.0,
     )
