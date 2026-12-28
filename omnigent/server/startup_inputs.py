@@ -48,7 +48,7 @@ from omnigent.server.scheduled.telemetry import (
     start_fire_stage,
 )
 from omnigent.server.schemas import ErrorDetail, SessionEventInput, SessionStartupInput
-from omnigent.server.session_wake import start_session_wake
+from omnigent.server.session_wake import start_held_turn_wake
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
@@ -530,8 +530,8 @@ async def deliver_turn(
 
 
 def _wake_held_turn(app: Any, inputs: ManagedStartupInputs, conv: Conversation) -> None:
-    """Start a background wake for a turn held for its sleeping host, deduped per session."""
-    start_session_wake(
+    """Start a held turn's wake with a minimum gap between attempts for its session."""
+    start_held_turn_wake(
         conv,
         app.state,
         inputs.conversations,

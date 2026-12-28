@@ -430,8 +430,10 @@ from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
     STARTUP_LABEL,
     STARTUP_SETTLED_BY_LABEL,
+    ConversationHostChangedError,
     ConversationNotFoundError,
     NameAlreadyExistsError,
+    ProjectFence,
     muted_label_key,
     runner_seen_is_fresh,
 )
@@ -7533,12 +7535,14 @@ class _HostLaunchAttempt:
         `omnigent setup` ..."``; ``None`` when there was no error.
     :param acknowledged: Whether the host confirmed ``status="launched"``;
         timeout and lost-connection attempts remain unconfirmed.
+    :param host_binding_changed: Whether pinned admission observed a different host.
     """
 
     runner_id: str
     error_code: str | None = None
     error: str | None = None
     acknowledged: bool = False
+    host_binding_changed: bool = False
 
 
 async def _launch_runner_on_host(*args: Any, **kwargs: Any) -> _HostLaunchAttempt:
@@ -7765,6 +7769,7 @@ async def _launch_runner_on_host_impl(
     replace_move_claim: bool = False,
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
+    expected_host_id: str | None = None,
 ) -> _HostLaunchAttempt:
     """
     Ask a host to spawn a runner for a session and capture the result.
@@ -7813,6 +7818,13 @@ async def _launch_runner_on_host_impl(
                 error_code="session_not_found",
                 error="session was deleted while its relaunch was in flight",
             )
+        if expected_host_id is not None and fresh.host_id != expected_host_id:
+            return _HostLaunchAttempt(
+                runner_id=fresh.runner_id or "",
+                error_code="session_binding_changed",
+                error="the session's host changed before runner launch",
+                host_binding_changed=True,
+            )
         from omnigent.server.managed_hosts import is_move_claim
 
         if is_move_claim(fresh.runner_id) and not replace_move_claim:
@@ -7850,6 +7862,7 @@ async def _launch_runner_on_host_impl(
             replace_move_claim=replace_move_claim,
             recovery=recovery,
             recovery_allowed=recovery_allowed,
+            **({"expected_host_id": expected_host_id} if expected_host_id is not None else {}),
         )
         # Re-insert so the plain dict's insertion order is newest-last, then
         # evict from the front once past the cap.
@@ -7917,6 +7930,7 @@ async def _launch_runner_on_host_locked(
     replace_move_claim: bool = False,
     recovery: SessionRecovery | None = None,
     recovery_allowed: Callable[[], bool] | None = None,
+    expected_host_id: str | None = None,
 ) -> _HostLaunchAttempt:
     """The launch round-trip proper; runs under the conversation's lock."""
     from dataclasses import replace
@@ -7957,20 +7971,35 @@ async def _launch_runner_on_host_locked(
             )
         recovery = launching
     try:
-        # Only while the runner is still the one this launch read, so a claim a
-        # move took meanwhile isn't overwritten. The host may have changed: an
-        # admitted launch still goes ahead after its host is revoked.
+        # Do not overwrite a newer runner claim. A host constraint also survives
+        # admission; unconstrained launches may outlive host revocation.
+        binding_options: dict[str, Any] = (
+            {"expected_binding": conv}
+            if expected_host_id is not None
+            else {"expected_runner": conv}
+        )
         bound_conv = await asyncio.to_thread(
             conversation_store.replace_runner_id,
             conv.id,
             new_runner_id,
-            expected_runner=conv,
+            **binding_options,
         )
-    except ValueError:
+    except ConversationNotFoundError:
+        if expected_host_id is None:
+            raise
+        return _HostLaunchAttempt(
+            runner_id=conv.runner_id or "",
+            error_code="session_not_found",
+            error="session was deleted before its runner could start",
+        )
+    except ValueError as exc:
         return _HostLaunchAttempt(
             runner_id=conv.runner_id or "",
             error_code="session_binding_changed",
             error="the session's host or runner changed before the runner could start",
+            host_binding_changed=(
+                expected_host_id is not None and isinstance(exc, ConversationHostChangedError)
+            ),
         )
     _notify_runner_rebound(conv.id)
     if recovery:
@@ -8151,6 +8180,10 @@ class _ManagedLaunchSuperseded(Exception):
     """The session was rebound or its launch withdrawn during provisioning."""
 
 
+class _ManagedHostBindingSuperseded(_ManagedLaunchSuperseded):
+    """A host pin lost its binding while the replacement sandbox was provisioning."""
+
+
 def _role_launch_withdrawn(conv: Conversation) -> bool:
     """A role restart withdrew this launch under the binding lock."""
     return (
@@ -8170,6 +8203,7 @@ def _persist_managed_binding(
     relaunch_host: Host | None = None,
     held_runner_id: str | None = None,
     reused_session: Conversation | None = None,
+    expected_host_id: str | None = None,
 ) -> Conversation:
     """Bind and check withdrawal on the resulting row, including during shutdown."""
     if reused_session is not None:
@@ -8193,34 +8227,42 @@ def _persist_managed_binding(
     snapshot = sandbox_profile or (
         sandbox_profiles.get_session_snapshot(session_id) if sandbox_profiles is not None else None
     )
-    if snapshot is None and held_runner_id is not None:
-        try:
+    host_binding_options: dict[str, Any] = (
+        {"expected_host_id": expected_host_id} if expected_host_id is not None else {}
+    )
+    conv: Conversation | None = None
+    try:
+        if snapshot is None and held_runner_id is not None:
             conv = conversation_store.set_host_id(
                 session_id,
                 managed.host_id,
                 managed.workspace,
                 expected_runner_id=held_runner_id,
+                **host_binding_options,
             )
-        except ValueError as exc:
-            raise _ManagedLaunchSuperseded from exc
-    elif snapshot is None:
-        conv = conversation_store.set_host_id(session_id, managed.host_id, managed.workspace)
-    else:
-        try:
+        elif snapshot is None:
+            conv = conversation_store.set_host_id(
+                session_id, managed.host_id, managed.workspace, **host_binding_options
+            )
+        else:
             conversation_store.bind_profiled_host(
                 session_id,
                 managed.host_id,
                 managed.workspace,
                 snapshot,
                 expected_runner_id=held_runner_id,
+                **host_binding_options,
             )
-        except ValueError as exc:
-            if held_runner_id is None:
-                raise
-            raise _ManagedLaunchSuperseded from exc
+    except ConversationHostChangedError as exc:
+        raise _ManagedHostBindingSuperseded from exc
+    except ValueError as exc:
+        if held_runner_id is None:
+            raise
+        raise _ManagedLaunchSuperseded from exc
+    if snapshot is not None:
         conv = conversation_store.get_conversation(session_id)
-        if conv is None:
-            raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
+    if conv is None:
+        raise ConversationNotFoundError(f"conversation {session_id!r} does not exist")
     if relaunch_host is None and held_runner_id is None and _role_launch_withdrawn(conv):
         raise _ManagedLaunchSuperseded
     return _drop_claude_launch_args_from_another_host(conversation_store, conv)
@@ -11296,6 +11338,7 @@ def _build_policy_engine_from_spec_impl(
     automation_factory: Any = None,
     automation_owner: str | None = None,
     automation_task: Any = None,
+    automation_project: Any = None,
     automation_delete_review: bool = False,
 ) -> PolicyEngine:
     """Build an engine for *spec*, reusing a conversation row when held.
@@ -11326,6 +11369,7 @@ def _build_policy_engine_from_spec_impl(
         automation_factory=automation_factory,
         automation_owner=automation_owner,
         automation_task=automation_task,
+        automation_project=automation_project,
         automation_delete_review=automation_delete_review,
     )
 
@@ -13046,6 +13090,7 @@ def _persist_stored_session_bundle(
     inference_model: str | None = None,
     git_branch: str | None = None,
     created_by: str | None = None,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist database rows for a bundle already written to artifacts.
@@ -13076,6 +13121,9 @@ def _persist_stored_session_bundle(
         inference_kwargs["inference_snapshot"] = inference_snapshot
     if inference_model is not None:
         inference_kwargs["model_override"] = inference_model
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         created = conversation_store.create_session_with_agent(
             agent_id=agent_id,
@@ -13091,6 +13139,7 @@ def _persist_stored_session_bundle(
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
             project_id=metadata.project_id,
+            **fence_options,
             host_id=metadata.host_id,
             created_by=created_by,
             **inference_kwargs,
@@ -13146,6 +13195,7 @@ def _persist_session_for_uploaded_agent(
     inference_snapshot: dict[str, Any] | None = None,
     inference_model: str | None = None,
     git_branch: str | None = None,
+    fence_project: ProjectFence = False,
 ) -> CreatedSessionResponse:
     """
     Persist a top-level session bound to the agent row of an earlier, identical upload.
@@ -13161,6 +13211,9 @@ def _persist_session_for_uploaded_agent(
     :raises SQLAlchemyError: If the database transaction fails for
         any non-integrity reason.
     """
+    from omnigent.stores.conversation_store import ProjectFenceOptions
+
+    fence_options: ProjectFenceOptions = {"fence_project": fence_project} if fence_project else {}
     try:
         conversation = conversation_store.create_conversation(
             agent_id=agent.id,
@@ -13171,6 +13224,7 @@ def _persist_session_for_uploaded_agent(
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
             project_id=metadata.project_id,
+            **fence_options,
             inference_snapshot=inference_snapshot,
             labels=metadata.labels,
             reasoning_effort=metadata.reasoning_effort,

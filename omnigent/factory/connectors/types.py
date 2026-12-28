@@ -83,6 +83,8 @@ class SourceOccurrence:
         return (
             self.provider,
             self.provider_instance,
+            # A GitHub number is unique only within its repository.
+            *((self.source_id,) if self.provider == "github" else ()),
             self.item_id,
             self.event,
             self.occurrence_id,
@@ -103,7 +105,7 @@ class CheckpointState(Enum):
 
 
 #: Why a page left a hole in the source's history that retrying can't fill.
-COVERAGE_GAP_REASONS = frozenset({"cursor_expired", "late_occurrence"})
+COVERAGE_GAP_REASONS = frozenset({"cursor_expired", "late_occurrence", "oversized_occurrence"})
 #: Why a page must be fetched again before its checkpoint can advance.
 RETRY_REASONS = frozenset({"delayed_indexing", "rate_limited", "provider_unavailable"})
 

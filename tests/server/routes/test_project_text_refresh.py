@@ -18,7 +18,8 @@ import pytest
 import pytest_asyncio
 
 from omnigent.db.utils import generate_agent_id
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.beta.memory import ProjectMemory
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, api_identity_id
 from omnigent.factory.instructions import FactoryInstructionsProvider
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.runtime import get_artifact_store
@@ -232,17 +233,30 @@ async def test_a_mandate_edit_pushes_the_latest_text_once_to_each_live_session_o
     requests: list[httpx.Request] = []
     _attach_runner(app, requests, capabilities=[CAP_PROJECT_INSTRUCTION_REFRESH])
     project_id = await _project(client, db_uri)
-    first = _live_session(db_uri, project_id)
-    second = _live_session(db_uri, project_id)
+    # Role sessions also carry the shared memory index, read once for the whole pass, and
+    # their checkpoint, which each session reads afresh.
+    app.state.factory.start_beta_hooks()
+    checkpoint = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
+    ProjectMemory(app.state.factory.beta, project_id).write(checkpoint, "Resume the review.")
+    first = _live_session(db_uri, project_id, identity_id=LEAD_IDENTITY_UUID)
+    second = _live_session(db_uri, project_id, identity_id=LEAD_IDENTITY_UUID)
     elsewhere = _live_session(db_uri, await _project(client, db_uri))
     for session_id in (first, second):
         await _initialize(app, db_uri, session_id)
     requests.clear()
 
-    await _edit_mandate(client, project_id, "Ship weekly.")
+    with recorded_statements(db_uri) as statements:
+        await _edit_mandate(client, project_id, "Ship weekly.")
+    docs = [sql for sql in statements if "FROM beta_factory_docs" in sql]
+    # The first session takes its checkpoint from its index page; the second reads it by key.
+    assert sum("ORDER BY beta_factory_docs.doc_key" in sql for sql in docs) == 1
+    assert sum("ORDER BY" not in sql for sql in docs) == 1
     pushed = _pushed(requests)
     assert sorted(session_id for session_id, _ in pushed) == sorted([first, second])
-    assert all("Ship weekly." in text for _, text in pushed)
+    assert all(
+        "Ship weekly." in text and "memory index" in text and "Resume the review." in text
+        for _, text in pushed
+    )
 
     await _edit_mandate(client, project_id, "Ship daily.")
     pushed = _pushed(requests)

@@ -25,6 +25,36 @@ PROFILE = {
 }
 
 
+@pytest.mark.parametrize("profiled", [False, True], ids=["ordinary", "profiled"])
+def test_binding_host_compare_precedes_profile_work_even_for_unregistered_hosts(store, profiled):
+    """A stale host pin must refuse even when profile affinity would allow rebinding."""
+    from uuid import uuid4
+
+    from tests._helpers.statements import recorded_statements
+
+    previous, replacement = uuid4().hex, uuid4().hex
+    conv = store.create_conversation(host_id=previous, workspace="/previous")
+
+    def bind(expected):
+        if profiled:
+            return store.bind_profiled_host(
+                conv.id, replacement, "/replacement", PROFILE, expected_host_id=expected
+            )
+        return store.set_host_id(conv.id, replacement, "/replacement", expected_host_id=expected)
+
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        with pytest.raises(ValueError, match="binding changed"):
+            bind(replacement)
+    assert store.get_conversation(conv.id) == conv
+    assert not any("conversation_labels" in sql for sql in statements)
+    bind(previous)
+    bound = store.get_conversation(conv.id)
+    assert (bound.host_id, bound.workspace) == (replacement, "/replacement")
+    assert SandboxProfileStore(store).get_session_snapshot(conv.id) == (
+        PROFILE if profiled else None
+    )
+
+
 def _seed_host_history(store, host_id: str, count: int) -> None:
     from uuid import uuid4
 

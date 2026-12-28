@@ -566,9 +566,6 @@ class FactoryRuntime:
         self.slack_manager_session_problem: (
             Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
         ) = None
-        self.slack_manager_mutation_problem: (
-            Callable[[ScheduledTask, tuple[str, str], str], str | None] | None
-        ) = None
         self.slack_manager_preflight: Callable[..., str | None] | None = None
         # Reads a watcher's first-start marker on its link, or updates it while it holds.
         self.slack_manager_first_start: Callable[..., bool] | None = None
@@ -2100,8 +2097,10 @@ class FactoryRuntime:
         )
         for key in known:
             wanted.pop(key)
-        for chunk in batched(wanted, MAX_LEVELS_BATCH):
-            projects.update(self._project_store.get_for_access(chunk))
+        from omnigent.server.session_sharing import session_policy_projects
+
+        # Within one access check, reuse the policy's row; project_active reads the flag live.
+        projects.update(session_policy_projects(self._project_store, list(wanted)))
         return {
             **known,
             **{key: project for key, project in projects.items() if self.project_active(project)},
