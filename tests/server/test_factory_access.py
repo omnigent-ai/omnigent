@@ -524,11 +524,11 @@ async def test_an_access_check_shares_one_connection_only_for_a_caller_with_fact
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner_on", [True, False], ids=["owner-on", "owner-off"])
-async def test_one_access_check_shares_its_project_row_only_while_the_owner_has_factory(
+async def test_one_access_check_reads_its_project_row_once_whatever_the_owners_flag(
     runtime_init: None, db_uri: str, tmp_path: Path, owner_on: bool
 ) -> None:
     """Bob's stale grant costs the policy a project read; his project level reuses that row
-    only while Alice has Factory on. With the gate on and her flag off, main's read still runs."""
+    whether or not Alice has Factory on, and still reads her flag live."""
     app, _ = _app(db_uri, tmp_path, _factory_for({ALICE} if owner_on else set()))
     async with _client(app) as client:
         session_id, _ = await _seed(db_uri, client, opted_in=True, level=LEVEL_READ)
@@ -540,7 +540,7 @@ async def test_one_access_check_shares_its_project_row_only_while_the_owner_has_
             BOB, session_id, LEVEL_READ, permissions, conversations
         )
     assert access.level == LEVEL_READ
-    assert sum("FROM projects" in sql for _, sql in statements) == (1 if owner_on else 2)
+    assert sum("FROM projects" in sql for _, sql in statements) == 1
     app.state.factory.close()
 
 

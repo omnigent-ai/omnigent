@@ -135,16 +135,9 @@ def project_uses_factory(project: Project) -> bool:
 
 
 def session_policy_projects(
-    projects: ProjectStore,
-    project_ids: Sequence[str],
-    *,
-    reuse: Callable[[Project], bool] | None = None,
+    projects: ProjectStore, project_ids: Sequence[str]
 ) -> dict[str, Project]:
-    """Read bounded project candidates once in the current scope, remembering misses.
-
-    :param reuse: For the runtime's reads: keep and reuse only rows it accepts, and read
-        misses again, so every other read runs as on main.
-    """
+    """Read bounded project candidates once in the current scope, remembering misses."""
     reads = _project_policy_reads.get()
     with reads.lock if reads is not None else nullcontext():
         wanted = dict.fromkeys(project_ids)
@@ -154,8 +147,6 @@ def session_policy_projects(
                 key = (projects.storage_location, current_workspace_id(), project_id)
                 if key in reads.projects:
                     project = reads.projects[key]
-                    if reuse is not None and (project is None or not reuse(project)):
-                        continue
                     if project is not None:
                         known[project_id] = project
                     wanted.pop(project_id)
@@ -164,10 +155,8 @@ def session_policy_projects(
             known.update(found)
             if reads is not None:
                 for project_id in chunk:
-                    project = found.get(project_id)
-                    if reuse is None or (project is not None and reuse(project)):
-                        key = (projects.storage_location, current_workspace_id(), project_id)
-                        reads.projects[key] = project
+                    key = (projects.storage_location, current_workspace_id(), project_id)
+                    reads.projects[key] = found.get(project_id)
         return known
 
 

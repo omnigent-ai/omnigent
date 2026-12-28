@@ -2099,14 +2099,8 @@ class FactoryRuntime:
             wanted.pop(key)
         from omnigent.server.session_sharing import session_policy_projects
 
-        # Within one access check, reuse the policy's row only while its owner has Factory on.
-        projects.update(
-            session_policy_projects(
-                self._project_store,
-                list(wanted),
-                reuse=lambda project: self.enabled_for(project.user_id),
-            )
-        )
+        # Within one access check, reuse the policy's row; project_active reads the flag live.
+        projects.update(session_policy_projects(self._project_store, list(wanted)))
         return {
             **known,
             **{key: project for key, project in projects.items() if self.project_active(project)},
