@@ -1563,8 +1563,43 @@ async def test_delete_session_clears_pending_subagent_wake() -> None:
     assert "sub-agent worker/after-delete finished (completed)" in followup_text
 
 
+class _MessageAckingWakeRecordingServerClient(_WakeRecordingServerClient):
+    """Acknowledges peer messages as queued and records label writes, else records wakes."""
+
+    def __init__(self, parent_id: str) -> None:
+        """
+        :param parent_id: Parent session whose ``/events`` POSTs to capture.
+        """
+        super().__init__(parent_id)
+        self.patched: list[str] = []
+
+    async def post(self, url: str, **kwargs: Any) -> Any:
+        """Queue a message to another session, else record wakes like the base.
+
+        :param url: Request URL, e.g. ``"/v1/sessions/<id>/events"``.
+        :param kwargs: Request kwargs.
+        :returns: A queued acknowledgement for another session, else the base response.
+        """
+        if url.endswith("/events") and url != self._parent_events_path:
+            return httpx.Response(202, json={"queued": True})
+        return await super().post(url, **kwargs)
+
+    async def patch(self, url: str, **kwargs: Any) -> Any:
+        """Record a label write's path, then answer like the base.
+
+        :param url: Request URL, e.g. ``"/v1/sessions/<id>/labels"``.
+        :param kwargs: Request kwargs.
+        :returns: The base response.
+        """
+        self.patched.append(url)
+        return await super().patch(url, **kwargs)
+
+
 @pytest.mark.asyncio
-async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake() -> None:
+@pytest.mark.parametrize("followup", ["second-child", "message-to-own-child"])
+async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
+    followup: str,
+) -> None:
     """
     A child finishing during the parent's wake turn posts the next wake.
 
@@ -1572,14 +1607,18 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake()
     the parent starts processing that wake notice, the debounce must be
     considered consumed. A second child completion that lands while the parent
     turn is still active should therefore enqueue a follow-up wake rather than
-    leaving the result stranded until a human sends another message.
+    leaving the result stranded until a human sends another message. The second
+    completion is another child's, or the same child's next turn after the parent
+    continued it with ``sys_session_message``; a message to a session that is not
+    the parent's child opens no dispatch.
     """
 
     parent_id = "44026e683bcf8dd047e509d974196bf9"
     first_child_id = "1a9cf84a190d53d5e9b6ec4e9c534f31"
     second_child_id = "e3099fa95ced5bb8786b79a131429c78"
+    other_id = "5c1d0e2f3a4b5c6d7e8f9a0b1c2d3e4f"
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-    server_client = _WakeRecordingServerClient(parent_id)
+    server_client = _MessageAckingWakeRecordingServerClient(parent_id)
     gate = asyncio.Event()
     harness_client = _BlockingHarnessClient(
         [
@@ -1595,12 +1634,21 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake()
     )
 
     subagent_work._session_inboxes_ref[parent_id] = session_inbox
+    # As sys_session_create and its first send leave a child.
+    subagent_work.register_child_session(
+        first_child_id,
+        parent_session_id=parent_id,
+        title="initial",
+        tool="codex",
+        session_name="initial",
+    )
     subagent_work.register_subagent_work(
         parent_session_id=parent_id,
         child_session_id=first_child_id,
         agent="codex",
         title="initial",
     )
+    finished_child_id = second_child_id if followup == "second-child" else first_child_id
 
     try:
         async with _runner_client(app) as client:
@@ -1631,14 +1679,26 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake()
             await asyncio.wait_for(harness_client.post_seen.wait(), timeout=5.0)
             assert harness_client.posted_bodies, "parent wake turn must reach the harness"
 
-            subagent_work.register_subagent_work(
-                parent_session_id=parent_id,
-                child_session_id=second_child_id,
-                agent="codex",
-                title="followup",
-            )
+            if followup == "second-child":
+                subagent_work.register_subagent_work(
+                    parent_session_id=parent_id,
+                    child_session_id=second_child_id,
+                    agent="codex",
+                    title="followup",
+                )
+            else:
+                for target in (other_id, first_child_id):
+                    sent = await tool_dispatch.execute_tool(
+                        tool_name="sys_session_message",
+                        arguments=json.dumps({"session_id": target, "message": "Continue."}),
+                        server_client=server_client,  # type: ignore[arg-type]
+                        conversation_id=parent_id,
+                    )
+                    assert json.loads(sent) == {"queued": True}
+                assert subagent_work.get_subagent_work(other_id) is None
+                assert not any(other_id in url for url in server_client.patched)
             second_resp = await client.post(
-                f"/v1/sessions/{second_child_id}/events",
+                f"/v1/sessions/{finished_child_id}/events",
                 json={
                     "type": "external_session_status",
                     "data": {"status": "idle", "output": "SECOND_DONE"},
@@ -1651,6 +1711,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake()
         gate.set()
         subagent_work.unregister_subagent_work(first_child_id)
         subagent_work.unregister_subagent_work(second_child_id)
+        subagent_work.unregister_child_session(first_child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 
     assert session_inbox.qsize() == 2, (
@@ -1661,7 +1722,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake()
         f"{len(server_client.wake_posts)} wake posts."
     )
     followup_text = server_client.wake_posts[1]["data"]["content"][0]["text"]
-    assert "sub-agent codex/followup finished (completed)" in followup_text
+    title = "followup" if followup == "second-child" else "initial"
+    assert f"sub-agent codex/{title} finished (completed)" in followup_text
     assert "sys_read_inbox" in followup_text
 
 

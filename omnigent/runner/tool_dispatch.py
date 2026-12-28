@@ -52,6 +52,7 @@ if TYPE_CHECKING:
     from omnigent.inner.os_env import OSEnvironment
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.resource_registry import SessionResourceRegistry, ToolEnvironmentLease
+    from omnigent.runner.subagent_work import _SubagentWorkEntry
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
     from omnigent.spec.types import AgentSpec, SkillSpec
     from omnigent.terminals.registry import TerminalRegistry
@@ -3624,6 +3625,122 @@ async def _execute_subagent_tool(
     )
 
 
+async def _open_child_dispatch(
+    child_session_id: str,
+    *,
+    server_client: httpx.AsyncClient,
+    parent_session_id: str,
+    agent: str,
+    title: str,
+    display_title: str,
+    wrapper_label: str | None,
+    created_by: str | None,
+    publish_event: Callable[[str, _JsonObject], None] | None,
+) -> _SubagentWorkEntry | str:
+    """
+    Stamp and register a fresh dispatch on an idle direct child, before its message posts.
+
+    The child's next turn completion then reaches the parent's inbox and wakes it.
+
+    :returns: The registered work entry, or the stamp error when nothing was registered.
+    """
+    from omnigent.runner import subagent_work as _subagent_work
+
+    work_id = _subagent_work.new_subagent_work_id()
+    stamp_error = await _patch_subagent_label(
+        server_client, child_session_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
+    )
+    if stamp_error is not None:
+        return stamp_error
+    _subagent_work.register_child_session(
+        child_session_id,
+        parent_session_id=parent_session_id,
+        title=display_title,
+        tool=agent,
+        session_name=title,
+    )
+    entry = _subagent_work.register_subagent_work(
+        parent_session_id=parent_session_id,
+        child_session_id=child_session_id,
+        agent=agent,
+        title=title,
+        wrapper_label=wrapper_label,
+        created_by=created_by,
+        work_id=work_id,
+    )
+    _publish_child_launching_update(
+        parent_session_id=parent_session_id,
+        child_session_id=child_session_id,
+        title=display_title,
+        tool=agent,
+        session_name=title,
+        publish_event=publish_event,
+    )
+    return entry
+
+
+async def _execute_session_message(
+    args: _JsonObject,
+    *,
+    server_client: httpx.AsyncClient | None,
+    conversation_id: str | None,
+    publish_event: Callable[[str, _JsonObject], None] | None,
+) -> str:
+    """
+    Send ``sys_session_message``; continuing the caller's own idle child opens a dispatch.
+
+    The dispatch makes the turn the message starts report back, as a by-id
+    ``sys_session_send`` does. Parentage is the runner's own child registry, so a
+    message to any other session reads nothing more, and delivery and the result
+    stay the peer message's.
+    """
+    from omnigent.runner import subagent_work as _subagent_work
+    from omnigent.runner.session_message import execute_message_tool
+    from omnigent.session_host import normalize_session_id
+
+    try:
+        child_id = normalize_session_id(args.get("session_id"))
+    except ValueError:
+        child_id = None
+    parent = _subagent_work._child_session_parents.get(child_id) if child_id else None
+    current = _subagent_work.get_subagent_work(child_id) if child_id else None
+    opened: _SubagentWorkEntry | str | None = None
+    if (
+        child_id is not None
+        and conversation_id is not None
+        and parent is not None
+        and parent.parent_id == conversation_id
+        and server_client is not None
+        # A launching or running dispatch already reports the turn this message joins.
+        and (current is None or current.status in _subagent_work._SUBAGENT_TERMINAL_STATUSES)
+    ):
+        opened = await _open_child_dispatch(
+            child_id,
+            server_client=server_client,
+            parent_session_id=conversation_id,
+            agent=parent.tool,
+            title=parent.session_name,
+            display_title=parent.title,
+            wrapper_label=current.wrapper_label if current is not None else None,
+            created_by=await _session_turn_actor(
+                server_client=server_client, conversation_id=conversation_id
+            ),
+            publish_event=publish_event,
+        )
+    output = await execute_message_tool(args, server_client, conversation_id)
+    if child_id is None or server_client is None or opened is None or isinstance(opened, str):
+        return output
+    try:
+        refused = json.loads(output).get("delivery") == "refused"
+    except (ValueError, AttributeError):
+        refused = False
+    if refused:
+        # Nothing was queued, so no turn will settle this dispatch.
+        _subagent_work.unregister_subagent_work(child_id, work_id=opened.work_id)
+        await _record_subagent_receipt(server_client, child_id, opened.work_id)
+    return output
+
+
 async def _send_to_existing_session(
     target_session_id: str,
     message: str,
@@ -3737,36 +3854,19 @@ async def _send_to_existing_session(
             wrapper_label=_session_wrapper_label(snap_data),
             created_by=created_by,
         )
-    work_id = _subagent_work.new_subagent_work_id()
-    stamp_error = await _patch_subagent_label(
-        server_client, target_session_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
-    )
-    if stamp_error is not None:
-        return f"Error: failed to record sub-agent dispatch: {stamp_error}"
-    _subagent_work.register_child_session(
+    opened = await _open_child_dispatch(
         target_session_id,
+        server_client=server_client,
         parent_session_id=conversation_id,
-        title=display_title or "",
-        tool=agent_label,
-        session_name=instance_title,
-    )
-    _subagent_work.register_subagent_work(
-        parent_session_id=conversation_id,
-        child_session_id=target_session_id,
         agent=agent_label,
         title=instance_title,
+        display_title=display_title or "",
         wrapper_label=_session_wrapper_label(snap_data),
         created_by=created_by,
-        work_id=work_id,
-    )
-    _publish_child_launching_update(
-        parent_session_id=conversation_id,
-        child_session_id=target_session_id,
-        title=display_title or "",
-        tool=agent_label,
-        session_name=instance_title,
         publish_event=publish_event,
     )
+    if isinstance(opened, str):
+        return f"Error: failed to record sub-agent dispatch: {opened}"
 
     try:
         msg_resp = await _post_child_message_event(
@@ -9533,9 +9633,12 @@ async def execute_tool(
         elif tool_name in _LIST_MODELS_TOOLS:
             output = await _execute_list_models_tool(agent_spec=agent_spec)
         elif tool_name == SysSessionMessageTool.name():
-            from omnigent.runner.session_message import execute_message_tool
-
-            output = await execute_message_tool(args, server_client, conversation_id)
+            output = await _execute_session_message(
+                args,
+                server_client=server_client,
+                conversation_id=conversation_id,
+                publish_event=publish_event,
+            )
         elif tool_name == SysSessionLinkPrTool.name():
             from omnigent.runner.session_link_pr import execute_link_pr_tool
 
