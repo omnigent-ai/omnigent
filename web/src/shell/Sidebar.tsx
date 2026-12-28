@@ -58,6 +58,7 @@ import {
   useSidebarSharedTeamSessions,
   useFactorySessionProjectFixed,
   useFactoryRoleSessionActionsHidden,
+  isCachedFactoryRoleCurrentSession,
   isFactorySessionSummary,
 } from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
@@ -4220,6 +4221,11 @@ function ConversationList({
         event.active.data.current?.canMoveProject === false
       )
         return;
+      if (
+        (action.kind === "pin" || action.kind === "unpin") &&
+        event.active.data.current?.canPin === false
+      )
+        return;
       if (action.kind === "move") {
         moveToProject.mutate({ id: dragged.id, project: action.project });
         // Unpin a pinned session so it actually drops into the folder instead of
@@ -8026,6 +8032,7 @@ function ConversationRowImpl({
       isPinned,
       canManage: isOwner && !familyIndented && !isIndentedSibling(conversation),
       canMoveProject: !isIndentedSibling(conversation) && !hasFixedFactoryProject(conversation),
+      canPin: !roleActionsHidden,
       canMoveNest: canMoveNest && nestMoves.canJoin,
       canDetachNest: canMoveNest && !!conversation.family,
       familyId: conversation.family?.id,
@@ -9997,6 +10004,7 @@ function BulkActionBar({
   onProjectAssigned?: (projectName: string) => void;
 }) {
   const hasFixedFactoryProject = useFactorySessionProjectFixed();
+  const factoryOn = useFactoryFeature();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const quickPick = useQuickPickPaletteEnabled();
@@ -10038,18 +10046,21 @@ function BulkActionBar({
   );
   const deleteSourceAutomations = useDeleteSourceAutomations();
 
-  const archivedSelected = useMemo(
-    () => ownedSelected.filter((c) => c.archived === true),
-    [ownedSelected],
+  // A role's current session offers no Archive, so archiving the selection leaves it out.
+  // Read from the cached rosters each render; nothing is fetched.
+  const archivableSelected = ownedSelected.filter(
+    (c) => !isCachedFactoryRoleCurrentSession(queryClient, c, factoryOn),
   );
-
-  const nonArchivedSelected = useMemo(
-    () => ownedSelected.filter((c) => c.archived !== true),
-    [ownedSelected],
-  );
+  const archivedSelected = archivableSelected.filter((c) => c.archived === true);
+  const nonArchivedSelected = archivableSelected.filter((c) => c.archived !== true);
 
   const allSelectedSameArchiveGroup =
-    ownedSelected.length > 0 && (archivedSelected.length === 0 || nonArchivedSelected.length === 0);
+    archivableSelected.length > 0 &&
+    (archivedSelected.length === 0 || nonArchivedSelected.length === 0);
+  // Owned rows that are all a role's current session leave nothing to archive.
+  const showArchive =
+    (ownedSelected.length === 0 || archivableSelected.length > 0) &&
+    !(allSelectedSameArchiveGroup && archivedSelected.length > 0);
 
   const count = selectedIds.size;
   const isBusy = bulkArchive.isPending || bulkDelete.isPending || bulkMove.isPending;
@@ -10211,7 +10222,8 @@ function BulkActionBar({
       unread: unreadSelected.length,
       flaggable: flaggableSelected.length,
       owned: ownedSelected.length,
-      ownedArchived: archivedSelected.length,
+      archivable: archivableSelected.length,
+      archivableArchived: archivedSelected.length,
       canMove: canMoveSelection,
       busy: isBusy,
     },
@@ -10290,7 +10302,7 @@ function BulkActionBar({
                 <TooltipContent side="bottom">Mark as unread</TooltipContent>
               </Tooltip>
             )}
-            {!(allSelectedSameArchiveGroup && archivedSelected.length > 0) && (
+            {showArchive && (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button

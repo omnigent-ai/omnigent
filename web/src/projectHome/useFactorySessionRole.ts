@@ -1,5 +1,6 @@
 import {
   type Query,
+  type QueryClient,
   replaceEqualDeep,
   queryOptions,
   useQueries,
@@ -48,27 +49,54 @@ export function useFactorySessionProjectFixed() {
   );
 }
 
+type RoleActionSession = Pick<Conversation, "id" | "project_id" | "labels">;
+
 /**
  * Whether to hide global Pin and Archive for *session* because it is a Factory role's
- * current session. Reads only a cached roster: once it names another active session,
- * this older one keeps both actions for cleanup.
+ * current session. Once its project's *roster* names another active session for the
+ * role, this older one keeps both actions for cleanup.
  */
-export function useFactoryRoleSessionActionsHidden(
-  session: Pick<Conversation, "id" | "project_id" | "labels"> | null | undefined,
+export function isFactoryRoleCurrentSession(
+  session: RoleActionSession | null | undefined,
+  roster: IdentityPage | undefined,
+  factoryOn: boolean,
 ): boolean {
-  const roleSession = useFactorySessionProjectFixed()(session);
-  const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim() ?? "";
-  const selectActiveSession = useCallback(
-    (page: IdentityPage) =>
-      page.data.find((role) => role.id === apiRoleId(identityId))?.active_session_id,
-    [identityId],
+  const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim();
+  if (!factoryOn || !session || !identityId) return false;
+  const activeSessionId = roster?.data.find(
+    (role) => role.id === apiRoleId(identityId),
+  )?.active_session_id;
+  return !activeSessionId || activeSessionId === session.id;
+}
+
+/** `isFactoryRoleCurrentSession` from the cached roster only; it never fetches. */
+export function isCachedFactoryRoleCurrentSession(
+  queryClient: QueryClient,
+  session: RoleActionSession,
+  factoryOn: boolean,
+): boolean {
+  const roster = queryClient.getQueryData<IdentityPage>(
+    factoryKeys.identities(session.project_id ?? ""),
   );
-  const { data: activeSessionId } = useQuery({
+  return isFactoryRoleCurrentSession(session, roster, factoryOn);
+}
+
+/** `isFactoryRoleCurrentSession` for one session, kept current as its cached roster changes. */
+export function useFactoryRoleSessionActionsHidden(
+  session: RoleActionSession | null | undefined,
+): boolean {
+  const factoryOn = useFactoryFeature();
+  const roleSession = factoryOn && isFactoryRoleSession(session);
+  const selectHidden = useCallback(
+    (roster: IdentityPage) => isFactoryRoleCurrentSession(session, roster, factoryOn),
+    [session, factoryOn],
+  );
+  const { data: hiddenByRoster } = useQuery({
     ...roleIdentities(roleSession ? (session?.project_id ?? "") : ""),
     enabled: false,
-    select: selectActiveSession,
+    select: selectHidden,
   });
-  return roleSession && (!activeSessionId || activeSessionId === session?.id);
+  return hiddenByRoster ?? isFactoryRoleCurrentSession(session, undefined, factoryOn);
 }
 
 /** Whether *session* is its Factory project's Lead, by its role label, while Factory is on. */

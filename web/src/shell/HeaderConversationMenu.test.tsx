@@ -208,7 +208,7 @@ it.each([
   { session: "an ordinary", shown: true },
   { session: "a replaced role's", roleLabel: "reviewer-role", active: "conv-2", shown: true },
   { session: "a Factory-off role's", roleLabel: "reviewer-role", factoryOff: true, shown: true },
-])("offers Pin and Archive on $session session: $shown", (row) => {
+])("offers Pin and Archive in the menu and ⌘K on $session session: $shown", (row) => {
   const { roleLabel, active, factoryOff = false, shown } = row;
   mocks.factoryAvailable = !factoryOff;
   const client = new QueryClient();
@@ -221,6 +221,11 @@ it.each([
   openMenu();
   expect(!!screen.queryByTestId("header-pin-conversation")).toBe(shown);
   expect(!!screen.queryByTestId("header-archive-conversation")).toBe(shown);
+  const paletteIds = Object.values(usePaletteCommandsStore.getState().groups).flatMap((group) =>
+    group.commands.map((command) => command.id),
+  );
+  expect(paletteIds.includes("open-session:conv-1:pin")).toBe(shown);
+  expect(paletteIds.includes("open-session:conv-1:archive")).toBe(shown);
 });
 
 it("restores a labelled session's project action when Factory turns off live", () => {
@@ -1110,6 +1115,23 @@ describe("HeaderConversationMenu desktop menu commands", () => {
     mocks.togglePinned.mockClear();
     act(() => sendCommand({ command: "toggle-pin-session", browserViewId: null }));
     expect(mocks.togglePinned).not.toHaveBeenCalled();
+  });
+
+  it("leaves Session → Pin and Archive disabled for a Factory role's current session", async () => {
+    mocks.factoryAvailable = true;
+    const labels = { "omnigent.project_identity_id": "reviewer-role" };
+    renderMenu({ conversation: { ...CONVERSATION, project_id: "project-1", labels } });
+    await waitFor(() =>
+      expect(setDesktopCommandState).toHaveBeenLastCalledWith(
+        expect.objectContaining({ commands: ["fork-session"] }),
+      ),
+    );
+    act(() => sendCommand({ command: "toggle-pin-session", browserViewId: null }));
+    act(() => sendCommand({ command: "archive-session", browserViewId: null }));
+    expect(mocks.togglePinned).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "No, archive only" })).not.toBeInTheDocument();
+    expect(mocks.archive).not.toHaveBeenCalled();
+    expect(mocks.toastError).not.toHaveBeenCalled();
   });
 
   it("disables Session → Pin while a pin write is pending", async () => {

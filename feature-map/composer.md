@@ -533,6 +533,12 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
 - `agent-pending-draft`: while a session's agent binding is still resolving
   ("Waiting for agents…"), the message box and its reply-quote text stay
   editable and selectable; only sending waits for the agent.
+- `access-lock`: a collaborator without edit access can't message the agent.
+  The message box is disabled and reads "You have read-only access to this
+  session" for a Viewer, or "You have comment-only access to this session" for a
+  Commenter, who can still comment on the session's files. Send and Interrupt
+  are unavailable, and Escape doesn't stop a running turn. A structural
+  read-only reason, such as a mirrored transcript, replaces either placeholder.
 - `browser-pointer-queue`: desktop Design-mode instructions (older shells) follow
   the same queue and always-steer preference, keeping their element screenshots.
   Annotate/Draw requests skip the queue: they wait in their own outbox, saved in
