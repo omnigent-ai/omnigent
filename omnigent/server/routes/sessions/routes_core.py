@@ -365,7 +365,6 @@ from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.session_sharing import (
     CONTINUATION_MAX_GRANTS,
     drop_disallowed_continuation_grants,
-    factory_projects,
     factory_session_policy_enabled,
     factory_session_policy_enabled_for,
     project_policy_read_scope,
@@ -497,6 +496,15 @@ def _project_levels(
     return project_session_levels(user_id, below)
 
 
+@dataclasses.dataclass
+class _ProjectAclReads:
+    """One list or watch operation's roots, misses and root access, shared by its checks."""
+
+    loaded: dict[str, Conversation | None] = dataclasses.field(default_factory=dict)
+    grants: dict[str, list[SessionPermission]] = dataclasses.field(default_factory=dict)
+    levels: dict[str, int | None] = dataclasses.field(default_factory=dict)
+
+
 def _shared_rows_in_factory_projects(
     user_id: str,
     conversations: Sequence[Conversation],
@@ -505,25 +513,20 @@ def _shared_rows_in_factory_projects(
     conversation_store: ConversationStore,
     loaded: dict[str, Conversation | None],
 ) -> bool:
-    """Whether a live Factory project could change a row *user_id*'s grant gives them.
-
-    That is any row short of root ownership, or a child whose own level is below its root's.
-    Reads only for such rows: their missing roots, then their projects, in bounded batches.
-    :param loaded: Rows already read, by id; the roots read here are added for reuse.
-    """
+    """Whether a live Factory project could change a row *user_id*'s grant gives them."""
 
     def reached(conv: Conversation) -> bool:
         own = _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), False)
         if own is None:
-            return False
+            # A child's root governs its access, so it can reach one without a grant of its own.
+            return conv.parent_conversation_id is not None
         # The root governs a child's access, so a child's own grant never owns it.
         root = (
             conv
             if conv.parent_conversation_id is None
             else loaded.get(conv.root_conversation_id or conv.parent_conversation_id)
         )
-        # A root off the page is read; one on it answers from the page's grants. Only owning
-        # both the root and the row leaves a live project nothing to change.
+        # Unread roots are read; owning both root and row leaves a live project nothing to change.
         return root is None or not (
             level_satisfies(
                 _permission_level_from_grants(user_id, perms_by_conv.get(root.id, []), False),
@@ -537,9 +540,8 @@ def _shared_rows_in_factory_projects(
         return False
     roots = session_access_roots(conversation_store, shared, loaded)
     return bool(
-        factory_projects(
-            permission_store.storage_location,
-            [root.project_id for root in roots.values() if root is not None and root.project_id],
+        permission_store.factory_projects(
+            [root.project_id for root in roots.values() if root is not None and root.project_id]
         )
     )
 
@@ -553,17 +555,17 @@ def _filter_project_session_grants(
     conversation_store: ConversationStore,
     *,
     follow_project_acl: bool,
-    loaded: dict[str, Conversation | None] | None = None,
+    reads: _ProjectAclReads,
 ) -> tuple[set[str], dict[str, int]]:
     """Resolve root policy once for a list/watch batch, then derive its inherited levels.
 
     :param follow_project_acl: Whether live Factory project ACLs apply; off, nothing is read.
-    :param loaded: Rows and roots this batch already read, by id, misses included.
+    :param reads: Rows, roots and root access this operation already read, misses included.
     :returns: The rows a live Factory project governs, and the levels projects give rows.
     """
     if user_is_admin or user_id is None or not follow_project_acl:
         return set(), _project_levels(user_id, conversations, perms_by_conv, user_is_admin)
-    roots = session_access_roots(conversation_store, conversations, loaded)
+    roots = session_access_roots(conversation_store, conversations, reads.loaded)
     candidates = [
         root
         for conv in conversations
@@ -588,9 +590,8 @@ def _filter_project_session_grants(
             )
         )
     ]
-    enabled_projects = factory_projects(
-        permission_store.storage_location,
-        [root.project_id for root in candidates if root.project_id],
+    enabled_projects = permission_store.factory_projects(
+        [root.project_id for root in candidates if root.project_id]
     )
     governed = {
         conv.id: root
@@ -598,6 +599,7 @@ def _filter_project_session_grants(
         if (root := roots.get(conv.id)) is not None and root.project_id in enabled_projects
     }
     governing_roots = {root.id: root for root in governed.values()}
+    perms_by_conv.update({**reads.grants, **perms_by_conv})
     missing_grants = [root_id for root_id in governing_roots if root_id not in perms_by_conv]
     grantee_roots = {user_id: missing_grants, RESERVED_USER_PUBLIC: missing_grants}
     for root_id in missing_grants:
@@ -613,22 +615,12 @@ def _filter_project_session_grants(
                 perms_by_conv.setdefault(root_id, []).extend(grants)
     for root in governing_roots.values():
         grants = perms_by_conv.get(root.id, [])
+        # One grant per user and session, so each grantee's level is its only grant's.
+        by_user = {grant.user_id: grant.level for grant in grants}
         access = permission_store.filter_session_access(
             user_id,
             root.id,
-            ResolvedAccess(
-                False,
-                max(
-                    (grant.level for grant in grants if grant.user_id == user_id),
-                    key=level_rank,
-                    default=None,
-                ),
-                max(
-                    (grant.level for grant in grants if grant.user_id == RESERVED_USER_PUBLIC),
-                    key=level_rank,
-                    default=None,
-                ),
-            ),
+            ResolvedAccess(False, by_user.get(user_id), by_user.get(RESERVED_USER_PUBLIC)),
             project_id=root.project_id,
             factory_project=True,
         )
@@ -639,13 +631,11 @@ def _filter_project_session_grants(
             kept.append(
                 SessionPermission(RESERVED_USER_PUBLIC, root.id, access.public_grant_level)
             )
-        perms_by_conv[root.id] = kept
-    root_levels = _project_levels(
-        user_id,
-        list({root.id: root for root in roots.values() if root is not None}.values()),
-        perms_by_conv,
-        user_is_admin,
-    )
+        perms_by_conv[root.id] = reads.grants[root.id] = kept
+    unique_roots = {root.id: root for root in roots.values() if root is not None}
+    asked = [root for root in unique_roots.values() if root.id not in reads.levels]
+    reads.levels.update(dict.fromkeys(root.id for root in asked))
+    reads.levels.update(_project_levels(user_id, asked, perms_by_conv, user_is_admin))
     levels = {}
     for conv in conversations:
         root = governed.get(conv.id)
@@ -653,7 +643,7 @@ def _filter_project_session_grants(
         if root is not None and root.id != conv.id:
             own = _permission_level_from_grants(user_id, perms_by_conv.get(conv.id, []), False)
             perms_by_conv[conv.id] = list(perms_by_conv.get(root.id, []))
-        level = root_levels.get(root.id if root is not None else conv.id)
+        level = reads.levels.get(root.id if root is not None else conv.id)
         # A child its root shows also keeps its own grant's level, as GET does.
         if own is not None and (
             level is not None
@@ -674,13 +664,11 @@ def _project_acl_levels(
     conversation_store: ConversationStore,
     *,
     follow_project_acl: bool,
+    reads: _ProjectAclReads | None = None,
 ) -> tuple[set[str], dict[str, int]]:
-    """A list or watch batch's live Factory rows and the levels projects give its rows.
-
-    With the caller's own flag off, rows a shared grant reaches still follow their project
-    owner's flag. Both decisions share one read of the batch's roots, misses included.
-    """
-    loaded: dict[str, Conversation | None] = {conv.id: conv for conv in conversations}
+    """A batch's live Factory rows and project levels; shared rows follow their owner's flag."""
+    reads = _ProjectAclReads() if reads is None else reads
+    reads.loaded.update((conv.id, conv) for conv in conversations)
     # One bounded read: the batch's project rows are read once for both decisions.
     with project_policy_read_scope():
         return _filter_project_session_grants(
@@ -701,10 +689,10 @@ def _project_acl_levels(
                     perms_by_conv,
                     permission_store,
                     conversation_store,
-                    loaded,
+                    reads.loaded,
                 )
             ),
-            loaded=loaded,
+            reads=reads,
         )
 
 
@@ -4312,7 +4300,6 @@ def register_core_routes(
             and user_id is not None
             and factory_session_policy_enabled()
         )
-        # Agent scope and a live Factory project's ACL can each hide listed rows.
         scope_can_filter = (
             (
                 (agent_scope_enabled(request) and factory_enabled(request.app.state.feature_flags))
@@ -4380,13 +4367,13 @@ def register_core_routes(
 
         def _project_acl_hides(row: SessionListCursor) -> bool:
             # A live project's ACL hides rows whatever their own owner's flag says.
-            if not policy_may_hide:
+            if not policy_may_hide or permission_store is None:
                 return False
             root = conversation_store.get_conversation(row.root_conversation_id, label_keys=())
             return bool(
                 root is not None
                 and root.project_id
-                and factory_projects(conversation_store.storage_location, [root.project_id])
+                and permission_store.factory_projects([root.project_id])
             )
 
         def _private_cursor_query(position: str) -> str | None:
@@ -4446,7 +4433,7 @@ def register_core_routes(
             # One read-only burst over a single pool checkout per engine: the
             # page query, family projection and every per-row enrichment read
             # they feed. Nothing here waits on a runner or host.
-            with shared_read_scope():
+            with shared_read_scope(), project_policy_read_scope():
                 raw_pages.clear()
                 page = _list_page_without_side_chats(
                     _list_store_page, limit, allow_reread=before is None
@@ -4512,6 +4499,7 @@ def register_core_routes(
                     else False
                 )
                 denied_side_boundaries: set[str] = set()
+                acl_reads = _ProjectAclReads()
                 if (
                     side_boundaries
                     and permission_store is not None
@@ -4544,6 +4532,7 @@ def register_core_routes(
                         permission_store,
                         conversation_store,
                         follow_project_acl=follow_project_acl,
+                        reads=acl_reads,
                     )
                     denied_side_boundaries = {
                         row.id
@@ -4605,6 +4594,7 @@ def register_core_routes(
                             permission_store,
                             conversation_store,
                             follow_project_acl=follow_project_acl,
+                            reads=acl_reads,
                         )
                         if permission_store is not None
                         else (set(), {})

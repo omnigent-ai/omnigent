@@ -495,7 +495,7 @@ async def test_side_chat_cursor_only_hidden_by_live_owner_policy(
                 (user_id == ALICE and owner_enabled) or (user_id == BOB and caller_enabled)
             )
 
-    app, _ = _app(db_uri, tmp_path, LiveFlags())
+    app, provider = _app(db_uri, tmp_path, LiveFlags())
     sessions = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
     async with _client(app) as client:
@@ -507,19 +507,29 @@ async def test_side_chat_cursor_only_hidden_by_live_owner_policy(
             side_chat_parent_id=root,
             labels={"omnigent.side_chat": "1"},
         )
+        # An ordinary sibling after the side chat, under the same root, off the page.
+        sibling = sessions.create_conversation(agent_id=AGENT_ID, parent_conversation_id=root)
         permissions.grant(ALICE, child.id, LEVEL_OWNER)
         permissions.grant(BOB, child.id, LEVEL_READ)
         permissions.grant(BOB, root, LEVEL_READ)
+        if owner_enabled:
+            permissions.grant(BOB, sibling.id, LEVEL_READ)
         _shares(db_uri, project, None)
         with get_or_create_engine(db_uri).begin() as conn:
-            conn.execute(
-                sa.update(SqlConversation).where(SqlConversation.id == root).values(created_at=1)
-            )
-            conn.execute(
-                sa.update(SqlConversation)
-                .where(SqlConversation.id == child.id)
-                .values(created_at=2)
-            )
+            for position, session_id in enumerate((root, child.id, sibling.id), 1):
+                conn.execute(
+                    sa.update(SqlConversation)
+                    .where(SqlConversation.id == session_id)
+                    .values(created_at=position)
+                )
+        reads = [
+            _root_reads({root}, "conversations"),
+            _root_reads({project}, "projects"),
+            _root_reads({root}, "session_permissions"),
+        ]
+        for _, record in reads:
+            sa.event.listen(get_or_create_engine(db_uri), "before_cursor_execute", record)
+        provider.calls.clear()
         with recorded_statements(db_uri, own_work_only=True) as statements:
             response = await client.get(
                 "/v1/sessions",
@@ -532,13 +542,20 @@ async def test_side_chat_cursor_only_hidden_by_live_owner_policy(
                 },
                 headers=AS_BOB,
             )
+        for _, record in reads:
+            sa.event.remove(get_or_create_engine(db_uri), "before_cursor_execute", record)
         assert response.status_code == 200, response.text
         result = response.json()
         assert result["data"] == []
-        # The owner's live project ACL hides the child whatever Bob's own flag says.
+        # The owner's live project ACL hides both children whatever Bob's own flag says.
         if owner_enabled:
-            assert child.id not in response.text
+            assert child.id not in response.text and sibling.id not in response.text
             assert any(map(is_write_statement, statements))
+            # The boundary and the sibling's batch share one read of the root, its project and
+            # each grantee's grants; the rest are main's cursor and page reads.
+            asked = [name for name, _ in provider.calls].count("session_levels")
+            counts = [len(found) for found, _ in reads]
+            assert (counts, asked) == ([3, 1, 4 + (not caller_enabled)], 1)
         else:
             assert result["last_id"] == child.id
             assert not any(map(is_write_statement, statements))
@@ -780,7 +797,8 @@ async def test_a_child_shows_the_level_its_live_root_gives_everywhere(
 
     With every flag off it shows its own Read grant everywhere, as on main.
     """
-    app, _ = _app(db_uri, tmp_path, _factory_for({ALICE}))
+    flags = _factory_for({ALICE, BOB} if caller_on else {ALICE})
+    app, provider = _app(db_uri, tmp_path, flags)
     permissions = SqlAlchemyPermissionStore(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
     async with _client(app) as client:
@@ -789,11 +807,25 @@ async def test_a_child_shows_the_level_its_live_root_gives_everywhere(
         child = conversations.create_conversation(
             agent_id=AGENT_ID, parent_conversation_id=root.id, kind="sub_agent"
         )
+        # With only the project's Read, a cold GET reads the root's grants and asks its
+        # project once each, and a watch of only the child agrees with GET.
+        permissions.grant(ALICE, root.id, LEVEL_OWNER)
+        _shares(db_uri, project_id, LEVEL_READ)
+        grant_reads, record = _root_reads({root.id}, "session_permissions")
+        sa.event.listen(get_or_create_engine(db_uri), "before_cursor_execute", record)
+        provider.calls.clear()
+        got = await client.get(f"/v1/sessions/{child.id}", headers=AS_BOB)
+        sa.event.remove(get_or_create_engine(db_uri), "before_cursor_execute", record)
+        assert got.json()["permission_level"] == LEVEL_READ
+        assert grant_reads == [2, 1]  # access, then main's side-chat owner check
+        assert [name for name, _ in provider.calls].count("session_levels") == 1
+        levels = await _child_levels(app, client, child.id)
+        assert levels[0] == levels[3] == LEVEL_READ, levels
         permissions.grant(BOB, root.id, LEVEL_OWNER)
         permissions.grant(BOB, child.id, LEVEL_READ)
         app.state.feature_flags = _factory_for(set())
         assert await _child_levels(app, client, child.id) == [LEVEL_READ] * 4
-        app.state.feature_flags = _factory_for({ALICE, BOB} if caller_on else {ALICE})
+        app.state.feature_flags = flags
         assert await _child_levels(app, client, child.id) == [LEVEL_OWNER] * 4
     app.state.factory.close()
 

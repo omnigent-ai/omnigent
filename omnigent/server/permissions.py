@@ -62,11 +62,7 @@ def session_access_roots(
     sessions: Sequence[Conversation],
     loaded: dict[str, Conversation | None] | None = None,
 ) -> dict[str, Conversation | None]:
-    """Each session's governing root, reading missing roots in bounded batches.
-
-    :param loaded: Rows already read, by id. Roots read here, misses included, are
-        added to it, so a later call with the same mapping reads none of them again.
-    """
+    """Each session's governing root; missing roots are read in bounded batches into *loaded*."""
     from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
     loaded = {} if loaded is None else loaded
@@ -199,6 +195,7 @@ def check_session_access(
     label_keys: tuple[str, ...] | None = None,
     ancestry: dict[str, Conversation | None] | None = None,
     max_ancestors: int | None = None,
+    root_levels: dict[str, tuple[int | None, int | None]] | None = None,
 ) -> bool:
     """Check whether *user_id* may perform an action on a session.
 
@@ -226,6 +223,7 @@ def check_session_access(
         delegation. Grants and admin status are still checked live.
     :param max_ancestors: Optional maximum sessions in a parent walk; cycles and
         incomplete walks deny access. None keeps unrestricted parent delegation.
+    :param root_levels: Gets the root's grant and project levels, by id, from the deciding reads.
     :returns: ``True`` if access is allowed, ``False`` otherwise.
     """
     # Unless the caller's own Factory flag is on, each store call checks out its own
@@ -246,6 +244,7 @@ def check_session_access(
             label_keys=label_keys,
             ancestry=ancestry,
             max_ancestors=max_ancestors,
+            root_levels=root_levels,
         )
     if allowed:
         report_authorized(user_id, conversation_id, required_level)
@@ -263,6 +262,7 @@ def _check_session_access(
     label_keys: tuple[str, ...] | None,
     ancestry: dict[str, Conversation | None] | None,
     max_ancestors: int | None,
+    root_levels: dict[str, tuple[int | None, int | None]] | None = None,
 ) -> bool:
     if conversation is not None and not _same_session_id(conversation.id, conversation_id):
         return False
@@ -295,6 +295,17 @@ def _check_session_access(
         conversation_id = conv.parent_conversation_id
         conversation = None
 
+    if root_levels is not None:
+        # The caller shows the root's level too, so decide from the reads that resolve it.
+        access = permission_store.resolve_access(user_id, conv.id)
+        if conv.project_id:
+            access = permission_store.filter_session_access(
+                user_id, conv.id, access, project_id=conv.project_id
+            )
+        via_project = project_level(user_id, conv, resolved_level(access))
+        root_levels[conv.id] = (resolved_level(access), via_project)
+        allowed = resolved_allows(access, required_level)
+        return allowed or level_satisfies(via_project, required_level)
     # A filed root's grants pass the store's Factory filter; stores without it get the old call.
     if permission_store.check_access(
         user_id,

@@ -19,6 +19,7 @@ from typing import TypeVar
 
 from omnigent.entities import (
     Account,
+    Project,
     ResolvedAccess,
     ScheduledTaskPermission,
     SessionPermission,
@@ -470,6 +471,12 @@ class PermissionStore(ABC):
         """
         ...
 
+    def factory_projects(self, project_ids: list[str]) -> dict[str, Project]:
+        """The projects among *project_ids* the live Factory policy governs; none read when off."""
+        from omnigent.server.session_sharing import factory_projects
+
+        return factory_projects(self.storage_location, project_ids)
+
     def filter_session_access(
         self,
         user_id: str | None,
@@ -484,8 +491,8 @@ class PermissionStore(ABC):
         The default SQL policy drops non-owner and public session grants. A store
         providing folder inheritance must override this to retain that inherited
         level. No grant rows are deleted. Only a granted non-owner in a project
-        incurs one project primary-key read, and none while Factory is off. A list
-        page that already decided the project passes *factory_project* and reads nothing.
+        incurs one project primary-key read, and none while Factory is off.
+        A list page that already decided the project passes *factory_project* and reads nothing.
         """
         del user_id, conversation_id
         from omnigent.server.auth import LEVEL_OWNER
