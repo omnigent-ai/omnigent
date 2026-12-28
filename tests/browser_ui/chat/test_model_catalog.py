@@ -6,7 +6,7 @@ import time
 from urllib.parse import urlparse
 
 import pytest
-from playwright.sync_api import Page, Request, expect
+from playwright.sync_api import Locator, Page, Request, expect
 
 from tests._helpers.picker_routes import OWN_AGENTS
 from tests.browser_ui.chat.session_contract import (
@@ -218,6 +218,99 @@ def test_long_catalog_groups_by_creator_and_searches_by_keyboard(
 
     expect(page.get_by_test_id("composer-agent-model-summary")).to_have_text("Kimi K2.7 Code")
     assert chat.session_patches == [{"model_override": "omnigent/databricks-kimi-k2-7-code"}]
+
+
+_LONG_CATALOG = [
+    *[(f"anthropic/claude-{name.lower().replace(' ', '-')}", f"Claude {name}") for name in (
+        "Opus 5", "Opus 4.8", "Opus 4.7", "Sonnet 5", "Sonnet 4.8", "Sonnet 4.7",
+        "Haiku 5", "Haiku 4.8", "Haiku 4.5", "Fable 5.1", "Fable 5", "Fable 4.9",
+    )],
+    ("openai/gpt-5.5", "GPT-5.5"),
+    ("openrouter/google/gemini-3-pro", "Gemini 3 Pro"),
+    ("omnigent/databricks-kimi-k2-7-code", "Kimi K2.7 Code"),
+    ("omnigent-openai/system.ai.glm-5-2", "GLM-5.2"),
+]
+
+
+def _long_catalog(*, default: str | None = None) -> list[dict]:
+    return [
+        model_option(model_id, display_name=name, is_default=model_id == default)
+        for model_id, name in _LONG_CATALOG
+    ]
+
+
+def _assert_effort_column_beside(menu: Locator, prefix: str, effort: str) -> Locator:
+    """Effort sits right of Models, top-aligned, and stays in view as the models scroll."""
+    models = menu.get_by_test_id(f"{prefix}-models").bounding_box()
+    efforts = menu.get_by_test_id(f"{prefix}-efforts").bounding_box()
+    assert models is not None and efforts is not None
+    assert efforts["x"] >= models["x"] + models["width"] - 1, (models, efforts)
+    assert abs(efforts["y"] - models["y"]) < 1, (models, efforts)
+    row = menu.get_by_test_id(f"{prefix}-effort-{effort}")
+    expect(row).to_be_in_viewport(ratio=1)
+    scrolled = menu.evaluate(
+        "element => { element.scrollTop = element.scrollHeight; return element.scrollTop; }"
+    )
+    assert scrolled > 0
+    expect(row).to_be_in_viewport(ratio=1)
+    return row
+
+
+def test_effort_stays_beside_a_long_session_model_list(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+) -> None:
+    """The composer's Effort column needs no scrolling past the models to reach."""
+    chat = chat_session_contract
+    chat.set_catalog(
+        harness="claude-native",
+        models=_long_catalog(default="anthropic/claude-opus-5"),
+        selected_model="anthropic/claude-opus-5",
+    )
+    chat.update_session(
+        labels={"omnigent.wrapper": "claude-code-native-ui"}, reasoning_effort="high"
+    )
+    page.goto(chat.url)
+    _open_models(page)
+    menu = page.get_by_test_id("composer-agent-config-menu")
+    expect(menu.get_by_role("menuitem", name="Anthropic 12")).to_have_attribute(
+        "aria-expanded", "true"
+    )
+    low = _assert_effort_column_beside(menu, "composer-agent", "low")
+    session_path = f"/v1/sessions/{chat.session_id}"
+    with page.expect_response(
+        lambda response: (
+            response.request.method == "PATCH"
+            and urlparse(response.url).path == session_path
+            and response.status == 200
+        )
+    ):
+        low.click()
+    expect(low).to_have_attribute("aria-checked", "true")
+    assert chat.session_patches == [{"reasoning_effort": "low"}]
+
+
+def test_effort_stays_beside_a_long_new_session_model_list(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+) -> None:
+    """The New Chat picker's Effort column stays reachable as a creator group expands."""
+    chat = chat_session_contract
+    chat.set_catalog(harness="claude-native", models=_long_catalog(), selected_model="")
+    chat.contract.json(
+        f"/v1/hosts/{chat.host_id}/filesystem",
+        {"available": True, "data": [], "has_more": False},
+    )
+    page.goto(chat.base_url)
+    expect(page.get_by_test_id("new-chat-landing-input")).to_be_visible(timeout=20_000)
+    _open_landing_models(page, chat.agent_id)
+    menu = page.locator(".composer-agent-config-menu")
+    anthropic = menu.get_by_role("menuitem", name="Anthropic 12")
+    anthropic.click()
+    expect(anthropic).to_have_attribute("aria-expanded", "true")
+    xhigh = _assert_effort_column_beside(menu, "new-chat-landing-agent", "xhigh")
+    xhigh.click()
+    expect(xhigh).to_have_attribute("aria-checked", "true")
 
 
 def test_picker_open_and_selection_do_not_refetch_catalog_or_session(

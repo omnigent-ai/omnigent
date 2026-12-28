@@ -266,6 +266,8 @@ function ModelCatalogChoices({
  * creator groups) lives here so the surfaces render the same composed menu
  * instead of drifting into separate page-local copies. Pass a section as
  * undefined to omit it; `browseModels={false}` renders the model rows flat.
+ * With both Models and Effort, a menu at least 20rem wide shows Effort in a
+ * column beside Models; the harness picker's config submenu widens to fit.
  */
 export function ComposerConfigSections({
   sdk,
@@ -288,20 +290,44 @@ export function ComposerConfigSections({
     ...(efforts ? [efforts] : []),
     ...(extra ?? []),
   ];
+  const renderSection = (section: ComposerConfigSection, separated: boolean, className?: string) => (
+    <div key={section.testId} data-testid={section.testId} className={className}>
+      {separated && (
+        <DropdownMenuSeparator className={section === efforts ? COLUMN_SEPARATOR : undefined} />
+      )}
+      <PickerSectionHeader>{section.header}</PickerSectionHeader>
+      {section.leading}
+      {section === models && browseModels ? (
+        <ModelCatalogChoices testId={section.testId} choices={section.choices} />
+      ) : (
+        <ConfigChoices choices={section.choices} />
+      )}
+    </div>
+  );
+  if (!models || !efforts) {
+    return <>{sections.map((section, index) => renderSection(section, index > 0))}</>;
+  }
+  // A long model list would push Effort out of view, so menus wide enough put
+  // it in a column beside Models that stays pinned while the models scroll.
+  const modelsIndex = sections.indexOf(models);
   return (
     <>
-      {sections.map((section, index) => (
-        <div key={section.testId} data-testid={section.testId}>
-          {index > 0 && <DropdownMenuSeparator />}
-          <PickerSectionHeader>{section.header}</PickerSectionHeader>
-          {section.leading}
-          {section === models && browseModels ? (
-            <ModelCatalogChoices testId={section.testId} choices={section.choices} />
-          ) : (
-            <ConfigChoices choices={section.choices} />
+      {sections.slice(0, modelsIndex).map((section, index) => renderSection(section, index > 0))}
+      {modelsIndex > 0 && <DropdownMenuSeparator />}
+      <div data-config-columns="" className="@container">
+        <div className="@min-[20rem]:grid @min-[20rem]:grid-cols-[minmax(0,1fr)_8rem] @min-[20rem]:gap-x-1">
+          {renderSection(models, false)}
+          {renderSection(
+            efforts,
+            true,
+            "@min-[20rem]:sticky @min-[20rem]:-top-2 @min-[20rem]:self-start @min-[20rem]:border-l @min-[20rem]:border-border @min-[20rem]:pl-1",
           )}
         </div>
-      ))}
+      </div>
+      {sections.slice(modelsIndex + 2).map((section) => renderSection(section, true))}
     </>
   );
 }
+
+// Side by side, the column border replaces the separator above Effort.
+const COLUMN_SEPARATOR = "@min-[20rem]:hidden";

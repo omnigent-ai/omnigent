@@ -5224,7 +5224,9 @@ describe("NewChatLandingScreen", () => {
       const efforts = screen.getByTestId("new-chat-landing-agent-efforts");
       expect(models).toBeVisible();
       expect(efforts).toBeVisible();
-      expect(models.closest('[role="menu"]')?.lastElementChild).toBe(efforts);
+      // Effort, beside Models, ends the menu: nothing follows it.
+      expect(models.closest('[role="menu"]')?.lastElementChild).toContainElement(efforts);
+      expect(efforts.nextElementSibling).toBeNull();
     },
   );
 

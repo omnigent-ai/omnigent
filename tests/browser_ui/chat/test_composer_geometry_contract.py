@@ -619,7 +619,8 @@ def test_picker_rows_follow_the_row_grid(
         )
     else:
         # The session picker has one config row; its submenu holds the model and
-        # effort rows, which share one grid across the section break.
+        # effort rows. A desktop flyout puts Effort in a column beside Models; the
+        # phone page stacks them on one grid across the section break.
         page.get_by_test_id("composer-config-gear").click()
         page.get_by_test_id("composer-agent-edit").click()
         submenu = page.get_by_test_id("composer-agent-config-menu")
@@ -639,8 +640,14 @@ def test_picker_rows_follow_the_row_grid(
         assert len(model_boxes) >= 2 and len(effort_boxes) >= 2
         assert_row_grid(model_boxes)
         assert_row_grid(effort_boxes)
-        for key in ("x", "width", "height"):
-            assert effort_boxes[0][key] == pytest.approx(model_boxes[0][key], abs=TOLERANCE)
+        assert effort_boxes[0]["height"] == pytest.approx(model_boxes[0]["height"], abs=TOLERANCE)
+        if viewport == DESKTOP:
+            assert effort_boxes[0]["x"] >= model_boxes[0]["x"] + model_boxes[0]["width"]
+            assert effort_boxes[0]["y"] == pytest.approx(model_boxes[0]["y"], abs=TOLERANCE)
+        else:
+            for key in ("x", "width"):
+                assert effort_boxes[0][key] == pytest.approx(model_boxes[0][key], abs=TOLERANCE)
+            assert effort_boxes[0]["y"] > model_boxes[-1]["y"] + model_boxes[-1]["height"]
     if surface == "landing":
         menu = page.locator(".composer-agent-menu").first
         smart_routing = page.get_by_test_id("new-chat-landing-harness-smart-routing")

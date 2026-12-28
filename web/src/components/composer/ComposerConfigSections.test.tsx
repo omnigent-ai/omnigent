@@ -94,6 +94,55 @@ describe("ComposerConfigSections", () => {
     expect(screen.getByTestId("efforts-high")).toBeInTheDocument();
   });
 
+  it("lays Effort out beside Models in one column group, between SDK and extra sections", () => {
+    renderSections({
+      sdk: {
+        testId: "sdks",
+        header: "Agent SDK",
+        choices: [{ key: "claude", label: "Claude SDK", checked: true, onSelect: vi.fn() }],
+      },
+      models: modelsSection("models"),
+      efforts: {
+        testId: "efforts",
+        header: "Effort",
+        choices: [{ key: "high", label: "High", checked: true, onSelect: vi.fn() }],
+      },
+      extra: [
+        {
+          testId: "fusion-sidekicks",
+          header: "Sidekick",
+          choices: [{ key: "swe", label: "SWE-2 Medium", checked: true, onSelect: vi.fn() }],
+        },
+      ],
+    });
+    const models = screen.getByTestId("models");
+    const efforts = screen.getByTestId("efforts");
+    const columns = models.closest("[data-config-columns]");
+    expect(columns).not.toBeNull();
+    // Models and Effort are the two cells of one grid, in keyboard order.
+    expect(efforts.parentElement).toBe(models.parentElement);
+    expect(models.nextElementSibling).toBe(efforts);
+    expect(columns).not.toContainElement(screen.getByTestId("sdks"));
+    expect(columns).not.toContainElement(screen.getByTestId("fusion-sidekicks"));
+    // SDK→Models, Models→Effort (hidden beside Models), Effort→Sidekick.
+    expect(screen.getAllByRole("separator")).toHaveLength(3);
+    expect(within(models).queryByRole("separator")).toBeNull();
+  });
+
+  it("keeps a lone Models or Effort section out of the column layout", () => {
+    const { container, unmount } = renderSections({ models: modelsSection("models") });
+    expect(container.ownerDocument.querySelector("[data-config-columns]")).toBeNull();
+    unmount();
+    renderSections({
+      efforts: {
+        testId: "efforts",
+        header: "Effort",
+        choices: [{ key: "high", label: "High", checked: true }],
+      },
+    });
+    expect(document.querySelector("[data-config-columns]")).toBeNull();
+  });
+
   it("omits the leading separator for a standalone effort submenu", () => {
     renderSections({
       efforts: {
