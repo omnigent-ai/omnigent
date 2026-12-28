@@ -1,5 +1,6 @@
 // How the app build groups modules into chunks. Rolldown tries the groups in order, and a
 // module goes to the first group that names it; the rest are split by which entries use them.
+import { isReact19EntryModule } from "./vite.reactOverride";
 import { shikiManualChunk } from "./vite.shiki";
 import { streamdownManualChunk } from "./vite.streamdown";
 
@@ -21,6 +22,11 @@ export const appChunkGroups = [
   { name: (id: string) => streamdownManualChunk(id) ?? null },
   // Everything the first screen imports statically, in one chunk instead of hundreds of
   // small shared ones. Ahead of Shiki, so a module both use loads with the app, not with Shiki.
-  { name: STARTUP_CHUNK, tags: ["$initial" as const] },
+  // The React 19 entry is an entry too, and its modules must not share a chunk with the app's.
+  {
+    name: STARTUP_CHUNK,
+    tags: ["$initial" as const],
+    test: (id: string) => !isReact19EntryModule(id),
+  },
   { name: (id: string) => shikiManualChunk(id) ?? null },
 ];
