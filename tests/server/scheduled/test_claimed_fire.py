@@ -11,7 +11,6 @@ import contextlib
 import contextvars
 import json
 import logging
-import re
 import threading
 import time
 import uuid
@@ -4488,22 +4487,54 @@ async def test_a_skipped_automation_runs_at_its_next_slot_once_its_host_is_back(
     }
 
 
+async def test_a_timer_host_that_reconnects_during_its_wake_is_not_skipped_as_offline(
+    store, db_uri, monkeypatch
+) -> None:
+    """A host live elsewhere after the routing read is not offline, so its firing fails.
+
+    The route read sees the host offline. The host then reconnects on another replica while
+    the wake awaits the session's policies, so no runner is reachable here. The firing fails,
+    rather than being skipped on the stale offline read.
+    """
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes import _host_launch, sessions
+    from omnigent.stores.host_store import HostStore
+
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
+    claimed = _claim_timer(store, repeat=True)
+    hosts = HostStore(db_uri)
+    hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+    hosts.set_offline(_HOST_ID)
+    registry = HostRegistry()
+
+    async def _reconnect_elsewhere_during_policy(*_args: Any, **_kwargs: Any) -> None:
+        hosts.upsert_on_connect(_HOST_ID, "laptop", RESERVED_USER_LOCAL)
+
+    monkeypatch.setattr(sessions, "_evaluate_input_policy", _reconnect_elsewhere_during_policy)
+    deps = _timer_deps(
+        store,
+        host_store=hosts,
+        host_registry=registry,
+        app_state=_wake_app_state(hosts, registry),
+    )
+
+    await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "launch_failed")
+
+
 @pytest.mark.parametrize(
-    ("legacy", "managed", "sharded", "row_exists", "expected_host_reads"),
+    ("legacy", "managed", "sharded", "row_exists"),
     [
-        # Nothing else read the host, so the offline check reads it once.
-        (False, False, False, True, 1),
-        (False, False, False, False, 1),
-        # The wake ladder reads the row twice; the offline check reuses it.
-        (False, True, False, True, 2),
-        # The sharded route read serves the offline check.
-        (False, False, True, True, 1),
-        (False, True, True, True, 3),
-        # A legacy firing's placement check reads the row; the offline check reuses it.
-        (True, False, False, True, 1),
-        # A missing row is reused too, and a host without a row is not offline.
-        (True, False, False, False, 1),
-        (True, True, False, True, 3),
+        (False, False, False, True),
+        (False, False, False, False),
+        (False, True, False, True),
+        (False, False, True, True),
+        (False, True, True, True),
+        (True, False, False, True),
+        (True, False, False, False),
+        (True, True, False, True),
     ],
     ids=[
         "unloaded",
@@ -4516,14 +4547,16 @@ async def test_a_skipped_automation_runs_at_its_next_slot_once_its_host_is_back(
         "legacy_wake_ladder",
     ],
 )
-async def test_an_offline_timer_host_check_reuses_the_host_rows_the_firing_read(
-    store, db_uri, monkeypatch, legacy, managed, sharded, row_exists, expected_host_reads
+async def test_an_offline_timer_host_is_skipped_on_every_firing_path(
+    store, db_uri, monkeypatch, legacy, managed, sharded, row_exists
 ) -> None:
-    """Classifying an offline user host reads its row only when the firing has not read it."""
+    """An offline user host skips a repeating timer's firing on each path that wakes it.
+
+    A host with no row is not offline, so its firing still fails.
+    """
     from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
     from omnigent.server.routes import _host_launch
     from omnigent.stores.host_store import HostStore
-    from tests._helpers.statements import recorded_statements
     from tests.server.helpers import FakeSandboxLauncher
     from tests.server.scheduled.test_fire import _drain as _drain_fires
 
@@ -4562,27 +4595,23 @@ async def test_an_offline_timer_host_check_reuses_the_host_rows_the_firing_read(
         sandbox_config=sandbox_config,
     )
 
-    with recorded_statements(db_uri) as statements:
-        if claimed is None:
-            await fire_mod.build_on_fire(deps)(task.workspace_id, task.id)
-            await _drain_fires()
-        else:
-            await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
+    if claimed is None:
+        await fire_mod.build_on_fire(deps)(task.workspace_id, task.id)
+        await _drain_fires()
+    else:
+        await ClaimedRunExecutor(deps).fire(claimed.task, claimed.lease)
 
     [run] = _runs(store, task)
     outcome = ("skipped", "host_offline") if row_exists else ("failed", "launch_failed")
     assert (run.status, run.error_code) == outcome
-    host_reads = [sql for sql in statements if re.search(r"FROM hosts\b", sql)]
-    assert len(host_reads) == expected_host_reads, host_reads
 
 
-async def test_a_legacy_timer_firing_that_loses_the_session_race_reuses_its_host_row(
+async def test_a_legacy_timer_firing_that_loses_the_session_race_skips_its_offline_host(
     store, db_uri, monkeypatch
 ) -> None:
-    """The losing firing continues the winner's session, reading its offline host once."""
+    """The losing firing continues the winner's session, and its offline host is skipped."""
     from omnigent.server.host_registry import HostRegistry
     from omnigent.stores.host_store import HostStore
-    from tests._helpers.statements import recorded_statements
     from tests.server.scheduled.test_fire import FakeAgentCache
     from tests.server.scheduled.test_fire import _drain as _drain_fires
     from tests.server.test_host_registry import FakeWebSocket, _make_hello
@@ -4631,14 +4660,13 @@ async def test_a_legacy_timer_firing_that_loses_the_session_race_reuses_its_host
     winner_id = uuid.uuid4().hex
     peer = asyncio.create_task(answer_workspace_stats())
     try:
-        with recorded_statements(db_uri) as statements:
-            await fire_mod.build_on_fire(deps)(task.workspace_id, task.id)
-            # While this firing grants its new session's owner, another records its session.
-            assert await asyncio.to_thread(permissions.first_started.wait, 10)
-            conversations.existing[winner_id] = _timer_session(id=winner_id, workspace="/repo")
-            store.adopt_session(task.id, winner_id, snapshot=store.get(task.id), host_id=_HOST_ID)
-            permissions.release_first.set()
-            await _drain_fires()
+        await fire_mod.build_on_fire(deps)(task.workspace_id, task.id)
+        # While this firing grants its new session's owner, another records its session.
+        assert await asyncio.to_thread(permissions.first_started.wait, 10)
+        conversations.existing[winner_id] = _timer_session(id=winner_id, workspace="/repo")
+        store.adopt_session(task.id, winner_id, snapshot=store.get(task.id), host_id=_HOST_ID)
+        permissions.release_first.set()
+        await _drain_fires()
     finally:
         permissions.release_first.set()
         peer.cancel()
@@ -4649,10 +4677,6 @@ async def test_a_legacy_timer_firing_that_loses_the_session_race_reuses_its_host
         "host_offline",
         winner_id,
     )
-    # Three reads authorize the host the firing resolved. The placement check reads the
-    # winner's host, and the offline check reuses that row.
-    host_reads = [sql for sql in statements if re.search(r"FROM hosts\b", sql)]
-    assert len(host_reads) == 4, host_reads
 
 
 async def test_recovery_fails_an_interrupted_timer_firing_without_inspecting_it(store) -> None:

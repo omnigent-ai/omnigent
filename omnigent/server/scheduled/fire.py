@@ -248,11 +248,6 @@ from omnigent.stores.conversation_store import (
     muted_labels,
     runner_seen_is_fresh,
 )
-from omnigent.stores.host_store import (
-    host_observation_scope,
-    observed_host,
-    record_host_observation,
-)
 from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
@@ -1172,11 +1167,9 @@ async def _run_fire_for_task(
             except _CannotLaunchScheduledFire as exc:
                 await recorder.finish(exc.status, error=str(exc), error_code=exc.error_code)
                 return
-        # The placement check, the wake and the offline check share the host rows they read.
-        with host_observation_scope():
-            await _continue_session(
-                deps, task, fire_dispatch.reuse or _make_reuse_dispatch(deps), recorder
-            )
+        await _continue_session(
+            deps, task, fire_dispatch.reuse or _make_reuse_dispatch(deps), recorder
+        )
         return
 
     if task.source_session_id is not None:
@@ -1339,13 +1332,12 @@ async def _run_fire_for_task(
         )
     except _SessionTaken as exc:
         await _discard_session(deps, conv)
-        with host_observation_scope():
-            await _continue_session(
-                deps,
-                replace(stored, session_id=exc.session_id),
-                fire_dispatch.reuse or _make_reuse_dispatch(deps),
-                recorder,
-            )
+        await _continue_session(
+            deps,
+            replace(stored, session_id=exc.session_id),
+            fire_dispatch.reuse or _make_reuse_dispatch(deps),
+            recorder,
+        )
         return
     except _SessionNotRecorded as exc:
         # Running anyway would put this run's work in a session later runs never see.
@@ -2292,16 +2284,14 @@ def continued_session_placement_problem(
                 "the session runs in a sandbox this automation did not start",
                 "continued_session_incompatible",
             )
-    host: Host | None = None
-    if conv.host_id is not None and hosts_by_id is not None:
-        host = hosts_by_id.get(conv.host_id)
-        # The map leaves out ids it never fetched, so only a found row is an observation.
-        if host is not None:
-            record_host_observation(conv.host_id, host)
-    elif conv.host_id is not None and host_store is not None:
-        host = host_store.get_host(conv.host_id)
-        # A missing row is recorded too, so the offline check does not read it again.
-        record_host_observation(conv.host_id, host)
+    if hosts_by_id is not None:
+        host = hosts_by_id.get(conv.host_id) if conv.host_id is not None else None
+    else:
+        host = (
+            host_store.get_host(conv.host_id)
+            if host_store is not None and conv.host_id is not None
+            else None
+        )
     if host is not None:
         if task.execution_target == "managed_sandbox" and not _task_owns_host(task, host):
             return (
@@ -3778,9 +3768,8 @@ async def _is_offline_user_host(deps: FireDeps, host_id: str | None, exc: Except
         # The registry's lock is shared with worker threads, so the check runs off the loop.
         if host_registry is not None and host_registry.get(host_id) is not None:
             return False
-        observed, host = observed_host(host_id)
-        if not observed:
-            host = host_store.get_host(host_id)
+        # Read after the failed wake, not reused from before it, so a reconnect during it is seen.
+        host = host_store.get_host(host_id)
         return host is not None and host.sandbox_provider is None and not host_is_live(host)
 
     try:
@@ -4826,7 +4815,6 @@ def timer_fire_route_host_id(
         return conv.host_id
     # One read of the host row serves both the route and the liveness check.
     host = host_store.get_host(conv.host_id)
-    record_host_observation(conv.host_id, host)
     route = sandbox_route_host_id(conv.labels, conv.host_id, host, sharded=True)
     if route is not None or claimed not in (None, conv.host_id):
         return route
@@ -5120,14 +5108,12 @@ class ClaimedRunExecutor:
                     )
                 task = replace(task, prompt=prompt)
             if task.kind == "timer":
-                # The firing's wake and its offline check share the host rows it reads.
-                with host_observation_scope():
-                    await _fire_timer(
-                        self._deps,
-                        task,
-                        recorder,
-                        self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
-                    )
+                await _fire_timer(
+                    self._deps,
+                    task,
+                    recorder,
+                    self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
+                )
                 return
             deps = self._deps
             if original_trigger_key(lease.run.trigger_key or "").startswith("manual:"):
