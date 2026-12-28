@@ -49,9 +49,11 @@ interface SetupRun {
   sent: boolean;
   /** The owner's brief, the text sent after the command, "" for none; its chat showing it clears it. */
   brief: string;
+  /** The Lead session the command last went to; the run lasts while it's the Lead's live one. */
+  sessionId: string | null;
 }
 
-const IDLE_RUN: SetupRun = { target: null, sentTo: null, sent: false, brief: "" };
+const IDLE_RUN: SetupRun = { target: null, sentTo: null, sent: false, brief: "", sessionId: null };
 
 /**
  * One run per project, shared by the prompt above the board and the one in the Lead's chat, so
@@ -113,21 +115,63 @@ export function queueProjectSetup(
   store.update(projectId, { brief: brief.trim(), target: leadSessionId });
 }
 
-/** Whether setup is visible, hidden, or still waiting for its roster or proposal count. */
-export function useSetupPromptVisible(
+/** Where a project's setup stands, for the board's setup and mandate prompts. */
+export interface SetupPromptState {
+  /** Whether setup is visible, hidden, or still waiting for its roster or proposal count. */
+  visible: boolean | undefined;
+  /**
+   * Whether a run queued or sent this page session hasn't ended: there's no mandate or waiting
+   * proposal yet, and its session is still the Lead's live one. A reload forgets the run.
+   */
+  underway: boolean;
+}
+
+/** Whether setup shows and whether a run is underway, from the run, roster and proposal count. */
+export function useSetupPrompt(
   projectId: string,
   mandate: string | undefined,
   eligible: boolean,
-): boolean | undefined {
-  const { data } = useFactoryLead(projectId, eligible);
+): SetupPromptState {
+  const { data, lead } = useFactoryLead(projectId, eligible);
   const run = useSetupRun(projectId);
   // Until the proposals are read, one may already be waiting, so the prompt holds back.
   const proposals = usePendingMandateProposalsState(projectId, eligible, eligible);
   const noProposal = proposals.known && proposals.count === 0;
   const canShow = eligible && !run.sent && run.target === null;
+  // A failed send clears both, so only a run still queued or sent names a session.
+  const runSession = run.target ?? (run.sent ? run.sessionId : null);
+  // A roster not read yet can't show the session ended; older servers omit its live summary.
+  const underway =
+    eligible &&
+    runSession !== null &&
+    (mandate ?? "").trim() === "" &&
+    !(proposals.known && proposals.count > 0) &&
+    (data === undefined ||
+      (lead?.active_session_id === runSession && lead.active_session !== null));
   // A roster that hasn't loaded, or failed to, can't show that setup is hidden.
-  if (canShow && (!proposals.known || (noProposal && data === undefined))) return undefined;
-  return canShow && noProposal && projectNeedsSetup(mandate, data?.data);
+  if (canShow && (!proposals.known || (noProposal && data === undefined)))
+    return { visible: undefined, underway };
+  return { visible: canShow && noProposal && projectNeedsSetup(mandate, data?.data), underway };
+}
+
+/**
+ * Whether the roster shows setup done and no setup is queued or underway on this page. A hidden
+ * prompt isn't enough: it also hides while setup is queued or sent.
+ */
+export function useSetupKnownComplete(
+  projectId: string,
+  mandate: string | undefined,
+  eligible: boolean,
+): boolean {
+  const { data } = useFactoryLead(projectId, eligible);
+  const run = useSetupRun(projectId);
+  return (
+    eligible &&
+    !run.sent &&
+    run.target === null &&
+    data !== undefined &&
+    !projectNeedsSetup(mandate, data.data)
+  );
 }
 
 /**
@@ -215,7 +259,7 @@ export function FactoryLeadGreeting({
         <SetupCommand
           sessionId={sessionId}
           brief={run.brief}
-          onSent={() => update(projectId, { sent: true, brief: "" })}
+          onSent={() => update(projectId, { sent: true, brief: "", sessionId })}
           onFailed={failed}
           onUnconfirmed={showUnconfirmedError}
         />
@@ -239,7 +283,7 @@ function showUnconfirmedError(reason: string) {
 
 /**
  * "Set up my project", above the board or atop the Lead's chat, shown where
- * `useSetupPromptVisible` allows: it opens the Lead's chat, starting the Lead first when it
+ * `useSetupPrompt` allows: it opens the Lead's chat, starting the Lead first when it
  * has no session, and sends `/setup-project` there as if the owner typed it.
  * `FactorySetupProjectSender` does the sending.
  */
@@ -270,17 +314,11 @@ export function FactorySetupProject({
   }
 
   return (
-    <section
-      aria-label="Set up this project"
-      className={cn(
-        "flex flex-wrap items-center gap-3 rounded-lg border bg-card",
-        placement === "board" ? "mx-4 mb-3 px-4 py-3" : "px-3 py-2",
-      )}
-    >
-      <p className="min-w-0 flex-1 text-sm text-pretty text-muted-foreground">
+    <section aria-label="Set up this project" className={setupNoticeClassName(placement)}>
+      <p className={SETUP_NOTICE_TEXT_CLASS}>
         The Lead can draft this project’s goals and scope, and set up its team, with you.
       </p>
-      {/* Spins until the command is queued, when `useSetupPromptVisible` hides this. */}
+      {/* Spins until the command is queued, when `useSetupPrompt` hides this. */}
       <Button size="sm" loading={starting} onClick={() => void setUp()}>
         Set up my project
       </Button>
@@ -288,12 +326,31 @@ export function FactorySetupProject({
   );
 }
 
+/** The board's line in place of its setup and mandate prompts while a setup run is underway. */
+export function FactorySetupUnderway() {
+  return (
+    <section aria-label="Project setup" className={setupNoticeClassName("board")}>
+      <p className={SETUP_NOTICE_TEXT_CLASS}>Setup in progress in the Lead’s chat.</p>
+    </section>
+  );
+}
+
+/** The setup prompt's frame, which the line shown while setup runs shares. */
+function setupNoticeClassName(placement: "board" | "chat"): string {
+  return cn(
+    "flex flex-wrap items-center gap-3 rounded-lg border bg-card",
+    placement === "board" ? "mx-4 mb-3 px-4 py-3" : "px-3 py-2",
+  );
+}
+
+const SETUP_NOTICE_TEXT_CLASS = "min-w-0 flex-1 text-sm text-pretty text-muted-foreground";
+
 /** Sends a setup run's command once a click names its Lead session; mounted once per board. */
 export function FactorySetupProjectSender({ projectId }: { projectId: string }) {
   const { target, sentTo, brief } = useSetupRun(projectId);
   const update = useSetupRuns((state) => state.update);
   const sent = useCallback(
-    () => update(projectId, { target: null, sentTo: target, sent: true }),
+    () => update(projectId, { target: null, sentTo: target, sent: true, sessionId: target }),
     [projectId, target, update],
   );
   // The brief stays, or comes back after a refused send, so the owner's retry sends it again.
@@ -336,7 +393,7 @@ export function FactorySetupProjectSender({ projectId }: { projectId: string }) 
  * chat's composer sends typed text: a skill invocation when the session offers the skill,
  * otherwise the text itself, in the skill syntax of the session's native terminal, which runs
  * it as its own command. A session or catalog that can't be read fails, and so does a send the
- * runner is known never to have got.
+ * runner is known never to have got or that policy denies.
  */
 function SetupCommand({
   sessionId,
@@ -419,16 +476,21 @@ function SetupCommand({
       const options = { pinnedConversationId: sessionId };
       // Only a send the runner never got can be tried again; any other may have run the command.
       const outcome: { error: { reason: string; refused: boolean } | null } = { error: null };
+      // A command policy denies never ran, so it ends the run as a refused send does.
+      const onDenied = () => {
+        outcome.error = { reason: "", refused: true };
+      };
+      const onError = (reason: string, refused?: boolean) => {
+        outcome.error = { reason, refused: refused === true };
+      };
       const sending = offered
-        ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agent, options)
-        : // Not the composer's own message, so its retry state and restored draft stay as they are.
-          chat.send(command, agent, undefined, {
+        ? chat.sendSlashCommand(SETUP_PROJECT_SKILL, brief, agent, {
             ...options,
-            external: true,
-            onError: (reason, refused) => {
-              outcome.error = { reason, refused: refused === true };
-            },
-          });
+            onError,
+            onDenied,
+          })
+        : // Not the composer's own message, so its retry state and restored draft stay as they are.
+          chat.send(command, agent, undefined, { ...options, external: true, onError, onDenied });
       onSent();
       await sending.catch(() => undefined);
       if (outcome.error?.refused) onFailed();

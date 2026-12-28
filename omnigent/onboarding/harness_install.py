@@ -35,6 +35,7 @@ when the credentials file is absent — see ``ambient._claude_login_detected``.)
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
@@ -932,7 +933,7 @@ READINESS_CLI_PROBE_TIMEOUT_S = 10.0
 # Cache successful probes to limit subprocess churn during readiness checks.
 # Launchers can delegate to an updated executable without changing themselves.
 _VERSION_PROBE_CACHE: dict[tuple[str, int, int], tuple[str, float]] = {}
-_LOGIN_PROBE_CACHE: dict[tuple[str, str], float] = {}
+_LOGIN_PROBE_CACHE: dict[tuple[str, str] | tuple[str, str, str], float] = {}
 _PROBE_CACHE_LOCK = threading.Lock()
 # ponytail: a 60s TTL bounds staleness without tracking launcher dependencies.
 _VERSION_PROBE_CACHE_TTL_S = 60.0
@@ -1491,7 +1492,9 @@ def install_harness_cli(key: str) -> bool:
     return try_install_harness_cli(key).installed
 
 
-def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S) -> bool:
+def harness_cli_logged_in(
+    key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S, *, isolated_agy: bool = False
+) -> bool:
     """Return whether the harness CLI itself reports a usable login.
 
     Asks the CLI's own status command (``claude auth status`` /
@@ -1510,7 +1513,7 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     (``0`` only when logged in) and stdout is never parsed.
 
     Positive verdicts are cached for :data:`_LOGIN_PROBE_CACHE_TTL_S`
-    seconds per ``(key, binary)`` so readiness refreshes don't exec the
+    seconds per family, binary and login scope so readiness refreshes don't exec the
     vendor CLI on every pass; negative verdicts are never cached, and
     :func:`harness_logout` invalidates the key's entries.
 
@@ -1518,6 +1521,8 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
         ``"openai"`` (Codex), or ``"gemini"`` (Antigravity, via ``agy models``).
     :param timeout: Seconds to wait for the status subprocess, e.g. ``10.0`` on
         the readiness path where a hung CLI must not stall the refresh.
+    :param isolated_agy: Check the native session's isolated Gemini login separately
+        from the user's default CLI login.
     :returns: ``True`` when the CLI reports a usable login; ``False`` when the
         key has no status command, the CLI binary is missing, the status
         process failed to spawn, or the CLI reports no login.
@@ -1538,20 +1543,33 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     # are sticky, and the readiness loop re-probing a logged-in CLI every
     # refresh is the ambient storm. Negatives always re-probe so a login
     # made a moment ago is seen immediately.
-    cache_key = (key, binary)
+    isolated_agy = isolated_agy and key == GEMINI_FAMILY
+    cache_key = (key, binary, "isolated") if isolated_agy else (key, binary)
     with _PROBE_CACHE_LOCK:
         if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
     try:
-        result = run_isolated(
-            [binary, *spec.status_args],
-            timeout=timeout,
-            # Concurrent probes must not change or restore a shared terminal's input mode.
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            cwd=probe_cwd,
-        )
+        with contextlib.ExitStack() as stack:
+            argv = [binary, *spec.status_args]
+            if isolated_agy:
+                from omnigent.harnesses.antigravity_native.bridge import seed_agy_login
+
+                gemini_dir = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                try:
+                    home = Path.home()
+                except RuntimeError:
+                    return False
+                seed_agy_login(home, gemini_dir)
+                argv.insert(1, f"--gemini_dir={gemini_dir}")
+            result = run_isolated(
+                argv,
+                timeout=timeout,
+                # Concurrent probes must not change or restore a shared terminal's input mode.
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                cwd=probe_cwd,
+            )
     except (OSError, subprocess.TimeoutExpired):
         return False
     # Dispatch is explicit per spec: a harness that publishes a JSON status
