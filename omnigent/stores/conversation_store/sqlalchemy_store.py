@@ -204,6 +204,7 @@ from omnigent.stores.conversation_store import (
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
+    family_head_key,
     family_pinned_label_key,
     pending_input_is_waiting,
     pinned_label_key,
@@ -4287,11 +4288,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         move_existing: bool = False,
         fence_project: ProjectFence = False,
     ) -> None:
-        source = self.get_conversation(source_id)
+        # Admission inspects only the side-chat label; pins are read by fixed key below.
+        source = self.get_conversation(source_id, label_keys=(SIDE_CHAT_LABEL_KEY,))
         if source is None:
             raise ConversationNotFoundError(source_id)
         family_id = source.family_id or self._conversation_storage_id(source.id)
-        target = self.get_conversation(session_id) if move_existing else None
+        target = (
+            self.get_conversation(session_id, label_keys=(SIDE_CHAT_LABEL_KEY,))
+            if move_existing
+            else None
+        )
         if source.family_id is None:
             with self._session("prepare_sibling_membership") as session:
                 members = self._family_member_ids(session, family_id)
@@ -4565,22 +4571,31 @@ class SqlAlchemyConversationStore(ConversationStore):
     def _require_family_representative(
         self, session: Session, ids: list[str], source_id: str, family_id: str
     ) -> None:
-        representative = session.scalar(
-            select(SqlConversation.id)
+        rows = session.execute(
+            select(SqlConversation.id, SqlConversation.archived, SqlConversation.created_at)
             .where(
                 SqlConversation.workspace_id == current_workspace_id(),
                 SqlConversation.id.in_(ids),
             )
-            .order_by(
-                SqlConversation.archived,
-                case((SqlConversation.id == family_id, 0), else_=1),
-                SqlConversation.created_at,
-                SqlConversation.id,
-            )
-            .limit(1)
             .with_for_update()
+        ).all()
+        labels = _fetch_labels_bulk(
+            session, ids, keys=(CREATED_BY_SESSION_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
         )
-        if representative != source_id:
+        representative = min(
+            (
+                family_head_key(
+                    row.id,
+                    family_id,
+                    archived=bool(row.archived),
+                    created_at=row.created_at,
+                    labels=labels.get(row.id, {}),
+                )
+                for row in rows
+            ),
+            default=None,
+        )
+        if representative is None or representative[-1] != source_id:
             raise OmnigentError(
                 "Only the family representative can move or pin the family",
                 code=ErrorCode.CONFLICT,

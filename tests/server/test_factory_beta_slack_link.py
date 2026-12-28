@@ -754,12 +754,13 @@ async def test_project_members_read_only_sanitized_connection_details(
     summary = (
         await client.get(f"/v1/projects/{project}/factory/connections", headers=BOB_HEADERS)
     ).json()
+    # The Jira automation is no connection: only rules and links count.
     assert summary == {
         "object": "project.connections",
-        "configured_count": 2,
+        "configured_count": 1,
         "configured_count_more": False,
         "source_scan_complete": True,
-        "sources": [{"provider": "jira", "automation_count": 1, "states": ["active"]}],
+        "sources": [],
         "slack_count": 1,
         "slack_count_more": False,
     }
@@ -1023,43 +1024,78 @@ async def test_accounts_readers_see_the_owners_live_watcher_state(make: Any, db_
 
 
 @pytest.mark.asyncio
-async def test_connection_summary_budgets_deleted_rows_for_a_local_owner(
-    make: Any, monkeypatch: pytest.MonkeyPatch
+async def test_connection_summary_counts_each_providers_readable_rules(
+    make: Any, db_uri: str
 ) -> None:
-    from omnigent.factory import module
-    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRuleStore
+    from omnigent.factory.beta.kinds import DOC_KINDS
+    from tests.server.test_factory_connection_rule_ownership import _rule
 
-    app, client, project, _ = await make("factory", opted_in=True, local_owner=True)
-    assert app.state.factory.project(project).user_id == RESERVED_USER_LOCAL
-    for index in range(4):
-        app.state.scheduled_task_store.create(
-            uuid.uuid4().hex,
-            "Source intake",
-            "This automation watches Jira and starts one Omnigent session per matching issue.",
-            "FREQ=MINUTELY",
-            None,
-            uuid.uuid4().hex,
-            "UTC",
-            session_mode="continue",
-            project_id=project,
-            schedule_anchor=index + 1,
-            state="deleted" if index < 3 else "active",
-        )
-    monkeypatch.setattr(module, "CONNECTION_TASK_PAGE", 2)
-    monkeypatch.setattr(module, "CONNECTION_TASK_SCAN_MAX", 3)
-    response = await client.get(f"/v1/projects/{project}/factory/connections")
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    beta, url = app.state.factory.beta, f"/v1/projects/{project}/factory/connections"
+
+    def seed(provider: str, *, paused: bool = False, copies: int = 0) -> None:
+        state = "paused" if paused else "active"
+        rule = replace(_rule(project, None, provider, "none"), desired_state=state)
+        assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
+        # Writes are rate limited and capped, so more copies go in directly.
+        payload = beta.get_doc(project, "connection_rule", rule.id).payload
+        keys = [uuid.uuid4().hex for _ in range(copies)]
+        with get_or_create_engine(db_uri).begin() as connection:
+            for key in keys:
+                connection.execute(
+                    sa.insert(SqlBetaFactoryDoc).values(
+                        workspace_id=current_workspace_id(),
+                        project_id=project,
+                        kind=DOC_KINDS["connection_rule"].code,
+                        doc_key=key.encode(),
+                        payload={**payload, "id": key},
+                        updated_at=1,
+                    )
+                )
+
+    # Rules count in provider order, paused ones too, and one the store can't read is skipped.
+    seed("github", paused=True)
+    seed("jira", copies=1)
+    seed("jira", paused=True)
+    assert beta.put_doc(project, "connection_rule", uuid.uuid4().hex, {"v": 1})
+    await _link(client, project)
+    summary = {
+        "object": "project.connections",
+        "configured_count": 5,
+        "configured_count_more": False,
+        "source_scan_complete": True,
+        "sources": [
+            {"provider": "jira", "automation_count": 3, "states": ["active", "paused"]},
+            {"provider": "github", "automation_count": 1, "states": ["paused"]},
+        ],
+        "slack_count": 1,
+        "slack_count_more": False,
+    }
+    assert (await client.get(url)).json() == summary
+    # Every rule counts, past one page of a provider's list.
+    seed("linear", copies=50)
+    linear = {"provider": "linear", "automation_count": 51, "states": ["active"]}
+    sources = [summary["sources"][0], linear, summary["sources"][1]]
+    assert (await client.get(url)).json() == {
+        **summary,
+        "configured_count": 56,
+        "sources": sources,
+    }
+    # Past the cap, which a lowered cap can leave, the summary counts no rules and says so.
+    seed("pagerduty", copies=RULE_CAP)
+    response = await client.get(url)
     assert response.status_code == 200
-    summary = response.json()
-    assert summary["sources"] == [] and summary["configured_count"] == 0
-    assert summary["configured_count_more"] and not summary["source_scan_complete"]
-
-    monkeypatch.setattr(module, "CONNECTION_TASK_SCAN_MAX", 5)
-    summary = (await client.get(f"/v1/projects/{project}/factory/connections")).json()
-    assert summary["sources"] == [
-        {"provider": "jira", "automation_count": 1, "states": ["active"]}
-    ]
-    assert summary["configured_count"] == 1
-    assert summary["source_scan_complete"] and not summary["configured_count_more"]
+    assert response.json() == {
+        **summary,
+        "configured_count": 1,
+        "configured_count_more": True,
+        "source_scan_complete": False,
+        "sources": [],
+    }
 
 
 @pytest.mark.asyncio

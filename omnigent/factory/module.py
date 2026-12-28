@@ -27,7 +27,7 @@ from omnigent.factory.access import (
     require_project,
 )
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
-from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS
+from omnigent.factory.managed_tasks import RULE_PROVIDERS, SLACK
 from omnigent.factory.project_settings import (
     HOME_SPACE_SETTING,
     HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
@@ -65,16 +65,12 @@ from omnigent.server.routes._session_create_validation import (
     validate_factory_project_runtime_config,
 )
 from omnigent.server.routes.projects import shared_project_response
-from omnigent.server.routes.scheduled_task_permissions import scheduled_task_owner_id
 from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
 
 #: Default page of ``GET /v1/factory/shared-projects``.
 SHARED_PROJECTS_PAGE = 100
 CONNECTION_TASK_PAGE = 100
-CONNECTION_TASK_SCAN_MAX = 200
-#: Each rule provider's display name, as trigger templates write it, and its source.
-CONNECTION_SOURCES = {PROVIDERS[source].name: source for source in RULE_PROVIDERS}
 SHARE_LEVELS = {"viewer": LEVEL_READ, "editor": LEVEL_EDIT, "manager": LEVEL_MANAGE}
 SHARE_LEVEL_NAMES = {level: name for name, level in SHARE_LEVELS.items()}
 
@@ -184,6 +180,37 @@ def settings_view(
     return view
 
 
+def _connection_rows(
+    factory: FactoryRuntime, project_id: str
+) -> dict[str, tuple[list[str], bool]]:
+    """Each provider's connections as their desired states, and whether more went unread.
+
+    One capped read gives every readable rule, as the provider pages list them; a project
+    over the cap counts no rules.
+    """
+    from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRuleStore
+    from omnigent.factory.beta.slack_link import list_links
+    from omnigent.factory.beta.store import BetaStoreError
+
+    try:
+        rules = ConnectionRuleStore(factory.beta).list_by_project(project_id, limit=RULE_CAP).items
+    except BetaStoreError:
+        rules = None
+    rows: dict[str, tuple[list[str], bool]] = {
+        provider: (
+            [rule.desired_state for rule in rules or () if rule.provider == provider],
+            rules is None,
+        )
+        for provider in RULE_PROVIDERS
+    }
+    links = list_links(factory, project_id, limit=CONNECTION_TASK_PAGE)
+    rows[SLACK.source] = (
+        [link["desired_state"] for link in links.items],
+        links.next_cursor is not None,
+    )
+    return rows
+
+
 def _settings_response(
     factory: FactoryRuntime, project: Project, caller: FactoryCaller
 ) -> dict[str, Any]:
@@ -253,66 +280,31 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 
     @router.get("/projects/{project_id}/factory/connections")
     async def get_project_connections(request: Request, caller: reader) -> dict[str, Any]:
-        """Sanitized connection metadata for anyone who can read the project."""
-        from omnigent.factory.beta.slack_link import list_links
-        from omnigent.server.scheduled.schedule import trigger_service_name
-
+        """Sanitized connection counts for anyone who can read the project."""
         factory = factory_for(request, caller.project.user_id)
-        tasks = getattr(request.app.state, "scheduled_task_store", None)
-        counts: dict[str, int] = {}
-        states: dict[str, set[str]] = {}
-        cursor = None
-        examined = 0
-        if tasks is not None:
-            while examined < CONNECTION_TASK_SCAN_MAX:
-                page, cursor, page_examined = await asyncio.to_thread(
-                    tasks.list_owner_page,
-                    scheduled_task_owner_id(caller.project.user_id),
-                    after=cursor,
-                    limit=min(CONNECTION_TASK_PAGE, CONNECTION_TASK_SCAN_MAX - examined),
-                    kinds=("automation",),
-                )
-                examined += page_examined
-                for task in page:
-                    service = trigger_service_name(task.prompt)
-                    if (
-                        task.project_id != caller.project.id
-                        or task.session_mode != "continue"
-                        or service is None
-                        or service not in CONNECTION_SOURCES
-                    ):
-                        continue
-                    counts[service] = counts.get(service, 0) + 1
-                    states.setdefault(service, set()).add(task.state)
-                if cursor is None:
-                    break
-
-        slack_count = 0
-        slack_more = False
-        if factory.beta_ready():
-            slack_page = await asyncio.to_thread(
-                list_links, factory, caller.project.id, limit=CONNECTION_TASK_PAGE
-            )
-            slack_count = len(slack_page.items)
-            slack_more = slack_page.next_cursor is not None
-        sources = [
-            {
-                "provider": provider,
-                "automation_count": counts[service],
-                "states": sorted(states[service]),
-            }
-            for service, provider in CONNECTION_SOURCES.items()
-            if service in counts
-        ]
-        count = sum(counts.values()) + slack_count
-        more = cursor is not None or slack_more
+        rows = (
+            await asyncio.to_thread(_connection_rows, factory, caller.project.id)
+            if factory.beta_ready()
+            else {}
+        )
+        slack_states, slack_more = rows.pop(SLACK.source, ([], False))
+        rules_more = any(more for _, more in rows.values())
         return {
             "object": "project.connections",
-            "configured_count": count,
-            "configured_count_more": more,
-            "source_scan_complete": cursor is None,
-            "sources": sources,
-            "slack_count": slack_count,
+            "configured_count": sum(len(states) for states, _ in rows.values())
+            + len(slack_states),
+            "configured_count_more": rules_more or slack_more,
+            "source_scan_complete": not rules_more,
+            "sources": [
+                {
+                    "provider": provider,
+                    "automation_count": len(states),
+                    "states": sorted(set(states)),
+                }
+                for provider, (states, _) in rows.items()
+                if states
+            ],
+            "slack_count": len(slack_states),
             "slack_count_more": slack_more,
         }
 

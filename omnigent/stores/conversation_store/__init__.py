@@ -473,6 +473,34 @@ def family_pinned_label_key(user_id: str | None) -> str:
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
 
 
+def is_agent_created(labels: Mapping[str, str] | None) -> bool:
+    """Whether an agent created a session; role sessions count as made by people."""
+    labels = labels or {}
+    return CREATED_BY_SESSION_LABEL_KEY in labels and PROJECT_IDENTITY_LABEL_KEY not in labels
+
+
+def family_head_key(
+    member_id: str, family_id: str, *, archived: bool, created_at: float, labels: Mapping[str, str]
+) -> tuple[bool, bool, bool, float, str]:
+    """Order family members so the first heads it: active, then not agent-created, then founder."""
+    return (archived, is_agent_created(labels), member_id != family_id, created_at, member_id)
+
+
+def family_representative(members: Sequence[Conversation], family_id: str) -> Conversation | None:
+    """The member that lists for, moves and pins its family."""
+    return min(
+        members,
+        key=lambda member: family_head_key(
+            member.id,
+            family_id,
+            archived=member.archived,
+            created_at=member.created_at,
+            labels=member.labels or {},
+        ),
+        default=None,
+    )
+
+
 # Smallest and largest auto-compaction token counts a session may carry.
 AUTO_COMPACT_WINDOW_MIN = 1_000
 AUTO_COMPACT_WINDOW_MAX = 1_000_000
