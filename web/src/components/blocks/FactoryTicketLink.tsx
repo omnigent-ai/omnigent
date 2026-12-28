@@ -64,6 +64,10 @@ export function FactoryTicketLinksProvider({
   const enabled = project?.factory_enabled ?? settings.data?.enabled;
   // Keep summaries across message unmounts and chat switches; their keys include the project.
   const [summaries] = useState(() => new QueryClient());
+  useEffect(() => {
+    summaries.mount();
+    return () => summaries.unmount();
+  }, [summaries]);
   const value = useMemo(
     () => (projectId && enabled === true ? { projectId, summaries } : null),
     [projectId, enabled, summaries],
@@ -96,6 +100,7 @@ async function loadSummary(
   try {
     const [ticket, settings] = await Promise.all([
       getTicket(projectId, found.id),
+      // Failed settings reads stay uncached so reopening a summary can recover.
       summaries.ensureQueryData({
         ...SUMMARY_QUERY_OPTIONS,
         queryKey: factoryKeys.settings(projectId),
@@ -170,16 +175,20 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
     }
     pendingIntent.current = intent;
     const activatedAt = location;
-    void lookup().then((result) => {
-      if (pendingIntent.current !== intent) return;
-      pendingIntent.current = null;
-      if (
-        result.kind !== "missing" &&
-        currentLocation.current === activatedAt &&
-        latestActivation === intent
-      )
-        void navigate(path);
-    });
+    void lookup()
+      .then((result) => {
+        if (pendingIntent.current !== intent) return;
+        pendingIntent.current = null;
+        if (
+          result.kind !== "missing" &&
+          currentLocation.current === activatedAt &&
+          latestActivation === intent
+        )
+          void navigate(path);
+      })
+      .catch(() => {
+        if (pendingIntent.current === intent) pendingIntent.current = null;
+      });
   };
   const text = missing
     ? `No ticket ${reference} in this project`
@@ -193,7 +202,8 @@ export function FactoryTicketLink({ reference }: { reference: string }) {
       <Tooltip
         onOpenChange={(open) => {
           if (!open) return;
-          if (summary.data?.kind === "error") void summary.refetch({ cancelRefetch: false });
+          if (summary.data?.kind === "error" || summary.data?.kind === "missing")
+            void summary.refetch({ cancelRefetch: false });
           setRequested(true);
         }}
       >

@@ -21,7 +21,13 @@ from omnigent.chrome_browser_desktop_binding import (
     new_desktop_binding,
 )
 from omnigent.errors import OmnigentError
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.auth import (
+    LEVEL_COMMENT,
+    LEVEL_EDIT,
+    LEVEL_OWNER,
+    LEVEL_READ,
+    RESERVED_USER_PUBLIC,
+)
 from omnigent.server.routes._sessions.common import _ALLOWED_EVENT_TYPES
 from omnigent.stores.conversation_store import CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -321,6 +327,43 @@ async def test_other_write_routes_from_an_admin_mark_the_session(
             headers={"X-Forwarded-Email": "admin"},
         )
 
+    assert _marked(db_uri, target["id"]) is authorized
+
+
+@pytest.mark.parametrize(
+    ("route", "body", "authorized"),
+    [
+        (
+            "/comments",
+            {"path": "a.md", "body": "open the inbox", "start_index": 0, "end_index": 1},
+            True,
+        ),
+        # A commenter can't message the agent, so trying doesn't take Mac Chrome away.
+        ("/events", _MESSAGE, False),
+    ],
+    ids=["comment", "message-refused"],
+)
+async def test_a_commenters_comment_marks_the_session(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+    route: str,
+    body: dict[str, Any],
+    authorized: bool,
+) -> None:
+    """A comment write is a write: its text can reach the agent once the owner addresses it.
+
+    A Comment grant's raw level is above Owner's, so the middleware and the route's report
+    rank levels rather than compare them.
+    """
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("carol")
+    permissions.grant("carol", target["id"], LEVEL_COMMENT)
+
+    response = await _post_as(auth_app, f"/v1/sessions/{target['id']}{route}", body, "carol")
+
+    assert (response.status_code == 403) is not authorized
     assert _marked(db_uri, target["id"]) is authorized
 
 
@@ -916,6 +959,46 @@ async def test_a_runner_attributed_owners_grant_is_read_once(
     assert _marked(db_uri, target["id"])
 
 
+async def test_a_runner_attributed_commenter_with_project_edit_marks_the_session(
+    auth_client: httpx.AsyncClient,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """An author whose project lets them edit passes the author check, but their Comment
+    grant on the root ranks below Owner, though its raw level is higher, so their message
+    marks the session."""
+    from omnigent.server.permissions import project_session_access_scope
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("carol")
+    permissions.grant("carol", target["id"], LEVEL_COMMENT)
+    runner = _bind_runner(db_uri, target["id"])
+
+    class ProjectEditors:
+        """A project giving carol edit access to its sessions."""
+
+        def session_levels(self, user_id: str | None, sessions: Any) -> dict[str, int]:
+            return {session.id: LEVEL_EDIT for session in sessions} if user_id == "carol" else {}
+
+        def shares_input(self, user_id: str, session: Any) -> bool:
+            del user_id, session
+            return True
+
+    with project_session_access_scope(ProjectEditors()):
+        posted = await auth_client.post(
+            f"/v1/sessions/{target['id']}/events",
+            json={**_MESSAGE, "created_by": "carol"},
+            headers={**_ALICE, **runner},
+        )
+
+    assert posted.status_code < 300, posted.text
+    # The author check passed: the message is credited to the author.
+    items = SqlAlchemyConversationStore(db_uri).list_items(target["id"]).data
+    assert [item.created_by for item in items if item.id == posted.json()["item_id"]] == ["carol"]
+    assert _marked(db_uri, target["id"])
+
+
 @pytest.mark.parametrize("chrome_browser", [True, False])
 async def test_a_write_to_an_untracked_session_reads_its_row_once_and_marks_nothing(
     auth_app: FastAPI,
@@ -973,6 +1056,34 @@ async def test_only_a_write_its_route_authorizes_is_marked(
     )
 
     assert _marked(db_uri, target["id"]) is granted
+
+
+async def test_a_commenter_is_not_cached_as_the_owner(
+    auth_app: FastAPI,
+    peers: tuple[dict[str, Any], dict[str, Any], dict[str, Any]],
+    db_uri: str,
+) -> None:
+    """A Comment grant on the root ranks below Owner, though its raw level is higher, so a
+    commenter's write the route authorizes at comment level marks the session."""
+    from omnigent.server.permissions import report_authorized
+
+    _source, target, _captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("carol")
+    permissions.grant("carol", target["id"], LEVEL_COMMENT)
+
+    async def comment_route(scope: Any, _receive: Any, _send: Any) -> None:
+        report_authorized("carol", target["id"], LEVEL_COMMENT)
+
+    middleware = _foreign_write_middleware(db_uri, comment_route)
+    await middleware(
+        _session_write_scope(auth_app, f"/v1/sessions/{target['id']}/comments", "carol"),
+        None,
+        None,
+    )
+
+    assert (target["id"], "carol") not in middleware._owners
+    assert _marked(db_uri, target["id"])
 
 
 async def test_the_owner_cache_is_kept_per_workspace(

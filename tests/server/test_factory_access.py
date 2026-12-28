@@ -17,11 +17,12 @@ from fastapi.testclient import TestClient
 from omnigent.db.query_context import current_query_name
 from omnigent.db.utils import get_or_create_engine
 from omnigent.debug_logging import current_user_id
-from omnigent.errors import OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import runtime as runtime_module
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_MANAGE,
     LEVEL_OWNER,
@@ -31,10 +32,12 @@ from omnigent.server.auth import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.permissions import check_session_access, project_session_access_scope
+from omnigent.server.routes._auth_helpers import require_access_and_level_sync
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 from tests.server.test_factory_lifecycle import FACTORY_TABLES
 from tests.server.test_project_access_provider import (
     _PROVIDER_METHODS,
@@ -79,6 +82,7 @@ def _app(
     plane: str | None = None,
     scheduled_task_store: Any = None,
     scheduled_task_dispatch: Any = None,
+    conversation_store: SqlAlchemyConversationStore | None = None,
     without_project_store: bool = False,
     ticket_activity_peer: Any = None,
 ) -> tuple[FastAPI, _RecordingShares]:
@@ -91,6 +95,7 @@ def _app(
         plane=plane,
         scheduled_task_store=scheduled_task_store,
         scheduled_task_dispatch=scheduled_task_dispatch,
+        conversation_store=conversation_store,
         without_project_store=without_project_store,
         ticket_activity_peer=ticket_activity_peer,
     )
@@ -164,15 +169,45 @@ async def _level(client: httpx.AsyncClient, session_id: str) -> int | None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("features", "opted_in"),
-    [("", True), ("factory", False)],
-    ids=["flag-off", "flag-on-project-not-opted-in"],
+    [("", True), ("factory", False), ("per-user-off", True)],
+    ids=["flag-off", "flag-on-project-not-opted-in", "per-user-owner-off"],
 )
 async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
     runtime_init: None, db_uri: str, tmp_path: Path, features: str, opted_in: bool
 ) -> None:
-    app, provider = _app(db_uri, tmp_path, features)
+    class PerUserFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return self.enabled_for(feature, current_user_id())
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == BOB
+
+    app, provider = _app(
+        db_uri, tmp_path, PerUserFlags() if features == "per-user-off" else features
+    )
     async with _client(app) as client:
         session_id, project_id = await _seed(db_uri, client, opted_in=opted_in, level=LEVEL_EDIT)
+        from omnigent.server.project_session_cleanup import project_fence_options
+
+        if features != "factory":
+            # States a and b: no fence options, so every filing call passes main's arguments.
+            assert project_fence_options(getattr(app.state, "factory", None), ALICE) == {}
+        if features == "per-user-off":
+            factory = app.state.factory
+            assert factory.may_be_enabled() and not factory.enabled_for(ALICE)
+            store = SqlAlchemyConversationStore(db_uri)
+            missing_project = "f" * 32
+            with recorded_statements(db_uri, own_work_only=True) as main_statements:
+                assert store.set_conversation_project(session_id, missing_project)
+            assert store.set_conversation_project(session_id, project_id)
+            with recorded_statements(db_uri, own_work_only=True) as off_statements:
+                assert store.set_conversation_project(
+                    session_id, missing_project, **project_fence_options(factory, ALICE)
+                )
+            assert off_statements == main_statements
+            assert not any("FROM projects" in sql for sql in off_statements)
+            assert store.get_conversation(session_id).project_id == missing_project
+            assert store.set_conversation_project(session_id, project_id)
         with _statements(db_uri) as statements:
             alice_sessions = await client.get("/v1/sessions", headers=AS_ALICE)
             observed = [
@@ -281,10 +316,12 @@ async def test_a_project_grant_gives_its_session_level_until_the_project_turns_o
             allowed = [
                 check_session_access(BOB, target, required, permissions, conversations)
                 for target in (session_id, child.id)
-                for required in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE)
+                for required in (LEVEL_READ, LEVEL_COMMENT, LEVEL_EDIT, LEVEL_MANAGE)
             ]
         # A sub-agent delegates to its parent, as on main; a project never confers MANAGE.
-        assert allowed == [True, expected == LEVEL_EDIT, False] * 2
+        # Comment ranks between Read and Edit, so only a project's Edit lets Bob comment.
+        editor = expected == LEVEL_EDIT
+        assert allowed == [True, editor, editor, False] * 2
 
         enabled_users.remove(ALICE)
         assert await _level(client, session_id) is None
@@ -372,6 +409,57 @@ async def test_session_lists_ask_the_provider_in_bounded_batches(
     assert asked == [2, 2, 1]
     # The owner's rows already hold more than a project confers, so nothing is asked.
     assert len(alice_rows) == 5 and provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_project_edit_grant_raises_a_session_comment_grant(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    """
+    Bob's Comment grant on the session ranks below the Edit his project gives.
+
+    Comment is stored as 5, above Manage's 3 and Edit's 2, so comparing stored
+    values would skip the project or keep Comment. The session's detail and its
+    list row both report Edit.
+    """
+    app, _ = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        session_id, _ = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
+        SqlAlchemyPermissionStore(db_uri).grant(BOB, session_id, LEVEL_COMMENT)
+
+        assert await _level(client, session_id) == LEVEL_EDIT
+        rows = (await client.get("/v1/sessions", headers=AS_BOB)).json()["data"]
+        assert [(row["id"], row["permission_level"]) for row in rows] == [(session_id, LEVEL_EDIT)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("granted", [LEVEL_READ, LEVEL_EDIT])
+async def test_a_project_grant_lets_its_editors_comment(
+    runtime_init: None, db_uri: str, tmp_path: Path, granted: int
+) -> None:
+    """
+    With no grant of his own, Bob may comment only when the project gives him Edit.
+
+    Comment is stored as 5, above every level a project gives, so comparing
+    stored values would refuse the project's Edit too.
+    """
+    app, _ = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        session_id, _ = await _seed(db_uri, client, opted_in=True, level=granted)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    with project_session_access_scope(app.state.factory):
+        if granted == LEVEL_EDIT:
+            access = require_access_and_level_sync(
+                BOB, session_id, LEVEL_COMMENT, permissions, conversations
+            )
+            assert access.level == LEVEL_EDIT
+        else:
+            with pytest.raises(OmnigentError) as refused:
+                require_access_and_level_sync(
+                    BOB, session_id, LEVEL_COMMENT, permissions, conversations
+                )
+            assert refused.value.code == ErrorCode.FORBIDDEN
 
 
 @pytest.mark.asyncio
@@ -471,3 +559,113 @@ async def test_no_caller_and_the_public_grantee_get_nothing_and_ask_nothing(
         assert runtime.shared_projects(caller) == []
         assert runtime.shared_projects(caller, [project_id]) == []
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["gate-off", "owner-off", "owner-on"])
+async def test_runner_binds_read_one_project_row_and_refuse_only_cleanup_marks(
+    runtime_init: None, db_uri: str, tmp_path: Path, state: str
+) -> None:
+    from omnigent.server.project_session_cleanup import (
+        project_fence_options,
+        runner_binding_project,
+    )
+    from omnigent.stores.conversation_store import (
+        PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
+        ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+        CleanupArchivedLaunchError,
+        project_cleanup_certificate,
+        project_cleanup_launch_withdrawn,
+    )
+
+    class OwnerFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return self.enabled_for(feature, current_user_id())
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return feature is Feature.FACTORY and user_id == (
+                ALICE if state == "owner-on" else BOB
+            )
+
+    app, _ = _app(db_uri, tmp_path, "" if state == "gate-off" else OwnerFlags())
+    async with _client(app) as client:
+        session_id, project_id = await _seed(db_uri, client, opted_in=True, level=None)
+        other = await client.post("/v1/projects", json={"name": "Other"}, headers=AS_ALICE)
+    other_id = other.json()["id"]
+    _set_opt_in(db_uri, other_id, enabled=True)
+    factory = app.state.factory
+    store = SqlAlchemyConversationStore(db_uri)
+    observed: dict[bool, list[str]] = {}
+    for wired in (False, True):
+        # Unwired is main's store; wired is the resolver the app installs for bind sites.
+        store.runner_binding_project = (
+            (lambda member: runner_binding_project(factory, member)) if wired else None
+        )
+        member = store.get_conversation(session_id)
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            assert store.set_runner_id(session_id, str(int(wired)) * 32, launch_binding=member)
+            bound = store.get_conversation(session_id)
+            store.replace_runner_id(session_id, "f" * 32, expected_runner=bound)
+        observed[wired] = statements
+        store.clear_runner_id(session_id)
+    project_reads = [sql for sql in observed[True] if "FROM projects" in sql]
+    if state == "gate-off":
+        assert observed[True] == observed[False]
+        return
+    # One projects primary-key read per bind of a project-filed session.
+    assert len(project_reads) == 2, observed[True]
+    if state == "owner-off":
+        # Besides those reads, only SQLite's per-connection setup differs from main.
+        def queries(statements: list[str]) -> list[str]:
+            return [sql for sql in statements if not sql.startswith("PRAGMA")]
+
+        assert [sql for sql in queries(observed[True]) if "FROM projects" not in sql] == queries(
+            observed[False]
+        )
+        return
+
+    # Cleanup's certificate refuses a resume only while the session stays in its project.
+    store.update_conversation(session_id, archived=True)
+    certificate = project_cleanup_certificate(project_id, "fingerprint")
+    store.set_labels(session_id, {PROJECT_CLEANUP_COMPLETED_LABEL_KEY: certificate})
+    with pytest.raises(CleanupArchivedLaunchError):
+        store.set_runner_id(
+            session_id, "c" * 32, launch_binding=store.get_conversation(session_id)
+        )
+    assert store.set_conversation_project(
+        session_id, other_id, **project_fence_options(factory, ALICE)
+    )
+    moved = store.get_conversation(session_id)
+    assert moved.archived and moved.labels[PROJECT_CLEANUP_COMPLETED_LABEL_KEY] == certificate
+    assert store.set_runner_id(session_id, "c" * 32, launch_binding=moved)
+
+    def filed() -> Any:
+        return store.get_conversation(store.create_conversation(project_id=project_id).id)
+
+    # Cleanup's archive writes its own withdrawal, even over a copied role "1".
+    cleaned, copied = filed(), filed()
+    store.set_labels(copied.id, {ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: "1"})
+    copied = store.get_conversation(copied.id)
+    for launched in (cleaned, copied):
+        assert store.archive_conversation_if_project(launched.id, expected_project_id=project_id)
+        archived = store.get_conversation(launched.id)
+        assert archived.labels[ROLE_LAUNCH_WITHDRAWN_LABEL_KEY] == (
+            project_cleanup_launch_withdrawn(launched.id)
+        )
+        with pytest.raises(CleanupArchivedLaunchError):
+            store.set_runner_id(launched.id, "d" * 32, launch_binding=launched)
+    # A role's "1" and a fork's copy of another session's withdrawal bind as on main.
+    role = filed()
+    assert store.archive_conversation_if_runner(
+        role.id, expected_runner=role, withdraw_startup=True
+    )
+    fork = store.fork_conversation(
+        cleaned.id,
+        project_id=project_id,
+        extra_labels={
+            ROLE_LAUNCH_WITHDRAWN_LABEL_KEY: project_cleanup_launch_withdrawn(cleaned.id)
+        },
+    )
+    store.update_conversation(fork.id, archived=True)
+    for launched in (role, fork):
+        assert store.set_runner_id(launched.id, "e" * 32, launch_binding=launched)
