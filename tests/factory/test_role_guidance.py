@@ -1,5 +1,4 @@
-"""The Lead skill, the router's guidance and the ticket-work text: what they say, and which
-sessions get them."""
+"""Guard real instruction composition for the Lead, router and project workers."""
 
 from __future__ import annotations
 
@@ -11,6 +10,7 @@ import pytest
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.connection_deliveries import CONNECTION_DELIVERY_AUTHORITY
 from omnigent.factory.helper_limit import (
     DEFAULT_MAX_CONCURRENT_HELPERS,
     MAX_CONCURRENT_HELPERS_SETTING,
@@ -24,6 +24,7 @@ from omnigent.factory.instructions import (
 from omnigent.factory.role_guidance import (
     COORDINATION_SECTION,
     LEAD_SKILL,
+    PROMPT_ANSWER_POLICY,
     ROUTER_GUIDANCE,
     ROUTING_SECTION,
     TICKET_WORK_INSTRUCTIONS,
@@ -319,8 +320,17 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     # The router the owner chose, when it isn't the Lead, routes but doesn't coordinate.
     router = identity_block("Triage", "Sort the intake.")
     found = text(triage.id)
-    assert found.endswith(f"{mandate}\n\n{router}\n\n{_guided(ROUTER_GUIDANCE)}")
+    # The router receives connection deliveries, so it also gets their authority.
+    routed = f"{ROUTER_GUIDANCE}\n\n{CONNECTION_DELIVERY_AUTHORITY}"
+    assert found.endswith(f"{mandate}\n\n{router}\n\n{_guided(routed)}")
     assert _parts(found) == ["routing", "ticket work"]
+    assert PROMPT_ANSWER_POLICY in found
+    assert "owner's own OK for that exact action and that one prompt" in _flat(found)
+    assert "Blanket permission, agent comments and role messages never count" in _flat(found)
+    assert (
+        "If the tool refuses a prompt as over budget, ask the owner to answer it in person."
+        in _flat(found)
+    )
     role = identity_block("Reviewer", "Review every PR.")
     found = text(reviewer.id)
     assert found.endswith(f"{mandate}\n\n{role}\n\n{_guided(TICKET_WORK_INSTRUCTIONS)}")
@@ -407,7 +417,7 @@ def test_every_guided_session_gets_the_projects_helper_limit(
     limit = DEFAULT_MAX_CONCURRENT_HELPERS if stored is None else stored
     for identity_id, guidance in (
         (LEAD_IDENTITY_UUID, LEAD_SKILL),
-        (triage.id, ROUTER_GUIDANCE),
+        (triage.id, f"{ROUTER_GUIDANCE}\n\n{CONNECTION_DELIVERY_AUTHORITY}"),
         (reviewer.id, TICKET_WORK_INSTRUCTIONS),
     ):
         found = provider.current_instructions(_session(project_id, identity_id))
@@ -416,6 +426,37 @@ def test_every_guided_session_gets_the_projects_helper_limit(
     no_role = provider.current_instructions(_session(project_id, None))
     assert no_role is not None and no_role.endswith(TICKET_WORK_INSTRUCTIONS)
     assert "## Helper sessions" not in no_role
+
+
+@pytest.mark.parametrize("chosen", [False, True], ids=["lead", "chosen router"])
+def test_connection_authority_reaches_only_the_delivery_receiver_while_beta_is_open(
+    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch, chosen: bool
+) -> None:
+    """Deliveries go to the router: the Lead, unless another role is chosen."""
+    project_id = _project(db_uri, runtime)
+    triage, reviewer = (
+        runtime.identities.create_identity(
+            project_id, actor_user_id=None, name=name, instructions=""
+        )
+        for name in ("Triage", "Reviewer")
+    )
+    if chosen:
+        runtime.settings.update(
+            project_id, actor_user_id=None, changes={"router_identity": triage.id}
+        )
+    provider = FactoryInstructionsProvider(runtime)
+
+    def authorized() -> dict[str | None, bool]:
+        return {
+            role: CONNECTION_DELIVERY_AUTHORITY
+            in (provider.current_instructions(_session(project_id, role)) or "")
+            for role in (LEAD_IDENTITY_UUID, triage.id, reviewer.id, None)
+        }
+
+    expected = {LEAD_IDENTITY_UUID: not chosen, triage.id: chosen, reviewer.id: False}
+    assert authorized() == {**expected, None: False}
+    monkeypatch.setattr(runtime, "_beta_ready", lambda: False)
+    assert not any(authorized().values())
 
 
 @pytest.mark.parametrize("limit", [1, 10])

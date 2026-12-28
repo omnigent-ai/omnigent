@@ -55,6 +55,7 @@ def test_parse_minimal(agent_dir: Path) -> None:
     assert spec.local_tools == []
     assert spec.sub_agents == []
     assert spec.model_egress is None
+    assert spec.executor.variant is None
 
 
 def test_parse_model_egress_as_distinct_typed_grant(tmp_path: Path) -> None:
@@ -187,6 +188,24 @@ def test_parse_executor_reasoning_effort_supersedes_llm(tmp_path: Path) -> None:
     assert spec.executor.reasoning_effort == "high"
     assert spec.llm is not None
     assert spec.llm.extra.get("reasoning_effort") == "high"
+
+
+def test_parse_executor_variant(tmp_path: Path) -> None:
+    """``executor.variant`` survives parse as a typed field."""
+    config = {
+        "spec_version": 1,
+        "name": "variant-agent",
+        "executor": {
+            "type": "omnigent",
+            "model": "opencode-go/deepseek-v4.1-flash",
+            "variant": "max",
+            "config": {"harness": "opencode-native"},
+        },
+    }
+    (tmp_path / "config.yaml").write_text(yaml.dump(config))
+    spec = parse(tmp_path)
+    assert spec.executor.variant == "max"
+    assert spec.executor.config == {"harness": "opencode-native"}
 
 
 def test_parse_llm_missing_model(tmp_path: Path) -> None:
