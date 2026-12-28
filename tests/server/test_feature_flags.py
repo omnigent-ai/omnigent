@@ -702,6 +702,24 @@ def test_the_etag_reads_stamp_is_off_unless_turned_on(monkeypatch: pytest.Monkey
     assert feature_flags.github_etag_reads_stamp() is False
 
 
+def test_the_working_copy_snapshot_stamp_is_off_unless_turned_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.server import feature_flags
+
+    assert feature_flags.working_copy_snapshot_stamp() is None
+    for environ, stamp in [({}, False), ({FEATURES_ENV_VAR: "working_copy_snapshot"}, True)]:
+        flags = resolve_feature_flags(environ)
+        monkeypatch.setattr(feature_flags, "_serving_feature_flags", lambda flags=flags: flags)
+        assert feature_flags.working_copy_snapshot_stamp() is stamp
+
+    def failing() -> FeatureFlags:
+        raise RuntimeError("rollout service down")
+
+    monkeypatch.setattr(feature_flags, "_serving_feature_flags", failing)
+    assert feature_flags.working_copy_snapshot_stamp() is False
+
+
 def test_opt_in_gates_are_off_outside_a_server_and_follow_the_serving_provider() -> None:
     gates = {
         Feature.KMS_ENVELOPE_WRITES: feature_flags.kms_envelope_writes_enabled,
