@@ -113,6 +113,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 ## Features
 
+- [Factory ticket delivery notices](./factory-ticket-notices.md) covers missed
+  role notifications in ticket activity and the router digest.
 - [Factory ticket responsibility](./factory-ticket-owner.md) covers the ticket property and its access/recovery states.
 - [Factory ticket creation and media](./factory-ticket-media.md) covers inline
   filing and image/video context in descriptions and comments.
@@ -190,7 +192,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
   `omnigent login`, host daemon credentials, Databricks auth modes, and embedded
   authentication for project writes.
 - [Sessions](./sessions.md) covers the sidebar, whole-session and message forks,
-  custom-agent targets, fork access checks, archive, reconnect, and resume.
+  custom-agent targets, fork access checks, archive, reconnect, resume, and the
+  Share dialog.
 - [Video recordings](./video-rendering.md) covers inline chat playback, remote
   recording links, file previews, and download fallbacks.
 - [Data-file table preview](./data-table-preview.md) covers CSV, TSV, Excel and
@@ -237,11 +240,11 @@ map an area, remove it here in the same change.
 - Files and the workspace browser: `tests/e2e_ui/files/`, `tests/browser_ui/files/`
 - Comments: `tests/e2e_ui/comments/`
 - Sharing and session permissions: `tests/e2e_ui/collaboration/` (only automation
-  sharing and its managed-session warning are mapped)
+  sharing, its managed-session warning and the session Share dialog are mapped)
 - GitHub integration: `tests/e2e_ui/github/`
 - Scheduled tasks: `tests/e2e_ui/scheduled/`
 - Saved workflows and cloning: `tests/e2e_ui/workflows/`
-- Project boards (ticket comments, stage moves, new tickets): `tests/e2e_ui/projects/`
+- Project boards (other ticket comment behavior, stage moves, new tickets): `tests/e2e_ui/projects/`
 - In-app browser: `tests/e2e_ui/browser/` (session cookie sharing is covered in
   Sessions; other browser behavior remains unmapped)
 - Desktop app: `tests/e2e_ui/desktop/`
