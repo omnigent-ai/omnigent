@@ -1,8 +1,9 @@
-"""Run every pre-commit hook in CI, with independent read-only groups in parallel."""
+"""Run every pre-commit hook in CI, with independent groups in parallel."""
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -89,7 +90,69 @@ def partition_hooks(
     return writers, groups, leftover, hygiene
 
 
-def _run_precommit(skip: list[str], log_path: Path) -> int:
+def tool_directories(root: Path = ROOT) -> list[Path]:
+    """Return untracked tool directories that system hooks execute from."""
+    found: list[Path] = []
+    venv = root / ".venv"
+    if venv.exists():
+        found.append(Path(".venv"))
+    for dirpath, dirnames, _filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if name not in {".git", ".venv", "node_modules"}]
+        if "node_modules" in os.listdir(dirpath):
+            candidate = Path(dirpath) / "node_modules"
+            if candidate.is_dir():
+                found.append(candidate.relative_to(root))
+    return found
+
+
+def link_tool_directories(source_root: Path, destination_root: Path) -> None:
+    """Point a writer worktree at the checkout's installed tools."""
+    for relative in tool_directories(source_root):
+        source = source_root / relative
+        target = destination_root / relative
+        if target.exists() or target.is_symlink():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(source)
+
+
+def prepare_writer_checkout(root: Path = ROOT) -> Path:
+    """Create a detached worktree so writers do not share the reader tree."""
+    parent = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "precommit-ci"
+    parent.mkdir(parents=True, exist_ok=True)
+    checkout = parent / "writers"
+    if checkout.exists():
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(checkout)],
+            cwd=root,
+            check=False,
+        )
+        if checkout.exists():
+            shutil.rmtree(checkout)
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", str(checkout), "HEAD"],
+        cwd=root,
+        check=True,
+    )
+    try:
+        link_tool_directories(root, checkout)
+    except Exception:
+        remove_writer_checkout(checkout, root)
+        raise
+    return checkout
+
+
+def remove_writer_checkout(checkout: Path, root: Path = ROOT) -> None:
+    subprocess.run(
+        ["git", "worktree", "remove", "--force", str(checkout)],
+        cwd=root,
+        check=False,
+    )
+    if checkout.exists():
+        shutil.rmtree(checkout)
+
+
+def _run_precommit(skip: list[str], log_path: Path, cwd: Path = ROOT) -> int:
     env = os.environ.copy()
     if skip:
         env["SKIP"] = ",".join(skip)
@@ -98,7 +161,7 @@ def _run_precommit(skip: list[str], log_path: Path) -> int:
     with log_path.open("w", encoding="utf-8") as log_file:
         completed = subprocess.run(
             [sys.executable, "-m", "pre_commit", "run", "--all-files", "--show-diff-on-failure"],
-            cwd=ROOT,
+            cwd=cwd,
             env=env,
             stdout=log_file,
             stderr=subprocess.STDOUT,
@@ -113,12 +176,18 @@ def _print_log(name: str, log_path: Path) -> None:
     sys.stdout.flush()
 
 
-def _run_serial(name: str, members: list[str], hook_ids: list[str], log_dir: Path) -> int:
+def _run_serial(
+    name: str,
+    members: list[str],
+    hook_ids: list[str],
+    log_dir: Path,
+    cwd: Path = ROOT,
+) -> int:
     if not members:
         return 0
     skip = [hook_id for hook_id in hook_ids if hook_id not in members]
     log_path = log_dir / f"{name}.log"
-    returncode = _run_precommit(skip, log_path)
+    returncode = _run_precommit(skip, log_path, cwd)
     _print_log(name, log_path)
     return returncode
 
@@ -134,23 +203,30 @@ def main() -> int:
         print("pre-commit CI runner did not partition every configured hook", file=sys.stderr)
         return 2
 
+    log_dir = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "precommit-ci"
+    log_dir.mkdir(parents=True, exist_ok=True)
+
     subprocess.run(
         [sys.executable, "-m", "pre_commit", "install-hooks"],
         cwd=ROOT,
         check=True,
     )
 
-    log_dir = Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "precommit-ci"
-    log_dir.mkdir(parents=True, exist_ok=True)
-
     failures = 0
-    # Unknown hooks stay serial: a new hook may rewrite files.
-    if _run_serial("writers", [*writers, *leftover], hook_ids, log_dir) != 0:
-        failures += 1
-
-    if groups:
-        with ThreadPoolExecutor(max_workers=max(1, len(groups))) as pool:
+    writer_members = [*writers, *leftover]
+    writer_checkout = prepare_writer_checkout() if writer_members else None
+    try:
+        # Writers use their own worktree so a rewrite cannot fail a reader.
+        # Unknown hooks stay with the writers: a new hook may rewrite files.
+        with ThreadPoolExecutor(max_workers=max(1, len(groups) + 1)) as pool:
             futures = {}
+            if writer_checkout is not None:
+                skip = [hook_id for hook_id in hook_ids if hook_id not in writer_members]
+                log_path = log_dir / "writers.log"
+                futures[pool.submit(_run_precommit, skip, log_path, writer_checkout)] = (
+                    "writers",
+                    log_path,
+                )
             for name, members in groups.items():
                 skip = [hook_id for hook_id in hook_ids if hook_id not in members]
                 log_path = log_dir / f"{name}.log"
@@ -161,6 +237,9 @@ def main() -> int:
                 _print_log(name, log_path)
                 if returncode != 0:
                     failures += 1
+    finally:
+        if writer_checkout is not None:
+            remove_writer_checkout(writer_checkout)
 
     if _run_serial("hygiene", hygiene, hook_ids, log_dir) != 0:
         failures += 1

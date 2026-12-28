@@ -2,7 +2,11 @@
 
 from pathlib import Path
 
-from dev.lint.run_precommit_ci import configured_hook_ids, partition_hooks
+from dev.lint.run_precommit_ci import (
+    configured_hook_ids,
+    link_tool_directories,
+    partition_hooks,
+)
 
 
 def test_partition_covers_every_configured_hook() -> None:
@@ -27,6 +31,21 @@ def test_unknown_hook_is_kept_in_leftover() -> None:
     assert groups["web-tsc"] == ["web-tsc"]
     assert leftover == ["brand-new-hook"]
     assert hygiene == ["check-yaml"]
+
+
+def test_writer_checkout_reuses_installed_tools(tmp_path: Path) -> None:
+    source = tmp_path / "src"
+    destination = tmp_path / "dest"
+    (source / ".venv" / "bin").mkdir(parents=True)
+    (source / "web" / "node_modules" / ".bin").mkdir(parents=True)
+    destination.mkdir()
+
+    link_tool_directories(source, destination)
+
+    assert (destination / ".venv").resolve() == (source / ".venv").resolve()
+    assert (destination / "web" / "node_modules").resolve() == (
+        source / "web" / "node_modules"
+    ).resolve()
 
 
 def test_lint_workflow_runs_the_parallel_precommit_runner() -> None:
