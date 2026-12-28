@@ -121,7 +121,12 @@ with their own terminal retain the switcher.
 **User shells:**
 
 - Open a new shell from the workspace rail on desktop, or from the header menu
-  on a phone.
+  on a phone. The Shells panel and the phone's Shells drawer offer **New shell**
+  only to the session owner, and not in a read-only sub-agent session (a Claude
+  Code sub-agent, or a closed sub-agent other than a Codex side chat); its shells
+  stay read-only there. The workspace rail's **+** menu offers a shell to editors
+  as well, but leaves it out below edit access and in a read-only sub-agent
+  session, where **Browser** stays.
 - On a touch device, the same key bar sits under each shell. The `touch-keys`
   e2e test opens a shell from the phone's header menu (**Shells → New shell**).
 - In a sandboxed Claude SDK session, use that shell or an agent-launched
@@ -137,6 +142,10 @@ with their own terminal retain the switcher.
   In the Electron desktop app, Cmd/Ctrl+W also closes the selected visible
   workspace tab, using the same terminal confirmation. A read-only viewer's
   terminal stays open. Cmd/Ctrl+Shift+W closes the window.
+  Below edit access, and in a read-only sub-agent session even for its owner,
+  the workspace rail closes no shell: a shell's tab has no close button,
+  Cmd/Ctrl+W leaves it open, and Close other tabs or Close all tabs leave
+  shells open.
 - Closing a shell, from any of these places, first asks its runner what it runs. A shell
   idle at its prompt closes without asking; a busy one asks and names its job, such as "vim is
   running in zsh". When the runner can't answer within half a second, the server is too old to

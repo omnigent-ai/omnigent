@@ -23,12 +23,22 @@ vi.mock("@/lib/pullRequestMetadata/lifecycle", () => ({
   },
   pullRequestMetadataClient: () => (gate.on ? gate.client : null),
 }));
+// The session's capability probe: a reload starts with it in flight, then it says what's served.
+const route = vi.hoisted(() => ({ decided: true, served: true }));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
+  usePullRequestPageRoute: () =>
+    !route.decided
+      ? "loading"
+      : route.served
+        ? { route: "server", key: "k", served: new Set() }
+        : null,
   usePullRequestCapabilityServed: (_sessionId: string, capability: string) =>
-    capability.startsWith("pull_request_metadata."),
+    route.decided && route.served && capability.startsWith("pull_request_metadata."),
   usePullRequestMethodServed: (_sessionId: string, method: string) =>
-    method === "lookupPullRequest" || method === "getPullRequestListStats",
+    route.decided &&
+    route.served &&
+    (method === "lookupPullRequest" || method === "getPullRequestListStats"),
 }));
 const reads = vi.hoisted(() => ({ infoOptions: [] as unknown[], lookups: [] as string[] }));
 vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => {
@@ -54,7 +64,9 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { createGitHubCooldowns } from "@/lib/githubCooldown";
 import { createGitHubReadBudgets } from "@/lib/githubReadBudget";
 import { PullRequestMetadataClient } from "@/lib/pullRequestMetadata/client";
+import { usePullRequestMetadataSession } from "@/lib/pullRequestMetadata/react";
 import { PullRequestMetadataScheduler } from "@/lib/pullRequestMetadata/scheduler";
+import { setSessionHost } from "@/lib/sessionHost";
 import type { Namespace } from "@/lib/pullRequestMetadata/store";
 import type { ListStatsCall, MetadataTransport } from "@/lib/pullRequestMetadata/transport";
 import { useReferencedPullRequest } from "@/lib/pullRequestReferences/useReferencedPullRequest";
@@ -129,13 +141,62 @@ async function keptEntry(fields: Record<string, unknown> = {}): Promise<void> {
   earlier.close();
 }
 
-async function openCatalog(transport: FakeTransport) {
+/** The host's answer that every pull request in the call is unchanged: a 304 for each. */
+function unchanged(call: ListStatsCall): unknown {
+  return {
+    object: "list",
+    mode: "revalidate",
+    data: call.prUrls.map((url) => ({
+      url,
+      status: "found",
+      login: "active-user",
+      account: "active",
+      pull: { read_at: Date.now(), unchanged: true },
+    })),
+    pull_request_metadata: stamp(Date.now()),
+  };
+}
+
+/** A kept entry with diff stats and a requested reviewer, as a list's reads write it. */
+async function keptSizeAndReviewers(
+  state: "OPEN" | "MERGED",
+  reviewer = "reviewer-user",
+): Promise<void> {
+  const earlier = new PullRequestMetadataClient({
+    namespace: NAMESPACE,
+    enabled: () => true,
+    flushDelayMs: 0,
+  });
+  await earlier.ready;
+  earlier.recordRead(READER, URL, {
+    readAt: Date.now() - 1000,
+    sentAt: Date.now() - 1000,
+    data: {
+      title: "Kept title",
+      state,
+      isDraft: false,
+      author: "author-user",
+      requestedReviewers: [{ login: reviewer, kind: "user" }],
+      reviews: [],
+      additions: 12,
+      deletions: 3,
+      changedFiles: 2,
+    },
+    fields: ["title", "state", "author", "reviewers", "reviews", "size"],
+    validators: [],
+  });
+  await earlier.flush();
+  earlier.close();
+}
+
+async function openCatalog(transport: FakeTransport, { loaded = true } = {}) {
   const client = new PullRequestMetadataClient({
     namespace: NAMESPACE,
     enabled: () => true,
     flushDelayMs: 0,
   });
-  await client.ready;
+  // A reload renders before IndexedDB answers: `loaded: false` leaves the load in flight.
+  if (loaded) await client.ready;
   const scheduler = new PullRequestMetadataScheduler({
     client,
     transport,
@@ -164,21 +225,30 @@ function wrapper({ children }: { children: ReactNode }) {
   );
 }
 
-function renderList() {
+function renderList(options?: Parameters<typeof usePullRequestListEntries>[1]) {
   return renderHook(
     () =>
-      usePullRequestListEntries({
-        conversationId: SESSION,
-        active: true,
-        associations: [association],
-        hostOffline: false,
-        sandboxAsleep: false,
-        onSelect: () => {},
-        unlinkPending: false,
-        managesSessionLinks: false,
-      }),
+      usePullRequestListEntries(
+        {
+          conversationId: SESSION,
+          active: true,
+          associations: [association],
+          hostOffline: false,
+          sandboxAsleep: false,
+          onSelect: () => {},
+          unlinkPending: false,
+          managesSessionLinks: false,
+        },
+        options,
+      ),
     { wrapper },
   );
+}
+
+/** The rows the list's last render read on their own. */
+function readUrls(): string[] {
+  const options = reads.infoOptions.at(-1) as { readUrls?: ReadonlySet<string> };
+  return [...(options.readUrls ?? [])];
 }
 
 const scope = {
@@ -217,6 +287,9 @@ beforeEach(() => {
   vi.setSystemTime(1_700_000_000_000);
   gate.on = false;
   gate.schedulerAsked = 0;
+  route.decided = true;
+  route.served = true;
+  setSessionHost(SESSION, READER.hostId);
   reads.infoOptions = [];
   reads.lookups = [];
 });
@@ -226,6 +299,7 @@ afterEach(() => {
   (gate.client as PullRequestMetadataClient | null)?.close();
   gate.scheduler = null;
   gate.client = null;
+  setSessionHost(SESSION, null);
   vi.useRealTimers();
 });
 
@@ -249,23 +323,13 @@ describe("the Pull Requests list on the catalog", () => {
   it("keeps the row through a 304, never blanking it", async () => {
     await keptEntry();
     const transport = new FakeTransport();
-    transport.answer = (call) => ({
-      object: "list",
-      mode: "revalidate",
-      data: call.prUrls.map((url) => ({
-        url,
-        status: "found",
-        login: "active-user",
-        account: "active",
-        pull: { read_at: Date.now(), unchanged: true },
-      })),
-      pull_request_metadata: stamp(Date.now()),
-    });
+    transport.answer = unchanged;
     await openCatalog(transport);
     const { result } = renderList();
     await settle();
 
-    await settle(2 * 60_000);
+    // Past one 15 minute confirmation interval.
+    await settle(16 * 60_000);
 
     expect(transport.calls.length).toBeGreaterThan(0);
     expect(transport.calls[0].revalidate).toBe(true);
@@ -283,6 +347,238 @@ describe("the Pull Requests list on the catalog", () => {
 
     expect(result.current.rows[0].state).toBe("merged");
     expect(transport.calls).toEqual([]);
+  });
+
+  it.each(["OPEN", "MERGED"] as const)(
+    "paints a %s row's diff stats and reviewers from IndexedDB while the host's capabilities load",
+    async (state) => {
+      await keptSizeAndReviewers(state);
+      // A reload: the catalog is open and loaded, the capability probe hasn't answered yet.
+      route.decided = false;
+      const transport = new FakeTransport();
+      await openCatalog(transport);
+
+      const { result } = renderList();
+      await settle();
+
+      const row = result.current.rows[0];
+      expect(row.stats?.additions).toBe(12);
+      expect(row.stats?.deletions).toBe(3);
+      expect(row.reviewers.map((reviewer) => reviewer.login)).toEqual(["reviewer-user"]);
+      expect(transport.calls).toEqual([]);
+      // A kept row isn't read on its own while the probe runs.
+      const options = reads.infoOptions.at(-1) as { readUrls?: ReadonlySet<string> };
+      expect([...(options.readUrls ?? [])]).toEqual([]);
+    },
+  );
+
+  it("revalidates a kept row once the probe says the host serves the catalog", async () => {
+    await keptSizeAndReviewers("OPEN");
+    route.decided = false;
+    const transport = new FakeTransport();
+    transport.answer = unchanged;
+    await openCatalog(transport);
+    const { result, rerender } = renderList();
+    await settle(2 * 60_000);
+    expect(transport.calls).toEqual([]);
+
+    route.decided = true;
+    rerender();
+    await settle(16 * 60_000);
+
+    expect(transport.calls.length).toBeGreaterThan(0);
+    expect(transport.calls.every((call) => call.revalidate)).toBe(true);
+    expect(result.current.rows[0].stats?.additions).toBe(12);
+  });
+
+  it("reads as before once the probe says the host doesn't serve the catalog", async () => {
+    await keptSizeAndReviewers("OPEN");
+    route.decided = false;
+    const transport = new FakeTransport();
+    await openCatalog(transport);
+    const { rerender } = renderList();
+    await settle();
+
+    route.served = false;
+    route.decided = true;
+    rerender();
+    await settle();
+
+    const options = reads.infoOptions.at(-1) as { readUrls?: unknown };
+    // A list without a window reads every row, as with the flag off.
+    expect(options.readUrls).toBeUndefined();
+    expect(transport.calls).toEqual([]);
+  });
+
+  it("reads no row on its own while IndexedDB loads after a reload, then paints what it kept", async () => {
+    await keptSizeAndReviewers("OPEN");
+    route.decided = false;
+    await openCatalog(new FakeTransport(), { loaded: false });
+
+    const { result } = renderList();
+    expect(readUrls()).toEqual([]);
+    await settle();
+
+    expect(result.current.rows[0].stats?.additions).toBe(12);
+    // No render, before or after the load, read a row on its own.
+    expect(
+      reads.infoOptions.every(
+        (options) => (options as { readUrls?: ReadonlySet<string> }).readUrls?.size === 0,
+      ),
+    ).toBe(true);
+  });
+
+  it("leaves what depends on the reading account blank until the host serves the catalog", async () => {
+    // The account that read the entry is a requested reviewer: that's Needs you for it alone.
+    await keptSizeAndReviewers("OPEN", READER.login);
+    route.decided = false;
+    const transport = new FakeTransport();
+    transport.answer = unchanged;
+    await openCatalog(transport);
+    const { result, rerender } = renderList();
+    await settle();
+
+    expect(result.current.rows[0].reviewers.map((reviewer) => reviewer.login)).toEqual([
+      READER.login,
+    ]);
+    expect(result.current.rows[0].needsYou).toBe(false);
+
+    route.decided = true;
+    rerender();
+    await settle();
+
+    expect(result.current.rows[0].needsYou).toBe(true);
+  });
+
+  it("keeps a selected kept row watch-only while the host's capabilities load", async () => {
+    await keptSizeAndReviewers("OPEN");
+    route.decided = false;
+    const transport = new FakeTransport();
+    await openCatalog(transport);
+
+    const { result } = renderList({ readWindow: { visible: [URL], exceptions: [URL] } });
+    await settle();
+
+    expect(result.current.rows[0].stats?.additions).toBe(12);
+    expect(readUrls()).toEqual([]);
+    expect(transport.calls).toEqual([]);
+  });
+
+  it("doesn't paint what another host read after the session moved, and reads the row", async () => {
+    await keptSizeAndReviewers("OPEN");
+    setSessionHost(SESSION, "host-2");
+    route.decided = false;
+    await openCatalog(new FakeTransport());
+
+    const { result } = renderList();
+    await settle();
+
+    expect(result.current.rows[0].stats).toBeUndefined();
+    expect(result.current.rows[0].reviewers).toEqual([]);
+    expect(readUrls()).toEqual([URL]);
+  });
+
+  it("doesn't listen for session host changes with the flag off", async () => {
+    let renders = 0;
+    renderHook(
+      () => {
+        renders += 1;
+        return usePullRequestMetadataSession(SESSION, { paintWhileLoading: true });
+      },
+      { wrapper },
+    );
+    await settle();
+    const before = renders;
+
+    act(() => setSessionHost(SESSION, "host-2"));
+
+    expect(renders).toBe(before);
+  });
+
+  it("keeps a row's want through the catalog's load and a session host change", async () => {
+    await keptSizeAndReviewers("OPEN");
+    const transport = new FakeTransport();
+    // A pass that goes before the load stays in flight, so nothing else moves.
+    transport.listStats = () => new Promise(() => {});
+    const { client, scheduler } = await openCatalog(transport, { loaded: false });
+    let subscribes = 0;
+    let stops = 0;
+    const subscribeTarget = client.subscribeTarget.bind(client);
+    client.subscribeTarget = (...args) => {
+      subscribes += 1;
+      const stop = subscribeTarget(...args);
+      return () => {
+        stops += 1;
+        stop();
+      };
+    };
+    let wants = 0;
+    let releases = 0;
+    const want = scheduler.want.bind(scheduler);
+    scheduler.want = (wanted, need) => {
+      wants += 1;
+      const release = want(wanted, need);
+      return () => {
+        releases += 1;
+        release();
+      };
+    };
+
+    renderList();
+    await settle();
+    act(() => setSessionHost(SESSION, "host-2"));
+    await settle();
+
+    expect(wants).toBe(1);
+    expect(releases).toBe(0);
+    expect(subscribes).toBe(1);
+    expect(stops).toBe(0);
+  });
+
+  it("reads nothing for a hostless session until the probe answers, then reads every row", async () => {
+    await keptSizeAndReviewers("OPEN");
+    setSessionHost(SESSION, null);
+    route.decided = false;
+    await openCatalog(new FakeTransport());
+
+    const { result, rerender } = renderList();
+    await settle();
+
+    expect(result.current.rows[0].stats).toBeUndefined();
+    const probing = reads.infoOptions.at(-1) as { readUrls?: ReadonlySet<string> };
+    expect(probing.readUrls).toBeInstanceOf(Set);
+    expect([...(probing.readUrls ?? [])]).toEqual([]);
+
+    route.served = false;
+    route.decided = true;
+    rerender();
+    await settle();
+
+    const answered = reads.infoOptions.at(-1) as { readUrls?: unknown };
+    // A list without a window reads every row, as without the catalog.
+    expect(answered.readUrls).toBeUndefined();
+  });
+
+  it("reads a hostless session's selected row only once the probe answers, and no other", async () => {
+    await keptSizeAndReviewers("OPEN");
+    setSessionHost(SESSION, null);
+    route.decided = false;
+    await openCatalog(new FakeTransport());
+
+    const { result, rerender } = renderList({ readWindow: { visible: [], exceptions: [URL] } });
+    await settle();
+    expect(readUrls()).toEqual([]);
+
+    route.served = false;
+    route.decided = true;
+    rerender();
+    await settle();
+
+    expect(result.current.rows[0].stats).toBeUndefined();
+    // As without the catalog: the window's read targets, not every row.
+    const options = reads.infoOptions.at(-1) as { readUrls?: ReadonlySet<string> };
+    expect(options.readUrls).toBeInstanceOf(Set);
+    expect([...(options.readUrls ?? [])]).toEqual([URL]);
   });
 
   it("reads exactly as before with the flag off: the per-row read, and no catalog", async () => {

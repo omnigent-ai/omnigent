@@ -4,6 +4,7 @@
 // Archived sessions list (which moved here out of the sidebar).
 
 import { Fragment, type ReactNode } from "react";
+import userEvent from "@testing-library/user-event";
 import { EmbeddedProvider } from "@/lib/embedded";
 import {
   act,
@@ -17,7 +18,7 @@ import {
 } from "@testing-library/react";
 import { Link, MemoryRouter, useLocation } from "react-router-dom";
 import type * as IdentityApi from "@/lib/identity";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { toast } from "sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -249,10 +250,7 @@ vi.mock("@/hooks/useConversations", async () => {
     }),
   };
 });
-// Radix Select uses a portal + pointer events jsdom can't drive; stub it to a
-// native <select> so tests can drive both the color-theme dropdown and the
-// archived project filter. The real page puts data-testid on SelectTrigger,
-// so the stub lifts it from the trigger child onto the native <select>.
+// Stub remaining Radix selects for jsdom, forwarding each trigger's test ID to the native select.
 vi.mock("@/components/ui/select", async () => {
   const { Children, isValidElement } = await import("react");
   const SelectTrigger = ({ children }: { children?: ReactNode }) => children;
@@ -415,6 +413,15 @@ beforeEach(() => {
   mocks.refetch.mockReset();
   delete (window as unknown as Record<string, unknown>).omnigentDesktop;
 });
+
+/** Records what the page sends the host's analytics sink, until the test ends. */
+function recordAnalytics(): host.OmnigentAnalyticsEvent[] {
+  const events: host.OmnigentAnalyticsEvent[] = [];
+  host.setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+  onTestFinished(() => host.setOmnigentHostConfig({}));
+  return events;
+}
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -426,6 +433,7 @@ afterEach(() => {
   // selected in one test doesn't leak into the next.
   document.documentElement.removeAttribute("data-theme");
   document.documentElement.removeAttribute("data-custom-translucent-sidebar");
+  document.documentElement.removeAttribute("data-full-width-chat");
   for (const property of Array.from(document.documentElement.style)) {
     if (property.startsWith("--custom-")) document.documentElement.style.removeProperty(property);
   }
@@ -941,7 +949,9 @@ describe("SettingsPage", () => {
 
   it("asks before terminal copying by default and explains the scope", () => {
     renderPage("/settings/general");
-    const select = screen.getByTestId("terminal-clipboard-preference-select");
+    expect(screen.getByRole("heading", { name: "General" })).toBeInTheDocument();
+    const select = screen.getByRole("combobox", { name: "Copying from terminals" });
+    expect(select).toHaveAttribute("data-testid", "terminal-clipboard-preference-select");
     expect(select).toHaveValue("ask");
     expect(screen.getByText("Copying from terminals")).toBeInTheDocument();
     expect(screen.getByText(/Control copying from all sessions/)).toBeInTheDocument();
@@ -955,6 +965,7 @@ describe("SettingsPage", () => {
   });
 
   it("persists terminal clipboard choices and can revoke copying", () => {
+    const events = recordAnalytics();
     renderPage("/settings/general");
     const select = screen.getByTestId("terminal-clipboard-preference-select");
     fireEvent.change(select, { target: { value: "allow" } });
@@ -968,6 +979,16 @@ describe("SettingsPage", () => {
     fireEvent.change(select, { target: { value: "ask" } });
     expect(select).toHaveValue("ask");
     expect(readTerminalClipboardPreference()).toBe("ask");
+
+    // Each choice reaches the host's analytics with its value, which is one of a fixed set.
+    expect(events.filter((event) => event.type === "value_change")).toEqual(
+      ["allow", "block", "ask"].map((value) => ({
+        type: "value_change",
+        componentId: "settings.general.terminal_clipboard",
+        componentKind: "select",
+        value,
+      })),
+    );
   });
 
   it("loads a saved terminal clipboard decision and updates from same-tab changes", () => {
@@ -1274,6 +1295,72 @@ describe("SettingsPage", () => {
     );
   });
 
+  it("shows every page unpinned with the tabs sidebar until one is pinned", () => {
+    mocks.workspaceSidebarV2 = true;
+    writeSessionWorkspaceState("opened", { rightRailTab: "changes", openPanels: ["changes"] });
+    renderPage("/settings/appearance");
+    for (const label of ["Files", "Changes", "Pull Requests", "Tasks", "Agents"]) {
+      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
+        "aria-pressed",
+        "false",
+      );
+    }
+    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
+    expect(
+      screen.getByRole("img", { name: "Sidebar preview: all pages in the + menu." }),
+    ).toBeInTheDocument();
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Pin Files" }));
+    expect(screen.getByRole("button", { name: "Pin Files" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(localStorage.getItem("omnigent:pinned-workspace-tabs")).toBe('["files"]');
+    // A page the session opened from + stays open.
+    expect(readSessionWorkspaceState("opened")).toEqual({
+      rightRailTab: "changes",
+      openPanels: ["changes"],
+    });
+
+    // Another window changes the pins: the buttons and the picker follow without a remount.
+    act(() => {
+      localStorage.setItem("omnigent:pinned-workspace-tabs", '["changes","tasks"]');
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:pinned-workspace-tabs" }));
+    });
+    for (const [label, pressed] of [
+      ["Files", "false"],
+      ["Changes", "true"],
+      ["Tasks", "true"],
+    ] as const) {
+      expect(screen.getByRole("button", { name: `Pin ${label}` })).toHaveAttribute(
+        "aria-pressed",
+        pressed,
+      );
+    }
+    const picker = screen.getByRole("radiogroup", { name: "Default Workspace tab" });
+    expect(
+      within(picker)
+        .getAllByRole("radio")
+        .map((radio) => radio.textContent),
+    ).toEqual(["Changes", "Tasks"]);
+    expect(within(picker).getByRole("radio", { name: "Changes" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+
+    // A reset in another window clears them again.
+    act(() => {
+      localStorage.removeItem("omnigent:pinned-workspace-tabs");
+      window.dispatchEvent(new StorageEvent("storage", { key: "omnigent:pinned-workspace-tabs" }));
+    });
+    expect(screen.getByRole("button", { name: "Pin Changes" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(screen.queryByRole("radiogroup", { name: "Default Workspace tab" })).toBeNull();
+  });
+
   it("lets every workspace page be unpinned, remembers the choice, and selects a pinned default", () => {
     writeSessionWorkspaceState("file", {
       rightRailTab: "files",
@@ -1329,7 +1416,9 @@ describe("SettingsPage", () => {
     localStorage.clear();
     renderPage("/settings/appearance");
 
-    const select = screen.getByTestId("color-theme-select") as HTMLSelectElement;
+    expect(screen.getByRole("heading", { name: "Appearance" })).toBeInTheDocument();
+    const select = screen.getByRole("combobox", { name: "Color theme" }) as HTMLSelectElement;
+    expect(select).toHaveAttribute("data-testid", "color-theme-select");
     // Nothing stored → the default (Omnigent) palette is selected and no
     // data-theme override is applied to the document.
     expect(select.value).toBe("omni");
@@ -1652,6 +1741,7 @@ describe("SettingsPage", () => {
     fireEvent.click(screen.getByRole("button", { name: "Pin Changes" }));
     fireEvent.click(screen.getByTestId("hide-unconfigured-harnesses-toggle"));
     fireEvent.click(screen.getByTestId("fold-assistant-narration-toggle"));
+    fireEvent.click(screen.getByTestId("full-width-chat-toggle"));
     fireEvent.change(screen.getByTestId("project-folder-page-size-input"), {
       target: { value: "3" },
     });
@@ -1689,6 +1779,7 @@ describe("SettingsPage", () => {
     expect(localStorage.getItem("omnigent:code-font-size")).toBe("15");
     expect(localStorage.getItem("omnigent:code-font-weight")).toBe("500");
     expect(localStorage.getItem("omnigent:fold-assistant-narration")).toBe("true");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBe("true");
     expect(screen.getByTestId("fold-assistant-narration-toggle")).toHaveAttribute(
       "aria-checked",
       "true",
@@ -1761,6 +1852,25 @@ describe("SettingsPage", () => {
       "true",
     );
     expect(localStorage.getItem("omnigent:hidden-picker-agents")).toBeNull();
+    expect(screen.getByTestId("full-width-chat-toggle")).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBeNull();
+    expect(document.documentElement).not.toHaveAttribute("data-full-width-chat");
+  });
+
+  it("applies the full-width chat toggle immediately and persists it", () => {
+    renderPage("/settings/appearance");
+    const toggle = screen.getByTestId("full-width-chat-toggle");
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBe("true");
+    expect(document.documentElement).toHaveAttribute("data-full-width-chat", "true");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem("omnigent:full-width-chat")).toBe("false");
+    expect(document.documentElement).not.toHaveAttribute("data-full-width-chat");
   });
 
   it("lets you clear and retype the font size without clamping mid-edit", () => {
@@ -2468,6 +2578,25 @@ describe("SettingsPage", () => {
     },
   );
 
+  it("renders Archived settings with a native retention select and persists changes", async () => {
+    const user = userEvent.setup();
+    mocks.projectNames = ["Alpha"];
+    mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
+    renderPage("/settings/archived");
+
+    expect(screen.getByRole("heading", { name: "Archived sessions" })).toBeInTheDocument();
+    const retention = screen.getByRole("combobox", {
+      name: "Mark archived sessions as expired after",
+    }) as HTMLSelectElement;
+    expect(retention).toHaveValue("never");
+    expect(retention.tagName).toBe("SELECT");
+
+    await user.selectOptions(retention, "30");
+
+    expect(retention).toHaveValue("30");
+    expect(localStorage.getItem("omnigent:archived-retention-days")).toBe("30");
+  });
+
   it("deletes an archived session after confirming, with no row-click navigation", () => {
     mocks.conversations = [conv("conv_archived", { archived: true, title: "Old chat" })];
     renderPage("/settings/archived");
@@ -2499,6 +2628,7 @@ describe("SettingsPage", () => {
       }),
       conv("conv_active"),
     ];
+    const events = recordAnalytics();
     renderPage("/settings/archived");
 
     // "All projects" includes shared archives as well as owned ones.
@@ -2534,6 +2664,10 @@ describe("SettingsPage", () => {
       project: undefined,
       visibility: "archived",
     });
+
+    // The project filter reports nothing, so no project's name reaches the host's analytics.
+    expect(events.filter((event) => event.type === "value_change")).toEqual([]);
+    expect(JSON.stringify(events)).not.toMatch(/Alpha|Beta/);
   });
 
   it("hides the project filter when no archived session belongs to a project", () => {

@@ -62,6 +62,7 @@ export interface ElicitResult {
 export interface PostEventResponse {
   /** True for item-typed events (persisted); false for interrupt / approval. */
   queued: boolean;
+  alreadyAnswered?: boolean;
   /**
    * Store-assigned conversation item id for item-typed events.
    * Matches `session.input.consumed.data.item_id`; absent for
@@ -469,6 +470,7 @@ export {
 
 function postEventResponseFromWire(wire: {
   queued: boolean;
+  already_answered?: boolean;
   item_id?: string;
   denied?: boolean;
   rejected?: boolean;
@@ -480,6 +482,7 @@ function postEventResponseFromWire(wire: {
 }): PostEventResponse {
   return {
     queued: wire.queued,
+    ...(wire.already_answered ? { alreadyAnswered: true } : {}),
     itemId: wire.item_id,
     denied: wire.denied,
     rejected: wire.rejected,
@@ -1659,12 +1662,28 @@ export async function launchRunner(
  */
 export async function launchManagedHost(
   sessionId: string,
-  sandbox: { provider: string | null; workspace: string | null; hostId?: string },
+  sandbox: {
+    provider: string | null;
+    workspace: string | null;
+    hostId?: string;
+    profileId?: string;
+    profileRevision?: string;
+  },
 ): Promise<Session> {
-  const body: { sandbox_provider?: string; workspace?: string; host_id?: string } = {};
+  const body: {
+    sandbox_provider?: string;
+    workspace?: string;
+    host_id?: string;
+    sandbox_profile_id?: string;
+    sandbox_profile_revision?: string;
+  } = {};
   if (sandbox.provider !== null) body.sandbox_provider = sandbox.provider;
   if (sandbox.workspace !== null) body.workspace = sandbox.workspace;
   if (sandbox.hostId !== undefined) body.host_id = sandbox.hostId;
+  if (sandbox.profileId !== undefined) body.sandbox_profile_id = sandbox.profileId;
+  if (sandbox.profileRevision !== undefined) {
+    body.sandbox_profile_revision = sandbox.profileRevision;
+  }
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/managed-host`,
     {
@@ -2411,7 +2430,14 @@ export async function approve(
       body: JSON.stringify(result),
     },
   );
+  if (!res.ok) {
+    const error = await apiErrorFromResponse(res);
+    if (error.status === 409 && error.code === "parent_answer_in_flight") {
+      return { queued: false, alreadyAnswered: true };
+    }
+    throw error;
+  }
   return postEventResponseFromWire(
-    await readJsonOrThrow<{ queued: boolean; item_id?: string }>(res),
+    await readJsonOrThrow<{ queued: boolean; item_id?: string; already_answered?: boolean }>(res),
   );
 }

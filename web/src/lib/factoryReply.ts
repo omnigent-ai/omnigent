@@ -1,10 +1,15 @@
 // The Factory blocks (`factoryFences.ts`) in a chat's newest assistant reply, for surfaces
-// beside the transcript, such as the composer's question tray.
+// beside the transcript, such as the composer's question tray and the cards pinned at its end.
 import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { isUnclosedFence, remarkFindUnclosedFences } from "@/components/charts/unclosedFences";
-import { type AnyBlock, LIVE_ITEM_PREFIX, type TextDone } from "@/lib/blocks";
+import {
+  type AnyBlock,
+  isTerminalCommandInput,
+  LIVE_ITEM_PREFIX,
+  type TextDone,
+} from "@/lib/blocks";
 import { type FactoryFence, parseFactoryFence, type QuestionFence } from "@/lib/factoryFences";
 
 /** The parts of a parsed tree this reads. */
@@ -14,6 +19,12 @@ interface MarkdownNode {
   value?: string;
   data?: Record<string, unknown>;
   children?: MarkdownNode[];
+}
+
+/** A Factory block in a reply, with the text item it renders in. */
+export interface ReplyItemFence {
+  itemId: string;
+  fence: FactoryFence;
 }
 
 /** A reply's Factory blocks in order, and the one it ends on, if any. */
@@ -35,8 +46,11 @@ const TURN_MARKERS = new Set<AnyBlock["type"]>(["response_start", "response_end"
 const isPastReplyEnd = (block: AnyBlock) =>
   TURN_MARKERS.has(block.type) || (block.type === "error" && block.unansweredSend !== undefined);
 
-// Parsed texts by content, so a re-created block or a rerender reuses its parse. The tray
-// reads one ending text per chat, so a few entries cover every open composer.
+const NO_FENCES: ReplyFactoryFences = { fences: [], trailing: null };
+// Each block's parse, so a reply with many texts parses each once.
+const parsedBlocks = new WeakMap<TextDone, ReplyFactoryFences>();
+// Parsed texts by content, so a re-created block reuses its parse. Only text that mentions a
+// Factory block's info string is kept, so a few entries cover every open chat's newest reply.
 const parsedTexts = new Map<string, ReplyFactoryFences>();
 const PARSED_TEXTS_MAX = 16;
 
@@ -53,23 +67,37 @@ function lastNode(node: MarkdownNode): MarkdownNode {
 }
 
 function textFences(block: TextDone): ReplyFactoryFences {
-  const text = block.fullText;
+  let parsed = parsedBlocks.get(block);
+  if (parsed === undefined) {
+    parsed = FACTORY_FENCE_MARK.test(block.fullText) ? parseText(block.fullText) : NO_FENCES;
+    parsedBlocks.set(block, parsed);
+  }
+  return parsed;
+}
+
+function parseText(text: string): ReplyFactoryFences {
   const cached = parsedTexts.get(text);
   if (cached) return cached;
   const parsed: ReplyFactoryFences = { fences: [], trailing: null };
-  if (FACTORY_FENCE_MARK.test(text)) {
-    const tree = parser.parse(text) as MarkdownNode;
-    const visit = (node: MarkdownNode) => {
-      const fence = closedFence(node);
-      if (fence !== null) parsed.fences.push(fence);
-      for (const child of node.children ?? []) visit(child);
-    };
-    visit(tree);
-    parsed.trailing = closedFence(lastNode(tree));
-  }
+  const tree = parser.parse(text) as MarkdownNode;
+  const visit = (node: MarkdownNode) => {
+    const fence = closedFence(node);
+    if (fence !== null) parsed.fences.push(fence);
+    for (const child of node.children ?? []) visit(child);
+  };
+  visit(tree);
+  parsed.trailing = closedFence(lastNode(tree));
   if (parsedTexts.size >= PARSED_TEXTS_MAX) parsedTexts.delete(parsedTexts.keys().next().value!);
   parsedTexts.set(text, parsed);
   return parsed;
+}
+
+/** The blocks after the chat's last user turn: a message, or a shell command shown as one. */
+function newestReply(blocks: readonly AnyBlock[]): readonly AnyBlock[] {
+  const start = blocks.findLastIndex(
+    (block) => block.type === "user_message" || isTerminalCommandInput(block),
+  );
+  return blocks.slice(start + 1);
 }
 
 /**
@@ -88,6 +116,18 @@ function endingText(blocks: readonly AnyBlock[]): TextDone | null {
     return finished ? block : null;
   }
   return null;
+}
+
+/**
+ * The Factory blocks in the newest reply, in order, each with the text item it renders in. Text
+ * without an item id has no card to stand in for, so it's left out.
+ */
+export function newestReplyItemFences(blocks: readonly AnyBlock[]): ReplyItemFence[] {
+  return newestReply(blocks).flatMap((block) => {
+    if (block.type !== "text_done" || block.ctx.itemId === null) return [];
+    const { itemId } = block.ctx;
+    return textFences(block).fences.map((fence) => ({ itemId, fence }));
+  });
 }
 
 /**

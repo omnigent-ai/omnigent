@@ -1,4 +1,4 @@
-// Routed asks must never make another person's question look like the viewer's approval.
+// Guards routed asks, authored question text, and answers from structured options only.
 import type { ComponentProps } from "react";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useMutation } from "@tanstack/react-query";
@@ -30,6 +30,7 @@ const question: TicketAsk = {
   raised_by_user_id: OTHER,
   position: 3,
   question: "Which layout?\nA. Compact\nB. Spacious",
+  options: ["A. Compact", "B. Spacious"],
 };
 const ticket: Ticket = {
   id: "ticket",
@@ -44,12 +45,14 @@ const ticket: Ticket = {
   updated_at: 1,
 };
 
+const NO_REPLY = () => undefined;
+
 function Attention({
   ask,
   post,
   askText = null,
   onShowAsk,
-  onReply,
+  onReply = NO_REPLY,
 }: {
   ask: Ticket["ask"];
   post: (text: string) => Promise<unknown>;
@@ -84,17 +87,44 @@ function Attention({
 it.each([
   [question, "Question for you", true],
   [{ ...question, responders: [] }, "Response needed", false],
-  [{ ...question, reason: "risk-ok", responders: [] }, "Sign-off needed", false],
+  [{ ...question, reason: "risk-ok", responders: [] }, "Approval needed", false],
   [{ ...question, responders: [OTHER] }, "Response needed", false],
   [
     { ...question, responders: [OTHER], raised_by_user_id: null },
     "Question · Waiting on Pat",
     false,
   ],
-  [{ ...question, reason: "risk-ok" }, "Your sign-off is needed", true],
+  [{ ...question, reason: "risk-ok" }, "Your approval is needed", true],
+  [
+    {
+      ...question,
+      reason: "approved",
+      responders: [VIEWER, OTHER],
+      raised_by_user_id: null,
+      deciders: [VIEWER],
+    },
+    "Your approval is needed",
+    true,
+  ],
+  [
+    {
+      ...question,
+      reason: "approved",
+      responders: [OTHER, VIEWER],
+      raised_by_user_id: null,
+      deciders: [OTHER],
+    },
+    "Waiting for approval from Pat",
+    false,
+  ],
+  [
+    { ...question, reason: "approved", responders: [OTHER, VIEWER], raised_by_user_id: null },
+    "Your approval is needed",
+    true,
+  ],
   [
     { ...question, reason: "risk-ok", responders: [OTHER], raised_by_user_id: null },
-    "Sign-off · Waiting on Pat",
+    "Waiting for approval from Pat",
     false,
   ],
 ])("keeps the audience and kind explicit: %s", (ask, title, needsViewer) => {
@@ -106,9 +136,11 @@ it.each([
       </QueryClientProvider>
     </MemoryRouter>,
   );
-  const card = screen.getByTestId("factory-ticket-card");
+  const cardLink = screen.getByTestId("factory-ticket-card");
+  const card = cardLink.parentElement!;
   const detail = screen.getByRole("region", { name: title });
-  expect(card).toHaveTextContent(title);
+  expect(cardLink).toHaveAccessibleName(ticket.title);
+  expect(cardLink).toHaveAccessibleDescription(new RegExp(title));
   expect(within(card).getByRole("img", { name: title })).toBeInTheDocument();
   expect(detail).toHaveTextContent("Which layout?");
   expect(detail).toHaveClass("border-brand-accent/50", "bg-brand-accent/[0.06]");
@@ -119,27 +151,30 @@ it.each([
   expect(within(detail).queryAllByRole("button").length > 0).toBe(mayReply);
   // A short question shows whole, with no fold.
   expect(within(detail).queryByRole("button", { name: "Show more" })).toBeNull();
-  if (ask.reason !== "question") expect(detail).toHaveTextContent("Required sign-off: risk-ok");
+  if (ask.reason !== "question")
+    expect(detail).toHaveTextContent(`Required approval: ${ask.reason}`);
   expect(screen.queryByRole("button", { name: /approve|decline/i })).toBeNull();
   expect(post).not.toHaveBeenCalled();
 });
 
-it.each([
-  ["an open response", "Which layout?", "Reply", true],
-  ["existing options", question.question, "Or reply in your own words", false],
-])("makes Reply primary for %s and keeps the existing callback", (_case, text, label, primary) => {
+it.each([false, true])("keeps Reply primary with structured choices: %s", (hasOptions) => {
   const reply = vi.fn();
   const post = vi.fn(async () => ({}));
   render(
     <MemoryRouter>
       <QueryClientProvider client={new QueryClient()}>
-        <Attention ask={{ ...question, question: text }} post={post} onReply={reply} />
+        <Attention
+          ask={{ ...question, options: hasOptions ? question.options : [] }}
+          post={post}
+          onReply={reply}
+        />
       </QueryClientProvider>
     </MemoryRouter>,
   );
-  const button = screen.getByRole("button", { name: label });
-  expect(button.classList.contains("bg-primary-cta")).toBe(primary);
-  expect(button.classList.contains("px-0")).toBe(!primary);
+  const button = screen.getByRole("button", { name: "Reply" });
+  expect(button).toHaveClass("bg-primary-cta");
+  expect(button).not.toHaveClass("px-0");
+  expect(button.parentElement).toHaveClass("flex", "items-center", "gap-2");
   fireEvent.click(button);
   expect(reply).toHaveBeenCalledOnce();
   expect(post).not.toHaveBeenCalled();
@@ -357,7 +392,9 @@ it("retains the ask after a comment until the server clears it, then removes att
   rendered.rerender(view(null));
   expect(screen.queryByRole("region")).toBeNull();
   expect(screen.queryByTestId("factory-card-needs-you")).toBeNull();
-  expect(screen.getByTestId("factory-ticket-card")).not.toHaveClass("border-brand-accent/60!");
+  expect(screen.getByTestId("factory-ticket-card").parentElement).not.toHaveClass(
+    "border-brand-accent/60!",
+  );
   rendered.rerender(view(undefined));
   expect(screen.queryByTestId("factory-card-needs-you")).toBeNull();
   expect(screen.getByTestId("factory-label-needs")).toHaveTextContent("Needs a person");
@@ -390,7 +427,7 @@ const renderAsk = (ask: TicketAsk, askText: string | null = null) =>
   );
 
 // Cut detection reads the server's stored copy, counted in code points as the server counts,
-// so trimming, removing choice lines or UTF-16 pairs can't change whether it folds.
+// so trimming or UTF-16 pairs can't change whether it folds.
 it.each([
   ["500 characters ending in a space", "Pick a window. ".repeat(40).slice(0, 500), true],
   ["499 characters", "Pick a window. ".repeat(40).slice(0, 499), false],
@@ -409,8 +446,7 @@ it.each([
   expect(detail).toHaveTextContent("The rest of this question hasn’t loaded here.");
 });
 
-// Buttons built from a cut final choice must not hide that choice's full line in the expanded
-// ask, even when removing the choices leaves no question text.
+// Structured buttons leave authored choice lines readable when a cut ask expands.
 const emptyStemAsk = `Reply with A or B.\nA. Compact\nB. ${"Spacious ".repeat(60)}Tail retained only in the full comment.`;
 it.each([
   [
@@ -446,12 +482,11 @@ it.each([
     fireEvent.click(showMore);
     const folded = document.getElementById(showMore.getAttribute("aria-controls")!)!;
     expect(folded).toHaveTextContent(tail);
-    // The lines the buttons show stay out of the text; a repeated choice isn't a button.
-    expect(folded).not.toHaveTextContent("A. Compact");
+    // Authored choice lines and repeated choices remain in the question.
+    expect(folded).toHaveTextContent("A. Compact");
     if (whole.includes("rollback window")) {
       expect(folded).toHaveTextContent("B. Spacious: Preserve a rollback window");
-      // The button's own "B. Spacious" line stays hidden beside the repeat.
-      expect(folded.textContent).not.toMatch(/B\. Spacious(?!:)/);
+      expect(folded).toHaveTextContent("B. Spacious");
     }
   },
 );
@@ -560,4 +595,45 @@ it("leaves pull request references as text when a caller supplies its own link c
   expect(screen.queryByRole("link", { name: "#12" })).toBeNull();
   expect(screen.getByText(/#12/)).toBeInTheDocument();
   expect(screen.getByTestId("own-link")).toHaveAccessibleName("the notes");
+});
+
+it.each([
+  { case: "missing", options: undefined },
+  { case: "empty", options: [] },
+])("offers no inferred buttons when structured options are $case", ({ options }) => {
+  renderAsk({ ...question, options, question: question.question + "\nI recommend A: smaller." });
+  const detail = screen.getByRole("region", { name: "Question for you" });
+  expect(within(detail).queryByTestId("factory-ticket-decision-options")).toBeNull();
+  expect(detail).toHaveTextContent("A. Compact");
+  expect(detail).toHaveTextContent("B. Spacious");
+  expect(detail).toHaveTextContent("I recommend A: smaller.");
+  expect(within(detail).getByRole("button", { name: "Reply" })).toBeInTheDocument();
+});
+
+it("renders structured choices even when the question lists different choices", async () => {
+  const post = vi.fn(async () => ({}));
+  render(
+    <MemoryRouter>
+      <QueryClientProvider client={new QueryClient()}>
+        <Attention
+          ask={{
+            ...question,
+            options: ["Keep current", "Try another"],
+            question: question.question + "\nI recommend A: smaller.",
+          }}
+          post={post}
+        />
+      </QueryClientProvider>
+    </MemoryRouter>,
+  );
+  const detail = screen.getByRole("region", { name: "Question for you" });
+  expect(detail).toHaveTextContent("A. Compact");
+  expect(detail).toHaveTextContent("B. Spacious");
+  expect(detail).toHaveTextContent("I recommend A: smaller.");
+  expect(within(detail).queryByTestId("factory-ticket-recommendation")).toBeNull();
+  expect(screen.queryByRole("button", { name: "A. Compact" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Keep current" }));
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith("Decision: Keep current", expect.anything()),
+  );
 });

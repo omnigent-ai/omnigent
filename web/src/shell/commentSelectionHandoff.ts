@@ -52,7 +52,7 @@ export function resolveCommentSelection(
 /** The lines a request selects, cited so the viewer opens the file's source on them. */
 export function commentSelectionLines(request: CommentSelectionRequest): FilePosition | undefined {
   // Lines keep their line breaks, as the review's current-version lines do.
-  const lines = request.text.split(/(?<=\n)/);
+  const lines = request.text.match(/[^\n]*\n|[^\n]+/g) ?? [""];
   const range = selectedLineRange(lines, request.start_index, request.end_index);
   if (!range) return undefined;
   return range.end > range.start

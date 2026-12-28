@@ -22,6 +22,7 @@ import { parseMarkdownIntoBlocks } from "streamdown";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
+import type { Element, ElementContent } from "hast";
 import {
   MarkdownLink,
   ProseMarkdown,
@@ -43,7 +44,7 @@ import type { PersonMentionForm, RoleMentionForm } from "@/lib/mentionPills";
 
 import type { LoadedTicketPullRequests } from "./FactoryTicketPullRequests";
 import { FactoryTicketFileLink } from "./FactoryTicketFileLink";
-import { FactoryTicketMedia } from "./FactoryTicketMedia";
+import { ActivityMediaOpensViewer, FactoryTicketMedia } from "./FactoryTicketMedia";
 import { TEXT_ATTACHMENT_TITLE, ticketMediaDocuments } from "./factoryTicketMediaFormat";
 
 const NEVER_CHANGED = () => false;
@@ -144,7 +145,10 @@ function TicketMarkdownImage({
     <span>{alt || "Attachment unavailable"}</span>
   );
 }
-function TicketMarkdownLink(props: ComponentProps<"a">) {
+function TicketMarkdownLink({
+  openProjectFiles = false,
+  ...props
+}: ComponentProps<"a"> & { openProjectFiles?: boolean }) {
   const projectId = useContext(TicketMediaProjectContext);
   const pullRequests = useContext(TicketPullRequestsContext);
   const reference = pullRequests && parsePullRequestRefHref(props.href);
@@ -164,11 +168,39 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
   }
   // File-path links park their href and keep the path on the marked attribute.
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
+  const fileHref = typeof marked === "string" ? marked : props.href;
   const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
-    typeof marked === "string" ? marked : (props.href ?? ""),
+    fileHref ?? "",
   );
-  return projectId && match?.[1] === projectId && props.title === TEXT_ATTACHMENT_TITLE ? (
-    <FactoryTicketFileLink projectId={projectId} fileId={match[2]}>
+  return projectId &&
+    match?.[1] === projectId &&
+    (props.title === TEXT_ATTACHMENT_TITLE || openProjectFiles) ? (
+    <FactoryTicketFileLink
+      projectId={projectId}
+      fileId={match[2]}
+      renderTrigger={
+        props.title === TEXT_ATTACHMENT_TITLE
+          ? undefined
+          : (open) => (
+              <MarkdownLink
+                {...props}
+                onClick={(event) => {
+                  if (pullRequests) event.stopPropagation();
+                  if (
+                    event.button !== 0 ||
+                    event.ctrlKey ||
+                    event.metaKey ||
+                    event.shiftKey ||
+                    event.altKey
+                  )
+                    return;
+                  event.preventDefault();
+                  open();
+                }}
+              />
+            )
+      }
+    >
       {props.children}
     </FactoryTicketFileLink>
   ) : (
@@ -178,7 +210,27 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
     />
   );
 }
-const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage, a: TicketMarkdownLink };
+function containsMarkdownMedia(node: ElementContent): boolean {
+  return (
+    node.type === "element" &&
+    (node.tagName === "img" ||
+      node.tagName === "video" ||
+      node.children.some(containsMarkdownMedia))
+  );
+}
+// Linked previews keep their author's link; other same-project file links in activity open the viewer.
+function TicketMediaLink(props: ComponentProps<"a"> & { node?: Element }) {
+  const opensViewer = useContext(ActivityMediaOpensViewer);
+  return (
+    <ActivityMediaOpensViewer.Provider value={false}>
+      <TicketMarkdownLink
+        {...props}
+        openProjectFiles={opensViewer && !props.node?.children.some(containsMarkdownMedia)}
+      />
+    </ActivityMediaOpensViewer.Provider>
+  );
+}
+const TICKET_MEDIA_COMPONENTS = { img: TicketMarkdownImage, a: TicketMediaLink };
 // Without a project, only links change, so ordinary images render as before.
 const TICKET_LINK_COMPONENTS = { a: TicketMarkdownLink };
 

@@ -11,8 +11,10 @@
 //   - Client → server: binary frames for keystrokes (`term.onData`);
 //     text frames for JSON control messages (currently only resize).
 
+import { toast } from "sonner";
 import { FitAddon } from "@xterm/addon-fit";
 import { type ISearchOptions, SearchAddon } from "@xterm/addon-search";
+import { UnicodeGraphemesAddon } from "@xterm/addon-unicode-graphemes";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { type FontWeight, type IBufferCell, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -228,6 +230,10 @@ export type ConnectionState =
  *   a raw 1011/1014 is infrastructure, not a deliberate terminal end.
  *
  * Pure helper — exported for direct unit testing.
+ *
+ * Note {@link WS_CLOSE_WRONG_REPLICA} (4400) is deliberately NOT in this
+ * set: how to recover depends on the deployment, and TerminalView owns that
+ * routing-specific recovery.
  *
  * :param code: The WebSocket close code from the ``close`` event,
  *     e.g. ``1006``.
@@ -831,6 +837,9 @@ export class TerminalSession implements DraftTerminal {
     this.term.loadAddon(this.fit);
     this.search = new SearchAddon({ highlightLimit: TERMINAL_FIND_LIMIT });
     this.term.loadAddon(this.search);
+    // xterm's default Unicode 6 table makes most emoji one column. tmux and the TUIs
+    // count them, with VS16 and ZWJ sequences, as two, and redraw by those widths.
+    this.term.loadAddon(new UnicodeGraphemesAddon());
     // Turn bare URLs in terminal output into clickable links; xterm alone
     // renders them as plain text.
     this.term.registerLinkProvider(new TerminalLinkProvider(this.term, activateLink));
@@ -849,6 +858,19 @@ export class TerminalSession implements DraftTerminal {
     // Default is Blob, which forces an async read per chunk. ArrayBuffer
     // keeps the path synchronous and matches xterm.js's preferred input.
     this.ws.binaryType = "arraybuffer";
+
+    // Never queue or replay input. Refuse it while disconnected (one shared
+    // notice per connection attempt) and warn once when delivery is uncertain.
+    let unconfirmedInput = false;
+    let inputRefused = false;
+    const warnUncertainInput = () => {
+      if (!unconfirmedInput) return;
+      unconfirmedInput = false;
+      toast.warning(
+        "Terminal disconnected after input was sent. Delivery may be incomplete; check the terminal before resending.",
+        { id: "terminal-input-uncertain" },
+      );
+    };
 
     // AbortController-scoped listeners so the cleanup's ws.close()
     // can't fire stale `close`/`error` events into the next mount —
@@ -889,6 +911,7 @@ export class TerminalSession implements DraftTerminal {
     this.ws.addEventListener(
       "open",
       () => {
+        inputRefused = false;
         // Send the size first so tmux re-renders at the right
         // dimensions before the user sees the default 80×24 followed
         // by a reflow.
@@ -908,6 +931,8 @@ export class TerminalSession implements DraftTerminal {
         if (ev.data instanceof ArrayBuffer) {
           const bytes = new Uint8Array(ev.data);
           this.term.write(this.codexPalette?.write(bytes) ?? bytes);
+          // Output after the input most likely carries its echo.
+          unconfirmedInput = false;
           const now = performance.now();
           if (now - lastActivityTs > 300) {
             lastActivityTs = now;
@@ -931,6 +956,9 @@ export class TerminalSession implements DraftTerminal {
       "close",
       (ev) => {
         this.clearFittedSize();
+        // A deliberate end (the shell exited, the terminal is gone) is no
+        // sign that input went missing.
+        if (isUnexpectedTerminalClose(ev.code)) warnUncertainInput();
         onState({ kind: "closed", reason: ev.reason || `code ${ev.code}`, code: ev.code });
       },
       { signal },
@@ -944,6 +972,25 @@ export class TerminalSession implements DraftTerminal {
       { signal },
     );
 
+    const sendTerminalInput = (data: string) => {
+      if (this.ws.readyState !== WebSocket.OPEN) {
+        if (!inputRefused) {
+          toast.warning("Terminal is not connected. This input was not sent.", {
+            id: "terminal-input-refused",
+          });
+          inputRefused = true;
+        }
+        return;
+      }
+      unconfirmedInput = true;
+      try {
+        this.ws.send(INPUT_ENCODER.encode(data));
+      } catch {
+        // A throw can race delivery; do not queue or resend the input.
+        warnUncertainInput();
+      }
+    };
+
     this.term.onWriteParsed(() => {
       this.lastOutputAt = performance.now();
     });
@@ -954,8 +1001,7 @@ export class TerminalSession implements DraftTerminal {
       // Stamp before the readyState guard so clipboard trust still reflects
       // local input during a momentary WebSocket hiccup.
       this.lastUserInputAt = performance.now();
-      if (this.ws.readyState !== WebSocket.OPEN) return;
-      this.ws.send(INPUT_ENCODER.encode(d));
+      sendTerminalInput(d);
     });
 
     this.term.attachCustomKeyEventHandler((e) => {
@@ -968,9 +1014,7 @@ export class TerminalSession implements DraftTerminal {
         e.preventDefault();
         onInput?.();
         this.lastUserInputAt = performance.now();
-        if (this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(INPUT_ENCODER.encode(payload));
-        }
+        sendTerminalInput(payload);
       }
       return false;
     });
