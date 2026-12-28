@@ -1056,6 +1056,8 @@ async def test_recovered_tool_turn_without_reply_gets_one_notice(tmp_path: Path)
     ]
     assert len(notices) == 1
     assert idle and notices[0] < idle[0]
+    notice = client.posts[notices[0]][1]["data"]["item_data"]["content"][0]["text"]
+    assert notice == "Codex ended this turn without a reply after its last tool call."
 
 
 def test_terminal_error_from_turn_none_for_clean_turn() -> None:
