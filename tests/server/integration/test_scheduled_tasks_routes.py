@@ -11,6 +11,7 @@ import asyncio
 import contextlib
 import dataclasses
 import json
+import shutil
 import threading
 import time
 import uuid
@@ -27,10 +28,11 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.automations_availability import AUTOMATIONS_HEADER
-from omnigent.db.utils import builtin_agent_id
+from omnigent.db.utils import _engine_cache, _engine_lock, builtin_agent_id, get_or_create_engine
 from omnigent.entities.scheduled_task import ScheduledTaskPolicy
 from omnigent.factory.managed_tasks import manager_mutation_guard
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME
@@ -43,7 +45,7 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ, SharingMode
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import resolve_feature_flags, serve_feature_flags
 from omnigent.server.managed_hosts import ManagedSandboxConfig, ManagedSandboxDeployment
 from omnigent.server.routes import scheduled_tasks as scheduled_tasks_routes
 from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
@@ -80,6 +82,7 @@ from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
 )
 from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
+from tests.conftest import _clear_cached_database_stores
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server import test_factory_connection_rule_ownership as connection_rule_ownership
 from tests.server.conftest import ControllableMockClient
@@ -88,6 +91,16 @@ from tests.server.helpers import FakeSandboxLauncher
 factory_connections = connection_rule_ownership.connections
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("frozen_recurrence_clock")]
+
+_SHARED_APPS: dict[object, tuple[FastAPI, dict[str, object], dict[str, dict[str, object]]]] = {}
+
+
+def _object_state(app: FastAPI) -> dict[str, dict[str, object]]:
+    return {
+        name: dict(value.__dict__)
+        for name, value in app.state._state.items()
+        if hasattr(value, "__dict__")
+    }
 
 
 def _sandbox_deployment(
@@ -198,9 +211,106 @@ def _build_app(
     )
 
 
+def _clear_database(db_uri: str) -> None:
+    """Drop every row a previous test wrote, and keep the migrated schema."""
+    engine = get_or_create_engine(db_uri)
+    dialect = engine.dialect.name
+    table_names = sa.inspect(engine).get_table_names()
+    tables = [
+        table
+        for table in table_names
+        if table != "alembic_version" and not table.startswith("conversation_items_fts")
+    ]
+    if dialect == "cockroachdb":
+        from sqlalchemy.orm import Session
+
+        from omnigent.db.utils import make_named_managed_session_maker, run_write_transaction
+
+        def clear_tables(session: Session) -> None:
+            for table in tables:
+                session.execute(sa.text(f'DELETE FROM "{table}"'))
+
+        session_maker = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.test_database", reuse_shared_reads=False
+        )
+        run_write_transaction(session_maker, "clear_tables", clear_tables)
+        return
+    with engine.begin() as conn:
+        for table in tables:
+            quoted = f"`{table}`" if dialect == "mysql" else f'"{table}"'
+            if dialect == "sqlite":
+                conn.execute(sa.text(f"DELETE FROM {quoted}"))
+            else:
+                conn.execute(sa.text(f"TRUNCATE TABLE {quoted}"))
+        if dialect == "sqlite" and "conversation_items_fts" in table_names:
+            conn.execute(sa.text("DELETE FROM conversation_items_fts"))
+
+
+@pytest.fixture(scope="module")
+def db_uri(
+    tmp_path_factory: pytest.TempPathFactory,
+    _worker_db_uri: str,
+    _sqlite_db_template: Path | None,
+) -> Iterator[str]:
+    """One database for this module so each test can reuse a built app.
+
+    SQLite gets a module file copied from the migrated template. An external
+    worker database keeps its existing URI. Each test clears rows before it runs.
+    """
+    if _worker_db_uri:
+        yield _worker_db_uri
+        return
+
+    db_path = tmp_path_factory.mktemp("scheduled-tasks-db") / "test.db"
+    if _sqlite_db_template is not None:
+        shutil.copyfile(_sqlite_db_template, db_path)
+    uri = f"sqlite:///{db_path}"
+    engine = get_or_create_engine(uri)
+    try:
+        yield uri
+    finally:
+        _clear_cached_database_stores(uri)
+        with _engine_lock:
+            _engine_cache.pop(uri, None)
+        engine.dispose()
+
+
+@pytest.fixture(autouse=True)
+def _reset_scheduled_tasks_db(db_uri: str) -> None:
+    _clear_database(db_uri)
+
+
+def _reset_shared_app(
+    app: FastAPI,
+    snapshot: dict[str, object],
+    object_state: dict[str, dict[str, object]],
+    tmp_path: Path,
+) -> None:
+    """Restore create_app state and point artifact caches at this test's directory."""
+    state = app.state._state
+    state.clear()
+    state.update(snapshot)
+    for name, saved in object_state.items():
+        value = snapshot[name]
+        value.__dict__.clear()
+        value.__dict__.update(saved)
+    serve_feature_flags(lambda: app.state.feature_flags)
+    factory = app.state.factory
+    factory.agent_cache._specs.clear()
+    factory.artifact_store._root = tmp_path / "artifacts"
+    factory.artifact_store._root.mkdir(parents=True, exist_ok=True)
+    factory.agent_cache._cache_dir = tmp_path / "cache"
+    app.state.permission_store._invalidate_resolve_cache_all()
+    factory._gate_cache.clear()
+
+
 @pytest.fixture()
 def auth_app(
-    runtime_init: None, db_uri: str, tmp_path: Path, request: pytest.FixtureRequest
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    _reset_scheduled_tasks_db: None,
+    request: pytest.FixtureRequest,
 ) -> FastAPI:
     # ``True`` turns on the database scheduler, with timers; ``"one_time"`` also
     # enables one-time automations on it; ``"one_time_without_dispatch"`` enables
@@ -209,33 +319,40 @@ def auth_app(
     # ``"overlap"`` and ``"overlap_without_dispatch"`` for overlap modes. ``"queue"``
     # adds queuing to them, and ``"queue_without_overlap"`` enables only its feature.
     param = getattr(request, "param", False)
-    app = _build_app(
-        db_uri,
-        tmp_path,
-        sandbox_config=dataclasses.replace(_sandbox_deployment(), factory_allowed_providers=())
-        if param == "factory-provider"
-        else None,
-        persistent=param
-        in (
-            True,
-            "one_time",
-            "retries",
-            "overlap",
-            "retries_and_overlap",
-            "queue",
-            "queue_without_overlap",
-            "policies",
-            "policy_store_without_feature",
-        ),
-        one_time=param in ("one_time", "one_time_without_dispatch"),
-        retries=param in ("retries", "retries_without_dispatch", "retries_and_overlap"),
-        overlap=param in ("overlap", "overlap_without_dispatch", "retries_and_overlap", "queue"),
-        queue=param in ("queue", "queue_without_overlap"),
-        timers=param in (True, "one_time"),
-        loops=param in (True, "one_time"),
-        policies=param == "policies",
-        policy_store=param in ("policies", "policy_store_without_feature"),
-    )
+    cached = _SHARED_APPS.get(param)
+    if cached is None:
+        app = _build_app(
+            db_uri,
+            tmp_path,
+            sandbox_config=dataclasses.replace(_sandbox_deployment(), factory_allowed_providers=())
+            if param == "factory-provider"
+            else None,
+            persistent=param
+            in (
+                True,
+                "one_time",
+                "retries",
+                "overlap",
+                "retries_and_overlap",
+                "queue",
+                "queue_without_overlap",
+                "policies",
+                "policy_store_without_feature",
+            ),
+            one_time=param in ("one_time", "one_time_without_dispatch"),
+            retries=param in ("retries", "retries_without_dispatch", "retries_and_overlap"),
+            overlap=param
+            in ("overlap", "overlap_without_dispatch", "retries_and_overlap", "queue"),
+            queue=param in ("queue", "queue_without_overlap"),
+            timers=param in (True, "one_time"),
+            loops=param in (True, "one_time"),
+            policies=param == "policies",
+            policy_store=param in ("policies", "policy_store_without_feature"),
+        )
+        _SHARED_APPS[param] = (app, dict(app.state._state), _object_state(app))
+    else:
+        app, snapshot, object_state = cached
+        _reset_shared_app(app, snapshot, object_state, tmp_path)
     _make_user(db_uri)
     _register_host(app, "4b653f6031f35d168cc0b37caa1306d1", "alice@example.com")
     return app
