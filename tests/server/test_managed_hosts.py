@@ -4985,29 +4985,35 @@ def _record_host_reads(monkeypatch: pytest.MonkeyPatch, host_store: HostStore) -
 @pytest.mark.parametrize(
     ("running", "row_online", "resumed"),
     [
-        # Only a running sandbox whose host is live on another replica is left alone.
+        # Automatic recovery requires a confirmed stopped sandbox, even with a stale row.
         (True, True, False),
-        # Running but online nowhere: the forced resume re-execs the host, as before.
-        (True, False, True),
-        # An idle-paused host can keep a fresh row after its tunnel drops, so only a
-        # provider that reports the sandbox running skips.
+        (True, False, False),
+        # A confirmed stop permits recovery despite a still-fresh heartbeat.
         (False, True, True),
-        (None, True, True),
-        (click.ClickException("status lookup failed"), True, True),
+        (None, True, False),
+        (click.ClickException("status lookup failed"), True, False),
     ],
     ids=[
         "running-online-skips",
-        "running-offline-resumes",
+        "running-offline-skips",
         "fresh-row-stopped-resumes",
-        "unknown-resumes",
-        "lookup-error-resumes",
+        "unknown-defers",
+        "lookup-error-defers",
     ],
 )
-@pytest.mark.usefixtures("resume_single_flight")
-async def test_requestless_resume_skips_only_a_running_sandbox_whose_host_is_live(
-    db_uri: str, running: bool | Exception | None, row_online: bool, resumed: bool
+@pytest.mark.parametrize("single_flight", [False, True], ids=["legacy", "coordinated"])
+async def test_requestless_resume_requires_a_confirmed_stop_when_coordinated(
+    db_uri: str,
+    running: bool | Exception | None,
+    row_online: bool,
+    resumed: bool,
+    single_flight: bool,
+    resume_single_flight: set[Feature],
 ) -> None:
-    """A wake no request started leaves a host alone only while it is live on another replica."""
+    """Automatic recovery preserves running or unknown hosts only while coordination is on."""
+    if not single_flight:
+        resume_single_flight.discard(Feature.MANAGED_RESUME_SINGLE_FLIGHT)
+        resumed = True
     host_store = HostStore(db_uri)
     host = _register_sleeping_host(
         host_store, "7a1c0e44b2d94f6a8e3b5c7d9f1a2b3c", online=row_online
@@ -5256,6 +5262,7 @@ async def test_two_replicas_waking_one_host_resume_it_once(
     assert await asyncio.to_thread(winner.resume_entered.wait, 10)
     # The other replica has its own process-local resume lock.
     monkeypatch.setattr(managed, "_resume_locks", {})
+    managed._resume_tasks.clear()
     host_reads = _record_host_reads(monkeypatch, second_store)
     second = asyncio.create_task(
         resume_managed_host(
@@ -5347,6 +5354,7 @@ async def test_turning_single_flight_off_mid_resume_stops_renewals_and_further_c
     )
     assert await asyncio.to_thread(winner.resume_entered.wait, 10)
     monkeypatch.setattr(managed, "_resume_locks", {})
+    managed._resume_tasks.clear()
     second = asyncio.create_task(
         resume_managed_host(host.host_id, second_store, _injected_config(loser), force=True)
     )
