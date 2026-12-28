@@ -305,6 +305,7 @@ def _reset_shared_app(
     factory.artifact_store._root = tmp_path / "artifacts"
     factory.artifact_store._root.mkdir(parents=True, exist_ok=True)
     factory.agent_cache._cache_dir = tmp_path / "cache"
+    factory.agent_cache._resolved_cache_root = None
     app.state.permission_store._invalidate_resolve_cache_all()
     factory._gate_cache.clear()
 
