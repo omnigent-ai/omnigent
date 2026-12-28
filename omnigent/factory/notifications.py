@@ -1587,13 +1587,16 @@ class FactoryNotifications:
                 {role.id: role.name for role in roles.values()},
                 strict=waiting.strict,
             )
-        # A session that took its part of the route, or wrote the event, wasn't waited on.
-        # These are the roles' sessions now, so a role reassigned since delivery can be named.
+        # A session that saved the event, or wrote it, wasn't waited on; one that refused it
+        # never got it. These are the roles' sessions now, so a role reassigned since delivery
+        # can be named.
         metadata = (
             event.payload.get(BATCH_PAYLOAD_KEY, {}) if isinstance(event, TicketEvent) else {}
         )
         done = metadata.get("immediate_route", {}).get("done", {})
-        reached = {session for session in (*done, event.actor.session_id) if session}
+        reached = {session for session, saved in done.items() if saved is True}
+        if event.actor.session_id:
+            reached.add(event.actor.session_id)
         return [
             roles[role_id]
             for role_id in named

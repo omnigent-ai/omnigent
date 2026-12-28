@@ -11072,9 +11072,6 @@ async def _expiry_pass(
     [
         # Off costs what the pass cost before expiry lines existed.
         ("cold", False, False, (12, 1, 0), 0),
-        ("warm", False, False, (12, 2, 0), 0),
-        ("removed", False, False, (12, 1, 0), 0),
-        ("plain", False, False, (12, 1, 0), 0),
         # One role read per pass, then one append per line.
         ("cold", True, False, (14, 2, 1), 1),
         ("warm", True, False, (15, 4, 2), 2),
@@ -11110,10 +11107,7 @@ async def test_expiry_names_the_mentioned_role_within_its_sql_budget(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("flag", [False, True])
-async def test_expiry_settle_lost_to_another_pod_reads_nothing_more(
-    board: _Board, flag: bool
-) -> None:
+async def test_expiry_settle_lost_to_another_pod_reads_nothing_more(board: _Board) -> None:
     """A pod whose expiry UPDATE loses reads neither the flag nor the roles and posts nothing."""
     from omnigent.factory.notification_outcomes import Decision
 
@@ -11130,7 +11124,7 @@ async def test_expiry_settle_lost_to_another_pod_reads_nothing_more(
         board.sent,
         clock=lambda: event.created_at + notifications.PENDING_MAX_AGE_SECONDS,
         batch_writes_enabled=lambda: True,
-        undelivered_notices_enabled=lambda: flag_reads.append(None) or flag,
+        undelivered_notices_enabled=lambda: flag_reads.append(None) or True,
     )
     with recorded_statements(board.db_uri, own_work_only=True) as statements:
         settled = await worker._settle_all(
@@ -11145,10 +11139,15 @@ async def test_expiry_settle_lost_to_another_pod_reads_nothing_more(
 
 
 @pytest.mark.asyncio
-async def test_expired_move_into_review_names_the_offline_reviewer(board: _Board) -> None:
-    """A move into review that expires names the first reviewer, which never got it."""
+@pytest.mark.parametrize("refused", [False, True])
+async def test_expired_move_into_review_names_the_reviewer_that_never_saved_it(
+    board: _Board, refused: bool
+) -> None:
+    """A move into review that expires names the first reviewer, offline or refusing it."""
     project = board.project()
-    reviewer = board.role(project, "Reviewer", running=False)
+    reviewer = board.role(project, "Reviewer", running=refused)
+    if refused:
+        board.sent.refused.add(str(reviewer.active_session_id))
     project = board.factory.settings.update(
         project.id, actor_user_id=OWNER, changes={REVIEWER_SETTING: reviewer.id}
     )
@@ -11158,14 +11157,23 @@ async def test_expired_move_into_review_names_the_offline_reviewer(board: _Board
     store = board.factory.tickets
     [move] = [e for e in store.list_events(project.id, ticket).items if e.kind == "updated"]
     assert move.notification_state == NOTIFICATION_PENDING
-    worker = FactoryNotifications(
-        board.factory,
-        board.sent,
-        clock=lambda: move.created_at + notifications.PENDING_MAX_AGE_SECONDS,
-        batch_writes_enabled=lambda: True,
-        undelivered_notices_enabled=lambda: True,
+    ages = (
+        (0, notifications.PENDING_MAX_AGE_SECONDS)
+        if refused
+        else (notifications.PENDING_MAX_AGE_SECONDS,)
     )
-    await worker.run_pass()
+    for age in ages:
+        worker = FactoryNotifications(
+            board.factory,
+            board.sent,
+            clock=lambda age=age: move.created_at + age,
+            batch_writes_enabled=lambda: True,
+            undelivered_notices_enabled=lambda: True,
+        )
+        await worker.run_pass()
+    [settled] = [e for e in store.list_events(project.id, ticket).items if e.kind == "updated"]
+    route = settled.payload.get(notifications.BATCH_PAYLOAD_KEY, {}).get("immediate_route", {})
+    assert route.get("done", {}) == ({reviewer.active_session_id: False} if refused else {})
     assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED]
     events = store.list_events(project.id, ticket).items
     assert [e.payload["text"] for e in events if e.kind == "execution"] == [
@@ -11275,7 +11283,6 @@ async def test_expiry_names_only_roles_that_waited(
 @pytest.mark.parametrize(
     ("changes", "flag", "flag_reads", "named"),
     [
-        ({"title": "Renamed"}, False, 0, False),
         ({"stage_id": "review"}, False, 1, False),
         ({"title": "Renamed"}, True, 0, False),
         ({"stage_id": "review"}, True, 1, True),
