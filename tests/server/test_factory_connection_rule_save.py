@@ -300,3 +300,21 @@ async def test_a_watcher_with_no_place_to_run_saves_nothing(
     assert response.status_code == 409, response.text
     assert ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items == []
     assert watchers(app) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("agent", ["missing", "another-users"])
+async def test_an_unusable_project_agent_saves_nothing(make: Any, db_uri: str, agent: str) -> None:
+    app, client, project = await rule_project(make, db_uri)
+    projects, agents = SqlAlchemyProjectStore(db_uri), app.state.agent_store
+    entity = projects.get(project, user_id=ALICE)
+    assert entity is not None
+    configured = uuid.uuid4().hex
+    if agent == "another-users":
+        lead = agents.get(entity.config["agent_id"])
+        configured = agents.create_user_agent(configured, lead.name, lead.bundle_location, BOB).id
+    projects.update(project, user_id=ALICE, config={**entity.config, "agent_id": configured})
+    response = await save(client, project, _body())
+    assert response.status_code == 404, response.text
+    assert ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items == []
+    assert app.state.scheduled_task_store.list() == []
