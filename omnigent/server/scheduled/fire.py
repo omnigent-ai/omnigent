@@ -91,6 +91,7 @@ from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.managed_tasks import START_RETRY_ADVICE
 from omnigent.factory.slack_manager_fire import (
     MAX_FIRST_START_ATTEMPTS,
+    PREFLIGHT_SESSION,
     clear_manager_checkpoint_after_send,
     initializing_first_start_retry,
     manager_factory,
@@ -99,7 +100,7 @@ from omnigent.factory.slack_manager_fire import (
     record_first_start_failure,
     skip_disabled_manager_fire,
 )
-from omnigent.factory.slack_trigger import factory_target, is_rule_watcher, manager_marker_policy
+from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -1099,18 +1100,6 @@ async def _run_fire_for_task(
     if manager_problem is not None:
         await recorder.finish("skipped", error=manager_problem[0], error_code=manager_problem[1])
         return
-    if (
-        manager_project is not None
-        and is_rule_watcher(task.prompt)
-        and await build_session_busy(deps)(task)
-    ):
-        # A rule watcher's run, such as Run now, is skipped while its last one still works.
-        await recorder.finish(
-            "skipped",
-            error="This watcher's last run is still going; this run was skipped.",
-            error_code="factory_rule_watcher_busy",
-        )
-        return
     if is_proactive_task(task):
         skip = await asyncio.to_thread(fire_skip_reason, deps.app_state, deps.agent_store, task)
         if skip is not None:
@@ -1558,7 +1547,9 @@ async def _release_replaceable_session(deps: FireDeps, task: ScheduledTask) -> S
     session_id = task.session_id
     assert session_id is not None  # guarded by the caller
     start_fire_stage("session_validation", session_id=session_id)
-    conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
+    conv = PREFLIGHT_SESSION.get()
+    if conv is None or conv.id != session_id:
+        conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
     if (
         conv is not None
         and conv.host_id is None

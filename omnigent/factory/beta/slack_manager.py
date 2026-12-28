@@ -320,7 +320,7 @@ def pause_unbound_manager(
     if is_rule_watcher(task.prompt):
         from omnigent.factory.beta.rule_watcher import rule_watcher_problem
 
-        return rule_watcher_problem(factory, task, target)
+        return rule_watcher_problem(factory, task, target, loaded=loaded)
     project_id, binding_id = target
     project = factory.project(project_id, refresh_gate=False)
     reason = "The Slack link or its project is no longer available; the manager is paused."

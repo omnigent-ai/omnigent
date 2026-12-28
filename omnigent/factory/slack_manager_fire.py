@@ -16,7 +16,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
 )
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project, ScheduledTask
+    from omnigent.entities import Conversation, Project, ScheduledTask
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
@@ -49,6 +49,9 @@ async def skip_disabled_manager_fire(
 
 # Whether this run's preflight read found the watcher marked as its link's first start.
 PREFLIGHT_MARKED: ContextVar[bool | None] = ContextVar("manager_preflight_marked", default=None)
+# The session this run's preflight read and checked, which nothing writes before the fire uses it.
+PREFLIGHT_SESSION: ContextVar[Conversation | None] = ContextVar("manager_session", default=None)
+RULE_WATCHER_BUSY = "This watcher's last run is still going; this run was skipped."
 
 
 async def manager_fire_preflight(
@@ -69,6 +72,7 @@ async def manager_fire_preflight(
     MANAGER_CHECKPOINT_CLAIM.set(None)
     MANAGER_RECOVERY.set(None)
     PREFLIGHT_MARKED.set(None)
+    PREFLIGHT_SESSION.set(None)
     target = factory_target(task.prompt)
     if target is None:
         return None, None
@@ -97,8 +101,11 @@ async def manager_fire_preflight(
     if problem is not None:
         manager = "Rule watcher" if rule else "Slack manager"
         _logger.warning("scheduled fire: %s %s did not run: %s", manager, task.id, problem)
+        if problem == RULE_WATCHER_BUSY:
+            code = "factory_rule_watcher_busy"
         return None, (problem, code)
     publish_manager_checkpoint(app_state, task, loaded.get("binding"))
+    PREFLIGHT_SESSION.set(loaded.get("session"))
     return project, None
 
 

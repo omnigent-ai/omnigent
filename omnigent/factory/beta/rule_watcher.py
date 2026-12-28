@@ -29,13 +29,14 @@ from omnigent.factory.beta.slack_manager import (
     watcher_prompt,
 )
 from omnigent.factory.beta.store import BetaRevisionConflictError
-from omnigent.factory.beta.watcher_health import watcher_matches
+from omnigent.factory.beta.watcher_health import STARTUP_LABEL_KEYS, watcher_matches
 from omnigent.factory.managed_tasks import WatcherTarget, managed_task_run_allowed
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+from omnigent.factory.slack_manager_fire import RULE_WATCHER_BUSY
 from omnigent.server.routes.scheduled_task_permissions import scheduled_task_owner_id
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project, ScheduledTask
+    from omnigent.entities import Conversation, Project, ScheduledTask
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.factory.slack_trigger import ManagerPlacement
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -267,7 +268,11 @@ def _resume_paused_watcher(factory: FactoryRuntime, rule: ConnectionRule) -> Non
 
 
 def rule_watcher_problem(
-    factory: FactoryRuntime, task: ScheduledTask, target: tuple[str, str]
+    factory: FactoryRuntime,
+    task: ScheduledTask,
+    target: tuple[str, str],
+    *,
+    loaded: dict[str, Any] | None = None,
 ) -> str | None:
     """Why a rule's watcher can't run now, read without writing; None lets it run.
 
@@ -285,22 +290,29 @@ def rule_watcher_problem(
         return "This connection is paused or changing in Connections; this run was skipped."
     configuration = _configuration(rule)
     watcher = WatcherTarget(project_id, rule_id, "connection_rule")
-    if (
-        configuration is None
-        or not watcher_matches(task, watcher, canonical=configuration)
-        or not _usable_session(factory, task)
-    ):
+    session = None
+    if configuration is not None and watcher_matches(task, watcher, canonical=configuration):
+        session = _usable_session(factory, task)
+    if session is None:
         return "This GitHub watcher can't run as saved; this run was skipped."
+    from omnigent.server.scheduled.fire import _session_is_busy
+
+    # A rule watcher's run, such as Run now, is skipped while its last one still works.
+    if _session_is_busy(session.id, session):
+        return RULE_WATCHER_BUSY
+    if loaded is not None:
+        loaded["session"] = session
     return None
 
 
-def _usable_session(factory: FactoryRuntime, task: ScheduledTask) -> bool:
-    """Whether the watcher's session can run, reading only the labels that check reads."""
+def _usable_session(factory: FactoryRuntime, task: ScheduledTask) -> Conversation | None:
+    """The watcher's session if it can run, with only the labels this fire's checks read."""
     from omnigent.server.scheduled.fire import continued_session_label_keys
 
     conversations = factory.conversation_store
     if conversations is None or not task.session_id:
-        return False
-    keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL)
+        return None
+    keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL, *STARTUP_LABEL_KEYS)
     source = conversations.get_conversation(task.session_id, label_keys=keys)
-    return source is not None and _usable_manager_session(factory, task, source=source)
+    usable = source is not None and _usable_manager_session(factory, task, source=source)
+    return source if usable else None
