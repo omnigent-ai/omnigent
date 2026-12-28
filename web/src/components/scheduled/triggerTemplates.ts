@@ -1833,15 +1833,17 @@ function githubReviewer(reviewer: string): { who: string; match: string } {
 function githubCommenters(fields: TriggerFields): { watch: string; only: string } {
   const rows = fields.conditions.filter((c) => c.field === "commenter");
   if (rows.length === 0) return { watch: "", only: "" };
-  const logins = rows.map((c) => c.value.trim().replace(/^@/, ""));
-  const byWho = rows.map((c, i) => {
-    const who = logins[i].toLowerCase() === "me" ? "you" : JSON.stringify(logins[i]);
-    return `${c.operator === "is_not" ? "not " : ""}by ${who}`;
-  });
-  const mentionsMe = logins.some((login) => login.toLowerCase() === "me");
+  const login = (c: TriggerCondition) => c.value.trim().replace(/^@/, "");
+  const who = (c: TriggerCondition) =>
+    login(c).toLowerCase() === "me" ? "you" : JSON.stringify(login(c));
+  // A comment has one author, so several Commenter "is" rows are alternatives.
+  const included = rows.filter((c) => c.operator !== "is_not").map(who);
+  const excluded = rows.filter((c) => c.operator === "is_not").map((c) => `not by ${who(c)}`);
+  const byWho = joinAnd([...(included.length ? [`by ${included.join(" or ")}`] : []), ...excluded]);
+  const mentionsMe = rows.some((c) => login(c).toLowerCase() === "me");
   return {
-    watch: ` ${joinAnd(byWho)}`,
-    only: ` Only comments and reviews ${joinAnd(byWho)} count, comparing logins ignoring case${mentionsMe ? "; you are your own GitHub login (for example gh api user --jq .login)" : ""}.`,
+    watch: ` ${byWho}`,
+    only: ` Only comments and reviews ${byWho} count, comparing logins ignoring case${mentionsMe ? "; you are your own GitHub login (for example gh api user --jq .login)" : ""}.`,
   };
 }
 
@@ -2085,20 +2087,21 @@ function sourceText(source: TriggerSource, fields: TriggerFields, shared: boolea
     const commenters = githubCommenters(fields);
     const updatedQuery = `${query} updated:>=<that time>`;
     const titlePrefix = '"GitHub <owner/repo>#<number> comments "';
-    const handledBefore = `the time at the end of the latest such title is the newest comment already handled: drop the pull request's comments created at or before it, and skip the pull request if none are left. A pending entry is never resent`;
+    const handledBefore = `the time at the end of the latest such title is the newest comment already handled: drop the pull request's comments and reviews whose time is at or before it, and skip the pull request if none are left. A pending entry is never resent`;
     return {
       watch: () =>
         `Watch: new comments${commenters.watch} on GitHub pull requests matching: ${query}`,
       search: () =>
-        `Use the GitHub CLI or your GitHub tools to search for: ${updatedQuery}, oldest first by update, through every page (for example gh api -X GET search/issues -f q=${shellQuote(updatedQuery)} -f sort=updated -f order=asc -f per_page=100 --paginate). A new comment updates its pull request, so these are the pull requests that can have one. GitHub's search returns at most 1000 results in all: if you reach that, search again from the update time of the last result and keep going, skipping pull requests you have already seen, until a search returns fewer. For each pull request, read every page of its conversation comments (gh api -X GET repos/<owner>/<repo>/issues/<number>/comments -f since=<that time> -f per_page=100 --paginate), its review comments on lines of code (gh api -X GET repos/<owner>/<repo>/pulls/<number>/comments -f since=<that time> -f per_page=100 --paginate) and its reviews (gh api -X GET repos/<owner>/<repo>/pulls/<number>/reviews -f per_page=100 --paginate). since also returns older comments edited later, so a comment counts only if it was created since that time. A review counts only if it was submitted since that time and has a body, since its line comments arrive as review comments. Comments and reviews whose text ends with a "${OMNIGENT_ATTRIBUTION}" line don't count: this automation and its sessions post those.${commenters.only}`,
-      readOrder: `Read every page of the search and of each pull request's comments and reviews. A pull request with any comments that count is one commented pull request, carrying all of them; the <newest comment time> in its title is when the newest of them was created, or submitted for a review, in ISO 8601 UTC. Work through the commented pull requests oldest first by their earliest comment that counts. If you can't read them all, ${startNone} in this run and keep the previous check time.`,
+        `Use the GitHub CLI or your GitHub tools to search for: ${updatedQuery}, oldest first by update, through every page (for example gh api -X GET search/issues -f q=${shellQuote(updatedQuery)} -f sort=updated -f order=asc -f per_page=100 --paginate). A new comment updates its pull request, so these are the pull requests that can have one. GitHub's search returns at most 1000 results in all: if you reach that, search again from the update time of the last result and keep going, skipping pull requests you have already seen, until a search returns fewer. If a search from that time returns only pull requests you have already seen, more than 1000 share one update time and can't all be read: count the read as incomplete and say in your reply that conditions can narrow the search. For each pull request, read every page of its conversation comments (gh api -X GET repos/<owner>/<repo>/issues/<number>/comments -f since=<that time> -f per_page=100 --paginate), its review comments on lines of code (gh api -X GET repos/<owner>/<repo>/pulls/<number>/comments -f since=<that time> -f per_page=100 --paginate) and its reviews (gh api -X GET repos/<owner>/<repo>/pulls/<number>/reviews -f per_page=100 --paginate). A comment's time is when it was created (created_at) and a review's is when it was submitted (submitted_at). since also returns older comments edited later, so a comment counts only if its time is at or after that time. A review counts only if its time is at or after that time and it has a body, since its line comments arrive as review comments. Comments and reviews whose text ends with a "${OMNIGENT_ATTRIBUTION}" line don't count: this automation and its sessions post those.${commenters.only}`,
+      readOrder: `Read every page of the search and of each pull request's comments and reviews. A pull request with any comments that count is one commented pull request, carrying all of them; the <newest comment time> in its title is the latest of their times, in ISO 8601 UTC. Work through the commented pull requests oldest first by the earliest time among their comments that count. If you can't read them all, ${startNone} in this run and keep the previous check time.`,
       createdAt: "commented",
-      leaveOut: "Leave out comments created after the time you noted; the next run picks them up.",
+      leaveOut:
+        "Leave out comments and reviews whose time is after the time you noted; the next run picks them up.",
       item: "commented pull request",
       fence: "github-pull-request",
       title: '"GitHub <owner/repo>#<number> comments <newest comment time>"',
       details:
-        "the pull request's number, link, title and body, then each of its comments that count, oldest first: its author, whether it is a conversation comment, a review comment (with its file path and line) or a review (with its state), its link, when it was posted, and its text",
+        "the pull request's number, link, title and body, then each of its comments that count, oldest first: its author, whether it is a conversation comment, a review comment (with its file path and line) or a review (with its state), its link, its time, and its text",
       linkBack: (link) => `Comment "${link}" on each pull request ${handled}.`,
       opening: "pull request with new comments",
       skip: shared

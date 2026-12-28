@@ -1277,9 +1277,10 @@ describe("change events", () => {
     for (const event of ["issue", "pr", "any", "review"]) {
       expect(ids(event)).not.toContain("commenter");
     }
-    // A Commenter row means nothing on an opened event, so switching drops it.
-    const withRow = { ...comment, conditions: [commenter] };
-    expect(withTriggerEvent("github", withRow, "pr").conditions).toEqual([]);
+    // A Commenter row means nothing on an opened event, so switching drops only it.
+    const author = { field: "author", operator: "is" as const, value: "me" };
+    const withRow = { ...comment, conditions: [author, commenter] };
+    expect(withTriggerEvent("github", withRow, "pr").conditions).toEqual([author]);
     expect(triggerFieldsComplete(withRow, "github")).toBe(true);
     expect(triggerEventDescription("github", "comment")).toContain(
       "The new comments on one pull request that a check finds go to one session.",
@@ -1610,6 +1611,23 @@ describe("trigger header", () => {
     expect(isTaskSessionTriggerPrompt(prompt)).toBe(true);
     expect(prompt).toContain('permission_mode "acceptEdits"');
     expect(prompt).toContain('"Team" = "Backend"');
+  });
+
+  it("round-trips a pull request comment trigger with Commenter rows and a task session", () => {
+    const saved = config("github", {
+      event: "comment",
+      conditions: [
+        { field: "author", operator: "is", value: "me" },
+        { field: "commenter", operator: "is_not", value: "dependabot[bot]" },
+      ],
+      linkBack: false,
+      taskSessionMode: "continue",
+    });
+    const prompt = encodeTriggerPrompt(saved, { ...CTX, taskSessionTitle: "Review feedback" });
+    expect(decodeTriggerPrompt(prompt)).toEqual(saved);
+    expect(isTaskSessionTriggerPrompt(prompt)).toBe(true);
+    expect(prompt).toContain('Only comments and reviews not by "dependabot[bot]" count');
+    expect(prompt).toContain('for titles that start with "GitHub <owner/repo>#<number> comments "');
   });
 
   it("round-trips a workflow trigger, and one saved before its workers started as runs", () => {
@@ -2451,7 +2469,7 @@ describe("change-event prompts", () => {
     expect(prompt).toContain(
       "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:>=<that time>' -f sort=updated -f order=asc -f per_page=100 --paginate",
     );
-    // Conversation comments, line comments and review bodies are each read per pull request.
+    // Reviews have no since filter, so the prompt filters them by submission time.
     expect(prompt).toContain(
       "gh api -X GET repos/<owner>/<repo>/issues/<number>/comments -f since=<that time> -f per_page=100 --paginate",
     );
@@ -2461,9 +2479,26 @@ describe("change-event prompts", () => {
     expect(prompt).toContain(
       "gh api -X GET repos/<owner>/<repo>/pulls/<number>/reviews -f per_page=100 --paginate",
     );
-    expect(prompt).toContain("a comment counts only if it was created since that time");
+    // Every rule below compares the same per-item time, including a review's submission.
     expect(prompt).toContain(
-      "A review counts only if it was submitted since that time and has a body",
+      "A comment's time is when it was created (created_at) and a review's is when it was submitted (submitted_at).",
+    );
+    expect(prompt).toContain("a comment counts only if its time is at or after that time");
+    expect(prompt).toContain(
+      "A review counts only if its time is at or after that time and it has a body",
+    );
+    expect(prompt).toContain(
+      "the <newest comment time> in its title is the latest of their times, in ISO 8601 UTC.",
+    );
+    expect(prompt).toContain(
+      "Leave out comments and reviews whose time is after the time you noted; the next run picks them up.",
+    );
+    // More than 1000 pull requests updated at one instant can't be paged past, so that run fails closed.
+    expect(prompt).toContain(
+      "If a search from that time returns only pull requests you have already seen, more than 1000 share one update time and can't all be read: count the read as incomplete and say in your reply that conditions can narrow the search.",
+    );
+    expect(prompt).toContain(
+      "If you can't read them all, start no sessions in this run and keep the previous check time.",
     );
     // The automation's own link-backs and its workers' replies never trigger it again.
     expect(prompt).toContain(
@@ -2474,7 +2509,7 @@ describe("change-event prompts", () => {
       'whose title starts with "GitHub <owner/repo>#<number> comments ". If the listed rows have no archived field',
     );
     expect(prompt).toContain(
-      "drop the pull request's comments created at or before it, and skip the pull request if none are left.",
+      "drop the pull request's comments and reviews whose time is at or before it, and skip the pull request if none are left.",
     );
     expect(prompt).toContain(
       'On the first run, use the current time as both the check time and the "Watching since:" time',
@@ -2495,6 +2530,20 @@ describe("change-event prompts", () => {
     );
     expect(filtered).toContain(
       'Only comments and reviews not by you and not by "dependabot[bot]" count, comparing logins ignoring case; you are your own GitHub login (for example gh api user --jq .login).',
+    );
+    // A comment has one author, so "is" rows are alternatives while "doesn't equal" rows all apply.
+    const either = comments({
+      conditions: [
+        { field: "commenter", operator: "is", value: "alice" },
+        { field: "commenter", operator: "is", value: "me" },
+        { field: "commenter", operator: "is_not", value: "renovate[bot]" },
+      ],
+    });
+    expect(either).toContain(
+      'Watch: new comments by "alice" or you and not by "renovate[bot]" on GitHub pull requests',
+    );
+    expect(either).toContain(
+      'Only comments and reviews by "alice" or you and not by "renovate[bot]" count',
     );
     expect(comments({ linkBack: true })).toContain(
       'Comment "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" on each pull request you started a session for.',
