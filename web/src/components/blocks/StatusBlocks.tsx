@@ -143,6 +143,8 @@ const NEUTRAL_TONE_CODES = new Set(["budget_exhausted", COMPACTION_MODEL_FAILED_
 
 const RETRYABLE_ERROR_CODES = new Set([
   "required_terminal_exited",
+  // A terminal the host's process limit killed: Retry relaunches it, as the remediation says.
+  "host_process_limit",
   "terminal_launch_failed",
   "runner_disconnected",
   "runner_failed_to_start",
