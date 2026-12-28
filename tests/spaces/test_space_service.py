@@ -5254,3 +5254,56 @@ def test_space_state_heads_are_read_once_per_call(spaces: Fixture, monkeypatch) 
     assert read.count("space.json") == 1
     assert heads("publication") == 1
     assert heads("settings") == 1
+
+
+def test_listing_reads_its_spaces_side_by_side_in_order(spaces: Fixture, monkeypatch) -> None:
+    """Listing one's spaces reads them a few at a time, never more than the bound, each in the
+    request's context, and answers in the store's order. One space failing fails the listing
+    with that space's error, as reading them one at a time does."""
+    import contextvars
+    import threading
+
+    monkeypatch.setattr(service_module, "_LIST_CONCURRENCY", 3)
+    made = [spaces.service().create(f"Board {number}")["id"] for number in range(7)]
+    expected = [item["id"] for item in spaces.service().list_owned()["items"]]
+    assert sorted(expected) == sorted(made)
+
+    request: contextvars.ContextVar[str] = contextvars.ContextVar("request", default="none")
+    request.set("this request")
+    original = SpaceService._app
+    # Three loads must be inside at once to pass: one at a time, the first would wait alone.
+    together = threading.Barrier(3)
+    met = threading.Event()
+    lock = threading.Lock()
+    inside = 0
+    most = 0
+    seen: list[str] = []
+    failing: set[str] = set()
+
+    def loading(self, space, permissions):  # type: ignore[no-untyped-def]
+        nonlocal inside, most
+        with lock:
+            inside += 1
+            most = max(most, inside)
+            seen.append(request.get())
+        try:
+            if not met.is_set():
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    together.wait(timeout=5)
+                met.set()
+            if space.id in failing:
+                raise CorruptData(f"cannot read {space.id}")
+            return original(self, space, permissions)
+        finally:
+            with lock:
+                inside -= 1
+
+    monkeypatch.setattr(SpaceService, "_app", loading)
+    assert [item["id"] for item in spaces.service().list_owned()["items"]] == expected
+    assert most == 3
+    assert seen == ["this request"] * 7
+
+    # The earliest failing space in the listing's order is the error, whichever fails first.
+    failing.update(expected[2:4])
+    with pytest.raises(CorruptData, match=f"cannot read {expected[2]}"):
+        spaces.service().list_owned()
