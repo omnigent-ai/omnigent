@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import http.client
 import json
@@ -32,6 +33,7 @@ from omnigent.sandbox.build_bootstrap import (
     builder_mapping,
     mapping_count,
     publish_endpoint,
+    require_loopback_only,
     require_network,
     rootless_launch,
     send_descriptor,
@@ -279,6 +281,12 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         for actual, agent, runner in [([1, 2], [3, 4], [5, 6]), ([1, 2], [1, 2], [1, 2])]:
             with pytest.raises(ValueError, match="isolated agent network"):
                 require_network(actual, agent, runner)
+        # Any interface besides loopback would bypass the relay, so the listing is refused.
+        header = "".join(Path("/proc/self/net/dev").read_text().splitlines(keepends=True)[:2])
+        counters = " 0" * 16
+        require_loopback_only(f"{header}    lo:{counters}\n")
+        with pytest.raises(ValueError, match="besides loopback"):
+            require_loopback_only(f"{header}    lo:{counters}\n  eth0:{counters}\n")
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         launch = PreparedBuilder(tmp_path / "builder", tmp_path / "rootless", (), parent, child)
@@ -329,16 +337,21 @@ def test_builder_relay_carries_the_agent_filter(
         relay_port = probe.getsockname()[1]
     listener = start_egress_relay(relay_port, str(handle.socket_path), handle.auth_token)
 
-    def status(path: str) -> int:
+    def status(path: str, headers: dict[str, str] | None = None) -> int:
         connection = http.client.HTTPConnection("127.0.0.1", relay_port, timeout=10)
         try:
-            connection.request("GET", upstream + path, headers={"Connection": "close"})
+            connection.request(
+                "GET", upstream + path, headers={"Connection": "close", **(headers or {})}
+            )
             return connection.getresponse().status
         finally:
             connection.close()
 
     try:
         assert status("/allowed/layer") == 200
+        # The relay drops a client's own proxy credential, so the endpoint sees only its token.
+        forged = "Basic " + base64.b64encode(b"omnigent:wrong-token").decode()
+        assert status("/allowed/layer", {"Proxy-Authorization": forged}) == 200
         assert status("/blocked") == 403
         with socket.socket(socket.AF_UNIX) as direct:
             direct.settimeout(10)
@@ -350,8 +363,8 @@ def test_builder_relay_carries_the_agent_filter(
         handle.stop()
         server.shutdown()
         server.server_close()
-    # The agent's rewrite reached the allowed request; the blocked one never left the proxy.
-    assert seen == [("/allowed/layer", "Bearer example-secret")]
+    # The agent's rewrite reached the allowed requests; the blocked one never left the proxy.
+    assert seen == [("/allowed/layer", "Bearer example-secret")] * 2
 
 
 @pytest.fixture
